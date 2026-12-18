@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <_HasExplicitPackageVersion Condition="'$(PackageVersion)' != ''">true</_HasExplicitPackageVersion>
+    <IsPackable>true</IsPackable>
+    <PackageType>Template</PackageType>
+    <PackageId>AssetStudio.Extension.Templates</PackageId>
+    <Authors>AssetStudio Contributors</Authors>
+    <Description>Project templates for building external AssetStudio SDK extensions (analyzers, exporters, and container readers).</Description>
+    <PackageTags>unity;assetstudio;sdk;plugins;extensions;dotnet-new;templates</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/GustavoMartins123/AssetStudio</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/GustavoMartins123/AssetStudio</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+
+    <IncludeContentInPack>true</IncludeContentInPack>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <ContentTargetFolders>content</ContentTargetFolders>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <NoBuild>true</NoBuild>
+    <NoDefaultExcludes>true</NoDefaultExcludes>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\AssetStudio.Sdk\README.md" Pack="true" PackagePath="\" />
+    <Content Include="analyzer\**\*"
+             Exclude="analyzer\**\bin\**;analyzer\**\obj\**"
+             Pack="true"
+             PackagePath="content\analyzer\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Include="exporter\**\*"
+             Exclude="exporter\**\bin\**;exporter\**\obj\**"
+             Pack="true"
+             PackagePath="content\exporter\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <Target Name="_SyncTemplatesPackageVersion"
+          BeforeTargets="_GetOutputItemsFromPack;GenerateNuspec;_GetProjectVersion"
+          DependsOnTargets="_ResolveAutoReleaseVersion"
+          Condition="'$(_HasExplicitPackageVersion)' != 'true'">
+    <PropertyGroup>
+      <PackageVersion Condition="'$(InformationalVersion)' != ''">$(InformationalVersion)</PackageVersion>
+      <PackageVersion Condition="'$(PackageVersion)' == '' Or '$(PackageVersion)' == '$(Version)'">$(_NormalizedReleaseVersion)</PackageVersion>
+    </PropertyGroup>
+  </Target>
+
+</Project>

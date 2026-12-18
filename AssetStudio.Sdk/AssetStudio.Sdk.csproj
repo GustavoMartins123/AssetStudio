@@ -5,7 +5,39 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
     <DebugType>embedded</DebugType>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+
+    <_HasExplicitPackageVersion Condition="'$(PackageVersion)' != ''">true</_HasExplicitPackageVersion>
+    <IsPackable>true</IsPackable>
+    <PackageId>AssetStudio.Sdk</PackageId>
+    <Authors>AssetStudio Contributors</Authors>
     <Description>Public versioned extension SDK contracts and manifest verification APIs for AssetStudio.</Description>
+    <PackageTags>unity;assetstudio;sdk;plugins;extensions</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://github.com/GustavoMartins123/AssetStudio</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/GustavoMartins123/AssetStudio</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <!--
+    Synchronize NuGet PackageVersion with the repository release version resolved by
+    Directory.Build.props without altering <Version> during locked-mode restores.
+  -->
+  <Target Name="_SyncSdkPackageVersion"
+          BeforeTargets="_GetOutputItemsFromPack;GenerateNuspec;_GetProjectVersion"
+          DependsOnTargets="_ResolveAutoReleaseVersion"
+          Condition="'$(_HasExplicitPackageVersion)' != 'true'">
+    <PropertyGroup>
+      <PackageVersion Condition="'$(InformationalVersion)' != ''">$(InformationalVersion)</PackageVersion>
+      <PackageVersion Condition="'$(PackageVersion)' == '' Or '$(PackageVersion)' == '$(Version)'">$(_NormalizedReleaseVersion)</PackageVersion>
+    </PropertyGroup>
+  </Target>
 
 </Project>

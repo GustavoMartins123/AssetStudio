@@ -1,0 +1,47 @@
+{
+  "SchemaVersion": 1,
+  "Id": "example.assetstudio.exporter",
+  "Name": "SampleExporterPlugin",
+  "Version": "1.0.0",
+  "MinApiVersion": "1.0.0",
+  "MaxApiVersion": "1.99.99",
+  "EntryAssembly": "SampleExporterPlugin.dll",
+  "EntryType": "SampleExporterPlugin.SampleExporterExtension",
+  "IsolationMode": "IsolatedOutOfProcess",
+  "Dependencies": [],
+  "Capabilities": [
+    {
+      "CapabilityKind": "AssetExporter",
+      "FormatIds": [
+        "sample-export-json"
+      ],
+      "SupportedExtensions": [
+        ".json"
+      ],
+      "Priority": 10,
+      "ApiVersion": "1.0.0",
+      "IsReadOnly": false,
+      "Description": "Exports asset descriptor and payload digest as a deterministic JSON metadata file."
+    },
+    {
+      "CapabilityKind": "ContainerReader",
+      "FormatIds": [
+        "sample-pack"
+      ],
+      "SupportedExtensions": [
+        ".spak"
+      ],
+      "Priority": 10,
+      "ApiVersion": "1.0.0",
+      "IsReadOnly": true,
+      "Description": "Reads streaming SPAK v1 container archives."
+    }
+  ],
+  "RequiredPermissions": [
+    "ReadFiles",
+    "WriteOutputFiles"
+  ],
+  "Sha256": "",
+  "Publisher": "Example Publisher",
+  "LicenseSpdx": "MIT"
+}

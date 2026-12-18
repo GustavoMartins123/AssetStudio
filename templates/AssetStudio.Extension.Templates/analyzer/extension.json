@@ -1,0 +1,38 @@
+{
+  "SchemaVersion": 1,
+  "Id": "example.assetstudio.analyzer",
+  "Name": "SampleAnalyzerPlugin",
+  "Version": "1.0.0",
+  "MinApiVersion": "1.0.0",
+  "MaxApiVersion": "1.99.99",
+  "EntryAssembly": "SampleAnalyzerPlugin.dll",
+  "EntryType": "SampleAnalyzerPlugin.SampleAnalyzerExtension",
+  "IsolationMode": "IsolatedOutOfProcess",
+  "Dependencies": [],
+  "Capabilities": [
+    {
+      "CapabilityKind": "Analyzer",
+      "FormatIds": [
+        "generic-asset",
+        "binary",
+        "text"
+      ],
+      "SupportedExtensions": [
+        ".bin",
+        ".dat",
+        ".txt",
+        ".json"
+      ],
+      "Priority": 10,
+      "ApiVersion": "1.0.0",
+      "IsReadOnly": true,
+      "Description": "Computes payload SHA-256 digest, zero-byte ratio, and printable ASCII ratio."
+    }
+  ],
+  "RequiredPermissions": [
+    "ReadFiles"
+  ],
+  "Sha256": "",
+  "Publisher": "Example Publisher",
+  "LicenseSpdx": "MIT"
+}

@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "AssetStudio Contributors",
+  "classifications": [
+    "AssetStudio",
+    "Extension",
+    "Plugin",
+    "Exporter",
+    "Container"
+  ],
+  "identity": "AssetStudio.Extension.Exporter.CSharp",
+  "name": "AssetStudio Exporter and Container Extension",
+  "shortName": "assetstudio-exporter",
+  "sourceName": "SampleExporterPlugin",
+  "defaultName": "SampleExporterPlugin",
+  "preferNameDirectory": true,
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "symbols": {
+    "PluginId": {
+      "type": "parameter",
+      "datatype": "string",
+      "defaultValue": "example.assetstudio.exporter",
+      "replaces": "example.assetstudio.exporter",
+      "description": "Unique lowercase extension identifier (ASCII letters, digits, '.', '-', '_')."
+    },
+    "Publisher": {
+      "type": "parameter",
+      "datatype": "string",
+      "defaultValue": "Example Publisher",
+      "replaces": "Example Publisher",
+      "description": "Publisher name recorded in extension.json."
+    },
+    "SdkVersion": {
+      "type": "parameter",
+      "datatype": "string",
+      "defaultValue": "0.25.1",
+      "replaces": "0.25.1",
+      "description": "AssetStudio.Sdk NuGet package version to reference."
+    },
+    "IsolationMode": {
+      "type": "parameter",
+      "datatype": "choice",
+      "defaultValue": "IsolatedOutOfProcess",
+      "replaces": "IsolatedOutOfProcess",
+      "description": "Execution isolation model declared in extension.json.",
+      "choices": [
+        {
+          "choice": "IsolatedOutOfProcess",
+          "description": "Execute inside an isolated child OS worker process (recommended)."
+        },
+        {
+          "choice": "TrustedInProcess",
+          "description": "Execute in-process with explicit SHA-256-bound user consent."
+        }
+      ]
+    }
+  }
+}

@@ -20,7 +20,9 @@ namespace AssetStudio.Extensions;
 /// </remarks>
 public enum ExtensionIsolationMode
 {
+    /// <summary>Executes inside the host process with structured exception isolation only (requires explicit user consent).</summary>
     TrustedInProcess = 0,
+    /// <summary>Executes inside a separate OS worker process with timeout, integrity, and resource enforcement.</summary>
     IsolatedOutOfProcess = 1
 }
 
@@ -30,10 +32,15 @@ public enum ExtensionIsolationMode
 [Flags]
 public enum ExtensionPermissions
 {
+    /// <summary>No elevated permissions requested.</summary>
     None = 0,
+    /// <summary>Permits reading asset or package files provided by the host.</summary>
     ReadFiles = 1 << 0,
+    /// <summary>Permits writing exported or modified output within a scoped output directory.</summary>
     WriteOutputFiles = 1 << 1,
+    /// <summary>Permits network access (high/critical risk; requires explicit user consent).</summary>
     Network = 1 << 2,
+    /// <summary>Permits loading unmanaged native libraries (high/critical risk; requires explicit user consent).</summary>
     NativeInterop = 1 << 3
 }
 
@@ -42,8 +49,13 @@ public enum ExtensionPermissions
 /// </summary>
 public sealed class ExtensionDependency
 {
+    /// <summary>Identifier of the required extension package.</summary>
     public string Id { get; init; } = string.Empty;
+
+    /// <summary>Inclusive minimum semantic version of the required dependency.</summary>
     public string MinVersion { get; init; } = "1.0.0";
+
+    /// <summary>Optional inclusive maximum semantic version of the required dependency.</summary>
     public string? MaxVersion { get; init; }
 }
 
@@ -52,14 +64,33 @@ public sealed class ExtensionDependency
 /// </summary>
 public sealed class ExtensionManifestCapability
 {
+    /// <summary>Category of capability declared by the extension.</summary>
     public ExtensionCapabilityKind CapabilityKind { get; init; }
+
+    /// <summary>Format identifiers supported by this capability.</summary>
     public IReadOnlyList<string> FormatIds { get; init; } = Array.Empty<string>();
+
+    /// <summary>File extensions associated with this capability.</summary>
     public IReadOnlyList<string> SupportedExtensions { get; init; } = Array.Empty<string>();
+
+    /// <summary>Resolution priority used when multiple extensions match a capability and format.</summary>
     public int Priority { get; init; }
+
+    /// <summary>Semantic SDK API version targeted by this capability.</summary>
     public string ApiVersion { get; init; } = ExtensionApiVersion.CurrentApiVersion.ToString();
+
+    /// <summary>Indicates whether this capability only performs read-only operations.</summary>
     public bool IsReadOnly { get; init; } = true;
+
+    /// <summary>Optional human-readable summary of the capability.</summary>
     public string? Description { get; init; }
 
+    /// <summary>
+    /// Converts this manifest capability into a validated runtime <see cref="ExtensionCapabilityDescriptor"/>.
+    /// </summary>
+    /// <param name="descriptor">Resulting capability descriptor when conversion succeeds.</param>
+    /// <param name="error">Validation error message when conversion fails.</param>
+    /// <returns><see langword="true"/> if conversion succeeded; otherwise <see langword="false"/>.</returns>
     public bool TryToDescriptor(out ExtensionCapabilityDescriptor? descriptor, out string? error)
     {
         descriptor = null;
@@ -89,6 +120,7 @@ public sealed class ExtensionManifestCapability
 /// </summary>
 public sealed class ExtensionManifest
 {
+    /// <summary>Current supported manifest schema version.</summary>
     public const int CurrentSchemaVersion = 1;
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
@@ -99,30 +131,75 @@ public sealed class ExtensionManifest
         Converters = { new JsonStringEnumConverter(namingPolicy: null, allowIntegerValues: false) }
     };
 
+    /// <summary>Manifest schema version; must equal <see cref="CurrentSchemaVersion"/>.</summary>
     public int SchemaVersion { get; init; } = CurrentSchemaVersion;
+
+    /// <summary>Unique lowercase extension identifier using ASCII letters, digits, '.', '-', or '_'.</summary>
     public string Id { get; init; } = string.Empty;
+
+    /// <summary>Human-readable display name of the extension.</summary>
     public string Name { get; init; } = string.Empty;
+
+    /// <summary>Semantic version of the extension package.</summary>
     public string Version { get; init; } = "1.0.0";
+
+    /// <summary>Inclusive minimum AssetStudio SDK API version required by the extension.</summary>
     public string MinApiVersion { get; init; } = ExtensionApiVersion.CurrentApiVersion.ToString();
+
+    /// <summary>Optional inclusive maximum AssetStudio SDK API version supported by the extension.</summary>
     public string? MaxApiVersion { get; init; }
+
+    /// <summary>Relative path within the package directory to the entry assembly DLL.</summary>
     public string EntryAssembly { get; init; } = string.Empty;
+
+    /// <summary>Namespace-qualified CLR type name implementing <see cref="IAssetStudioExtension"/>.</summary>
     public string EntryType { get; init; } = string.Empty;
+
+    /// <summary>Execution isolation model declared by the extension.</summary>
     public ExtensionIsolationMode IsolationMode { get; init; } = ExtensionIsolationMode.IsolatedOutOfProcess;
+
+    /// <summary>Optional dependencies on other extension packages.</summary>
     public IReadOnlyList<ExtensionDependency> Dependencies { get; init; } = Array.Empty<ExtensionDependency>();
+
+    /// <summary>Capabilities declared by the extension; at least one capability is required.</summary>
     public IReadOnlyList<ExtensionManifestCapability> Capabilities { get; init; } = Array.Empty<ExtensionManifestCapability>();
+
+    /// <summary>Names of <see cref="ExtensionPermissions"/> flags required by the extension.</summary>
     public IReadOnlyList<string> RequiredPermissions { get; init; } = Array.Empty<string>();
+
+    /// <summary>64-character lowercase hexadecimal SHA-256 digest of <see cref="EntryAssembly"/>.</summary>
     public string Sha256 { get; init; } = string.Empty;
+
+    /// <summary>Optional map of relative package file paths to 64-character hexadecimal SHA-256 digests.</summary>
     public IReadOnlyDictionary<string, string>? FileHashes { get; init; }
+
+    /// <summary>Publisher name displayed during verification and consent review.</summary>
     public string Publisher { get; init; } = string.Empty;
+
+    /// <summary>SPDX license identifier for the extension package (for example, <c>MIT</c>).</summary>
     public string LicenseSpdx { get; init; } = string.Empty;
+
+    /// <summary>Optional absolute <c>https</c>, <c>http</c>, or <c>urn</c> provenance URI.</summary>
     public string? ProvenanceUri { get; init; }
+
+    /// <summary>Optional detached package signature value.</summary>
     public string? Signature { get; init; }
+
+    /// <summary>Optional algorithm identifier for <see cref="Signature"/>.</summary>
     public string? SignatureAlgorithm { get; init; }
+
+    /// <summary>Optional list of relative subpaths restricting read operations under an allowed read root.</summary>
     public IReadOnlyList<string>? AllowedReadSubpaths { get; init; }
+
+    /// <summary>Optional list of relative subpaths restricting write operations under a scoped output root.</summary>
     public IReadOnlyList<string>? AllowedWriteSubpaths { get; init; }
 
+    /// <summary>Serializes this manifest to indented JSON using canonical SDK serialization options.</summary>
     public string ToJson() => JsonSerializer.Serialize(this, SerializerOptions);
 
+    /// <summary>Deserializes an <see cref="ExtensionManifest"/> from JSON text.</summary>
+    /// <param name="json">Manifest JSON content.</param>
+    /// <returns>The deserialized manifest instance.</returns>
     public static ExtensionManifest FromJson(string json)
     {
         if (string.IsNullOrWhiteSpace(json))
@@ -139,6 +216,12 @@ public sealed class ExtensionManifest
         return parsed;
     }
 
+    /// <summary>
+    /// Parses <see cref="RequiredPermissions"/> into a combined <see cref="ExtensionPermissions"/> bitmask
+    /// and returns any unrecognized permission names.
+    /// </summary>
+    /// <param name="unknownPermissions">Receives any permission entries that do not match known <see cref="ExtensionPermissions"/> flags.</param>
+    /// <returns>Combined parsed permissions bitmask.</returns>
     public ExtensionPermissions GetParsedPermissions(out IReadOnlyList<string> unknownPermissions)
     {
         ExtensionPermissions result = ExtensionPermissions.None;
@@ -174,6 +257,7 @@ public sealed class ExtensionManifest
         return result;
     }
 
+    /// <summary>Returns <see langword="true"/> when this manifest declares all flags specified in <paramref name="permission"/>.</summary>
     public bool HasPermission(ExtensionPermissions permission)
     {
         if (permission == ExtensionPermissions.None)
@@ -185,6 +269,7 @@ public sealed class ExtensionManifest
         return (declared & permission) == permission;
     }
 
+    /// <summary>Returns <see langword="true"/> when this manifest declares at least one capability of <paramref name="capabilityKind"/>.</summary>
     public bool HasDeclaredCapability(ExtensionCapabilityKind capabilityKind)
     {
         if (Capabilities is null || Capabilities.Count == 0)
@@ -209,15 +294,22 @@ public sealed class ExtensionManifest
 /// </summary>
 public enum ExtensionRiskLevel
 {
+    /// <summary>Minimal privilege footprint (for example, isolated out-of-process read-only extension).</summary>
     Low = 0,
+    /// <summary>Moderate risk (for example, scoped file writes or trusted in-process execution).</summary>
     Medium = 1,
+    /// <summary>Elevated risk (for example, network or native interop in an isolated worker, or unrecognized permissions).</summary>
     High = 2,
+    /// <summary>Critical risk (for example, network or native interop inside the host process).</summary>
     Critical = 3
 }
 
 /// <summary>
 /// Single permission/risk disclosure line item for user review.
 /// </summary>
+/// <param name="Permission">Permission or isolation label evaluated.</param>
+/// <param name="RiskLevel">Risk level assigned to this item.</param>
+/// <param name="UserSummary">Human-readable risk explanation for user review.</param>
 public sealed record ExtensionPermissionRiskItem(
     string Permission,
     ExtensionRiskLevel RiskLevel,
@@ -226,6 +318,13 @@ public sealed record ExtensionPermissionRiskItem(
 /// <summary>
 /// Human-readable permission and security risk report generated from an extension manifest.
 /// </summary>
+/// <param name="ExtensionId">Identifier of the evaluated extension.</param>
+/// <param name="ExtensionName">Display name of the evaluated extension.</param>
+/// <param name="IsolationMode">Declared isolation mode.</param>
+/// <param name="OverallRiskLevel">Highest risk level across all evaluated items.</param>
+/// <param name="Items">Individual permission and isolation risk disclosures.</param>
+/// <param name="Summary">Single-line summary of the risk evaluation.</param>
+/// <param name="RequiresExplicitUserConsent">Whether explicit user consent is required before enabling or running.</param>
 public sealed record ExtensionPermissionRiskReport(
     string ExtensionId,
     string ExtensionName,
@@ -238,6 +337,13 @@ public sealed record ExtensionPermissionRiskReport(
 /// <summary>
 /// Verification outcome returned by <see cref="ExtensionPackageVerifier"/> prior to loading or execution.
 /// </summary>
+/// <param name="IsValid">True when manifest schema, API compatibility, and integrity checks all passed without error diagnostics.</param>
+/// <param name="IsApiCompatible">True when the manifest API range is compatible with the host SDK API version.</param>
+/// <param name="IsIntegrityValid">True when SHA-256 verification passed (or was skipped when not required).</param>
+/// <param name="Diagnostics">Structured diagnostics produced during verification.</param>
+/// <param name="RiskReport">Permission and isolation risk report computed from the manifest.</param>
+/// <param name="ParsedMinApiVersion">Parsed minimum API version, when valid.</param>
+/// <param name="ParsedMaxApiVersion">Parsed optional maximum API version, when present and valid.</param>
 public sealed record ExtensionPackageVerificationResult(
     bool IsValid,
     bool IsApiCompatible,
@@ -254,6 +360,7 @@ public sealed record ExtensionPackageVerificationResult(
 /// </summary>
 public static class ExtensionPackageVerifier
 {
+    /// <summary>Computes the lowercase 64-character hexadecimal SHA-256 digest of <paramref name="data"/>.</summary>
     public static string ComputeBytesSha256Hex(ReadOnlySpan<byte> data)
     {
         Span<byte> hash = stackalloc byte[32];
@@ -261,6 +368,7 @@ public static class ExtensionPackageVerifier
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
+    /// <summary>Computes the lowercase 64-character hexadecimal SHA-256 digest of <paramref name="stream"/>.</summary>
     public static string ComputeStreamSha256Hex(Stream stream)
     {
         ArgumentNullException.ThrowIfNull(stream);
@@ -268,6 +376,7 @@ public static class ExtensionPackageVerifier
         return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
+    /// <summary>Computes the lowercase 64-character hexadecimal SHA-256 digest of the file at <paramref name="filePath"/>.</summary>
     public static string ComputeFileSha256Hex(string filePath)
     {
         if (string.IsNullOrWhiteSpace(filePath))
