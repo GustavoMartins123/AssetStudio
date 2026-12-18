@@ -563,12 +563,35 @@ public sealed class Scene3DWalkController
     public bool IsPhysicsActive => !IsGrounded
         || IsOnTooSteepSlope
         || _needsPhysicsSettle
+        || HasMoveIntent
+        || IsSprinting
+        || JustJumped
+        || JustLanded
         || Velocity.LengthSquared() > 1e-4f
         || _steepSlideVelXZ.LengthSquared() > 1e-4f
         || MathF.Abs(_smoothedStepOffsetY) > 1e-3f
+        || MathF.Abs(_smoothedTurnRateRadPerSec) > 1e-3f
         || _jumpBufferTimer > 0f
         || (IsThirdPerson && _cameraPivotYInitialized && MathF.Abs(ComputeRawThirdPersonPivotY() - _smoothedCameraPivotY) > 1e-3f)
         || (IsThirdPerson && _springArmInitialized && MathF.Abs(_lastTargetSpringArmDistance - _currentSpringArmDistance) > 1e-3f);
+
+    /// <summary>
+    /// Clears transient movement intent, sprint/jump flags, residual turn rate, and sub-threshold velocity
+    /// when input is released and physics is at rest so the animator immediately receives a clean Idle snapshot.
+    /// </summary>
+    public void ClearIdleMotionInput()
+    {
+        HasMoveIntent = false;
+        IsSprinting = false;
+        JustJumped = false;
+        JustLanded = false;
+        _desiredHorizVelXZ = Vector3.Zero;
+        _smoothedTurnRateRadPerSec = 0f;
+        if (IsGrounded && !IsOnTooSteepSlope && Velocity.LengthSquared() <= 1e-4f)
+        {
+            Velocity = Vector3.Zero;
+        }
+    }
 
     /// <summary>
     /// Forces the controller to re-verify live walkable ground support on the next tick
@@ -1224,7 +1247,8 @@ public sealed class Scene3DWalkController
         {
             achievedHoriz = Vector3.Zero;
         }
-        Velocity = new Vector3(achievedHoriz.X, Velocity.Y, achievedHoriz.Z);
+        float finalVy = (IsGrounded && !IsOnTooSteepSlope && MathF.Abs(Velocity.Y) < 1e-3f) ? 0f : Velocity.Y;
+        Velocity = new Vector3(achievedHoriz.X, finalVy, achievedHoriz.Z);
         _needsPhysicsSettle = false;
 
         UpdateGroundHeightProbe(index, filter);

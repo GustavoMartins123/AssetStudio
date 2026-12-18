@@ -104,8 +104,17 @@ public sealed class Scene3DWalkCharacterAnimator
     public const float CalibratedWalkSpeed = 4.50f;
     public const float CalibratedRunSpeed = 9.00f;
 
-    private const float WalkEnterSpeedThreshold = 0.20f;
-    private const float WalkExitSpeedThreshold = 0.12f;
+    private const float WalkIntentEnterSpeedThreshold = 0.06f;
+    private const float WallBlockedSpeedThreshold = 0.05f;
+    private const float WallBlockedGraceSeconds = 0.08f;
+    private const float WalkStopBridgeMinSpeed = 0.65f;
+    private const float RunStopBridgeMinSpeed = 1.80f;
+
+    private const float WalkToIdleBridgeRate = 1.60f;
+    private const float RunToIdleBridgeRate = 1.45f;
+    private const float IdleToWalkBridgeRate = 1.45f;
+    private const float IdleToRunBridgeRate = 1.40f;
+    private const float WalkRunSwitchBridgeRate = 1.55f;
 
     // Jump clip (1.3333s) phase markers: takeoff -> apex/airborne hold -> landing compression
     private const float JumpAirborneHoldStart = 0.48f;
@@ -144,6 +153,9 @@ public sealed class Scene3DWalkCharacterAnimator
     private readonly Vector3[] _prevPos;
     private readonly Quaternion[] _prevRot;
     private readonly Vector3[] _prevScale;
+    private readonly Vector3[] _lastPosePos;
+    private readonly Quaternion[] _lastPoseRot;
+    private readonly Vector3[] _lastPoseScale;
     private readonly Matrix4x4[] _localMats;
     private readonly Matrix4x4[] _worldMats;
     private readonly Matrix4x4[] _skinMats;
@@ -156,11 +168,12 @@ public sealed class Scene3DWalkCharacterAnimator
     private bool _activeIsBridge;
     private WalkLocomotionState _activeTargetState = WalkLocomotionState.Idle;
     private WalkLocomotionState _currentState = WalkLocomotionState.Idle;
+    private float _blockedMoveTimer;
 
-    // Crossfade source snapshot
-    private WalkCharacterAnimationClip? _blendFromClip;
-    private float _blendFromTime;
-    private bool _blendFromLoop = true;
+    // Pop-free crossfade pose snapshot state
+    private bool _hasPoseSnapshot;
+    private bool _isBlending;
+    private bool _blendFromJump;
     private float _blendElapsed;
     private float _blendDuration;
 
@@ -180,6 +193,7 @@ public sealed class Scene3DWalkCharacterAnimator
     public string ActiveClipName => _activeClip?.Name ?? "Bind";
     public float ActiveClipTime => _activeTime;
     public bool IsPlayingBridge => _activeIsBridge;
+    public bool IsCrossfading => _isBlending;
     public WalkFootIkTelemetry LastIkTelemetry => _lastIkTelemetry;
     public float CurrentTurnLeanRadians => _smoothedTurnLeanRadians;
     public bool EnableFootIk { get; set; } = true;
@@ -199,6 +213,9 @@ public sealed class Scene3DWalkCharacterAnimator
         _prevPos = new Vector3[_jointCount];
         _prevRot = new Quaternion[_jointCount];
         _prevScale = new Vector3[_jointCount];
+        _lastPosePos = new Vector3[_jointCount];
+        _lastPoseRot = new Quaternion[_jointCount];
+        _lastPoseScale = new Vector3[_jointCount];
         _localMats = new Matrix4x4[_jointCount];
         _worldMats = new Matrix4x4[_jointCount];
         _skinMats = new Matrix4x4[_jointCount];
@@ -241,7 +258,10 @@ public sealed class Scene3DWalkCharacterAnimator
         _activeTime = 0f;
         _activeLoop = true;
         _activeIsBridge = false;
-        _blendFromClip = null;
+        _blockedMoveTimer = 0f;
+        _hasPoseSnapshot = false;
+        _isBlending = false;
+        _blendFromJump = false;
         _blendElapsed = 0f;
         _blendDuration = 0f;
         _groundedIkBlend = 1f;
@@ -253,7 +273,17 @@ public sealed class Scene3DWalkCharacterAnimator
         _lastIkTelemetry = default;
         _smoothedTurnLeanRadians = 0f;
 
-        EvaluateBindPose();
+        if (_clipIdle != null)
+        {
+            SampleLocalTrs(_clipIdle, 0f, loop: true, _curPos, _curRot, _curScale);
+            SnapshotCurrentPoseToLast();
+            BuildHierarchyFromLocalTrs();
+            ComputeSkinMatricesAndUniforms();
+        }
+        else
+        {
+            EvaluateBindPose();
+        }
     }
 
     /// <summary>
@@ -271,6 +301,7 @@ public sealed class Scene3DWalkCharacterAnimator
             _curScale[j] = restS[j];
         }
 
+        SnapshotCurrentPoseToLast();
         BuildHierarchyFromLocalTrs();
         ComputeSkinMatricesAndUniforms();
     }
@@ -292,29 +323,29 @@ public sealed class Scene3DWalkCharacterAnimator
 
         float dt = float.IsFinite(dtSeconds) ? Math.Clamp(dtSeconds, 0f, 0.05f) : 0f;
 
-        // 1. Determine desired locomotion state with hysteresis
-        WalkLocomotionState desired = ResolveDesiredLocomotionState(in motion);
+        // 1. Determine desired locomotion state (intent-driven for crisp starts and immediate stops)
+        WalkLocomotionState desired = ResolveDesiredLocomotionState(dt, in motion);
 
-        // 2. Drive state transitions (preferring matched artist bridges, instant crossfade on jump/interrupts)
+        // 2. Drive state transitions (matched bridges without chaining, instant interrupts on resume/jump)
         UpdateStateMachineTransitions(desired, in motion);
 
-        // 3. Advance active clip playback time (stride-matched for Walk/Run, airborne hold for Jump)
+        // 3. Advance active clip playback time (stride-matched for Walk/Run, snappy bridges, airborne hold for Jump)
         AdvanceClipPlayback(dt, in motion);
 
-        // 4. Sample active pose (+ optional SLERP crossfade from previous clip)
+        // 4. Sample active pose (+ pop-free SLERP crossfade from snapped previous pose)
         SampleLocalTrs(_activeClip, _activeTime, _activeLoop, _curPos, _curRot, _curScale);
-        if (_blendFromClip != null && _blendDuration > 1e-4f)
+        if (_isBlending && _blendDuration > 1e-4f)
         {
             _blendElapsed += dt;
             if (_blendElapsed >= _blendDuration)
             {
-                _blendFromClip = null;
+                _isBlending = false;
+                _blendFromJump = false;
                 _blendDuration = 0f;
             }
             else
             {
                 float alpha = SmoothStep01(_blendElapsed / _blendDuration);
-                SampleLocalTrs(_blendFromClip, _blendFromTime, _blendFromLoop, _prevPos, _prevRot, _prevScale);
                 for (int j = 0; j < _jointCount; j++)
                 {
                     _curPos[j] = Vector3.Lerp(_prevPos[j], _curPos[j], alpha);
@@ -324,13 +355,15 @@ public sealed class Scene3DWalkCharacterAnimator
             }
         }
 
+        SnapshotCurrentPoseToLast();
+
         // 5. Jump vertical root compensation:
         // Jump clip contains baked Root.Y upward arc up to +0.35m; physics already drives the real ballistic jump height.
         // Strip positive upward lift while preserving negative crouch anticipation & landing knee compression!
         int rootIdx = _asset.HumanoidRig.RootJoint;
         if (rootIdx >= 0 && rootIdx < _jointCount)
         {
-            if (_currentState == WalkLocomotionState.Jump || _activeClip == _clipJump || _blendFromClip == _clipJump)
+            if (_currentState == WalkLocomotionState.Jump || _activeClip == _clipJump || (_isBlending && _blendFromJump))
             {
                 if (_curPos[rootIdx].Y > 0f)
                 {
@@ -394,56 +427,63 @@ public sealed class Scene3DWalkCharacterAnimator
         }
     }
 
-    private WalkLocomotionState ResolveDesiredLocomotionState(in WalkCharacterMotionInput motion)
+    private WalkLocomotionState ResolveDesiredLocomotionState(float dt, in WalkCharacterMotionInput motion)
     {
         if (motion.JustJumped || (!motion.IsGrounded && (motion.VerticalSpeed > 0.35f || motion.VerticalSpeed < -1.25f || _currentState == WalkLocomotionState.Jump)))
         {
+            _blockedMoveTimer = 0f;
             return WalkLocomotionState.Jump;
         }
 
         if (_currentState == WalkLocomotionState.Jump && _clipJump != null && _activeClip == _clipJump)
         {
-            // Allow landing absorption to complete briefly unless player is actively running away
             if (!motion.IsGrounded)
             {
+                _blockedMoveTimer = 0f;
                 return WalkLocomotionState.Jump;
             }
+            // Allow brisk landing compression to finish when stationary, but exit immediately when pressing movement keys.
             if (!motion.HasMoveIntent && _activeTime < _clipJump.DurationSeconds - 0.04f)
             {
+                _blockedMoveTimer = 0f;
                 return WalkLocomotionState.Jump;
             }
+        }
+
+        // Intent-driven stop: the instant movement input is released on ground, begin transitioning straight to Idle
+        // (overlapping physical deceleration with the stop animation instead of waiting for velocity to hit zero).
+        if (!motion.HasMoveIntent)
+        {
+            _blockedMoveTimer = 0f;
+            return WalkLocomotionState.Idle;
         }
 
         float speed = motion.HorizontalSpeed;
-        bool isMoving = speed >= WalkEnterSpeedThreshold || (motion.HasMoveIntent && speed >= 0.08f);
-
-        // Classic 3rd-person locomotion controls:
-        // - Idle: no movement input and horizontally at rest
-        // - Walk: default WASD locomotion (never auto-upgrades to Run without Shift)
-        // - Run: explicit Shift sprint while moving (uses Idle_to_Run / Walk_to_Run / Run_to_Walk / Run_to_Idle bridges)
-        switch (_currentState)
+        if (_currentState is WalkLocomotionState.Walk or WalkLocomotionState.Run)
         {
-            case WalkLocomotionState.Run:
-                if (speed < WalkExitSpeedThreshold && !motion.HasMoveIntent)
+            if (speed < WallBlockedSpeedThreshold)
+            {
+                _blockedMoveTimer += dt;
+                if (_blockedMoveTimer >= WallBlockedGraceSeconds)
+                {
                     return WalkLocomotionState.Idle;
-                if (!motion.IsSprinting)
-                    return WalkLocomotionState.Walk;
-                return WalkLocomotionState.Run;
+                }
+            }
+            else
+            {
+                _blockedMoveTimer = 0f;
+            }
 
-            case WalkLocomotionState.Walk:
-                if (speed < WalkExitSpeedThreshold && !motion.HasMoveIntent)
-                    return WalkLocomotionState.Idle;
-                if (motion.IsSprinting && motion.HasMoveIntent)
-                    return WalkLocomotionState.Run;
-                return WalkLocomotionState.Walk;
-
-            default:
-                if (motion.IsSprinting && motion.HasMoveIntent && isMoving)
-                    return WalkLocomotionState.Run;
-                if (isMoving)
-                    return WalkLocomotionState.Walk;
-                return WalkLocomotionState.Idle;
+            return motion.IsSprinting ? WalkLocomotionState.Run : WalkLocomotionState.Walk;
         }
+
+        _blockedMoveTimer = 0f;
+        if (speed >= WalkIntentEnterSpeedThreshold)
+        {
+            return motion.IsSprinting ? WalkLocomotionState.Run : WalkLocomotionState.Walk;
+        }
+
+        return WalkLocomotionState.Idle;
     }
 
     private void UpdateStateMachineTransitions(WalkLocomotionState desired, in WalkCharacterMotionInput motion)
@@ -453,9 +493,9 @@ public sealed class Scene3DWalkCharacterAnimator
         {
             if (_clipJump != null)
             {
+                bool wasMoving = _currentState is WalkLocomotionState.Walk or WalkLocomotionState.Run;
                 StartClip(_clipJump, loop: false, isBridge: false, targetState: WalkLocomotionState.Jump, crossfadeSeconds: 0.08f);
-                // Jump clip starts with Idle->crouch; when jumping mid-stride jump slightly forward to takeoff crouch (0.14s) for snappy response
-                if (_currentState is WalkLocomotionState.Walk or WalkLocomotionState.Run)
+                if (wasMoving)
                 {
                     _activeTime = 0.14f;
                 }
@@ -468,17 +508,24 @@ public sealed class Scene3DWalkCharacterAnimator
         if (_currentState == WalkLocomotionState.Jump && desired != WalkLocomotionState.Jump)
         {
             _currentState = desired;
-            var bridge = desired == WalkLocomotionState.Run
-                ? _clipIdleToRun
-                : (desired == WalkLocomotionState.Walk ? _clipIdleToWalk : null);
             var targetClip = ResolveLoopClip(desired);
+            if (desired == WalkLocomotionState.Idle)
+            {
+                if (targetClip != null)
+                {
+                    StartClip(targetClip, loop: true, isBridge: false, targetState: WalkLocomotionState.Idle, crossfadeSeconds: 0.10f);
+                }
+                return;
+            }
+
+            var bridge = desired == WalkLocomotionState.Run ? _clipIdleToRun : _clipIdleToWalk;
             if (bridge != null && motion.HorizontalSpeed < 1.2f)
             {
-                StartClip(bridge, loop: false, isBridge: true, targetState: desired, crossfadeSeconds: 0.12f);
+                StartClip(bridge, loop: false, isBridge: true, targetState: desired, crossfadeSeconds: 0.10f);
             }
             else if (targetClip != null)
             {
-                StartClip(targetClip, loop: true, isBridge: false, targetState: desired, crossfadeSeconds: 0.12f);
+                StartClip(targetClip, loop: true, isBridge: false, targetState: desired, crossfadeSeconds: 0.10f);
             }
             return;
         }
@@ -488,20 +535,74 @@ public sealed class Scene3DWalkCharacterAnimator
             return;
         }
 
-        // Locomotion ground transitions (Idle <-> Walk <-> Run)
-        var matchedBridge = ResolveBridgeClip(_currentState, desired);
-        _currentState = desired;
-        if (matchedBridge != null && !_activeIsBridge)
+        // Interrupting an active bridge: never chain two bridges back-to-back.
+        // Interrupting Walk_to_Idle / Run_to_Idle on movement resume crossfades briskly (0.09s) into Walk/Run.
+        if (_activeIsBridge)
         {
-            // Short crossfade into the exact artist-authored bridge clip (zero foot penetration!)
-            StartClip(matchedBridge, loop: false, isBridge: true, targetState: desired, crossfadeSeconds: 0.09f);
+            bool interruptingStopBridge = _activeTargetState == WalkLocomotionState.Idle
+                && desired is WalkLocomotionState.Walk or WalkLocomotionState.Run;
+            _currentState = desired;
+            var loopClip = ResolveLoopClip(desired);
+            if (loopClip != null)
+            {
+                float fade = interruptingStopBridge ? 0.09f : (desired == WalkLocomotionState.Idle ? 0.12f : 0.10f);
+                StartClip(loopClip, loop: true, isBridge: false, targetState: desired, crossfadeSeconds: fade);
+            }
+            return;
+        }
+
+        // Direct ground-to-ground locomotion transitions (Idle <-> Walk <-> Run)
+        WalkLocomotionState previousState = _currentState;
+        _currentState = desired;
+
+        if (desired == WalkLocomotionState.Idle)
+        {
+            if (previousState == WalkLocomotionState.Run)
+            {
+                // Go straight Run -> Run_to_Idle -> Idle (never Run -> Run_to_Walk -> Walk_to_Idle),
+                // or crisp 0.14s crossfade into Idle when already decelerated slowly.
+                if (_clipRunToIdle != null && motion.HorizontalSpeed >= RunStopBridgeMinSpeed)
+                {
+                    StartClip(_clipRunToIdle, loop: false, isBridge: true, targetState: WalkLocomotionState.Idle, crossfadeSeconds: 0.07f);
+                }
+                else if (_clipIdle != null)
+                {
+                    StartClip(_clipIdle, loop: true, isBridge: false, targetState: WalkLocomotionState.Idle, crossfadeSeconds: 0.14f);
+                }
+                return;
+            }
+
+            if (previousState == WalkLocomotionState.Walk)
+            {
+                if (_clipWalkToIdle != null && motion.HorizontalSpeed >= WalkStopBridgeMinSpeed)
+                {
+                    StartClip(_clipWalkToIdle, loop: false, isBridge: true, targetState: WalkLocomotionState.Idle, crossfadeSeconds: 0.07f);
+                }
+                else if (_clipIdle != null)
+                {
+                    StartClip(_clipIdle, loop: true, isBridge: false, targetState: WalkLocomotionState.Idle, crossfadeSeconds: 0.12f);
+                }
+                return;
+            }
+
+            if (_clipIdle != null)
+            {
+                StartClip(_clipIdle, loop: true, isBridge: false, targetState: WalkLocomotionState.Idle, crossfadeSeconds: 0.12f);
+            }
+            return;
+        }
+
+        var matchedBridge = ResolveBridgeClip(previousState, desired);
+        if (matchedBridge != null)
+        {
+            StartClip(matchedBridge, loop: false, isBridge: true, targetState: desired, crossfadeSeconds: 0.08f);
         }
         else
         {
             var loopClip = ResolveLoopClip(desired);
             if (loopClip != null)
             {
-                StartClip(loopClip, loop: true, isBridge: false, targetState: desired, crossfadeSeconds: 0.12f);
+                StartClip(loopClip, loop: true, isBridge: false, targetState: desired, crossfadeSeconds: 0.10f);
             }
         }
     }
@@ -531,13 +632,12 @@ public sealed class Scene3DWalkCharacterAnimator
         }
         else if (_activeIsBridge)
         {
-            rate = 1.05f;
+            rate = ResolveBridgePlaybackRate(_activeClip);
         }
         else if (_activeClip == _clipJump)
         {
             if (!motion.IsGrounded)
             {
-                // In mid-air: move swiftly through takeoff, then gently slow across the airborne apex band
                 if (_activeTime < JumpAirborneHoldStart)
                 {
                     rate = 1.25f;
@@ -553,12 +653,11 @@ public sealed class Scene3DWalkCharacterAnimator
             }
             else
             {
-                // Just landed: jump to landing compression if still in early air phase and finish cleanly
                 if (motion.JustLanded && _activeTime < JumpLandingStart)
                 {
                     _activeTime = JumpLandingStart;
                 }
-                rate = 1.25f;
+                rate = 1.65f;
             }
         }
 
@@ -573,7 +672,7 @@ public sealed class Scene3DWalkCharacterAnimator
         {
             if (_activeIsBridge)
             {
-                // Seamless handoff from matched bridge end -> target loop start (0.0 boundary matrix error!)
+                // Seamless handoff from matched bridge end -> target loop start (0.04 deg boundary continuity)
                 var targetLoop = ResolveLoopClip(_activeTargetState);
                 if (targetLoop != null)
                 {
@@ -582,7 +681,8 @@ public sealed class Scene3DWalkCharacterAnimator
                     _activeLoop = true;
                     _activeIsBridge = false;
                     _activeTime = targetLoop.DurationSeconds > 1e-4f ? overflow % targetLoop.DurationSeconds : 0f;
-                    _blendFromClip = null;
+                    _isBlending = false;
+                    _blendFromJump = false;
                     _blendDuration = 0f;
                 }
                 else
@@ -606,6 +706,16 @@ public sealed class Scene3DWalkCharacterAnimator
         }
     }
 
+    private float ResolveBridgePlaybackRate(WalkCharacterAnimationClip clip)
+    {
+        if (clip == _clipWalkToIdle) return WalkToIdleBridgeRate;
+        if (clip == _clipRunToIdle) return RunToIdleBridgeRate;
+        if (clip == _clipIdleToWalk) return IdleToWalkBridgeRate;
+        if (clip == _clipIdleToRun) return IdleToRunBridgeRate;
+        if (clip == _clipWalkToRun || clip == _clipRunToWalk) return WalkRunSwitchBridgeRate;
+        return 1.25f;
+    }
+
     private void StartClip(
         WalkCharacterAnimationClip clip,
         bool loop,
@@ -615,15 +725,25 @@ public sealed class Scene3DWalkCharacterAnimator
     {
         if (_activeClip != null && crossfadeSeconds > 1e-4f)
         {
-            _blendFromClip = _activeClip;
-            _blendFromTime = _activeTime;
-            _blendFromLoop = _activeLoop;
+            if (!_hasPoseSnapshot)
+            {
+                SampleLocalTrs(_activeClip, _activeTime, _activeLoop, _lastPosePos, _lastPoseRot, _lastPoseScale);
+                _hasPoseSnapshot = true;
+            }
+
+            Array.Copy(_lastPosePos, _prevPos, _jointCount);
+            Array.Copy(_lastPoseRot, _prevRot, _jointCount);
+            Array.Copy(_lastPoseScale, _prevScale, _jointCount);
+            _isBlending = true;
+            _blendFromJump = _activeClip == _clipJump;
             _blendElapsed = 0f;
             _blendDuration = crossfadeSeconds;
         }
         else
         {
-            _blendFromClip = null;
+            _isBlending = false;
+            _blendFromJump = false;
+            _blendElapsed = 0f;
             _blendDuration = 0f;
         }
 
@@ -632,6 +752,15 @@ public sealed class Scene3DWalkCharacterAnimator
         _activeLoop = loop;
         _activeIsBridge = isBridge;
         _activeTargetState = targetState;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SnapshotCurrentPoseToLast()
+    {
+        Array.Copy(_curPos, _lastPosePos, _jointCount);
+        Array.Copy(_curRot, _lastPoseRot, _jointCount);
+        Array.Copy(_curScale, _lastPoseScale, _jointCount);
+        _hasPoseSnapshot = true;
     }
 
     private WalkCharacterAnimationClip? ResolveLoopClip(WalkLocomotionState state) => state switch

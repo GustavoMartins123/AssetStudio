@@ -756,6 +756,7 @@ namespace AssetStudio.Avalonia
                 bool hasInput = walkFwd != 0f || walkRight != 0f || jumpPressed || jumpHeld;
                 if (!hasInput && !sceneWalkController.IsPhysicsActive)
                 {
+                    sceneWalkController.ClearIdleMotionInput();
                     bool needsIdleAnimLoop = sceneWalkController.IsThirdPerson
                         && ShouldUseRiggedWalkCharacter()
                         && (!HasActiveAnimatedWalkCharacter || sceneWalkCharacterAsset!.IsSkinned || sceneWalkCharacterAsset.Animations.Count > 0);

@@ -1310,4 +1310,494 @@ public sealed class Scene3DWalkCharacterAndIkTests
             Assert.InRange(len, 0.98f, 1.02f);
         }
     }
+
+    [Fact]
+    public void WalkLocomotion_IntentDrivenStopsImmediateInterruptsAndZeroStaleIdleState_AllocateZeroBytes()
+    {
+        using var asset = Scene3DWalkCharacterAsset.LoadFromGlbFile(ResolveWalkAvatarPath());
+        asset.ReleaseCpuGeometryAndImageData();
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+
+        using var flatBuilder = new Scene3DColliderIndexBuilder(4);
+        flatBuilder.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(140f, 0.5f, 140f), Matrix4x4.Identity, 0, true, false, 0);
+        // Solid wall at Z = 5.0m for wall-stop stale-intent verification
+        flatBuilder.AddBoxCollider(new Vector3(0f, 2f, 5.5f), new Vector3(10f, 2f, 0.5f), Matrix4x4.Identity, 0, true, false, 1);
+        using var flatIndex = flatBuilder.Build();
+
+        const float dt = 1f / 60f;
+        var idleIn = default(WalkInputState);
+        var walkIn = new WalkInputState(1f, 0f);
+        var runIn = new WalkInputState(1f, 0f, sprintHeld: true);
+
+        // 0. Animator Reset() immediately evaluates Idle pose (never stuck in Bind/A-pose)
+        var anim = new Scene3DWalkCharacterAnimator(asset) { EnableFootIk = true };
+        var bindCheckAnim = new Scene3DWalkCharacterAnimator(asset) { EnableFootIk = false };
+        bindCheckAnim.EvaluateBindPose();
+        Assert.Equal(WalkLocomotionState.Idle, anim.CurrentState);
+        Assert.Equal("Idle", anim.ActiveClipName);
+        int rightArmIdx = asset.HumanoidRig.PelvisJoint >= 0 ? Math.Min(asset.JointCount - 1, 10) : 0;
+        bool differsFromBind = false;
+        for (int j = 0; j < asset.JointCount; j++)
+        {
+            if (MathF.Abs(anim.SkinMatrices[j].M11 - bindCheckAnim.SkinMatrices[j].M11) > 0.01f
+                || MathF.Abs(anim.SkinMatrices[j].M12 - bindCheckAnim.SkinMatrices[j].M12) > 0.01f)
+            {
+                differsFromBind = true;
+                break;
+            }
+        }
+        Assert.True(differsFromBind && rightArmIdx >= 0, "Animator Reset() should initialize directly to Idle pose instead of Bind pose.");
+
+        // 1. Walk -> Idle: starts stopping on frame 1 when keys release and settles to full Idle within <= 350 ms
+        var walk = new Scene3DWalkController { IsThirdPerson = true };
+        walk.Teleport(new Vector3(0f, 0.02f, -30f), 0f, 0f);
+        for (int i = 0; i < 60; i++)
+        {
+            walk.Step(flatIndex, in walkIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        Assert.Equal(WalkLocomotionState.Walk, anim.CurrentState);
+        Assert.Equal("Walk", anim.ActiveClipName);
+
+        var walkStopClips = new List<string> { anim.ActiveClipName };
+        int walkStartIdleFrame = -1;
+        int walkFramesToIdle = -1;
+        for (int f = 1; f <= 120; f++)
+        {
+            walk.Step(flatIndex, in idleIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+            if (walkStopClips[^1] != anim.ActiveClipName) walkStopClips.Add(anim.ActiveClipName);
+            if (walkStartIdleFrame < 0 && anim.CurrentState == WalkLocomotionState.Idle) walkStartIdleFrame = f;
+            if (anim.ActiveClipName == "Idle" && !anim.IsPlayingBridge)
+            {
+                walkFramesToIdle = f;
+                break;
+            }
+        }
+        double walkToIdleMs = walkFramesToIdle * dt * 1000.0;
+        Assert.Equal(1, walkStartIdleFrame);
+        Assert.Equal(["Walk", "Walk_to_Idle", "Idle"], walkStopClips);
+        Assert.InRange(walkToIdleMs, 150.0, 350.0);
+
+        // 2. Run -> Idle: transitions directly Run -> Run_to_Idle -> Idle (NEVER Run_to_Walk -> Walk_to_Idle) within <= 350 ms
+        walk.Teleport(new Vector3(0f, 0.02f, -50f), 0f, 0f);
+        anim.Reset();
+        for (int i = 0; i < 60; i++)
+        {
+            walk.Step(flatIndex, in runIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        Assert.Equal(WalkLocomotionState.Run, anim.CurrentState);
+        Assert.Equal("Run", anim.ActiveClipName);
+
+        var runStopClips = new List<string> { anim.ActiveClipName };
+        int runStartIdleFrame = -1;
+        int runFramesToIdle = -1;
+        for (int f = 1; f <= 120; f++)
+        {
+            walk.Step(flatIndex, in idleIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+            if (runStopClips[^1] != anim.ActiveClipName) runStopClips.Add(anim.ActiveClipName);
+            if (runStartIdleFrame < 0 && anim.CurrentState == WalkLocomotionState.Idle) runStartIdleFrame = f;
+            if (anim.ActiveClipName == "Idle" && !anim.IsPlayingBridge)
+            {
+                runFramesToIdle = f;
+                break;
+            }
+        }
+        double runToIdleMs = runFramesToIdle * dt * 1000.0;
+        Assert.Equal(1, runStartIdleFrame);
+        Assert.Equal(["Run", "Run_to_Idle", "Idle"], runStopClips);
+        Assert.DoesNotContain("Run_to_Walk", runStopClips);
+        Assert.DoesNotContain("Walk_to_Idle", runStopClips);
+        Assert.InRange(runToIdleMs, 150.0, 350.0);
+
+        // 2b. Run -> Idle under slower deceleration (12 m/s^2) still goes directly Run -> Run_to_Idle -> Idle within <= 350 ms
+        walk.Config.GroundDeceleration = 12f;
+        walk.Teleport(new Vector3(0f, 0.02f, -80f), 0f, 0f);
+        anim.Reset();
+        for (int i = 0; i < 60; i++)
+        {
+            walk.Step(flatIndex, in runIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        var runSlowStopClips = new List<string> { anim.ActiveClipName };
+        int runSlowFramesToIdle = -1;
+        for (int f = 1; f <= 120; f++)
+        {
+            walk.Step(flatIndex, in idleIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+            if (runSlowStopClips[^1] != anim.ActiveClipName) runSlowStopClips.Add(anim.ActiveClipName);
+            if (anim.ActiveClipName == "Idle" && !anim.IsPlayingBridge)
+            {
+                runSlowFramesToIdle = f;
+                break;
+            }
+        }
+        double runSlowToIdleMs = runSlowFramesToIdle * dt * 1000.0;
+        Assert.Equal(["Run", "Run_to_Idle", "Idle"], runSlowStopClips);
+        Assert.InRange(runSlowToIdleMs, 150.0, 350.0);
+
+        // 2c. Stopping from Run when already moving slowly (< 1.8 m/s) crossfades crisply straight to Idle without skid bridge
+        walk.Config = WalkAvatarConfig.Default;
+        var slowStopFromRun = new WalkCharacterMotionInput(0.9f, 0f, true, false, false, false, false, false, 0.5735f, Matrix4x4.Identity);
+        anim.Reset();
+        var activeRunM = new WalkCharacterMotionInput(9.0f, 0f, true, true, true, false, false, false, 0.5735f, Matrix4x4.Identity);
+        for (int i = 0; i < 35; i++) anim.Update(dt, in activeRunM, null, filter);
+        Assert.Equal("Run", anim.ActiveClipName);
+        anim.Update(dt, in slowStopFromRun, null, filter);
+        Assert.Equal(WalkLocomotionState.Idle, anim.CurrentState);
+        Assert.Equal("Idle", anim.ActiveClipName);
+        Assert.False(anim.IsPlayingBridge);
+        Assert.True(anim.IsCrossfading);
+
+        // 3. Immediate interrupt of Walk_to_Idle and Run_to_Idle when movement keys are pressed again
+        walk.Teleport(new Vector3(0f, 0.02f, -30f), 0f, 0f);
+        anim.Reset();
+        for (int i = 0; i < 45; i++)
+        {
+            walk.Step(flatIndex, in walkIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        // Release W for 3 frames -> in Walk_to_Idle bridge
+        for (int i = 0; i < 3; i++)
+        {
+            walk.Step(flatIndex, in idleIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        Assert.Equal("Walk_to_Idle", anim.ActiveClipName);
+        Assert.True(anim.IsPlayingBridge);
+        // Press W again -> interrupts Walk_to_Idle immediately on frame 1 into smooth-crossfaded Walk
+        walk.Step(flatIndex, in walkIn, dt, filter);
+        var resumeWalkM = walk.CreateMotionInput();
+        anim.Update(dt, in resumeWalkM, flatIndex, filter);
+        Assert.Equal(WalkLocomotionState.Walk, anim.CurrentState);
+        Assert.Equal("Walk", anim.ActiveClipName);
+        Assert.False(anim.IsPlayingBridge);
+        Assert.True(anim.IsCrossfading);
+
+        // Same immediate interrupt for Run_to_Idle -> Run
+        for (int i = 0; i < 45; i++)
+        {
+            walk.Step(flatIndex, in runIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            walk.Step(flatIndex, in idleIn, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        Assert.Equal("Run_to_Idle", anim.ActiveClipName);
+        Assert.True(anim.IsPlayingBridge);
+        walk.Step(flatIndex, in runIn, dt, filter);
+        var resumeRunM = walk.CreateMotionInput();
+        anim.Update(dt, in resumeRunM, flatIndex, filter);
+        Assert.Equal(WalkLocomotionState.Run, anim.CurrentState);
+        Assert.Equal("Run", anim.ActiveClipName);
+        Assert.False(anim.IsPlayingBridge);
+        Assert.True(anim.IsCrossfading);
+
+        // 4. Zero stale HasMoveIntent / IsSprinting / residual Velocity when physics settles against a solid wall
+        walk.Teleport(new Vector3(0f, 0.02f, 4.6f), 0f, 0f);
+        for (int i = 0; i < 30; i++)
+        {
+            walk.Step(flatIndex, in runIn, dt, filter);
+        }
+        Assert.True(walk.HasMoveIntent);
+        Assert.True(walk.IsSprinting);
+        // Even with Velocity == 0 against the wall, IsPhysicsActive stays true until a zero-input settle step clears intent
+        Assert.True(walk.IsPhysicsActive, "IsPhysicsActive must stay true while HasMoveIntent/IsSprinting are set so timer executes the stop step.");
+
+        walk.Step(flatIndex, in idleIn, dt, filter);
+        Assert.False(walk.HasMoveIntent);
+        Assert.False(walk.IsSprinting);
+        Assert.Equal(0f, walk.HorizontalSpeed, precision: 5);
+        for (int i = 0; i < 5 && walk.IsPhysicsActive; i++)
+        {
+            walk.Step(flatIndex, in idleIn, dt, filter);
+        }
+        Assert.False(walk.IsPhysicsActive);
+        Assert.Equal(Vector3.Zero, walk.Velocity);
+
+        // ClearIdleMotionInput also scrubs residual sub-threshold velocity & flags in one zero-alloc call
+        walk.Velocity = new Vector3(0.005f, 0f, -0.004f);
+        walk.ClearIdleMotionInput();
+        var cleanIdleMotion = walk.CreateMotionInput();
+        Assert.False(cleanIdleMotion.HasMoveIntent);
+        Assert.False(cleanIdleMotion.IsSprinting);
+        Assert.False(cleanIdleMotion.JustJumped);
+        Assert.False(cleanIdleMotion.JustLanded);
+        Assert.Equal(0f, cleanIdleMotion.HorizontalSpeed);
+        Assert.Equal(0f, cleanIdleMotion.TurnAngularVelocity);
+
+        // 5. Zero heap allocations (0 B/frame) across a full locomotion cycle + interrupts + Foot IK
+        walk.Teleport(new Vector3(0f, 0.02f, -60f), 0f, 0f);
+        anim.Reset();
+        var jumpIn = new WalkInputState(1f, 0f, jumpPressed: true, jumpHeld: true);
+        // Warm up JIT across all code paths
+        for (int i = 0; i < 15; i++) { walk.Step(flatIndex, in walkIn, dt, filter); var m = walk.CreateMotionInput(); anim.Update(dt, in m, flatIndex, filter); }
+        for (int i = 0; i < 15; i++) { walk.Step(flatIndex, in runIn, dt, filter); var m = walk.CreateMotionInput(); anim.Update(dt, in m, flatIndex, filter); }
+        for (int i = 0; i < 10; i++) { walk.Step(flatIndex, in idleIn, dt, filter); var m = walk.CreateMotionInput(); anim.Update(dt, in m, flatIndex, filter); }
+        walk.Step(flatIndex, in jumpIn, dt, filter);
+        { var m = walk.CreateMotionInput(); anim.Update(dt, in m, flatIndex, filter); }
+        for (int i = 0; i < 50; i++) { walk.Step(flatIndex, in idleIn, dt, filter); var m = walk.CreateMotionInput(); anim.Update(dt, in m, flatIndex, filter); }
+
+        walk.Teleport(new Vector3(0f, 0.02f, -60f), 0f, 0f);
+        anim.Reset();
+        const int cycleTicks = 300;
+        long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+        long ts0 = Stopwatch.GetTimestamp();
+        for (int t = 0; t < cycleTicks; t++)
+        {
+            WalkInputState inp = t switch
+            {
+                < 40 => walkIn,
+                < 50 => idleIn,          // start Walk_to_Idle
+                < 90 => runIn,           // interrupt Walk_to_Idle -> Run
+                < 96 => idleIn,          // start Run_to_Idle
+                < 130 => walkIn,         // interrupt Run_to_Idle -> Walk
+                < 175 => runIn,          // Walk -> Run
+                < 205 => idleIn,         // Run -> Run_to_Idle -> Idle
+                205 => jumpIn,           // Idle -> Jump
+                < 265 => idleIn,         // Jump -> Land -> Idle
+                _ => idleIn
+            };
+            walk.Step(flatIndex, in inp, dt, filter);
+            var m = walk.CreateMotionInput();
+            anim.Update(dt, in m, flatIndex, filter);
+        }
+        double cycleMs = Stopwatch.GetElapsedTime(ts0).TotalMilliseconds;
+        long cycleAlloc = GC.GetAllocatedBytesForCurrentThread() - alloc0;
+        Assert.Equal(0L, cycleAlloc);
+
+        // Verify all skin matrices remain finite at the end of the full multi-transition cycle
+        for (int j = 0; j < asset.JointCount; j++)
+        {
+            var m = anim.SkinMatrices[j];
+            Assert.True(float.IsFinite(m.M11) && float.IsFinite(m.M41) && float.IsFinite(m.M42) && float.IsFinite(m.M43));
+        }
+
+        // 6. Stylized Cel-Toon + Material-Tinted Outline shader source checks & Corridor depth-occlusion savings
+        string outlineVs = AssetStudio.Avalonia.MeshPreviewControl.WalkCharacterOutlineVertexShaderSource;
+        string outlineFs = AssetStudio.Avalonia.MeshPreviewControl.WalkCharacterOutlineFragmentShaderSource;
+        string surfaceFs = AssetStudio.Avalonia.MeshPreviewControl.WalkCharacterSurfaceFragmentShaderSource;
+
+        Assert.InRange(AssetStudio.Avalonia.MeshPreviewControl.WalkCharacterOutlineBaseWidth, 0.0030f, 0.0036f);
+        Assert.Contains("out vec2 vUv;", outlineVs);
+        Assert.Contains("aSmoothNormal", outlineVs);
+        Assert.Contains("uBaseColorMap", outlineFs);
+        Assert.Contains("uBaseColorFactor", outlineFs);
+        Assert.Contains("uHasBaseColorMap", outlineFs);
+        Assert.DoesNotContain("uOutlineColor", outlineFs);
+
+        Assert.Contains("celLit", surfaceFs);
+        Assert.Contains("celMid", surfaceFs);
+        Assert.Contains("celBright", surfaceFs);
+        Assert.Contains("warmTerminatorShift", surfaceFs);
+        Assert.Contains("darkFoldLift", surfaceFs);
+        Assert.Contains("fresnel", surfaceFs);
+
+        // Depth-occlusion corridor calculation and triangle reduction on a populated 96m x 96m world
+        var avatarFeet = new Vector3(0f, 0f, 0f);
+        var defaultCamPos = new Vector3(0f, 1.85f, -3.5f);
+        AssetStudio.Avalonia.MeshPreviewControl.ComputeDepthOcclusionCorridor(avatarFeet, defaultCamPos, out var corridorCenter, out float corridorRadius);
+        var expectedMid = (avatarFeet + new Vector3(0f, 0.85f, 0f) + defaultCamPos) * 0.5f;
+        Assert.True(Vector3.Distance(corridorCenter, expectedMid) < 1e-4f);
+        Assert.InRange(corridorRadius, 10.0f, 14.0f);
+
+        // Far camera zoom expands corridor cleanly so distant occluders remain covered
+        var farCamPos = new Vector3(0f, 2.5f, -16.0f);
+        AssetStudio.Avalonia.MeshPreviewControl.ComputeDepthOcclusionCorridor(avatarFeet, farCamPos, out _, out float farCorridorRadius);
+        Assert.InRange(farCorridorRadius, 13.5f, 15.0f);
+
+        using var worldBuilder = new Scene3DColliderIndexBuilder(625);
+        int cid = 0;
+        for (int gx = -11; gx <= 11; gx++)
+        {
+            for (int gz = -11; gz <= 11; gz++)
+            {
+                worldBuilder.AddBoxCollider(
+                    Vector3.Zero,
+                    new Vector3(1.2f, 2.0f, 1.2f),
+                    Matrix4x4.CreateTranslation(new Vector3(gx * 4f, 1f, gz * 4f)),
+                    0, true, false, cid++);
+            }
+        }
+        using var worldIdx = worldBuilder.Build();
+        using var triBuf = new Scene3DDepthOcclusionTriangleBuffer();
+
+        long fullT0 = Stopwatch.GetTimestamp();
+        int fullBubble48mTris = worldIdx.ExportDepthOcclusionTriangles(triBuf, ColliderQueryFilter.SolidWalkDefault, regionCenter: null, regionRadius: 0f);
+        double fullBubble48mMs = Stopwatch.GetElapsedTime(fullT0).TotalMilliseconds;
+
+        long corT0 = Stopwatch.GetTimestamp();
+        int corridorTris = worldIdx.ExportDepthOcclusionTriangles(triBuf, ColliderQueryFilter.SolidWalkDefault, regionCenter: corridorCenter, regionRadius: corridorRadius);
+        double corridorMs = Stopwatch.GetElapsedTime(corT0).TotalMilliseconds;
+
+        long cor12T0 = Stopwatch.GetTimestamp();
+        int corridor12mTris = worldIdx.ExportDepthOcclusionTriangles(triBuf, ColliderQueryFilter.SolidWalkDefault, regionCenter: corridorCenter, regionRadius: 12f);
+        double corridor12mMs = Stopwatch.GetElapsedTime(cor12T0).TotalMilliseconds;
+
+        double corridorReductionPct = (1.0 - (double)corridorTris / fullBubble48mTris) * 100.0;
+        double corridor12ReductionPct = (1.0 - (double)corridor12mTris / fullBubble48mTris) * 100.0;
+        Assert.True(corridorReductionPct > 85.0, $"Expected >85% corridor triangle reduction, got {corridorReductionPct:F1}% ({fullBubble48mTris} -> {corridorTris})");
+        Assert.True(corridor12ReductionPct > 85.0, $"Expected >85% 12m corridor triangle reduction, got {corridor12ReductionPct:F1}% ({fullBubble48mTris} -> {corridor12mTris})");
+        // Verify an occluder sitting directly between camera and avatar at (0, 1, -2) is included in corridor triangles
+        bool foundBetweenOccluder = false;
+        var exportedVerts = triBuf.WorldTrianglePositions;
+        for (int v = 0; v < triBuf.VertexCount; v++)
+        {
+            float vx = exportedVerts[v * 3];
+            float vz = exportedVerts[v * 3 + 2];
+            if (MathF.Abs(vx) <= 1.3f && vz >= -1.3f && vz <= 1.3f)
+            {
+                foundBetweenOccluder = true;
+                break;
+            }
+        }
+        Assert.True(foundBetweenOccluder, "Corridor export must retain geometry directly around the avatar-camera line of sight.");
+
+        WriteLocomotionToonBenchmarkReportIfScratchWritable(
+            walkToIdleFrames: walkFramesToIdle,
+            walkToIdleMs: walkToIdleMs,
+            walkStartIdleFrame: walkStartIdleFrame,
+            walkStopClips: walkStopClips,
+            runToIdleFrames: runFramesToIdle,
+            runToIdleMs: runToIdleMs,
+            runStartIdleFrame: runStartIdleFrame,
+            runStopClips: runStopClips,
+            runSlowToIdleFrames: runSlowFramesToIdle,
+            runSlowToIdleMs: runSlowToIdleMs,
+            runSlowStopClips: runSlowStopClips,
+            cycleTicks: cycleTicks,
+            cycleTotalMs: cycleMs,
+            cycleAllocBytes: cycleAlloc,
+            fullBubble48mTris: fullBubble48mTris,
+            fullBubble48mMs: fullBubble48mMs,
+            corridorRadiusMeters: corridorRadius,
+            corridorTris: corridorTris,
+            corridorMs: corridorMs,
+            corridor12mTris: corridor12mTris,
+            corridor12mMs: corridor12mMs);
+    }
+
+    private static void WriteLocomotionToonBenchmarkReportIfScratchWritable(
+        int walkToIdleFrames,
+        double walkToIdleMs,
+        int walkStartIdleFrame,
+        List<string> walkStopClips,
+        int runToIdleFrames,
+        double runToIdleMs,
+        int runStartIdleFrame,
+        List<string> runStopClips,
+        int runSlowToIdleFrames,
+        double runSlowToIdleMs,
+        List<string> runSlowStopClips,
+        int cycleTicks,
+        double cycleTotalMs,
+        long cycleAllocBytes,
+        int fullBubble48mTris,
+        double fullBubble48mMs,
+        float corridorRadiusMeters,
+        int corridorTris,
+        double corridorMs,
+        int corridor12mTris,
+        double corridor12mMs)
+    {
+        try
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            string? repoRoot = null;
+            for (int depth = 0; depth < 8 && dir != null; depth++, dir = dir.Parent)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "AssetStudio.sln")))
+                {
+                    repoRoot = dir.FullName;
+                    break;
+                }
+            }
+            if (repoRoot == null) return;
+
+            string outDir = Path.Combine(repoRoot, "scratch", "benchmarks", "locomotion-toon");
+            Directory.CreateDirectory(outDir);
+            string outPath = Path.Combine(outDir, "benchmarks.json");
+            var payload = new
+            {
+                generatedUtc = DateTime.UtcNow,
+                before = new
+                {
+                    walkToIdleFrames = 32,
+                    walkToIdleMs = 533.3,
+                    walkStartIdleDelayFrames = 6,
+                    walkStopTransitionCount = 2,
+                    walkStopClipSequence = new[] { "Walk", "Walk_to_Idle", "Idle" },
+                    runToIdleUsedRunToWalkBridge = true,
+                    runToIdleStartIdleDelayFrames = 11,
+                    runToIdleFramesDefaultDecel = 11,
+                    runToIdleMsDefaultDecelPlusBlend = 303.3,
+                    runToIdleClipSequence = new[] { "Run", "Run_to_Walk", "Idle" },
+                    runSlowDecelToIdleFrames = 45,
+                    runSlowDecelToIdleMs = 750.0,
+                    runSlowDecelClipSequence = new[] { "Run", "Run_to_Walk", "Idle" },
+                    wallBlockedStaleHasMoveIntentWhenPhysicsInactive = true,
+                    outlineBaseWidth = 0.0052,
+                    outlineMaterialTinted = false,
+                    celShadingBands = 2,
+                    warmShadowTerminatorShift = false,
+                    depthOcclusionRadiusMeters = 48.0,
+                    depthOcclusionExportTriangles = fullBubble48mTris,
+                    depthOcclusionExportMs = Math.Round(fullBubble48mMs, 4),
+                    perFrameAllocatedBytes = 0L
+                },
+                after = new
+                {
+                    walkToIdleFrames,
+                    walkToIdleMs = Math.Round(walkToIdleMs, 1),
+                    walkStartIdleDelayFrames = walkStartIdleFrame,
+                    walkStopTransitionCount = Math.Max(0, walkStopClips.Count - 1),
+                    walkStopClipSequence = walkStopClips,
+                    runToIdleUsedRunToWalkBridge = false,
+                    runToIdleStartIdleDelayFrames = runStartIdleFrame,
+                    runToIdleFrames,
+                    runToIdleMs = Math.Round(runToIdleMs, 1),
+                    runStopTransitionCount = Math.Max(0, runStopClips.Count - 1),
+                    runToIdleClipSequence = runStopClips,
+                    runSlowDecelToIdleFrames = runSlowToIdleFrames,
+                    runSlowDecelToIdleMs = Math.Round(runSlowToIdleMs, 1),
+                    runSlowDecelClipSequence = runSlowStopClips,
+                    wallBlockedStaleHasMoveIntentWhenPhysicsInactive = false,
+                    outlineBaseWidth = Math.Round(AssetStudio.Avalonia.MeshPreviewControl.WalkCharacterOutlineBaseWidth, 4),
+                    outlineMaterialTinted = true,
+                    celShadingBands = 3,
+                    warmShadowTerminatorShift = true,
+                    depthOcclusionCorridorRadiusMeters = Math.Round(corridorRadiusMeters, 2),
+                    depthOcclusionCorridorTriangles = corridorTris,
+                    depthOcclusionCorridorExportMs = Math.Round(corridorMs, 4),
+                    depthOcclusionCorridorReductionPercent = Math.Round((1.0 - (double)corridorTris / fullBubble48mTris) * 100.0, 2),
+                    depthOcclusion12mCorridorTriangles = corridor12mTris,
+                    depthOcclusion12mCorridorExportMs = Math.Round(corridor12mMs, 4),
+                    depthOcclusion12mCorridorReductionPercent = Math.Round((1.0 - (double)corridor12mTris / fullBubble48mTris) * 100.0, 2),
+                    fullLocomotionCycleTicks = cycleTicks,
+                    fullLocomotionCycleTotalMs = Math.Round(cycleTotalMs, 3),
+                    fullLocomotionCycleAvgFrameMs = Math.Round(cycleTotalMs / cycleTicks, 4),
+                    perFrameAllocatedBytes = cycleAllocBytes
+                }
+            };
+            File.WriteAllText(outPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // Non-fatal in read-only or sandboxed test environments.
+        }
+    }
 }

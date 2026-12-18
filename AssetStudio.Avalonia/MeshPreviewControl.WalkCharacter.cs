@@ -46,6 +46,9 @@ void main()
     vUv = aUv;
 }";
 
+        internal const float WalkCharacterOutlineBaseWidth = 0.0033f;
+        internal const float WalkDepthOcclusionCorridorRebuildThresholdMeters = 6.0f;
+
         private const string vsSceneWalkCharacterOutlineSource = @"
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
@@ -59,6 +62,7 @@ uniform mat4 viewMatrix;
 uniform mat4 projMatrix;
 uniform vec3 uCameraPos;
 uniform float uOutlineWidth;
+out vec2 vUv;
 void main()
 {
     ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(127));
@@ -74,17 +78,35 @@ void main()
     float nLen = length(worldN);
     worldN = nLen > 1e-5 ? (worldN / nLen) : vec3(0.0, 1.0, 0.0);
     float camDist = length(uCameraPos - worldPos.xyz);
-    float adaptiveWidth = uOutlineWidth * clamp(camDist * 0.28, 0.65, 2.2);
+    float adaptiveWidth = uOutlineWidth * clamp(camDist * 0.26, 0.55, 1.85);
     worldPos.xyz += worldN * adaptiveWidth;
     gl_Position = projMatrix * viewMatrix * worldPos;
+    vUv = aUv;
 }";
 
         private const string fsSceneWalkCharacterOutlineSource = @"
-uniform vec3 uOutlineColor;
+in vec2 vUv;
+uniform vec4 uBaseColorFactor;
+uniform int uHasBaseColorMap;
+uniform sampler2D uBaseColorMap;
 layout(location = 0) out vec4 outputColor;
 void main()
 {
-    outputColor = vec4(uOutlineColor, 1.0);
+    vec3 baseColor = uBaseColorFactor.rgb;
+    if (uHasBaseColorMap != 0)
+    {
+        vec3 texSrgb = texture(uBaseColorMap, vUv).rgb;
+        baseColor *= pow(max(texSrgb, vec3(0.0)), vec3(2.2));
+    }
+
+    // Material-tinted dark ink contour: preserve hue with rich saturation and crisp ink depth.
+    float luma = dot(baseColor, vec3(0.2126, 0.7152, 0.0722));
+    vec3 saturated = max(mix(vec3(luma), baseColor, 1.35), vec3(0.0));
+    vec3 inkLinear = saturated * vec3(0.095, 0.095, 0.125) + vec3(0.002, 0.0025, 0.0045);
+    inkLinear = clamp(inkLinear, vec3(0.0025, 0.0030, 0.0055), vec3(0.075, 0.070, 0.095));
+
+    vec3 ink = pow(clamp(inkLinear, 0.0, 1.0), vec3(1.0 / 2.2));
+    outputColor = vec4(ink, 1.0);
 }";
 
         private const string vsSceneWalkDepthOnlySource = @"
@@ -251,42 +273,60 @@ void main()
     vec3 H = normalize(V + L);
 
     float halfLambert = dot(N, L) * 0.5 + 0.5;
+    float hemiUp = N.y * 0.5 + 0.5;
     float NdotV = max(dot(N, V), 0.0);
     float NdotH = max(dot(N, H), 0.0);
 
-    // Stylized 2-band cel-shaded diffuse ramp with soft anti-aliased terminator and cool shadow tint
-    float celMain = smoothstep(0.45, 0.54, halfLambert);
-    float celMid = smoothstep(0.18, 0.34, halfLambert);
+    // Stylized 3-stop cel lighting ramp (deep shadow -> midtone -> lit + crisp top highlight plateau)
+    float celLit = smoothstep(0.48, 0.55, halfLambert);
+    float celMid = smoothstep(0.24, 0.35, halfLambert);
+    float celBright = smoothstep(0.78, 0.90, halfLambert);
 
-    vec3 normalizedLight = clamp(uLightColor * 0.72, vec3(0.70), vec3(1.45));
-    vec3 skyTint = mix(vec3(0.58, 0.64, 0.78), clamp(uAmbientSky, vec3(0.25), vec3(1.1)), 0.55);
-    vec3 groundTint = mix(vec3(0.32, 0.30, 0.34), clamp(uAmbientGround, vec3(0.15), vec3(0.75)), 0.55);
+    // Subtle warm shadow-terminator accent right along the lit-to-shadow boundary without blowing out skin
+    float terminatorBand = smoothstep(0.39, 0.50, halfLambert) * (1.0 - smoothstep(0.50, 0.61, halfLambert));
+    float baseLuma = dot(baseColor, vec3(0.2126, 0.7152, 0.0722));
+    vec3 warmTerminatorShift = baseColor * vec3(1.12, 0.56, 0.38) * terminatorBand * (0.14 * (1.0 - metallic));
 
-    vec3 deepShadowColor = baseColor * mix(groundTint * 0.95, skyTint * 0.70, 0.45);
-    vec3 midShadowColor = baseColor * mix(vec3(0.56, 0.60, 0.70), skyTint, 0.35);
+    // Keep light intensity anchored near 1.0 so authored skin, dark cloth, and hair retain full contrast and chroma
+    vec3 normalizedLight = clamp(uLightColor, vec3(0.76), vec3(1.12));
+    vec3 lightTint = mix(vec3(1.0), normalizedLight, 0.45);
+    vec3 skyTint = mix(vec3(0.55, 0.62, 0.78), clamp(uAmbientSky, vec3(0.25), vec3(0.95)), 0.40);
+    vec3 groundTint = mix(vec3(0.30, 0.28, 0.35), clamp(uAmbientGround, vec3(0.15), vec3(0.60)), 0.40);
+
+    // Rich saturated cel shadow bands (zero additive grey veil on blacks or dark hair)
+    vec3 shadowAlbedo = max(mix(vec3(baseLuma), baseColor, 1.24), vec3(0.0));
+    vec3 deepShadowColor = shadowAlbedo * mix(vec3(0.30, 0.32, 0.42), groundTint * 0.62, 0.28);
+    vec3 midShadowColor = shadowAlbedo * mix(vec3(0.48, 0.50, 0.62), skyTint * 0.74, 0.28);
     vec3 shadowColor = mix(deepShadowColor, midShadowColor, celMid);
-    vec3 litColor = baseColor * (normalizedLight * 0.96 + skyTint * 0.18);
+    vec3 litColor = baseColor * lightTint * (0.95 + 0.07 * celBright);
 
-    // Subtle lift for very dark cloth/armor materials so silhouette and folds remain legible
-    vec3 color = mix(shadowColor, litColor, celMain) + baseColor * 0.035;
+    // Strictly multiplicative fold sheen on dark fabrics (preserves deep black levels with zero washout)
+    float darkMask = 1.0 - smoothstep(0.02, 0.18, baseLuma);
+    vec3 darkFoldLift = baseColor * darkMask * (0.08 * celLit + 0.04 * celMid);
+    vec3 color = mix(shadowColor, litColor, celLit) + warmTerminatorShift + darkFoldLift;
 
-    // Stylized soft-stepped specular band (clean anime highlight without faceted PBR noise)
-    float specPow = mix(48.0, 12.0, roughness);
+    // Tight crisp stylized specular band (keeps matte cloth deep while catching hair and metal highlights)
+    float specPow = mix(64.0, 18.0, roughness);
     float specVal = pow(NdotH, specPow);
-    float specBand = smoothstep(0.45, 0.58, specVal) * (1.0 - roughness * 0.78) * (0.16 + metallic * 0.38) * celMain;
-    vec3 specTint = mix(vec3(1.0), baseColor + vec3(0.25), metallic * 0.6);
-    color += specTint * normalizedLight * specBand;
+    float specCore = smoothstep(0.52, 0.64, specVal);
+    float specBand = specCore * (1.0 - roughness * 0.80) * (0.14 + metallic * 0.38) * celLit;
+    vec3 specTint = mix(vec3(1.0, 0.99, 0.97), baseColor + vec3(0.18), metallic * 0.60);
+    color += specTint * lightTint * specBand;
 
-    // Crisp Fresnel rim highlight separating character contour against dark or busy scenes
-    float fresnel = pow(1.0 - NdotV, 2.75);
-    float rim = smoothstep(0.48, 0.80, fresnel) * (0.28 + 0.72 * celMain);
-    color += mix(skyTint, normalizedLight, 0.45) * rim * 0.36;
+    // Edge-only Fresnel rim highlight separating silhouette cleanly without greying out front faces
+    float fresnel = pow(1.0 - NdotV, 3.6);
+    float rim = smoothstep(0.54, 0.82, fresnel) * (0.20 + 0.80 * celLit) * (0.60 + 0.40 * hemiUp);
+    color += mix(skyTint, lightTint, 0.50) * rim * 0.22;
 
-    // Filmic tone map + linear -> sRGB
-    color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+    // Saturation-preserving highlight rolloff + sRGB encode (avoids ACES chalky skin blowout)
+    color = color / (vec3(1.0) + max(color - vec3(0.88), vec3(0.0)) * 0.45);
     color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
     outputColor = vec4(color, 1.0);
 }";
+
+        internal static string WalkCharacterOutlineVertexShaderSource => vsSceneWalkCharacterOutlineSource;
+        internal static string WalkCharacterOutlineFragmentShaderSource => fsSceneWalkCharacterOutlineSource;
+        internal static string WalkCharacterSurfaceFragmentShaderSource => fsSceneWalkCharacterSource;
 
         private int pgmSceneWalkCharacterID;
         private bool sceneWalkCharacterCompileAttempted;
@@ -316,7 +356,9 @@ void main()
         private int uniformWalkOutlineProj = -1;
         private int uniformWalkOutlineCamPos = -1;
         private int uniformWalkOutlineWidth = -1;
-        private int uniformWalkOutlineColor = -1;
+        private int uniformWalkOutlineBaseColorFactor = -1;
+        private int uniformWalkOutlineHasBaseColorMap = -1;
+        private int uniformWalkOutlineBaseColorMap = -1;
 
         private Scene3DWalkCharacterAsset? sceneWalkCharacterAsset;
         private Scene3DWalkCharacterAnimator? sceneWalkCharacterAnimator;
@@ -355,6 +397,8 @@ void main()
         private int sceneWalkDepthUploadedBubbleVersion = -1;
         private int sceneWalkDepthUploadedFilterHash;
         private System.Numerics.Vector3 sceneWalkDepthUploadedCenter;
+        private System.Numerics.Vector3 sceneWalkDepthUploadedCorridorCenter;
+        private float sceneWalkDepthUploadedCorridorRadius;
 
         // Contact shadow GL state (0 bytes VRAM when Walk Mode is OFF)
         private int pgmSceneWalkShadowID;
@@ -551,7 +595,9 @@ void main()
                     uniformWalkOutlineProj = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "projMatrix");
                     uniformWalkOutlineCamPos = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uCameraPos");
                     uniformWalkOutlineWidth = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uOutlineWidth");
-                    uniformWalkOutlineColor = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uOutlineColor");
+                    uniformWalkOutlineBaseColorFactor = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBaseColorFactor");
+                    uniformWalkOutlineHasBaseColorMap = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uHasBaseColorMap");
+                    uniformWalkOutlineBaseColorMap = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBaseColorMap");
                 }
                 catch
                 {
@@ -725,7 +771,10 @@ void main()
             GL.Disable(EnableCap.Blend);
             GL.BindVertexArray(sceneWalkCharacterVao);
 
-            // Pass 1: seamless inverted-hull Toon outline extruded along welded smooth normals
+            var materials = asset.Materials;
+            var textures = sceneWalkCharacterGlTextures;
+
+            // Pass 1: seamless material-tinted inverted-hull Toon outline extruded along welded smooth normals
             if (pgmSceneWalkCharacterOutlineID != 0 && batches.Length > 0)
             {
                 GL.UseProgram(pgmSceneWalkCharacterOutlineID);
@@ -733,8 +782,8 @@ void main()
                 if (uniformWalkOutlineView >= 0) GL.UniformMatrix4(uniformWalkOutlineView, false, ref glView);
                 if (uniformWalkOutlineProj >= 0) GL.UniformMatrix4(uniformWalkOutlineProj, false, ref glProj);
                 if (uniformWalkOutlineCamPos >= 0) GL.Uniform3(uniformWalkOutlineCamPos, cameraPos.X, cameraPos.Y, cameraPos.Z);
-                if (uniformWalkOutlineWidth >= 0) GL.Uniform1(uniformWalkOutlineWidth, 0.0052f);
-                if (uniformWalkOutlineColor >= 0) GL.Uniform3(uniformWalkOutlineColor, 0.055f, 0.060f, 0.088f);
+                if (uniformWalkOutlineWidth >= 0) GL.Uniform1(uniformWalkOutlineWidth, WalkCharacterOutlineBaseWidth);
+                if (uniformWalkOutlineBaseColorMap >= 0) GL.Uniform1(uniformWalkOutlineBaseColorMap, 0);
                 if (uniformWalkOutlineBones >= 0 && uploadJoints > 0 && skinFloats.Length >= uploadJoints * 16)
                 {
                     unsafe
@@ -749,16 +798,44 @@ void main()
                 GL.Enable(EnableCap.CullFace);
                 GL.CullFace(CullFaceMode.Front);
                 GL.FrontFace(FrontFaceDirection.Ccw);
+                GL.ActiveTexture(TextureUnit.Texture0);
+                int lastOutlineMatIndex = -1;
                 for (int b = 0; b < batches.Length; b++)
                 {
                     ref readonly var batch = ref batches[b];
                     if (batch.IndexCount <= 0) continue;
+
+                    if (batch.MaterialIndex != lastOutlineMatIndex)
+                    {
+                        lastOutlineMatIndex = batch.MaterialIndex;
+                        ref readonly var mat = ref materials[batch.MaterialIndex];
+                        if (uniformWalkOutlineBaseColorFactor >= 0)
+                        {
+                            GL.Uniform4(
+                                uniformWalkOutlineBaseColorFactor,
+                                mat.BaseColorFactor.X,
+                                mat.BaseColorFactor.Y,
+                                mat.BaseColorFactor.Z,
+                                mat.BaseColorFactor.W);
+                        }
+
+                        int bcTex = (textures != null && (uint)mat.BaseColorImageIndex < (uint)textures.Length)
+                            ? textures[mat.BaseColorImageIndex]
+                            : 0;
+                        if (uniformWalkOutlineHasBaseColorMap >= 0)
+                        {
+                            GL.Uniform1(uniformWalkOutlineHasBaseColorMap, bcTex != 0 ? 1 : 0);
+                        }
+                        GL.BindTexture(TextureTarget.Texture2D, bcTex);
+                    }
+
                     GL.DrawElements(
                         PrimitiveType.Triangles,
                         batch.IndexCount,
                         DrawElementsType.UnsignedInt,
                         (IntPtr)(batch.IndexOffset * sizeof(uint)));
                 }
+                GL.BindTexture(TextureTarget.Texture2D, 0);
                 GL.CullFace(CullFaceMode.Back);
                 GL.Disable(EnableCap.CullFace);
             }
@@ -792,8 +869,6 @@ void main()
             if (uniformWalkCharMrMap >= 0) GL.Uniform1(uniformWalkCharMrMap, 1);
             if (uniformWalkCharNormalMap >= 0) GL.Uniform1(uniformWalkCharNormalMap, 2);
 
-            var materials = asset.Materials;
-            var textures = sceneWalkCharacterGlTextures;
             int lastMatIndex = -1;
             bool cullEnabled = false;
             GL.Disable(EnableCap.CullFace);
@@ -1161,6 +1236,18 @@ void main()
             return true;
         }
 
+        internal static void ComputeDepthOcclusionCorridor(
+            System.Numerics.Vector3 avatarFeet,
+            System.Numerics.Vector3 cameraPos,
+            out System.Numerics.Vector3 corridorCenter,
+            out float corridorRadius)
+        {
+            var avatarCenter = avatarFeet + new System.Numerics.Vector3(0f, 0.85f, 0f);
+            corridorCenter = (avatarCenter + cameraPos) * 0.5f;
+            float halfCamToAvatarDist = System.Numerics.Vector3.Distance(avatarCenter, cameraPos) * 0.5f;
+            corridorRadius = MathF.Max(10f, halfCamToAvatarDist + 6f);
+        }
+
         private void RenderWalkGeometryDepthOcclusionPass(
             ref Matrix4 glView,
             ref Matrix4 glProj,
@@ -1178,13 +1265,16 @@ void main()
             bool hasColliderDepth = false;
             if (index != null && !index.IsDisposed && index.HasAnyColliders && pgmSceneWalkDepthOnlyID != 0)
             {
-                bool bubbleActive = index.HasVisualMeshProximityBubble;
                 var avatarFeet = sceneWalkController.FeetPosition;
+                ComputeDepthOcclusionCorridor(avatarFeet, cameraPos, out var corridorCenter, out float corridorRadius);
+                const float rebuildThreshSq = WalkDepthOcclusionCorridorRebuildThresholdMeters * WalkDepthOcclusionCorridorRebuildThresholdMeters;
                 bool needsRebuild = sceneWalkDepthVao == 0
                     || !ReferenceEquals(sceneWalkDepthUploadedIndex, index)
                     || sceneWalkDepthUploadedBubbleVersion != index.VisualMeshBubbleVersion
                     || sceneWalkDepthUploadedFilterHash != filterHash
-                    || (!bubbleActive && System.Numerics.Vector3.DistanceSquared(avatarFeet, sceneWalkDepthUploadedCenter) > 16f * 16f);
+                    || System.Numerics.Vector3.DistanceSquared(avatarFeet, sceneWalkDepthUploadedCenter) > rebuildThreshSq
+                    || System.Numerics.Vector3.DistanceSquared(corridorCenter, sceneWalkDepthUploadedCorridorCenter) > rebuildThreshSq
+                    || corridorRadius > sceneWalkDepthUploadedCorridorRadius + 1.5f;
 
                 if (needsRebuild)
                 {
@@ -1192,8 +1282,8 @@ void main()
                     index.ExportDepthOcclusionTriangles(
                         triBuf,
                         filter,
-                        regionCenter: bubbleActive ? null : avatarFeet,
-                        regionRadius: bubbleActive ? 0f : Scene3DColliderIndex.DefaultVisualMeshBubbleRadius);
+                        regionCenter: corridorCenter,
+                        regionRadius: corridorRadius);
 
                     if (sceneWalkDepthVao == 0)
                     {
@@ -1237,6 +1327,8 @@ void main()
                     sceneWalkDepthUploadedBubbleVersion = index.VisualMeshBubbleVersion;
                     sceneWalkDepthUploadedFilterHash = filterHash;
                     sceneWalkDepthUploadedCenter = avatarFeet;
+                    sceneWalkDepthUploadedCorridorCenter = corridorCenter;
+                    sceneWalkDepthUploadedCorridorRadius = corridorRadius;
                 }
 
                 hasColliderDepth = sceneWalkDepthVao != 0 && sceneWalkDepthVertexCount >= 3;
@@ -1483,6 +1575,9 @@ void main()
             sceneWalkDepthUploadedIndex = null;
             sceneWalkDepthUploadedBubbleVersion = -1;
             sceneWalkDepthUploadedFilterHash = 0;
+            sceneWalkDepthUploadedCenter = default;
+            sceneWalkDepthUploadedCorridorCenter = default;
+            sceneWalkDepthUploadedCorridorRadius = 0f;
 
             if (sceneWalkDepthBlitVao != 0)
             {
