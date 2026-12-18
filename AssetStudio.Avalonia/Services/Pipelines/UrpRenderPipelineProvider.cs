@@ -308,7 +308,60 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     }
 
     internal static bool IsDeferredRenderingMode(Scene3DUrpRendererSettings? settings) =>
-        settings is { RenderingMode: 1 };
+        settings != null && UrpDeferredPipelineCoordinator.IsDeferredPath(settings.Value.RenderingMode);
+
+    internal static bool IsDeferredPlusRenderingMode(Scene3DUrpRendererSettings? settings) =>
+        settings != null && UrpDeferredPipelineCoordinator.IsDeferredPlusPath(settings.Value.RenderingMode);
+
+    internal static UrpRenderingPathMode GetRenderingPathMode(Scene3DUrpRendererSettings? settings) =>
+        UrpDeferredPipelineCoordinator.NormalizeRenderingMode(settings?.RenderingMode ?? 0);
+
+    internal static UrpMaterialPassClassification ClassifyMaterialPasses(
+        IReadOnlyList<ShaderPreviewPassDefinition> passes,
+        Material? material = null)
+    {
+        var descriptors = new UrpPassDescriptor[passes.Count];
+        for (int i = 0; i < passes.Count; i++)
+        {
+            var pass = passes[i];
+            bool disabled = pass.Type != PassType.Normal || !pass.HasGraphicsProgram || IsPassDisabledByMaterial(material, pass);
+            descriptors[i] = new UrpPassDescriptor(
+                pass.Name,
+                pass.HasLightModeTag ? pass.LightMode : string.Empty,
+                pass.HasGraphicsProgram,
+                disabled);
+        }
+        return UrpDeferredPipelineCoordinator.ClassifyPasses(descriptors);
+    }
+
+    internal static UrpDeferredRoutingDecision RouteMaterialPass(
+        string materialName,
+        string shaderName,
+        IReadOnlyList<ShaderPreviewPassDefinition> passes,
+        Scene3DUrpRendererSettings? settings,
+        bool isTransparent = false,
+        Material? material = null,
+        bool deferredResolveAvailable = true)
+    {
+        var descriptors = new UrpPassDescriptor[passes.Count];
+        for (int i = 0; i < passes.Count; i++)
+        {
+            var pass = passes[i];
+            bool disabled = pass.Type != PassType.Normal || !pass.HasGraphicsProgram || IsPassDisabledByMaterial(material, pass);
+            descriptors[i] = new UrpPassDescriptor(
+                pass.Name,
+                pass.HasLightModeTag ? pass.LightMode : string.Empty,
+                pass.HasGraphicsProgram,
+                disabled);
+        }
+        return UrpDeferredPipelineCoordinator.RouteMaterial(
+            materialName,
+            shaderName,
+            descriptors,
+            isTransparent,
+            GetRenderingPathMode(settings),
+            deferredResolveAvailable);
+    }
 
     internal static bool IsDeferredGBufferPass(ShaderPreviewPassDefinition pass) =>
         pass.Type == PassType.Normal && pass.HasGraphicsProgram && IsMode(pass, "UniversalGBuffer");
@@ -1726,16 +1779,18 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         // so standalone previews pack LightData without misalignment regardless of URP version.
         var strideAligned = AlignAdditionalLightBufferStrides(operations, lights);
 
-        // When a URP shader ONLY has a UniversalGBuffer pass (deferred-only), bind explicit MRT GBuffer targets
-        // RT0..RT3 and append a clean fullscreen deferred resolve pass so the preview displays shaded color!
+        // When any URP draw uses UniversalGBuffer (deferred-only or mixed deferred + UniversalForwardOnly),
+        // bind explicit MRT GBuffer targets RT0..RT3 to the GBuffer draws, resolve deferred lighting, and
+        // composite any post-deferred UniversalForwardOnly/secondary draws afterward.
         var draws = strideAligned.OfType<ShaderPreviewDraw>().ToArray();
-        if (draws.Length == 0 || !draws.All(d => IsMode(d.Pass.LightMode, "UniversalGBuffer")))
+        var gbufferDraws = draws.Where(d => IsMode(d.Pass.LightMode, "UniversalGBuffer")).ToArray();
+        if (gbufferDraws.Length == 0)
         {
             return strideAligned;
         }
 
-        bool usesOctNormals = draws.Any(d => UrpDeferredLighting.UsesOctahedralNormals(d.Pass));
-        bool writesBakedGi = draws.Any(d => UrpDeferredLighting.WritesBakedGiOrIbl(d.Pass));
+        bool usesOctNormals = gbufferDraws.Any(d => UrpDeferredLighting.UsesOctahedralNormals(d.Pass));
+        bool writesBakedGi = gbufferDraws.Any(d => UrpDeferredLighting.WritesBakedGiOrIbl(d.Pass));
         values["_UrpDeferredParams"] = new NumericsVector4(
             usesOctNormals ? UrpDeferredLighting.NormalEncodingOctahedral888 : UrpDeferredLighting.NormalEncodingRawSigned,
             writesBakedGi ? 0f : 1f,
@@ -1751,6 +1806,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         var gbuffer3 = new ShaderPreviewRenderTarget("_GBuffer3", renderSize) { Format = PreviewTextureFormat.Rgba16Float, ClearColor = NumericsVector4.Zero };
 
         var updated = new List<ShaderPreviewOperation>(strideAligned.Count + 1);
+        var postDeferred = new List<ShaderPreviewOperation>();
         foreach (var op in strideAligned)
         {
             if (op is ShaderPreviewDraw draw && IsMode(draw.Pass.LightMode, "UniversalGBuffer"))
@@ -1762,6 +1818,11 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
                     UseSceneDepthForOutput = true
                 });
             }
+            else if (op is ShaderPreviewDraw forwardDraw
+                && (IsMode(forwardDraw.Pass.LightMode, "UniversalForwardOnly") || IsMode(forwardDraw.Pass.LightMode, "SRPDefaultUnlit")))
+            {
+                postDeferred.Add(forwardDraw);
+            }
             else
             {
                 updated.Add(op);
@@ -1769,6 +1830,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         }
 
         updated.Add(UrpDeferredLighting.CreatePreviewResolveDraw(reader.Name, lights[0], gbuffer0, gbuffer1, gbuffer2, gbuffer3));
+        updated.AddRange(postDeferred);
         return updated;
     }
 
@@ -3180,4 +3242,25 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
 
     private static bool HasBoundTexture(IReadOnlyDictionary<string, UnityTexEnv> slots, string name) =>
         slots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull;
+
+    internal static bool TryDecodeLegacyLwrpPipeline(
+        ReadOnlySpan<byte> body,
+        string? typeHashHex,
+        out LightweightPipelineAssetData result) =>
+        LegacySrpStrippedDecoders.TryDecodeLwrpPipelineAsset(body, typeHashHex, out result);
+
+    internal static bool TryDecodeLegacyUrpPipeline(
+        ReadOnlySpan<byte> body,
+        out LegacyUrpPipelineAssetData result) =>
+        LegacySrpStrippedDecoders.TryDecodeLegacyUrpPipelineAsset(body, out result);
+
+    internal static bool TryDecodeLegacyForwardRenderer(
+        ReadOnlySpan<byte> body,
+        out LegacyForwardRendererData result) =>
+        LegacySrpStrippedDecoders.TryDecodeLegacyForwardRendererData(body, out result);
+
+    internal static bool TryDecodeLegacyPostProcessVolume(
+        ReadOnlySpan<byte> body,
+        out LegacyPostProcessVolumeData result) =>
+        LegacySrpStrippedDecoders.TryDecodeLegacyPostProcessVolume(body, out result);
 }

@@ -403,6 +403,29 @@ internal static class HdrpVolumeSettings
         return state;
     }
 
+    internal static EvaluatedSrpExtendedPostProcess EvaluateExtendedPostProcess(
+        IReadOnlyList<SrpExtendedPostProcessVolume>? volumes,
+        Vec3 eyeUnity,
+        Scene3DCameraInfo? camera)
+    {
+        var anchor = camera?.Hdrp?.VolumeAnchorOverrideUnity ?? eyeUnity;
+        uint layerMask = camera?.Hdrp?.VolumeLayerMask ?? uint.MaxValue;
+        return SrpExtendedPostProcessEvaluator.Evaluate(volumes, anchor, layerMask);
+    }
+
+    internal static (EvaluatedSrpExtendedPostProcess State, IReadOnlyList<SrpPostProcessPassId> PassOrder)
+        EvaluateExtendedPostProcessWithOrder(
+            IReadOnlyList<SrpExtendedPostProcessVolume>? volumes,
+            Vec3 eyeUnity,
+            Scene3DCameraInfo? camera,
+            int majorVersion = 6000,
+            int minorVersion = 0)
+    {
+        var state = EvaluateExtendedPostProcess(volumes, eyeUnity, camera);
+        var order = SrpExtendedPostProcessEvaluator.GetOrderedPassSequence(RenderPipelineKind.Hdrp, majorVersion, minorVersion, in state);
+        return (state, order);
+    }
+
     internal static float EvaluatePlanarProbeWeight(
         Scene3DPlanarReflectionProbe probe,
         Vec3 eyeUnity,

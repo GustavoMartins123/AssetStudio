@@ -183,6 +183,12 @@ internal static partial class ShaderPreviewService
         if (draws.Length == 0
             || (primaryUniversalForwardFailed && errors.Count > 0 && draws.All(IsSecondarySrpDefaultUnlit)))
         {
+            var classification = UrpRenderPipelineProvider.ClassifyMaterialPasses(subShader.Passes, material);
+            if (classification.IsDeferredOnly && errors.Count > 0)
+            {
+                throw new NotSupportedException(
+                    $"[{UrpDeferredPipelineCoordinator.DiagnosticDeferredPassRequired}] '{reader.Name}' exposes only a UniversalGBuffer pass and cannot silently fall back to UniversalForward. {string.Join(" ", errors)}");
+            }
             throw new NotSupportedException(errors.Count == 0
                 ? $"'{reader.Name}' has no Universal Render Pipeline color pass."
                 : $"'{reader.Name}' has no usable Universal color pass. {string.Join(" ", errors)}");
@@ -218,9 +224,19 @@ internal static partial class ShaderPreviewService
             }
         }
 
-        bool animated = HasAnimatedOperations(operations);
+        var finalOperations = sceneCameraTextures
+            ? operations
+            : UrpRenderPipelineProvider.Instance.PostProcessOperations(
+                reader,
+                subShader,
+                operations,
+                PreviewLights,
+                values,
+                textures,
+                RenderSize);
+        bool animated = HasAnimatedOperations(finalOperations);
         var structuredBuffers = UrpRenderPipelineProvider.Instance.CreateStructuredBuffers(PreviewLights, RenderSize);
-        return new ShaderPreviewScene(reader.Name, ShaderPreviewGeometry.Sphere, animated, operations, PreviewAmbientLinear, PreviewLights,
+        return new ShaderPreviewScene(reader.Name, ShaderPreviewGeometry.Sphere, animated, finalOperations, PreviewAmbientLinear, PreviewLights,
             values, textures, Array.Empty<string>(), BuiltInLightingPass.None, null, cameraTextures)
         {
             SerializedShader = true,
@@ -236,6 +252,44 @@ internal static partial class ShaderPreviewService
                 ? fallbackNotes.ToArray()
                 : Array.Empty<string>()
         };
+    }
+
+    internal static (ShaderPreviewScene? Scene, UrpDeferredDiagnostic? Diagnostic) PrepareUniversalWithDeferredDiagnostics(
+        Shader shader,
+        Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        bool sceneCameraTextures,
+        Scene3DUrpRendererSettings? urpSettings,
+        bool deferredResolveAvailable,
+        ShaderPreviewSceneCache? cache = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        if (reader is not LegacyShaderPreview)
+        {
+            var subShader = reader.SubShaders.FirstOrDefault(sub => IsUniversal(sub) && sub.Passes.Any(pass => pass.HasGraphicsProgram));
+            if (subShader != null)
+            {
+                bool isTransparent = UrpRenderPipelineProvider.IsTransparentSurface(subShader, material, null, ResolveRenderQueue(material, subShader));
+                var decision = UrpRenderPipelineProvider.RouteMaterialPass(
+                    material?.m_Name ?? string.Empty,
+                    reader.Name,
+                    subShader.Passes,
+                    urpSettings,
+                    isTransparent,
+                    material,
+                    deferredResolveAvailable);
+                if (decision.Route == UrpDeferredRouteKind.DeferredPassRequiredDiagnostic && decision.Diagnostic != null)
+                {
+                    return (null, decision.Diagnostic);
+                }
+            }
+        }
+
+        return (PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, cache), null);
     }
 
     private static bool IsUniversal(ShaderPreviewSubShader subShader) =>

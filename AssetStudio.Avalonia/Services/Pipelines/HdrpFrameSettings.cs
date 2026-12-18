@@ -37,7 +37,9 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
                         ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp12(reader, 12))
                         : HasLayout(pipeline, Hdrp17PipelineHash)
                             ? ReadBody(pipeline, static reader => ReadCapabilitiesHdrp17(reader, 17))
-                            : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation);
+                            : TryReadLegacyOrExtendedCapabilities(pipeline, out var decodedCaps)
+                                ? decodedCaps
+                                : FromPipelineFields(EffectPreviewAssets.Fields(fields.Read(pipeline, script), "m_RenderPipelineSettings"), generation);
 
         var (defaults1, defaults2) = hasGlobalFields
             ? ReadGlobalFrameBits(globalFields!)
@@ -54,10 +56,48 @@ internal readonly record struct HdrpFrameSettings(Scene3DHdrpFrameSettings Capab
                 })
                 : HasLayout(globals, Hdrp17GlobalSettingsHash)
                     ? ReadBody(globals, static reader => ReadStrippedHdrp17CameraFrameBits(reader))
-                    : ReadGlobalFrameBits(fields.Read(globals, globalScript));
+                    : TryReadLegacyOrExtendedFrameBits(globals, pipeline, out var decodedBits)
+                        ? decodedBits
+                        : ReadGlobalFrameBits(fields.Read(globals, globalScript));
 
         return new(capabilities, defaults1, defaults2);
     }
+
+    private static bool TryReadLegacyOrExtendedCapabilities(MonoBehaviour pipeline, out Scene3DHdrpFrameSettings capabilities)
+    {
+        capabilities = default;
+        byte[] body = ReadBodyBytes(pipeline);
+        if (!LegacySrpStrippedDecoders.TryDecodeHdrpPipelineAsset(body, pipeline.assetsFile.version, out var decoded, out _))
+        {
+            return false;
+        }
+        capabilities = decoded.ToFrameSettings();
+        return true;
+    }
+
+    private static bool TryReadLegacyOrExtendedFrameBits(MonoBehaviour globals, MonoBehaviour pipeline, out (ulong Data1, ulong Data2) bits)
+    {
+        bits = default;
+        byte[] globalBody = ReadBodyBytes(globals);
+        if (LegacySrpStrippedDecoders.TryDecodeHdrp17GlobalFrameSettings(globalBody, out ulong d1, out ulong d2))
+        {
+            bits = (d1, d2);
+            return true;
+        }
+        byte[] pipeBody = ReadBodyBytes(pipeline);
+        if (LegacySrpStrippedDecoders.TryDecodeHdrpPipelineAsset(pipeBody, pipeline.assetsFile.version, out _, out var fs) && fs.HasValue)
+        {
+            bits = (fs.Value.Data1, fs.Value.Data2);
+            return true;
+        }
+        return false;
+    }
+
+    private static byte[] ReadBodyBytes(MonoBehaviour asset) => ReadBody(asset, static reader =>
+    {
+        int remaining = checked((int)(reader.byteStart + reader.byteSize - reader.Position));
+        return remaining > 0 ? reader.ReadBytes(remaining) : Array.Empty<byte>();
+    });
 
     internal static IDictionary? FindManagedReferenceData(IDictionary globalFields, string className)
     {

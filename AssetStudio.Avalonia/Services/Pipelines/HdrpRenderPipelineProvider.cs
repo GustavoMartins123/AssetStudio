@@ -131,6 +131,16 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         return 7;
     }
 
+    internal static (int Major, int Minor) DetectDetailedGenerationFromUnityVersion(int[]? unityVersion) =>
+        LegacySrpStrippedDecoders.DetectDetailedHdrpGeneration(unityVersion);
+
+    internal static bool TryDecodeStrippedCapabilities(
+        ReadOnlySpan<byte> pipelineBody,
+        int[]? unityVersion,
+        out LegacyHdrpRenderPipelineSettings settings,
+        out LegacyHdrpFrameSettingsData? cameraFrameSettings) =>
+        LegacySrpStrippedDecoders.TryDecodeHdrpPipelineAsset(pipelineBody, unityVersion, out settings, out cameraFrameSettings);
+
     internal static int DetectGenerationFromStructuredStrides(
         int directionalLightStride,
         int envLightStride = 0,

@@ -18,6 +18,7 @@ internal sealed class DxilToSpirVTranslator
 {
     private const uint SpirVMagic = 0x07230203u;
     private const uint SpirVVersion10 = 0x00010000u;
+    private const uint SpirVVersion13 = 0x00010300u;
     private const uint SpirVVersion15 = 0x00010500u;
 
     // SPIR-V capabilities
@@ -33,6 +34,11 @@ internal sealed class DxilToSpirVTranslator
     private const uint CapDerivativeControl = 51;
     private const uint CapStorageImageReadWithoutFormat = 55;
     private const uint CapStorageImageWriteWithoutFormat = 56;
+    private const uint CapGroupNonUniform = 61;
+    private const uint CapGroupNonUniformVote = 62;
+    private const uint CapGroupNonUniformArithmetic = 63;
+    private const uint CapGroupNonUniformBallot = 64;
+    private const uint CapGroupNonUniformShuffle = 65;
     private const uint CapShaderLayer = 69;
     private const uint CapShaderViewportIndex = 70;
     private const uint CapShaderViewportIndexLayerEXT = 5254;
@@ -58,6 +64,8 @@ internal sealed class DxilToSpirVTranslator
     private const uint BuiltInLocalInvocationId = 27;
     private const uint BuiltInGlobalInvocationId = 28;
     private const uint BuiltInLocalInvocationIndex = 29;
+    private const uint BuiltInSubgroupSize = 36;
+    private const uint BuiltInSubgroupLocalInvocationId = 41;
     private const uint BuiltInVertexIndex = 42;
     private const uint BuiltInInstanceIndex = 43;
 
@@ -109,6 +117,74 @@ internal sealed class DxilToSpirVTranslator
     private const uint GlslFindILsb = 73;
     private const uint GlslFindSMsb = 74;
     private const uint GlslFindUMsb = 75;
+
+    internal readonly record struct SpirVModuleSummary(
+        uint Version,
+        uint Bound,
+        int InstructionCount,
+        IReadOnlyList<uint> Capabilities);
+
+    internal static SpirVModuleSummary ValidateSpirVWords(ReadOnlySpan<byte> spirvBytes)
+    {
+        if (!TryValidateSpirVWords(spirvBytes, out string? error, out var summary))
+        {
+            throw new InvalidDataException(error);
+        }
+        return summary;
+    }
+
+    internal static bool TryValidateSpirVWords(ReadOnlySpan<byte> spirvBytes, out string? error, out SpirVModuleSummary summary)
+    {
+        error = null;
+        summary = default;
+        if (spirvBytes.Length < 20 || (spirvBytes.Length & 3) != 0)
+        {
+            error = $"Invalid SPIR-V byte length {spirvBytes.Length} (must be >= 20 and multiple of 4).";
+            return false;
+        }
+
+        uint magic = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(0, 4));
+        if (magic != SpirVMagic)
+        {
+            error = $"Invalid SPIR-V magic 0x{magic:X8} (expected 0x{SpirVMagic:X8}).";
+            return false;
+        }
+
+        uint version = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(4, 4));
+        uint bound = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(12, 4));
+        uint schema = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(16, 4));
+        if (bound == 0 || schema != 0)
+        {
+            error = $"Invalid SPIR-V header (bound={bound}, schema={schema}).";
+            return false;
+        }
+
+        int wordCount = spirvBytes.Length / 4;
+        int cursor = 5;
+        int instCount = 0;
+        var capabilities = new List<uint>();
+        while (cursor < wordCount)
+        {
+            uint headerWord = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(cursor * 4, 4));
+            int len = (int)(headerWord >> 16);
+            uint opcode = headerWord & 0xFFFFu;
+            if (len <= 0 || cursor + len > wordCount)
+            {
+                error = $"Invalid SPIR-V instruction word count {len} at word {cursor} (opcode {opcode}, total words {wordCount}).";
+                return false;
+            }
+            if (opcode == 17 && len >= 2)
+            {
+                uint cap = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice((cursor + 1) * 4, 4));
+                capabilities.Add(cap);
+            }
+            cursor += len;
+            instCount++;
+        }
+
+        summary = new SpirVModuleSummary(version, bound, instCount, capabilities);
+        return true;
+    }
 
     internal static byte[] Translate(DxilProgram program, VulkanShaderTargetProfile targetProfile)
     {
@@ -211,6 +287,8 @@ internal sealed class DxilToSpirVTranslator
         private uint _csWorkgroupIdVar;
         private uint _csLocalIdVar;
         private uint _csLocalIndexVar;
+        private uint _subgroupSizeVar;
+        private uint _subgroupLocalIdVar;
 
         // SSA & CFG value lowering
         private readonly Dictionary<int, SpvVal> _ssaValues = new();
@@ -423,6 +501,44 @@ internal sealed class DxilToSpirVTranslator
                                 decl?.RangeId ?? index,
                                 decl?.Kind ?? DxilResourceKind.Invalid,
                                 decl?.ElementType ?? DxilComponentType.F32);
+                            break;
+                        }
+                        case 218: // CreateHandleFromHeap(218, index, samplerHeap, nonUniform)
+                        {
+                            bool isSampler = inst.OperandValueIds.Length >= 3
+                                && TryGetConstantInt32(inst.OperandValueIds[2], out int sv) && sv != 0;
+                            string heapKind = isSampler ? "SamplerDescriptorHeap" : "ResourceDescriptorHeap";
+                            throw new NotSupportedException(
+                                $"DXIL SM 6.6 CreateHandleFromHeap ({heapKind}) requires dynamic descriptor heap indexing (UsesDynamicDescriptorHeaps=true) and is not supported by the static SPIR-V emitter.");
+                        }
+                        case 110: // WaveIsFirstLane
+                        case 111: // WaveGetLaneIndex
+                        case 112: // WaveGetLaneCount
+                        {
+                            EnsureSubgroupSupport(CapGroupNonUniform);
+                            break;
+                        }
+                        case 113: // WaveAnyTrue
+                        case 114: // WaveAllTrue
+                        {
+                            EnsureSubgroupSupport(CapGroupNonUniformVote);
+                            break;
+                        }
+                        case 117: // WaveReadLaneAt
+                        {
+                            EnsureSubgroupSupport(CapGroupNonUniformShuffle);
+                            break;
+                        }
+                        case 118: // WaveReadLaneFirst
+                        {
+                            EnsureSubgroupSupport(CapGroupNonUniformBallot);
+                            break;
+                        }
+                        case 119: // WaveActiveOp
+                        case 120: // WaveActiveBit
+                        case 121: // WavePrefixOp
+                        {
+                            EnsureSubgroupSupport(CapGroupNonUniformArithmetic);
                             break;
                         }
                         case 216: // AnnotateHandle(216, handle, ResourceProperties{prop0, prop1})
@@ -2854,6 +2970,65 @@ internal sealed class DxilToSpirVTranslator
                 case 217: // CreateHandleFromBinding (tracked in PreScan)
                     return null;
 
+                // SM 6.0+ Subgroup intrinsics (SPIR-V 1.3 GroupNonUniform*)
+                case 110: // WaveIsFirstLane -> OpGroupNonUniformElect (333)
+                {
+                    uint r = AllocId();
+                    Emit(_funcBody, 333, _tBool, r, ConstU32(3u));
+                    return new SpvVal(r, SpvScalarKind.Bool, 1);
+                }
+                case 111: // WaveGetLaneIndex -> BuiltIn SubgroupLocalInvocationId (41)
+                {
+                    if (_subgroupLocalIdVar == 0) _subgroupLocalIdVar = DeclareBuiltInInput(_tUint, BuiltInSubgroupLocalInvocationId);
+                    uint r = AllocId();
+                    Emit(_funcBody, 61, _tUint, r, _subgroupLocalIdVar);
+                    return new SpvVal(r, SpvScalarKind.Uint, 32);
+                }
+                case 112: // WaveGetLaneCount -> BuiltIn SubgroupSize (36)
+                {
+                    if (_subgroupSizeVar == 0) _subgroupSizeVar = DeclareBuiltInInput(_tUint, BuiltInSubgroupSize);
+                    uint r = AllocId();
+                    Emit(_funcBody, 61, _tUint, r, _subgroupSizeVar);
+                    return new SpvVal(r, SpvScalarKind.Uint, 32);
+                }
+                case 113: // WaveAnyTrue -> OpGroupNonUniformAny (336)
+                {
+                    uint pred = CoerceScalar(EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Bool);
+                    uint r = AllocId();
+                    Emit(_funcBody, 336, _tBool, r, ConstU32(3u), pred);
+                    return new SpvVal(r, SpvScalarKind.Bool, 1);
+                }
+                case 114: // WaveAllTrue -> OpGroupNonUniformAll (335)
+                {
+                    uint pred = CoerceScalar(EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Bool);
+                    uint r = AllocId();
+                    Emit(_funcBody, 335, _tBool, r, ConstU32(3u), pred);
+                    return new SpvVal(r, SpvScalarKind.Bool, 1);
+                }
+                case 117: // WaveReadLaneAt -> OpGroupNonUniformShuffle (345)
+                {
+                    var val = EvalValue(inst.OperandValueIds[1]);
+                    uint lane = CoerceScalar(EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint);
+                    uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _tFloat : val.ScalarKind == SpvScalarKind.Bool ? _tBool : _tUint;
+                    uint r = AllocId();
+                    Emit(_funcBody, 345, spvTy, r, ConstU32(3u), val.Id, lane);
+                    return new SpvVal(r, val.ScalarKind, val.BitWidth);
+                }
+                case 118: // WaveReadLaneFirst -> OpGroupNonUniformBroadcastFirst (339)
+                {
+                    var val = EvalValue(inst.OperandValueIds[1]);
+                    uint spvTy = val.ScalarKind == SpvScalarKind.Float ? _tFloat : val.ScalarKind == SpvScalarKind.Bool ? _tBool : _tUint;
+                    uint r = AllocId();
+                    Emit(_funcBody, 339, spvTy, r, ConstU32(3u), val.Id);
+                    return new SpvVal(r, val.ScalarKind, val.BitWidth);
+                }
+                case 119: // WaveActiveOp(value, opKind, sop) -> Reduce (0)
+                    return EmitSubgroupArithmeticOp(inst, groupOp: 0u);
+                case 120: // WaveActiveBit(value, opKind) -> BitwiseAnd/Or/Xor
+                    return EmitSubgroupBitOp(inst);
+                case 121: // WavePrefixOp(value, opKind, sop) -> ExclusiveScan (2)
+                    return EmitSubgroupArithmeticOp(inst, groupOp: 2u);
+
                 case 4: // LoadInput(4, inputSigId, rowIndex, colIndex, gsVertexAxis)
                     return EmitLoadInput(inst, retTy);
 
@@ -4096,6 +4271,79 @@ internal sealed class DxilToSpirVTranslator
 
         private uint AllocId() => _nextId++;
         private void RequireSpirVVersion(uint v) { if (v > _spirvVersion) _spirvVersion = v; }
+
+        private void EnsureSubgroupSupport(uint requiredCapability)
+        {
+            if (_profile.MaxSpirVVersion < SpirVVersion13)
+            {
+                throw new NotSupportedException(
+                    $"DXIL subgroup intrinsics require SPIR-V 1.3 (Vulkan 1.1+), but target profile MaxSpirVVersion is 0x{_profile.MaxSpirVVersion:X8}.");
+            }
+            RequireSpirVVersion(SpirVVersion13);
+            AddCapability(CapGroupNonUniform);
+            AddCapability(requiredCapability);
+        }
+
+        private SpvVal EmitSubgroupArithmeticOp(LlvmInstruction inst, uint groupOp)
+        {
+            var val = EvalValue(inst.OperandValueIds[1]);
+            int opKind = GetConstantInt32(inst.OperandValueIds[2]); // 0=Sum, 1=Product, 2=Min, 3=Max
+            int sop = GetConstantInt32(inst.OperandValueIds[3]); // 0=Signed, 1=Unsigned
+            uint scope = ConstU32(3u); // Subgroup
+
+            if (val.ScalarKind == SpvScalarKind.Float)
+            {
+                uint opcode = opKind switch
+                {
+                    0 => 350u, // OpGroupNonUniformFAdd
+                    1 => 352u, // OpGroupNonUniformFMul
+                    2 => 355u, // OpGroupNonUniformFMin
+                    3 => 358u, // OpGroupNonUniformFMax
+                    _ => throw new NotSupportedException($"Unsupported DXIL float subgroup arithmetic opKind {opKind}.")
+                };
+                uint r = AllocId();
+                Emit(_funcBody, opcode, _tFloat, r, scope, groupOp, val.Id);
+                return new SpvVal(r, SpvScalarKind.Float, 32);
+            }
+
+            uint uVal = CoerceScalar(val, SpvScalarKind.Uint);
+            if (sop == 0 && (opKind is 2 or 3))
+            {
+                uint sVal = BitcastToInt(uVal);
+                uint opcode = opKind == 2 ? 353u : 356u; // SMin / SMax
+                uint r = AllocId();
+                Emit(_funcBody, opcode, _tInt, r, scope, groupOp, sVal);
+                return new SpvVal(BitcastToUint(r), SpvScalarKind.Uint, 32);
+            }
+
+            uint uOpcode = opKind switch
+            {
+                0 => 349u, // OpGroupNonUniformIAdd
+                1 => 351u, // OpGroupNonUniformIMul
+                2 => 354u, // OpGroupNonUniformUMin
+                3 => 357u, // OpGroupNonUniformUMax
+                _ => throw new NotSupportedException($"Unsupported DXIL integer subgroup arithmetic opKind {opKind}.")
+            };
+            uint ur = AllocId();
+            Emit(_funcBody, uOpcode, _tUint, ur, scope, groupOp, uVal);
+            return new SpvVal(ur, SpvScalarKind.Uint, 32);
+        }
+
+        private SpvVal EmitSubgroupBitOp(LlvmInstruction inst)
+        {
+            uint uVal = CoerceScalar(EvalValue(inst.OperandValueIds[1]), SpvScalarKind.Uint);
+            int opKind = GetConstantInt32(inst.OperandValueIds[2]); // 0=And, 1=Or, 2=Xor
+            uint opcode = opKind switch
+            {
+                0 => 359u, // OpGroupNonUniformBitwiseAnd
+                1 => 360u, // OpGroupNonUniformBitwiseOr
+                2 => 361u, // OpGroupNonUniformBitwiseXor
+                _ => throw new NotSupportedException($"Unsupported DXIL subgroup bitwise opKind {opKind}.")
+            };
+            uint r = AllocId();
+            Emit(_funcBody, opcode, _tUint, r, ConstU32(3u), 0u, uVal);
+            return new SpvVal(r, SpvScalarKind.Uint, 32);
+        }
         private void AddCapability(uint cap) { if (_capSet.Add(cap)) Emit(_capabilities, 17, cap); }
         private void AddExtension(string ext) { if (_extSet.Add(ext)) Emit(_extensions, 10, EncodeString(ext)); }
 

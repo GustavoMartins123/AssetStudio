@@ -552,4 +552,327 @@ internal static class UrpDeferredLighting
         float lenSq = n.LengthSquared();
         return lenSq > 1e-8f ? n / MathF.Sqrt(lenSq) : NumericsVector3.UnitY;
     }
+
+    internal static UrpGBufferTargets PackGBuffer(in UrpGBufferSurface surface, int normalEncodingMode)
+    {
+        var albedo = new NumericsVector3(
+            Math.Clamp(surface.Albedo.X, 0f, 1f),
+            Math.Clamp(surface.Albedo.Y, 0f, 1f),
+            Math.Clamp(surface.Albedo.Z, 0f, 1f));
+        int flags = surface.MaterialFlags & 0xFF;
+        if (surface.IsSpecularSetup)
+        {
+            flags |= MaterialFlagSpecularSetup;
+        }
+        else
+        {
+            flags &= ~MaterialFlagSpecularSetup;
+        }
+
+        float occlusion = Math.Clamp(surface.Occlusion, 0f, 1f);
+        NumericsVector3 rt1Rgb;
+        if ((flags & MaterialFlagSpecularSetup) != 0)
+        {
+            rt1Rgb = new NumericsVector3(
+                Math.Clamp(surface.SpecularColor.X, 0f, 1f),
+                Math.Clamp(surface.SpecularColor.Y, 0f, 1f),
+                Math.Clamp(surface.SpecularColor.Z, 0f, 1f));
+        }
+        else
+        {
+            float metallic = Math.Clamp(surface.Metallic, 0f, 1f);
+            float reflectivity = 0.04f * (1f - metallic) + metallic;
+            rt1Rgb = new NumericsVector3(reflectivity, reflectivity, reflectivity);
+        }
+
+        float lenSq = surface.Normal.LengthSquared();
+        var n = lenSq > 1e-8f ? surface.Normal / MathF.Sqrt(lenSq) : NumericsVector3.UnitY;
+        var packedNormal = normalEncodingMode switch
+        {
+            NormalEncodingOctahedral888 => PackOctNormal888(n),
+            NormalEncodingUnorm01 => n * 0.5f + new NumericsVector3(0.5f),
+            _ => n
+        };
+        float smoothness = Math.Clamp(surface.Smoothness, 0f, 1f);
+
+        return new UrpGBufferTargets(
+            new NumericsVector4(albedo, flags / 255f),
+            new NumericsVector4(rt1Rgb, occlusion),
+            new NumericsVector4(packedNormal, smoothness),
+            new NumericsVector4(
+                MathF.Max(0f, surface.BakedGiOrEmission.X),
+                MathF.Max(0f, surface.BakedGiOrEmission.Y),
+                MathF.Max(0f, surface.BakedGiOrEmission.Z),
+                1f));
+    }
+
+    internal static UrpGBufferSurface UnpackGBuffer(in UrpGBufferTargets targets, int normalEncodingMode)
+    {
+        var albedo = new NumericsVector3(
+            Math.Clamp(targets.Rt0.X, 0f, 1f),
+            Math.Clamp(targets.Rt0.Y, 0f, 1f),
+            Math.Clamp(targets.Rt0.Z, 0f, 1f));
+        int flags = (int)MathF.Floor(Math.Clamp(targets.Rt0.W, 0f, 1f) * 255f + 0.5f);
+        bool isSpecular = (flags & MaterialFlagSpecularSetup) != 0;
+
+        float occlusion = Math.Clamp(targets.Rt1.W, 0f, 1f);
+        float metallic;
+        NumericsVector3 specular;
+        if (isSpecular)
+        {
+            specular = new NumericsVector3(
+                Math.Clamp(targets.Rt1.X, 0f, 1f),
+                Math.Clamp(targets.Rt1.Y, 0f, 1f),
+                Math.Clamp(targets.Rt1.Z, 0f, 1f));
+            metallic = Math.Clamp((MathF.Max(specular.X, MathF.Max(specular.Y, specular.Z)) - 0.04f) / 0.96f, 0f, 1f);
+        }
+        else
+        {
+            float reflectivity = Math.Clamp(targets.Rt1.X, 0.04f, 1f);
+            metallic = Math.Clamp((reflectivity - 0.04f) / 0.96f, 0f, 1f);
+            specular = NumericsVector3.Lerp(new NumericsVector3(0.04f), albedo, metallic);
+        }
+
+        var rawN = new NumericsVector3(targets.Rt2.X, targets.Rt2.Y, targets.Rt2.Z);
+        var n = normalEncodingMode switch
+        {
+            NormalEncodingOctahedral888 => UnpackOctNormal888(rawN),
+            NormalEncodingUnorm01 => SafeNormalize(rawN * 2f - NumericsVector3.One),
+            _ => SafeNormalize(rawN)
+        };
+        float smoothness = Math.Clamp(targets.Rt2.W, 0f, 1f);
+        var gi = new NumericsVector3(
+            MathF.Max(0f, targets.Rt3.X),
+            MathF.Max(0f, targets.Rt3.Y),
+            MathF.Max(0f, targets.Rt3.Z));
+
+        return new UrpGBufferSurface(albedo, flags, metallic, specular, occlusion, n, smoothness, gi, isSpecular);
+    }
+
+    internal static NumericsVector4 EvaluateCpuReferencePixel(
+        in UrpGBufferTargets targets,
+        NumericsVector3 worldPos,
+        in UrpDeferredResolveParams resolve)
+    {
+        var s = UnpackGBuffer(in targets, resolve.NormalEncodingMode);
+        bool receiveShadows = (s.MaterialFlags & MaterialFlagReceiveShadowsOff) == 0;
+        bool specHighlights = (s.MaterialFlags & MaterialFlagSpecularHighlightsOff) == 0;
+        bool isSimpleLit = (s.MaterialFlags & MaterialFlagSimpleLit) != 0;
+
+        float ssao = resolve.SsaoActive ? Math.Clamp(resolve.SsaoFactor, 0f, 1f) : 1f;
+        float indirectAo = s.Occlusion * ssao;
+        float directAo = 1f - (1f - ssao) * Math.Clamp(resolve.SsaoDirectLightingStrength, 0f, 1f);
+
+        NumericsVector3 diffuseColor;
+        NumericsVector3 f0;
+        if (s.IsSpecularSetup)
+        {
+            float maxSpec = MathF.Max(s.SpecularColor.X, MathF.Max(s.SpecularColor.Y, s.SpecularColor.Z));
+            diffuseColor = s.Albedo * Math.Clamp(1f - maxSpec, 0f, 1f);
+            f0 = s.SpecularColor;
+        }
+        else
+        {
+            float oneMinusReflectivity = (1f - 0.04f) * (1f - s.Metallic);
+            diffuseColor = s.Albedo * oneMinusReflectivity;
+            f0 = NumericsVector3.Lerp(new NumericsVector3(0.04f), s.Albedo, s.Metallic);
+        }
+
+        float perceptualRoughness = Math.Clamp(1f - s.Smoothness, 0.045f, 1f);
+        float roughness = MathF.Max(perceptualRoughness * perceptualRoughness, 0.002f);
+
+        var viewDir = SafeNormalize(resolve.CameraPosition - worldPos);
+        var color = s.BakedGiOrEmission;
+
+        float fallbackWeight = Math.Clamp(resolve.FallbackIblWeight, 0f, 1f);
+        if (fallbackWeight > 0f && s.BakedGiOrEmission.LengthSquared() <= 1e-8f)
+        {
+            var hemi = s.Normal.Y >= 0f
+                ? NumericsVector3.Lerp(resolve.AmbientEquatorLinear, resolve.AmbientSkyLinear, s.Normal.Y)
+                : NumericsVector3.Lerp(resolve.AmbientEquatorLinear, resolve.AmbientGroundLinear, -s.Normal.Y);
+            color += diffuseColor * hemi * (indirectAo * fallbackWeight);
+            color += f0 * resolve.AmbientEquatorLinear * (0.25f * s.Smoothness * indirectAo * fallbackWeight);
+        }
+
+        // Main directional light.
+        if (resolve.MainLightColorLinear.LengthSquared() > 1e-10f)
+        {
+            var lightDir = SafeNormalize(resolve.MainLightDirection);
+            float shadow = receiveShadows ? Math.Clamp(resolve.MainLightShadowAttenuation, 0f, 1f) : 1f;
+            float atten = shadow * directAo;
+            color += EvaluateBrdf(s.Normal, viewDir, lightDir, diffuseColor, f0, roughness, s.Smoothness, specHighlights, isSimpleLit)
+                * (resolve.MainLightColorLinear * atten);
+        }
+
+        // Punctual lights.
+        var punctuals = resolve.PunctualLights;
+        if (punctuals != null)
+        {
+            for (int i = 0; i < punctuals.Count; i++)
+            {
+                var light = punctuals[i];
+                if (light.Range <= 1e-4f || light.ColorLinear.LengthSquared() <= 1e-10f)
+                {
+                    continue;
+                }
+
+                var toLight = light.Position - worldPos;
+                float distSq = toLight.LengthSquared();
+                float rangeSq = light.Range * light.Range;
+                if (distSq >= rangeSq || distSq <= 1e-10f)
+                {
+                    continue;
+                }
+
+                float invDist = 1f / MathF.Sqrt(distSq);
+                var lightDir = toLight * invDist;
+                float factor = distSq / rangeSq;
+                float smooth = Math.Clamp(1f - factor * factor, 0f, 1f);
+                float atten = (smooth * smooth) / MathF.Max(distSq, 1e-4f);
+
+                if (light.IsSpot)
+                {
+                    var spotDir = SafeNormalize(light.SpotDirection);
+                    float cd = NumericsVector3.Dot(-lightDir, spotDir);
+                    float denom = MathF.Max(light.InnerCos - light.OuterCos, 1e-4f);
+                    float spot = Math.Clamp((cd - light.OuterCos) / denom, 0f, 1f);
+                    atten *= spot * spot;
+                }
+
+                color += EvaluateBrdf(s.Normal, viewDir, lightDir, diffuseColor, f0, roughness, s.Smoothness, specHighlights, isSimpleLit)
+                    * (light.ColorLinear * (atten * directAo));
+            }
+        }
+
+        // Fog (1=Linear, 2=Exp, 3=Exp2).
+        int fogMode = resolve.FogMode;
+        if (fogMode is >= 1 and <= 3)
+        {
+            float dist = MathF.Max(0f, resolve.ViewDistance);
+            float fogFactor = fogMode switch
+            {
+                1 => Math.Clamp(dist * resolve.FogParamsLinear.Z + resolve.FogParamsLinear.W, 0f, 1f),
+                2 => Math.Clamp(MathF.Exp(-resolve.FogParamsLinear.Y * dist), 0f, 1f),
+                3 => Math.Clamp(MathF.Exp(-(resolve.FogParamsLinear.X * dist) * (resolve.FogParamsLinear.X * dist)), 0f, 1f),
+                _ => 1f
+            };
+            color = NumericsVector3.Lerp(resolve.FogColorLinear, color, fogFactor);
+        }
+
+        return new NumericsVector4(
+            MathF.Max(0f, color.X),
+            MathF.Max(0f, color.Y),
+            MathF.Max(0f, color.Z),
+            1f);
+    }
+
+    internal static void EvaluateCpuReferenceBuffer(
+        ReadOnlySpan<UrpGBufferTargets> gbuffers,
+        ReadOnlySpan<NumericsVector3> worldPositions,
+        Span<NumericsVector4> output,
+        in UrpDeferredResolveParams resolve)
+    {
+        int count = gbuffers.Length;
+        if (worldPositions.Length != count || output.Length < count)
+        {
+            throw new ArgumentException("GBuffer, world position, and output spans must have matching lengths.");
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            output[i] = EvaluateCpuReferencePixel(in gbuffers[i], worldPositions[i], in resolve);
+        }
+    }
+
+    private static NumericsVector3 EvaluateBrdf(
+        NumericsVector3 n,
+        NumericsVector3 v,
+        NumericsVector3 l,
+        NumericsVector3 diffuseColor,
+        NumericsVector3 f0,
+        float roughness,
+        float smoothness,
+        bool specHighlights,
+        bool isSimpleLit)
+    {
+        float ndotl = MathF.Max(NumericsVector3.Dot(n, l), 0f);
+        if (ndotl <= 1e-6f)
+        {
+            return NumericsVector3.Zero;
+        }
+
+        var result = diffuseColor;
+        if (specHighlights)
+        {
+            var h = SafeNormalize(l + v);
+            float ndoth = MathF.Max(NumericsVector3.Dot(n, h), 0f);
+            if (isSimpleLit)
+            {
+                float specPow = MathF.Pow(2f, 10f * smoothness + 1f);
+                result += f0 * MathF.Pow(ndoth, specPow);
+            }
+            else
+            {
+                float ldotH = MathF.Max(NumericsVector3.Dot(l, h), 0.1f);
+                float r2 = roughness * roughness;
+                float d = ndoth * ndoth * (r2 - 1f) + 1.00001f;
+                float normTerm = roughness * 4f + 2f;
+                float specTerm = r2 / ((d * d) * (ldotH * ldotH) * normTerm);
+                result += f0 * Math.Clamp(specTerm, 0f, 100f);
+            }
+        }
+
+        return result * ndotl;
+    }
+
+    private static NumericsVector3 SafeNormalize(NumericsVector3 v)
+    {
+        float lenSq = v.LengthSquared();
+        return lenSq > 1e-8f ? v / MathF.Sqrt(lenSq) : NumericsVector3.UnitY;
+    }
 }
+
+internal readonly record struct UrpGBufferSurface(
+    NumericsVector3 Albedo,
+    int MaterialFlags,
+    float Metallic,
+    NumericsVector3 SpecularColor,
+    float Occlusion,
+    NumericsVector3 Normal,
+    float Smoothness,
+    NumericsVector3 BakedGiOrEmission,
+    bool IsSpecularSetup = false);
+
+internal readonly record struct UrpGBufferTargets(
+    NumericsVector4 Rt0,
+    NumericsVector4 Rt1,
+    NumericsVector4 Rt2,
+    NumericsVector4 Rt3);
+
+internal readonly record struct UrpDeferredPunctualLight(
+    NumericsVector3 Position,
+    float Range,
+    NumericsVector3 ColorLinear,
+    NumericsVector3 SpotDirection = default,
+    float InnerCos = 0.9f,
+    float OuterCos = 0.7f,
+    bool IsSpot = false);
+
+internal readonly record struct UrpDeferredResolveParams(
+    NumericsVector3 CameraPosition,
+    NumericsVector3 MainLightDirection,
+    NumericsVector3 MainLightColorLinear,
+    float MainLightShadowAttenuation = 1f,
+    NumericsVector3 AmbientSkyLinear = default,
+    NumericsVector3 AmbientEquatorLinear = default,
+    NumericsVector3 AmbientGroundLinear = default,
+    float FallbackIblWeight = 1f,
+    bool SsaoActive = false,
+    float SsaoFactor = 1f,
+    float SsaoDirectLightingStrength = 0.25f,
+    int NormalEncodingMode = UrpDeferredLighting.NormalEncodingRawSigned,
+    NumericsVector3 FogColorLinear = default,
+    NumericsVector4 FogParamsLinear = default,
+    int FogMode = 0,
+    float ViewDistance = 0f,
+    IReadOnlyList<UrpDeferredPunctualLight>? PunctualLights = null);

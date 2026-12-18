@@ -1,0 +1,1155 @@
+#nullable enable
+using System;
+using System.Buffers;
+using System.Collections;
+using System.Collections.Generic;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector2 = System.Numerics.Vector2;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services.Pipelines;
+
+internal enum SrpPostProcessPassId
+{
+    DepthOfField = 0,
+    MotionBlur = 1,
+    PaniniProjection = 2,
+    Bloom = 3,
+    LensDistortion = 4,
+    ChromaticAberration = 5,
+    Vignette = 6,
+    ColorGrading = 7,
+    FilmGrain = 8
+}
+
+internal sealed record SrpExtendedDofOverride(
+    AdvancedDofMode? Mode = null,
+    float? NearFocusStart = null,
+    float? NearFocusEnd = null,
+    float? FarFocusStart = null,
+    float? FarFocusEnd = null,
+    float? MaxRadius = null,
+    float? FocusDistance = null,
+    float? FocalLength = null,
+    float? Aperture = null,
+    int? BladeCount = null,
+    bool? HighQualitySampling = null);
+
+internal readonly record struct EvaluatedSrpExtendedDof(
+    AdvancedDofMode Mode,
+    float NearFocusStart,
+    float NearFocusEnd,
+    float FarFocusStart,
+    float FarFocusEnd,
+    float MaxRadius,
+    float FocusDistance,
+    float FocalLength,
+    float Aperture,
+    int BladeCount,
+    bool HighQualitySampling)
+{
+    internal bool IsActive => Mode != AdvancedDofMode.Off && MaxRadius > 1e-4f;
+
+    internal static EvaluatedSrpExtendedDof Default => new(
+        AdvancedDofMode.Off, 0f, 4f, 10f, 30f, 1f, 10f, 50f, 5.6f, 5, false);
+}
+
+internal sealed record SrpExtendedMotionBlurOverride(
+    float? Intensity = null,
+    float? Clamp = null,
+    int? Quality = null,
+    float? MinimumVelocity = null,
+    float? MaximumVelocity = null,
+    float? ShutterAngle = null);
+
+internal readonly record struct EvaluatedSrpExtendedMotionBlur(
+    float Intensity,
+    float Clamp,
+    int Quality,
+    float MinimumVelocity,
+    float MaximumVelocity,
+    float ShutterAngle)
+{
+    internal bool IsActive => Intensity > 1e-4f && ShutterAngle > 0f;
+
+    internal static EvaluatedSrpExtendedMotionBlur Default => new(0f, 0.05f, 1, 2f, 200f, 180f);
+}
+
+internal sealed record SrpExtendedChromaticAberrationOverride(
+    float? Intensity = null,
+    Scene3DAssetRef? SpectralLut = null,
+    int? MaxSamples = null);
+
+internal readonly record struct EvaluatedSrpExtendedChromaticAberration(
+    float Intensity,
+    Scene3DAssetRef SpectralLut,
+    int MaxSamples)
+{
+    internal bool IsActive => Intensity > 1e-4f;
+
+    internal static EvaluatedSrpExtendedChromaticAberration Default => new(0f, Scene3DAssetRef.Empty, 8);
+}
+
+internal sealed record SrpExtendedFilmGrainOverride(
+    AdvancedFilmGrainType? LookupType = null,
+    float? Intensity = null,
+    float? Response = null,
+    Scene3DAssetRef? CustomTexture = null);
+
+internal readonly record struct EvaluatedSrpExtendedFilmGrain(
+    AdvancedFilmGrainType LookupType,
+    float Intensity,
+    float Response,
+    Scene3DAssetRef CustomTexture)
+{
+    internal bool IsActive => Intensity > 1e-4f;
+
+    internal static EvaluatedSrpExtendedFilmGrain Default => new(AdvancedFilmGrainType.Thin1, 0f, 0.8f, Scene3DAssetRef.Empty);
+}
+
+internal sealed record SrpExtendedLensDistortionOverride(
+    float? Intensity = null,
+    float? XMultiplier = null,
+    float? YMultiplier = null,
+    NumericsVector2? Center = null,
+    float? Scale = null);
+
+internal readonly record struct EvaluatedSrpExtendedLensDistortion(
+    float Intensity,
+    float XMultiplier,
+    float YMultiplier,
+    NumericsVector2 Center,
+    float Scale)
+{
+    internal bool IsActive => MathF.Abs(Intensity) > 1e-4f && (XMultiplier > 1e-4f || YMultiplier > 1e-4f);
+
+    internal static EvaluatedSrpExtendedLensDistortion Default => new(0f, 1f, 1f, new NumericsVector2(0.5f, 0.5f), 1f);
+}
+
+internal sealed record SrpSplitToningOverride(
+    NumericsVector3? Shadows = null,
+    NumericsVector3? Highlights = null,
+    float? Balance = null);
+
+internal readonly record struct EvaluatedSrpSplitToning(
+    NumericsVector3 Shadows,
+    NumericsVector3 Highlights,
+    float Balance)
+{
+    private static readonly NumericsVector3 NeutralGrey = new(0.5f, 0.5f, 0.5f);
+
+    internal bool IsActive =>
+        (Shadows - NeutralGrey).LengthSquared() > 1e-6f
+        || (Highlights - NeutralGrey).LengthSquared() > 1e-6f
+        || MathF.Abs(Balance) > 1e-4f;
+
+    internal static EvaluatedSrpSplitToning Default => new(NeutralGrey, NeutralGrey, 0f);
+}
+
+internal sealed record SrpExtendedColorGradingOverride(
+    SrpSplitToningOverride? SplitToning = null,
+    Scene3DUrpShadowsMidtonesHighlightsOverride? ShadowsMidtonesHighlights = null,
+    Scene3DUrpLiftGammaGainOverride? LiftGammaGain = null);
+
+internal readonly record struct EvaluatedSrpExtendedColorGrading(
+    EvaluatedSrpSplitToning SplitToning,
+    Scene3DUrpShadowsMidtonesHighlightsState ShadowsMidtonesHighlights,
+    Scene3DUrpLiftGammaGainState LiftGammaGain)
+{
+    internal bool IsActive =>
+        SplitToning.IsActive
+        || (ShadowsMidtonesHighlights.Shadows - NumericsVector4.One).LengthSquared() > 1e-6f
+        || (ShadowsMidtonesHighlights.Midtones - NumericsVector4.One).LengthSquared() > 1e-6f
+        || (ShadowsMidtonesHighlights.Highlights - NumericsVector4.One).LengthSquared() > 1e-6f
+        || (LiftGammaGain.Lift - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f
+        || (LiftGammaGain.Gamma - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f
+        || (LiftGammaGain.Gain - Scene3DUrpLiftGammaGainState.NeutralTrackball).LengthSquared() > 1e-6f;
+
+    internal static EvaluatedSrpExtendedColorGrading Default => new(
+        EvaluatedSrpSplitToning.Default,
+        Scene3DUrpShadowsMidtonesHighlightsState.Default,
+        Scene3DUrpLiftGammaGainState.Default);
+}
+
+internal sealed record SrpExtendedPostProcessVolume(
+    string Name,
+    bool IsGlobal,
+    float Priority,
+    float Weight,
+    float BlendDistance,
+    int Layer,
+    IReadOnlyList<Scene3DVolumeCollider> Colliders,
+    SrpExtendedDofOverride? DepthOfField = null,
+    SrpExtendedMotionBlurOverride? MotionBlur = null,
+    SrpExtendedChromaticAberrationOverride? ChromaticAberration = null,
+    SrpExtendedFilmGrainOverride? FilmGrain = null,
+    SrpExtendedLensDistortionOverride? LensDistortion = null,
+    SrpExtendedColorGradingOverride? ColorGrading = null);
+
+internal readonly record struct EvaluatedSrpExtendedPostProcess(
+    EvaluatedSrpExtendedDof DepthOfField,
+    EvaluatedSrpExtendedMotionBlur MotionBlur,
+    EvaluatedSrpExtendedChromaticAberration ChromaticAberration,
+    EvaluatedSrpExtendedFilmGrain FilmGrain,
+    EvaluatedSrpExtendedLensDistortion LensDistortion,
+    EvaluatedSrpExtendedColorGrading ColorGrading)
+{
+    internal bool HasAnyActivePass =>
+        DepthOfField.IsActive
+        || MotionBlur.IsActive
+        || ChromaticAberration.IsActive
+        || FilmGrain.IsActive
+        || LensDistortion.IsActive
+        || ColorGrading.IsActive;
+
+    internal static EvaluatedSrpExtendedPostProcess Default => new(
+        EvaluatedSrpExtendedDof.Default,
+        EvaluatedSrpExtendedMotionBlur.Default,
+        EvaluatedSrpExtendedChromaticAberration.Default,
+        EvaluatedSrpExtendedFilmGrain.Default,
+        EvaluatedSrpExtendedLensDistortion.Default,
+        EvaluatedSrpExtendedColorGrading.Default);
+}
+
+internal readonly record struct PackedSrpExtendedPostProcessUniforms(
+    AdvancedDofCb DofCb,
+    AdvancedMotionBlurCb MotionBlurCb,
+    AdvancedSplitToningCb SplitToningCb,
+    AdvancedFinalPostFxCb FinalCb,
+    NumericsVector4 Lift,
+    NumericsVector4 Gamma,
+    NumericsVector4 Gain,
+    NumericsVector4 SmhShadows,
+    NumericsVector4 SmhMidtones,
+    NumericsVector4 SmhHighlights,
+    NumericsVector4 SmhLimits,
+    IReadOnlyDictionary<string, NumericsVector4> NamedVectors);
+
+internal static class SrpExtendedPostProcessEvaluator
+{
+    internal static float ComputeVolumeWeight(SrpExtendedPostProcessVolume volume, NumericsVector3 anchor)
+    {
+        float weight = Math.Clamp(volume.Weight, 0f, 1f);
+        if (weight <= 0f) return 0f;
+        if (volume.IsGlobal) return weight;
+        if (volume.Colliders.Count == 0) return 0f;
+
+        float minDistSq = float.PositiveInfinity;
+        for (int i = 0; i < volume.Colliders.Count; i++)
+        {
+            float d2 = volume.Colliders[i].DistanceSquared(anchor);
+            if (d2 < minDistSq) minDistSq = d2;
+        }
+
+        if (minDistSq <= 0f) return weight;
+        float blend = MathF.Max(0f, volume.BlendDistance);
+        if (blend <= 1e-6f) return 0f;
+        float dist = MathF.Sqrt(minDistSq);
+        if (dist >= blend) return 0f;
+        return weight * (1f - dist / blend);
+    }
+
+    internal static EvaluatedSrpExtendedPostProcess Evaluate(
+        IReadOnlyList<SrpExtendedPostProcessVolume>? volumes,
+        NumericsVector3 anchor,
+        uint layerMask = uint.MaxValue)
+    {
+        if (volumes == null || volumes.Count == 0)
+        {
+            return EvaluatedSrpExtendedPostProcess.Default;
+        }
+
+        var ordered = new List<(SrpExtendedPostProcessVolume Volume, int Index)>(volumes.Count);
+        for (int i = 0; i < volumes.Count; i++)
+        {
+            var v = volumes[i];
+            if (v.Layer is >= 0 and < 32 && (layerMask & (1u << v.Layer)) == 0)
+            {
+                continue;
+            }
+            ordered.Add((v, i));
+        }
+        ordered.Sort(static (a, b) =>
+        {
+            int p = a.Volume.Priority.CompareTo(b.Volume.Priority);
+            return p != 0 ? p : a.Index.CompareTo(b.Index);
+        });
+
+        var dof = EvaluatedSrpExtendedDof.Default;
+        var mb = EvaluatedSrpExtendedMotionBlur.Default;
+        var ca = EvaluatedSrpExtendedChromaticAberration.Default;
+        var fg = EvaluatedSrpExtendedFilmGrain.Default;
+        var ld = EvaluatedSrpExtendedLensDistortion.Default;
+        var st = EvaluatedSrpSplitToning.Default;
+        var smh = Scene3DUrpShadowsMidtonesHighlightsState.Default;
+        var lgg = Scene3DUrpLiftGammaGainState.Default;
+
+        for (int i = 0; i < ordered.Count; i++)
+        {
+            var v = ordered[i].Volume;
+            float t = ComputeVolumeWeight(v, anchor);
+            if (t <= 0f) continue;
+
+            if (v.DepthOfField is { } d)
+            {
+                dof = new EvaluatedSrpExtendedDof(
+                    d.Mode.HasValue ? (t >= 0.5f ? d.Mode.Value : dof.Mode) : dof.Mode,
+                    LerpOpt(dof.NearFocusStart, d.NearFocusStart, t),
+                    LerpOpt(dof.NearFocusEnd, d.NearFocusEnd, t),
+                    LerpOpt(dof.FarFocusStart, d.FarFocusStart, t),
+                    LerpOpt(dof.FarFocusEnd, d.FarFocusEnd, t),
+                    LerpOpt(dof.MaxRadius, d.MaxRadius, t),
+                    LerpOpt(dof.FocusDistance, d.FocusDistance, t),
+                    LerpOpt(dof.FocalLength, d.FocalLength, t),
+                    LerpOpt(dof.Aperture, d.Aperture, t),
+                    d.BladeCount.HasValue ? (int)MathF.Round(Lerp(dof.BladeCount, d.BladeCount.Value, t)) : dof.BladeCount,
+                    d.HighQualitySampling.HasValue ? (t >= 0.5f ? d.HighQualitySampling.Value : dof.HighQualitySampling) : dof.HighQualitySampling);
+            }
+
+            if (v.MotionBlur is { } m)
+            {
+                mb = new EvaluatedSrpExtendedMotionBlur(
+                    Math.Clamp(LerpOpt(mb.Intensity, m.Intensity, t), 0f, 1f),
+                    Math.Clamp(LerpOpt(mb.Clamp, m.Clamp, t), 0f, 0.2f),
+                    m.Quality.HasValue ? (t >= 0.5f ? m.Quality.Value : mb.Quality) : mb.Quality,
+                    MathF.Max(0f, LerpOpt(mb.MinimumVelocity, m.MinimumVelocity, t)),
+                    MathF.Max(0f, LerpOpt(mb.MaximumVelocity, m.MaximumVelocity, t)),
+                    Math.Clamp(LerpOpt(mb.ShutterAngle, m.ShutterAngle, t), 0f, 360f));
+            }
+
+            if (v.ChromaticAberration is { } c)
+            {
+                ca = new EvaluatedSrpExtendedChromaticAberration(
+                    Math.Clamp(LerpOpt(ca.Intensity, c.Intensity, t), 0f, 1f),
+                    c.SpectralLut.HasValue && t >= 0.5f ? c.SpectralLut.Value : ca.SpectralLut,
+                    c.MaxSamples.HasValue ? Math.Max(1, (int)MathF.Round(Lerp(ca.MaxSamples, c.MaxSamples.Value, t))) : ca.MaxSamples);
+            }
+
+            if (v.FilmGrain is { } f)
+            {
+                fg = new EvaluatedSrpExtendedFilmGrain(
+                    f.LookupType.HasValue && t >= 0.5f ? f.LookupType.Value : fg.LookupType,
+                    Math.Clamp(LerpOpt(fg.Intensity, f.Intensity, t), 0f, 1f),
+                    Math.Clamp(LerpOpt(fg.Response, f.Response, t), 0f, 1f),
+                    f.CustomTexture.HasValue && t >= 0.5f ? f.CustomTexture.Value : fg.CustomTexture);
+            }
+
+            if (v.LensDistortion is { } l)
+            {
+                ld = new EvaluatedSrpExtendedLensDistortion(
+                    Math.Clamp(LerpOpt(ld.Intensity, l.Intensity, t), -1f, 1f),
+                    Math.Clamp(LerpOpt(ld.XMultiplier, l.XMultiplier, t), 0f, 1f),
+                    Math.Clamp(LerpOpt(ld.YMultiplier, l.YMultiplier, t), 0f, 1f),
+                    l.Center.HasValue ? NumericsVector2.Lerp(ld.Center, l.Center.Value, t) : ld.Center,
+                    Math.Clamp(LerpOpt(ld.Scale, l.Scale, t), 0.01f, 5f));
+            }
+
+            if (v.ColorGrading is { } cg)
+            {
+                if (cg.SplitToning is { } sto)
+                {
+                    st = new EvaluatedSrpSplitToning(
+                        sto.Shadows.HasValue ? NumericsVector3.Lerp(st.Shadows, sto.Shadows.Value, t) : st.Shadows,
+                        sto.Highlights.HasValue ? NumericsVector3.Lerp(st.Highlights, sto.Highlights.Value, t) : st.Highlights,
+                        Math.Clamp(LerpOpt(st.Balance, sto.Balance, t), -100f, 100f));
+                }
+
+                if (cg.ShadowsMidtonesHighlights is { } smho)
+                {
+                    smh = new Scene3DUrpShadowsMidtonesHighlightsState(
+                        smho.Shadows.HasValue ? NumericsVector4.Lerp(smh.Shadows, smho.Shadows.Value, t) : smh.Shadows,
+                        smho.Midtones.HasValue ? NumericsVector4.Lerp(smh.Midtones, smho.Midtones.Value, t) : smh.Midtones,
+                        smho.Highlights.HasValue ? NumericsVector4.Lerp(smh.Highlights, smho.Highlights.Value, t) : smh.Highlights,
+                        LerpOpt(smh.ShadowsStart, smho.ShadowsStart, t),
+                        LerpOpt(smh.ShadowsEnd, smho.ShadowsEnd, t),
+                        LerpOpt(smh.HighlightsStart, smho.HighlightsStart, t),
+                        LerpOpt(smh.HighlightsEnd, smho.HighlightsEnd, t));
+                }
+
+                if (cg.LiftGammaGain is { } lggo)
+                {
+                    lgg = new Scene3DUrpLiftGammaGainState(
+                        lggo.Lift.HasValue ? NumericsVector4.Lerp(lgg.Lift, lggo.Lift.Value, t) : lgg.Lift,
+                        lggo.Gamma.HasValue ? NumericsVector4.Lerp(lgg.Gamma, lggo.Gamma.Value, t) : lgg.Gamma,
+                        lggo.Gain.HasValue ? NumericsVector4.Lerp(lgg.Gain, lggo.Gain.Value, t) : lgg.Gain);
+                }
+            }
+        }
+
+        return new EvaluatedSrpExtendedPostProcess(
+            dof,
+            mb,
+            ca,
+            fg,
+            ld,
+            new EvaluatedSrpExtendedColorGrading(st, smh, lgg));
+    }
+
+    /// <summary>
+    /// Returns Unity's exact version-aware post-processing pass sequence for URP and HDRP.
+    /// In URP (UberPost): DoF -> MotionBlur -> ChromaticAberration -> ColorGrading -> LensDistortion -> FilmGrain
+    /// (with HDRP evaluating LensDistortion before ChromaticAberration and ColorGrading before FilmGrain).
+    /// </summary>
+    internal static IReadOnlyList<SrpPostProcessPassId> GetOrderedPassSequence(
+        RenderPipelineKind pipeline,
+        int majorVersion,
+        int minorVersion,
+        in EvaluatedSrpExtendedPostProcess state)
+    {
+        var order = new List<SrpPostProcessPassId>(6);
+        if (state.DepthOfField.IsActive) order.Add(SrpPostProcessPassId.DepthOfField);
+        if (state.MotionBlur.IsActive) order.Add(SrpPostProcessPassId.MotionBlur);
+
+        if (pipeline == RenderPipelineKind.Hdrp)
+        {
+            // HDRP 7-17 UberPost: DoF -> MotionBlur -> LensDistortion -> ChromaticAberration -> ColorGrading -> FilmGrain.
+            if (state.LensDistortion.IsActive) order.Add(SrpPostProcessPassId.LensDistortion);
+            if (state.ChromaticAberration.IsActive) order.Add(SrpPostProcessPassId.ChromaticAberration);
+            if (state.ColorGrading.IsActive) order.Add(SrpPostProcessPassId.ColorGrading);
+            if (state.FilmGrain.IsActive) order.Add(SrpPostProcessPassId.FilmGrain);
+        }
+        else
+        {
+            // URP 7-17 UberPost: DoF -> MotionBlur -> (URP 14+: LensDistortion before CA) -> ColorGrading -> FilmGrain.
+            bool urp14OrNewer = majorVersion >= 6000 || majorVersion >= 2022 || (majorVersion is >= 14 and < 1000);
+            if (urp14OrNewer)
+            {
+                if (state.LensDistortion.IsActive) order.Add(SrpPostProcessPassId.LensDistortion);
+                if (state.ChromaticAberration.IsActive) order.Add(SrpPostProcessPassId.ChromaticAberration);
+            }
+            else
+            {
+                if (state.ChromaticAberration.IsActive) order.Add(SrpPostProcessPassId.ChromaticAberration);
+                if (state.LensDistortion.IsActive) order.Add(SrpPostProcessPassId.LensDistortion);
+            }
+            if (state.ColorGrading.IsActive) order.Add(SrpPostProcessPassId.ColorGrading);
+            if (state.FilmGrain.IsActive) order.Add(SrpPostProcessPassId.FilmGrain);
+        }
+
+        return order;
+    }
+
+    internal static PackedSrpExtendedPostProcessUniforms PackUniforms(
+        in EvaluatedSrpExtendedPostProcess state,
+        int width,
+        int height,
+        float seed = 0f,
+        NumericsMatrix4x4? invViewProj = null,
+        NumericsMatrix4x4? prevViewProj = null)
+    {
+        float w = MathF.Max(1f, width);
+        float h = MathF.Max(1f, height);
+        float aspect = w / h;
+
+        var dofCb = new AdvancedDofCb
+        {
+            Params0 = new NumericsVector4((int)state.DepthOfField.Mode, state.DepthOfField.MaxRadius, state.DepthOfField.FocusDistance, state.DepthOfField.FocalLength),
+            Params1 = new NumericsVector4(state.DepthOfField.NearFocusStart, state.DepthOfField.NearFocusEnd, state.DepthOfField.FarFocusStart, state.DepthOfField.FarFocusEnd),
+            Params2 = new NumericsVector4(state.DepthOfField.Aperture, state.DepthOfField.BladeCount, state.DepthOfField.HighQualitySampling ? 1f : 0f, 0f),
+            ZBufferParams = new NumericsVector4(0f, 1f, 0f, 1f),
+            Params4 = new NumericsVector4(1f / w, 1f / h, w, h)
+        };
+
+        var mbCb = new AdvancedMotionBlurCb
+        {
+            InvViewProj = invViewProj ?? NumericsMatrix4x4.Identity,
+            PrevViewProj = prevViewProj ?? NumericsMatrix4x4.Identity,
+            Params0 = new NumericsVector4(state.MotionBlur.Intensity, state.MotionBlur.Clamp, state.MotionBlur.Quality, state.MotionBlur.ShutterAngle / 360f),
+            Params1 = new NumericsVector4(state.MotionBlur.MinimumVelocity, state.MotionBlur.MaximumVelocity, 1f / w, 1f / h)
+        };
+
+        var st = state.ColorGrading.SplitToning;
+        var stCb = new AdvancedSplitToningCb
+        {
+            ShadowsAndBalance = new NumericsVector4(st.Shadows, st.Balance * 0.01f),
+            HighlightsAndFlag = new NumericsVector4(st.Highlights, st.IsActive ? 1f : 0f)
+        };
+
+        var ld = state.LensDistortion;
+        var ca = state.ChromaticAberration;
+        var fg = state.FilmGrain;
+        float theta = MathF.Acos(Math.Clamp(1f - MathF.Abs(ld.Intensity), 0f, 1f));
+        float rcpScale = 1f / MathF.Max(ld.Scale, 0.01f);
+        var finalCb = new AdvancedFinalPostFxCb
+        {
+            LensP1 = new NumericsVector4(ld.Center.X * 2f - 1f, ld.Center.Y * 2f - 1f, MathF.Max(ld.XMultiplier, 1e-4f), MathF.Max(ld.YMultiplier, 1e-4f)),
+            LensP2 = new NumericsVector4(ld.Intensity >= 0f ? theta : 1f / MathF.Max(theta, 1e-4f), rcpScale, ld.Intensity, aspect),
+            CaAndGrain0 = new NumericsVector4(ca.Intensity, ca.MaxSamples, fg.Intensity, fg.Response),
+            ScreenAndSeed = new NumericsVector4(w, h, (int)fg.LookupType, seed)
+        };
+
+        var smh = state.ColorGrading.ShadowsMidtonesHighlights;
+        var lgg = state.ColorGrading.LiftGammaGain;
+        var smhLimits = new NumericsVector4(smh.ShadowsStart, smh.ShadowsEnd, smh.HighlightsStart, smh.HighlightsEnd);
+
+        var named = new Dictionary<string, NumericsVector4>(StringComparer.Ordinal)
+        {
+            ["_CoCParams"] = dofCb.Params1,
+            ["_DofParams0"] = dofCb.Params0,
+            ["_DofParams2"] = dofCb.Params2,
+            ["_MotionBlurParams0"] = mbCb.Params0,
+            ["_MotionBlurParams1"] = mbCb.Params1,
+            ["_Distortion_Params1"] = finalCb.LensP1,
+            ["_Distortion_Params2"] = finalCb.LensP2,
+            ["_ChromaticAberration_Params"] = new NumericsVector4(ca.Intensity, ca.MaxSamples, ca.SpectralLut.IsValid ? 1f : 0f, 0f),
+            ["_Grain_Params"] = new NumericsVector4(fg.Intensity, fg.Response, (int)fg.LookupType, seed),
+            ["_SplitShadows"] = stCb.ShadowsAndBalance,
+            ["_SplitHighlights"] = stCb.HighlightsAndFlag,
+            ["_Lift"] = lgg.Lift,
+            ["_Gamma"] = lgg.Gamma,
+            ["_Gain"] = lgg.Gain,
+            ["_Shadows"] = smh.Shadows,
+            ["_Midtones"] = smh.Midtones,
+            ["_Highlights"] = smh.Highlights,
+            ["_ShaHiLimits"] = smhLimits
+        };
+
+        return new PackedSrpExtendedPostProcessUniforms(
+            dofCb, mbCb, stCb, finalCb,
+            lgg.Lift, lgg.Gamma, lgg.Gain,
+            smh.Shadows, smh.Midtones, smh.Highlights, smhLimits,
+            named);
+    }
+
+    internal static void EvaluateCpuReferenceBuffer(
+        ReadOnlySpan<NumericsVector4> inputRgba,
+        Span<NumericsVector4> outputRgba,
+        int width,
+        int height,
+        RenderPipelineKind pipeline,
+        int majorVersion,
+        int minorVersion,
+        in EvaluatedSrpExtendedPostProcess state,
+        ReadOnlySpan<float> linearDepth = default,
+        ReadOnlySpan<NumericsVector2> velocityUv = default,
+        uint grainSeed = 1u)
+    {
+        int count = width * height;
+        if (width <= 0 || height <= 0 || inputRgba.Length < count || outputRgba.Length < count)
+        {
+            throw new ArgumentException("Invalid image dimensions or buffer lengths.");
+        }
+
+        inputRgba[..count].CopyTo(outputRgba[..count]);
+        if (!state.HasAnyActivePass)
+        {
+            return;
+        }
+
+        var passes = GetOrderedPassSequence(pipeline, majorVersion, minorVersion, in state);
+        var scratchArr = ArrayPool<NumericsVector4>.Shared.Rent(count);
+        try
+        {
+            Span<NumericsVector4> scratch = scratchArr.AsSpan(0, count);
+            for (int p = 0; p < passes.Count; p++)
+            {
+                switch (passes[p])
+                {
+                    case SrpPostProcessPassId.DepthOfField:
+                        outputRgba[..count].CopyTo(scratch);
+                        var dof = state.DepthOfField;
+                        ApplyDepthOfField(scratch, outputRgba[..count], linearDepth, width, height, in dof);
+                        break;
+                    case SrpPostProcessPassId.MotionBlur:
+                        outputRgba[..count].CopyTo(scratch);
+                        var mb = state.MotionBlur;
+                        ApplyMotionBlur(scratch, outputRgba[..count], velocityUv, width, height, in mb);
+                        break;
+                    case SrpPostProcessPassId.LensDistortion:
+                        outputRgba[..count].CopyTo(scratch);
+                        var ld = state.LensDistortion;
+                        ApplyLensDistortion(scratch, outputRgba[..count], width, height, in ld);
+                        break;
+                    case SrpPostProcessPassId.ChromaticAberration:
+                        outputRgba[..count].CopyTo(scratch);
+                        var ca = state.ChromaticAberration;
+                        ApplyChromaticAberration(scratch, outputRgba[..count], width, height, in ca);
+                        break;
+                    case SrpPostProcessPassId.ColorGrading:
+                        var cg = state.ColorGrading;
+                        ApplyColorGradingInPlace(outputRgba[..count], in cg);
+                        break;
+                    case SrpPostProcessPassId.FilmGrain:
+                        var fg = state.FilmGrain;
+                        ApplyFilmGrainInPlace(outputRgba[..count], width, height, in fg, grainSeed);
+                        break;
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<NumericsVector4>.Shared.Return(scratchArr);
+        }
+    }
+
+    private static void ApplyDepthOfField(
+        ReadOnlySpan<NumericsVector4> src,
+        Span<NumericsVector4> dst,
+        ReadOnlySpan<float> depth,
+        int w,
+        int h,
+        in EvaluatedSrpExtendedDof dof)
+    {
+        bool hasDepth = depth.Length >= w * h;
+        int radiusLimit = Math.Clamp((int)MathF.Ceiling(dof.MaxRadius), 1, 6);
+        int samples = dof.Mode == AdvancedDofMode.Bokeh ? Math.Clamp(dof.BladeCount, 3, 9) : 8;
+        if (dof.HighQualitySampling) samples = Math.Min(samples * 2, 16);
+
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int idx = y * w + x;
+                float d = hasDepth ? depth[idx] : dof.FarFocusEnd;
+                float coc = ComputeCoC(d, in dof);
+                if (coc <= 1e-4f)
+                {
+                    dst[idx] = src[idx];
+                    continue;
+                }
+
+                float r = coc * radiusLimit;
+                var acc = src[idx];
+                float weightSum = 1f;
+                for (int s = 0; s < samples; s++)
+                {
+                    float angle = (MathF.Tau * s) / samples;
+                    int sx = Math.Clamp((int)MathF.Round(x + MathF.Cos(angle) * r), 0, w - 1);
+                    int sy = Math.Clamp((int)MathF.Round(y + MathF.Sin(angle) * r), 0, h - 1);
+                    float wSample = dof.Mode == AdvancedDofMode.Bokeh ? 1f : 0.75f;
+                    acc += src[sy * w + sx] * wSample;
+                    weightSum += wSample;
+                }
+                dst[idx] = acc / weightSum;
+            }
+        }
+    }
+
+    internal static float ComputeCoC(float depth, in EvaluatedSrpExtendedDof dof)
+    {
+        if (dof.Mode == AdvancedDofMode.Bokeh)
+        {
+            float f = dof.FocalLength * 0.001f;
+            float s1 = MathF.Max(dof.FocusDistance, f + 1e-3f);
+            float n = MathF.Max(dof.Aperture, 0.1f);
+            float coc = MathF.Abs(depth - s1) * (f * f) / (n * MathF.Max(depth, 1e-3f) * (s1 - f));
+            return Math.Clamp(coc * 20f, 0f, 1f);
+        }
+
+        if (depth < dof.NearFocusEnd)
+        {
+            return Math.Clamp((dof.NearFocusEnd - depth) / MathF.Max(dof.NearFocusEnd - dof.NearFocusStart, 1e-4f), 0f, 1f);
+        }
+        if (depth > dof.FarFocusStart)
+        {
+            return Math.Clamp((depth - dof.FarFocusStart) / MathF.Max(dof.FarFocusEnd - dof.FarFocusStart, 1e-4f), 0f, 1f);
+        }
+        return 0f;
+    }
+
+    private static void ApplyMotionBlur(
+        ReadOnlySpan<NumericsVector4> src,
+        Span<NumericsVector4> dst,
+        ReadOnlySpan<NumericsVector2> velocity,
+        int w,
+        int h,
+        in EvaluatedSrpExtendedMotionBlur mb)
+    {
+        if (velocity.Length < w * h)
+        {
+            src.CopyTo(dst);
+            return;
+        }
+        int taps = mb.Quality switch { 0 => 3, 2 => 7, _ => 5 };
+        float scale = mb.Intensity * (mb.ShutterAngle / 180f);
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int idx = y * w + x;
+                var v = velocity[idx] * scale;
+                float len = v.Length();
+                float minUv = mb.MinimumVelocity / MathF.Max(w, h);
+                float maxUv = MathF.Min(mb.Clamp, mb.MaximumVelocity / MathF.Max(w, h));
+                if (len <= minUv || maxUv <= 1e-6f)
+                {
+                    dst[idx] = src[idx];
+                    continue;
+                }
+                if (len > maxUv) v *= maxUv / len;
+
+                var acc = NumericsVector4.Zero;
+                for (int t = 0; t < taps; t++)
+                {
+                    float offset = taps == 1 ? 0f : (t / (float)(taps - 1)) - 0.5f;
+                    float u = (x + 0.5f) / w + v.X * offset;
+                    float vv = (y + 0.5f) / h + v.Y * offset;
+                    acc += SampleBilinear(src, w, h, u, vv);
+                }
+                dst[idx] = acc / taps;
+            }
+        }
+    }
+
+    private static void ApplyLensDistortion(
+        ReadOnlySpan<NumericsVector4> src,
+        Span<NumericsVector4> dst,
+        int w,
+        int h,
+        in EvaluatedSrpExtendedLensDistortion ld)
+    {
+        float invScale = 1f / MathF.Max(ld.Scale, 0.01f);
+        float k = ld.Intensity;
+        for (int y = 0; y < h; y++)
+        {
+            float v = (y + 0.5f) / h;
+            for (int x = 0; x < w; x++)
+            {
+                float u = (x + 0.5f) / w;
+                float dx = (u - ld.Center.X) * invScale * ld.XMultiplier;
+                float dy = (v - ld.Center.Y) * invScale * ld.YMultiplier;
+                float r2 = dx * dx + dy * dy;
+                float factor = 1f + k * r2;
+                float su = ld.Center.X + dx * factor;
+                float sv = ld.Center.Y + dy * factor;
+                dst[y * w + x] = SampleBilinear(src, w, h, su, sv);
+            }
+        }
+    }
+
+    private static void ApplyChromaticAberration(
+        ReadOnlySpan<NumericsVector4> src,
+        Span<NumericsVector4> dst,
+        int w,
+        int h,
+        in EvaluatedSrpExtendedChromaticAberration ca)
+    {
+        float strength = ca.Intensity * 0.05f;
+        for (int y = 0; y < h; y++)
+        {
+            float v = (y + 0.5f) / h;
+            for (int x = 0; x < w; x++)
+            {
+                float u = (x + 0.5f) / w;
+                float dx = u - 0.5f;
+                float dy = v - 0.5f;
+                float r = SampleBilinear(src, w, h, u + dx * strength, v + dy * strength).X;
+                var gSample = src[y * w + x];
+                float b = SampleBilinear(src, w, h, u - dx * strength, v - dy * strength).Z;
+                dst[y * w + x] = new NumericsVector4(r, gSample.Y, b, gSample.W);
+            }
+        }
+    }
+
+    internal static void ApplyColorGradingInPlace(Span<NumericsVector4> pixels, in EvaluatedSrpExtendedColorGrading cg)
+    {
+        var lgg = cg.LiftGammaGain;
+        var smh = cg.ShadowsMidtonesHighlights;
+        var st = cg.SplitToning;
+
+        var lift = new NumericsVector3(lgg.Lift.X - 1f, lgg.Lift.Y - 1f, lgg.Lift.Z - 1f) + new NumericsVector3(lgg.Lift.W);
+        var gamma = new NumericsVector3(
+            1f / MathF.Max(lgg.Gamma.X + lgg.Gamma.W, 1e-4f),
+            1f / MathF.Max(lgg.Gamma.Y + lgg.Gamma.W, 1e-4f),
+            1f / MathF.Max(lgg.Gamma.Z + lgg.Gamma.W, 1e-4f));
+        var gain = new NumericsVector3(
+            MathF.Max(lgg.Gain.X + lgg.Gain.W, 0f),
+            MathF.Max(lgg.Gain.Y + lgg.Gain.W, 0f),
+            MathF.Max(lgg.Gain.Z + lgg.Gain.W, 0f));
+
+        var sCol = new NumericsVector3(smh.Shadows.X, smh.Shadows.Y, smh.Shadows.Z);
+        var mCol = new NumericsVector3(smh.Midtones.X, smh.Midtones.Y, smh.Midtones.Z);
+        var hCol = new NumericsVector3(smh.Highlights.X, smh.Highlights.Y, smh.Highlights.Z);
+        float balance = st.Balance * 0.01f;
+
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            var c = new NumericsVector3(
+                MathF.Max(pixels[i].X, 0f),
+                MathF.Max(pixels[i].Y, 0f),
+                MathF.Max(pixels[i].Z, 0f));
+
+            // Lift-Gamma-Gain.
+            c = c * gain + lift;
+            c = new NumericsVector3(
+                MathF.Pow(MathF.Max(c.X, 0f), gamma.X),
+                MathF.Pow(MathF.Max(c.Y, 0f), gamma.Y),
+                MathF.Pow(MathF.Max(c.Z, 0f), gamma.Z));
+
+            // Shadows-Midtones-Highlights.
+            float luma = 0.2126f * c.X + 0.7152f * c.Y + 0.0722f * c.Z;
+            float sWeight = 1f - SmoothStep(smh.ShadowsStart, smh.ShadowsEnd, luma);
+            float hWeight = SmoothStep(smh.HighlightsStart, smh.HighlightsEnd, luma);
+            float mWeight = MathF.Max(0f, 1f - sWeight - hWeight);
+            c = c * sCol * sWeight + c * mCol * mWeight + c * hCol * hWeight;
+
+            // Split Toning (SoftLight-style tint between shadow and highlight colors).
+            if (st.IsActive)
+            {
+                float t = Math.Clamp(luma + balance, 0f, 1f);
+                var tint = NumericsVector3.Lerp(st.Shadows, st.Highlights, t);
+                c = SoftLight(c, tint);
+            }
+
+            pixels[i] = new NumericsVector4(MathF.Max(c.X, 0f), MathF.Max(c.Y, 0f), MathF.Max(c.Z, 0f), pixels[i].W);
+        }
+    }
+
+    private static void ApplyFilmGrainInPlace(Span<NumericsVector4> pixels, int w, int h, in EvaluatedSrpExtendedFilmGrain fg, uint seed)
+    {
+        float strength = fg.Intensity * 0.2f;
+        float response = fg.Response;
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                int idx = y * w + x;
+                uint hash = unchecked((uint)(x * 374761393) + (uint)(y * 668265263) + seed * 1442695041u);
+                hash = (hash ^ (hash >> 13)) * 1274126177u;
+                float n = ((hash ^ (hash >> 16)) & 0xFFFFFFu) / (float)0xFFFFFFu * 2f - 1f;
+
+                var p = pixels[idx];
+                float luma = Math.Clamp(0.2126f * p.X + 0.7152f * p.Y + 0.0722f * p.Z, 0f, 1f);
+                float lumWeight = 1f - MathF.Pow(luma, 1f / MathF.Max(1f - response, 0.05f));
+                float delta = n * strength * Math.Clamp(lumWeight, 0f, 1f);
+                pixels[idx] = new NumericsVector4(
+                    MathF.Max(0f, p.X + delta),
+                    MathF.Max(0f, p.Y + delta),
+                    MathF.Max(0f, p.Z + delta),
+                    p.W);
+            }
+        }
+    }
+
+    private static NumericsVector4 SampleBilinear(ReadOnlySpan<NumericsVector4> src, int w, int h, float u, float v)
+    {
+        float fx = Math.Clamp(u * w - 0.5f, 0f, w - 1f);
+        float fy = Math.Clamp(v * h - 0.5f, 0f, h - 1f);
+        int x0 = (int)fx;
+        int y0 = (int)fy;
+        int x1 = Math.Min(x0 + 1, w - 1);
+        int y1 = Math.Min(y0 + 1, h - 1);
+        float tx = fx - x0;
+        float ty = fy - y0;
+        var a = NumericsVector4.Lerp(src[y0 * w + x0], src[y0 * w + x1], tx);
+        var b = NumericsVector4.Lerp(src[y1 * w + x0], src[y1 * w + x1], tx);
+        return NumericsVector4.Lerp(a, b, ty);
+    }
+
+    private static NumericsVector3 SoftLight(NumericsVector3 a, NumericsVector3 b) => new(
+        SoftLightChannel(a.X, b.X),
+        SoftLightChannel(a.Y, b.Y),
+        SoftLightChannel(a.Z, b.Z));
+
+    private static float SoftLightChannel(float a, float b)
+    {
+        float c = Math.Clamp(a, 0f, 1f);
+        float d = Math.Clamp(b, 0f, 1f);
+        return (1f - 2f * d) * c * c + 2f * d * c;
+    }
+
+    private static float SmoothStep(float edge0, float edge1, float x)
+    {
+        float denom = MathF.Max(edge1 - edge0, 1e-5f);
+        float t = Math.Clamp((x - edge0) / denom, 0f, 1f);
+        return t * t * (3f - 2f * t);
+    }
+
+    private static float Lerp(float a, float b, float t) => a + (b - a) * t;
+    private static float LerpOpt(float a, float? b, float t) => b.HasValue ? a + (b.Value - a) * t : a;
+}
+
+// =========================================================================
+// ScriptableRendererFeature (URP) & CustomPassVolume (HDRP) Reader
+// =========================================================================
+
+internal enum UrpRenderPassEvent
+{
+    BeforeRendering = 0,
+    BeforeRenderingShadows = 50,
+    AfterRenderingShadows = 100,
+    BeforeRenderingPrePasses = 150,
+    AfterRenderingPrePasses = 200,
+    BeforeRenderingGbuffer = 210,
+    AfterRenderingGbuffer = 220,
+    BeforeRenderingDeferredLights = 230,
+    AfterRenderingDeferredLights = 240,
+    BeforeRenderingOpaques = 250,
+    AfterRenderingOpaques = 300,
+    BeforeRenderingSkybox = 350,
+    AfterRenderingSkybox = 400,
+    BeforeRenderingTransparents = 450,
+    AfterRenderingTransparents = 500,
+    BeforeRenderingPostProcessing = 550,
+    AfterRenderingPostProcessing = 600,
+    AfterRendering = 1000
+}
+
+internal enum HdrpCustomPassInjectionPoint
+{
+    BeforeRendering = 0,
+    AfterOpaqueDepthAndNormal = 1,
+    BeforePreRefraction = 2,
+    BeforeTransparent = 3,
+    BeforePostProcess = 4,
+    AfterPostProcess = 5
+}
+
+[Flags]
+internal enum SrpCustomPassClearFlags
+{
+    None = 0,
+    Color = 1,
+    Depth = 2,
+    Stencil = 4,
+    All = Color | Depth | Stencil
+}
+
+internal readonly record struct SrpCustomPassTargetBinding(
+    string ColorTarget,
+    string DepthTarget,
+    bool UsesStencil);
+
+internal sealed record CustomPassMissingInputDiagnostic(
+    string PassName,
+    string InputName,
+    string InputKind,
+    string Reason);
+
+internal sealed record SrpCustomPassDescriptor(
+    RenderPipelineKind Pipeline,
+    string Name,
+    string ScriptClassName,
+    bool Enabled,
+    int InjectionOrder,
+    string InjectionPointName,
+    int RegistrationIndex,
+    SrpCustomPassTargetBinding TargetBinding,
+    uint LayerMask,
+    uint RenderingLayerMask,
+    SrpCustomPassClearFlags ClearFlags,
+    SerializedPPtrRef OverrideMaterial,
+    SerializedPPtrRef OverrideShader,
+    IReadOnlyList<string> ReferencedInputs,
+    IReadOnlyList<CustomPassMissingInputDiagnostic> MissingInputDiagnostics);
+
+internal static class SrpCustomPassReader
+{
+    private static readonly HashSet<string> StandardRuntimeCameraTextures = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "_CameraColorTexture", "_CameraOpaqueTexture", "_CameraDepthTexture", "_CameraNormalsTexture",
+        "_CameraMotionVectorsTexture", "_ColorPyramidTexture", "_NormalBufferTexture", "_DepthTexture",
+        "_GBuffer0", "_GBuffer1", "_GBuffer2", "_GBuffer3"
+    };
+
+    internal static SrpCustomPassDescriptor ReadUrpRendererFeature(
+        string scriptClassName,
+        IDictionary fields,
+        int registrationIndex,
+        IReadOnlySet<string>? availableSerializedInputs = null)
+    {
+        ArgumentNullException.ThrowIfNull(fields);
+        string name = ReadString(fields, "m_Name", scriptClassName);
+        bool enabled = ReadBool(fields, "m_Active", true);
+
+        IDictionary settings = fields.Contains("settings") && fields["settings"] is IDictionary s
+            ? s
+            : fields;
+
+        int rawEvent = ReadInt(settings, "Event", ReadInt(settings, "renderPassEvent", (int)UrpRenderPassEvent.AfterRenderingOpaques));
+        string eventName = Enum.IsDefined(typeof(UrpRenderPassEvent), rawEvent)
+            ? ((UrpRenderPassEvent)rawEvent).ToString()
+            : $"Custom({rawEvent})";
+
+        uint layerMask = ReadMask(settings, "LayerMask", uint.MaxValue);
+        uint renderingLayerMask = ReadMask(settings, "renderingLayerMask", uint.MaxValue);
+        if (settings.Contains("filterSettings") && settings["filterSettings"] is IDictionary fs)
+        {
+            layerMask = ReadMask(fs, "LayerMask", layerMask);
+            renderingLayerMask = ReadMask(fs, "renderingLayerMask", renderingLayerMask);
+        }
+
+        string colorTarget = ReadString(settings, "colorTarget", "CameraColor");
+        string depthTarget = ReadString(settings, "depthTarget", "CameraDepth");
+        bool usesStencil = settings.Contains("stencilSettings") && settings["stencilSettings"] is IDictionary st && ReadBool(st, "overrideStencilState", false);
+
+        var clearFlags = (SrpCustomPassClearFlags)ReadInt(settings, "clearFlags", 0);
+        var overrideMat = ReadPPtr(settings, "overrideMaterial");
+        if (overrideMat.IsNull) overrideMat = ReadPPtr(settings, "passMaterial");
+        var overrideShader = ReadPPtr(settings, "overrideShader");
+
+        var inputs = CollectReferencedInputs(settings);
+        var diagnostics = DetectMissingRuntimeInputs(name, inputs, availableSerializedInputs);
+
+        return new SrpCustomPassDescriptor(
+            RenderPipelineKind.Urp,
+            name,
+            scriptClassName,
+            enabled,
+            rawEvent,
+            eventName,
+            registrationIndex,
+            new SrpCustomPassTargetBinding(colorTarget, depthTarget, usesStencil),
+            layerMask,
+            renderingLayerMask,
+            clearFlags,
+            overrideMat,
+            overrideShader,
+            inputs,
+            diagnostics);
+    }
+
+    internal static IReadOnlyList<SrpCustomPassDescriptor> ReadHdrpCustomPassVolume(
+        IDictionary volumeFields,
+        int baseRegistrationIndex,
+        IReadOnlySet<string>? availableSerializedInputs = null)
+    {
+        ArgumentNullException.ThrowIfNull(volumeFields);
+        int rawInjection = ReadInt(volumeFields, "injectionPoint", (int)HdrpCustomPassInjectionPoint.BeforePostProcess);
+        string injectionName = Enum.IsDefined(typeof(HdrpCustomPassInjectionPoint), rawInjection)
+            ? ((HdrpCustomPassInjectionPoint)rawInjection).ToString()
+            : $"Custom({rawInjection})";
+        bool volumeEnabled = ReadBool(volumeFields, "m_Enabled", true);
+
+        if (!volumeFields.Contains("customPasses") || volumeFields["customPasses"] is not IList passes || passes.Count == 0)
+        {
+            return Array.Empty<SrpCustomPassDescriptor>();
+        }
+
+        var result = new List<SrpCustomPassDescriptor>(passes.Count);
+        for (int i = 0; i < passes.Count; i++)
+        {
+            if (passes[i] is not IDictionary pass) continue;
+            string className = ReadString(pass, "typeName", "CustomPass");
+            string name = ReadString(pass, "name", className);
+            bool enabled = volumeEnabled && ReadBool(pass, "enabled", true);
+
+            int targetColor = ReadInt(pass, "targetColorBuffer", 0);
+            int targetDepth = ReadInt(pass, "targetDepthBuffer", 0);
+            string colorName = targetColor switch { 1 => "Custom", 2 => "None", _ => "Camera" };
+            string depthName = targetDepth switch { 1 => "Custom", 2 => "None", _ => "Camera" };
+            bool usesStencil = ReadBool(pass, "overrideStencil", false);
+
+            var clearFlags = (SrpCustomPassClearFlags)ReadInt(pass, "clearFlags", 0);
+            uint layerMask = ReadMask(pass, "layerMask", uint.MaxValue);
+            uint renderingLayerMask = ReadMask(pass, "renderingLayerMask", uint.MaxValue);
+            var overrideMat = ReadPPtr(pass, "overrideMaterial");
+            if (overrideMat.IsNull) overrideMat = ReadPPtr(pass, "fullscreenPassMaterial");
+            var overrideShader = ReadPPtr(pass, "overrideShader");
+
+            var inputs = CollectReferencedInputs(pass);
+            var diagnostics = DetectMissingRuntimeInputs(name, inputs, availableSerializedInputs);
+
+            result.Add(new SrpCustomPassDescriptor(
+                RenderPipelineKind.Hdrp,
+                name,
+                className,
+                enabled,
+                rawInjection,
+                injectionName,
+                baseRegistrationIndex + i,
+                new SrpCustomPassTargetBinding(colorName, depthName, usesStencil),
+                layerMask,
+                renderingLayerMask,
+                clearFlags,
+                overrideMat,
+                overrideShader,
+                inputs,
+                diagnostics));
+        }
+
+        return result;
+    }
+
+    internal static IReadOnlyList<SrpCustomPassDescriptor> SortDeterministic(IReadOnlyList<SrpCustomPassDescriptor> passes)
+    {
+        var list = new List<SrpCustomPassDescriptor>(passes);
+        list.Sort(static (a, b) =>
+        {
+            int inj = a.InjectionOrder.CompareTo(b.InjectionOrder);
+            if (inj != 0) return inj;
+            int reg = a.RegistrationIndex.CompareTo(b.RegistrationIndex);
+            return reg != 0 ? reg : string.Compare(a.Name, b.Name, StringComparison.Ordinal);
+        });
+        return list;
+    }
+
+    internal static IReadOnlyList<CustomPassMissingInputDiagnostic> DetectMissingRuntimeInputs(
+        string passName,
+        IReadOnlyList<string> referencedInputs,
+        IReadOnlySet<string>? availableSerializedInputs)
+    {
+        var diagnostics = new List<CustomPassMissingInputDiagnostic>();
+        for (int i = 0; i < referencedInputs.Count; i++)
+        {
+            string input = referencedInputs[i];
+            if (string.IsNullOrWhiteSpace(input)) continue;
+            if (availableSerializedInputs != null && availableSerializedInputs.Contains(input)) continue;
+
+            if (StandardRuntimeCameraTextures.Contains(input))
+            {
+                diagnostics.Add(new CustomPassMissingInputDiagnostic(
+                    passName, input, "CameraRuntimeBuffer",
+                    $"Pass '{passName}' references runtime camera buffer '{input}' which must be supplied by the active render graph."));
+            }
+            else if (input.StartsWith("_", StringComparison.Ordinal) || input.Contains("RTHandle", StringComparison.OrdinalIgnoreCase))
+            {
+                diagnostics.Add(new CustomPassMissingInputDiagnostic(
+                    passName, input, "CustomRuntimeInput",
+                    $"Pass '{passName}' references runtime-allocated input '{input}' created by C# code and absent from serialized assets."));
+            }
+        }
+        return diagnostics;
+    }
+
+    private static IReadOnlyList<string> CollectReferencedInputs(IDictionary dict)
+    {
+        var inputs = new List<string>();
+        foreach (string key in new[] { "requiredInputs", "globalTextureInputs", "runtimeInputs", "customBufferNames" })
+        {
+            if (dict.Contains(key) && dict[key] is IList list)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is string s && !string.IsNullOrWhiteSpace(s)) inputs.Add(s);
+                }
+            }
+        }
+        if (dict.Contains("textureId") && dict["textureId"] is string tid && !string.IsNullOrWhiteSpace(tid))
+        {
+            inputs.Add(tid);
+        }
+        return inputs;
+    }
+
+    private static string ReadString(IDictionary d, string key, string fallback) =>
+        d.Contains(key) && d[key] is string s && !string.IsNullOrEmpty(s) ? s : fallback;
+
+    private static bool ReadBool(IDictionary d, string key, bool fallback) =>
+        d.Contains(key) ? d[key] switch { bool b => b, byte by => by != 0, int i => i != 0, _ => fallback } : fallback;
+
+    private static int ReadInt(IDictionary d, string key, int fallback) =>
+        d.Contains(key) ? d[key] switch { int i => i, uint u => (int)u, byte b => b, _ => fallback } : fallback;
+
+    private static uint ReadMask(IDictionary d, string key, uint fallback)
+    {
+        if (!d.Contains(key)) return fallback;
+        return d[key] switch
+        {
+            uint u => u,
+            int i => unchecked((uint)i),
+            IDictionary sub when sub.Contains("m_Bits") => sub["m_Bits"] switch { uint u => u, int i => unchecked((uint)i), _ => fallback },
+            _ => fallback
+        };
+    }
+
+    private static SerializedPPtrRef ReadPPtr(IDictionary d, string key)
+    {
+        if (!d.Contains(key) || d[key] is not IDictionary sub) return default;
+        if (!sub.Contains("m_FileID") || !sub.Contains("m_PathID")) return default;
+        int fid = ReadInt(sub, "m_FileID", 0);
+        long pid = sub["m_PathID"] switch { long l => l, int i => i, ulong ul => unchecked((long)ul), _ => 0L };
+        return new SerializedPPtrRef(fid, pid);
+    }
+}

@@ -190,4 +190,33 @@ internal static class ScenePostProcessingPreview
                 EffectPreviewAssets.Float(vector, z), EffectPreviewAssets.Float(vector, w));
         }
     }
+
+    internal static Pipelines.PackedSrpExtendedPostProcessUniforms PackSrpExtendedPostProcessUniforms(
+        in Pipelines.EvaluatedSrpExtendedPostProcess state,
+        int width,
+        int height,
+        float seed = 0f) =>
+        Pipelines.SrpExtendedPostProcessEvaluator.PackUniforms(in state, width, height, seed);
+
+    internal static IReadOnlyList<Pipelines.SrpPostProcessPassId> GetSrpPostProcessPassOrder(
+        Pipelines.RenderPipelineKind pipeline,
+        int majorVersion,
+        int minorVersion,
+        in Pipelines.EvaluatedSrpExtendedPostProcess state) =>
+        Pipelines.SrpExtendedPostProcessEvaluator.GetOrderedPassSequence(pipeline, majorVersion, minorVersion, in state);
+
+    internal static void EvaluateSrpExtendedPostProcessCpu(
+        ReadOnlySpan<NumericsVector4> inputRgba,
+        Span<NumericsVector4> outputRgba,
+        int width,
+        int height,
+        Pipelines.RenderPipelineKind pipeline,
+        int majorVersion,
+        int minorVersion,
+        in Pipelines.EvaluatedSrpExtendedPostProcess state,
+        ReadOnlySpan<float> linearDepth = default,
+        ReadOnlySpan<System.Numerics.Vector2> velocityUv = default,
+        uint grainSeed = 1u) =>
+        Pipelines.SrpExtendedPostProcessEvaluator.EvaluateCpuReferenceBuffer(
+            inputRgba, outputRgba, width, height, pipeline, majorVersion, minorVersion, in state, linearDepth, velocityUv, grainSeed);
 }

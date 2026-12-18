@@ -147,7 +147,55 @@ internal static class DxilShaderKindExtensions
         DxilShaderKind.Compute => DxbcShaderStage.Compute,
         _ => throw new NotSupportedException($"DXIL shader kind '{kind}' is not supported.")
     };
+
+    internal static bool TryToDxbcStage(this DxilShaderKind kind, out DxbcShaderStage stage)
+    {
+        switch (kind)
+        {
+            case DxilShaderKind.Pixel: stage = DxbcShaderStage.Pixel; return true;
+            case DxilShaderKind.Vertex: stage = DxbcShaderStage.Vertex; return true;
+            case DxilShaderKind.Geometry: stage = DxbcShaderStage.Geometry; return true;
+            case DxilShaderKind.Hull: stage = DxbcShaderStage.Hull; return true;
+            case DxilShaderKind.Domain: stage = DxbcShaderStage.Domain; return true;
+            case DxilShaderKind.Compute: stage = DxbcShaderStage.Compute; return true;
+            default: stage = DxbcShaderStage.Compute; return false;
+        }
+    }
 }
+
+internal static class DxilShaderFeatureFlags
+{
+    internal const ulong SubgroupOps = 1UL << 19;
+    internal const ulong Int64Ops = 1UL << 20;
+    internal const ulong ViewId = 1UL << 21;
+    internal const ulong Native16BitOps = 1UL << 23;
+    internal const ulong ResourceDescriptorHeapIndexing = 1UL << 25;
+    internal const ulong SamplerDescriptorHeapIndexing = 1UL << 26;
+}
+
+internal sealed record DxilStageSupportDiagnostic(
+    DxilShaderKind ShaderKind,
+    int ShaderModelMajor,
+    int ShaderModelMinor,
+    bool IsSupportedByRasterSpirVEmitter,
+    string Code,
+    string Message);
+
+internal readonly record struct DxilDynamicHeapAccess(
+    bool IsSamplerHeap,
+    bool IsNonUniform,
+    bool HasConstantIndex,
+    int ConstantIndex);
+
+internal sealed record DxilContainerMetadata(
+    DxilProgramHeader Header,
+    DxilPsvInfo? Psv,
+    ulong FeatureFlags,
+    byte[]? ShaderHash,
+    int InputSignatureCount,
+    int OutputSignatureCount,
+    int PatchConstantCount,
+    DxilStageSupportDiagnostic StageDiagnostic);
 
 internal readonly record struct DxilProgramHeader(
     DxilShaderKind ShaderKind,
@@ -162,6 +210,42 @@ internal readonly record struct DxilProgramHeader(
     internal bool IsSupportedGraphicsOrComputeStage =>
         ShaderKind is DxilShaderKind.Pixel or DxilShaderKind.Vertex or DxilShaderKind.Geometry
             or DxilShaderKind.Hull or DxilShaderKind.Domain or DxilShaderKind.Compute;
+
+    internal bool IsMeshPipelineStage =>
+        ShaderKind is DxilShaderKind.Mesh or DxilShaderKind.Amplification;
+
+    internal bool IsRayTracingStage =>
+        ShaderKind is DxilShaderKind.RayGeneration or DxilShaderKind.Intersection or DxilShaderKind.AnyHit
+            or DxilShaderKind.ClosestHit or DxilShaderKind.Miss or DxilShaderKind.Callable;
+
+    internal bool IsLibraryOrWorkGraphStage =>
+        ShaderKind is DxilShaderKind.Library or DxilShaderKind.Node;
+
+    internal bool IsRasterSpirVSupportedStage =>
+        ShaderKind is DxilShaderKind.Vertex or DxilShaderKind.Pixel or DxilShaderKind.Compute;
+
+    internal DxilStageSupportDiagnostic GetRasterSpirVDiagnostic()
+    {
+        if (IsRasterSpirVSupportedStage)
+        {
+            return new DxilStageSupportDiagnostic(
+                ShaderKind, ShaderModelMajor, ShaderModelMinor, true,
+                "Supported",
+                $"DXIL {ShaderKind} SM {ShaderModelMajor}.{ShaderModelMinor} is supported by the SPIR-V emitter.");
+        }
+
+        string code = ShaderKind switch
+        {
+            DxilShaderKind.Mesh or DxilShaderKind.Amplification => "DxilMeshStageUnsupportedByRasterEmitter",
+            DxilShaderKind.Library or DxilShaderKind.Node => "DxilLibraryOrNodeStageUnsupportedByRasterEmitter",
+            _ when IsRayTracingStage => "DxilRayTracingStageUnsupportedByRasterEmitter",
+            _ => "DxilStageUnsupportedByRasterEmitter"
+        };
+        return new DxilStageSupportDiagnostic(
+            ShaderKind, ShaderModelMajor, ShaderModelMinor, false,
+            code,
+            $"DXIL stage '{ShaderKind}' (SM {ShaderModelMajor}.{ShaderModelMinor}) is parsed for reflection only; the built-in SPIR-V emitter supports Vertex, Pixel, and Compute.");
+    }
 
     internal DxbcShaderStage ToDxbcStage() => ShaderKind switch
     {
@@ -324,6 +408,13 @@ internal sealed record DxilReflectionInfo(
     IReadOnlyList<DxilResourceDecl> UnorderedAccessViews,
     IReadOnlyList<DxilResourceDecl> Samplers)
 {
+    internal bool UsesDynamicDescriptorHeaps { get; init; }
+    internal bool UsesSubgroupOps { get; init; }
+    internal bool UsesMinPrecision16 { get; init; }
+    internal uint MaxOutputVertices { get; init; }
+    internal uint MaxOutputPrimitives { get; init; }
+    internal DxilStageSupportDiagnostic? StageDiagnostic { get; init; }
+    internal IReadOnlyList<DxilDynamicHeapAccess> DynamicHeapAccesses { get; init; } = Array.Empty<DxilDynamicHeapAccess>();
     internal ShaderPreviewBuffer[] ToPreviewBuffers()
     {
         var result = new ShaderPreviewBuffer[ConstantBuffers.Count];

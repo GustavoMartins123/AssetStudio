@@ -28,16 +28,26 @@ internal static class DxilProgramParser
     {
         var container = DxilContainerParser.Parse(dxilContainerBytes);
         var module = LlvmBitcodeReader.Read(container.BitcodeBytes);
-        return DecodeModule(container, module);
+        return DecodeModule(container, module, allowNonRasterStages: false);
+    }
+
+    internal static DxilProgram ParseAnyStage(ReadOnlySpan<byte> dxilContainerBytes)
+    {
+        var container = DxilContainerParser.Parse(dxilContainerBytes);
+        var module = LlvmBitcodeReader.Read(container.BitcodeBytes);
+        return DecodeModule(container, module, allowNonRasterStages: true);
     }
 
     internal static DxilReflectionInfo Reflect(ReadOnlySpan<byte> dxilContainerBytes) =>
         Parse(dxilContainerBytes).Reflection;
 
-    private static DxilProgram DecodeModule(DxilContainer container, LlvmModule module)
+    internal static DxilReflectionInfo ReflectAnyStage(ReadOnlySpan<byte> dxilContainerBytes) =>
+        ParseAnyStage(dxilContainerBytes).Reflection;
+
+    private static DxilProgram DecodeModule(DxilContainer container, LlvmModule module, bool allowNonRasterStages)
     {
         var header = container.Header;
-        if (!header.IsSupportedGraphicsOrComputeStage)
+        if (!allowNonRasterStages && !header.IsSupportedGraphicsOrComputeStage)
         {
             throw new NotSupportedException($"DXIL shader kind '{header.ShaderKind}' (SM {header.ShaderModelMajor}.{header.ShaderModelMinor}) is not supported.");
         }
@@ -61,7 +71,7 @@ internal static class DxilProgramParser
             }
         }
 
-        if (shaderKind is not (DxilShaderKind.Pixel or DxilShaderKind.Vertex or DxilShaderKind.Geometry
+        if (!allowNonRasterStages && shaderKind is not (DxilShaderKind.Pixel or DxilShaderKind.Vertex or DxilShaderKind.Geometry
             or DxilShaderKind.Hull or DxilShaderKind.Domain or DxilShaderKind.Compute))
         {
             throw new NotSupportedException($"DXIL shader kind '{shaderKind}' is not supported.");
@@ -95,7 +105,7 @@ internal static class DxilProgramParser
 
         if (module.NamedMetadata.TryGetValue("dx.entryPoints", out var epNodes) && epNodes.Length > 0)
         {
-            if (epNodes.Length > 1)
+            if (!allowNonRasterStages && epNodes.Length > 1)
             {
                 throw new NotSupportedException($"DXIL module with {epNodes.Length} entry points (library/multi-entry) is not supported.");
             }
@@ -128,7 +138,17 @@ internal static class DxilProgramParser
         }
         if (entryFn == null || entryFn.IsDeclaration || entryFn.BasicBlocks.Count == 0)
         {
-            throw new InvalidDataException("DXIL bitcode does not contain a defined shader entry point function.");
+            if (!allowNonRasterStages)
+            {
+                throw new InvalidDataException("DXIL bitcode does not contain a defined shader entry point function.");
+            }
+            entryFn = new LlvmFunction
+            {
+                Id = -1,
+                TypeId = -1,
+                Name = entryName,
+                IsDeclaration = true
+            };
         }
 
         // Extract shader properties (NumThreads, ShaderFlags).
@@ -215,9 +235,45 @@ internal static class DxilProgramParser
             }
         }
 
+        var dynamicHeapAccesses = new List<DxilDynamicHeapAccess>();
+        bool usesSubgroupOps = (shaderFlags & DxilShaderFeatureFlags.SubgroupOps) != 0;
+        bool usesMinPrecision16 = (shaderFlags & DxilShaderFeatureFlags.Native16BitOps) != 0;
+        bool usesDynamicHeaps = (shaderFlags & (DxilShaderFeatureFlags.ResourceDescriptorHeapIndexing | DxilShaderFeatureFlags.SamplerDescriptorHeapIndexing)) != 0;
+
+        ScanModuleCapabilities(module, dynamicHeapAccesses, ref usesSubgroupOps, ref usesMinPrecision16, ref usesDynamicHeaps);
+        if (usesSubgroupOps) shaderFlags |= DxilShaderFeatureFlags.SubgroupOps;
+        if (usesMinPrecision16) shaderFlags |= DxilShaderFeatureFlags.Native16BitOps;
+        if (usesDynamicHeaps)
+        {
+            foreach (var acc in dynamicHeapAccesses)
+            {
+                shaderFlags |= acc.IsSamplerHeap
+                    ? DxilShaderFeatureFlags.SamplerDescriptorHeapIndexing
+                    : DxilShaderFeatureFlags.ResourceDescriptorHeapIndexing;
+            }
+        }
+
+        uint maxOutputVerts = 0;
+        uint maxOutputPrims = 0;
+        if (shaderKind == DxilShaderKind.Mesh && propsMdId >= 0)
+        {
+            var propsMd = module.GetMetadata(propsMdId);
+            if (propsMd is { Kind: LlvmMetadataKind.Node or LlvmMetadataKind.DistinctNode })
+            {
+                for (int i = 0; i + 1 < propsMd.Operands.Length; i += 2)
+                {
+                    long? tag = TryGetMdInt(module, propsMd.Operands[i]);
+                    if (tag == 15) maxOutputVerts = (uint)(TryGetMdInt(module, propsMd.Operands[i + 1]) ?? 0); // kDxilMsMaxOutputVerticesTag
+                    else if (tag == 16) maxOutputPrims = (uint)(TryGetMdInt(module, propsMd.Operands[i + 1]) ?? 0); // kDxilMsMaxOutputPrimitivesTag
+                }
+            }
+        }
+
+        shaderKind.TryToDxbcStage(out var dxbcStage);
+        var effectiveHeader = header with { ShaderKind = shaderKind, ShaderModelMajor = smMajor, ShaderModelMinor = smMinor };
         var reflection = new DxilReflectionInfo(
             shaderKind,
-            shaderKind.ToDxbcStage(),
+            dxbcStage,
             smMajor,
             smMinor,
             dxilMajor,
@@ -233,9 +289,80 @@ internal static class DxilProgramParser
             cbvs,
             srvs,
             uavs,
-            samplers);
+            samplers)
+        {
+            UsesDynamicDescriptorHeaps = usesDynamicHeaps,
+            UsesSubgroupOps = usesSubgroupOps,
+            UsesMinPrecision16 = usesMinPrecision16,
+            MaxOutputVertices = maxOutputVerts,
+            MaxOutputPrimitives = maxOutputPrims,
+            StageDiagnostic = effectiveHeader.GetRasterSpirVDiagnostic(),
+            DynamicHeapAccesses = dynamicHeapAccesses
+        };
 
         return new DxilProgram(container, module, entryFn, reflection);
+    }
+
+    internal static void ScanModuleCapabilities(
+        LlvmModule module,
+        List<DxilDynamicHeapAccess> dynamicHeapAccesses,
+        ref bool usesSubgroupOps,
+        ref bool usesMinPrecision16,
+        ref bool usesDynamicHeaps)
+    {
+        for (int t = 0; t < module.Types.Count; t++)
+        {
+            var ty = module.Types[t];
+            if (ty.Kind == LlvmTypeKind.Half || (ty.Kind == LlvmTypeKind.Integer && ty.BitWidth == 16))
+            {
+                usesMinPrecision16 = true;
+                break;
+            }
+        }
+
+        for (int f = 0; f < module.Functions.Count; f++)
+        {
+            var fn = module.Functions[f];
+            if (fn.IsDeclaration) continue;
+            for (int b = 0; b < fn.BasicBlocks.Count; b++)
+            {
+                var bb = fn.BasicBlocks[b];
+                for (int i = 0; i < bb.Instructions.Count; i++)
+                {
+                    var inst = bb.Instructions[i];
+                    if (inst.InstKind != LlvmInstKind.Call || inst.OperandValueIds.Length == 0) continue;
+                    if ((uint)inst.CalleeValueId >= (uint)fn.LocalValues.Count) continue;
+                    string callee = fn.LocalValues[inst.CalleeValueId].Name;
+                    if (!callee.StartsWith("dx.op.", StringComparison.Ordinal)) continue;
+                    if ((uint)inst.OperandValueIds[0] >= (uint)fn.LocalValues.Count) continue;
+                    if (fn.LocalValues[inst.OperandValueIds[0]] is not LlvmConstantInt opConst) continue;
+                    int dxOp = unchecked((int)opConst.SignedValue);
+
+                    if (dxOp is >= 110 and <= 126)
+                    {
+                        usesSubgroupOps = true;
+                    }
+                    else if (dxOp == 218 && inst.OperandValueIds.Length >= 4) // CreateHandleFromHeap
+                    {
+                        usesDynamicHeaps = true;
+                        bool hasConstIdx = TryReadConstInt(fn, inst.OperandValueIds[1], out int constIdx);
+                        bool isSampler = TryReadConstInt(fn, inst.OperandValueIds[2], out int sVal) && sVal != 0;
+                        bool nonUniform = TryReadConstInt(fn, inst.OperandValueIds[3], out int nuVal) && nuVal != 0;
+                        dynamicHeapAccesses.Add(new DxilDynamicHeapAccess(isSampler, nonUniform, hasConstIdx, constIdx));
+                    }
+                }
+            }
+        }
+
+        static bool TryReadConstInt(LlvmFunction fn, int id, out int value)
+        {
+            value = 0;
+            if ((uint)id >= (uint)fn.LocalValues.Count) return false;
+            var v = fn.LocalValues[id];
+            if (v is LlvmConstantInt ci) { value = unchecked((int)ci.SignedValue); return true; }
+            if (v.Kind == LlvmValueKind.ConstantNull) { value = 0; return true; }
+            return false;
+        }
     }
 
     private static DxilShaderKind ParseShaderModelKind(string kindStr, DxilShaderKind fallback) =>

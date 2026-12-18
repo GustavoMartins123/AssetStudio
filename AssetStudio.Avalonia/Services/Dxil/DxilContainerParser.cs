@@ -39,6 +39,20 @@ internal static class DxilContainerParser
         return Parse(containerBytes.AsSpan());
     }
 
+    internal static DxilContainerMetadata InspectMetadata(ReadOnlySpan<byte> containerBytes)
+    {
+        var container = Parse(containerBytes);
+        return new DxilContainerMetadata(
+            container.Header,
+            container.Psv,
+            container.FeatureFlags,
+            container.ShaderHash,
+            container.InputSignatures.Count,
+            container.OutputSignatures.Count,
+            container.PatchConstantSignatures.Count,
+            container.Header.GetRasterSpirVDiagnostic());
+    }
+
     internal static DxilContainer Parse(ReadOnlySpan<byte> containerBytes)
     {
         if (containerBytes.Length < 32 || !containerBytes[..4].SequenceEqual("DXBC"u8))
@@ -54,7 +68,7 @@ internal static class DxilContainerParser
         var data = containerBytes[..(int)totalSize];
 
         uint chunkCount = ReadUInt(data, 28);
-        if (chunkCount == 0 || chunkCount > 64 || 32 + chunkCount * 4 > (uint)data.Length)
+        if (chunkCount == 0 || 32UL + (ulong)chunkCount * 4UL > (ulong)data.Length)
         {
             throw new InvalidDataException($"Invalid DXIL container chunk count {chunkCount}.");
         }
@@ -274,7 +288,7 @@ internal static class DxilContainerParser
         }
 
         uint count = ReadUInt(payload, 0);
-        if (count > 256 || 8 + (ulong)count * (uint)entrySize > (ulong)payload.Length)
+        if (8UL + (ulong)count * (uint)entrySize > (ulong)payload.Length)
         {
             throw new InvalidDataException($"Invalid DXIL signature element count {count}.");
         }
@@ -356,7 +370,10 @@ internal static class DxilContainerParser
             {
                 depthOut = (info0 & 0xFFu) != 0;
             }
-            else if (shaderStage == (byte)DxilShaderKind.Compute && runtimeInfoSize >= 48)
+            else if ((shaderStage == (byte)DxilShaderKind.Compute
+                    || shaderStage == (byte)DxilShaderKind.Mesh
+                    || shaderStage == (byte)DxilShaderKind.Amplification)
+                && runtimeInfoSize >= 48)
             {
                 // PSVRuntimeInfo2 (offset 36..48): NumThreadsX, NumThreadsY, NumThreadsZ
                 threadsX = ReadUInt(payload, rt + 36);
