@@ -427,6 +427,7 @@ public partial class MainWindow : Window
 
         MeshPreview.PropertyChanged += OnMeshPreviewViewModelPropertyChanged;
         ApplyAvatarPreviewControlSettings();
+        InitializeWorkspaceUx();
     }
 
     private void WireViewModelCommandsAndOptions()
@@ -487,7 +488,7 @@ public partial class MainWindow : Window
         handlers.OpenExternalMiddlewareAsync = OpenExternalMiddlewareCommandHandlerAsync;
         handlers.OpenPluginManagerAsync = OpenPluginManagerCommandHandlerAsync;
         handlers.RunPluginAnalyzerOnSelectedAssetAsync = RunPluginAnalyzerOnSelectedAssetCommandHandlerAsync;
-        handlers.OpenCommandPaletteAsync = () => OpenCommandPaletteCommandHandlerAsync();
+        handlers.OpenCommandPaletteAsync = () => OpenEnhancedCommandPaletteAsync();
         handlers.ToggleSelectedAssetBookmark = ToggleSelectedAssetBookmarkCommandHandler;
         handlers.SaveCurrentAssetFilter = () => _ = SaveCurrentAssetListFilterQuery();
         handlers.OpenStructuredInspectorAsync = OpenStructuredInspectorCommandHandlerAsync;
@@ -2666,6 +2667,7 @@ public partial class MainWindow : Window
             avatarPreviewSettingsSaveTimer = null;
         }
 
+        TeardownWorkspaceUx();
         UnwireViewModelOptions();
         ViewModel.CommandHandlers.Clear();
         AudioReset(recreateAudioPlayer: false);
@@ -2679,7 +2681,9 @@ public partial class MainWindow : Window
 
         CloseAllDockedEditors(restoreLivePreview: false);
         sceneTreeNodes.Clear();
+        sceneTreeNodes.TrimExcess();
         treeSearchResults.Clear();
+        treeSearchResults.TrimExcess();
         SceneTreeView.ItemsSource = null;
         DisposeAssetGallery();
         AssetListDataGrid.SelectionChanged -= OnAssetListInspectorSelectionChanged;
@@ -2730,10 +2734,12 @@ public partial class MainWindow : Window
 
         ViewModel.ResetSession();
         ViewModel.Dispose();
+        DataContext = null;
         _previewResolutionCoordinator.Dispose();
         _projectSessionCoordinator.Dispose();
         _sqliteCache.Dispose();
         assetsManager.Dispose();
+        _ = ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync();
     }
 
     protected override void OnOpened(EventArgs e)

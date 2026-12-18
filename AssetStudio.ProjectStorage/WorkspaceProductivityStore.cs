@@ -510,6 +510,137 @@ public sealed class WorkspaceProductivityStore
         }
     }
 
+    public ProjectWorkspaceLayoutState GetProjectWorkspaceLayoutState(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var existing = FindProjectLayoutUnsafe(normalizedProject);
+            var state = existing != null
+                ? existing.Clone()
+                : new ProjectWorkspaceLayoutState
+                {
+                    ProjectKey = normalizedProject,
+                    ActiveActivity = WorkspaceActivityKind.Inspection,
+                    UpdatedUtc = DateTime.UtcNow
+                };
+
+            EnsureAllActivityPresets(state);
+            return state;
+        }
+    }
+
+    public WorkspaceLayoutPreset GetWorkspaceLayoutPreset(string projectKey, WorkspaceActivityKind activity)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedActivity = Enum.IsDefined(activity) ? activity : WorkspaceActivityKind.Inspection;
+
+        lock (_syncRoot)
+        {
+            var existing = FindProjectLayoutUnsafe(normalizedProject);
+            if (existing != null)
+            {
+                return existing.GetOrCreatePreset(normalizedActivity);
+            }
+
+            return WorkspaceLayoutPreset.CreateDefault(normalizedActivity);
+        }
+    }
+
+    public WorkspaceActivityKind GetActiveWorkspaceActivity(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var existing = FindProjectLayoutUnsafe(normalizedProject);
+            if (existing != null && Enum.IsDefined(existing.ActiveActivity))
+            {
+                return existing.ActiveActivity;
+            }
+
+            return WorkspaceActivityKind.Inspection;
+        }
+    }
+
+    public WorkspaceActivityKind SetActiveWorkspaceActivity(string projectKey, WorkspaceActivityKind activity)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedActivity = Enum.IsDefined(activity) ? activity : WorkspaceActivityKind.Inspection;
+
+        lock (_syncRoot)
+        {
+            var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
+            state.ActiveActivity = normalizedActivity;
+            state.UpdatedUtc = DateTime.UtcNow;
+            SaveUnsafe();
+            return normalizedActivity;
+        }
+    }
+
+    public WorkspaceLayoutPreset SaveWorkspaceLayoutPreset(
+        string projectKey,
+        WorkspaceLayoutPreset preset,
+        bool setAsActive = false)
+    {
+        if (preset == null)
+        {
+            throw new ArgumentNullException(nameof(preset));
+        }
+
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedPreset = preset.Normalize();
+        normalizedPreset.UpdatedUtc = DateTime.UtcNow;
+
+        lock (_syncRoot)
+        {
+            var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
+            state.SetPreset(normalizedPreset);
+            if (setAsActive)
+            {
+                state.ActiveActivity = normalizedPreset.Activity;
+            }
+
+            state.UpdatedUtc = DateTime.UtcNow;
+            SaveUnsafe();
+            return normalizedPreset.Clone();
+        }
+    }
+
+    public WorkspaceLayoutPreset ResetWorkspaceLayoutPreset(string projectKey, WorkspaceActivityKind activity)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+        var normalizedActivity = Enum.IsDefined(activity) ? activity : WorkspaceActivityKind.Inspection;
+        var defaultPreset = WorkspaceLayoutPreset.CreateDefault(normalizedActivity);
+
+        lock (_syncRoot)
+        {
+            var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
+            state.SetPreset(defaultPreset);
+            state.UpdatedUtc = DateTime.UtcNow;
+            SaveUnsafe();
+            return defaultPreset.Clone();
+        }
+    }
+
+    public bool ResetProjectWorkspaceLayouts(string projectKey)
+    {
+        var normalizedProject = NormalizeProjectKey(projectKey);
+
+        lock (_syncRoot)
+        {
+            var removed = _document.ProjectLayouts.RemoveAll(l => ProjectKeysEqual(l.ProjectKey, normalizedProject));
+            if (removed > 0)
+            {
+                SaveUnsafe();
+                return true;
+            }
+
+            return false;
+        }
+    }
+
     internal static string NormalizeProjectKey(string? projectKey)
     {
         if (string.IsNullOrWhiteSpace(projectKey))
@@ -587,6 +718,58 @@ public sealed class WorkspaceProductivityStore
         }
 
         return -1;
+    }
+
+    private ProjectWorkspaceLayoutState? FindProjectLayoutUnsafe(string normalizedProject)
+    {
+        for (var i = 0; i < _document.ProjectLayouts.Count; i++)
+        {
+            var item = _document.ProjectLayouts[i];
+            if (ProjectKeysEqual(item.ProjectKey, normalizedProject))
+            {
+                return item;
+            }
+        }
+
+        return null;
+    }
+
+    private ProjectWorkspaceLayoutState GetOrCreateProjectLayoutUnsafe(string normalizedProject)
+    {
+        var existing = FindProjectLayoutUnsafe(normalizedProject);
+        if (existing != null)
+        {
+            return existing;
+        }
+
+        var created = new ProjectWorkspaceLayoutState
+        {
+            ProjectKey = normalizedProject,
+            ActiveActivity = WorkspaceActivityKind.Inspection,
+            UpdatedUtc = DateTime.UtcNow
+        };
+        _document.ProjectLayouts.Add(created);
+        return created;
+    }
+
+    private static void EnsureAllActivityPresets(ProjectWorkspaceLayoutState state)
+    {
+        var activities = new[]
+        {
+            WorkspaceActivityKind.Inspection,
+            WorkspaceActivityKind.Editing,
+            WorkspaceActivityKind.Comparison,
+            WorkspaceActivityKind.Reconstruction
+        };
+
+        for (var i = 0; i < activities.Length; i++)
+        {
+            var activity = activities[i];
+            if (!state.Presets.Any(p => p.Activity == activity))
+            {
+                state.Presets.Add(WorkspaceLayoutPreset.CreateDefault(activity));
+            }
+        }
     }
 
     private void EnforceRecentLruForProjectUnsafe(string normalizedProject, bool reorderByTimestamp)
@@ -770,6 +953,55 @@ public sealed class WorkspaceProductivityStore
             }
         }
 
+        if (raw.ProjectLayouts != null)
+        {
+            var seenProjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var layout in raw.ProjectLayouts)
+            {
+                if (layout == null)
+                {
+                    continue;
+                }
+
+                var projectKey = NormalizeProjectKey(layout.ProjectKey);
+                if (!seenProjects.Add(projectKey))
+                {
+                    continue;
+                }
+
+                var cleanLayout = new ProjectWorkspaceLayoutState
+                {
+                    ProjectKey = projectKey,
+                    ActiveActivity = Enum.IsDefined(layout.ActiveActivity)
+                        ? layout.ActiveActivity
+                        : WorkspaceActivityKind.Inspection,
+                    UpdatedUtc = layout.UpdatedUtc == default
+                        ? DateTime.UtcNow
+                        : layout.UpdatedUtc.ToUniversalTime()
+                };
+
+                if (layout.Presets != null)
+                {
+                    var seenActivities = new HashSet<WorkspaceActivityKind>();
+                    foreach (var preset in layout.Presets)
+                    {
+                        if (preset == null)
+                        {
+                            continue;
+                        }
+
+                        var normalizedPreset = preset.Normalize();
+                        if (seenActivities.Add(normalizedPreset.Activity))
+                        {
+                            cleanLayout.Presets.Add(normalizedPreset);
+                        }
+                    }
+                }
+
+                sanitized.ProjectLayouts.Add(cleanLayout);
+            }
+        }
+
         return sanitized;
     }
 
@@ -819,9 +1051,10 @@ public sealed class WorkspaceProductivityStore
 
     private sealed class WorkspaceProductivityDocument
     {
-        public int SchemaVersion { get; set; } = 1;
+        public int SchemaVersion { get; set; } = 2;
         public List<AssetBookmarkEntry> Bookmarks { get; set; } = new();
         public List<RecentAssetEntry> RecentAssets { get; set; } = new();
         public List<SavedFilterQueryEntry> SavedFilterQueries { get; set; } = new();
+        public List<ProjectWorkspaceLayoutState> ProjectLayouts { get; set; } = new();
     }
 }

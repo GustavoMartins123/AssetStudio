@@ -35,12 +35,16 @@
         <KeyBinding Gesture="Ctrl+D" Command="{Binding ToggleSelectedAssetBookmarkCommand}" />
         <KeyBinding Gesture="Ctrl+Shift+I" Command="{Binding OpenStructuredInspectorCommand}" />
         <KeyBinding Gesture="Ctrl+Shift+E" Command="{Binding OpenStructuredEditWorkbenchCommand}" />
+        <KeyBinding Gesture="Ctrl+Shift+T" Command="{Binding ToggleTaskCenterCommand}" />
     </Window.KeyBindings>
 
     <DockPanel>
-        <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto">
-            <Menu Grid.Column="0">
-                <MenuItem Header="_File">
+        <Grid DockPanel.Dock="Top" ColumnDefinitions="*,Auto" KeyboardNavigation.TabNavigation="Continue">
+            <Menu x:Name="MainApplicationMenu"
+                  Grid.Column="0"
+                  AutomationProperties.Name="{Binding Localization.A11yMainMenu}"
+                  TabIndex="1">
+                <MenuItem Header="{Binding Localization.MenuFile}">
                     <MenuItem Header="Load file" Command="{Binding LoadFileCommand}">
                         <MenuItem.Icon>
                             <PathIcon Data="{StaticResource icon_file}" Width="16" Height="16" />
@@ -78,7 +82,7 @@
                         </MenuItem.Icon>
                     </MenuItem>
                 </MenuItem>
-            <MenuItem Header="_Options">
+            <MenuItem Header="{Binding Localization.MenuOptions}">
                 <MenuItem x:Name="displayAll" Header="Display all assets" ToggleType="CheckBox" IsChecked="{Binding Options.DisplayAll, Mode=TwoWay}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_eye}" Width="16" Height="16" />
@@ -146,7 +150,7 @@
                     </MenuItem.Icon>
                 </MenuItem>
                 <Separator />
-                <MenuItem Header="Theme">
+                <MenuItem Header="{Binding Localization.MenuTheme}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_theme}" Width="16" Height="16" />
                     </MenuItem.Icon>
@@ -154,8 +158,72 @@
                     <MenuItem x:Name="themeLight" Header="Light" ToggleType="Radio" GroupName="ThemeGroup" IsChecked="{Binding Options.IsThemeLight, Mode=TwoWay}" Command="{Binding Options.SetThemeLightCommand}" />
                     <MenuItem x:Name="themeDark" Header="Dark" ToggleType="Radio" GroupName="ThemeGroup" IsChecked="{Binding Options.IsThemeDark, Mode=TwoWay}" Command="{Binding Options.SetThemeDarkCommand}" />
                 </MenuItem>
+                <MenuItem x:Name="languageMenu" Header="{Binding Localization.MenuLanguage}">
+                    <MenuItem.Icon>
+                        <PathIcon Data="{StaticResource icon_settings}" Width="16" Height="16" />
+                    </MenuItem.Icon>
+                    <MenuItem x:Name="languageEnglishMenuItem"
+                              Header="{Binding Localization.LanguageEnglishLabel}"
+                              ToggleType="Radio"
+                              GroupName="LanguageGroup"
+                              IsChecked="{Binding Localization.IsEnglishSelected, Mode=TwoWay}"
+                              Command="{Binding Localization.SelectEnglishCommand}" />
+                    <MenuItem x:Name="languagePortugueseBrazilMenuItem"
+                              Header="{Binding Localization.LanguagePortugueseBrazilLabel}"
+                              ToggleType="Radio"
+                              GroupName="LanguageGroup"
+                              IsChecked="{Binding Localization.IsPortugueseBrazilSelected, Mode=TwoWay}"
+                              Command="{Binding Localization.SelectPortugueseBrazilCommand}" />
+                </MenuItem>
             </MenuItem>
-            <MenuItem Header="_Model">
+            <MenuItem x:Name="workspaceMenu" Header="{Binding Localization.MenuWorkspace}">
+                <MenuItem x:Name="workspaceInspectionMenuItem"
+                          Header="{Binding Localization.WorkspaceInspectionLabel}"
+                          InputGesture="Ctrl+1"
+                          ToggleType="Radio"
+                          GroupName="WorkspaceActivityGroup"
+                          IsChecked="{Binding WorkspaceLayout.IsInspectionActive, Mode=TwoWay}"
+                          Command="{Binding WorkspaceLayout.SelectInspectionActivityCommand}" />
+                <MenuItem x:Name="workspaceEditingMenuItem"
+                          Header="{Binding Localization.WorkspaceEditingLabel}"
+                          InputGesture="Ctrl+2"
+                          ToggleType="Radio"
+                          GroupName="WorkspaceActivityGroup"
+                          IsChecked="{Binding WorkspaceLayout.IsEditingActive, Mode=TwoWay}"
+                          Command="{Binding WorkspaceLayout.SelectEditingActivityCommand}" />
+                <MenuItem x:Name="workspaceComparisonMenuItem"
+                          Header="{Binding Localization.WorkspaceComparisonLabel}"
+                          InputGesture="Ctrl+3"
+                          ToggleType="Radio"
+                          GroupName="WorkspaceActivityGroup"
+                          IsChecked="{Binding WorkspaceLayout.IsComparisonActive, Mode=TwoWay}"
+                          Command="{Binding WorkspaceLayout.SelectComparisonActivityCommand}" />
+                <MenuItem x:Name="workspaceReconstructionMenuItem"
+                          Header="{Binding Localization.WorkspaceReconstructionLabel}"
+                          InputGesture="Ctrl+4"
+                          ToggleType="Radio"
+                          GroupName="WorkspaceActivityGroup"
+                          IsChecked="{Binding WorkspaceLayout.IsReconstructionActive, Mode=TwoWay}"
+                          Command="{Binding WorkspaceLayout.SelectReconstructionActivityCommand}" />
+                <Separator />
+                <MenuItem x:Name="workspaceShowLeftPaneMenuItem"
+                          Header="{Binding Localization.ShowLeftPaneLabel}"
+                          ToggleType="CheckBox"
+                          IsChecked="{Binding WorkspaceLayout.ShowLeftPane, Mode=TwoWay}" />
+                <MenuItem x:Name="workspaceTaskCenterMenuItem"
+                          Header="{Binding Localization.MenuTaskCenter}"
+                          InputGesture="Ctrl+Shift+T"
+                          ToggleType="CheckBox"
+                          IsChecked="{Binding TaskCenter.IsPanelOpen, Mode=TwoWay}" />
+                <Separator />
+                <MenuItem x:Name="workspaceResetLayoutMenuItem"
+                          Header="{Binding Localization.WorkspaceResetCurrentLabel}"
+                          Command="{Binding ResetWorkspaceLayoutCommand}" />
+                <MenuItem x:Name="workspaceResetShortcutsMenuItem"
+                          Header="{Binding Localization.ResetShortcutsLabel}"
+                          Command="{Binding ResetKeyboardShortcutsCommand}" />
+            </MenuItem>
+            <MenuItem Header="{Binding Localization.MenuModel}">
                 <MenuItem Header="Export all objects (split)" Command="{Binding ExportAllObjectsSplitCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_cube}" Width="16" Height="16" />
@@ -219,7 +287,7 @@
                     </MenuItem.Icon>
                 </MenuItem>
             </MenuItem>
-            <MenuItem Header="_Export">
+            <MenuItem Header="{Binding Localization.MenuExport}">
                 <MenuItem Header="All assets" Command="{Binding ExportAllAssetsCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_export}" Width="16" Height="16" />
@@ -354,10 +422,10 @@
                     </MenuItem.Icon>
                 </MenuItem>
             </MenuItem>
-            <MenuItem x:Name="filterTypeMenu" Header="Filter _Type">
+            <MenuItem x:Name="filterTypeMenu" Header="{Binding Localization.MenuFilterType}">
                 <MenuItem x:Name="filterTypeAll" Header="All" ToggleType="CheckBox" IsChecked="True" Command="{Binding FilterTypeAllCommand}" />
             </MenuItem>
-            <MenuItem Header="_Analysis">
+            <MenuItem Header="{Binding Localization.MenuAnalysis}">
                 <MenuItem x:Name="commandPaletteMenuItem"
                           Header="Quick Search &amp; Command Palette..."
                           InputGesture="Ctrl+K"
@@ -427,7 +495,7 @@
                     </MenuItem.Icon>
                 </MenuItem>
             </MenuItem>
-            <MenuItem x:Name="moddingMenu" Header="_Modding">
+            <MenuItem x:Name="moddingMenu" Header="{Binding Localization.MenuModding}">
                 <MenuItem x:Name="openModdingHubMenuItem"
                           Header="Modding Hub &amp; History (Restore / Installed Mods)..."
                           InputGesture="Ctrl+Shift+M"
@@ -471,7 +539,7 @@
                     </MenuItem.Icon>
                 </MenuItem>
             </MenuItem>
-            <MenuItem Header="_Debug">
+            <MenuItem Header="{Binding Localization.MenuDebug}">
                 <MenuItem x:Name="showErrorMessageMenu" Header="Show error message" ToggleType="CheckBox" IsChecked="{Binding Options.ShowErrorMessage, Mode=TwoWay}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_debug}" Width="16" Height="16" />
@@ -483,7 +551,7 @@
                     </MenuItem.Icon>
                 </MenuItem>
             </MenuItem>
-            <MenuItem x:Name="helpMenu" Header="_Help">
+            <MenuItem x:Name="helpMenu" Header="{Binding Localization.MenuHelp}">
                 <MenuItem x:Name="checkForUpdatesMenuItem" Header="Check for Updates..." Command="{Binding CheckForUpdatesCommand}">
                     <MenuItem.Icon>
                         <PathIcon Data="{StaticResource icon_info}" Width="16" Height="16" />
@@ -516,7 +584,7 @@
                     </MenuItem.Icon>
                 </MenuItem>
             </MenuItem>
-            <MenuItem x:Name="indexingMenu" Header="_Indexing" IsVisible="{Binding IsIndexingActive}">
+            <MenuItem x:Name="indexingMenu" Header="{Binding Localization.MenuIndexing}" IsVisible="{Binding IsIndexingActive}">
                 <MenuItem x:Name="pauseIndexingMenu" Header="Pause Indexing" Command="{Binding PauseIndexingCommand}" />
                 <MenuItem x:Name="resumeIndexingMenu" Header="Resume Indexing" Command="{Binding ResumeIndexingCommand}" />
                 <MenuItem x:Name="stopIndexingMenu" Header="Stop/Cancel Indexing" Command="{Binding StopIndexingCommand}" />
@@ -525,17 +593,152 @@
             <Button x:Name="BackToProjectsButton"
                     Grid.Column="1"
                     Command="{Binding OpenProjectManagerCommand}"
+                    AutomationProperties.Name="{Binding Localization.A11yBackToProjects}"
+                    TabIndex="2"
                     VerticalAlignment="Center"
                     Margin="4,2,8,2"
                     Padding="10,3"
                     FontSize="12"
-                    ToolTip.Tip="Close current project and return to Projects (Ctrl+Shift+P)">
+                    ToolTip.Tip="{Binding Localization.ProjectsButtonTooltip}">
                 <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                     <TextBlock Text="←" VerticalAlignment="Center" FontWeight="SemiBold" />
-                    <TextBlock Text="Projects" VerticalAlignment="Center" />
+                    <TextBlock Text="{Binding Localization.ProjectsButtonLabel}" VerticalAlignment="Center" />
                 </StackPanel>
             </Button>
         </Grid>
+
+        <Border x:Name="WorkspaceActivityBar"
+                DockPanel.Dock="Top"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumLowBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="0,1,0,1"
+                Padding="8,3"
+                AutomationProperties.Name="{Binding Localization.A11yWorkspaceBar}"
+                KeyboardNavigation.TabNavigation="Continue">
+            <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="8">
+                <TextBlock Grid.Column="0"
+                           Text="{Binding Localization.WorkspaceBarLabel}"
+                           FontSize="11"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                           VerticalAlignment="Center" />
+                <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <ToggleButton x:Name="WorkspaceInspectionButton"
+                                  Margin="0,0,4,0"
+                                  Padding="8,2"
+                                  MinHeight="24"
+                                  FontSize="11"
+                                  Content="{Binding Localization.WorkspaceInspectionLabel}"
+                                  IsChecked="{Binding WorkspaceLayout.IsInspectionActive, Mode=TwoWay}"
+                                  Command="{Binding WorkspaceLayout.SelectInspectionActivityCommand}"
+                                  AutomationProperties.Name="{Binding Localization.WorkspaceInspectionLabel}"
+                                  ToolTip.Tip="Ctrl+1" />
+                    <ToggleButton x:Name="WorkspaceEditingButton"
+                                  Margin="0,0,4,0"
+                                  Padding="8,2"
+                                  MinHeight="24"
+                                  FontSize="11"
+                                  Content="{Binding Localization.WorkspaceEditingLabel}"
+                                  IsChecked="{Binding WorkspaceLayout.IsEditingActive, Mode=TwoWay}"
+                                  Command="{Binding WorkspaceLayout.SelectEditingActivityCommand}"
+                                  AutomationProperties.Name="{Binding Localization.WorkspaceEditingLabel}"
+                                  ToolTip.Tip="Ctrl+2" />
+                    <ToggleButton x:Name="WorkspaceComparisonButton"
+                                  Margin="0,0,4,0"
+                                  Padding="8,2"
+                                  MinHeight="24"
+                                  FontSize="11"
+                                  Content="{Binding Localization.WorkspaceComparisonLabel}"
+                                  IsChecked="{Binding WorkspaceLayout.IsComparisonActive, Mode=TwoWay}"
+                                  Command="{Binding WorkspaceLayout.SelectComparisonActivityCommand}"
+                                  AutomationProperties.Name="{Binding Localization.WorkspaceComparisonLabel}"
+                                  ToolTip.Tip="Ctrl+3" />
+                    <ToggleButton x:Name="WorkspaceReconstructionButton"
+                                  Margin="0,0,0,0"
+                                  Padding="8,2"
+                                  MinHeight="24"
+                                  FontSize="11"
+                                  Content="{Binding Localization.WorkspaceReconstructionLabel}"
+                                  IsChecked="{Binding WorkspaceLayout.IsReconstructionActive, Mode=TwoWay}"
+                                  Command="{Binding WorkspaceLayout.SelectReconstructionActivityCommand}"
+                                  AutomationProperties.Name="{Binding Localization.WorkspaceReconstructionLabel}"
+                                  ToolTip.Tip="Ctrl+4" />
+                </WrapPanel>
+                <TextBlock x:Name="WorkspaceActivityDescriptionText"
+                           Grid.Column="2"
+                           Text="{Binding WorkspaceLayout.ActiveActivityDescription}"
+                           FontSize="11"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           VerticalAlignment="Center" />
+                <Button x:Name="WorkspaceResetLayoutButton"
+                        Grid.Column="3"
+                        Classes="toolbar-btn"
+                        Height="24"
+                        Padding="8,1"
+                        FontSize="11"
+                        Content="{Binding Localization.ResetLayoutLabel}"
+                        Command="{Binding ResetWorkspaceLayoutCommand}"
+                        AutomationProperties.Name="{Binding Localization.WorkspaceResetCurrentLabel}"
+                        VerticalAlignment="Center" />
+            </Grid>
+        </Border>
+
+        <Border x:Name="SessionRecoveryBanner"
+                DockPanel.Dock="Top"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource AppWarningAccentBrush}"
+                BorderThickness="0,0,0,1"
+                Padding="10,6"
+                IsVisible="{Binding SessionRecovery.IsBannerVisible}"
+                AutomationProperties.Name="{Binding Localization.A11yRecoveryBanner}"
+                KeyboardNavigation.TabNavigation="Continue">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock x:Name="SessionRecoveryTitleText"
+                               Text="{Binding SessionRecovery.BannerTitle}"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap" />
+                    <TextBlock x:Name="SessionRecoverySummaryText"
+                               Text="{Binding SessionRecovery.BannerSummary}"
+                               FontSize="11"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               TextWrapping="Wrap" />
+                    <TextBlock x:Name="SessionRecoveryWarningText"
+                               Text="{Binding SessionRecovery.UncommittedEditsWarningText}"
+                               IsVisible="{Binding SessionRecovery.HasUncommittedEdits}"
+                               FontSize="11"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource AppWarningAccentBrush}"
+                               TextWrapping="Wrap" />
+                </StackPanel>
+                <WrapPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="SessionRecoveryRestoreButton"
+                            Content="{Binding Localization.RecoveryRestoreLabel}"
+                            Command="{Binding SessionRecovery.RestoreWorkspaceSessionCommand}"
+                            AutomationProperties.Name="{Binding Localization.RecoveryRestoreLabel}"
+                            FontWeight="SemiBold"
+                            Padding="10,3"
+                            FontSize="11"
+                            Margin="0,0,6,0" />
+                    <Button x:Name="SessionRecoveryDiscardDraftsButton"
+                            Content="{Binding Localization.RecoveryDiscardDraftsLabel}"
+                            Command="{Binding SessionRecovery.DiscardPendingDraftsCommand}"
+                            IsVisible="{Binding SessionRecovery.HasUncommittedEdits}"
+                            AutomationProperties.Name="{Binding Localization.RecoveryDiscardDraftsLabel}"
+                            Padding="8,3"
+                            FontSize="11"
+                            Margin="0,0,6,0" />
+                    <Button x:Name="SessionRecoveryDismissButton"
+                            Content="{Binding Localization.RecoveryDismissLabel}"
+                            Command="{Binding SessionRecovery.DismissRecoveryCommand}"
+                            AutomationProperties.Name="{Binding Localization.RecoveryDismissLabel}"
+                            Padding="8,3"
+                            FontSize="11" />
+                </WrapPanel>
+            </Grid>
+        </Border>
 
         <Border x:Name="MainWindowUpdateReadyBanner"
                 DockPanel.Dock="Top"
@@ -617,11 +820,27 @@
             </Grid>
         </Border>
 
-        <Grid DockPanel.Dock="Bottom" ColumnDefinitions="*, Auto, Auto, Auto" Height="24" Margin="2,0">
+        <Grid x:Name="StatusBarGrid"
+              DockPanel.Dock="Bottom"
+              ColumnDefinitions="*, Auto, Auto, Auto, Auto"
+              Height="24"
+              Margin="2,0"
+              AutomationProperties.Name="{Binding Localization.A11yStatusBar}"
+              KeyboardNavigation.TabNavigation="Continue">
             <ProgressBar x:Name="progressBar" Grid.Column="0" Height="20" Minimum="0" Maximum="100" Value="{Binding LoadingProgress}" />
-            <TextBlock x:Name="statusLabel" Grid.Column="1" VerticalAlignment="Center" Margin="6,0,4,0" Text="{Binding StatusText}" />
-            <Button x:Name="UnreadableFilesStatusButton"
+            <TextBlock x:Name="statusLabel" Grid.Column="1" VerticalAlignment="Center" Margin="6,0,4,0" Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" MaxWidth="420" />
+            <Button x:Name="TaskCenterStatusButton"
                     Grid.Column="2"
+                    Content="{Binding TaskCenter.StatusBadgeText}"
+                    Command="{Binding TaskCenter.TogglePanelCommand}"
+                    AutomationProperties.Name="{Binding Localization.A11yTaskCenterToggle}"
+                    ToolTip.Tip="{Binding Localization.TaskCenterToggleTooltip}"
+                    VerticalAlignment="Center"
+                    Margin="4,0,2,0"
+                    Padding="8,1"
+                    FontSize="11" />
+            <Button x:Name="UnreadableFilesStatusButton"
+                    Grid.Column="3"
                     Content="{Binding UnreadableFiles.StatusText}"
                     Command="{Binding UnreadableFiles.ShowCommand}"
                     IsVisible="{Binding UnreadableFiles.HasFiles}"
@@ -632,7 +851,7 @@
                     Padding="8,1"
                     FontSize="11" />
             <Button x:Name="UnexpectedErrorsStatusButton"
-                    Grid.Column="3"
+                    Grid.Column="4"
                     Content="{Binding UnexpectedErrors.StatusText}"
                     Command="{Binding UnexpectedErrors.ShowReportCommand}"
                     IsVisible="{Binding UnexpectedErrors.HasErrors}"
@@ -644,10 +863,165 @@
                     FontSize="11" />
         </Grid>
 
-        <Grid ColumnDefinitions="7*, 5, 3*">
+        <Border x:Name="TaskCenterPanel"
+                DockPanel.Dock="Bottom"
+                Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                BorderThickness="0,1,0,1"
+                Padding="8,6"
+                MaxHeight="230"
+                IsVisible="{Binding TaskCenter.IsPanelOpen}"
+                AutomationProperties.Name="{Binding Localization.A11yTaskCenterPanel}"
+                KeyboardNavigation.TabNavigation="Continue">
+            <Grid RowDefinitions="Auto,Auto,*" RowSpacing="5">
+                <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding Localization.TaskCenterTitle}"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                    <TextBlock x:Name="TaskCenterHeaderSummaryText"
+                               Grid.Column="1"
+                               Text="{Binding TaskCenter.HeaderSummaryText}"
+                               FontSize="11"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               TextTrimming="CharacterEllipsis"
+                               VerticalAlignment="Center" />
+                    <WrapPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                        <Button x:Name="TaskCenterCancelAllButton"
+                                Classes="toolbar-btn"
+                                Height="24"
+                                Margin="0,0,4,0"
+                                Content="{Binding Localization.TaskCenterCancelAllLabel}"
+                                Command="{Binding TaskCenter.CancelAllActiveCommand}" />
+                        <Button x:Name="TaskCenterClearHistoryButton"
+                                Classes="toolbar-btn"
+                                Height="24"
+                                Margin="0,0,4,0"
+                                Content="{Binding Localization.TaskCenterClearCompletedLabel}"
+                                Command="{Binding TaskCenter.ClearCompletedHistoryCommand}" />
+                        <Button x:Name="TaskCenterCopyDiagnosticsButton"
+                                Classes="toolbar-btn"
+                                Height="24"
+                                Margin="0,0,4,0"
+                                Content="{Binding Localization.TaskCenterCopyDiagnosticsLabel}"
+                                Command="{Binding TaskCenter.CopyDiagnosticsCommand}" />
+                        <Button x:Name="TaskCenterCloseButton"
+                                Classes="toolbar-btn"
+                                Height="24"
+                                Content="{Binding Localization.TaskCenterCloseLabel}"
+                                Command="{Binding TaskCenter.ClosePanelCommand}" />
+                    </WrapPanel>
+                </Grid>
+
+                <ProgressBar x:Name="TaskCenterOverallProgressBar"
+                             Grid.Row="1"
+                             Height="4"
+                             Minimum="0"
+                             Maximum="100"
+                             Value="{Binding TaskCenter.OverallProgressPercent}"
+                             IsIndeterminate="{Binding TaskCenter.IsOverallIndeterminate}"
+                             IsVisible="{Binding TaskCenter.HasActiveTasks}" />
+
+                <Panel Grid.Row="2" MinHeight="64">
+                    <TextBlock Text="{Binding Localization.TaskCenterEmptyText}"
+                               IsVisible="{Binding TaskCenter.IsEmpty}"
+                               FontSize="11.5"
+                               Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                               HorizontalAlignment="Center"
+                               VerticalAlignment="Center"
+                               Margin="8" />
+                    <ListBox x:Name="TaskCenterListBox"
+                             IsVisible="{Binding TaskCenter.HasAnyTasks}"
+                             ItemsSource="{Binding TaskCenter.Tasks}"
+                             Background="Transparent"
+                             BorderThickness="0"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                             ScrollViewer.VerticalScrollBarVisibility="Auto">
+                        <ListBox.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <VirtualizingStackPanel />
+                            </ItemsPanelTemplate>
+                        </ListBox.ItemsPanel>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate x:DataType="vm:TaskCenterItemViewModel" x:CompileBindings="True">
+                                <Border Background="{DynamicResource AppCardBackgroundBrush}"
+                                        BorderBrush="{DynamicResource AppCardBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="8,5"
+                                        Margin="0,2">
+                                    <Grid RowDefinitions="Auto,Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="8" RowSpacing="3">
+                                        <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                            <Border Classes="badge-chip">
+                                                <TextBlock Text="{Binding CategoryLabel}" FontSize="10" FontWeight="SemiBold" />
+                                            </Border>
+                                            <Border Classes="badge-chip">
+                                                <TextBlock Text="{Binding StateLabel}" FontSize="10" FontWeight="SemiBold" />
+                                            </Border>
+                                            <TextBlock Text="{Binding Title}"
+                                                       FontSize="11.5"
+                                                       FontWeight="SemiBold"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       VerticalAlignment="Center" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding ProgressText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10.5" VerticalAlignment="Center" />
+                                            <TextBlock Text="{Binding ElapsedText}" FontFamily="{StaticResource AppMonoFontFamily}" FontSize="10" Opacity="0.75" VerticalAlignment="Center" />
+                                            <Button Content="Cancel"
+                                                    Padding="6,1"
+                                                    Height="22"
+                                                    FontSize="10.5"
+                                                    IsVisible="{Binding CanCancel}"
+                                                    Command="{Binding CancelCommand}" />
+                                        </StackPanel>
+                                        <Grid Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" ColumnDefinitions="*,140" ColumnSpacing="8">
+                                            <TextBlock Grid.Column="0"
+                                                       Text="{Binding Detail}"
+                                                       IsVisible="{Binding HasDetail}"
+                                                       FontSize="10.5"
+                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                       TextTrimming="CharacterEllipsis"
+                                                       VerticalAlignment="Center" />
+                                            <ProgressBar Grid.Column="1"
+                                                         Height="4"
+                                                         Minimum="0"
+                                                         Maximum="100"
+                                                         Value="{Binding ProgressPercent}"
+                                                         IsIndeterminate="{Binding IsIndeterminate}"
+                                                         VerticalAlignment="Center" />
+                                        </Grid>
+                                        <TextBlock Grid.Row="2"
+                                                   Grid.Column="0"
+                                                   Grid.ColumnSpan="2"
+                                                   Text="{Binding ErrorSummary}"
+                                                   IsVisible="{Binding HasError}"
+                                                   FontSize="10.5"
+                                                   Foreground="{DynamicResource AppWarningAccentBrush}"
+                                                   TextWrapping="Wrap" />
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Panel>
+            </Grid>
+        </Border>
+
+        <Grid x:Name="MainWorkspaceSplitGrid" ColumnDefinitions="7*, 5, 3*">
             
-            <Grid Grid.Column="0" RowDefinitions="Auto,*" Margin="2">
-                <TabStrip x:Name="LeftTabControl" Grid.Row="0" SelectedIndex="0" SelectionChanged="LeftTabControl_SelectionChanged">
+            <Grid x:Name="LeftNavigationPane"
+                  Grid.Column="0"
+                  RowDefinitions="Auto,*"
+                  Margin="2"
+                  IsVisible="{Binding WorkspaceLayout.ShowLeftPane}"
+                  AutomationProperties.Name="{Binding Localization.A11yLeftNavigationPane}"
+                  KeyboardNavigation.TabNavigation="Continue">
+                <TabStrip x:Name="LeftTabControl"
+                          Grid.Row="0"
+                          SelectedIndex="0"
+                          SelectionChanged="LeftTabControl_SelectionChanged"
+                          AutomationProperties.Name="{Binding Localization.A11yLeftTabs}">
                     <TabStripItem Content="Scene Hierarchy" />
                     <TabStripItem Content="Asset List" />
                     <TabStripItem Content="Asset Classes" />
@@ -725,6 +1099,7 @@
                         <TextBox x:Name="treeSearch"
                                  Grid.Row="1"
                                  PlaceholderText="{Binding SceneHierarchy.SearchPlaceholderText}"
+                                 AutomationProperties.Name="{Binding Localization.A11ySceneSearch}"
                                  Margin="0,0,0,2"
                                  Text="{Binding SceneHierarchy.SearchQuery, Mode=TwoWay}"
                                  TextChanged="TreeSearch_TextChanged"
@@ -921,7 +1296,7 @@
                                     DockPanel.Dock="Right"
                                     Margin="4,0,0,0"
                                     Padding="6,2"/>
-                            <TextBox x:Name="listSearch" PlaceholderText=" Filter " Text="{Binding AssetList.SearchText, Mode=TwoWay}" TextChanged="ListSearch_TextChanged"/>
+                            <TextBox x:Name="listSearch" PlaceholderText=" Filter " AutomationProperties.Name="{Binding Localization.A11yAssetSearch}" Text="{Binding AssetList.SearchText, Mode=TwoWay}" TextChanged="ListSearch_TextChanged"/>
                         </DockPanel>
                         <Panel Grid.Row="1">
                         <DataGrid x:Name="AssetListDataGrid" IsVisible="{Binding $parent[local:MainWindow].ViewModel.AssetList.IsTableViewMode}" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetItem" SelectionChanged="AssetListDataGrid_SelectionChanged" CellPointerPressed="AssetListDataGrid_CellPointerPressed" Sorting="AssetListDataGrid_Sorting" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto" SelectionMode="Extended">
@@ -1058,7 +1433,7 @@
                     </Grid>
 
                     <Grid x:Name="AssetClassesTabContent" RowDefinitions="Auto, *" IsVisible="False">
-                        <TextBox x:Name="classSearch" Grid.Row="0" PlaceholderText=" Filter classes " Margin="0,0,0,2" Text="{Binding AssetList.ClassSearchText, Mode=TwoWay}" TextChanged="ClassSearch_TextChanged" />
+                        <TextBox x:Name="classSearch" Grid.Row="0" PlaceholderText=" Filter classes " AutomationProperties.Name="{Binding Localization.A11yClassSearch}" Margin="0,0,0,2" Text="{Binding AssetList.ClassSearchText, Mode=TwoWay}" TextChanged="ClassSearch_TextChanged" />
                         <DataGrid x:Name="AssetClassesDataGrid" Grid.Row="1" AutoGenerateColumns="False" IsReadOnly="True" GridLinesVisibility="All" x:CompileBindings="True" x:DataType="coremodels:AssetClassItem" SelectionChanged="AssetClassesDataGrid_SelectionChanged" CanUserResizeColumns="True" CanUserSortColumns="True" HorizontalScrollBarVisibility="Auto">
                             <DataGrid.ContextMenu>
                                 <ContextMenu x:DataType="vm:MainWindowViewModel">
@@ -1079,9 +1454,19 @@
                 </Panel>
             </Grid>
 
-            <GridSplitter Grid.Column="1" Background="{DynamicResource SystemControlBorderBackgroundBrush}" ResizeDirection="Columns" ResizeBehavior="PreviousAndNext" />
+            <GridSplitter x:Name="MainWorkspaceGridSplitter"
+                          Grid.Column="1"
+                          Background="{DynamicResource SystemControlBorderBackgroundBrush}"
+                          ResizeDirection="Columns"
+                          ResizeBehavior="PreviousAndNext"
+                          IsVisible="{Binding WorkspaceLayout.ShowLeftPane}" />
 
-            <Grid Grid.Column="2" RowDefinitions="Auto,*" Margin="2">
+            <Grid x:Name="RightWorkspacePane"
+                  Grid.Column="2"
+                  RowDefinitions="Auto,*"
+                  Margin="2"
+                  AutomationProperties.Name="{Binding Localization.A11yRightWorkspacePane}"
+                  KeyboardNavigation.TabNavigation="Continue">
                 <Grid Grid.Row="0" ColumnDefinitions="Auto,*" ColumnSpacing="4">
                     <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center" Margin="0,0,4,0">
                         <Button x:Name="NavigateBackButton"
@@ -1094,6 +1479,7 @@
                                 HorizontalContentAlignment="Center"
                                 VerticalContentAlignment="Center"
                                 Command="{Binding NavigateBackCommand}"
+                                AutomationProperties.Name="Navigate back"
                                 ToolTip.Tip="{Binding PreviewSession.NavigateBackTooltip}" />
                         <Button x:Name="NavigateForwardButton"
                                 Content="→"
@@ -1105,9 +1491,14 @@
                                 HorizontalContentAlignment="Center"
                                 VerticalContentAlignment="Center"
                                 Command="{Binding NavigateForwardCommand}"
+                                AutomationProperties.Name="Navigate forward"
                                 ToolTip.Tip="{Binding PreviewSession.NavigateForwardTooltip}" />
                     </StackPanel>
-                    <TabStrip x:Name="RightTabControl" Grid.Column="1" SelectedIndex="0" SelectionChanged="RightTabControl_SelectionChanged">
+                    <TabStrip x:Name="RightTabControl"
+                              Grid.Column="1"
+                              SelectedIndex="0"
+                              SelectionChanged="RightTabControl_SelectionChanged"
+                              AutomationProperties.Name="{Binding Localization.A11yRightTabs}">
                         <TabStripItem Content="Preview" />
                         <TabStripItem Content="Dump" />
                         <TabStripItem Content="References" />
@@ -1127,7 +1518,11 @@
                         </Border>
 
                         <Grid x:Name="PreviewWorkspaceGrid" Grid.Row="1" ColumnDefinitions="*,Auto,Auto">
-                        <Panel x:Name="PreviewContentHost" Grid.Column="0" Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}">
+                        <Panel x:Name="PreviewContentHost"
+                               Grid.Column="0"
+                               Focusable="True"
+                               AutomationProperties.Name="{Binding Localization.A11yPreviewHost}"
+                               Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}">
                         <TextBox x:Name="TextPreviewBox" AcceptsReturn="True" TextWrapping="Wrap" IsReadOnly="True" IsVisible="False" />
                         <Border x:Name="TextAssetPreviewPanel" Background="{DynamicResource SystemControlPageBackgroundChromeLowBrush}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" IsVisible="{Binding PreviewSession.HasDialoguePreview}">
                             <Grid RowDefinitions="Auto,*">

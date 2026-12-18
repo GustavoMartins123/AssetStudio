@@ -20,6 +20,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _showErrorMessage;
         private string _specifyUnityVersion = string.Empty;
         private AppThemePreference _selectedTheme = AppThemePreference.Default;
+        private string _preferredCulture = "en-US";
 
         public WindowOptionsViewModel()
         {
@@ -47,6 +48,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public event Action<bool>? ShowErrorMessageChanged;
 
         public event Action<string>? SpecifyUnityVersionChanged;
+
+        public event Action<string>? PreferredCultureChanged;
 
         public RelayCommand SetThemeDefaultCommand { get; }
 
@@ -175,6 +178,20 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public string PreferredCulture
+        {
+            get => _preferredCulture;
+            set
+            {
+                var normalized = string.IsNullOrWhiteSpace(value) ? "en-US" : value.Trim();
+                if (SetProperty(ref _preferredCulture, normalized))
+                {
+                    PreferredCultureChanged?.Invoke(normalized);
+                    SettingsChanged?.Invoke();
+                }
+            }
+        }
+
         public bool IsThemeDefault
         {
             get => _selectedTheme == AppThemePreference.Default;
@@ -236,6 +253,9 @@ namespace AssetStudio.Avalonia.ViewModels
             ShowErrorMessage = settings.ShowErrorMessage;
             SpecifyUnityVersion = settings.SpecifyUnityVersion ?? string.Empty;
             SelectedTheme = ParseThemePreference(settings.SelectedTheme);
+            PreferredCulture = string.IsNullOrWhiteSpace(settings.PreferredCulture)
+                ? "en-US"
+                : settings.PreferredCulture.Trim();
         }
 
         public void ApplyToSettings(AppSettings settings)
@@ -251,6 +271,7 @@ namespace AssetStudio.Avalonia.ViewModels
             settings.ShowErrorMessage = ShowErrorMessage;
             settings.SpecifyUnityVersion = SpecifyUnityVersion;
             settings.SelectedTheme = FormatThemePreference(SelectedTheme);
+            settings.PreferredCulture = PreferredCulture;
         }
 
         public static AppThemePreference ParseThemePreference(string? themeName)

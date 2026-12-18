@@ -190,6 +190,8 @@ public sealed class CommandPaletteViewModel : ViewModelBase
     private const int CommandPriorityBoost = 140;
 
     private readonly WorkspaceProductivityStore? _store;
+    private readonly KeyboardShortcutRegistry? _shortcutRegistry;
+    private readonly LocalizationService? _localization;
     private readonly string _projectKey;
     private readonly IReadOnlyList<CommandPaletteCommandDescriptor> _commands;
     private readonly ICommandPaletteAssetSource _assetSource;
@@ -231,9 +233,13 @@ public sealed class CommandPaletteViewModel : ViewModelBase
         IReadOnlyList<RecentAssetEntry>? recentAssets = null,
         IReadOnlyList<SavedFilterQueryEntry>? savedFilters = null,
         ICommandPaletteAssetSource? assetSource = null,
-        string initialQuery = "")
+        string initialQuery = "",
+        KeyboardShortcutRegistry? shortcutRegistry = null,
+        LocalizationService? localization = null)
     {
         _store = store;
+        _shortcutRegistry = shortcutRegistry;
+        _localization = localization;
         _projectKey = projectKey ?? string.Empty;
         _commands = commands ?? Array.Empty<CommandPaletteCommandDescriptor>();
         _assetSource = assetSource ?? new ListCommandPaletteAssetSource(assets);
@@ -682,6 +688,246 @@ public sealed class CommandPaletteViewModel : ViewModelBase
             string.IsNullOrEmpty(candidate) ? ReadOnlySpan<char>.Empty : candidate.AsSpan());
     }
 
+    public static IReadOnlyList<CommandPaletteCommandDescriptor> BuildWorkspaceCommands(
+        WorkspaceLayoutViewModel workspaceLayout,
+        TaskCenterViewModel taskCenter,
+        SessionRecoveryViewModel sessionRecovery,
+        LocalizationViewModel localization,
+        KeyboardShortcutRegistry shortcuts,
+        Action? onShortcutsReset = null)
+    {
+        ArgumentNullException.ThrowIfNull(workspaceLayout);
+        ArgumentNullException.ThrowIfNull(taskCenter);
+        ArgumentNullException.ThrowIfNull(sessionRecovery);
+        ArgumentNullException.ThrowIfNull(localization);
+        ArgumentNullException.ThrowIfNull(shortcuts);
+
+        var loc = localization.Service;
+        var workspaceCategory = loc.GetString("Shortcuts.Category.Workspace");
+        var tasksCategory = loc.GetString("Shortcuts.Category.Tasks");
+        var generalCategory = loc.GetString("Shortcuts.Category.General");
+
+        var commands = new List<CommandPaletteCommandDescriptor>
+        {
+            new()
+            {
+                Id = KeyboardShortcutActions.SwitchWorkspaceInspection,
+                Title = $"{loc.GetString("Workspace.BarLabel")} {loc.GetString("Workspace.Inspection")}",
+                Category = workspaceCategory,
+                Description = loc.GetString("Workspace.Inspection.Description"),
+                ShortcutHint = shortcuts.GetGesture(KeyboardShortcutActions.SwitchWorkspaceInspection),
+                Keywords = "workspace layout inspection preview default",
+                ExecuteAsync = () =>
+                {
+                    workspaceLayout.SwitchActivity(WorkspaceActivityKind.Inspection);
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = KeyboardShortcutActions.SwitchWorkspaceEditing,
+                Title = $"{loc.GetString("Workspace.BarLabel")} {loc.GetString("Workspace.Editing")}",
+                Category = workspaceCategory,
+                Description = loc.GetString("Workspace.Editing.Description"),
+                ShortcutHint = shortcuts.GetGesture(KeyboardShortcutActions.SwitchWorkspaceEditing),
+                Keywords = "workspace layout editing inspector mod",
+                ExecuteAsync = () =>
+                {
+                    workspaceLayout.SwitchActivity(WorkspaceActivityKind.Editing);
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = KeyboardShortcutActions.SwitchWorkspaceComparison,
+                Title = $"{loc.GetString("Workspace.BarLabel")} {loc.GetString("Workspace.Comparison")}",
+                Category = workspaceCategory,
+                Description = loc.GetString("Workspace.Comparison.Description"),
+                ShortcutHint = shortcuts.GetGesture(KeyboardShortcutActions.SwitchWorkspaceComparison),
+                Keywords = "workspace layout comparison diff references filter",
+                ExecuteAsync = () =>
+                {
+                    workspaceLayout.SwitchActivity(WorkspaceActivityKind.Comparison);
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = KeyboardShortcutActions.SwitchWorkspaceReconstruction,
+                Title = $"{loc.GetString("Workspace.BarLabel")} {loc.GetString("Workspace.Reconstruction")}",
+                Category = workspaceCategory,
+                Description = loc.GetString("Workspace.Reconstruction.Description"),
+                ShortcutHint = shortcuts.GetGesture(KeyboardShortcutActions.SwitchWorkspaceReconstruction),
+                Keywords = "workspace layout reconstruction scene script assembly",
+                ExecuteAsync = () =>
+                {
+                    workspaceLayout.SwitchActivity(WorkspaceActivityKind.Reconstruction);
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = KeyboardShortcutActions.ResetWorkspaceLayout,
+                Title = loc.GetString("Workspace.ResetCurrent"),
+                Category = workspaceCategory,
+                Description = loc.GetString("Action.ResetLayout"),
+                ShortcutHint = shortcuts.GetGesture(KeyboardShortcutActions.ResetWorkspaceLayout),
+                Keywords = "workspace reset default layout split",
+                ExecuteAsync = () =>
+                {
+                    workspaceLayout.ResetCurrentLayoutToDefault();
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "workspace.toggle-left-pane",
+                Title = loc.GetString("Action.ShowLeftPane"),
+                Category = workspaceCategory,
+                Description = loc.GetString("A11y.LeftNavigationPane"),
+                Keywords = "sidebar navigation pane hide show toggle",
+                ExecuteAsync = () =>
+                {
+                    workspaceLayout.ToggleLeftPaneCommand.Execute();
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = KeyboardShortcutActions.ToggleTaskCenter,
+                Title = loc.GetString("Action.ToggleTaskCenter"),
+                Category = tasksCategory,
+                Description = loc.GetString("A11y.TaskCenterPanel"),
+                ShortcutHint = shortcuts.GetGesture(KeyboardShortcutActions.ToggleTaskCenter),
+                Keywords = "tasks queue progress background jobs cancel history",
+                ExecuteAsync = () =>
+                {
+                    taskCenter.TogglePanelCommand.Execute();
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = KeyboardShortcutActions.CancelActiveTask,
+                Title = loc.GetString("Action.CancelAll"),
+                Category = tasksCategory,
+                Description = loc.GetString("TaskCenter.Title"),
+                ShortcutHint = shortcuts.GetGesture(KeyboardShortcutActions.CancelActiveTask),
+                Keywords = "tasks cancel stop abort background",
+                CanExecute = () => taskCenter.CancelAllActiveCommand.CanExecute(),
+                ExecuteAsync = () =>
+                {
+                    taskCenter.CancelAllActiveCommand.Execute();
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "tasks.clear-history",
+                Title = $"{loc.GetString("TaskCenter.Title")}: {loc.GetString("Action.ClearCompleted")}",
+                Category = tasksCategory,
+                Description = loc.GetString("Action.ClearCompleted"),
+                Keywords = "tasks history clear completed failed",
+                CanExecute = () => taskCenter.ClearCompletedHistoryCommand.CanExecute(),
+                ExecuteAsync = () =>
+                {
+                    taskCenter.ClearCompletedHistoryCommand.Execute();
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "language.en-us",
+                Title = $"{loc.GetString("Menu.Language")}: {loc.GetString("Language.EnUs")}",
+                Category = generalCategory,
+                Description = "Switch interface language to English (US)",
+                Keywords = "language i18n english locale en-us",
+                ExecuteAsync = () =>
+                {
+                    localization.CurrentCultureName = LocalizationService.DefaultCultureName;
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "language.pt-br",
+                Title = $"{loc.GetString("Menu.Language")}: {loc.GetString("Language.PtBr")}",
+                Category = generalCategory,
+                Description = "Alternar idioma da interface para Português (Brasil)",
+                Keywords = "language idioma i18n portugues pt-br locale",
+                ExecuteAsync = () =>
+                {
+                    localization.CurrentCultureName = LocalizationService.PortugueseBrazilCultureName;
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "shortcuts.reset-defaults",
+                Title = loc.GetString("Action.ResetShortcuts"),
+                Category = generalCategory,
+                Description = loc.GetString("Shortcuts.ResetStatus"),
+                Keywords = "keyboard shortcuts keybindings reset default",
+                ExecuteAsync = () =>
+                {
+                    shortcuts.ResetToDefaults();
+                    onShortcutsReset?.Invoke();
+                    return Task.CompletedTask;
+                }
+            }
+        };
+
+        if (sessionRecovery.HasPendingRecovery)
+        {
+            commands.Add(new CommandPaletteCommandDescriptor
+            {
+                Id = "recovery.restore",
+                Title = loc.GetString("Action.RestoreWorkspace"),
+                Category = workspaceCategory,
+                Description = sessionRecovery.BannerSummary,
+                Keywords = "recovery restore session crash previous",
+                CanExecute = () => sessionRecovery.RestoreWorkspaceSessionCommand.CanExecute(),
+                ExecuteAsync = () => sessionRecovery.RestoreWorkspaceSessionCommand.ExecuteAsync()
+            });
+            commands.Add(new CommandPaletteCommandDescriptor
+            {
+                Id = "recovery.dismiss",
+                Title = $"{loc.GetString("Action.Dismiss")} ({loc.GetString("Recovery.BannerTitle")})",
+                Category = workspaceCategory,
+                Description = loc.GetString("Recovery.DismissedStatus"),
+                Keywords = "recovery dismiss ignore crash banner",
+                CanExecute = () => sessionRecovery.DismissRecoveryCommand.CanExecute(),
+                ExecuteAsync = () =>
+                {
+                    sessionRecovery.DismissRecoveryCommand.Execute();
+                    return Task.CompletedTask;
+                }
+            });
+        }
+
+        return commands;
+    }
+
+    private string ResolveShortcutHint(CommandPaletteCommandDescriptor cmd)
+    {
+        if (_shortcutRegistry != null && !string.IsNullOrWhiteSpace(cmd.Id))
+        {
+            var resolved = _shortcutRegistry.GetGestureForCommandPaletteId(cmd.Id);
+            if (!string.IsNullOrEmpty(resolved))
+            {
+                return resolved;
+            }
+
+            var direct = _shortcutRegistry.GetGesture(cmd.Id);
+            if (!string.IsNullOrEmpty(direct))
+            {
+                return direct;
+            }
+        }
+
+        return cmd.ShortcutHint ?? string.Empty;
+    }
+
     private void SelectScopeByName(string? name)
     {
         if (!string.IsNullOrWhiteSpace(name)
@@ -1050,13 +1296,14 @@ public sealed class CommandPaletteViewModel : ViewModelBase
                 var subtitle = string.IsNullOrWhiteSpace(cmd.Description)
                     ? cmd.Category
                     : $"{cmd.Category} • {cmd.Description}";
+                var shortcutHint = ResolveShortcutHint(cmd);
                 return new CommandPaletteItemViewModel
                 {
                     Kind = CommandPaletteItemKind.Command,
                     Title = cmd.Title,
                     Subtitle = subtitle,
                     BadgeText = "CMD",
-                    RightHintText = cmd.ShortcutHint,
+                    RightHintText = shortcutHint,
                     Score = candidate.Score,
                     CommandDescriptor = cmd
                 };

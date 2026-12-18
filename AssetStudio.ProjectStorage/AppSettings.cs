@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -39,6 +40,8 @@ public sealed class AppSettings
         set => (ExportOptions ??= new ExportOptionsState()).CombineMeshes = value;
     }
     public string SelectedTheme { get; set; } = "Default";
+    public string PreferredCulture { get; set; } = "en-US";
+    public Dictionary<string, string> CustomKeyboardShortcuts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool CheckForUpdatesOnStartup { get; set; } = true;
     public bool AutoDownloadUpdates { get; set; } = false;
     public bool IncludePrereleaseUpdates { get; set; } = false;

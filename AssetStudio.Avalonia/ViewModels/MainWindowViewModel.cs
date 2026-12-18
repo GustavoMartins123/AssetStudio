@@ -298,6 +298,13 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly AssetLoadingService _loadingService;
         private readonly IDialogService _dialogService;
         private readonly bool _ownsUpdateState;
+        private readonly bool _ownsTaskCenterService;
+        private TaskCenterTaskHandle? _activeIndexingTaskHandle;
+        private TaskCenterTaskHandle? _activeExportTaskHandle;
+        private string? _lastIndexingTaskId;
+        private string? _lastExportTaskId;
+        private bool _isApplyingWorkspaceLayout;
+        private bool _isSyncingCulture;
         private bool _disposed;
         private string _statusText = "Ready";
         private double _loadingProgress;
@@ -326,12 +333,18 @@ namespace AssetStudio.Avalonia.ViewModels
             IDialogService? dialogService = null,
             Action<Action>? dispatchToUi = null,
             AppUpdateViewModel? updateState = null,
-            UnexpectedErrorViewModel? unexpectedErrors = null)
+            UnexpectedErrorViewModel? unexpectedErrors = null,
+            LocalizationService? localizationService = null,
+            WorkspaceProductivityStore? productivityStore = null,
+            TaskCenterService? taskCenterService = null,
+            SessionRecoveryService? sessionRecoveryService = null,
+            KeyboardShortcutRegistry? keyboardShortcuts = null)
         {
             var effectiveDispatch = dispatchToUi ?? (static action => action());
             _loadingService = loadingService ?? new AssetLoadingService();
             _dialogService = dialogService ?? NoOpDialogService.Instance;
             _ownsUpdateState = updateState == null;
+            _ownsTaskCenterService = taskCenterService == null;
 
             AssetList = assetList ?? new AssetListViewModel(effectiveDispatch);
             IndexingProgress = indexingProgress ?? new IndexingProgressViewModel();
@@ -351,6 +364,16 @@ namespace AssetStudio.Avalonia.ViewModels
             UnreadableFiles = new UnreadableFilesViewModel();
             CommandHandlers = new MainWindowCommandHandlers();
 
+            LocalizationService = localizationService ?? new LocalizationService(Options.PreferredCulture);
+            KeyboardShortcuts = keyboardShortcuts ?? new KeyboardShortcutRegistry();
+            Localization = new LocalizationViewModel(LocalizationService, KeyboardShortcuts);
+            WorkspaceLayout = new WorkspaceLayoutViewModel(productivityStore ?? WorkspaceProductivityStore.Shared, LocalizationService);
+            TaskCenterService = taskCenterService ?? new TaskCenterService();
+            TaskCenter = new TaskCenterViewModel(TaskCenterService, LocalizationService, effectiveDispatch);
+            TaskCenter.CopyToClipboardAsync = text => _dialogService.CopyTextToClipboardAsync(text);
+            SessionRecoveryService = sessionRecoveryService ?? SessionRecoveryService.Shared;
+            SessionRecovery = new SessionRecoveryViewModel(SessionRecoveryService, LocalizationService);
+
             PreviewSession.IsPreviewEnabled = Options.EnablePreview;
             PreviewSession.IsDisplayInfoEnabled = Options.DisplayInfo;
 
@@ -361,6 +384,10 @@ namespace AssetStudio.Avalonia.ViewModels
             Options.EnablePreviewChanged += OnOptionsEnablePreviewChanged;
             Options.DisplayInfoChanged += OnOptionsDisplayInfoChanged;
             Options.SpecifyUnityVersionChanged += OnOptionsSpecifyUnityVersionChanged;
+            Options.PreferredCultureChanged += OnOptionsPreferredCultureChanged;
+            Localization.CulturePreferenceChanged += OnLocalizationCulturePreferenceChanged;
+            WorkspaceLayout.LayoutApplied += OnWorkspaceLayoutApplied;
+            TaskCenter.PanelOpenChanged += OnTaskCenterPanelOpenChanged;
 
             LoadFileCommand = new AsyncRelayCommand(ExecuteLoadFileAsync, onException: HandleCommandException);
             LoadFolderCommand = new AsyncRelayCommand(ExecuteLoadFolderAsync, onException: HandleCommandException);
@@ -581,6 +608,12 @@ namespace AssetStudio.Avalonia.ViewModels
             ToggleNormalModeCommand = new RelayCommand(ExecuteToggleNormalMode);
             ToggleShowSkeletonCommand = new RelayCommand(ExecuteToggleShowSkeleton);
             ToggleTextureChannelCommand = new RelayCommand<PreviewChannelMask>(ExecuteToggleTextureChannel);
+
+            ToggleTaskCenterCommand = new RelayCommand(() => TaskCenter.TogglePanelCommand.Execute(), () => !_disposed);
+            SwitchWorkspaceActivityCommand = new RelayCommand<WorkspaceActivityKind>(ExecuteSwitchWorkspaceActivity, _ => !_disposed);
+            ResetWorkspaceLayoutCommand = new RelayCommand(ExecuteResetWorkspaceLayout, () => !_disposed);
+            CancelActiveTaskCommand = new RelayCommand(() => TaskCenter.CancelAllActiveCommand.Execute(), () => !_disposed && TaskCenter.CancelAllActiveCommand.CanExecute());
+            ResetKeyboardShortcutsCommand = new RelayCommand(ExecuteResetKeyboardShortcuts, () => !_disposed);
         }
 
         public AssetLoadingService LoadingService => _loadingService;
@@ -622,6 +655,22 @@ namespace AssetStudio.Avalonia.ViewModels
         public UnexpectedErrorViewModel UnexpectedErrors { get; }
 
         public UnreadableFilesViewModel UnreadableFiles { get; }
+
+        public LocalizationService LocalizationService { get; }
+
+        public LocalizationViewModel Localization { get; }
+
+        public WorkspaceLayoutViewModel WorkspaceLayout { get; }
+
+        public TaskCenterService TaskCenterService { get; }
+
+        public TaskCenterViewModel TaskCenter { get; }
+
+        public SessionRecoveryService SessionRecoveryService { get; }
+
+        public SessionRecoveryViewModel SessionRecovery { get; }
+
+        public KeyboardShortcutRegistry KeyboardShortcuts { get; }
 
         public AsyncRelayCommand LoadFileCommand { get; }
         public AsyncRelayCommand LoadFolderCommand { get; }
@@ -779,6 +828,12 @@ namespace AssetStudio.Avalonia.ViewModels
         public RelayCommand ToggleShowSkeletonCommand { get; }
         public RelayCommand<PreviewChannelMask> ToggleTextureChannelCommand { get; }
 
+        public RelayCommand ToggleTaskCenterCommand { get; }
+        public RelayCommand<WorkspaceActivityKind> SwitchWorkspaceActivityCommand { get; }
+        public RelayCommand ResetWorkspaceLayoutCommand { get; }
+        public RelayCommand CancelActiveTaskCommand { get; }
+        public RelayCommand ResetKeyboardShortcutsCommand { get; }
+
         public string StatusText
         {
             get => _statusText;
@@ -935,12 +990,22 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         LoadingProgress = Export.ProgressPercent;
                     }
+                    SyncExportToTaskCenter();
                     break;
                 case nameof(ExportViewModel.ProgressPercent):
                     if (Export.IsExporting || Export.Status == ExportOperationStatus.Completed)
                     {
                         LoadingProgress = Export.ProgressPercent;
                     }
+                    SyncExportToTaskCenter();
+                    break;
+                case nameof(ExportViewModel.Status):
+                case nameof(ExportViewModel.IsBusy):
+                case nameof(ExportViewModel.CurrentItemName):
+                case nameof(ExportViewModel.StatusText):
+                case nameof(ExportViewModel.FailedCount):
+                case nameof(ExportViewModel.LastErrorLogPath):
+                    SyncExportToTaskCenter();
                     break;
             }
         }
@@ -957,8 +1022,304 @@ namespace AssetStudio.Avalonia.ViewModels
                     break;
                 case nameof(IndexingProgressViewModel.CanCancel):
                     IsStopEnabled = IndexingProgress.CanCancel;
+                    SyncIndexingProgressToTaskCenter();
+                    break;
+                case nameof(IndexingProgressViewModel.Status):
+                case nameof(IndexingProgressViewModel.IsActive):
+                case nameof(IndexingProgressViewModel.ProgressPercent):
+                case nameof(IndexingProgressViewModel.PrimaryStatusText):
+                case nameof(IndexingProgressViewModel.DetailStatusText):
+                case nameof(IndexingProgressViewModel.CurrentFileName):
+                    SyncIndexingProgressToTaskCenter();
                     break;
             }
+        }
+
+        private void SyncIndexingProgressToTaskCenter()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (IndexingProgress.IsActive)
+            {
+                var title = IndexingProgressViewModel.BuildIndexingProgressTitle(IndexingProgress.RawStatus, IndexingProgress.Status);
+                var detail = !string.IsNullOrWhiteSpace(IndexingProgress.DetailStatusText)
+                    ? IndexingProgress.DetailStatusText
+                    : IndexingProgress.CurrentFileName;
+
+                if (_activeIndexingTaskHandle == null)
+                {
+                    _activeIndexingTaskHandle = TaskCenterService.BeginTrackedTask(
+                        TaskCenterCategory.Indexing,
+                        title,
+                        detail,
+                        canCancel: IndexingProgress.CanCancel,
+                        onCancelRequested: ExecuteStopIndexing,
+                        startImmediately: true);
+                    _lastIndexingTaskId = _activeIndexingTaskHandle.TaskId;
+                }
+
+                if (IndexingProgress.Status == IndexingStatus.Cancelling)
+                {
+                    _activeIndexingTaskHandle.MarkCancelling(detail);
+                }
+                else
+                {
+                    double? progress = IndexingProgress.IsIndeterminate ? null : IndexingProgress.ProgressPercent;
+                    _activeIndexingTaskHandle.ReportProgress(progress, detail, title);
+                }
+
+                CancelActiveTaskCommand.NotifyCanExecuteChanged();
+                return;
+            }
+
+            if (_activeIndexingTaskHandle == null)
+            {
+                if (!string.IsNullOrEmpty(_lastIndexingTaskId) && IndexingProgress.Status == IndexingStatus.Failed)
+                {
+                    var updatedReason = !string.IsNullOrWhiteSpace(IndexingProgress.DetailStatusText)
+                        ? IndexingProgress.DetailStatusText
+                        : IndexingProgress.PrimaryStatusText;
+                    TaskCenterService.UpdateTerminalTaskDetails(_lastIndexingTaskId, detail: updatedReason, errorSummary: updatedReason);
+                }
+
+                return;
+            }
+
+            var handle = _activeIndexingTaskHandle;
+            _lastIndexingTaskId = handle.TaskId;
+            _activeIndexingTaskHandle = null;
+
+            switch (IndexingProgress.Status)
+            {
+                case IndexingStatus.Completed:
+                    handle.Complete(IndexingProgress.DetailStatusText);
+                    break;
+                case IndexingStatus.Cancelled:
+                    handle.MarkCancelled(IndexingProgress.DetailStatusText);
+                    break;
+                case IndexingStatus.Failed:
+                    var reason = !string.IsNullOrWhiteSpace(IndexingProgress.DetailStatusText)
+                        ? IndexingProgress.DetailStatusText
+                        : (!string.IsNullOrWhiteSpace(IndexingProgress.PrimaryStatusText)
+                            ? IndexingProgress.PrimaryStatusText
+                            : "Indexing failed.");
+                    handle.Fail(reason);
+                    break;
+                default:
+                    handle.MarkCancelled();
+                    break;
+            }
+
+            CancelActiveTaskCommand.NotifyCanExecuteChanged();
+        }
+
+        private void SyncExportToTaskCenter()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (Export.Status == ExportOperationStatus.Running)
+            {
+                var title = Export.ActiveMode == ExportOperationMode.ExtractBundle
+                    ? "Extracting bundle files"
+                    : "Exporting assets";
+                var detail = !string.IsNullOrWhiteSpace(Export.CurrentItemName)
+                    ? $"{Export.CompletedCount:N0}/{Export.TotalCount:N0} • {Export.CurrentItemName}"
+                    : Export.StatusText;
+
+                if (_activeExportTaskHandle == null)
+                {
+                    _activeExportTaskHandle = TaskCenterService.BeginTrackedTask(
+                        TaskCenterCategory.Export,
+                        title,
+                        detail,
+                        canCancel: true,
+                        onCancelRequested: () => Export.RequestCancel(),
+                        startImmediately: true);
+                    _lastExportTaskId = _activeExportTaskHandle.TaskId;
+                }
+
+                double? progress = Export.TotalCount > 0 || Export.ProgressPercent > 0
+                    ? Export.ProgressPercent
+                    : null;
+                _activeExportTaskHandle.ReportProgress(progress, detail, title);
+                CancelActiveTaskCommand.NotifyCanExecuteChanged();
+                return;
+            }
+
+            if (Export.Status == ExportOperationStatus.Cancelling)
+            {
+                _activeExportTaskHandle?.MarkCancelling(Export.StatusText);
+                CancelActiveTaskCommand.NotifyCanExecuteChanged();
+                return;
+            }
+
+            if (_activeExportTaskHandle == null)
+            {
+                if (!string.IsNullOrEmpty(_lastExportTaskId))
+                {
+                    if (Export.Status == ExportOperationStatus.Failed)
+                    {
+                        TaskCenterService.UpdateTerminalTaskDetails(
+                            _lastExportTaskId,
+                            detail: Export.StatusText,
+                            errorSummary: Export.StatusText,
+                            diagnosticDetail: Export.LastErrorLogPath);
+                    }
+                    else if (Export.Status is ExportOperationStatus.Completed or ExportOperationStatus.Cancelled)
+                    {
+                        TaskCenterService.UpdateTerminalTaskDetails(
+                            _lastExportTaskId,
+                            detail: Export.StatusText,
+                            diagnosticDetail: Export.LastErrorLogPath);
+                    }
+                }
+
+                return;
+            }
+
+            var handle = _activeExportTaskHandle;
+            _lastExportTaskId = handle.TaskId;
+            _activeExportTaskHandle = null;
+
+            switch (Export.Status)
+            {
+                case ExportOperationStatus.Completed:
+                    handle.Complete(Export.StatusText);
+                    break;
+                case ExportOperationStatus.Cancelled:
+                    handle.MarkCancelled(Export.StatusText);
+                    break;
+                case ExportOperationStatus.Failed:
+                    handle.Fail(
+                        string.IsNullOrWhiteSpace(Export.StatusText) ? "Export failed." : Export.StatusText,
+                        Export.LastErrorLogPath);
+                    break;
+                default:
+                    handle.MarkCancelled();
+                    break;
+            }
+
+            CancelActiveTaskCommand.NotifyCanExecuteChanged();
+        }
+
+        private void OnOptionsPreferredCultureChanged(string culture)
+        {
+            if (_isSyncingCulture || _disposed)
+            {
+                return;
+            }
+
+            _isSyncingCulture = true;
+            try
+            {
+                Localization.CurrentCultureName = culture;
+            }
+            finally
+            {
+                _isSyncingCulture = false;
+            }
+        }
+
+        private void OnLocalizationCulturePreferenceChanged(string culture)
+        {
+            if (_isSyncingCulture || _disposed)
+            {
+                return;
+            }
+
+            _isSyncingCulture = true;
+            try
+            {
+                Options.PreferredCulture = culture;
+                StatusText = Localization.FormatString("Language.SwitchedStatus", culture);
+            }
+            finally
+            {
+                _isSyncingCulture = false;
+            }
+        }
+
+        private void OnWorkspaceLayoutApplied(WorkspaceLayoutPreset preset)
+        {
+            if (_disposed || _isApplyingWorkspaceLayout)
+            {
+                return;
+            }
+
+            _isApplyingWorkspaceLayout = true;
+            try
+            {
+                PreviewSession.ActiveRightTab = preset.RightTab switch
+                {
+                    WorkspaceRightTab.Dump => RightPanelTab.Dump,
+                    WorkspaceRightTab.References => RightPanelTab.References,
+                    WorkspaceRightTab.Script => RightPanelTab.Script,
+                    _ => RightPanelTab.Preview
+                };
+                PreviewSession.IsInfoExpanded = preset.ShowPreviewInfoBar;
+                if (PreviewSession.IsAssemblyExplorerVisible != preset.ShowAssemblyExplorer)
+                {
+                    PreviewSession.ToggleAssemblyExplorer();
+                }
+
+                TaskCenter.IsPanelOpen = preset.ShowTaskCenterPanel;
+                Options.DisplayAll = preset.DisplayAll;
+                Options.DisplayInfo = preset.DisplayInfo;
+                Options.EnablePreview = preset.EnablePreview;
+            }
+            finally
+            {
+                _isApplyingWorkspaceLayout = false;
+            }
+        }
+
+        private void OnTaskCenterPanelOpenChanged(bool isOpen)
+        {
+            if (_disposed || _isApplyingWorkspaceLayout)
+            {
+                return;
+            }
+
+            WorkspaceLayout.SyncFromExternalViewState(showTaskCenterPanel: isOpen, persist: true);
+        }
+
+        private void ExecuteSwitchWorkspaceActivity(WorkspaceActivityKind activity)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            WorkspaceLayout.SwitchActivity(activity);
+            StatusText = Localization.FormatString("Workspace.SwitchedStatus", WorkspaceLayout.ActiveActivityDisplayName);
+        }
+
+        private void ExecuteResetWorkspaceLayout()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            WorkspaceLayout.ResetCurrentLayoutToDefault();
+            StatusText = Localization.FormatString("Workspace.ResetStatus", WorkspaceLayout.ActiveActivityDisplayName);
+        }
+
+        private void ExecuteResetKeyboardShortcuts()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            KeyboardShortcuts.ResetToDefaults();
+            StatusText = Localization.GetString("Shortcuts.ResetStatus");
         }
 
         private void OnOptionsEnablePreviewChanged(bool enabled)
@@ -2626,10 +2987,24 @@ namespace AssetStudio.Avalonia.ViewModels
             Options.EnablePreviewChanged -= OnOptionsEnablePreviewChanged;
             Options.DisplayInfoChanged -= OnOptionsDisplayInfoChanged;
             Options.SpecifyUnityVersionChanged -= OnOptionsSpecifyUnityVersionChanged;
+            Options.PreferredCultureChanged -= OnOptionsPreferredCultureChanged;
+            Localization.CulturePreferenceChanged -= OnLocalizationCulturePreferenceChanged;
+            WorkspaceLayout.LayoutApplied -= OnWorkspaceLayoutApplied;
+            TaskCenter.PanelOpenChanged -= OnTaskCenterPanelOpenChanged;
+            _activeIndexingTaskHandle = null;
+            _activeExportTaskHandle = null;
             CommandHandlers.Clear();
             _loadingService.StopIndexing();
             PreviewSession.Dispose();
             Export.Dispose();
+            SessionRecovery.Dispose();
+            WorkspaceLayout.Dispose();
+            TaskCenter.Dispose();
+            Localization.Dispose();
+            if (_ownsTaskCenterService)
+            {
+                TaskCenterService.Dispose();
+            }
             AssetList.Reset();
             IndexingProgress.Reset();
             MeshPreview.Reset();
@@ -2694,6 +3069,11 @@ namespace AssetStudio.Avalonia.ViewModels
             ExportSanitizedDiagnosticReportCommand.NotifyCanExecuteChanged();
             CheckForUpdatesCommand.NotifyCanExecuteChanged();
             ShowAboutDialogCommand.NotifyCanExecuteChanged();
+            ToggleTaskCenterCommand.NotifyCanExecuteChanged();
+            SwitchWorkspaceActivityCommand.NotifyCanExecuteChanged();
+            ResetWorkspaceLayoutCommand.NotifyCanExecuteChanged();
+            CancelActiveTaskCommand.NotifyCanExecuteChanged();
+            ResetKeyboardShortcutsCommand.NotifyCanExecuteChanged();
         }
 
         private async Task ExecuteCheckForUpdatesAsync()
