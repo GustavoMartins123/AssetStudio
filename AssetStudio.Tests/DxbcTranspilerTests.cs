@@ -9,6 +9,7 @@ using System.Text;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Vulkan;
 using K4os.Compression.LZ4;
 using Xunit;
 using Xunit.Abstractions;
@@ -213,6 +214,35 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
         Assert.DoesNotContain("GL_ARB_shader_viewport_layer_array", gl41.Vertex.GlslSource, StringComparison.Ordinal);
 
         glCompiler?.AssertGraphicsProgramCompilesAndLinks(gl41, "LayerArray Synthesized GS (GLSL 410)");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PixelDivisionPreservesPrecisionOnlyWithDiscard(bool discard)
+    {
+        byte[] ps = SyntheticDxbcBuilder.BuildDivisionPixelShader(discard);
+        byte[] vs = SyntheticDxbcBuilder.BuildStandardUvVertexShader();
+        foreach (var profile in new[] { GlslTargetProfile.OpenGl41Core, GlslTargetProfile.OpenGl45Core })
+        {
+            var glsl = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(vs, ps, profile));
+            Assert.Equal(discard, glsl.Fragment!.GlslSource.Contains("precise float", StringComparison.Ordinal));
+        }
+
+        byte[] spirv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(ps), VulkanShaderTargetProfile.DefaultVulkan11);
+        var words = MemoryMarshal.Cast<byte, uint>(spirv.AsSpan());
+        var preciseIds = new HashSet<uint>();
+        uint quotient = 0;
+        for (int i = 5; i < words.Length; i += (int)(words[i] >> 16))
+        {
+            uint opcode = words[i] & 0xffff;
+            if (opcode == 71 && words[i + 2] == 42) // OpDecorate NoContraction
+                preciseIds.Add(words[i + 1]);
+            if (opcode == 136) // OpFDiv
+                quotient = words[i + 2];
+        }
+        Assert.NotEqual(0u, quotient);
+        Assert.Equal(discard, preciseIds.Contains(quotient));
     }
 
     [Fact]
@@ -1451,6 +1481,22 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
             var body = new List<uint>();
             EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpImm4(0x3F800000u, 0, 0, 0x3F800000u)]);
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
+        }
+
+        public static byte[] BuildDivisionPixelShader(bool discard)
+        {
+            var inputs = new List<SigSpec> { new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0x3) };
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclTemps, 0, [1u]);
+            EmitInst(body, DxbcOpcode.DclInputPs, (uint)DxbcInterpolationMode.Linear, [OpReg(DxbcOperandType.Input, 1, 0x3)]);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
+            EmitInst(body, DxbcOpcode.Div, 0, [OpReg(DxbcOperandType.Temp, 0, 1), OpSrcSelect(DxbcOperandType.Input, 1, 0), OpSrcSelect(DxbcOperandType.Input, 1, 1)]);
+            if (discard)
+                EmitInst(body, DxbcOpcode.Discard, 1u << 7, [OpSrcSelect(DxbcOperandType.Temp, 0, 0)]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 0)]);
             EmitInst(body, DxbcOpcode.Ret, 0, []);
             return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
         }

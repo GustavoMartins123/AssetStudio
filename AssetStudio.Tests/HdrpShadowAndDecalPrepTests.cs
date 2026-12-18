@@ -347,6 +347,9 @@ public sealed class HdrpShadowAndDecalPrepTests
         Assert.Equal(4, dither.Height);
         Assert.Equal(16, dither.VolumeDepth);
         Assert.Equal(ShaderPreviewTextureDimension.Texture3D, dither.Dimension);
+        var builtIn = BuiltInRenderPipelineProvider.Instance;
+        Assert.Same(dither, builtIn.TryProvideDefaultTexture("_DitherMaskLOD", ShaderPreviewTextureDimension.Texture3D, NumericsVector3.Zero, reversedZ: false));
+        Assert.Null(builtIn.TryProvideDefaultTexture("_DitherMaskLOD", ShaderPreviewTextureDimension.Texture2D, NumericsVector3.Zero, reversedZ: false));
         // Slice 0 is 0 everywhere; slice 15 is 255 everywhere so opaque shadows never discard.
         for (int i = 0; i < 4 * 4 * 4; i++)
         {

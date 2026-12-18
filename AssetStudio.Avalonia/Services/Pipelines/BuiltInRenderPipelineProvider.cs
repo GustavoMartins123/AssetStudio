@@ -171,6 +171,10 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         {
             return SoftUniformDefaults.CreateReflectionProbe(ambientLinear, srgb: false);
         }
+        if (dimension == ShaderPreviewTextureDimension.Texture3D && name == "_DitherMaskLOD")
+        {
+            return SoftUniformDefaults.DitherMaskLod.Value;
+        }
         if (dimension == ShaderPreviewTextureDimension.Texture3D && name == "unity_ProbeVolumeSH")
         {
             return SoftUniformDefaults.CreateProbeVolume(ambientLinear);

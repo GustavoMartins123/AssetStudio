@@ -24,12 +24,14 @@ namespace AssetStudio
 
         public LightmapSettings(ObjectReader reader) : base(reader)
         {
-            if (TryReadFromTypeTree(reader))
+            if (serializedType?.m_Type?.m_Nodes is { Count: > 0 })
             {
+                if (!TryReadFromTypeTree(reader))
+                    throw new InvalidDataException($"Cannot read LightmapSettings type tree for object {m_PathID}.");
                 return;
             }
 
-            ReadBinaryFallback(reader);
+            ReadBinary(reader);
         }
 
         private bool TryReadFromTypeTree(ObjectReader reader)
@@ -40,10 +42,8 @@ namespace AssetStudio
                 return false;
             }
 
-            var savedPosition = reader.Position;
             if (!TypeTreeHelper.TryReadType(typeTree, reader, out OrderedDictionary? dict, out _) || dict == null)
             {
-                reader.Position = savedPosition;
                 return false;
             }
 
@@ -103,7 +103,7 @@ namespace AssetStudio
             }
         }
 
-        private void ReadBinaryFallback(ObjectReader reader)
+        private void ReadBinary(ObjectReader reader)
         {
             try
             {
@@ -115,9 +115,14 @@ namespace AssetStudio
 
                 if (is5_0OrUp)
                 {
-                    // Skip m_EnlightenSceneMapping cleanly across Unity 5.0-6000.x
                     SkipEnlightenSceneMapping(reader, pptrSize);
                 }
+
+                if (IsVersionAtLeast(6000, 0, 22))
+                    SkipCheckedBytes(reader, sizeof(int)); // m_BakeOnSceneLoad
+
+                if (is5_0OrUp)
+                    EnsureRemainingBytes(reader, pptrSize + sizeof(int));
 
                 if (RemainingObjectBytes(reader) >= pptrSize)
                 {
@@ -130,19 +135,20 @@ namespace AssetStudio
                     reader.CheckArrayLength(lightmapCount);
                     if (lightmapCount > 0)
                     {
+                        int fields = is5_6OrUp ? 3 : is5_0OrUp ? 2 : 1;
+                        EnsureRemainingBytes(reader, (long)lightmapCount * fields * pptrSize + sizeof(int));
                         var list = new LightmapData[lightmapCount];
                         for (int i = 0; i < lightmapCount; i++)
                         {
                             var entry = new LightmapData();
-                            EnsureRemainingBytes(reader, pptrSize);
                             entry.m_Lightmap = new PPtr<Texture2D>(reader);
 
-                            if (is5_0OrUp && RemainingObjectBytes(reader) >= pptrSize)
+                            if (is5_0OrUp)
                             {
                                 entry.m_DirLightmap = new PPtr<Texture2D>(reader);
                             }
 
-                            if (is5_6OrUp && RemainingObjectBytes(reader) >= pptrSize)
+                            if (is5_6OrUp)
                             {
                                 entry.m_ShadowMask = new PPtr<Texture2D>(reader);
                             }
@@ -180,7 +186,7 @@ namespace AssetStudio
                     }
                 }
 
-                if (is2017_1OrUp && RemainingObjectBytes(reader) >= 1)
+                if (is2017_1OrUp && !IsVersionAtLeast(2020, 1) && RemainingObjectBytes(reader) >= 1)
                 {
                     m_UseShadowmask = reader.ReadBoolean();
                     reader.AlignStream();
@@ -196,37 +202,55 @@ namespace AssetStudio
         private void SkipEnlightenSceneMapping(ObjectReader reader, int pptrSize)
         {
             // m_Renderers: EnlightenRendererInformation[]
-            //   renderer (PPtr) + dynamicLightmapSTInSystem (16B) + systemId (4B) + instanceHash (16B) + geometryHash (16B, 5.0+)
-            if (RemainingObjectBytes(reader) < 4) return;
+            EnsureRemainingBytes(reader, 4);
             int rendererCount = reader.ReadInt32();
             reader.CheckArrayLength(rendererCount);
-            long rendererStride = (long)pptrSize + 16 + 4 + 16 + 16;
+            long rendererStride = (long)pptrSize + 16 + 4 + 16;
             SkipCheckedBytes(reader, checked(rendererCount * rendererStride));
 
             // m_Systems: EnlightenSystemInformation[]
             //   rendererIndex (4) + rendererSize (4) + atlasIndex (4) + atlasOffsetX (4) + atlasOffsetY (4) + inputSystemHash (16) + radiositySystemHash (16) = 52B
-            if (RemainingObjectBytes(reader) < 4) return;
+            EnsureRemainingBytes(reader, 4);
             int systemCount = reader.ReadInt32();
             reader.CheckArrayLength(systemCount);
             SkipCheckedBytes(reader, checked(systemCount * 52L));
 
             // m_Probesets: Hash128[] (16B each)
-            if (RemainingObjectBytes(reader) < 4) return;
-            int probesetCount = reader.ReadInt32();
-            reader.CheckArrayLength(probesetCount);
-            SkipCheckedBytes(reader, checked(probesetCount * 16L));
+            if (IsVersionAtLeast(5, 3))
+            {
+                EnsureRemainingBytes(reader, 4);
+                int probesetCount = reader.ReadInt32();
+                reader.CheckArrayLength(probesetCount);
+                SkipCheckedBytes(reader, checked(probesetCount * 16L));
+            }
 
             // m_SystemAtlases: EnlightenSystemAtlasInformation[] (24B each: atlasSize 4 + atlasHash 16 + firstSystemId 4)
-            if (RemainingObjectBytes(reader) < 4) return;
+            EnsureRemainingBytes(reader, 4);
             int atlasCount = reader.ReadInt32();
             reader.CheckArrayLength(atlasCount);
             SkipCheckedBytes(reader, checked(atlasCount * 24L));
 
             // m_TerrainChunks: EnlightenTerrainChunksInformation[] (12B each: firstChunk 4 + numChunksInX 4 + numChunksInY 4)
-            if (RemainingObjectBytes(reader) < 4) return;
+            EnsureRemainingBytes(reader, 4);
             int terrainChunkCount = reader.ReadInt32();
             reader.CheckArrayLength(terrainChunkCount);
             SkipCheckedBytes(reader, checked(terrainChunkCount * 12L));
+
+            if (IsVersionAtLeast(6000, 6) && !(version is [6000, 6, 0, ..] && buildType?.IsAlpha == true))
+            {
+                // Each m_CAHMap entry stores two hashes separated by an aligned extension string.
+                EnsureRemainingBytes(reader, 4);
+                int count = reader.ReadInt32();
+                reader.CheckArrayLength(count);
+                for (int i = 0; i < count; i++)
+                {
+                    EnsureRemainingBytes(reader, 20);
+                    reader.Position += 16;
+                    int length = reader.ReadInt32();
+                    reader.CheckArrayLength(length);
+                    SkipCheckedBytes(reader, ((length + 3L) & ~3L) + 16);
+                }
+            }
         }
 
         private static void SkipCheckedBytes(ObjectReader reader, long byteCount)
@@ -236,7 +260,7 @@ namespace AssetStudio
             reader.Position += byteCount;
         }
 
-        private bool IsVersionAtLeast(int major, int minor)
+        private bool IsVersionAtLeast(int major, int minor, int patch = 0)
         {
             if (version == null || version.Length == 0)
             {
@@ -246,7 +270,9 @@ namespace AssetStudio
             {
                 return version[0] > major;
             }
-            return version.Length > 1 && version[1] >= minor;
+            if (version.Length < 2 || version[1] != minor)
+                return version.Length > 1 && version[1] > minor;
+            return patch == 0 || (version.Length > 2 && version[2] >= patch);
         }
 
         private static void EnsureRemainingBytes(ObjectReader reader, long required)

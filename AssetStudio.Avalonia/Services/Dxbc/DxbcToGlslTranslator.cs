@@ -1733,6 +1733,15 @@ internal static class DxbcToGlslTranslator
                 case DxbcOpcode.Mul:
                     EmitBinaryFloat(sb, ind, ops, "*", inst.Saturate);
                     break;
+                case DxbcOpcode.Div when _program.UsesDiscard:
+                {
+                    // Replacing division with a reciprocal can change which pixels survive a zero divisor.
+                    byte mask = DestMask(ops[0]);
+                    string quotient = $"dxbc_quotient_{sb.Length}";
+                    sb.AppendLine($"{ind}precise {FloatType(PopCount(mask))} {quotient} = {ReadFloat(ops[1], mask)} / {ReadFloat(ops[2], mask)};");
+                    WriteFloat(sb, ind, ops[0], quotient, inst.Saturate);
+                    break;
+                }
                 case DxbcOpcode.Div:
                     EmitBinaryFloat(sb, ind, ops, "/", inst.Saturate);
                     break;

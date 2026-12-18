@@ -335,7 +335,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     private const int InvalidScreenSpaceShadowIndex = 0xFF;
     // Finite sentinel matching PackConstantsInto's rendering/decal layer mask expansion to 0xFFFFFFFF for int/uint params.
     private static readonly float AllDecalLayersMaskFloat = BitConverter.UInt32BitsToSingle(0x3FFFFFFFu);
-    private static readonly Lazy<ShaderPreviewTexture> DitherMaskLod = new(BuildDitherMaskLod);
 
     private static readonly string[] HdrpShadowQualityKeywords = ["SHADOW_MEDIUM", "SHADOW_LOW", "SHADOW_HIGH", "SHADOW_VERY_HIGH"];
     private static readonly string[] HdrpDirectionalShadowQualityKeywords = ["DIRECTIONAL_SHADOW_MEDIUM", "DIRECTIONAL_SHADOW_LOW", "DIRECTIONAL_SHADOW_HIGH"];
@@ -1218,7 +1217,7 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
             or "_AirSingleScatteringTexture" or "_AerosolSingleScatteringTexture" or "_MultipleScatteringTexture",
             ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.CreateSolid3D([0, 0, 0, 0]),
         ("_AtmosphericScatteringLUT", ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.CreateSolid3D([0, 0, 0, 255]),
-        ("_DitherMaskLOD", ShaderPreviewTextureDimension.Texture3D) => DitherMaskLod.Value,
+        ("_DitherMaskLOD", ShaderPreviewTextureDimension.Texture3D) => SoftUniformDefaults.DitherMaskLod.Value,
         ("_DBufferTexture0" or "_DBufferTexture2" or "_ReflectionAtlas", ShaderPreviewTextureDimension.Texture2DArray)
             => SoftUniformDefaults.CreateSolid2DArray([0, 0, 0, 255], 1),
         ("_DBufferTexture3" or "_ScreenSpaceShadowsTexture", ShaderPreviewTextureDimension.Texture2DArray)
@@ -1248,40 +1247,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         ("_SkyTexture", ShaderPreviewTextureDimension.Cube) => SoftUniformDefaults.CreateSolidCube([0, 0, 0, 255]),
         _ => null
     };
-
-    private static ShaderPreviewTexture BuildDitherMaskLod()
-    {
-        // Unity 4x4x16 ordered Bayer dither 3D LUT (_DitherMaskLOD).
-        // Slice 0 is 0 everywhere (full clip); slice 15 is 255 everywhere so opaque shadows never dither-clip.
-        const int size = 4;
-        const int depth = 16;
-        ReadOnlySpan<byte> bayer =
-        [
-             0,  8,  2, 10,
-            12,  4, 14,  6,
-             3, 11,  1,  9,
-            15,  7, 13,  5
-        ];
-        var pixels = new byte[size * size * depth * 4];
-        for (int z = 0; z < depth; z++)
-        {
-            for (int y = 0; y < size; y++)
-            {
-                for (int x = 0; x < size; x++)
-                {
-                    byte a = (z == depth - 1 || bayer[y * size + x] < z) ? (byte)255 : (byte)0;
-                    int o = ((z * size + y) * size + x) * 4;
-                    pixels[o] = a;
-                    pixels[o + 1] = a;
-                    pixels[o + 2] = a;
-                    pixels[o + 3] = a;
-                }
-            }
-        }
-        return new ShaderPreviewTexture(size, size, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, pixels,
-            Filter: 0, Wrap: 0, Anisotropy: 1, MipBias: 0, ArraySize: 1, Comparison: false,
-            VolumeDepth: depth, Dimension: ShaderPreviewTextureDimension.Texture3D);
-    }
 
     internal static void WriteDirectionalLightData(
         Span<byte> dest,

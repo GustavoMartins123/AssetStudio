@@ -87,6 +87,7 @@ internal sealed class VulkanDxbcToSpirVTranslator
     private const uint DecBinding = 33;
     private const uint DecDescriptorSet = 34;
     private const uint DecOffset = 35;
+    private const uint DecNoContraction = 42;
     private const uint DecNonUniform = 5300;
 
     // GLSL.std.450 opcodes
@@ -3460,6 +3461,8 @@ internal sealed class VulkanDxbcToSpirVTranslator
             uint a = LoadFloat4(inst.Operands[1]);
             uint b = LoadFloat4(inst.Operands[2]);
             uint res = AllocId();
+            if (inst.Opcode == DxbcOpcode.Div && _program.UsesDiscard)
+                Decorate(res, DecNoContraction);
             Emit(_funcBody, spirvOp, _tVec4, res, a, b);
             StoreFloat4(inst.Operands[0], res, inst.Saturate);
         }

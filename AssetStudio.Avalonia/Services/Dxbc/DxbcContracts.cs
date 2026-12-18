@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 
 namespace AssetStudio.Avalonia.Services.Dxbc;
@@ -313,7 +314,11 @@ internal sealed record DxbcProgram(
     DxbcPrimitiveTopologyType GeometryInputPrimitive,
     DxbcOutputTopology GeometryOutputTopology,
     uint GeometryMaxOutputVertices,
-    IReadOnlyList<DxbcInstruction> Instructions);
+    IReadOnlyList<DxbcInstruction> Instructions)
+{
+    public bool UsesDiscard { get; } = Stage == DxbcShaderStage.Pixel &&
+        Instructions.Any(i => i.Opcode == DxbcOpcode.Discard);
+}
 
 internal sealed record GlslTargetProfile(
     int GlslVersion,

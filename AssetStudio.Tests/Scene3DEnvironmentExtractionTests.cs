@@ -580,11 +580,52 @@ public sealed class Scene3DEnvironmentExtractionTests
         Assert.Equal(6.75f, rsTt.m_AmbientProbe.Value[26], 4);
     }
 
+    [Theory]
+    [InlineData(0, 21, false, false)]
+    [InlineData(0, 22, true, false)]
+    [InlineData(3, 0, true, false)]
+    [InlineData(6, 0, true, true)]
+    public void LightmapSettingsReadsUnity6SceneReferences(int minor, int patch, bool hasBakeMode, bool hasCahMap)
+    {
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "level3", version: [6000, minor, patch, 1]);
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        writer.Write(1);
+        writer.Write(new byte[48]);
+        writer.Write(new byte[16]);
+        if (hasCahMap)
+        {
+            writer.Write(1);
+            writer.Write(new byte[16]);
+            WriteAlignedString(writer, "bin");
+            writer.Write(new byte[16]);
+        }
+        if (hasBakeMode) writer.Write(2);
+        WritePPtr(writer, 2, 80);
+        writer.Write(2);
+        WritePPtr(writer, 2, 35); WritePPtr(writer, 2, 21); WritePPtr(writer, 0, 0);
+        WritePPtr(writer, 2, 13); WritePPtr(writer, 2, 27); WritePPtr(writer, 0, 0);
+        writer.Write(1);
+        writer.Write(new byte[20]);
+        WritePPtr(writer, 1, 17);
+
+        var settings = new LightmapSettings(CreateObjectReader(file, ClassIDType.LightmapSettings, 157, stream.ToArray()));
+        Assert.False(settings.IsTruncated);
+        Assert.Equal(2, settings.m_LightProbes!.m_FileID);
+        Assert.Equal(80L, settings.m_LightProbes.m_PathID);
+        Assert.Equal(2, settings.m_Lightmaps.Length);
+        Assert.Equal(35L, settings.m_Lightmaps[0].m_Lightmap!.m_PathID);
+        Assert.Equal(27L, settings.m_Lightmaps[1].m_DirLightmap!.m_PathID);
+        Assert.Equal(1, settings.m_LightmapsMode);
+        Assert.False(settings.m_UseShadowmask);
+    }
+
     [Fact]
     public void LightmapSettings_And_LightProbes_BinaryParsing_ExtractsLightmapsAndBakedCoefficients()
     {
         using var am = new AssetsManager();
-        var sf = CreateSyntheticSerializedFile(am, "level0", version: [2022, 3, 20, 1]);
+        var sf = CreateSyntheticSerializedFile(am, "level0", version: [2019, 4, 41, 1]);
 
         byte[] lmBytes;
         using (var ms = new MemoryStream())
@@ -615,6 +656,7 @@ public sealed class Scene3DEnvironmentExtractionTests
         Assert.Equal(1, lms.m_LightmapsMode);
         Assert.True(lms.m_UseShadowmask);
 
+        sf.version = [2022, 3, 20, 1];
         byte[] lpBytes;
         using (var ms = new MemoryStream())
         using (var bw = new BinaryWriter(ms))
