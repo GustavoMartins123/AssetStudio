@@ -982,8 +982,11 @@ public readonly record struct Scene3DHdrpLight(
     float BarnDoorLength = 0.05f,
     float SpotIesCutoffPercent = 100f,
     Scene3DAssetRef? CookieTextureRef = null,
-    int CookieMode = 0)
+    int CookieMode = 0,
+    float AngularDiameter = Scene3DHdrpLight.DefaultAngularDiameter)
 {
+    public const float DefaultAngularDiameter = 0.5f;
+
     public int ResolveGpuLightType(LightType kind) => GpuLightType is >= 0 and <= 7
         ? GpuLightType
         : (int)kind switch

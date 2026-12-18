@@ -2397,7 +2397,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             if (frameCtx.HasHdrpLitDraws)
-                PrepareHdrpLitProbes(reflectionMult * probeMult, token);
+                PrepareHdrpLitProbes(reflectionMult * probeMult,
+                    frameCtx.HdrpSceneReflectionParams.X * ResolveFallbackHdrpExposureScale(frameCtx), token);
             if (!frameCtx.HasHdrpMaterials)
                 return;
 
@@ -2512,46 +2513,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     : (info.BoxProjection ? 0u : 2u);
                 uint flags = infShape | (proxyShape << 2) | (proxyShape != 2u ? 16u : 0u);
 
-                Vec3 blendPos, blendNeg;
-                if (info.IsSphereInfluence)
-                {
-                    float sb = float.IsFinite(info.SphereBlendDistance) && info.SphereBlendDistance > 0f
-                        ? info.SphereBlendDistance
-                        : (float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 0f) : 0f);
-                    float safeSb = MathF.Max(sb, 1e-4f);
-                    blendPos = new Vec3(safeSb, safeSb, safeSb);
-                    blendNeg = blendPos;
-                }
-                else if (info.IsHdrpProbe)
-                {
-                    var bp = info.BlendDistancePositive;
-                    var bn = info.BlendDistanceNegative;
-                    bool hasAsym = (float.IsFinite(bp.X) && bp.X > 1e-5f) || (float.IsFinite(bp.Y) && bp.Y > 1e-5f) || (float.IsFinite(bp.Z) && bp.Z > 1e-5f)
-                        || (float.IsFinite(bn.X) && bn.X > 1e-5f) || (float.IsFinite(bn.Y) && bn.Y > 1e-5f) || (float.IsFinite(bn.Z) && bn.Z > 1e-5f);
-                    if (hasAsym)
-                    {
-                        blendPos = new Vec3(
-                            float.IsFinite(bp.X) ? MathF.Max(bp.X, 1e-4f) : 1e-4f,
-                            float.IsFinite(bp.Y) ? MathF.Max(bp.Y, 1e-4f) : 1e-4f,
-                            float.IsFinite(bp.Z) ? MathF.Max(bp.Z, 1e-4f) : 1e-4f);
-                        blendNeg = new Vec3(
-                            float.IsFinite(bn.X) ? MathF.Max(bn.X, 1e-4f) : 1e-4f,
-                            float.IsFinite(bn.Y) ? MathF.Max(bn.Y, 1e-4f) : 1e-4f,
-                            float.IsFinite(bn.Z) ? MathF.Max(bn.Z, 1e-4f) : 1e-4f);
-                    }
-                    else
-                    {
-                        float b = float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 1e-4f) : 1e-4f;
-                        blendPos = new Vec3(b, b, b);
-                        blendNeg = blendPos;
-                    }
-                }
-                else
-                {
-                    float b = float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 1e-4f) : 1e-4f;
-                    blendPos = new Vec3(b, b, b);
-                    blendNeg = blendPos;
-                }
+                GetHdrpBlendDistances(info, out var blendPos, out var blendNeg);
 
                 Vec3 proxyExt;
                 if (proxyShape == 0u)
@@ -2607,13 +2569,72 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             frameCtx.HdrpActiveProbeCount = (uint)activeCount;
         }
 
-        private void PrepareHdrpLitProbes(float multiplier, CancellationToken token)
+        private static void GetHdrpBlendDistances(Scene3DReflectionProbeInfo info, out Vec3 blendPos, out Vec3 blendNeg)
+        {
+            if (info.IsSphereInfluence)
+            {
+                float sb = float.IsFinite(info.SphereBlendDistance) && info.SphereBlendDistance > 0f
+                    ? info.SphereBlendDistance
+                    : (float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 0f) : 0f);
+                float safeSb = MathF.Max(sb, 1e-4f);
+                blendPos = new Vec3(safeSb, safeSb, safeSb);
+                blendNeg = blendPos;
+            }
+            else if (info.IsHdrpProbe)
+            {
+                var bp = info.BlendDistancePositive;
+                var bn = info.BlendDistanceNegative;
+                bool hasAsym = (float.IsFinite(bp.X) && bp.X > 1e-5f) || (float.IsFinite(bp.Y) && bp.Y > 1e-5f) || (float.IsFinite(bp.Z) && bp.Z > 1e-5f)
+                    || (float.IsFinite(bn.X) && bn.X > 1e-5f) || (float.IsFinite(bn.Y) && bn.Y > 1e-5f) || (float.IsFinite(bn.Z) && bn.Z > 1e-5f);
+                if (hasAsym)
+                {
+                    blendPos = new Vec3(
+                        float.IsFinite(bp.X) ? MathF.Max(bp.X, 1e-4f) : 1e-4f,
+                        float.IsFinite(bp.Y) ? MathF.Max(bp.Y, 1e-4f) : 1e-4f,
+                        float.IsFinite(bp.Z) ? MathF.Max(bp.Z, 1e-4f) : 1e-4f);
+                    blendNeg = new Vec3(
+                        float.IsFinite(bn.X) ? MathF.Max(bn.X, 1e-4f) : 1e-4f,
+                        float.IsFinite(bn.Y) ? MathF.Max(bn.Y, 1e-4f) : 1e-4f,
+                        float.IsFinite(bn.Z) ? MathF.Max(bn.Z, 1e-4f) : 1e-4f);
+                }
+                else
+                {
+                    float b = float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 1e-4f) : 1e-4f;
+                    blendPos = new Vec3(b, b, b);
+                    blendNeg = blendPos;
+                }
+            }
+            else
+            {
+                float b = float.IsFinite(info.BlendDistance) ? MathF.Max(info.BlendDistance, 1e-4f) : 1e-4f;
+                blendPos = new Vec3(b, b, b);
+                blendNeg = blendPos;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private readonly record struct HdrpProbeVolume(
+            Vec4 CenterAndShape, Vec4 Right, Vec4 Up, Vec4 Forward, Vec4 InversePositiveBlend, Vec4 InverseNegativeBlend)
+        {
+            public static HdrpProbeVolume FromCandidate(in HdrpProbeCandidate candidate, float skyIntensity)
+            {
+                GetHdrpBlendDistances(candidate.Info, out var positive, out var negative);
+                return new(new Vec4(candidate.InfCenterLH, candidate.Info.IsSphereInfluence ? 1f : 0f),
+                    new Vec4(candidate.RightLH, candidate.InfExtents.X),
+                    new Vec4(candidate.UpLH, candidate.InfExtents.Y),
+                    new Vec4(candidate.ForwardLH, candidate.InfExtents.Z),
+                    new Vec4(Vec3.One / positive, candidate.Info.Importance), new Vec4(Vec3.One / negative, skyIntensity));
+            }
+        }
+
+        private void PrepareHdrpLitProbes(float multiplier, float skyIntensity, CancellationToken token)
         {
             int remaining = 0;
             foreach (var candidate in _hdrpProbeCandidatesScratch)
             {
                 var probe = candidate.Compiled;
                 probe.HdrpVisibleRender = _renderCallSeq;
+                probe.Volume = HdrpProbeVolume.FromCandidate(in candidate, skyIntensity);
                 float intensity = multiplier * candidate.Info.Intensity * Math.Clamp(candidate.Info.ProbeWeight, 0f, 1f);
                 probe.HdrpProjectionParams = new Vec4(intensity, 0f, (float)HdrpProbePadding / HdrpProjectionSize(probe.FaceSize), 0f);
                 if (!probe.HdrpProjection.IsValid)
@@ -2627,21 +2648,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (!draw.IsFallbackPbr || !GetFallbackMaterialByKey(draw.MaterialKey).IsLit)
                     continue;
 
-                CompiledReflectionProbe? probe;
-                if ((uint)draw.ReflectionProbeIndex < (uint)_reflectionProbes.Count)
-                    probe = _reflectionProbes[draw.ReflectionProbeIndex];
-                else
-                {
-                    var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
-                        ? draw.WorldCenterUnity : draw.WorldUnity.Translation;
-                    SelectDualReflectionProbesAtPoint(center, true, out probe, out _, out _);
-                }
-                if (probe == null || probe.HdrpVisibleRender != _renderCallSeq || probe.HdrpProjection.IsValid)
-                    continue;
-
-                probe.HdrpProjection = FilterHdrpProbe(probe, octahedral: true, token);
-                if (--remaining == 0)
+                var center = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                    ? draw.WorldCenterUnity : draw.WorldUnity.Translation;
+                ResolveReflectionProbes(in draw, center, true, out var first, out var second, out _);
+                Prepare(first);
+                Prepare(second);
+                if (remaining == 0)
                     break;
+            }
+
+            void Prepare(CompiledReflectionProbe? probe)
+            {
+                if (probe == null || probe.HdrpVisibleRender != _renderCallSeq || probe.HdrpProjection.IsValid)
+                    return;
+                probe.HdrpProjection = FilterHdrpProbe(probe, octahedral: true, token);
+                remaining--;
             }
         }
 
@@ -2658,10 +2679,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureHdrpMultiProbeResources();
             int size = octahedral ? HdrpProjectionSize(probe.FaceSize) : HdrpProbeFaceSize;
             int faces = octahedral ? 1 : 6;
+            // The HDRP reflection atlas stores positive RGB radiance without alpha.
+            // Keep the full range of floating-point sources and the deferred cube array.
+            var format = octahedral && !UrpRenderPipelineProvider.IsHdrTextureFormat(probe.SourceFormat)
+                ? PreviewTextureFormat.R11G11B10Float : PreviewTextureFormat.Rgba16Float;
             var target = _device.CreateTexture(new PreviewTextureDesc(
                 Width: size,
                 Height: size,
-                Format: PreviewTextureFormat.Rgba16Float,
+                Format: format,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
                 Dimension: octahedral ? ShaderPreviewTextureDimension.Texture2D : ShaderPreviewTextureDimension.Cube,
                 MipLevels: HdrpProbeMipCount,
@@ -3253,7 +3278,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuTextureHandle depthTarget,
             SceneFrameContext frameCtx)
         {
-            if (!frameCtx.Options.EnableSkybox)
+            bool heightFog = frameCtx.HdrpFog.Enabled && !frameCtx.AdvancedPostFx.HasVolumetricFog;
+            if (!frameCtx.Options.EnableSkybox && !heightFog)
             {
                 return false;
             }
@@ -3265,7 +3291,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return false;
             }
 
-            bool solidColor = clearMode == Scene3DHdrpClearColorMode.Color;
+            bool solidColor = clearMode == Scene3DHdrpClearColorMode.Color
+                || (heightFog && (!frameCtx.Options.EnableSkybox || !frameCtx.HasHdrpSky));
             bool studioBackdrop = !solidColor
                 && !frameCtx.HasHdrpSky
                 && frameCtx.HasHdrpLightingIbl
@@ -3280,7 +3307,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             EnsureHdrpSkyResources();
-            if (!studioBackdrop && frameCtx.Options.EnableFog && frameCtx.HdrpFog.Enabled && _depthTexture.IsValid)
+            if (!studioBackdrop && heightFog && _depthTexture.IsValid)
             {
                 DrawHdrpSkyWithFog(colorTarget, solidColor, camHdrp?.BackgroundColorHdr ?? Vec4.Zero, frameCtx);
                 return true;
@@ -3378,7 +3405,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             // cb[14]: _ActiveProbeCount, _FogEnabled, _SkyOnlyPass, _SkyClearMode
             cb[14] = new Vec4(
                 Bits(skyOnlyPass ? 0u : frameCtx.HdrpActiveProbeCount),
-                Bits(fog.Enabled ? 1u : 0u),
+                Bits(fog.Enabled && !frameCtx.AdvancedPostFx.HasVolumetricFog ? 1u : 0u),
                 Bits(skyOnlyPass ? 1u : 0u),
                 Bits(skySolidColor ? 1u : 0u));
 
@@ -3393,16 +3420,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             cb[18] = new Vec4(fog.MipFogParameters.X, fog.MipFogParameters.Y, fog.MipFogParameters.Z, fog.MaxFogDistance);
             cb[19] = new Vec4(skyBackgroundHdr.X, skyBackgroundHdr.Y, skyBackgroundHdr.Z, SkyboxCubemapMips - 1);
 
-            // cb[20..23]: _ViewProjMatrix (camera-relative), cb[24]: _ProjCol2 (row 2 of C# proj = col 2 of HLSL proj)
+            FillHdrpScreenLighting(cb[20..28], frameCtx, skyOnlyPass);
+        }
+
+        private static void FillHdrpScreenLighting(Span<Vec4> cb, SceneFrameContext frameCtx, bool skyOnlyPass)
+        {
             var relVp = HdrpDeferredLighting.RelativeView(frameCtx.View) * frameCtx.RenderProjection;
-            MemoryMarshal.Write(MemoryMarshal.AsBytes(cb[20..24]), in relVp);
-            cb[24] = new Vec4(
+            MemoryMarshal.Write(MemoryMarshal.AsBytes(cb[..4]), in relVp);
+            cb[4] = new Vec4(
                 frameCtx.RenderProjection.M31,
                 frameCtx.RenderProjection.M32,
                 frameCtx.RenderProjection.M33,
                 frameCtx.RenderProjection.M34);
 
-            // cb[25..27]: _ContactShadowParams0/1/2 (.w on cb[27] encodes SSAO DirectLightingStrength; <0 = SSAO disabled)
+            // cb[5..7]: _ContactShadowParams0/1/2 (.w on cb[7] encodes SSAO DirectLightingStrength; <0 = SSAO disabled)
             float ssaoDirectStrength = !skyOnlyPass && frameCtx.HdrpSsaoReady && frameCtx.HasHdrpVolumeState
                 ? Math.Clamp(frameCtx.HdrpVolumeState.AmbientOcclusion.DirectLightingStrength, 0f, 1f)
                 : -1f;
@@ -3418,17 +3449,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 float distScale = float.IsFinite(cs.DistanceScaleFactor) ? Math.Clamp(cs.DistanceScaleFactor, 0f, 1f) : 0.5f;
                 float rayBias = float.IsFinite(cs.RayBias) ? Math.Clamp(cs.RayBias, 0f, 1f) * 0.01f : 0.002f;
                 float thickness = float.IsFinite(cs.ThicknessScale) ? Math.Clamp(cs.ThicknessScale, 0.02f, 1f) * 10f : 1.5f;
-                int samples = Math.Clamp(cs.SampleCount > 0 ? cs.SampleCount : 8, 4, 10);
+                int samples = cs.SampleCount;
 
-                cb[25] = new Vec4(MathF.Max(cs.Length, 1e-4f), Math.Clamp(cs.Opacity, 0f, 1f), distScale, rayBias);
-                cb[26] = new Vec4(minDist, maxDist, 1f / fadeDist, 1f / fadeInDist);
-                cb[27] = new Vec4(thickness, samples, 1f, ssaoDirectStrength);
+                cb[5] = new Vec4(MathF.Max(cs.Length, 1e-4f), Math.Clamp(cs.Opacity, 0f, 1f), distScale, rayBias);
+                cb[6] = new Vec4(minDist, maxDist, 1f / fadeDist, 1f / fadeInDist);
+                cb[7] = new Vec4(thickness, samples, 1f, ssaoDirectStrength);
             }
             else
             {
-                cb[25] = default;
-                cb[26] = default;
-                cb[27] = new Vec4(0f, 0f, 0f, ssaoDirectStrength);
+                cb[5] = default;
+                cb[6] = default;
+                cb[7] = new Vec4(0f, 0f, 0f, ssaoDirectStrength);
             }
         }
 

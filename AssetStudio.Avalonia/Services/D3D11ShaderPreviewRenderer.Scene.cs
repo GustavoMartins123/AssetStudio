@@ -57,7 +57,8 @@ internal readonly record struct Scene3DShaderDraw(
     uint RenderingLayerMask = 1,
     Scene3DHeightFog? HeightFog = null,
     int SecondaryReflectionProbeIndex = -1,
-    float ReflectionProbeBlendWeight = 1f);
+    float ReflectionProbeBlendWeight = 1f,
+    bool UseHdrpProbeVolumes = false);
 
 internal readonly record struct Scene3DHdrpDecalProjectorDraw(
     int MaterialKey,
@@ -1548,6 +1549,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int LastLightmapIndex;
             public GpuTextureHandle LastSpecCubeImage;
             public GpuTextureHandle LastSpecCube1Image;
+            public CompiledReflectionProbe? HdrpFirstProbe;
+            public CompiledReflectionProbe? HdrpSecondProbe;
             public BoundCbSlots LastVsCbIds;
             public BoundCbSlots LastPsCbIds;
 
@@ -1638,6 +1641,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool HdrpDecalPrepassActive;
             public uint HdrpActiveProbeCount;
             public bool HasHdrpLitDraws;
+            public bool HdrpLitScreenActive;
+            public bool HdrpLitContactShadows;
             public bool HasHdrpMaterials;
             public ShaderPreviewRenderer.GpuTexture HdrpSceneReflection;
             public NumericsVector4 HdrpSceneReflectionParams;
@@ -1699,6 +1704,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public NumericsVector4 SpecCubeHdrLinear;
             public NumericsVector4 SpecCubeHdrGamma;
             public NumericsVector4 SpecCubeHdrFallback;
+            public CompiledReflectionProbe? HdrpFirstProbe;
+            public CompiledReflectionProbe? HdrpSecondProbe;
             public NumericsVector4 SpecCubeBoxMin;
             public NumericsVector4 SpecCubeBoxMax;
             public NumericsVector4 SpecCubeProbePos;
@@ -2153,6 +2160,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
             ctx.IsHdrpScene = isHdrp;
             ctx.HasHdrpLitDraws &= isHdrp;
+            ctx.HdrpLitScreenActive = false;
+            ctx.HdrpLitContactShadows = false;
             ctx.HasHdrpMaterials = anyHdrpMaterial;
             ctx.HdrpDirectionalShadowActive = false;
             ctx.HdrpPunctualShadowActive = false;
@@ -2665,9 +2674,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         anyUrpDepthNormalsMaterial, anyUrpSamplesCameraNormals, token);
                 }
 
-                // If SSAO is active and an opaque ForwardOnly material reads _AmbientOcclusionTexture,
-                // populate opaque depth first so ForwardOnly opaques receive live SSAO too.
-                if (anyHdrpForwardAo && IsHdrpSsaoActive(frameCtx))
+                bool litAo = frameCtx.HasHdrpLitDraws && IsHdrpSsaoActive(frameCtx);
+                frameCtx.HdrpLitContactShadows = frameCtx.HasHdrpLitDraws && options.EnableShadows
+                    && frameCtx.HasHdrpVolumeState
+                    && frameCtx.HdrpVolumeState.ContactShadows is { Enable: true, Opacity: > 1e-4f, Length: > 1e-4f };
+                bool forwardAo = litAo || (anyHdrpForwardAo && IsHdrpSsaoActive(frameCtx));
+                if (forwardAo || frameCtx.HdrpLitContactShadows)
                 {
                     bool prevFullPrepass = _hdrpDecalFullPrepass;
                     _hdrpDecalFullPrepass = true;
@@ -2682,8 +2694,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         DrawGeometryList(_hdrpDeferredScratch, frameCtx, rendered, token, default, depthOnly: true);
                     }
                     _hdrpDecalFullPrepass = prevFullPrepass;
-                    RenderHdrpSsao(frameCtx);
+                    if (frameCtx.HasHdrpLitDraws)
+                        DrawHdrpLitDepth(frameCtx, token);
+                    if (forwardAo)
+                        RenderHdrpSsao(frameCtx);
+                    if (frameCtx.HdrpLitContactShadows)
+                    {
+                        _device.ClearBindings();
+                        CopyCameraDepth(CameraDepthViews.Texture2D);
+                    }
                 }
+                if (litAo || frameCtx.HdrpLitContactShadows || (frameCtx.HasHdrpLitDraws && (frameCtx.HdrpFog.Enabled || frameCtx.HdrpAutoExposureActive)))
+                    PrepareHdrpLitScreen(frameCtx);
 
                 // 4. Unified Opaque Linear Pass (Real URP/SRP + Native Fallback PBR co-rendered into _hdrTarget + _depthTexture)
                 if (_opaqueLinearScratch.Count > 0)
@@ -2852,7 +2874,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
-                // 7.6 HDRP / URP Shared 5-Level Bloom Pyramid & GPU Auto-Exposure (HDRP)
+                // 7.6 HDRP / URP Bloom Pyramid & GPU Auto-Exposure (HDRP)
                 Scene3DCameraColor? urpEvaluatedColor = null;
                 bool useUrpExtendedPostFx = false;
                 if (frameCtx.HasHdrpVolumeState)

@@ -120,7 +120,8 @@ internal enum PreviewTextureFormat
     Bgra8Unorm,
     Bc6hUf16,
     Bc7Unorm,
-    B4G4R4A4Unorm
+    B4G4R4A4Unorm,
+    R11G11B10Float
 }
 
 internal static class PreviewTextureFormatInfo
@@ -129,6 +130,7 @@ internal static class PreviewTextureFormatInfo
     {
         PreviewTextureFormat.Rgba32Float => 16,
         PreviewTextureFormat.Rgba16Float => 8,
+        PreviewTextureFormat.R11G11B10Float => 4,
         PreviewTextureFormat.Rgba8Unorm => 4,
         PreviewTextureFormat.Rg16Float => 4,
         PreviewTextureFormat.Depth32Float => 4,

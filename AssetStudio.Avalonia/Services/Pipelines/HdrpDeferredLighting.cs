@@ -71,6 +71,13 @@ internal static class HdrpDeferredLighting
     // SceneRendererBuiltinShaders.FallbackPbrHlslSource, ps_4_0 with HDRP_LIT defined.
     internal static readonly Lazy<ShaderPreviewStage> LitFragment = new(() =>
         SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLit.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitProbeBlendFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitProbeBlend.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitScreenFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitScreen.dxbc")));
+    internal static readonly Lazy<byte[]> BloomFilter = new(() => ReadBytecode("HdrpBloomFilter.dxbc"));
+    internal static readonly Lazy<ShaderPreviewComputeKernel> VolumetricFog = new(() =>
+        SceneRendererBuiltinShaders.CreateComputeKernel("HdrpVolumetricFog", ReadBytecode("HdrpVolumetricFog.dxbc"), 8, 8, 1));
     internal static readonly Lazy<ShaderPreviewStage> ProbeFilterFragment = new(() =>
         SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpProbeFilter.dxbc")));
     internal static readonly Lazy<ShaderPreviewStage> CookieBlit2DFragment = new(() =>
@@ -179,6 +186,8 @@ internal static class HdrpDeferredLighting
             SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs), fragment);
         var resolveValues = new Dictionary<string, NumericsVector4>(StringComparer.Ordinal)
         {
+            ["_WorldSpaceLightPos0"] = new(light.Direction,
+                HdrpRenderPipelineProvider.DirectionalMinRoughness(Scene3DHdrpLight.DefaultAngularDiameter)),
             ["_HdrpGeneration"] = new(isHdrp17 ? 17f : 14f, 0f, 0f, 0f)
         };
         return

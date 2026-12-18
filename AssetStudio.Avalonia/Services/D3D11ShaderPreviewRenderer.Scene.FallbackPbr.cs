@@ -59,12 +59,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _fallbackSlotHighWater;
         private int _fallbackMaterialCount;
         private readonly Dictionary<(int TextureIndex, bool Srgb), ShaderPreviewRenderer.GpuTexture> _fallbackSceneTextures = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, bool HdrpLit), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, bool HdrpLit), GpuGraphicsPipelineHandle> _fallbackPbrInstancedPipelines = new();
-        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, bool HdrpLit), GpuGraphicsPipelineHandle> _fallbackPbrInstancedIndirectPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _fallbackPbrPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _fallbackPbrInstancedPipelines = new();
+        private readonly Dictionary<(bool DoubleSided, bool Transparent, bool FrontCcw, PreviewVertexLayoutKind Layout, PbrPass Pass), GpuGraphicsPipelineHandle> _fallbackPbrInstancedIndirectPipelines = new();
         private readonly Dictionary<(int WrapU, int WrapV), GpuSamplerHandle> _fallbackMaterialSamplers = new();
 
         private GpuBufferHandle _fallbackFrameCb;
+        private GpuBufferHandle _hdrpProbeBlendCb;
         private GpuBufferHandle _fallbackObjectCb;
         private GpuBufferHandle _fallbackInstanceCb;
         private FallbackInstanceData[]? _fallbackInstancePackScratch;
@@ -537,9 +538,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool transparent,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
-            bool hdrpLit)
+            PbrPass pass)
         {
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, hdrpLit);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass);
             if (_fallbackPbrPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -571,9 +572,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrVs),
-                Fragment: hdrpLit
-                    ? HdrpDeferredLighting.LitFragment.Value
-                    : SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+                Fragment: GetPbrFragment(pass),
                 State: state,
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -589,9 +588,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool transparent,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
-            bool hdrpLit)
+            PbrPass pass)
         {
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, hdrpLit);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass);
             if (_fallbackPbrInstancedPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -623,9 +622,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrInstancedVs),
-                Fragment: hdrpLit
-                    ? HdrpDeferredLighting.LitFragment.Value
-                    : SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+                Fragment: GetPbrFragment(pass),
                 State: state,
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -641,9 +638,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool transparent,
             bool frontCounterClockwise,
             PreviewVertexLayoutKind vertexLayout,
-            bool hdrpLit)
+            PbrPass pass)
         {
-            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, hdrpLit);
+            var key = (doubleSided, transparent, frontCounterClockwise, vertexLayout, pass);
             if (_fallbackPbrInstancedIndirectPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -675,9 +672,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrInstancedIndirectVs),
-                Fragment: hdrpLit
-                    ? HdrpDeferredLighting.LitFragment.Value
-                    : SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+                Fragment: GetPbrFragment(pass),
                 State: state,
                 VertexAttributes: SceneRendererBuiltinShaders.FallbackPbrVertexAttributes,
                 VertexStride: ShaderPreviewRenderer.VertexStride,
@@ -757,7 +752,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             return new NumericsVector4(
                 MathF.Max(0f, specCubeHdr.X * exposureScale),
-                specCubeHdr.Y,
+                specCubeHdr.W != 0f && specCubeHdr.Z != 0f ? specCubeHdr.Y * exposureScale : specCubeHdr.Y,
                 specCubeHdr.Z,
                 specCubeHdr.W);
         }
@@ -795,6 +790,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.SceneLighting,
                 hdrpExposureScale);
 
+        private enum PbrPass : byte { Standard, HdrpLit, HdrpLitProbeBlend, HdrpLitScreen }
+
+        private static bool NeedsProbeBlend(in DrawContext draw) =>
+            draw.HdrpFirstProbe != null || draw.HdrpSecondProbe != null;
+
+        private static PbrPass SelectPbrPass(SceneFrameContext frame, FallbackSceneMaterial material, in DrawContext draw) =>
+            !UsesHdrpLit(frame, material) ? PbrPass.Standard :
+            frame.HdrpLitScreenActive ? PbrPass.HdrpLitScreen :
+            NeedsProbeBlend(in draw) ? PbrPass.HdrpLitProbeBlend : PbrPass.HdrpLit;
+
+        private static ShaderPreviewStage GetPbrFragment(PbrPass pass) => pass switch
+        {
+            PbrPass.Standard => SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FallbackPbrPs),
+            PbrPass.HdrpLit => HdrpDeferredLighting.LitFragment.Value,
+            PbrPass.HdrpLitProbeBlend => HdrpDeferredLighting.LitProbeBlendFragment.Value,
+            PbrPass.HdrpLitScreen => HdrpDeferredLighting.LitScreenFragment.Value,
+            _ => throw new ArgumentOutOfRangeException(nameof(pass))
+        };
+
         private static bool UsesHdrpLit(SceneFrameContext frameCtx, FallbackSceneMaterial material) =>
             frameCtx.HasHdrpLitDraws && material.IsLit;
 
@@ -803,21 +817,44 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (UsesHdrpLit(frameCtx, material))
             {
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpFgdSlot, GetHdrpFgdLut());
+                if (frameCtx.HdrpLitScreenActive)
+                {
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 3, _hdrpLitScreenCb);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 13, frameCtx.HdrpSsaoReady ? _hdrpAoTexture : EnsureHdrpBlack2DArray());
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 14, frameCtx.HdrpLitContactShadows ? _depthCopy.Image : EnsureHdrpBlack2D());
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, 15, _hdrpExposureTexture);
+                }
             }
         }
 
         private void BindPbrReflection(SceneFrameContext frameCtx, FallbackSceneMaterial material,
-            in DrawContext drawCtx, GpuTextureHandle image)
+            in DrawContext drawCtx, GpuTextureHandle image, ref PassBindState bindState)
         {
+            if (!image.IsValid || (image == bindState.LastSpecCubeImage
+                && drawCtx.HdrpFirstProbe == bindState.HdrpFirstProbe && drawCtx.HdrpSecondProbe == bindState.HdrpSecondProbe))
+                return;
             bool hdrpLit = UsesHdrpLit(frameCtx, material);
-            bool projected = hdrpLit && drawCtx.SpecCubeHdrFallback.Z > 0f;
+            bool projected = hdrpLit && drawCtx.SpecCubeHdrFallback.Z != 0f;
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackSpecCubeSlot,
-                projected ? EnsureHdrpBlackCube() : image);
+                projected ? frameCtx.HdrpSceneReflection.Image : image);
             if (hdrpLit)
             {
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpReflectionSlot,
                     projected ? image : EnsureHdrpBlack2D());
             }
+            if (hdrpLit && (frameCtx.HdrpLitScreenActive || NeedsProbeBlend(in drawCtx)))
+            {
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpSecondReflectionSlot,
+                    drawCtx.HdrpSecondProbe?.HdrpProjection ?? EnsureHdrpBlack2D());
+                if (!_hdrpProbeBlendCb.IsValid)
+                    _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
+                if (drawCtx.HdrpFirstProbe is { } first)
+                    _device.UpdateBuffer<HdrpProbeVolume>(_hdrpProbeBlendCb, [first.Volume, drawCtx.HdrpSecondProbe?.Volume ?? default]);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
+            }
+            bindState.LastSpecCubeImage = image;
+            bindState.HdrpFirstProbe = drawCtx.HdrpFirstProbe;
+            bindState.HdrpSecondProbe = drawCtx.HdrpSecondProbe;
         }
 
         private void PrepareFallbackSceneFrameCb(SceneFrameContext frameCtx)
@@ -828,7 +865,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var cb = SceneFrameCb.CreateDefault();
             cb.ViewProj = frameCtx.ViewProj;
             cb.CameraPos = new NumericsVector4(frameCtx.Eye, 1f);
-            cb.MainLightDir = new NumericsVector4(frameCtx.MainLightDirLH, 0f);
+            float minRoughness = frameCtx.HasHdrpLitDraws
+                ? HdrpRenderPipelineProvider.DirectionalMinRoughness(frameCtx.SceneLighting?.MainLightInfo?.Hdrp?.AngularDiameter ?? Scene3DHdrpLight.DefaultAngularDiameter)
+                : 0f;
+            cb.MainLightDir = new NumericsVector4(frameCtx.MainLightDirLH, minRoughness);
             cb.MainLightColor = new NumericsVector4(ResolveFallbackMainLightColorLinear(frameCtx, hdrpExposure), 1f);
             cb.MainLightShadowParams = frameCtx.ShadowActive ? frameCtx.PackedShadows.ShadowParams : NumericsVector4.Zero;
             cb.MainLightWorldToShadow = frameCtx.ShadowActive ? frameCtx.WorldToShadow0 : NumericsMatrix4x4.Identity;
@@ -881,7 +921,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 flags |= FallbackSurfaceFlags.BuiltInStandard;
             }
-            if (frameCtx.ShadowActive && draw.ReceiveShadows != 0)
+            if ((frameCtx.ShadowActive || frameCtx.HdrpLitContactShadows) && draw.ReceiveShadows != 0)
             {
                 flags |= FallbackSurfaceFlags.ReceiveShadows;
             }
@@ -956,7 +996,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool isMirrored = IsMirroredTransform(draw.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, UsesHdrpLit(frameCtx, material));
+            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in drawCtx));
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -1033,11 +1073,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             // Bind SpecCube0 only when probe/environment cubemap changes.
             var specImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
-            if (specImg.IsValid && bindState.LastSpecCubeImage != specImg)
-            {
-                BindPbrReflection(frameCtx, material, in drawCtx, specImg);
-                bindState.LastSpecCubeImage = specImg;
-            }
+            BindPbrReflection(frameCtx, material, in drawCtx, specImg, ref bindState);
 
             // Bind Lightmap textures only when lightmap index changes.
             int effectiveLmIdx = drawCtx.Lightmap?.Index ?? -1;
@@ -1091,7 +1127,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ref readonly var first = ref items[startIndex];
             bool isMirrored = IsMirroredTransform(first.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrInstancedPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, UsesHdrpLit(frameCtx, material));
+            var pipeline = GetFallbackPbrInstancedPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in firstDrawCtx));
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -1165,11 +1201,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var specImg = firstDrawCtx.SpecCube.Image.IsValid ? firstDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
-            if (specImg.IsValid && bindState.LastSpecCubeImage != specImg)
-            {
-                BindPbrReflection(frameCtx, material, in firstDrawCtx, specImg);
-                bindState.LastSpecCubeImage = specImg;
-            }
+            BindPbrReflection(frameCtx, material, in firstDrawCtx, specImg, ref bindState);
 
             int effectiveLmIdx = firstDrawCtx.Lightmap?.Index ?? -1;
             if (bindState.LastLightmapIndex != effectiveLmIdx)
@@ -1248,7 +1280,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool isMirrored = IsMirroredTransform(draw.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, UsesHdrpLit(frameCtx, material));
+            var pipeline = GetFallbackPbrPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in drawCtx));
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -1305,7 +1337,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             bool isMirrored = IsMirroredTransform(first.WorldUnity);
             var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
-            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, UsesHdrpLit(frameCtx, material));
+            var pipeline = GetFallbackPbrInstancedIndirectPipeline(material.DoubleSided, material.Transparent, frontCounterClockwise: !isMirrored, layout, SelectPbrPass(frameCtx, material, in firstDrawCtx));
 
             bool pipelineChanged = !bindState.HasPipeline || bindState.LastPipeline != pipeline || bindState.LastStencilRef != 0;
             if (pipelineChanged)
@@ -1399,11 +1431,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var specImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
-            if (specImg.IsValid && bindState.LastSpecCubeImage != specImg)
-            {
-                BindPbrReflection(frameCtx, material, in drawCtx, specImg);
-                bindState.LastSpecCubeImage = specImg;
-            }
+            BindPbrReflection(frameCtx, material, in drawCtx, specImg, ref bindState);
 
             int effectiveLmIdx = drawCtx.Lightmap?.Index ?? -1;
             if (bindState.LastLightmapIndex != effectiveLmIdx)
@@ -1646,6 +1674,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void DisposeFallbackPbrResources()
         {
             ReleaseBuffer(_fallbackFrameCb);
+            ReleaseBuffer(_hdrpProbeBlendCb);
             ReleaseBuffer(_cameraColorBuffer);
             _cameraColorBuffer = default;
             _cameraColorParameters = default;
@@ -1672,6 +1701,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleasePresentTargets();
 
             _fallbackFrameCb = default;
+            _hdrpProbeBlendCb = default;
             _fallbackObjectCb = default;
             _fallbackLinearWrapSampler = default;
             _fallbackLinearClampSampler = default;

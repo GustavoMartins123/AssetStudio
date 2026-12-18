@@ -39,6 +39,10 @@
     <EmbeddedResource Include="Services\Pipelines\HdrpDeferredLightingLayers.dxbc" LogicalName="HdrpDeferredLightingLayers.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpDeferredSceneLighting.dxbc" LogicalName="HdrpDeferredSceneLighting.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpLit.dxbc" LogicalName="HdrpLit.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitProbeBlend.dxbc" LogicalName="HdrpLitProbeBlend.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitScreen.dxbc" LogicalName="HdrpLitScreen.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpBloomFilter.dxbc" LogicalName="HdrpBloomFilter.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpVolumetricFog.dxbc" LogicalName="HdrpVolumetricFog.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpProbeFilter.dxbc" LogicalName="HdrpProbeFilter.dxbc" />
     <AvaloniaResource Include="Assets\as.ico" />
     <AvaloniaResource Include="Assets\as.png" />

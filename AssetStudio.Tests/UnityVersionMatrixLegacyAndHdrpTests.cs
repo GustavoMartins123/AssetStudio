@@ -585,7 +585,9 @@ public sealed class UnityVersionMatrixLegacyAndHdrpTests
             WriteAlignedBool(w, false); // m_DisplayAreaLightEmissiveMesh
             WritePPtr(w, 0, 0); // m_AreaLightCookie
             WritePPtr(w, 0, 0); WritePPtr(w, 0, 0); // m_IESPoint, m_IESSpot
-            w.Write(new byte[128]); // raytracing..evsmBlurPasses
+            w.Write(new byte[16]); // m_IncludeForRayTracing through m_InteractsWithSky
+            w.Write(0.75f); // m_AngularDiameter
+            w.Write(new byte[108]);
             w.Write(0x05); // m_LightlayersMask
             WriteAlignedBool(w, false); // m_LinkShadowLayers
             w.Write(0.2f); // m_ShadowNearPlane
@@ -810,6 +812,7 @@ public sealed class UnityVersionMatrixLegacyAndHdrpTests
         Assert.Equal(30f, lightOut.InnerSpotAngle, precision: 3);
         Assert.Equal(0x05u, lightOut.RenderingLayerMask);
         Assert.Equal(1024, lightOut.Hdrp!.Value.ShadowResolution);
+        Assert.Equal(0.75f, lightOut.Hdrp.Value.AngularDiameter);
         Assert.True(lightOut.Hdrp.Value.AffectDiffuse);
         Assert.False(lightOut.Hdrp.Value.AffectSpecular);
 
@@ -1005,7 +1008,9 @@ public sealed class UnityVersionMatrixLegacyAndHdrpTests
             w.Write(0.99f);
             WriteAlignedBool(w, true); WriteAlignedBool(w, false);
             WritePPtr(w, 0, 0); WritePPtr(w, 0, 0); WritePPtr(w, 0, 0);
-            w.Write(new byte[is17Point5 ? 192 : 196]); // raytracing..evsmBlurPasses (-4B in 6000.5)
+            w.Write(new byte[20]); // HDRP 17 includes m_IncludeForPathTracing
+            w.Write(1.25f); // m_AngularDiameter
+            w.Write(new byte[is17Point5 ? 168 : 172]);
             w.Write(0x0305); // m_LightlayersMask (16-bit HDRP 17 mask!)
             WriteAlignedBool(w, false); // m_LinkShadowLayers
             w.Write(0.15f); // m_ShadowNearPlane
@@ -1058,6 +1063,7 @@ public sealed class UnityVersionMatrixLegacyAndHdrpTests
         Assert.Equal(3f, lightOut.Hdrp!.Value.ShapeWidth, precision: 3);
         Assert.Equal(4f, lightOut.Hdrp.Value.ShapeHeight, precision: 3);
         Assert.Equal(is17Point5 ? 0.42f : 0.33f, lightOut.Hdrp.Value.Radius, precision: 4);
+        Assert.Equal(1.25f, lightOut.Hdrp.Value.AngularDiameter);
     }
 
     [Fact]

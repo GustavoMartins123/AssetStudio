@@ -124,7 +124,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 31;
+        internal const int Scene3DLayoutCacheFormatVersion = 32;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -1101,6 +1101,7 @@ namespace AssetStudio.Indexing
                         if (hdLight.CookieTextureRef is { IsValid: true } cookieRef)
                             WriteAssetRef(bw, cookieRef, InternFileName);
                         bw.Write(hdLight.CookieMode);
+                        bw.Write(hdLight.AngularDiameter);
                     }
                 }
 
@@ -1676,7 +1677,8 @@ namespace AssetStudio.Indexing
                                 BarnDoorLength: br.ReadSingle(),
                                 SpotIesCutoffPercent: br.ReadSingle(),
                                 CookieTextureRef: br.ReadBoolean() ? ReadAssetRef(br, fileNames) : null,
-                                CookieMode: br.ReadInt32()) : null });
+                                CookieMode: br.ReadInt32(),
+                                AngularDiameter: br.ReadSingle()) : null });
                 }
             }
 

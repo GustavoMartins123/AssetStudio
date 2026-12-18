@@ -58,6 +58,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int FaceSize { get; } = faceSize;
             public TextureFormat SourceFormat { get; } = sourceFormat;
             public GpuTextureHandle HdrpProjection;
+            public HdrpProbeVolume Volume;
             public long HdrpVisibleRender = -1;
             public NumericsVector4 HdrpProjectionParams;
             public int MipCount { get; } = mipCount;
@@ -1155,6 +1156,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void ResolvePerDrawEnvironment(in Scene3DShaderDraw draw, SceneFrameContext frameCtx, ref DrawContext drawCtx)
         {
             drawCtx.Draw = draw;
+            drawCtx.HdrpFirstProbe = null;
+            drawCtx.HdrpSecondProbe = null;
             drawCtx.WorldCenterLH = draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
                 ? draw.WorldCenterUnity
                 : new NumericsVector3(draw.WorldUnity.M41, draw.WorldUnity.M42, draw.WorldUnity.M43);
@@ -1174,29 +1177,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.LightmapST = new NumericsVector4(1f, 1f, 0f, 0f);
             }
 
-            // ReflectionProbe selection (dual-probe unity_SpecCube0 + unity_SpecCube1 blending)
-            CompiledReflectionProbe? probe0 = null;
-            CompiledReflectionProbe? probe1 = null;
-            float blendWeight0 = 1f;
-
             bool hdrpLit = frameCtx.HasHdrpLitDraws && draw.IsFallbackPbr && GetFallbackMaterialByKey(draw.MaterialKey).IsLit;
-            if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
-            {
-                probe0 = _reflectionProbes[draw.ReflectionProbeIndex];
-                if (draw.SecondaryReflectionProbeIndex >= 0
-                    && draw.SecondaryReflectionProbeIndex < _reflectionProbes.Count
-                    && draw.SecondaryReflectionProbeIndex != draw.ReflectionProbeIndex)
-                {
-                    probe1 = _reflectionProbes[draw.SecondaryReflectionProbeIndex];
-                    blendWeight0 = float.IsFinite(draw.ReflectionProbeBlendWeight)
-                        ? Math.Clamp(draw.ReflectionProbeBlendWeight, 0f, 1f)
-                        : 1f;
-                }
-            }
-            else if (_reflectionProbes.Count > 0)
-            {
-                SelectDualReflectionProbesAtPoint(drawCtx.WorldCenterLH, hdrpLit, out probe0, out probe1, out blendWeight0);
-            }
+            ResolveReflectionProbes(in draw, drawCtx.WorldCenterLH, hdrpLit, out var probe0, out var probe1, out var blendWeight0);
 
             if (hdrpLit)
             {
@@ -1206,6 +1188,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         throw new InvalidOperationException("HDRP reflection probe was not prepared for this draw.");
                     drawCtx.SpecCube = new ShaderPreviewRenderer.GpuTexture(probe0.HdrpProjection, _cubemapLinearClampSampler);
                     drawCtx.SpecCubeHdrFallback = probe0.HdrpProjectionParams;
+                    // A negative first padding selects spatial weights, including the edge of a single volume.
+                    bool spatial = draw.ReflectionProbeIndex < 0 || draw.UseHdrpProbeVolumes;
+                    if (spatial)
+                    {
+                        drawCtx.HdrpFirstProbe = probe0;
+                        drawCtx.SpecCubeHdrFallback.Z *= -1f;
+                    }
+                    else
+                    {
+                        drawCtx.SpecCubeHdrFallback.X *= blendWeight0;
+                    }
+                    if (probe1 != null && probe1.HdrpVisibleRender == _renderCallSeq)
+                    {
+                        if (!probe1.HdrpProjection.IsValid)
+                            throw new InvalidOperationException("Second HDRP reflection probe was not prepared for this draw.");
+                        drawCtx.HdrpSecondProbe = probe1;
+                        drawCtx.SpecCubeHdrFallback.Y = probe1.HdrpProjectionParams.X * (spatial ? 1f : 1f - blendWeight0);
+                        drawCtx.SpecCubeHdrFallback.W = probe1.HdrpProjectionParams.Z;
+                    }
                 }
                 else
                 {
@@ -1278,6 +1279,42 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 drawCtx.SpecCube1BoxMax = new NumericsVector4(1000f, 1000f, 1000f, 1e-4f);
                 drawCtx.SpecCube1ProbePos = NumericsVector4.Zero;
                 drawCtx.SpecCube1Rotation = NumericsVector4.UnitW;
+            }
+        }
+
+        private void ResolveReflectionProbes(in Scene3DShaderDraw draw, NumericsVector3 center, bool hdrpLit,
+            out CompiledReflectionProbe? probe0, out CompiledReflectionProbe? probe1, out float blendWeight0)
+        {
+            probe0 = probe1 = null;
+            blendWeight0 = 1f;
+            if (draw.ReflectionProbeIndex >= 0 && draw.ReflectionProbeIndex < _reflectionProbes.Count)
+            {
+                probe0 = _reflectionProbes[draw.ReflectionProbeIndex];
+                if (draw.SecondaryReflectionProbeIndex >= 0
+                    && draw.SecondaryReflectionProbeIndex < _reflectionProbes.Count
+                    && draw.SecondaryReflectionProbeIndex != draw.ReflectionProbeIndex)
+                {
+                    probe1 = _reflectionProbes[draw.SecondaryReflectionProbeIndex];
+                    blendWeight0 = float.IsFinite(draw.ReflectionProbeBlendWeight)
+                        ? Math.Clamp(draw.ReflectionProbeBlendWeight, 0f, 1f)
+                        : 1f;
+                }
+            }
+            else if (_reflectionProbes.Count > 0)
+            {
+                SelectDualReflectionProbesAtPoint(center, hdrpLit, out probe0, out probe1, out blendWeight0);
+            }
+            if (!hdrpLit || probe1 == null)
+                return;
+
+            bool spatial = draw.ReflectionProbeIndex < 0 || draw.UseHdrpProbeVolumes;
+            if (probe1.HdrpVisibleRender != _renderCallSeq || (!spatial && blendWeight0 == 1f))
+                probe1 = null;
+            if (probe0 == null || probe0.HdrpVisibleRender != _renderCallSeq || (!spatial && blendWeight0 == 0f))
+            {
+                probe0 = probe1;
+                probe1 = null;
+                blendWeight0 = 1f - blendWeight0;
             }
         }
 

@@ -774,6 +774,8 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
         {
             Assert.Equal(HdrpDeferredLighting.PassName, lighting.Pass.PassName);
             Assert.Equal(4, lighting.Inputs!.Count);
+            Assert.True(lighting.TryGetVector("_WorldSpaceLightPos0", 1, 0, out var sun));
+            Assert.InRange(sun.W, 0.0001249f, 0.0001251f);
         });
         Assert.True(D3D11ShaderPreviewRenderer.SupportsSceneRendering(scene, out var reason), reason);
         if (!IsLivePreviewAvailable()) return;

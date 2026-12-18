@@ -1137,7 +1137,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             var firstLayout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
                             var firstSampler = firstFbMat.MaterialSampler.IsValid ? firstFbMat.MaterialSampler : _fallbackLinearWrapSampler;
                             var firstSpecImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
-                            var firstSpecHdr = drawCtx.SpecCubeHdrFallback;
                             int firstLmIdx = drawCtx.Lightmap?.Index ?? -1;
                             int maxMdi = (int)Math.Min(vkDevice!.Capabilities.MaxMultiDrawIndirectCount, 65536u);
                             int savedMdiDraws = chunkMdiDrawCount;
@@ -1158,7 +1157,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 while (cursor + runCount < totalCount && runCount < maxMdi)
                                 {
                                     ref readonly var cand = ref span[cursor + runCount];
-                                    if (!CanMergeFallbackMdiDraw(in item, firstFbMat, in mesh, firstLayout, firstSampler, firstSpecImg, in firstSpecHdr, firstLmIdx, isMirrored,
+                                    if (!CanMergeFallbackMdiDraw(in item, firstFbMat, in mesh, firstLayout, firstSampler, firstSpecImg, in drawCtx, firstLmIdx, isMirrored,
                                         in cand, frameCtx, useVulkanBindless, out var candMat, out var candDrawCtx))
                                     {
                                         break;

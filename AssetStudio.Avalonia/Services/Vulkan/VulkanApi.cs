@@ -212,6 +212,7 @@ internal static unsafe class VulkanApi
     internal const uint VK_FORMAT_R32G32B32A32_UINT = 107;
     internal const uint VK_FORMAT_R32G32B32A32_SINT = 108;
     internal const uint VK_FORMAT_R32G32B32A32_SFLOAT = 109;
+    internal const uint VK_FORMAT_B10G11R11_UFLOAT_PACK32 = 122;
     internal const uint VK_FORMAT_D32_SFLOAT = 126;
     internal const uint VK_FORMAT_D24_UNORM_S8_UINT = 129;
     internal const uint VK_FORMAT_D32_SFLOAT_S8_UINT = 130;

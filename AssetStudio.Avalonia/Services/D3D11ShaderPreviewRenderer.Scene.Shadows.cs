@@ -36,7 +36,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private readonly List<Scene3DShaderDraw> _shadowCastersScratch = new();
         private readonly Dictionary<(LegacyShaderPreviewPass Pass, ShaderPreviewCull Cull, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _realShadowCasterPipelines = new();
-        private readonly Dictionary<(bool AlphaClip, ShaderPreviewCull Cull, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _fallbackShadowCasterPipelines = new();
+        private readonly Dictionary<(bool AlphaClip, ShaderPreviewCull Cull, bool FrontCcw, PreviewVertexLayoutKind Layout, bool CameraDepth), GpuGraphicsPipelineHandle> _fallbackShadowCasterPipelines = new();
         private readonly Dictionary<(bool AlphaClip, ShaderPreviewCull Cull, bool FrontCcw, PreviewVertexLayoutKind Layout), GpuGraphicsPipelineHandle> _fallbackShadowCasterInstancedPipelines = new();
         private readonly Scene3DFlatLbvh _dirShadowLbvh = new();
         private NumericsVector3[] _dirShadowMinsScratch = Array.Empty<NumericsVector3>();
@@ -402,9 +402,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool alphaClip,
             ShaderPreviewCull cull,
             bool frontCounterClockwise,
-            PreviewVertexLayoutKind vertexLayout)
+            PreviewVertexLayoutKind vertexLayout,
+            bool cameraDepth = false)
         {
-            var key = (alphaClip, cull, frontCounterClockwise, vertexLayout);
+            var key = (alphaClip, cull, frontCounterClockwise, vertexLayout, cameraDepth);
             if (_fallbackShadowCasterPipelines.TryGetValue(key, out var cached))
             {
                 return cached;
@@ -418,8 +419,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ZWrite = true,
                 ZClip = true,
                 Blend = false,
-                OffsetFactor = -1.5f,
-                OffsetUnits = -2
+                OffsetFactor = cameraDepth ? 0f : -1.5f,
+                OffsetUnits = cameraDepth ? 0 : -2
             };
             var pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
                 Vertex: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.ShadowCasterOpaqueVs),

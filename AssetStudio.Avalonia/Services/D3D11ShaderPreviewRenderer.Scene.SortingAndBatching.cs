@@ -516,16 +516,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 || candidate.ReceiveShadows != first.ReceiveShadows
                 || candidate.LightmapIndex != first.LightmapIndex
                 || candidate.ReflectionProbeIndex != first.ReflectionProbeIndex
+                || candidate.SecondaryReflectionProbeIndex != first.SecondaryReflectionProbeIndex
+                || candidate.UseHdrpProbeVolumes != first.UseHdrpProbeVolumes
+                || (!first.UseHdrpProbeVolumes && candidate.ReflectionProbeBlendWeight != first.ReflectionProbeBlendWeight)
                 || first.HeightFog != null
                 || candidate.HeightFog != null
                 || IsMirroredTransform(candidate.WorldUnity) != firstIsMirrored)
             {
                 return false;
             }
-            if (first.ReflectionProbeIndex < 0 && _reflectionProbes.Count > 0
-                && ResolveSpatialReflectionProbeIndex(in candidate) != ResolveSpatialReflectionProbeIndex(in first))
+            if (first.ReflectionProbeIndex < 0 && _reflectionProbes.Count > 0)
             {
-                return false;
+                if (!_frameContext.HasHdrpLitDraws || _reflectionProbes.Count == 1)
+                    return ResolveSpatialReflectionProbeIndex(in candidate) == ResolveSpatialReflectionProbeIndex(in first);
+
+                static NumericsVector3 Center(in Scene3DShaderDraw draw) =>
+                    draw.WorldBoundsExtentUnity != default || draw.WorldCenterUnity != default
+                        ? draw.WorldCenterUnity
+                        : new NumericsVector3(draw.WorldUnity.M41, draw.WorldUnity.M42, draw.WorldUnity.M43);
+
+                SelectDualReflectionProbesAtPoint(Center(in first), true, out var a, out var b, out _);
+                SelectDualReflectionProbesAtPoint(Center(in candidate), true, out var c, out var d, out _);
+                return ReferenceEquals(a, c) && ReferenceEquals(b, d);
             }
             return true;
         }

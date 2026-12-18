@@ -10,7 +10,7 @@ namespace AssetStudio.Avalonia.Services;
 
 internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
 {
-    private const int DxgiRgba32Float = 2, DxgiRgba16Float = 10,
+    private const int DxgiRgba32Float = 2, DxgiRgba16Float = 10, DxgiR11G11B10Float = 26,
         DxgiR32G8X24Typeless = 19, DxgiD32FloatS8X24Uint = 20, DxgiR32FloatX8X24Typeless = 21,
         DxgiRgba8 = 28, DxgiRgba8Srgb = 29, DxgiRg16Float = 34,
         DxgiR32Typeless = 39, DxgiD32Float = 40, DxgiR32Float = 41, DxgiR32Uint = 42, DxgiD24UnormS8Uint = 45,
@@ -230,6 +230,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     {
         PreviewTextureFormat.Rgba32Float => DxgiRgba32Float,
         PreviewTextureFormat.Rgba16Float => DxgiRgba16Float,
+        PreviewTextureFormat.R11G11B10Float => DxgiR11G11B10Float,
         PreviewTextureFormat.Rgba8Unorm => DxgiRgba8,
         PreviewTextureFormat.Rg16Float => DxgiRg16Float,
         PreviewTextureFormat.Depth32Float => DxgiR32Typeless,

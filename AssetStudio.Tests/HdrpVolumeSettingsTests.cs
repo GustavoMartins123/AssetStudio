@@ -395,6 +395,14 @@ public sealed class HdrpVolumeSettingsTests
         var dirLight = SceneCameraReader.ReadHdrpLight(dirBase, dirFields, frame);
         Assert.NotNull(dirLight.Hdrp);
         var hd = dirLight.Hdrp!.Value;
+        Assert.Equal(0.5f, hd.AngularDiameter);
+        dirFields["m_AngularDiameter"] = 1.25f;
+        Assert.Equal(1.25f, SceneCameraReader.ReadHdrpLight(dirBase, dirFields, frame).Hdrp!.Value.AngularDiameter);
+        dirFields["m_AngularDiameter"] = 0f;
+        Assert.Equal(0f, SceneCameraReader.ReadHdrpLight(dirBase, dirFields, frame).Hdrp!.Value.AngularDiameter);
+        dirFields["m_AngularDiameter"] = float.NaN;
+        Assert.Throws<InvalidDataException>(() => SceneCameraReader.ReadHdrpLight(dirBase, dirFields, frame));
+        dirFields.Remove("m_AngularDiameter");
         Assert.True(hd.CastsShadows);
         Assert.Equal(0.95f, hd.ShadowDimmer, precision: 5);
         Assert.Equal(MathF.Pow((0.5f + 0.055f) / 1.055f, 2.4f), hd.ShadowTintLinear.X, precision: 5);
@@ -827,7 +835,7 @@ public sealed class HdrpVolumeSettingsTests
                 ShapeWidth: 2.5f, ShapeHeight: 1.5f, AspectRatio: 1.5f,
                 BarnDoorAngle: 60f, BarnDoorLength: 0.2f, SpotIesCutoffPercent: 95f,
                 CookieTextureRef: new Scene3DAssetRef("CAB-cookie", 321L, "CAB-cookie#321"),
-                CookieMode: 1)
+                CookieMode: 1, AngularDiameter: 1.25f)
         };
 
         HdrpVolumeSettings.ComputeDecalProjectorTransform(

@@ -257,7 +257,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void OpenGlPreviewDevice_All21FormatsClearCheckerboardMsaaResolveSubresourceCopyAndReadback(bool forceGl41Profile)
+    public void OpenGlPreviewDevice_AllFormatsClearCheckerboardMsaaResolveSubresourceCopyAndReadback(bool forceGl41Profile)
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
         {
@@ -272,7 +272,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
 
         using (device.EnterContextScope())
         {
-            // 1. Validate creation of all 21 PreviewTextureFormats
+            // 1. Validate creation of every preview texture format.
             foreach (PreviewTextureFormat fmt in Enum.GetValues<PreviewTextureFormat>())
             {
                 int w = 4, h = 4;

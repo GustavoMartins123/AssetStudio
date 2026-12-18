@@ -5094,6 +5094,11 @@ public static class Scene3DSceneBuilder
     {
         ArgumentNullException.ThrowIfNull(pbr);
         metallic = float.IsFinite(pbr.Metallic) ? Math.Clamp(pbr.Metallic, 0f, 1f) : 0f;
+        if (ShaderConversionClassifier.IsHdrpShader(pbr.ShaderName) && pbr.MetallicRoughnessOrMaskSlot is not { HasAssignedTexture: true })
+        {
+            roughness = Math.Clamp(pbr.Roughness, 0f, 1f);
+            return;
+        }
         roughness = float.IsFinite(pbr.Roughness) ? Math.Clamp(pbr.Roughness, 0.08f, 1f) : 0.65f;
 
         bool drivenByMaskMap = pbr.MetallicRoughnessOrMaskSlot != null;

@@ -659,6 +659,47 @@ public sealed class SceneShaderAndHdrpFidelityTests
         }
     }
 
+    [Theory]
+    [InlineData(0f)]
+    [InlineData(0.01f)]
+    [InlineData(0.05f)]
+    [InlineData(0.1f)]
+    [InlineData(1f)]
+    public void HdrpLit_PreservesSmoothnessInSceneAndMaterialPreview(float roughness)
+    {
+        foreach (var slot in new MaterialPbrTextureSlot?[] { null, new() { PropertyName = "_MaskMap" } })
+        {
+            var surface = new MaterialPbrSurface
+            {
+                ShaderName = "HDRP/Lit", SubFamily = ShaderPreviewSubFamily.HdrpLit,
+                Metallic = 1f, Roughness = roughness, MetallicRoughnessOrMaskSlot = slot
+            };
+            Scene3DSceneBuilder.ClampSceneInstancedPbrScalars(surface, out float metallic, out float sceneRoughness);
+            Assert.Equal(1f, metallic);
+            Assert.Equal(roughness, sceneRoughness);
+            var asset = UnifiedSingleAssetSceneBuilder.BuildResolvedSurfaceFromPbr(surface, "Metal");
+            Assert.Equal(roughness, asset.Roughness);
+            var item = new Scene3DRenderItem { ShaderName = surface.ShaderName, Metallic = metallic, Roughness = sceneRoughness };
+            Assert.Equal(1f - roughness, Avalonia.MainWindow.BuildFallbackPbrMaterialDataForTest(item).Smoothness);
+        }
+    }
+
+    [Fact]
+    public void HdrpLit_ScalesBothProbeIntensitiesWithoutChangingProjectionPadding()
+    {
+        var scaled = D3D11ShaderPreviewRenderer.SceneRenderer.ScaleFallbackSpecCubeHdr(
+            new NumericsVector4(2f, 4f, -0.125f, 0.25f), 0.5f);
+        Assert.Equal(new NumericsVector4(1f, 2f, -0.125f, 0.25f), scaled);
+    }
+
+    [Fact]
+    public void HdrpLit_DirectionalReflectionWidthUsesAngularDiameter()
+    {
+        Assert.InRange(HdrpRenderPipelineProvider.DirectionalMinRoughness(0.5f), 0.0001249f, 0.0001251f);
+        Assert.True(HdrpRenderPipelineProvider.DirectionalMinRoughness(5f) > 0.01f);
+        Assert.Equal(0f, HdrpRenderPipelineProvider.DirectionalMinRoughness(0f));
+    }
+
     [Fact]
     public void HdrpLit_UsesOriginalProbeRadianceAndClearsItWhenRemoved()
     {
@@ -686,9 +727,10 @@ public sealed class SceneShaderAndHdrpFidelityTests
         };
         var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, eye);
         var options = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
-        (byte R, byte G, byte B, byte A) Render(int index)
+        (byte R, byte G, byte B, byte A) Render(int index, int secondary = -1, float weight = 1f)
         {
-            Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.Identity, 4, IsFallbackPbr: true, ReflectionProbeIndex: index)];
+            Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.Identity, 4, IsFallbackPbr: true,
+                ReflectionProbeIndex: index, SecondaryReflectionProbeIndex: secondary, ReflectionProbeBlendWeight: weight)];
             var frame = renderer.Render(draws, view, projection, cameraEye, 64, 64, 0f, CancellationToken.None, options, lighting);
             Assert.Contains(0, frame.RenderedItemIndices);
             return ReadPixel(frame.RgbaPixels, 64, 32, 32);
@@ -711,6 +753,24 @@ public sealed class SceneShaderAndHdrpFidelityTests
         var memory = renderer.CaptureMemoryMetrics();
         Assert.Equal(red, Render(-1));
         Assert.Equal(memory.TextureBytes, renderer.CaptureMemoryMetrics().TextureBytes);
+        var blue = (byte[])pixels.Clone();
+        for (int i = 0; i < blue.Length; i += 4)
+            (blue[i], blue[i + 2]) = (blue[i + 2], blue[i]);
+        var blueProbe = probe with { Cubemap = cube with { Pixels = blue } };
+        renderer.SetReflectionProbes([probe, blueProbe]);
+        Assert.Equal(red, Render(0, 1, 1f));
+        var second = Render(0, 1, 0f);
+        Assert.True(second.B > 150 && second.G < 4 && second.R < 4, $"Expected blue, got {second}.");
+        var mixed = Render(0, 1, 0.5f);
+        Assert.True(mixed.R > 90 && mixed.B > 90 && mixed.G < 4, $"Expected both probes, got {mixed}.");
+        Assert.Equal(mixed, Render(-1));
+        renderer.SetReflectionProbes([probe with { Intensity = 0f }, blueProbe]);
+        var disabled = Render(0, 1, 1f);
+        Assert.True(disabled.B < 4, $"Zero-weight probe contributed blue: {disabled}.");
+        Assert.Equal(second, Render(0, 1, 0f));
+        var fade = probe with { BoxMinUnity = new(-5f), BoxMaxUnity = new(1f, 5f, 5f), BlendDistance = 2f };
+        renderer.SetReflectionProbes([fade]);
+        Assert.InRange(Render(-1).R, (byte)70, (byte)(red.R - 5));
         renderer.SetReflectionProbes(null);
         var dark = Render(-1);
         Assert.True(dark.R < 4 && dark.G < 4 && dark.B < 4, $"Unexpected reflection after removing the probe: {dark}.");

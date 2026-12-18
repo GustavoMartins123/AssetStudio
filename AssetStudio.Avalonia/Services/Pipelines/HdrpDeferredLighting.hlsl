@@ -84,7 +84,7 @@ Texture2D<float4> _LightLayersTexture : register(t4);
 
 cbuffer DeferredLighting : register(b0)
 {
-    float4 _WorldSpaceLightPos0;
+    float4 _WorldSpaceLightPos0; // xyz = direction, w = minimum roughness from the sun's angular diameter
     float4 _LightColor0;
     float4 _ScreenSize;
     float4x4 _InvViewProjMatrix;
@@ -134,6 +134,7 @@ cbuffer DiffusionProfiles : register(b1)
 
 static const float PI = 3.14159265359;
 static const float INV_PI = 0.31830988618;
+static const float FLOAT_MIN_NORMAL = 1.175494351e-38;
 static const float INV_TWO_PI = 0.15915494309;
 static const float LOG2_E = 1.44269504089;
 static const float TRANSMISSION_WRAP_LIGHT = 0.2588190451; // sin(15 deg)
@@ -258,12 +259,10 @@ float3 EvalIridescence(float eta_1, float cosTheta1, float iridescenceThickness,
 float DV_SmithJointGGX(float nh, float nl, float nv, float roughness)
 {
     float a2 = roughness * roughness;
-    float denom = (nh * nh) * (a2 - 1.0) + 1.0;
-    float distribution = a2 / max(1e-7, PI * denom * denom);
-    float lambdaV = nl * sqrt(nv * nv * (1.0 - a2) + a2);
-    float lambdaL = nv * sqrt(nl * nl * (1.0 - a2) + a2);
-    float visibility = 0.5 / max(1e-6, lambdaV + lambdaL);
-    return distribution * visibility;
+    float s = (nh * a2 - nh) * nh + 1.0;
+    float lambdaV = nl * sqrt((-nv * a2 + nv) * nv + a2);
+    float lambdaL = nv * sqrt((-nl * a2 + nl) * nl + a2);
+    return (INV_PI * 0.5) * a2 / max(s * s * (lambdaV + lambdaL), FLOAT_MIN_NORMAL);
 }
 
 float DV_SmithJointGGXAniso(
@@ -277,7 +276,8 @@ float DV_SmithJointGGXAniso(
     float lambdaV = NdotL * partLambdaV;
     float lambdaL = NdotV * length(float3(roughnessT * TdotL, roughnessB * BdotL, NdotL));
     float dNum = a2 * a2 * a2;
-    float denom = max(s * s * (lambdaV + lambdaL), 1e-7);
+    // The anisotropic GGX denominator can be smaller than epsilon at the highlight.
+    float denom = max(s * s * (lambdaV + lambdaL), FLOAT_MIN_NORMAL);
     return (INV_PI * 0.5) * dNum / denom;
 }
 
@@ -303,7 +303,7 @@ struct MaterialBSDF
     bool hasCoat;
 };
 
-float3 DirectLightingBSDF(MaterialBSDF m, float3 V, float3 L, uint lobes)
+float3 DirectLightingBSDF(MaterialBSDF m, float3 V, float3 L, uint lobes, float minRoughness)
 {
     float rawNl = dot(m.N, L);
     if (rawNl <= 0.0 && !m.hasTransmission)
@@ -339,7 +339,7 @@ float3 DirectLightingBSDF(MaterialBSDF m, float3 V, float3 L, uint lobes)
         }
         else
         {
-            dv = DV_SmithJointGGX(nh, absNl, nv, m.roughnessT);
+            dv = DV_SmithJointGGX(nh, absNl, nv, max(minRoughness, Sq(m.perceptualRoughness)));
         }
         specTerm = F * dv;
     }
@@ -1313,11 +1313,11 @@ float4 main(float4 screen : SV_Position) : SV_Target
         mat.f0 = lerp(mat.f0, saturate(-0.0256868 + mat.f0 * (0.326846 + (0.978946 - 0.283835 * mat.f0) * mat.f0)), coatMask);
     }
 
-    float baseRoughness = max(0.002, mat.perceptualRoughness * mat.perceptualRoughness);
-    mat.roughnessT = max(0.002, baseRoughness * (1.0 + mat.anisotropy));
-    mat.roughnessB = max(0.002, baseRoughness * (1.0 - mat.anisotropy));
     if (mat.hasAniso)
     {
+        float baseRoughness = max(0.002, Sq(mat.perceptualRoughness));
+        mat.roughnessT = max(0.002, baseRoughness * (1.0 + mat.anisotropy));
+        mat.roughnessB = max(0.002, baseRoughness * (1.0 - mat.anisotropy));
         float TdotV = dot(mat.T, V);
         float BdotV = dot(mat.B, V);
         mat.partLambdaV = length(float3(mat.roughnessT * TdotV, mat.roughnessB * BdotV, nv));
@@ -1326,7 +1326,7 @@ float4 main(float4 screen : SV_Position) : SV_Target
     float3 direct = 0.0;
     if ((layers & sunLayers) && any(_LightColor0.rgb))
     {
-        float3 sunLit = DirectLightingBSDF(mat, V, _WorldSpaceLightPos0.xyz, sunLobes);
+        float3 sunLit = DirectLightingBSDF(mat, V, _WorldSpaceLightPos0.xyz, sunLobes, _WorldSpaceLightPos0.w);
         if (any(sunLit))
         {
             float3 sunShadow = 1.0;
@@ -1467,7 +1467,7 @@ float4 main(float4 screen : SV_Position) : SV_Target
                 }
             }
 
-            float3 lit = DirectLightingBSDF(mat, V, L, asuint(light.attenuation.w));
+            float3 lit = DirectLightingBSDF(mat, V, L, asuint(light.attenuation.w), 0.002);
             if (any(lit))
             {
                 float3 punctualShadow = 1.0;

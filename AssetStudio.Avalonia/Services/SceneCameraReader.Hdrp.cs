@@ -4088,7 +4088,9 @@ internal sealed partial class SceneCameraReader
             SkipBytes(reader, end, 4); // m_DisplayAreaLightEmissiveMesh
             int areaCookieFileId = reader.ReadInt32();
             long areaCookiePathId = reader.ReadInt64();
-            SkipBytes(reader, end, 120); // m_AreaLightShadowCone..evsm fields
+            SkipBytes(reader, end, 12); // m_AreaLightShadowCone through m_InteractsWithSky
+            float angularDiameter = reader.ReadSingle();
+            SkipBytes(reader, end, 104); // remaining shadow fields through evsmBlurPasses
             int lightLayersMask = reader.ReadInt32();
             bool linkShadowLayers = ReadAlignedBool(reader, end);
             float shadowNearPlane = reader.ReadSingle();
@@ -4136,7 +4138,7 @@ internal sealed partial class SceneCameraReader
                 lightLayersMask, linkShadowLayers, shadowNearPlane,
                 shadowResOverride, shadowResUseOverride, shadowResLevel,
                 shadowDimmer, shadowFadeDistance, tintR, tintG, tintB, tintA,
-                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength);
+                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength, angularDiameter);
         });
 
     private IDictionary ReadHdrpLightFieldsBinary8(MonoBehaviour component) =>
@@ -4164,7 +4166,9 @@ internal sealed partial class SceneCameraReader
             SkipBytes(reader, end, 4); // m_DisplayAreaLightEmissiveMesh
             int areaCookieFileId = reader.ReadInt32();
             long areaCookiePathId = reader.ReadInt64();
-            SkipBytes(reader, end, 120); // m_AreaLightShadowCone..evsm fields (+128..+248)
+            SkipBytes(reader, end, 12); // m_AreaLightShadowCone through m_InteractsWithSky
+            float angularDiameter = reader.ReadSingle();
+            SkipBytes(reader, end, 104); // remaining shadow fields through evsmBlurPasses
             int lightLayersMask = reader.ReadInt32();
             bool linkShadowLayers = ReadAlignedBool(reader, end);
             float shadowNearPlane = reader.ReadSingle();
@@ -4208,7 +4212,7 @@ internal sealed partial class SceneCameraReader
                 lightLayersMask, linkShadowLayers, shadowNearPlane,
                 shadowResOverride, shadowResUseOverride, shadowResLevel,
                 shadowDimmer, shadowFadeDistance, tintR, tintG, tintB, tintA,
-                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength);
+                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength, angularDiameter);
         });
 
     private IDictionary ReadHdrpLightFieldsBinary10(MonoBehaviour component) =>
@@ -4240,7 +4244,9 @@ internal sealed partial class SceneCameraReader
             int areaCookieFileId = reader.ReadInt32();
             long areaCookiePathId = reader.ReadInt64();
             SkipBytes(reader, end, 24); // m_IESPoint, m_IESSpot
-            SkipBytes(reader, end, 20 + 4 + 16 + 4 + 12 + 16 + 56); // raytracing..evsmBlurPasses
+            SkipBytes(reader, end, 16); // m_IncludeForRayTracing..m_InteractsWithSky
+            float angularDiameter = reader.ReadSingle();
+            SkipBytes(reader, end, 108); // remaining raytracing..evsmBlurPasses
             int lightLayersMask = reader.ReadInt32();
             bool linkShadowLayers = ReadAlignedBool(reader, end);
             float shadowNearPlane = reader.ReadSingle();
@@ -4285,7 +4291,7 @@ internal sealed partial class SceneCameraReader
                 lightLayersMask, linkShadowLayers, shadowNearPlane,
                 shadowResOverride, shadowResUseOverride, shadowResLevel,
                 shadowDimmer, shadowFadeDistance, tintR, tintG, tintB, tintA,
-                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength);
+                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength, angularDiameter);
     }
 
     private IDictionary ReadHdrpLightFieldsBinary17Point3Or5(MonoBehaviour component, bool is17Point5) =>
@@ -4322,7 +4328,9 @@ internal sealed partial class SceneCameraReader
             int areaCookieFileId = reader.ReadInt32();
             long areaCookiePathId = reader.ReadInt64();
             SkipBytes(reader, end, 24); // m_IESPoint, m_IESSpot
-            SkipBytes(reader, end, is17Point5 ? (196 - 4) : 196); // raytracing..evsmBlurPasses (-4B in 6000.5 without m_LightShadowRadius)
+            SkipBytes(reader, end, 20); // m_IncludeForRayTracing..m_InteractsWithSky (incl. m_IncludeForPathTracing)
+            float angularDiameter = reader.ReadSingle();
+            SkipBytes(reader, end, is17Point5 ? 168 : 172); // remaining raytracing..evsmBlurPasses (-4B in 6000.5 without m_LightShadowRadius)
             int lightLayersMask = reader.ReadInt32();
             bool linkShadowLayers = ReadAlignedBool(reader, end);
             float shadowNearPlane = reader.ReadSingle();
@@ -4353,7 +4361,7 @@ internal sealed partial class SceneCameraReader
                 lightLayersMask, linkShadowLayers, shadowNearPlane,
                 shadowResOverride, shadowResUseOverride, shadowResLevel,
                 shadowDimmer, shadowFadeDistance, tintR, tintG, tintB, tintA,
-                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength);
+                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength, angularDiameter);
         });
 
     private IDictionary ReadHdrpLightFieldsBinary12Or14(MonoBehaviour component) =>
@@ -4383,7 +4391,9 @@ internal sealed partial class SceneCameraReader
             int areaCookieFileId = reader.ReadInt32();
             long areaCookiePathId = reader.ReadInt64();
             SkipBytes(reader, end, 24); // m_IESPoint, m_IESSpot
-            SkipBytes(reader, end, 20 + 4 + 16 + 4 + 12 + 16 + 56); // raytracing..evsmBlurPasses
+            SkipBytes(reader, end, 16); // m_IncludeForRayTracing..m_InteractsWithSky
+            float angularDiameter = reader.ReadSingle();
+            SkipBytes(reader, end, 108); // remaining raytracing..evsmBlurPasses
             int lightLayersMask = reader.ReadInt32();
             bool linkShadowLayers = ReadAlignedBool(reader, end);
             float shadowNearPlane = reader.ReadSingle();
@@ -4428,7 +4438,7 @@ internal sealed partial class SceneCameraReader
                 lightLayersMask, linkShadowLayers, shadowNearPlane,
                 shadowResOverride, shadowResUseOverride, shadowResLevel,
                 shadowDimmer, shadowFadeDistance, tintR, tintG, tintB, tintA,
-                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength);
+                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength, angularDiameter);
         });
 
     private IDictionary ReadHdrpLightFieldsBinary17(MonoBehaviour component) =>
@@ -4461,7 +4471,9 @@ internal sealed partial class SceneCameraReader
             int areaCookieFileId = reader.ReadInt32();
             long areaCookiePathId = reader.ReadInt64();
             SkipBytes(reader, end, 24); // m_IESPoint, m_IESSpot
-            SkipBytes(reader, end, 40 + 12 + 16 + 20 + 16 + 8 + 12 + 16 + 56); // raytracing..evsmBlurPasses
+            SkipBytes(reader, end, 20); // m_IncludeForRayTracing..m_InteractsWithSky (incl. m_IncludeForPathTracing)
+            float angularDiameter = reader.ReadSingle();
+            SkipBytes(reader, end, 172); // remaining raytracing..evsmBlurPasses
             int lightLayersMask = reader.ReadInt32();
             bool linkShadowLayers = ReadAlignedBool(reader, end);
             float shadowNearPlane = reader.ReadSingle();
@@ -4492,7 +4504,7 @@ internal sealed partial class SceneCameraReader
                 lightLayersMask, linkShadowLayers, shadowNearPlane,
                 shadowResOverride, shadowResUseOverride, shadowResLevel,
                 shadowDimmer, shadowFadeDistance, tintR, tintG, tintB, tintA,
-                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength);
+                penumbraTint, normalBias, slopeBias, barnDoorAngle, barnDoorLength, angularDiameter);
         });
 
     private static IDictionary BuildHdrpLightFieldDict(
@@ -4503,7 +4515,8 @@ internal sealed partial class SceneCameraReader
         int lightLayersMask, bool linkShadowLayers, float shadowNearPlane,
         int shadowResOverride, bool shadowResUseOverride, int shadowResLevel,
         float shadowDimmer, float shadowFadeDistance, float tintR, float tintG, float tintB, float tintA,
-        bool penumbraTint, float normalBias, float slopeBias, float barnDoorAngle, float barnDoorLength) =>
+        bool penumbraTint, float normalBias, float slopeBias, float barnDoorAngle, float barnDoorLength,
+        float angularDiameter) =>
         new Dictionary<string, object>(StringComparer.Ordinal)
         {
             ["m_PointlightHDType"] = pointLightHdType,
@@ -4549,7 +4562,8 @@ internal sealed partial class SceneCameraReader
             ["m_NormalBias"] = normalBias,
             ["m_SlopeBias"] = slopeBias,
             ["m_BarnDoorAngle"] = barnDoorAngle,
-            ["m_BarnDoorLength"] = barnDoorLength
+            ["m_BarnDoorLength"] = barnDoorLength,
+            ["m_AngularDiameter"] = angularDiameter
         };
 
     internal static Scene3DLightInfo ReadHdrpLight(
@@ -4670,6 +4684,11 @@ internal sealed partial class SceneCameraReader
         float barnDoorAngle = Math.Clamp(ReadOptionalFloat(fields, "m_BarnDoorAngle", 90f), 0f, 90f);
         float barnDoorLength = MathF.Max(0f, ReadOptionalFloat(fields, "m_BarnDoorLength", 0.05f));
         float spotIesCutoffPercent = Math.Clamp(ReadOptionalFloat(fields, "m_SpotIESCutoffPercent", 100f), 1f, 100f);
+        float angularDiameter = fields.Contains("m_AngularDiameter")
+            ? EffectPreviewAssets.Float(fields, "m_AngularDiameter")
+            : Scene3DHdrpLight.DefaultAngularDiameter;
+        if (angularDiameter is < 0f or > 90f)
+            throw new InvalidDataException("HDRP angular diameter must be between 0 and 90 degrees.");
 
         var areaCookieRef = Scene3DAssetRef.Empty;
         if (resolveAreaCookie != null && componentFile != null
@@ -4723,7 +4742,8 @@ internal sealed partial class SceneCameraReader
                 BarnDoorLength: barnDoorLength,
                 SpotIesCutoffPercent: spotIesCutoffPercent,
                 CookieTextureRef: resolvedCookieRef.IsValid ? resolvedCookieRef : null,
-                CookieMode: cookieMode)
+                CookieMode: cookieMode,
+                AngularDiameter: angularDiameter)
         };
     }
 

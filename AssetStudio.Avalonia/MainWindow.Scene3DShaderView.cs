@@ -2623,7 +2623,8 @@ public partial class MainWindow
                     RenderingLayerMask: item.RenderingLayerMask,
                     HeightFog: itemHeightFog,
                     SecondaryReflectionProbeIndex: probeSel.SecondaryIndex,
-                    ReflectionProbeBlendWeight: probeSel.BlendWeight));
+                    ReflectionProbeBlendWeight: probeSel.BlendWeight,
+                    UseHdrpProbeVolumes: isFallbackPbr && environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition));
 
                 if (!isShadowOnly)
                 {
@@ -6881,8 +6882,10 @@ public partial class MainWindow
         }
 
         float metallic = Math.Clamp(liveOverride != null ? liveOverride.Metallic : item.Metallic, 0f, 1f);
-        float roughness = Math.Clamp(liveOverride != null ? liveOverride.Roughness : item.Roughness, 0.02f, 1f);
-        float smoothness = Math.Clamp(1f - roughness, 0.04f, 0.98f);
+        float roughness = liveOverride?.Roughness ?? item.Roughness;
+        float smoothness = ShaderConversionClassifier.IsHdrpShader(item.ShaderName)
+            ? Math.Clamp(1f - roughness, 0f, 1f)
+            : Math.Clamp(1f - roughness, 0.04f, 0.98f);
         float normalScale = liveOverride != null ? liveOverride.NormalScale : item.NormalScale;
         if (!float.IsFinite(normalScale))
         {

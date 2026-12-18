@@ -23,7 +23,9 @@ namespace AssetStudio.Tests
         public void PreviewTextureFormat_AllFormatsHaveMetadataAndDxgiMapping()
         {
             var formats = Enum.GetValues<PreviewTextureFormat>();
-            Assert.Equal(21, formats.Length);
+            Assert.Equal(22, formats.Length);
+            Assert.Equal(4, PreviewTextureFormatInfo.GetBytesPerBlock(PreviewTextureFormat.R11G11B10Float));
+            Assert.Equal(26, D3D11PreviewDevice.ToDxgiFormat(PreviewTextureFormat.R11G11B10Float));
 
             var dxgiCodes = new HashSet<int>();
             foreach (var format in formats)

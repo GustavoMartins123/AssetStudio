@@ -2754,6 +2754,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 return new(GlDispatchTable.GL_RGBA32F, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_FLOAT, false);
             case PreviewTextureFormat.Rgba16Float:
                 return new(GlDispatchTable.GL_RGBA16F, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_HALF_FLOAT, false);
+            case PreviewTextureFormat.R11G11B10Float:
+                return new(GlDispatchTable.GL_R11F_G11F_B10F, GlDispatchTable.GL_RGB, GlDispatchTable.GL_UNSIGNED_INT_10F_11F_11F_REV, false);
             case PreviewTextureFormat.Rgba8Unorm:
                 return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
             case PreviewTextureFormat.Rg16Float:

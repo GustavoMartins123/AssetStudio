@@ -187,6 +187,8 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_SRGB8_ALPHA8 = 0x8C43;
     internal const uint GL_FRAMEBUFFER_SRGB = 0x8DB9;
     internal const uint GL_RGBA16F = 0x881A;
+    internal const uint GL_R11F_G11F_B10F = 0x8C3A;
+    internal const uint GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B;
     internal const uint GL_RGBA32F = 0x8814;
     internal const uint GL_DEPTH_COMPONENT32F = 0x8CAC;
     internal const uint GL_DEPTH24_STENCIL8 = 0x88F0;

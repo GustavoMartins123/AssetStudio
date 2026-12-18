@@ -96,7 +96,8 @@ public static class UnifiedSingleAssetSceneBuilder
         else
         {
             metallic = Clamp01OrFallback(pbr.Metallic, 0f);
-            roughness = float.IsFinite(pbr.Roughness) ? Math.Clamp(pbr.Roughness, 0.04f, 1f) : 0.65f;
+            float minRoughness = ShaderConversionClassifier.IsHdrpShader(effectiveShaderName) ? 0f : 0.04f;
+            roughness = float.IsFinite(pbr.Roughness) ? Math.Clamp(pbr.Roughness, minRoughness, 1f) : 0.65f;
         }
 
         var alphaMode = Scene3DSceneBuilder.InferSceneAlphaMode(pbr, resolvedMaterialName, effectiveShaderName);

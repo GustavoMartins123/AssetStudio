@@ -16,7 +16,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
     internal sealed partial class SceneRenderer
     {
         private static readonly PreviewTextureFormat[] HdrpDistortionFormats = [PreviewTextureFormat.Rgba16Float];
-        private const int HdrpBloomMipCount = 5;
+        private const int MaxHdrpBloomMipCount = 16;
+        private int _bloomMipCount;
+        private bool _bloomHdrp;
         private const int HdrpAutoExpSize128 = 128;
         private const int HdrpAutoExpSize32 = 32;
         private const int HdrpAutoExpSize8 = 8;
@@ -42,6 +44,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuGraphicsPipelineHandle _hdrpSsaoPipeline;
         private GpuGraphicsPipelineHandle _hdrpSsaoBlurPipeline;
         private GpuBufferHandle _hdrpSsaoCb;
+        private GpuBufferHandle _hdrpLitScreenCb;
+        private GpuBufferHandle _hdrpLitDepthCb;
         private bool _hdrpSsaoPipelinesInitialized;
 
         // --- 4-Pass GPU Auto-Exposure ---
@@ -65,15 +69,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private Vec3 _hdrpAutoExpLastForward;
         private float _hdrpAutoExpLastTime;
 
-        // --- 5-Level HDRP 14 Bloom ---
-        private readonly GpuTextureHandle[] _hdrpBloomDown = new GpuTextureHandle[HdrpBloomMipCount];
-        private readonly GpuTextureHandle[] _hdrpBloomUp = new GpuTextureHandle[HdrpBloomMipCount - 1];
-        private readonly int[] _hdrpBloomWidths = new int[HdrpBloomMipCount];
-        private readonly int[] _hdrpBloomHeights = new int[HdrpBloomMipCount];
+        // --- Bloom ---
+        private readonly GpuTextureHandle[] _hdrpBloomDown = new GpuTextureHandle[MaxHdrpBloomMipCount];
+        private readonly GpuTextureHandle[] _hdrpBloomUp = new GpuTextureHandle[MaxHdrpBloomMipCount - 1];
+        private readonly int[] _hdrpBloomWidths = new int[MaxHdrpBloomMipCount];
+        private readonly int[] _hdrpBloomHeights = new int[MaxHdrpBloomMipCount];
         private int _hdrpBloomBaseWidth;
         private int _hdrpBloomBaseHeight;
         private GpuGraphicsPipelineHandle _hdrpBloomPrefilterPipeline;
         private GpuGraphicsPipelineHandle _hdrpBloomDownsamplePipeline;
+        private GpuGraphicsPipelineHandle _hdrpBloomFilterPipeline;
         private GpuGraphicsPipelineHandle _hdrpBloomUpsamplePipeline;
         private GpuBufferHandle _hdrpBloomCb;
         private GpuTextureHandle _hdrpBlack2D;
@@ -126,6 +131,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private GpuTextureHandle _volumetricFogFroxel3D;
         private GpuComputePipelineHandle _volumetricFogInjectPipeline;
+        private GpuComputePipelineHandle _hdrpFogInjectPipeline;
+        private GpuBufferHandle _hdrpFogCascades;
         private GpuGraphicsPipelineHandle _volumetricFogApplyPipeline;
         private GpuGraphicsPipelineHandle _volumetricFogRaymarchPipeline;
         private GpuBufferHandle _volumetricFogCb;
@@ -151,12 +158,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             && frameCtx.HasHdrpVolumeState
             && frameCtx.HdrpVolumeState.Exposure.Mode is Scene3DHdrpExposureMode.Automatic or Scene3DHdrpExposureMode.AutomaticHistogram;
 
-        internal static void ComputeHdrpBloomThresholdCurve(float gammaThreshold, out float linearThreshold, out Vec3 curve)
+        internal static void ComputeHdrpBloomThresholdCurve(float gammaThreshold, out float linearThreshold, out Vec3 curve, bool hdrp = true)
         {
             float t = float.IsFinite(gammaThreshold) ? MathF.Max(0f, gammaThreshold) : 0f;
             linearThreshold = t <= 0.04045f
                 ? t / 12.92f
-                : MathF.Pow((t + 0.055f) / 1.055f, 2.4f);
+                : hdrp && t > 1f ? MathF.Pow(t, 2.2f) : MathF.Pow((t + 0.055f) / 1.055f, 2.4f);
             float knee = linearThreshold * 0.5f + 1e-5f;
             curve = new Vec3(linearThreshold - knee, 2f * knee, 0.25f / knee);
         }
@@ -404,6 +411,72 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void DrawHdrpLitDepth(SceneFrameContext frame, CancellationToken token)
+        {
+            var bindings = default(PassBindState);
+            foreach (ref readonly var item in CollectionsMarshal.AsSpan(_opaqueLinearScratch))
+            {
+                if (!item.IsFallbackPbr) continue;
+                token.ThrowIfCancellationRequested();
+                var material = GetFallbackMaterialByKey(item.MaterialKey);
+                ref readonly var mesh = ref GetMeshByKey(item.MeshKey);
+                bool alphaClip = material.Data.AlphaMode == 1 || material.Data.AutoAlphaClip;
+                var layout = ResolveMeshVertexLayout(in mesh, depthOrShadowPass: false, canUseSplitDepth20: false);
+                var cull = material.DoubleSided ? ShaderPreviewCull.Off : ShaderPreviewCull.Back;
+                var pipeline = GetFallbackShadowCasterPipeline(alphaClip, cull, !IsMirroredTransform(item.WorldUnity), layout, cameraDepth: true);
+                if (!bindings.HasPipeline || bindings.LastPipeline != pipeline)
+                {
+                    _device.SetRenderPass(new PreviewRenderPassDesc(default, _depthTexture, pipeline, 0, 0, frame.Width, frame.Height));
+                    bindings.HasPipeline = true;
+                    bindings.LastPipeline = pipeline;
+                }
+                BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindings);
+                var cb = new ShadowCasterCb
+                {
+                    LightViewProj = frame.ViewProj,
+                    ObjectToWorld = item.WorldUnity,
+                    UvScaleOffset = material.Data.UvScaleOffset,
+                    Cutoff = new Vec4(material.Data.AlphaCutoff, material.Data.BaseColorLinear.W, 0f, 0f)
+                };
+                if (!_hdrpLitDepthCb.IsValid)
+                    _hdrpLitDepthCb = _device.CreateBuffer<ShadowCasterCb>([cb], PreviewBufferKind.Constant, mutable: true);
+                else
+                    _device.UpdateBuffer<ShadowCasterCb>(_hdrpLitDepthCb, [cb]);
+                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _hdrpLitDepthCb);
+                if (alphaClip)
+                {
+                    var tex = material.BaseMap.Image.IsValid ? material.BaseMap : _fallbackWhiteTex;
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, ShadowCasterCb.Slot, _hdrpLitDepthCb);
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ShadowCasterBaseMapSlot, tex.Image);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ShadowCasterLinearSamplerSlot,
+                        material.MaterialSampler.IsValid ? material.MaterialSampler : _fallbackLinearWrapSampler);
+                }
+                _device.DrawIndexed(mesh.Count, ResolveDrawStartIndex(in mesh));
+            }
+        }
+
+        private void PrepareHdrpLitScreen(SceneFrameContext frame)
+        {
+            Span<Vec4> cb = stackalloc Vec4[13];
+            FillHdrpScreenLighting(cb[..8], frame, skyOnlyPass: false);
+            cb[8] = new Vec4(frame.Width, frame.Height, 1f / frame.Width, 1f / frame.Height);
+            cb[9] = HdrpDeferredLighting.ViewForward(frame.View, frame.RenderProjection);
+            var fog = frame.HdrpFog;
+            cb[10] = fog.Enabled
+                ? new Vec4(fog.HeightFogBaseHeightRWS, fog.HeightFogExponents.X, fog.HeightFogExponents.Y, fog.HeightFogBaseExtinction)
+                : default;
+            cb[11] = fog.Enabled && !frame.AdvancedPostFx.HasVolumetricFog
+                ? new Vec4(fog.FogColor.X * frame.HdrpExposureMultiplier, fog.FogColor.Y * frame.HdrpExposureMultiplier,
+                    fog.FogColor.Z * frame.HdrpExposureMultiplier, fog.MaxFogDistance)
+                : default;
+            cb[12] = new Vec4(frame.HdrpAutoExposureActive ? frame.HdrpInverseExposureMultiplier : 0f, 0f, 0f, 0f);
+            if (!_hdrpLitScreenCb.IsValid)
+                _hdrpLitScreenCb = _device.CreateBuffer<Vec4>(cb, PreviewBufferKind.Constant, mutable: true);
+            else
+                _device.UpdateBuffer<Vec4>(_hdrpLitScreenCb, cb);
+            frame.HdrpLitScreenActive = true;
+        }
+
         private void RenderHdrpSsao(SceneFrameContext frameCtx)
         {
             if (!IsHdrpSsaoActive(frameCtx) || !_depthTexture.IsValid)
@@ -580,7 +653,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 : 0.25f;
         }
 
-        // --- 3. 4-Pass Zero-Compute GPU Auto-Exposure (Automatic / AutomaticHistogram) ---
+        // --- Automatic exposure ---
 
         private void EnsureHdrpAutoExposureResources()
         {
@@ -703,8 +776,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var exp = frameCtx.HdrpVolumeState.Exposure;
             float lo = MathF.Min(exp.LimitMin, exp.LimitMax);
             float hi = MathF.Max(exp.LimitMin, exp.LimitMax);
-            float minLogLum = lo - 4.0f;
-            float maxLogLum = hi + 4.0f;
+            bool histogram = exp.Mode == Scene3DHdrpExposureMode.AutomaticHistogram;
+            float calibrationK = HdrpVolumeSettings.ComputeExposureCalibrationK(exp.TargetMidGray);
 
             var procCenter = (exp.ProceduralRadii.X > 1e-4f || exp.ProceduralRadii.Y > 1e-4f)
                 ? exp.ProceduralCenter
@@ -713,11 +786,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 exp.ProceduralRadii.X > 1e-4f ? exp.ProceduralRadii.X : 0.3f,
                 exp.ProceduralRadii.Y > 1e-4f ? exp.ProceduralRadii.Y : 0.3f);
 
-            // Pass 1: 128x128 4-tap weighted log2 luminance meter
+            // Meter scene luminance in EV100 before spatial or percentile reduction.
             var meterCb = new HdrpAutoExpMeterCb
             {
-                MeterParams = new Vec4(Math.Clamp(exp.MeteringMode, 0, 3), minLogLum, maxLogLum, Math.Clamp(exp.ProceduralSoftness, 0.001f, 1f)),
-                SrcTexelSize = new Vec4(1f / frameCtx.Width, 1f / frameCtx.Height, frameCtx.Width, frameCtx.Height),
+                MeterParams = new Vec4(Math.Clamp(exp.MeteringMode, 0, 3), calibrationK, histogram ? 1f : 0f, Math.Clamp(exp.ProceduralSoftness, 0.001f, 1f)),
+                SrcTexelSize = new Vec4(1f / frameCtx.Width, 1f / frameCtx.Height, lo, hi),
                 ProceduralMask = new Vec4(procCenter.X, procCenter.Y, procRadii.X, procRadii.Y)
             };
             _device.UpdateBuffer<HdrpAutoExpMeterCb>(_hdrpAutoExpMeterCb, [meterCb]);
@@ -739,8 +812,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawVertices(3);
             _device.ClearBindings();
 
-            // Pass 2: 128x128 -> 32x32 4x4 gather reduction
-            var red128Cb = new HdrpAutoExpReduceCb { SrcInvSize = new Vec4(1f / HdrpAutoExpSize128, 1f / HdrpAutoExpSize128, 0f, 0f) };
+            // Histogram rows hold 128 bins packed four per pixel. Average mode reduces weighted EV instead.
+            var red128Cb = new HdrpAutoExpReduceCb { SrcInvSize = new Vec4(1f / HdrpAutoExpSize128, 1f / HdrpAutoExpSize128, histogram ? 1f : 0f, 0f) };
             _device.UpdateBuffer<HdrpAutoExpReduceCb>(_hdrpAutoExpReduceCb, [red128Cb]);
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _expMeter32,
@@ -757,8 +830,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawVertices(3);
             _device.ClearBindings();
 
-            // Pass 3: 32x32 -> 8x8 4x4 gather reduction
-            var red32Cb = new HdrpAutoExpReduceCb { SrcInvSize = new Vec4(1f / HdrpAutoExpSize32, 1f / HdrpAutoExpSize32, 0f, 0f) };
+            // Sum histogram rows or reduce the average mode to 8 x 8.
+            var red32Cb = new HdrpAutoExpReduceCb { SrcInvSize = new Vec4(1f / HdrpAutoExpSize32, 1f / HdrpAutoExpSize32, histogram ? 2f : 0f, 0f) };
             _device.UpdateBuffer<HdrpAutoExpReduceCb>(_hdrpAutoExpReduceCb, [red32Cb]);
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _expMeter8,
@@ -775,12 +848,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawVertices(3);
             _device.ClearBindings();
 
-            // Pass 4: 8x8 -> 1x1 32-bin histogram percentile resolve + temporal adaptation
+            // Resolve percentiles, compensate, adapt, then clamp the final EV.
             GpuTextureHandle dstState = _hdrpAutoExpPingPong ? _expStateB : _expStateA;
             GpuTextureHandle prevState = _hdrpAutoExpPingPong ? _expStateA : _expStateB;
             _hdrpAutoExpPingPong = !_hdrpAutoExpPingPong;
 
-            float calibrationK = HdrpVolumeSettings.ComputeExposureCalibrationK(exp.TargetMidGray);
             float lensAtten = float.IsFinite(exp.LensAttenuation) && exp.LensAttenuation > 0f
                 ? exp.LensAttenuation
                 : HdrpVolumeSettings.ImperfectLensAttenuation;
@@ -789,7 +861,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var resolveCb = new HdrpAutoExpResolveCb
             {
                 Params0 = new Vec4(
-                    exp.Mode == Scene3DHdrpExposureMode.AutomaticHistogram ? 1f : 0f,
+                    histogram ? 1f : 0f,
                     lo,
                     hi,
                     float.IsFinite(exp.Compensation) ? exp.Compensation : 0f),
@@ -832,9 +904,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpAutoExpLastTime = frameCtx.Time;
         }
 
-        // --- 4. 5-Level HDRP 14 Bloom Pyramid ---
+        internal static int ComputeHdrpBloomMipCount(int width, int height) =>
+            Math.Clamp(System.Numerics.BitOperations.Log2((uint)Math.Max(width, height)) - 2, 1, MaxHdrpBloomMipCount);
 
-        private void EnsureHdrpBloomResources(int width, int height)
+        private void EnsureHdrpBloomResources(int width, int height, bool hdrp)
         {
             EnsureFullscreenPostPipelines();
             if (!_hdrpBloomPipelinesInitialized)
@@ -869,16 +942,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _hdrpBloomPipelinesInitialized = true;
             }
 
-            if (_hdrpBloomDown[0].IsValid && _hdrpBloomBaseWidth == width && _hdrpBloomBaseHeight == height)
+            if (_hdrpBloomDown[0].IsValid && _hdrpBloomBaseWidth == width && _hdrpBloomBaseHeight == height && _bloomHdrp == hdrp)
             {
                 return;
             }
 
             ReleaseHdrpBloomPyramid();
-            int mipW = Math.Max(1, width / 2);
-            int mipH = Math.Max(1, height / 2);
-            for (int i = 0; i < HdrpBloomMipCount; i++)
+            _bloomHdrp = hdrp;
+            _bloomMipCount = hdrp ? ComputeHdrpBloomMipCount(width, height) : 5;
+            for (int i = 0; i < _bloomMipCount; i++)
             {
+                int divisor = 1 << (i + 1);
+                int mipW = Math.Max(1, hdrp ? (int)MathF.Round((float)width / divisor) : width / divisor);
+                int mipH = Math.Max(1, hdrp ? (int)MathF.Round((float)height / divisor) : height / divisor);
                 _hdrpBloomWidths[i] = mipW;
                 _hdrpBloomHeights[i] = mipH;
                 _hdrpBloomDown[i] = _device.CreateTexture(new PreviewTextureDesc(
@@ -886,7 +962,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Height: mipH,
                     Format: PreviewTextureFormat.Rgba16Float,
                     Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
-                if (i < HdrpBloomMipCount - 1)
+                if (i < _bloomMipCount - 1)
                 {
                     _hdrpBloomUp[i] = _device.CreateTexture(new PreviewTextureDesc(
                         Width: mipW,
@@ -894,8 +970,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         Format: PreviewTextureFormat.Rgba16Float,
                         Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
                 }
-                mipW = Math.Max(1, mipW / 2);
-                mipH = Math.Max(1, mipH / 2);
             }
             _hdrpBloomBaseWidth = width;
             _hdrpBloomBaseHeight = height;
@@ -903,20 +977,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void ReleaseHdrpBloomPyramid()
         {
-            for (int i = 0; i < HdrpBloomMipCount; i++)
+            for (int i = 0; i < _bloomMipCount; i++)
             {
                 ReleaseTexture(_hdrpBloomDown[i]);
                 _hdrpBloomDown[i] = default;
                 _hdrpBloomWidths[i] = 0;
                 _hdrpBloomHeights[i] = 0;
             }
-            for (int i = 0; i < HdrpBloomMipCount - 1; i++)
+            for (int i = 0; i < _bloomMipCount - 1; i++)
             {
                 ReleaseTexture(_hdrpBloomUp[i]);
                 _hdrpBloomUp[i] = default;
             }
             _hdrpBloomBaseWidth = 0;
             _hdrpBloomBaseHeight = 0;
+            _bloomMipCount = 0;
         }
 
         private void RenderHdrpBloom(SceneFrameContext frameCtx)
@@ -959,12 +1034,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void RenderPostFxBloom(SceneFrameContext frameCtx, float threshold, float scatterLerp, float clampMax, bool useAutoExp)
         {
-            EnsureHdrpBloomResources(frameCtx.Width, frameCtx.Height);
+            EnsureHdrpBloomResources(frameCtx.Width, frameCtx.Height, frameCtx.IsHdrpScene);
 
-            ComputeHdrpBloomThresholdCurve(threshold, out float lthresh, out var curve);
+            ComputeHdrpBloomThresholdCurve(threshold, out float lthresh, out var curve, frameCtx.IsHdrpScene);
             var autoExpTex = useAutoExp ? frameCtx.HdrpAutoExposureStateTex : EnsureHdrpNeutralAutoExpTexture();
 
-            // 1. Prefilter: full-res HDR -> half-res _hdrpBloomDown[0]
+            bool hdrpFilter = frameCtx.IsHdrpScene && _bloomMipCount > 1;
+            if (hdrpFilter && !_hdrpBloomFilterPipeline.IsValid)
+                _hdrpBloomFilterPipeline = CreateFullscreenEffectPipeline(HdrpDeferredLighting.BloomFilter.Value);
+
+            // The first upsample target is free until the final composition.
             var prefilterCb = new HdrpBloomCb
             {
                 Params0 = new Vec4(lthresh, curve.X, curve.Y, curve.Z),
@@ -974,7 +1053,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             _device.ClearBindings();
             _device.SetRenderPass(new PreviewRenderPassDesc(
-                ColorTarget: _hdrpBloomDown[0],
+                ColorTarget: hdrpFilter ? _hdrpBloomUp[0] : _hdrpBloomDown[0],
                 DepthTarget: default,
                 Pipeline: _hdrpBloomPrefilterPipeline,
                 ViewportX: 0,
@@ -989,35 +1068,35 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawVertices(3);
             _device.ClearBindings();
 
-            // 2. Downsample chain: level 0 -> 1 -> 2 -> 3 -> 4
-            for (int i = 1; i < HdrpBloomMipCount; i++)
+            // HDRP filters the first level at half resolution, then filters each smaller level.
+            for (int i = hdrpFilter ? 0 : 1; i < _bloomMipCount; i++)
             {
+                int step = hdrpFilter ? i : i - 1;
                 var downCb = new HdrpBloomCb
                 {
-                    Params0 = default,
-                    Params1 = new Vec4(1f / _hdrpBloomWidths[i - 1], 1f / _hdrpBloomHeights[i - 1], scatterLerp, 0f)
+                    Params1 = new Vec4(1f / _hdrpBloomWidths[step], 1f / _hdrpBloomHeights[step], scatterLerp, 0f)
                 };
                 _device.UpdateBuffer<HdrpBloomCb>(_hdrpBloomCb, [downCb]);
                 _device.SetRenderPass(new PreviewRenderPassDesc(
                     ColorTarget: _hdrpBloomDown[i],
                     DepthTarget: default,
-                    Pipeline: _hdrpBloomDownsamplePipeline,
+                    Pipeline: hdrpFilter ? _hdrpBloomFilterPipeline : _hdrpBloomDownsamplePipeline,
                     ViewportX: 0,
                     ViewportY: 0,
                     ViewportWidth: _hdrpBloomWidths[i],
                     ViewportHeight: _hdrpBloomHeights[i]));
                 _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpBloomCb.Slot, _hdrpBloomCb);
-                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _hdrpBloomDown[i - 1]);
+                _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, i == 0 ? _hdrpBloomUp[0] : _hdrpBloomDown[i - 1]);
                 _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
                 _device.DrawVertices(3);
                 _device.ClearBindings();
             }
 
-            // 3. Upsample chain: level 4 -> 3 -> 2 -> 1 -> 0
-            for (int i = HdrpBloomMipCount - 2; i >= 0; i--)
+            // Combine levels from the coarsest downsample.
+            for (int i = _bloomMipCount - 2; i >= 0; i--)
             {
-                GpuTextureHandle lowTex = (i == HdrpBloomMipCount - 2) ? _hdrpBloomDown[i + 1] : _hdrpBloomUp[i + 1];
+                GpuTextureHandle lowTex = (i == _bloomMipCount - 2) ? _hdrpBloomDown[i + 1] : _hdrpBloomUp[i + 1];
                 var upCb = new HdrpBloomCb
                 {
                     Params0 = default,
@@ -1041,7 +1120,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.ClearBindings();
             }
 
-            frameCtx.HdrpBloomTexture = _hdrpBloomUp[0];
+            frameCtx.HdrpBloomTexture = _bloomMipCount > 1 ? _hdrpBloomUp[0] : _hdrpBloomDown[0];
         }
 
         private void DisposeHdrpPostFxResources()
@@ -1060,6 +1139,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_hdrpAoTexture);
             ReleaseTexture(_urpAoTexture);
             ReleaseBuffer(_hdrpSsaoCb);
+            ReleaseBuffer(_hdrpLitScreenCb);
+            ReleaseBuffer(_hdrpLitDepthCb);
+            _hdrpLitScreenCb = default;
+            _hdrpLitDepthCb = default;
             _hdrpAoScratch = default;
             _hdrpAoTexture = default;
             _urpAoTexture = default;
@@ -1102,6 +1185,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_hdrpBloomCb);
             _hdrpBloomPrefilterPipeline = default;
             _hdrpBloomDownsamplePipeline = default;
+            _hdrpBloomFilterPipeline = default;
             _hdrpBloomUpsamplePipeline = default;
             _hdrpBloomCb = default;
             _hdrpBlack2D = default;
@@ -1558,7 +1642,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // --- 5D. Volumetric Fog (3D Froxel Compute Grid + Trilinear Composite / PS Fallback) ---
 
-        private void EnsureVolumetricFogResources(bool useCompute)
+        private void EnsureVolumetricFogResources(bool useCompute, bool hdrp)
         {
             EnsureFullscreenPostPipelines();
             if (!_volumetricFogCb.IsValid)
@@ -1568,6 +1652,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (useCompute)
             {
+                if (hdrp && !_hdrpFogInjectPipeline.IsValid)
+                    _hdrpFogInjectPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(HdrpDeferredLighting.VolumetricFog.Value));
+                if (!hdrp && !_volumetricFogInjectPipeline.IsValid)
+                    _volumetricFogInjectPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
+                        SceneRendererBuiltinShaders.CreateComputeKernel("VolumetricFogInjectCs",
+                            AdvancedPostFxShaders.VolumetricFogInjectCsBytecode, 8, 8, 1)));
                 if (_volumetricFogComputeInitialized)
                 {
                     return;
@@ -1581,11 +1671,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ArraySize: 1,
                     Dimension: ShaderPreviewTextureDimension.Texture3D,
                     Depth: VolumetricFogGridD));
-                _volumetricFogInjectPipeline = _device.CreateComputePipeline(new PreviewComputePipelineDesc(
-                    SceneRendererBuiltinShaders.CreateComputeKernel(
-                        "VolumetricFogInjectCs",
-                        AdvancedPostFxShaders.VolumetricFogInjectCsBytecode,
-                        8, 8, 1)));
                 _volumetricFogApplyPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.VolumetricFogApplyPsBytecode);
                 _volumetricFogComputeInitialized = true;
             }
@@ -1600,6 +1685,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void BindHdrpFogCascades(SceneFrameContext frame, bool active)
+        {
+            if (active || !_hdrpFogCascades.IsValid)
+            {
+                Span<Vec4> data = stackalloc Vec4[20];
+                data.Clear();
+                for (int i = 0; active && i < frame.HdrpCascadeShadowCount; i++)
+                {
+                    // HDRP stores three packed rotation rows, followed by the camera-relative translation.
+                    var shadow = _hdrpShadowDatasScratch.AsSpan(i * HdrpRenderPipelineProvider.HdShadowDataStride);
+                    var rows = MemoryMarshal.Cast<byte, Vec3>(shadow[..48]);
+                    var projection = MemoryMarshal.Read<Vec4>(shadow[48..]);
+                    var tile = MemoryMarshal.Read<Vec2>(shadow[96..]);
+                    var offset = MemoryMarshal.Read<Vec2>(shadow[64..]);
+                    data[i * 5] = new Vec4(rows[0], rows[3].X);
+                    data[i * 5 + 1] = new Vec4(rows[1], rows[3].Y);
+                    data[i * 5 + 2] = new Vec4(rows[2], rows[3].Z);
+                    data[i * 5 + 3] = projection;
+                    data[i * 5 + 4] = new Vec4(offset, tile.X / _hdrpCascadeAtlasWidth, tile.Y / _hdrpCascadeAtlasHeight);
+                }
+                if (!_hdrpFogCascades.IsValid)
+                    _hdrpFogCascades = _device.CreateBuffer<Vec4>(data, PreviewBufferKind.Constant, mutable: true);
+                else
+                    _device.UpdateBuffer<Vec4>(_hdrpFogCascades, data);
+            }
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, 1, _hdrpFogCascades);
+        }
+
         private void RenderVolumetricFogPass(SceneFrameContext frameCtx)
         {
             var vf = frameCtx.AdvancedPostFx.VolumetricFog;
@@ -1609,14 +1722,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             bool useCompute = _device.Capabilities.SupportsCompute;
-            EnsureVolumetricFogResources(useCompute);
+            if (frameCtx.IsHdrpScene && !useCompute)
+                throw new NotSupportedException("HDRP volumetric fog requires compute shaders.");
+            EnsureVolumetricFogResources(useCompute, frameCtx.IsHdrpScene);
             var localLights = CollectVolumetricLocalLights(frameCtx);
-            var froxelHistoryTex = EnsureVolumetricFroxelHistoryTexture(out bool froxelHistoryValid);
+            bool froxelHistoryValid = false;
+            var froxelHistoryTex = frameCtx.IsHdrpScene ? default : EnsureVolumetricFroxelHistoryTexture(out froxelHistoryValid);
 
             bool isOrtho = PipelineUniformContext.IsOrthographic(frameCtx.RenderProjection);
             float baseExt = 1f / MathF.Max(vf.MeanFreePath, 0.05f);
             float heightSpan = MathF.Max(vf.MaximumHeight - vf.BaseHeight, 0.01f);
-            float heightFalloffExp = 4.0f / heightSpan;
+            float heightFalloffExp = (frameCtx.IsHdrpScene ? MathF.Log(1000f) : 4.0f) / heightSpan;
             float nearD = MathF.Max(frameCtx.Near, 0.05f);
             float depthExtent = Math.Clamp(vf.DepthExtent, nearD + 0.5f, MathF.Max(frameCtx.Far, nearD + 1f));
             float exposureScale = frameCtx.IsHdrpScene ? frameCtx.HdrpExposureMultiplier : 1f;
@@ -1637,6 +1753,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     localLights);
             }
 
+            var light = frameCtx.MainLightColorLinear;
+            var ambient = frameCtx.AmbientEquatorLinear;
+            if (frameCtx.IsHdrpScene)
+            {
+                // The injection shader evaluates the angular term. Convert lux to
+                // radiance with the normalized phase function before pre-exposure.
+                const float invFourPi = 1f / (4f * MathF.PI);
+                light = ResolveFallbackMainLightColorLinear(frameCtx, 1f) * invFourPi;
+                localScatterBoost *= invFourPi;
+                ambient = frameCtx.HasHdrpSky ? ambient : Vec3.Zero;
+            }
             var cb = new VolumetricFogCb
             {
                 InvViewProj = frameCtx.InvViewProj,
@@ -1647,11 +1774,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Math.Clamp(vf.Anisotropy, -0.92f, 0.92f),
                     Math.Clamp(vf.SliceDistributionUniformity, 0f, 1f),
                     Math.Clamp(vf.GlobalLightProbeDimmer, 0f, 4f),
-                    hasShadow ? 1f : 0f),
+                    hasHdrpShadow ? frameCtx.HdrpCascadeShadowCount : hasShadow ? 1f : 0f),
                 AlbedoAndMaxDist = new Vec4(Vec3.Max(vf.AlbedoLinear, Vec3.Zero), MathF.Max(vf.MaxFogDistance, nearD + 0.5f)),
                 MainLightDirAndShadow = new Vec4(frameCtx.MainLightDirLH, frameCtx.MainLightShadowStrength),
-                MainLightColorAndExposure = new Vec4(frameCtx.MainLightColorLinear, exposureScale),
-                AmbientColor = new Vec4(frameCtx.AmbientEquatorLinear + localScatterBoost, froxelHistoryValid ? 0.85f : 1f),
+                MainLightColorAndExposure = new Vec4(light, exposureScale),
+                AmbientColor = new Vec4(ambient + localScatterBoost, froxelHistoryValid ? 0.85f : 1f),
                 GridDims = new Vec4(VolumetricFogGridW, VolumetricFogGridH, VolumetricFogGridD, 1f / VolumetricFogGridD),
                 ScreenAndOrtho = new Vec4(frameCtx.Width, frameCtx.Height, 1f / frameCtx.Width, isOrtho ? 1f : 0f)
             };
@@ -1662,7 +1789,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (useCompute)
             {
-                _device.BindComputePipeline(_volumetricFogInjectPipeline);
+                _device.BindComputePipeline(frameCtx.IsHdrpScene ? _hdrpFogInjectPipeline : _volumetricFogInjectPipeline);
+                if (frameCtx.IsHdrpScene)
+                    BindHdrpFogCascades(frameCtx, hasHdrpShadow);
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Compute, VolumetricFogCb.Slot, _volumetricFogCb);
                 _device.SetTexture(ShaderPreviewProgramKind.Compute, 0, hasUrpShadow ? _shadowMap : hasHdrpShadow ? _hdrpCascadeShadowAtlas : EnsureHdrpBlack2D());
                 _device.SetSampler(ShaderPreviewProgramKind.Compute, 0, _depthCopy.Sampler);
@@ -2195,6 +2324,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseBuffer(_volumetricFogCb);
             _volumetricFogFroxel3D = default;
             _volumetricFogInjectPipeline = default;
+            _hdrpFogInjectPipeline = default;
+            ReleaseBuffer(_hdrpFogCascades);
+            _hdrpFogCascades = default;
             _volumetricFogApplyPipeline = default;
             _volumetricFogRaymarchPipeline = default;
             _volumetricFogCb = default;

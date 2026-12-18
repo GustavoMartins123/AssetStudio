@@ -16,6 +16,15 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
 {
     internal static HdrpRenderPipelineProvider Instance { get; } = new();
 
+    // HDRP's directional light builder converts the apparent diameter in degrees to a GGX roughness.
+    internal static float DirectionalMinRoughness(float angularDiameter)
+    {
+        float size = 1.15f * (0.0315f * angularDiameter + 0.4f);
+        float maxSmoothness = Math.Clamp(1.35f / (1f + size * size) - 0.11f, 0f, 1f);
+        float perceptualRoughness = 1f - maxSmoothness;
+        return perceptualRoughness * perceptualRoughness;
+    }
+
     public RenderPipelineKind Kind => RenderPipelineKind.Hdrp;
     public string DisplayName => "High Definition Render Pipeline";
     public int Priority => 0;
