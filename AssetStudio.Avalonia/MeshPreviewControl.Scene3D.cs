@@ -2678,6 +2678,127 @@ void main()
             }
         }
 
+        internal bool TryCaptureScene3DCameraPose(out System.Numerics.Vector3 position, out float yaw, out float pitch)
+        {
+            if (!isScene3DMode || isUnifiedAssetPreviewMode || activeSceneViewModel == null)
+            {
+                position = default;
+                yaw = 0f;
+                pitch = 0f;
+                return false;
+            }
+
+            if (IsWalkModeActive)
+            {
+                var filter = GetActiveWalkColliderFilter();
+                sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var walkEye, out _, out _);
+                position = walkEye;
+                yaw = sceneWalkController.YawRadians;
+                pitch = sceneWalkController.PitchRadians;
+            }
+            else if (activeSceneViewModel.IsFreeCameraEnabled)
+            {
+                position = NavigationCamera.Position;
+                yaw = NavigationCamera.YawRadians;
+                pitch = NavigationCamera.PitchRadians;
+            }
+            else
+            {
+                float cosP = MathF.Cos(NavigationOrbit.Pitch);
+                var eye = NavigationOrbit.Target + new System.Numerics.Vector3(
+                    MathF.Sin(NavigationOrbit.Yaw) * cosP * NavigationOrbit.Distance,
+                    MathF.Sin(NavigationOrbit.Pitch) * NavigationOrbit.Distance,
+                    MathF.Cos(NavigationOrbit.Yaw) * cosP * NavigationOrbit.Distance);
+                var dir = NavigationOrbit.Target - eye;
+                float len = dir.Length();
+                if (len > 1e-5f)
+                {
+                    dir /= len;
+                    yaw = MathF.Atan2(dir.X, dir.Z);
+                    pitch = Math.Clamp(
+                        MathF.Asin(Math.Clamp(dir.Y, -0.999f, 0.999f)),
+                        -FreeFlyCameraState.MaxPitchRadians,
+                        FreeFlyCameraState.MaxPitchRadians);
+                }
+                else
+                {
+                    yaw = NavigationCamera.YawRadians;
+                    pitch = NavigationCamera.PitchRadians;
+                }
+                position = eye;
+            }
+
+            if (!float.IsFinite(position.X) || !float.IsFinite(position.Y) || !float.IsFinite(position.Z)
+                || !float.IsFinite(yaw) || !float.IsFinite(pitch))
+            {
+                position = default;
+                yaw = 0f;
+                pitch = 0f;
+                return false;
+            }
+
+            return true;
+        }
+
+        internal bool TryRestoreScene3DCameraPose(System.Numerics.Vector3 position, float yaw, float pitch)
+        {
+            if (!isScene3DMode || isUnifiedAssetPreviewMode || activeSceneViewModel == null)
+            {
+                return false;
+            }
+
+            if (!float.IsFinite(position.X) || !float.IsFinite(position.Y) || !float.IsFinite(position.Z)
+                || !float.IsFinite(yaw) || !float.IsFinite(pitch))
+            {
+                return false;
+            }
+
+            float clampedPitch = Math.Clamp(pitch, -FreeFlyCameraState.MaxPitchRadians, FreeFlyCameraState.MaxPitchRadians);
+            var navCam = NavigationCamera;
+            navCam.Position = position;
+            navCam.YawRadians = yaw;
+            navCam.PitchRadians = clampedPitch;
+
+            if (!activeSceneViewModel.IsFreeCameraEnabled)
+            {
+                Scene3DWalkController.SyncOrbitFromFreeCamera(
+                    navCam,
+                    MathF.Max(0.5f, NavigationOrbit.Distance),
+                    out var orbitTarget,
+                    out float orbitYaw,
+                    out float orbitPitch,
+                    out float orbitDist);
+                NavigationOrbit.Target = orbitTarget;
+                NavigationOrbit.Yaw = orbitYaw;
+                NavigationOrbit.Pitch = orbitPitch;
+                NavigationOrbit.Distance = orbitDist;
+            }
+
+            if (IsWalkModeActive)
+            {
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, activeSceneViewModel);
+                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel, centerOverride: position);
+                var filter = GetActiveWalkColliderFilter();
+                sceneWalkController.SyncFromFreeCamera(navCam, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
+                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel);
+                sceneWalkController.InvalidateGroundSupport();
+                EnsureSceneFlyTimerRunning();
+                sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var walkEye, out _, out _);
+                activeSceneViewModel.UpdateCameraReadout(walkEye);
+            }
+            else
+            {
+                activeSceneViewModel.UpdateCameraReadout(position);
+            }
+
+            InvalidateSceneOcclusionCuller();
+            RefreshScene3DShaderCameraNow();
+            MarkSceneShaderDirty();
+            RequestNextFrameRendering();
+            SceneShaderLiveUpdateRequested?.Invoke();
+            return true;
+        }
+
         internal void ApplySelectedSceneCamera()
         {
             if (!isScene3DMode || activeSceneViewModel == null || isUnifiedAssetPreviewMode) return;

@@ -510,10 +510,11 @@ public sealed class WorkspaceTabsAndContextsTests
             "WriteableBitmap",
             "SerializedFile",
             "AssetHandle",
-            "GameObject"
+            "GameObject",
+            "Scene3DPreviewSnapshot"
         };
 
-        foreach (var type in new[] { typeof(WorkspaceTabContext), typeof(WorkspaceTabHistoryEntry), typeof(WorkspaceTabItemViewModel), typeof(WorkspaceTabsViewModel) })
+        foreach (var type in new[] { typeof(WorkspaceTabContext), typeof(WorkspaceTabScene3DState), typeof(WorkspaceTabHistoryEntry), typeof(WorkspaceTabItemViewModel), typeof(WorkspaceTabsViewModel) })
         {
             foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
             {
@@ -818,6 +819,468 @@ public sealed class WorkspaceTabsAndContextsTests
         finally
         {
             SafeDeleteDirectory(tempDir);
+        }
+    }
+
+    private static WorkspaceTabScene3DState MakeScene3DState(
+        string sceneTitle,
+        string serializedFileName,
+        string cacheKey,
+        float posX,
+        float posY,
+        float posZ,
+        float yaw,
+        float pitch,
+        bool entireScene = true,
+        long targetNodePathId = 0,
+        string targetNodeName = "",
+        bool walkMode = false,
+        bool shaderView = true,
+        uint visibleLayerMask = uint.MaxValue)
+    {
+        return new WorkspaceTabScene3DState
+        {
+            SceneTitle = sceneTitle,
+            SceneSerializedFileName = serializedFileName,
+            SceneSourcePath = $"/projects/demo/{serializedFileName}",
+            SceneCacheKey = cacheKey,
+            TargetNodeName = string.IsNullOrWhiteSpace(targetNodeName) ? sceneTitle : targetNodeName,
+            TargetNodePathId = targetNodePathId,
+            EntireScene = entireScene,
+            HasCameraPose = true,
+            CameraPosX = posX,
+            CameraPosY = posY,
+            CameraPosZ = posZ,
+            CameraYaw = yaw,
+            CameraPitch = pitch,
+            CameraMoveSpeed = 14.5,
+            IsFreeCameraEnabled = !walkMode,
+            IsWalkModeEnabled = walkMode,
+            IsThirdPersonWalkCamera = true,
+            SelectedCameraLabel = string.Empty,
+            IsShaderViewEnabled = shaderView,
+            SelectedDisplayModeIndex = 2,
+            UseSceneLights = true,
+            ShowRenderers = true,
+            ShowColliders = true,
+            ShowTriggers = false,
+            ShowInactiveObjects = true,
+            VisibleLayerMask = visibleLayerMask,
+            SelectedMeshDebugModeIndex = 1,
+            ShowVolumeOverlay = true,
+            ShowCameraOverlay = false,
+            ShowLightOverlay = true
+        };
+    }
+
+    [Fact]
+    public void Scene3DTab_OpeningNewTabAndSwitchingBack_PreservesSceneTitleTargetCameraPoseAndViewSettings()
+    {
+        var tempDir = CreateTempDirectory("scene3d-newtab");
+        try
+        {
+            var store = new WorkspaceProductivityStore(Path.Combine(tempDir, "workspace-productivity.json"));
+            using var tabs = new WorkspaceTabsViewModel(store, initialProjectKey: "proj-scene3d");
+
+            var tab1 = tabs.ActiveTab!;
+            Assert.Equal("New Tab", tab1.DisplayTitle);
+            Assert.Equal(WorkspaceTabContentKind.Empty, tab1.ContentKind);
+
+            // Open a Scene 3D in Tab 1 with explicit camera pose & view settings.
+            var sceneState = MakeScene3DState(
+                sceneTitle: "Stage_L4",
+                serializedFileName: "level4",
+                cacheKey: "path:Assets/Scenes/Stage_L4.unity|orig:abcd1234",
+                posX: 12.5f,
+                posY: 4.25f,
+                posZ: -28.75f,
+                yaw: 1.35f,
+                pitch: -0.42f,
+                entireScene: true,
+                targetNodePathId: 0,
+                walkMode: true,
+                shaderView: true,
+                visibleLayerMask: 0x0000_00F5u);
+
+            Assert.True(tabs.ApplyScene3DContext(sceneState, "Stage_L4", "Scene 3D"));
+
+            // Tab 1 title must immediately reflect the scene name, never staying "New Tab".
+            Assert.Equal(WorkspaceTabContentKind.Scene3D, tab1.ContentKind);
+            Assert.True(tab1.HasScene3D);
+            Assert.True(tab1.HasContent);
+            Assert.Equal("Stage_L4", tab1.DisplayTitle);
+            Assert.Equal("Scene 3D", tab1.Subtitle);
+
+            // Simulate user opening a New Tab (+ / Ctrl+T) while Scene 3D is open in Tab 1.
+            var tab2 = tabs.OpenNewTab();
+            Assert.Equal(2, tabs.TabCount);
+            Assert.True(tabs.IsTabStripVisible);
+            Assert.Same(tab2, tabs.ActiveTab);
+            Assert.Equal(WorkspaceTabContentKind.Empty, tab2.ContentKind);
+
+            // Tab 1 MUST NOT be closed or wiped when Tab 2 opens.
+            Assert.Contains(tab1, tabs.Tabs);
+            Assert.Equal(WorkspaceTabContentKind.Scene3D, tab1.ContentKind);
+            Assert.Equal("Stage_L4", tab1.DisplayTitle);
+            Assert.NotNull(tab1.Scene3DState);
+
+            // Switch back to Tab 1 and verify exact Scene 3D metadata, camera pose, and view settings remain intact.
+            Assert.True(tabs.ActivateTab(tab1));
+            Assert.Same(tab1, tabs.ActiveTab);
+            var restored = tab1.Scene3DState!;
+            Assert.Equal("Stage_L4", restored.SceneTitle);
+            Assert.Equal("path:Assets/Scenes/Stage_L4.unity|orig:abcd1234", restored.SceneCacheKey);
+            Assert.Equal(0L, restored.TargetNodePathId);
+            Assert.True(restored.EntireScene);
+            Assert.True(restored.HasCameraPose);
+            Assert.Equal(12.5f, restored.CameraPosX);
+            Assert.Equal(4.25f, restored.CameraPosY);
+            Assert.Equal(-28.75f, restored.CameraPosZ);
+            Assert.Equal(1.35f, restored.CameraYaw);
+            Assert.Equal(-0.42f, restored.CameraPitch);
+            Assert.True(restored.IsWalkModeEnabled);
+            Assert.True(restored.IsShaderViewEnabled);
+            Assert.Equal(0x0000_00F5u, restored.VisibleLayerMask);
+        }
+        finally
+        {
+            SafeDeleteDirectory(tempDir);
+        }
+    }
+
+    [Fact]
+    public void SwitchingBetweenMultipleScene3DTabsAndAssetTabs_KeepsEveryTabIndependent()
+    {
+        var tempDir = CreateTempDirectory("multi-scene3d");
+        try
+        {
+            var store = new WorkspaceProductivityStore(Path.Combine(tempDir, "workspace-productivity.json"));
+            using var tabs = new WorkspaceTabsViewModel(store, initialProjectKey: "proj-multi-scene");
+
+            // Tab 1: Scene A (full scene, walk mode off, camera pose A).
+            var tabSceneA = tabs.ActiveTab!;
+            var stateA = MakeScene3DState(
+                sceneTitle: "Scene_Alpha",
+                serializedFileName: "level0",
+                cacheKey: "path:Assets/Scenes/Scene_Alpha.unity",
+                posX: 1.0f,
+                posY: 2.0f,
+                posZ: 3.0f,
+                yaw: 0.25f,
+                pitch: -0.10f,
+                entireScene: true,
+                walkMode: false,
+                shaderView: true,
+                visibleLayerMask: 0x0000_000Fu);
+            Assert.True(tabs.ApplyScene3DContext(stateA, "Scene_Alpha", "Scene 3D"));
+
+            // Tab 2: Scene B (subtree target, walk mode on, camera pose B).
+            var stateB = MakeScene3DState(
+                sceneTitle: "BossArena_Root",
+                serializedFileName: "level7",
+                cacheKey: "path:Assets/Scenes/Scene_Beta.unity",
+                posX: -40.0f,
+                posY: 18.5f,
+                posZ: 92.25f,
+                yaw: -2.1f,
+                pitch: 0.35f,
+                entireScene: false,
+                targetNodePathId: 778899L,
+                targetNodeName: "BossArena_Root",
+                walkMode: true,
+                shaderView: false,
+                visibleLayerMask: 0x0000_0033u);
+            var tabSceneB = tabs.OpenNewTab(new WorkspaceTabContext
+            {
+                ContentKind = WorkspaceTabContentKind.Scene3D,
+                Title = "BossArena_Root",
+                Subtitle = "Subtree 3D",
+                Scene3DState = stateB,
+                ActiveLeftTab = WorkspaceLeftTab.SceneHierarchy,
+                ActiveRightTab = WorkspaceRightTab.Preview
+            });
+
+            // Tab 3: Asset tab (Texture2D in Dump tab).
+            var tabAsset = tabs.OpenNewTab(MakeTabContext(
+                "shared0.assets",
+                404,
+                "HeroDiffuse",
+                ClassIDType.Texture2D,
+                rightTab: WorkspaceRightTab.Dump,
+                leftTab: WorkspaceLeftTab.AssetList,
+                searchQuery: "hero"));
+
+            Assert.Equal(3, tabs.TabCount);
+
+            // Cycle Scene A <-> Scene B <-> Asset Tab and verify complete isolation.
+            Assert.True(tabs.ActivateTab(tabSceneA));
+            Assert.Equal(WorkspaceTabContentKind.Scene3D, tabSceneA.ContentKind);
+            Assert.Equal("Scene_Alpha", tabSceneA.DisplayTitle);
+            Assert.Equal(1.0f, tabSceneA.Scene3DState!.CameraPosX);
+            Assert.False(tabSceneA.Scene3DState.IsWalkModeEnabled);
+            Assert.Equal(0x0000_000Fu, tabSceneA.Scene3DState.VisibleLayerMask);
+
+            Assert.True(tabs.ActivateTab(tabSceneB));
+            Assert.Equal(WorkspaceTabContentKind.Scene3D, tabSceneB.ContentKind);
+            Assert.Equal("BossArena_Root", tabSceneB.DisplayTitle);
+            Assert.False(tabSceneB.Scene3DState!.EntireScene);
+            Assert.Equal(778899L, tabSceneB.Scene3DState.TargetNodePathId);
+            Assert.Equal(-40.0f, tabSceneB.Scene3DState.CameraPosX);
+            Assert.True(tabSceneB.Scene3DState.IsWalkModeEnabled);
+            Assert.Equal(0x0000_0033u, tabSceneB.Scene3DState.VisibleLayerMask);
+
+            Assert.True(tabs.ActivateTab(tabAsset));
+            Assert.Equal(WorkspaceTabContentKind.Asset, tabAsset.ContentKind);
+            Assert.Equal("shared0.assets#404", tabAsset.AssetUniqueId);
+            Assert.Equal(WorkspaceRightTab.Dump, tabAsset.ActiveRightTab);
+            Assert.Equal("hero", tabAsset.SearchQuery);
+            Assert.Null(tabAsset.Scene3DState);
+
+            // OpenOrActivateTab with Scene A's target reactivates Scene A instead of duplicating it.
+            var reactivated = tabs.OpenOrActivateTab(new WorkspaceTabContext
+            {
+                ContentKind = WorkspaceTabContentKind.Scene3D,
+                Title = "Scene_Alpha",
+                Scene3DState = stateA
+            });
+            Assert.Same(tabSceneA, reactivated);
+            Assert.Equal(3, tabs.TabCount);
+        }
+        finally
+        {
+            SafeDeleteDirectory(tempDir);
+        }
+    }
+
+    [Fact]
+    public void SceneHierarchyNodeTab_PreservesNodeIdentityAndSwitchesCleanly()
+    {
+        using var tabs = new WorkspaceTabsViewModel(store: null);
+
+        var hierarchyTab = tabs.ActiveTab!;
+        Assert.True(tabs.ApplySceneHierarchyNodeContext(
+            nodeName: "PlayerSpawnPoint",
+            pathId: 90125L,
+            serializedFileName: "level2",
+            sceneName: "TownSquare",
+            hierarchyViewMode: "Scenes"));
+
+        Assert.Equal(WorkspaceTabContentKind.SceneHierarchyNode, hierarchyTab.ContentKind);
+        Assert.True(hierarchyTab.HasSceneHierarchyNode);
+        Assert.True(hierarchyTab.HasContent);
+        Assert.False(hierarchyTab.HasAsset);
+        Assert.False(hierarchyTab.HasScene3D);
+        Assert.Equal("PlayerSpawnPoint", hierarchyTab.DisplayTitle);
+        Assert.Equal("PlayerSpawnPoint", hierarchyTab.HierarchyNodeName);
+        Assert.Equal(90125L, hierarchyTab.HierarchyNodePathId);
+        Assert.Equal("level2", hierarchyTab.HierarchySceneFileName);
+        Assert.Equal("Scenes", hierarchyTab.HierarchyViewMode);
+        Assert.Equal(WorkspaceLeftTab.SceneHierarchy, hierarchyTab.ActiveLeftTab);
+
+        var assetTab = tabs.OpenNewTab(MakeTabContext("shared1.assets", 55, "SwordMesh", ClassIDType.Mesh));
+        Assert.Equal(WorkspaceTabContentKind.Asset, assetTab.ContentKind);
+
+        Assert.True(tabs.ActivateTab(hierarchyTab));
+        Assert.Equal(WorkspaceTabContentKind.SceneHierarchyNode, hierarchyTab.ContentKind);
+        Assert.Equal("PlayerSpawnPoint", hierarchyTab.HierarchyNodeName);
+        Assert.Equal(90125L, hierarchyTab.HierarchyNodePathId);
+        Assert.Equal("level2", hierarchyTab.HierarchySceneFileName);
+
+        // ClearContent returns the tab cleanly to Empty.
+        Assert.True(tabs.ClearContent());
+        Assert.Equal(WorkspaceTabContentKind.Empty, hierarchyTab.ContentKind);
+        Assert.False(hierarchyTab.HasContent);
+        Assert.Equal("New Tab", hierarchyTab.DisplayTitle);
+    }
+
+    [Fact]
+    public void MixedTabContextsPersistenceRoundTrip_PreservesScene3DCameraPoseAssetAndHierarchyTabsAcrossReload()
+    {
+        var tempDir = CreateTempDirectory("mixed-roundtrip");
+        try
+        {
+            var storePath = Path.Combine(tempDir, "workspace-productivity.json");
+            const string projectKey = "proj-mixed-persistence";
+
+            string sceneTabId;
+            string assetTabId;
+            string hierarchyTabId;
+
+            var store = new WorkspaceProductivityStore(storePath);
+            using (var vm = new WorkspaceTabsViewModel(store, initialProjectKey: projectKey))
+            {
+                // Tab 1: Single Scene 3D tab -> verify SaveToStore persists even with TabCount == 1 when HasContent is true.
+                var sceneTab = vm.ActiveTab!;
+                sceneTabId = sceneTab.TabId;
+                var sceneState = MakeScene3DState(
+                    sceneTitle: "Harbor_Night",
+                    serializedFileName: "level9",
+                    cacheKey: "path:Assets/Scenes/Harbor_Night.unity|orig:99aa00ff",
+                    posX: -14.75f,
+                    posY: 8.5f,
+                    posZ: 63.125f,
+                    yaw: 2.75f,
+                    pitch: -0.33f,
+                    entireScene: false,
+                    targetNodePathId: 54321L,
+                    targetNodeName: "Lighthouse",
+                    walkMode: true,
+                    shaderView: true,
+                    visibleLayerMask: 0x00FF_00AAu);
+                sceneTab.ApplyScene3DContext(sceneState, "Harbor_Night", "Scene 3D");
+                vm.SaveToStore();
+
+                // Verify single Scene 3D tab persisted immediately.
+                var singleCheckStore = new WorkspaceProductivityStore(storePath);
+                var singleState = singleCheckStore.GetProjectWorkspaceTabsState(projectKey);
+                Assert.Single(singleState.Tabs);
+                Assert.Equal(WorkspaceTabContentKind.Scene3D, singleState.Tabs[0].ContentKind);
+
+                // Tab 2: Asset tab.
+                var assetTab = vm.OpenNewTab(MakeTabContext(
+                    "resources.assets",
+                    321,
+                    "OceanShader",
+                    ClassIDType.Shader,
+                    rightTab: WorkspaceRightTab.Script,
+                    leftTab: WorkspaceLeftTab.AssetList,
+                    searchQuery: "ocean"));
+                assetTabId = assetTab.TabId;
+
+                // Tab 3: Scene Hierarchy node tab.
+                var hierarchyTab = vm.OpenNewTab();
+                hierarchyTabId = hierarchyTab.TabId;
+                vm.ApplySceneHierarchyNodeContext("DockCrane", 88442L, "level9", "Harbor_Night", "Scenes");
+
+                // Re-activate Scene 3D tab before saving & closing.
+                vm.ActivateTab(sceneTab);
+                vm.SaveToStore();
+            }
+
+            Assert.Empty(Directory.GetFiles(tempDir, "*.tmp"));
+
+            // Reload from disk using a fresh store + fresh ViewModel.
+            var reloadedStore = new WorkspaceProductivityStore(storePath);
+            using var reloaded = new WorkspaceTabsViewModel(reloadedStore, initialProjectKey: projectKey);
+
+            Assert.Equal(3, reloaded.TabCount);
+            Assert.Equal(sceneTabId, reloaded.ActiveTabId);
+
+            var reloadedScene = reloaded.FindTabById(sceneTabId);
+            Assert.NotNull(reloadedScene);
+            Assert.Equal(WorkspaceTabContentKind.Scene3D, reloadedScene!.ContentKind);
+            Assert.Equal("Harbor_Night", reloadedScene.DisplayTitle);
+            Assert.Equal("Scene 3D", reloadedScene.Subtitle);
+            Assert.NotNull(reloadedScene.Scene3DState);
+            var s = reloadedScene.Scene3DState!;
+            Assert.Equal("Harbor_Night", s.SceneTitle);
+            Assert.Equal("level9", s.SceneSerializedFileName);
+            Assert.Equal("path:Assets/Scenes/Harbor_Night.unity|orig:99aa00ff", s.SceneCacheKey);
+            Assert.Equal("Lighthouse", s.TargetNodeName);
+            Assert.Equal(54321L, s.TargetNodePathId);
+            Assert.False(s.EntireScene);
+            Assert.True(s.HasCameraPose);
+            Assert.Equal(-14.75f, s.CameraPosX);
+            Assert.Equal(8.5f, s.CameraPosY);
+            Assert.Equal(63.125f, s.CameraPosZ);
+            Assert.Equal(2.75f, s.CameraYaw);
+            Assert.Equal(-0.33f, s.CameraPitch);
+            Assert.Equal(14.5, s.CameraMoveSpeed);
+            Assert.True(s.IsWalkModeEnabled);
+            Assert.True(s.IsThirdPersonWalkCamera);
+            Assert.True(s.IsShaderViewEnabled);
+            Assert.Equal(2, s.SelectedDisplayModeIndex);
+            Assert.True(s.ShowColliders);
+            Assert.False(s.ShowTriggers);
+            Assert.True(s.ShowInactiveObjects);
+            Assert.Equal(0x00FF_00AAu, s.VisibleLayerMask);
+            Assert.Equal(1, s.SelectedMeshDebugModeIndex);
+            Assert.True(s.ShowVolumeOverlay);
+            Assert.True(s.ShowLightOverlay);
+
+            var reloadedAsset = reloaded.FindTabById(assetTabId);
+            Assert.NotNull(reloadedAsset);
+            Assert.Equal(WorkspaceTabContentKind.Asset, reloadedAsset!.ContentKind);
+            Assert.Equal("resources.assets#321", reloadedAsset.AssetUniqueId);
+            Assert.Equal(WorkspaceRightTab.Script, reloadedAsset.ActiveRightTab);
+            Assert.Equal("ocean", reloadedAsset.SearchQuery);
+
+            var reloadedHierarchy = reloaded.FindTabById(hierarchyTabId);
+            Assert.NotNull(reloadedHierarchy);
+            Assert.Equal(WorkspaceTabContentKind.SceneHierarchyNode, reloadedHierarchy!.ContentKind);
+            Assert.Equal("DockCrane", reloadedHierarchy.DisplayTitle);
+            Assert.Equal("DockCrane", reloadedHierarchy.HierarchyNodeName);
+            Assert.Equal(88442L, reloadedHierarchy.HierarchyNodePathId);
+            Assert.Equal("level9", reloadedHierarchy.HierarchySceneFileName);
+            Assert.Equal("Scenes", reloadedHierarchy.HierarchyViewMode);
+        }
+        finally
+        {
+            SafeDeleteDirectory(tempDir);
+        }
+    }
+
+    [Fact]
+    public void MemoryLessInvariant_Scene3DTabDtosAndViewModelsHoldZeroHeavyOrGpuReferences()
+    {
+        var forbiddenSubstrings = new[]
+        {
+            "Scene3DPreviewSnapshot",
+            "Bitmap",
+            "WriteableBitmap",
+            "Mesh",
+            "Texture2D",
+            "AssetItem",
+            "Sprite",
+            "SerializedFile",
+            "AssetHandle",
+            "GameObject",
+            "OpenTK"
+        };
+
+        var inspectedTypes = new[]
+        {
+            typeof(WorkspaceTabContext),
+            typeof(WorkspaceTabScene3DState),
+            typeof(WorkspaceTabHistoryEntry),
+            typeof(WorkspaceTabItemViewModel),
+            typeof(WorkspaceTabsViewModel)
+        };
+
+        void AssertTypeIsMemoryLess(Type memberType, string ownerName, string memberName)
+        {
+            var ns = memberType.Namespace ?? string.Empty;
+            var fullName = memberType.FullName ?? memberType.Name;
+            Assert.False(
+                string.Equals(ns, "Avalonia", StringComparison.Ordinal)
+                || ns.StartsWith("Avalonia.", StringComparison.Ordinal),
+                $"Member '{ownerName}.{memberName}' must not reference Avalonia UI type '{fullName}'.");
+
+            foreach (var forbidden in forbiddenSubstrings)
+            {
+                Assert.DoesNotContain(forbidden, fullName, StringComparison.Ordinal);
+            }
+
+            if (memberType.IsGenericType)
+            {
+                foreach (var arg in memberType.GetGenericArguments())
+                {
+                    AssertTypeIsMemoryLess(arg, ownerName, memberName);
+                }
+            }
+        }
+
+        foreach (var type in inspectedTypes)
+        {
+            foreach (var field in type.GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+            {
+                AssertTypeIsMemoryLess(field.FieldType, type.Name, field.Name);
+            }
+
+            foreach (var prop in type.GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static))
+            {
+                AssertTypeIsMemoryLess(prop.PropertyType, type.Name, prop.Name);
+            }
         }
     }
 }

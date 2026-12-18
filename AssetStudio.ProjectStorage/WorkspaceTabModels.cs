@@ -4,6 +4,142 @@ using System.Collections.Generic;
 
 namespace AssetStudio.ProjectStorage;
 
+public enum WorkspaceTabContentKind
+{
+    Empty = 0,
+    Asset = 1,
+    Scene3D = 2,
+    SceneHierarchyNode = 3
+}
+
+public sealed class WorkspaceTabScene3DState
+{
+    public string SceneTitle { get; set; } = string.Empty;
+    public string SceneSerializedFileName { get; set; } = string.Empty;
+    public string SceneSourcePath { get; set; } = string.Empty;
+    public string SceneCacheKey { get; set; } = string.Empty;
+    public string TargetNodeName { get; set; } = string.Empty;
+    public long TargetNodePathId { get; set; }
+    public bool EntireScene { get; set; } = true;
+
+    public bool HasCameraPose { get; set; }
+    public float CameraPosX { get; set; }
+    public float CameraPosY { get; set; }
+    public float CameraPosZ { get; set; }
+    public float CameraYaw { get; set; }
+    public float CameraPitch { get; set; }
+    public double CameraMoveSpeed { get; set; } = 8.0;
+    public bool IsFreeCameraEnabled { get; set; } = true;
+    public bool IsWalkModeEnabled { get; set; }
+    public bool IsThirdPersonWalkCamera { get; set; } = true;
+    public string SelectedCameraLabel { get; set; } = string.Empty;
+
+    public bool IsShaderViewEnabled { get; set; }
+    public int SelectedDisplayModeIndex { get; set; }
+    public bool UseSceneLights { get; set; } = true;
+    public bool ShowRenderers { get; set; } = true;
+    public bool ShowColliders { get; set; }
+    public bool ShowTriggers { get; set; } = true;
+    public bool ShowInactiveObjects { get; set; }
+    public uint VisibleLayerMask { get; set; } = uint.MaxValue;
+    public int SelectedMeshDebugModeIndex { get; set; }
+    public bool ShowVolumeOverlay { get; set; }
+    public bool ShowCameraOverlay { get; set; }
+    public bool ShowLightOverlay { get; set; }
+
+    public bool HasIdentity =>
+        !string.IsNullOrWhiteSpace(SceneCacheKey)
+        || !string.IsNullOrWhiteSpace(SceneSerializedFileName)
+        || !string.IsNullOrWhiteSpace(SceneSourcePath)
+        || !string.IsNullOrWhiteSpace(SceneTitle)
+        || TargetNodePathId != 0;
+
+    public WorkspaceTabScene3DState Normalize()
+    {
+        var hasValidPose = HasCameraPose
+            && float.IsFinite(CameraPosX)
+            && float.IsFinite(CameraPosY)
+            && float.IsFinite(CameraPosZ)
+            && float.IsFinite(CameraYaw)
+            && float.IsFinite(CameraPitch);
+
+        var normalizedMoveSpeed = double.IsFinite(CameraMoveSpeed)
+            ? Math.Clamp(CameraMoveSpeed, 0.5, 200.0)
+            : 8.0;
+
+        return new WorkspaceTabScene3DState
+        {
+            SceneTitle = (SceneTitle ?? string.Empty).Trim(),
+            SceneSerializedFileName = (SceneSerializedFileName ?? string.Empty).Trim(),
+            SceneSourcePath = (SceneSourcePath ?? string.Empty).Trim(),
+            SceneCacheKey = (SceneCacheKey ?? string.Empty).Trim(),
+            TargetNodeName = (TargetNodeName ?? string.Empty).Trim(),
+            TargetNodePathId = TargetNodePathId,
+            EntireScene = EntireScene,
+            HasCameraPose = hasValidPose,
+            CameraPosX = hasValidPose ? CameraPosX : 0f,
+            CameraPosY = hasValidPose ? CameraPosY : 0f,
+            CameraPosZ = hasValidPose ? CameraPosZ : 0f,
+            CameraYaw = hasValidPose ? CameraYaw : 0f,
+            CameraPitch = hasValidPose ? CameraPitch : 0f,
+            CameraMoveSpeed = normalizedMoveSpeed,
+            IsFreeCameraEnabled = IsFreeCameraEnabled,
+            IsWalkModeEnabled = IsWalkModeEnabled,
+            IsThirdPersonWalkCamera = IsThirdPersonWalkCamera,
+            SelectedCameraLabel = (SelectedCameraLabel ?? string.Empty).Trim(),
+            IsShaderViewEnabled = IsShaderViewEnabled,
+            SelectedDisplayModeIndex = Math.Clamp(SelectedDisplayModeIndex, 0, 4),
+            UseSceneLights = UseSceneLights,
+            ShowRenderers = ShowRenderers,
+            ShowColliders = ShowColliders,
+            ShowTriggers = ShowTriggers,
+            ShowInactiveObjects = ShowInactiveObjects,
+            VisibleLayerMask = VisibleLayerMask,
+            SelectedMeshDebugModeIndex = Math.Clamp(SelectedMeshDebugModeIndex, 0, 3),
+            ShowVolumeOverlay = ShowVolumeOverlay,
+            ShowCameraOverlay = ShowCameraOverlay,
+            ShowLightOverlay = ShowLightOverlay
+        };
+    }
+
+    public WorkspaceTabScene3DState Clone()
+    {
+        return new WorkspaceTabScene3DState
+        {
+            SceneTitle = SceneTitle,
+            SceneSerializedFileName = SceneSerializedFileName,
+            SceneSourcePath = SceneSourcePath,
+            SceneCacheKey = SceneCacheKey,
+            TargetNodeName = TargetNodeName,
+            TargetNodePathId = TargetNodePathId,
+            EntireScene = EntireScene,
+            HasCameraPose = HasCameraPose,
+            CameraPosX = CameraPosX,
+            CameraPosY = CameraPosY,
+            CameraPosZ = CameraPosZ,
+            CameraYaw = CameraYaw,
+            CameraPitch = CameraPitch,
+            CameraMoveSpeed = CameraMoveSpeed,
+            IsFreeCameraEnabled = IsFreeCameraEnabled,
+            IsWalkModeEnabled = IsWalkModeEnabled,
+            IsThirdPersonWalkCamera = IsThirdPersonWalkCamera,
+            SelectedCameraLabel = SelectedCameraLabel,
+            IsShaderViewEnabled = IsShaderViewEnabled,
+            SelectedDisplayModeIndex = SelectedDisplayModeIndex,
+            UseSceneLights = UseSceneLights,
+            ShowRenderers = ShowRenderers,
+            ShowColliders = ShowColliders,
+            ShowTriggers = ShowTriggers,
+            ShowInactiveObjects = ShowInactiveObjects,
+            VisibleLayerMask = VisibleLayerMask,
+            SelectedMeshDebugModeIndex = SelectedMeshDebugModeIndex,
+            ShowVolumeOverlay = ShowVolumeOverlay,
+            ShowCameraOverlay = ShowCameraOverlay,
+            ShowLightOverlay = ShowLightOverlay
+        };
+    }
+}
+
 public sealed class WorkspaceTabHistoryEntry
 {
     public string AssetUniqueId { get; set; } = string.Empty;
@@ -45,6 +181,7 @@ public sealed class WorkspaceTabHistoryEntry
 public sealed class WorkspaceTabContext
 {
     public string TabId { get; set; } = string.Empty;
+    public WorkspaceTabContentKind ContentKind { get; set; } = WorkspaceTabContentKind.Empty;
     public string Title { get; set; } = string.Empty;
     public string Subtitle { get; set; } = string.Empty;
     public string AssetUniqueId { get; set; } = string.Empty;
@@ -52,6 +189,11 @@ public sealed class WorkspaceTabContext
     public string AssetType { get; set; } = string.Empty;
     public int AssetTypeId { get; set; }
     public string SerializedFileName { get; set; } = string.Empty;
+    public WorkspaceTabScene3DState? Scene3DState { get; set; }
+    public string HierarchyNodeName { get; set; } = string.Empty;
+    public long HierarchyNodePathId { get; set; }
+    public string HierarchySceneFileName { get; set; } = string.Empty;
+    public string HierarchyViewMode { get; set; } = string.Empty;
     public WorkspaceRightTab ActiveRightTab { get; set; } = WorkspaceRightTab.Preview;
     public WorkspaceLeftTab ActiveLeftTab { get; set; } = WorkspaceLeftTab.AssetList;
     public string SearchQuery { get; set; } = string.Empty;
@@ -63,6 +205,12 @@ public sealed class WorkspaceTabContext
     public DateTime LastActivatedUtc { get; set; } = DateTime.UtcNow;
 
     public bool HasAsset => !string.IsNullOrWhiteSpace(AssetUniqueId) || PathId != 0;
+    public bool HasScene3D => Scene3DState is { HasIdentity: true };
+    public bool HasSceneHierarchyNode =>
+        !string.IsNullOrWhiteSpace(HierarchyNodeName)
+        || HierarchyNodePathId != 0
+        || !string.IsNullOrWhiteSpace(HierarchySceneFileName);
+    public bool HasContent => HasAsset || HasScene3D || HasSceneHierarchyNode;
 
     public WorkspaceTabContext Normalize()
     {
@@ -104,16 +252,72 @@ public sealed class WorkspaceTabContext
             }
         }
 
+        var cleanAssetUniqueId = (AssetUniqueId ?? string.Empty).Trim();
+        var hasAsset = !string.IsNullOrWhiteSpace(cleanAssetUniqueId) || PathId != 0;
+
+        var normalizedScene3D = Scene3DState?.Normalize();
+        if (normalizedScene3D != null && !normalizedScene3D.HasIdentity)
+        {
+            normalizedScene3D = null;
+        }
+        var hasScene3D = normalizedScene3D != null;
+
+        var cleanHierarchyNodeName = (HierarchyNodeName ?? string.Empty).Trim();
+        var cleanHierarchySceneFileName = (HierarchySceneFileName ?? string.Empty).Trim();
+        var cleanHierarchyViewMode = (HierarchyViewMode ?? string.Empty).Trim();
+        var hasHierarchy = !string.IsNullOrWhiteSpace(cleanHierarchyNodeName)
+            || HierarchyNodePathId != 0
+            || !string.IsNullOrWhiteSpace(cleanHierarchySceneFileName);
+
+        var requestedKind = Enum.IsDefined(ContentKind) ? ContentKind : WorkspaceTabContentKind.Empty;
+        WorkspaceTabContentKind resolvedKind;
+        switch (requestedKind)
+        {
+            case WorkspaceTabContentKind.Scene3D when hasScene3D:
+                resolvedKind = WorkspaceTabContentKind.Scene3D;
+                break;
+            case WorkspaceTabContentKind.SceneHierarchyNode when hasHierarchy:
+                resolvedKind = WorkspaceTabContentKind.SceneHierarchyNode;
+                break;
+            case WorkspaceTabContentKind.Asset when hasAsset:
+                resolvedKind = WorkspaceTabContentKind.Asset;
+                break;
+            default:
+                if (hasScene3D)
+                {
+                    resolvedKind = WorkspaceTabContentKind.Scene3D;
+                }
+                else if (hasHierarchy)
+                {
+                    resolvedKind = WorkspaceTabContentKind.SceneHierarchyNode;
+                }
+                else if (hasAsset)
+                {
+                    resolvedKind = WorkspaceTabContentKind.Asset;
+                }
+                else
+                {
+                    resolvedKind = WorkspaceTabContentKind.Empty;
+                }
+                break;
+        }
+
         return new WorkspaceTabContext
         {
             TabId = string.IsNullOrWhiteSpace(TabId) ? Guid.NewGuid().ToString("N") : TabId.Trim(),
+            ContentKind = resolvedKind,
             Title = (Title ?? string.Empty).Trim(),
             Subtitle = (Subtitle ?? string.Empty).Trim(),
-            AssetUniqueId = (AssetUniqueId ?? string.Empty).Trim(),
+            AssetUniqueId = cleanAssetUniqueId,
             PathId = PathId,
             AssetType = (AssetType ?? string.Empty).Trim(),
             AssetTypeId = AssetTypeId,
             SerializedFileName = (SerializedFileName ?? string.Empty).Trim(),
+            Scene3DState = normalizedScene3D,
+            HierarchyNodeName = cleanHierarchyNodeName,
+            HierarchyNodePathId = HierarchyNodePathId,
+            HierarchySceneFileName = cleanHierarchySceneFileName,
+            HierarchyViewMode = cleanHierarchyViewMode,
             ActiveRightTab = Enum.IsDefined(ActiveRightTab) ? ActiveRightTab : WorkspaceRightTab.Preview,
             ActiveLeftTab = Enum.IsDefined(ActiveLeftTab) ? ActiveLeftTab : WorkspaceLeftTab.AssetList,
             SearchQuery = SearchQuery ?? string.Empty,
@@ -155,6 +359,7 @@ public sealed class WorkspaceTabContext
         return new WorkspaceTabContext
         {
             TabId = TabId,
+            ContentKind = Enum.IsDefined(ContentKind) ? ContentKind : WorkspaceTabContentKind.Empty,
             Title = Title,
             Subtitle = Subtitle,
             AssetUniqueId = AssetUniqueId,
@@ -162,6 +367,11 @@ public sealed class WorkspaceTabContext
             AssetType = AssetType,
             AssetTypeId = AssetTypeId,
             SerializedFileName = SerializedFileName,
+            Scene3DState = Scene3DState?.Clone(),
+            HierarchyNodeName = HierarchyNodeName,
+            HierarchyNodePathId = HierarchyNodePathId,
+            HierarchySceneFileName = HierarchySceneFileName,
+            HierarchyViewMode = HierarchyViewMode,
             ActiveRightTab = Enum.IsDefined(ActiveRightTab) ? ActiveRightTab : WorkspaceRightTab.Preview,
             ActiveLeftTab = Enum.IsDefined(ActiveLeftTab) ? ActiveLeftTab : WorkspaceLeftTab.AssetList,
             SearchQuery = SearchQuery,

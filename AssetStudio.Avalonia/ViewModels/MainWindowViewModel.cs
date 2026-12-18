@@ -1444,6 +1444,70 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            if (WorkspaceLayout.SelectedLeftTab == WorkspaceLeftTab.SceneHierarchy
+                && SceneHierarchy.SelectedNode is { IsPlaceholder: false } selectedNode)
+            {
+                var sceneRoot = selectedNode;
+                while (sceneRoot.Parent != null)
+                {
+                    sceneRoot = sceneRoot.Parent;
+                }
+
+                WorkspaceTabContext sceneContext;
+                if (selectedNode.IsLazySceneRoot || (selectedNode.Parent == null && selectedNode.GameObject == null))
+                {
+                    var sceneTitle = !string.IsNullOrWhiteSpace(selectedNode.LazyScene?.Name)
+                        ? selectedNode.LazyScene!.Name
+                        : (selectedNode.Name ?? string.Empty);
+                    var sceneState = new WorkspaceTabScene3DState
+                    {
+                        SceneTitle = sceneTitle,
+                        SceneSerializedFileName = selectedNode.LazyScene?.SerializedFileName ?? selectedNode.CachedSerializedFileName ?? string.Empty,
+                        SceneSourcePath = !string.IsNullOrWhiteSpace(selectedNode.LazyScene?.OriginalPath)
+                            ? selectedNode.LazyScene!.OriginalPath
+                            : (selectedNode.LazyScene?.ScenePath ?? string.Empty),
+                        TargetNodeName = selectedNode.Name ?? string.Empty,
+                        EntireScene = true
+                    };
+                    sceneContext = new WorkspaceTabContext
+                    {
+                        ContentKind = WorkspaceTabContentKind.Scene3D,
+                        Title = sceneTitle,
+                        Subtitle = "Scene 3D",
+                        Scene3DState = sceneState,
+                        ActiveLeftTab = WorkspaceLeftTab.SceneHierarchy,
+                        ActiveRightTab = WorkspaceRightTab.Preview,
+                        SearchQuery = AssetList.SearchText ?? string.Empty
+                    };
+                }
+                else
+                {
+                    var nodePathId = selectedNode.GameObject?.m_PathID ?? selectedNode.CachedGameObjectPathId;
+                    var serializedFileName = selectedNode.GameObject?.assetsFile?.fileName
+                        ?? selectedNode.CachedSerializedFileName
+                        ?? sceneRoot.LazyScene?.SerializedFileName
+                        ?? string.Empty;
+                    var sceneName = sceneRoot.LazyScene?.Name ?? sceneRoot.Name ?? string.Empty;
+                    sceneContext = new WorkspaceTabContext
+                    {
+                        ContentKind = WorkspaceTabContentKind.SceneHierarchyNode,
+                        Title = selectedNode.Name ?? sceneName,
+                        Subtitle = !string.IsNullOrWhiteSpace(sceneName) ? $"Scene Hierarchy • {sceneName}" : "Scene Hierarchy",
+                        HierarchyNodeName = selectedNode.Name ?? string.Empty,
+                        HierarchyNodePathId = nodePathId,
+                        HierarchySceneFileName = serializedFileName,
+                        HierarchyViewMode = SceneHierarchy.ActiveMode.ToString(),
+                        ActiveLeftTab = WorkspaceLeftTab.SceneHierarchy,
+                        ActiveRightTab = WorkspaceRightTab.Preview,
+                        SearchQuery = AssetList.SearchText ?? string.Empty
+                    };
+                }
+
+                var openedSceneTab = WorkspaceTabs.OpenNewTab(sceneContext);
+                StatusText = Localization.FormatString("WorkspaceTabs.OpenedStatus", openedSceneTab.DisplayTitle);
+                return;
+            }
+
             var selected = AssetList.PrimarySelectedItem;
             if (selected == null)
             {
@@ -1461,6 +1525,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             var context = new WorkspaceTabContext
             {
+                ContentKind = WorkspaceTabContentKind.Asset,
                 Title = selected.Name ?? string.Empty,
                 Subtitle = WorkspaceTabItemViewModel.BuildSubtitle(typeName, serializedFile),
                 AssetUniqueId = uniqueId,
@@ -1567,6 +1632,87 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
+        public void CaptureScene3DViewSettingsToState(WorkspaceTabScene3DState target)
+        {
+            ArgumentNullException.ThrowIfNull(target);
+
+            target.CameraMoveSpeed = Scene3DPreview.CameraMoveSpeed;
+            target.IsFreeCameraEnabled = Scene3DPreview.IsFreeCameraEnabled;
+            target.IsWalkModeEnabled = Scene3DPreview.IsWalkModeEnabled;
+            target.IsThirdPersonWalkCamera = Scene3DPreview.IsThirdPersonWalkCamera;
+            target.SelectedCameraLabel = Scene3DPreview.IsStudioCamera
+                ? string.Empty
+                : (Scene3DPreview.SelectedCamera?.Label ?? string.Empty);
+            target.IsShaderViewEnabled = Scene3DPreview.UseOriginalShaders;
+            target.SelectedDisplayModeIndex = Scene3DPreview.SelectedDisplayModeIndex;
+            target.UseSceneLights = Scene3DPreview.UseSceneLights;
+            target.ShowRenderers = Scene3DPreview.ShowRenderers;
+            target.ShowColliders = Scene3DPreview.ShowColliders;
+            target.ShowTriggers = Scene3DPreview.ShowTriggers;
+            target.ShowInactiveObjects = Scene3DPreview.ShowInactiveObjects;
+            target.VisibleLayerMask = Scene3DPreview.VisibleLayerMask;
+            target.SelectedMeshDebugModeIndex = Scene3DPreview.SelectedMeshDebugModeIndex;
+            target.ShowVolumeOverlay = Scene3DPreview.ShowVolumeOverlay;
+            target.ShowCameraOverlay = Scene3DPreview.ShowCameraOverlay;
+            target.ShowLightOverlay = Scene3DPreview.ShowLightOverlay;
+        }
+
+        public void ApplyScene3DViewSettingsFromState(WorkspaceTabScene3DState state, bool includeWalkMode = true)
+        {
+            ArgumentNullException.ThrowIfNull(state);
+
+            if (Scene3DPreview.IsShaderViewAvailable)
+            {
+                Scene3DPreview.UseOriginalShaders = state.IsShaderViewEnabled;
+            }
+            else if (!state.IsShaderViewEnabled)
+            {
+                Scene3DPreview.UseOriginalShaders = false;
+            }
+
+            Scene3DPreview.SelectedDisplayModeIndex = state.SelectedDisplayModeIndex;
+            Scene3DPreview.UseSceneLights = state.UseSceneLights;
+            Scene3DPreview.ShowRenderers = state.ShowRenderers;
+            Scene3DPreview.ShowColliders = state.ShowColliders;
+            Scene3DPreview.ShowTriggers = state.ShowTriggers;
+            Scene3DPreview.ShowInactiveObjects = state.ShowInactiveObjects;
+            Scene3DPreview.ShowVolumeOverlay = state.ShowVolumeOverlay;
+            Scene3DPreview.ShowCameraOverlay = state.ShowCameraOverlay;
+            Scene3DPreview.ShowLightOverlay = state.ShowLightOverlay;
+            Scene3DPreview.SelectedMeshDebugModeIndex = state.SelectedMeshDebugModeIndex;
+            Scene3DPreview.IsFreeCameraEnabled = state.IsFreeCameraEnabled;
+            Scene3DPreview.IsThirdPersonWalkCamera = state.IsThirdPersonWalkCamera;
+            Scene3DPreview.CameraMoveSpeed = state.CameraMoveSpeed;
+
+            if (Scene3DPreview.LayerFilters.Count > 0)
+            {
+                for (var i = 0; i < Scene3DPreview.LayerFilters.Count; i++)
+                {
+                    var layer = Scene3DPreview.LayerFilters[i];
+                    var bit = 1u << (layer.Layer & 31);
+                    layer.IsVisible = (state.VisibleLayerMask & bit) != 0;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(state.SelectedCameraLabel))
+            {
+                for (var i = 0; i < Scene3DPreview.CameraChoices.Count; i++)
+                {
+                    var choice = Scene3DPreview.CameraChoices[i];
+                    if (string.Equals(choice.Label, state.SelectedCameraLabel, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Scene3DPreview.SelectedCamera = choice;
+                        break;
+                    }
+                }
+            }
+
+            if (includeWalkMode)
+            {
+                Scene3DPreview.IsWalkModeEnabled = state.IsWalkModeEnabled;
+            }
+        }
+
         private void OnBeforeWorkspaceTabDeactivating(WorkspaceTabItemViewModel outgoing)
         {
             if (_disposed || _isSyncingWorkspaceTab)
@@ -1578,6 +1724,13 @@ namespace AssetStudio.Avalonia.ViewModels
             outgoing.ActiveRightTab = ToWorkspaceRightTab(PreviewSession.ActiveRightTab);
             outgoing.ActiveLeftTab = WorkspaceLayout.SelectedLeftTab;
             outgoing.SearchQuery = AssetList.SearchText ?? string.Empty;
+
+            if (outgoing.HasScene3D && Scene3DPreview.IsSceneModeActive && outgoing.Scene3DState != null)
+            {
+                var updated = outgoing.Scene3DState.Clone();
+                CaptureScene3DViewSettingsToState(updated);
+                outgoing.Scene3DState = updated;
+            }
         }
 
         private void OnWorkspaceTabsActiveTabChanged(WorkspaceTabSwitchEventArgs e)

@@ -14,6 +14,7 @@ using Avalonia.Threading;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
+using AssetStudio.ProjectStorage;
 using SkiaSharp;
 
 namespace AssetStudio.Avalonia;
@@ -56,12 +57,17 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
+            _activeScene3DTabState = null;
             CloseAllDockedEditors(restoreLivePreview: true);
             ResetScene3DSessionEdits();
             CancelPendingScene3DPreview();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;
             PreviewLabel.IsVisible = true;
+            if (!IsSuppressingWorkspaceTabFeedback && ViewModel.WorkspaceTabs.ActiveTab?.HasScene3D == true)
+            {
+                ViewModel.WorkspaceTabs.ClearContent(persist: true);
+            }
         };
 
         ViewModel.Live2DPreview.FrameInvalidated += RenderLive2DPreviewFrame;
@@ -128,6 +134,7 @@ public partial class MainWindow
 
     internal void ClearScene3DAndLive2DPreviewState()
     {
+        _activeScene3DTabState = null;
         _scene3DAnimWasPlayingBeforeTabSwitch = false;
         CloseAllDockedEditors(restoreLivePreview: true);
         ResetScene3DSessionEdits();
@@ -152,30 +159,40 @@ public partial class MainWindow
     internal Task OpenFullScene3DPreviewCommandHandlerAsync()
         => PreviewSceneHierarchyNodeIn3DAsync(selectedNode: null, entireScene: true);
 
-    internal async Task PreviewSceneHierarchyNodeIn3DAsync(GameObjectNode? selectedNode, bool entireScene)
+    internal Task PreviewSceneHierarchyNodeIn3DAsync(GameObjectNode? selectedNode, bool entireScene)
+        => PreviewSceneHierarchyNodeIn3DAsync(selectedNode, entireScene, restoreSceneState: null, skipWorkspaceTabUpdate: false);
+
+    internal async Task PreviewSceneHierarchyNodeIn3DAsync(
+        GameObjectNode? selectedNode,
+        bool entireScene,
+        WorkspaceTabScene3DState? restoreSceneState,
+        bool skipWorkspaceTabUpdate)
     {
         if (IsWindowClosingOrClosed)
         {
             return;
         }
 
-        if (!await ConfirmLeaveScene3DSessionAsync() || IsWindowClosingOrClosed)
+        if (!skipWorkspaceTabUpdate || (_scene3DSessionEdits.HasPendingEdits && !_scene3DLeavePromptActive))
         {
-            return;
+            if (!await ConfirmLeaveScene3DSessionAsync() || IsWindowClosingOrClosed)
+            {
+                return;
+            }
         }
 
         // Resolve target node smartly: if user clicked Preview 3D while a placeholder row
         // ("Loading scene hierarchy..." / "Expand to load...") is selected, climb to its parent scene!
         var targetNode = selectedNode
-            ?? SceneTreeView?.SelectedItem as GameObjectNode
-            ?? SceneHierarchy.SelectedNode;
+            ?? (skipWorkspaceTabUpdate ? null : SceneTreeView?.SelectedItem as GameObjectNode)
+            ?? (skipWorkspaceTabUpdate ? null : SceneHierarchy.SelectedNode);
 
         while (targetNode != null && targetNode.IsPlaceholder)
         {
             targetNode = targetNode.Parent;
         }
 
-        if (targetNode == null)
+        if (targetNode == null && !skipWorkspaceTabUpdate)
         {
             var checkedNodes = GetSelectedParentNodes();
             if (checkedNodes.Count > 0)
@@ -185,11 +202,14 @@ public partial class MainWindow
         }
 
         var loadedFilesSnapshot = assetsManager.assetsFileList.ToList();
-        if (targetNode == null && loadedFilesSnapshot.Count == 0)
+        if (targetNode == null && loadedFilesSnapshot.Count == 0 && string.IsNullOrWhiteSpace(restoreSceneState?.SceneCacheKey))
         {
             const string msg = "Select a scene or GameObject in Scene Hierarchy and click 'Preview 3D', or load a scene/bundle first.";
             StatusStripUpdate(msg);
-            await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", msg);
+            if (!skipWorkspaceTabUpdate)
+            {
+                await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", msg);
+            }
             return;
         }
 
@@ -199,7 +219,9 @@ public partial class MainWindow
 
         string title = previewTargetNode != null && !string.IsNullOrWhiteSpace(previewTargetNode.Name)
             ? previewTargetNode.Name
-            : (loadedFilesSnapshot.Count == 1 ? loadedFilesSnapshot[0].fileName : $"Scene ({loadedFilesSnapshot.Count} files)");
+            : (!string.IsNullOrWhiteSpace(restoreSceneState?.SceneTitle)
+                ? restoreSceneState!.SceneTitle
+                : (loadedFilesSnapshot.Count == 1 ? loadedFilesSnapshot[0].fileName : $"Scene ({loadedFilesSnapshot.Count} files)"));
 
         // Cancel any previous in-flight 3D preview and IMMEDIATELY switch UI into live loading state!
         CancelPendingScene3DPreview();
@@ -274,12 +296,27 @@ public partial class MainWindow
             cacheSignature = _sqliteCache.GetFolderSignature(currentScanResult);
         }
         var projectRoot = !string.IsNullOrWhiteSpace(cacheFolder) ? cacheFolder : assetsManager.ProjectRoot;
-        string? sceneCacheKey = descriptor != null ? SQLiteProjectIndexCache.BuildSceneCacheKey(descriptor) : null;
+        string? sceneCacheKey = descriptor != null
+            ? SQLiteProjectIndexCache.BuildSceneCacheKey(descriptor)
+            : (!string.IsNullOrWhiteSpace(restoreSceneState?.SceneCacheKey) ? restoreSceneState!.SceneCacheKey : null);
         bool canUseFullScene3DCache = entireScene
-            && descriptor != null
             && !string.IsNullOrWhiteSpace(cacheFolder)
             && !string.IsNullOrWhiteSpace(cacheSignature)
             && !string.IsNullOrWhiteSpace(sceneCacheKey);
+
+        var activeSceneState = BuildActiveScene3DTabState(
+            title: title,
+            descriptor: descriptor,
+            previewTargetNode: previewTargetNode,
+            sceneCacheKey: sceneCacheKey,
+            entireScene: entireScene,
+            loadedFilesSnapshot: loadedFilesSnapshot,
+            restoreSceneState: restoreSceneState);
+        _activeScene3DTabState = activeSceneState;
+        if (!skipWorkspaceTabUpdate)
+        {
+            OnWorkspaceTabsScene3DOpened(activeSceneState, title);
+        }
 
         int reportedRenderers = descriptor?.RendererCount ?? -1;
 
@@ -1033,6 +1070,7 @@ public partial class MainWindow
 
             if (!snapshot.CanPreview(entireScene, reportedRenderers))
             {
+                _activeScene3DTabState = null;
                 ViewModel.Scene3DPreview.EndLoading();
                 GLPreviewControl.IsVisible = false;
                 PreviewLabel.IsVisible = true;
@@ -1040,7 +1078,10 @@ public partial class MainWindow
                     ? $"Could not load renderable geometry for '{title}'. The scene reports {reportedRenderers:N0} renderer(s), {snapshot.UnassignedMeshRendererCount:N0} with no mesh assigned."
                     : $"No renderable meshes or colliders were found in '{title}'.";
                 StatusStripUpdate(detail);
-                await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", detail);
+                if (!skipWorkspaceTabUpdate)
+                {
+                    await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", detail);
+                }
                 return;
             }
 
@@ -1060,6 +1101,10 @@ public partial class MainWindow
             try
             {
                 ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
+                if (restoreSceneState != null)
+                {
+                    ViewModel.ApplyScene3DViewSettingsFromState(restoreSceneState, includeWalkMode: false);
+                }
                 useStreamingGpuUpload |= ViewModel.Scene3DPreview.IsShaderViewEnabled;
                 if (useStreamingGpuUpload)
                 {
@@ -1069,12 +1114,19 @@ public partial class MainWindow
                 {
                     GLPreviewControl.LoadFullScene3D(snapshot, ViewModel.Scene3DPreview);
                 }
+
+                if (restoreSceneState != null)
+                {
+                    ApplyRestoredScene3DCameraPoseAndWalkMode(restoreSceneState);
+                }
             }
             finally
             {
                 EndScene3DShaderViewSceneTransition();
             }
             GLPreviewControl.Focus();
+
+            SyncActiveScene3DTabStateAfterLoad(activeSceneState, title, persist: !skipWorkspaceTabUpdate);
 
             var cacheSuffix = loadedFromScene3DCache ? " [cached layout]" : string.Empty;
             var streamPart = ViewModel.Scene3DPreview.IsShaderViewEnabled

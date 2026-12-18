@@ -291,6 +291,8 @@ public partial class MainWindow
         {
             _ = EnsureContainersIndexBuiltAsync(forceRebuild: true);
         }
+
+        ScheduleRestorePersistedActiveWorkspaceTabAfterProjectLoad();
     }
 
     private void RefreshLazySceneHierarchyAsync(long expectedSessionId)
@@ -406,6 +408,8 @@ public partial class MainWindow
                 {
                     _ = EnsureContainersIndexBuiltAsync(forceRebuild: false);
                 }
+
+                ScheduleRestorePersistedActiveWorkspaceTabAfterProjectLoad();
             });
         }
 
@@ -1144,6 +1148,10 @@ public partial class MainWindow
 
         if (!ViewModel.Options.EnablePreview)
         {
+            if (!ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.IsLoading)
+            {
+                OnWorkspaceTabsSceneHierarchyNodeSelected(selectedNode);
+            }
             return;
         }
 
@@ -1372,9 +1380,9 @@ public partial class MainWindow
         await ExportAssets(new List<AssetItem> { item }, ExportMode.Convert);
     }
 
-    private void InspectSceneHierarchyNode(GameObjectNode node)
+    private void InspectSceneHierarchyNode(GameObjectNode node, bool updateWorkspaceTab = true)
     {
-        if (DeferUntilScene3DSessionResolved(() => InspectSceneHierarchyNode(node)))
+        if (DeferUntilScene3DSessionResolved(() => InspectSceneHierarchyNode(node, updateWorkspaceTab)))
         {
             return;
         }
@@ -1478,6 +1486,10 @@ public partial class MainWindow
                     PreviewSession.ActivateSurface(PreviewSurfaceKind.None, asset: null, isLoading: false);
 
                     PreviewSession.CompleteGameObjectInspectorRequest(requestId, snapshot);
+                    if (updateWorkspaceTab)
+                    {
+                        OnWorkspaceTabsSceneHierarchyNodeSelected(node);
+                    }
                     var compCount = snapshot.Components.Count;
                     StatusStripUpdate($"Inspecting GameObject: {snapshot.Name} ({compCount} {(compCount == 1 ? "component" : "components")})");
                 });

@@ -689,7 +689,8 @@ public partial class MainWindow : Window
 
         currentScanResult = null;
         SaveLoadFolder(filePaths[0]);
-        ResetForm();
+        ResetFormPreservingWorkspaceTabs();
+        PrepareWorkspaceTabsForLoadedProject();
         ViewModel.UnreadableFiles.BeginLoad(parentFolder);
         ApplyManualCoverageToUi(readableCount, encryptedCount, barriers);
         StatusStripUpdate($"{statusPrefix}...");
@@ -825,7 +826,8 @@ public partial class MainWindow : Window
         }
 
         SaveLoadFolder(folderPath);
-        ResetForm();
+        ResetFormPreservingWorkspaceTabs();
+        PrepareWorkspaceTabsForLoadedProject();
         ViewModel.UnreadableFiles.BeginLoad(folderPath);
         ApplyScanCoverageToUi(currentScanResult);
         StatusStripUpdate("Loading folder (Full / Scene Hierarchy)...");
@@ -1059,7 +1061,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        ResetForm();
+        ResetFormPreservingWorkspaceTabs();
         ViewModel.UnreadableFiles.BeginLoad(paths.Length > 0 && Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths.FirstOrDefault() ?? string.Empty));
         ApplyScanCoverageToUi(currentScanResult);
         assetsManager.Clear();
@@ -1099,6 +1101,7 @@ public partial class MainWindow : Window
             {
                 var folderPath = paths[0];
                 SaveLoadFolder(folderPath);
+                PrepareWorkspaceTabsForLoadedProject();
 
                 if (currentScanResult != null)
                 {
@@ -1228,6 +1231,7 @@ public partial class MainWindow : Window
                             EnsureAssetListItemsSource();
                             FilterAssetClasses();
                             RefreshLazySceneHierarchyAsync(sessionId);
+                            ScheduleRestorePersistedActiveWorkspaceTabAfterProjectLoad();
 
                             ViewModel.LoadingProgress = ComputeEffectiveLoadingProgress(100);
                             StatusStripUpdate($"Loaded from cache. Showing {VisibleAssetCount:N0} assets.{FormatPartialCoverageSuffix()}");
@@ -1506,6 +1510,8 @@ public partial class MainWindow : Window
                 SaveLoadFolder(targetFolder);
                 await Task.Run(() => ImportHelper.MergeSplitAssets(targetFolder, false));
             }
+
+            PrepareWorkspaceTabsForLoadedProject();
 
             var list = paths
                 .SelectMany(path => Directory.Exists(path)
@@ -2058,6 +2064,7 @@ public partial class MainWindow : Window
 
             if (IsStructureAborted()) return;
             RefreshLazySceneHierarchyAsync(structureSessionId);
+            ScheduleRestorePersistedActiveWorkspaceTabAfterProjectLoad();
             var lazyLog = $"Finished loading {assetsManager.assetsFileList.Count} files with {ExportableAssetCount:N0} exportable assets";
             var lazyObjCount = assetsManager.ProjectIndex.Count;
             if (lazyObjCount > 0)
@@ -2270,7 +2277,8 @@ public partial class MainWindow : Window
             assetClassItems = result.AssetClassItems;
 
             BuildFilterTypeMenu();
-            _ = FilterAssetListAsync(CancellationToken.None);
+            await FilterAssetListAsync(CancellationToken.None);
+            if (IsStructureAborted()) return;
             FilterAssetClasses();
             ApplyEagerSceneHierarchy(sceneTreeNodes);
         }
@@ -2533,6 +2541,7 @@ public partial class MainWindow : Window
 
     private async Task StopActiveBackgroundWorkForNavigationAsync()
     {
+        SnapshotAndSaveWorkspaceTabsIfReady();
         TeardownActiveProjectSession();
         CancelLazySceneHierarchyOperations();
         CancelProgressiveScan();
@@ -2609,6 +2618,7 @@ public partial class MainWindow : Window
         treeSearchSession.Invalidate();
         appliedTreeSearchMatches = null;
         FlushAvatarPreviewSettingsSave();
+        TeardownWorkspaceTabs();
         ClearPreview();
         StopScene3DShaderView(synchronousDispose: true);
         ReleaseGlPreviewResources();
@@ -2670,7 +2680,6 @@ public partial class MainWindow : Window
             avatarPreviewSettingsSaveTimer = null;
         }
 
-        TeardownWorkspaceTabs();
         TeardownWorkspaceUx();
         UnwireViewModelOptions();
         ViewModel.CommandHandlers.Clear();

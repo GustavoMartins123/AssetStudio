@@ -42,6 +42,7 @@ public sealed class WorkspaceTabSwitchEventArgs : EventArgs
 public sealed class WorkspaceTabItemViewModel : ViewModelBase
 {
     private readonly WorkspaceTabsViewModel _owner;
+    private WorkspaceTabContentKind _contentKind;
     private string _title;
     private string _subtitle;
     private string _assetUniqueId;
@@ -49,6 +50,11 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
     private string _assetType;
     private int _assetTypeId;
     private string _serializedFileName;
+    private WorkspaceTabScene3DState? _scene3DState;
+    private string _hierarchyNodeName;
+    private long _hierarchyNodePathId;
+    private string _hierarchySceneFileName;
+    private string _hierarchyViewMode;
     private WorkspaceRightTab _activeRightTab;
     private WorkspaceLeftTab _activeLeftTab;
     private string _searchQuery;
@@ -73,6 +79,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
 
         var normalized = context.Normalize();
         TabId = normalized.TabId;
+        _contentKind = normalized.ContentKind;
         _title = normalized.Title;
         _subtitle = normalized.Subtitle;
         _assetUniqueId = normalized.AssetUniqueId;
@@ -80,6 +87,11 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         _assetType = normalized.AssetType;
         _assetTypeId = normalized.AssetTypeId;
         _serializedFileName = normalized.SerializedFileName;
+        _scene3DState = normalized.Scene3DState?.Clone();
+        _hierarchyNodeName = normalized.HierarchyNodeName;
+        _hierarchyNodePathId = normalized.HierarchyNodePathId;
+        _hierarchySceneFileName = normalized.HierarchySceneFileName;
+        _hierarchyViewMode = normalized.HierarchyViewMode;
         _activeRightTab = normalized.ActiveRightTab;
         _activeLeftTab = normalized.ActiveLeftTab;
         _searchQuery = normalized.SearchQuery;
@@ -125,10 +137,133 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         }
     }
 
-    public string DisplayTitle =>
-        !string.IsNullOrWhiteSpace(_title)
-            ? _title
-            : _owner.GetLocalizedString("WorkspaceTabs.NewTab");
+    public WorkspaceTabContentKind ContentKind
+    {
+        get => _contentKind;
+        set
+        {
+            var normalized = Enum.IsDefined(value) ? value : WorkspaceTabContentKind.Empty;
+            var previousKey = GetLookupAssetKey();
+            if (SetProperty(ref _contentKind, normalized))
+            {
+                OnPropertyChanged(nameof(HasAsset));
+                OnPropertyChanged(nameof(HasScene3D));
+                OnPropertyChanged(nameof(HasSceneHierarchyNode));
+                OnPropertyChanged(nameof(HasContent));
+                OnPropertyChanged(nameof(DisplayTitle));
+                OnPropertyChanged(nameof(TooltipText));
+                OnPropertyChanged(nameof(AutomationName));
+                OnPropertyChanged(nameof(CloseButtonAutomationName));
+                _owner.NotifyTabAssetKeyChanged(this, previousKey, GetLookupAssetKey());
+            }
+        }
+    }
+
+    public WorkspaceTabScene3DState? Scene3DState
+    {
+        get => _scene3DState;
+        set
+        {
+            var normalized = value?.Normalize();
+            if (normalized != null && !normalized.HasIdentity)
+            {
+                normalized = null;
+            }
+
+            if (SetProperty(ref _scene3DState, normalized))
+            {
+                OnPropertyChanged(nameof(HasScene3D));
+                OnPropertyChanged(nameof(HasContent));
+                OnPropertyChanged(nameof(DisplayTitle));
+                OnPropertyChanged(nameof(TooltipText));
+                OnPropertyChanged(nameof(AutomationName));
+                OnPropertyChanged(nameof(CloseButtonAutomationName));
+            }
+        }
+    }
+
+    public string HierarchyNodeName
+    {
+        get => _hierarchyNodeName;
+        set
+        {
+            var clean = (value ?? string.Empty).Trim();
+            if (SetProperty(ref _hierarchyNodeName, clean))
+            {
+                OnPropertyChanged(nameof(HasSceneHierarchyNode));
+                OnPropertyChanged(nameof(HasContent));
+                OnPropertyChanged(nameof(DisplayTitle));
+                OnPropertyChanged(nameof(TooltipText));
+            }
+        }
+    }
+
+    public long HierarchyNodePathId
+    {
+        get => _hierarchyNodePathId;
+        set
+        {
+            if (SetProperty(ref _hierarchyNodePathId, value))
+            {
+                OnPropertyChanged(nameof(HasSceneHierarchyNode));
+                OnPropertyChanged(nameof(HasContent));
+                OnPropertyChanged(nameof(TooltipText));
+            }
+        }
+    }
+
+    public string HierarchySceneFileName
+    {
+        get => _hierarchySceneFileName;
+        set
+        {
+            var clean = (value ?? string.Empty).Trim();
+            if (SetProperty(ref _hierarchySceneFileName, clean))
+            {
+                OnPropertyChanged(nameof(HasSceneHierarchyNode));
+                OnPropertyChanged(nameof(HasContent));
+                OnPropertyChanged(nameof(TooltipText));
+            }
+        }
+    }
+
+    public string HierarchyViewMode
+    {
+        get => _hierarchyViewMode;
+        set => SetProperty(ref _hierarchyViewMode, (value ?? string.Empty).Trim());
+    }
+
+    public string DisplayTitle
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(_title))
+            {
+                return _title;
+            }
+
+            if (_contentKind == WorkspaceTabContentKind.Scene3D && _scene3DState != null)
+            {
+                if (!string.IsNullOrWhiteSpace(_scene3DState.SceneTitle))
+                {
+                    return _scene3DState.SceneTitle;
+                }
+
+                if (!string.IsNullOrWhiteSpace(_scene3DState.TargetNodeName))
+                {
+                    return _scene3DState.TargetNodeName;
+                }
+            }
+
+            if (_contentKind == WorkspaceTabContentKind.SceneHierarchyNode
+                && !string.IsNullOrWhiteSpace(_hierarchyNodeName))
+            {
+                return _hierarchyNodeName;
+            }
+
+            return _owner.GetLocalizedString("WorkspaceTabs.NewTab");
+        }
+    }
 
     public string Subtitle
     {
@@ -156,6 +291,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
             if (SetProperty(ref _assetUniqueId, clean))
             {
                 OnPropertyChanged(nameof(HasAsset));
+                OnPropertyChanged(nameof(HasContent));
                 OnPropertyChanged(nameof(TooltipText));
                 _owner.NotifyTabAssetKeyChanged(this, previousKey, GetLookupAssetKey());
             }
@@ -171,6 +307,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
             if (SetProperty(ref _pathId, value))
             {
                 OnPropertyChanged(nameof(HasAsset));
+                OnPropertyChanged(nameof(HasContent));
                 OnPropertyChanged(nameof(TooltipText));
                 _owner.NotifyTabAssetKeyChanged(this, previousKey, GetLookupAssetKey());
             }
@@ -211,7 +348,20 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         }
     }
 
-    public bool HasAsset => !string.IsNullOrWhiteSpace(_assetUniqueId) || _pathId != 0;
+    public bool HasAsset =>
+        (_contentKind == WorkspaceTabContentKind.Asset || _contentKind == WorkspaceTabContentKind.Empty)
+        && (!string.IsNullOrWhiteSpace(_assetUniqueId) || _pathId != 0);
+
+    public bool HasScene3D =>
+        _contentKind == WorkspaceTabContentKind.Scene3D && _scene3DState is { HasIdentity: true };
+
+    public bool HasSceneHierarchyNode =>
+        _contentKind == WorkspaceTabContentKind.SceneHierarchyNode
+        && (!string.IsNullOrWhiteSpace(_hierarchyNodeName)
+            || _hierarchyNodePathId != 0
+            || !string.IsNullOrWhiteSpace(_hierarchySceneFileName));
+
+    public bool HasContent => HasAsset || HasScene3D || HasSceneHierarchyNode;
 
     public WorkspaceRightTab ActiveRightTab
     {
@@ -307,7 +457,48 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         {
             var sb = new StringBuilder(64);
             sb.Append(DisplayTitle);
-            if (!string.IsNullOrWhiteSpace(_subtitle))
+            if (_contentKind == WorkspaceTabContentKind.Scene3D && _scene3DState != null)
+            {
+                if (!string.IsNullOrWhiteSpace(_subtitle))
+                {
+                    sb.Append('\n').Append(_subtitle);
+                }
+                else
+                {
+                    sb.Append("\nScene 3D");
+                }
+
+                if (!string.IsNullOrWhiteSpace(_scene3DState.SceneSerializedFileName))
+                {
+                    sb.Append(" • ").Append(_scene3DState.SceneSerializedFileName);
+                }
+
+                if (!_scene3DState.EntireScene && _scene3DState.TargetNodePathId != 0)
+                {
+                    sb.Append("\nPathID: ").Append(_scene3DState.TargetNodePathId.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            else if (_contentKind == WorkspaceTabContentKind.SceneHierarchyNode)
+            {
+                if (!string.IsNullOrWhiteSpace(_subtitle))
+                {
+                    sb.Append('\n').Append(_subtitle);
+                }
+                else if (!string.IsNullOrWhiteSpace(_hierarchySceneFileName))
+                {
+                    sb.Append("\nScene Hierarchy • ").Append(_hierarchySceneFileName);
+                }
+                else
+                {
+                    sb.Append("\nScene Hierarchy");
+                }
+
+                if (_hierarchyNodePathId != 0)
+                {
+                    sb.Append("\nPathID: ").Append(_hierarchyNodePathId.ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(_subtitle))
             {
                 sb.Append('\n').Append(_subtitle);
             }
@@ -329,7 +520,9 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
                 }
             }
 
-            if (_pathId != 0)
+            if (_contentKind != WorkspaceTabContentKind.Scene3D
+                && _contentKind != WorkspaceTabContentKind.SceneHierarchyNode
+                && _pathId != 0)
             {
                 sb.Append("\nPathID: ").Append(_pathId.ToString(CultureInfo.InvariantCulture));
             }
@@ -536,6 +729,188 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
             subtitle ?? BuildSubtitle(assetType, serializedFileName));
     }
 
+    public void ApplyScene3DContext(WorkspaceTabScene3DState sceneState, string title, string subtitle = "Scene 3D")
+    {
+        ArgumentNullException.ThrowIfNull(sceneState);
+
+        var previousKey = GetLookupAssetKey();
+        var normalized = sceneState.Normalize();
+        var hasIdentity = normalized.HasIdentity;
+        var cleanTitle = !string.IsNullOrWhiteSpace(title) ? title.Trim() : normalized.SceneTitle;
+        var cleanSub = !string.IsNullOrWhiteSpace(subtitle)
+            ? subtitle.Trim()
+            : (normalized.EntireScene ? "Scene 3D" : "Subtree 3D");
+
+        if (hasIdentity && string.IsNullOrWhiteSpace(normalized.SceneTitle) && !string.IsNullOrWhiteSpace(cleanTitle))
+        {
+            normalized.SceneTitle = cleanTitle;
+        }
+
+        var kindChanged = SetProperty(
+            ref _contentKind,
+            hasIdentity ? WorkspaceTabContentKind.Scene3D : WorkspaceTabContentKind.Empty,
+            nameof(ContentKind));
+        var sceneChanged = SetProperty(ref _scene3DState, hasIdentity ? normalized : null, nameof(Scene3DState));
+        var titleChanged = SetProperty(ref _title, cleanTitle, nameof(Title));
+        var subChanged = SetProperty(ref _subtitle, hasIdentity ? cleanSub : string.Empty, nameof(Subtitle));
+
+        var uidChanged = SetProperty(ref _assetUniqueId, string.Empty, nameof(AssetUniqueId));
+        var pathChanged = SetProperty(ref _pathId, 0L, nameof(PathId));
+        var typeChanged = SetProperty(ref _assetType, string.Empty, nameof(AssetType));
+        SetProperty(ref _assetTypeId, 0, nameof(AssetTypeId));
+        var fileChanged = SetProperty(ref _serializedFileName, string.Empty, nameof(SerializedFileName));
+
+        var hNameChanged = SetProperty(ref _hierarchyNodeName, string.Empty, nameof(HierarchyNodeName));
+        var hPathChanged = SetProperty(ref _hierarchyNodePathId, 0L, nameof(HierarchyNodePathId));
+        var hFileChanged = SetProperty(ref _hierarchySceneFileName, string.Empty, nameof(HierarchySceneFileName));
+        SetProperty(ref _hierarchyViewMode, string.Empty, nameof(HierarchyViewMode));
+
+        var rightChanged = SetProperty(ref _activeRightTab, WorkspaceRightTab.Preview, nameof(ActiveRightTab));
+
+        if (titleChanged || kindChanged || sceneChanged)
+        {
+            OnPropertyChanged(nameof(DisplayTitle));
+            OnPropertyChanged(nameof(AutomationName));
+            OnPropertyChanged(nameof(CloseButtonAutomationName));
+        }
+
+        if (subChanged)
+        {
+            OnPropertyChanged(nameof(HasSubtitle));
+        }
+
+        if (kindChanged || sceneChanged || uidChanged || pathChanged || hNameChanged || hPathChanged || hFileChanged)
+        {
+            OnPropertyChanged(nameof(HasAsset));
+            OnPropertyChanged(nameof(HasScene3D));
+            OnPropertyChanged(nameof(HasSceneHierarchyNode));
+            OnPropertyChanged(nameof(HasContent));
+        }
+
+        if (kindChanged || sceneChanged || titleChanged || subChanged || uidChanged || pathChanged || typeChanged || fileChanged || hNameChanged || hPathChanged || hFileChanged || rightChanged)
+        {
+            OnPropertyChanged(nameof(TooltipText));
+            _owner.NotifyTabAssetKeyChanged(this, previousKey, GetLookupAssetKey());
+        }
+    }
+
+    public void ApplySceneHierarchyNodeContext(
+        string nodeName,
+        long pathId,
+        string serializedFileName,
+        string sceneName,
+        string? hierarchyViewMode = null)
+    {
+        var previousKey = GetLookupAssetKey();
+        var cleanNodeName = (nodeName ?? string.Empty).Trim();
+        var cleanFile = (serializedFileName ?? string.Empty).Trim();
+        var cleanSceneName = (sceneName ?? string.Empty).Trim();
+        var cleanViewMode = (hierarchyViewMode ?? string.Empty).Trim();
+        var hasIdentity = !string.IsNullOrWhiteSpace(cleanNodeName)
+            || pathId != 0
+            || !string.IsNullOrWhiteSpace(cleanFile);
+
+        var cleanTitle = !string.IsNullOrWhiteSpace(cleanNodeName) ? cleanNodeName : cleanSceneName;
+        var cleanSub = !string.IsNullOrWhiteSpace(cleanSceneName)
+            && !string.Equals(cleanSceneName, cleanTitle, StringComparison.OrdinalIgnoreCase)
+            ? $"Scene Hierarchy • {cleanSceneName}"
+            : (!string.IsNullOrWhiteSpace(cleanFile) ? $"Scene Hierarchy • {cleanFile}" : "Scene Hierarchy");
+
+        var kindChanged = SetProperty(
+            ref _contentKind,
+            hasIdentity ? WorkspaceTabContentKind.SceneHierarchyNode : WorkspaceTabContentKind.Empty,
+            nameof(ContentKind));
+        var sceneChanged = SetProperty(ref _scene3DState, null, nameof(Scene3DState));
+        var titleChanged = SetProperty(ref _title, cleanTitle, nameof(Title));
+        var subChanged = SetProperty(ref _subtitle, hasIdentity ? cleanSub : string.Empty, nameof(Subtitle));
+
+        var uidChanged = SetProperty(ref _assetUniqueId, string.Empty, nameof(AssetUniqueId));
+        var pathChanged = SetProperty(ref _pathId, 0L, nameof(PathId));
+        var typeChanged = SetProperty(ref _assetType, string.Empty, nameof(AssetType));
+        SetProperty(ref _assetTypeId, 0, nameof(AssetTypeId));
+        var fileChanged = SetProperty(ref _serializedFileName, string.Empty, nameof(SerializedFileName));
+
+        var hNameChanged = SetProperty(ref _hierarchyNodeName, cleanNodeName, nameof(HierarchyNodeName));
+        var hPathChanged = SetProperty(ref _hierarchyNodePathId, pathId, nameof(HierarchyNodePathId));
+        var hFileChanged = SetProperty(ref _hierarchySceneFileName, cleanFile, nameof(HierarchySceneFileName));
+        SetProperty(ref _hierarchyViewMode, cleanViewMode, nameof(HierarchyViewMode));
+
+        SetProperty(ref _activeLeftTab, WorkspaceLeftTab.SceneHierarchy, nameof(ActiveLeftTab));
+
+        if (titleChanged || kindChanged || hNameChanged)
+        {
+            OnPropertyChanged(nameof(DisplayTitle));
+            OnPropertyChanged(nameof(AutomationName));
+            OnPropertyChanged(nameof(CloseButtonAutomationName));
+        }
+
+        if (subChanged)
+        {
+            OnPropertyChanged(nameof(HasSubtitle));
+        }
+
+        if (kindChanged || sceneChanged || uidChanged || pathChanged || hNameChanged || hPathChanged || hFileChanged)
+        {
+            OnPropertyChanged(nameof(HasAsset));
+            OnPropertyChanged(nameof(HasScene3D));
+            OnPropertyChanged(nameof(HasSceneHierarchyNode));
+            OnPropertyChanged(nameof(HasContent));
+        }
+
+        if (kindChanged || sceneChanged || titleChanged || subChanged || uidChanged || pathChanged || typeChanged || fileChanged || hNameChanged || hPathChanged || hFileChanged)
+        {
+            OnPropertyChanged(nameof(TooltipText));
+            _owner.NotifyTabAssetKeyChanged(this, previousKey, GetLookupAssetKey());
+        }
+    }
+
+    public void ClearContent()
+    {
+        var previousKey = GetLookupAssetKey();
+
+        var kindChanged = SetProperty(ref _contentKind, WorkspaceTabContentKind.Empty, nameof(ContentKind));
+        var sceneChanged = SetProperty(ref _scene3DState, null, nameof(Scene3DState));
+        var titleChanged = SetProperty(ref _title, string.Empty, nameof(Title));
+        var subChanged = SetProperty(ref _subtitle, string.Empty, nameof(Subtitle));
+
+        var uidChanged = SetProperty(ref _assetUniqueId, string.Empty, nameof(AssetUniqueId));
+        var pathChanged = SetProperty(ref _pathId, 0L, nameof(PathId));
+        var typeChanged = SetProperty(ref _assetType, string.Empty, nameof(AssetType));
+        SetProperty(ref _assetTypeId, 0, nameof(AssetTypeId));
+        var fileChanged = SetProperty(ref _serializedFileName, string.Empty, nameof(SerializedFileName));
+
+        var hNameChanged = SetProperty(ref _hierarchyNodeName, string.Empty, nameof(HierarchyNodeName));
+        var hPathChanged = SetProperty(ref _hierarchyNodePathId, 0L, nameof(HierarchyNodePathId));
+        var hFileChanged = SetProperty(ref _hierarchySceneFileName, string.Empty, nameof(HierarchySceneFileName));
+        SetProperty(ref _hierarchyViewMode, string.Empty, nameof(HierarchyViewMode));
+
+        if (titleChanged || kindChanged || sceneChanged || hNameChanged)
+        {
+            OnPropertyChanged(nameof(DisplayTitle));
+            OnPropertyChanged(nameof(AutomationName));
+            OnPropertyChanged(nameof(CloseButtonAutomationName));
+        }
+
+        if (subChanged)
+        {
+            OnPropertyChanged(nameof(HasSubtitle));
+        }
+
+        if (kindChanged || sceneChanged || uidChanged || pathChanged || hNameChanged || hPathChanged || hFileChanged)
+        {
+            OnPropertyChanged(nameof(HasAsset));
+            OnPropertyChanged(nameof(HasScene3D));
+            OnPropertyChanged(nameof(HasSceneHierarchyNode));
+            OnPropertyChanged(nameof(HasContent));
+        }
+
+        if (kindChanged || sceneChanged || titleChanged || subChanged || uidChanged || pathChanged || typeChanged || fileChanged || hNameChanged || hPathChanged || hFileChanged)
+        {
+            OnPropertyChanged(nameof(TooltipText));
+            _owner.NotifyTabAssetKeyChanged(this, previousKey, GetLookupAssetKey());
+        }
+    }
+
     public WorkspaceTabContext ToContext()
     {
         var back = new List<WorkspaceTabHistoryEntry>(_backHistory?.Count ?? 0);
@@ -559,6 +934,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         return new WorkspaceTabContext
         {
             TabId = TabId,
+            ContentKind = _contentKind,
             Title = _title,
             Subtitle = _subtitle,
             AssetUniqueId = _assetUniqueId,
@@ -566,6 +942,11 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
             AssetType = _assetType,
             AssetTypeId = _assetTypeId,
             SerializedFileName = _serializedFileName,
+            Scene3DState = _scene3DState?.Clone(),
+            HierarchyNodeName = _hierarchyNodeName,
+            HierarchyNodePathId = _hierarchyNodePathId,
+            HierarchySceneFileName = _hierarchySceneFileName,
+            HierarchyViewMode = _hierarchyViewMode,
             ActiveRightTab = _activeRightTab,
             ActiveLeftTab = _activeLeftTab,
             SearchQuery = _searchQuery,
@@ -580,6 +961,12 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
 
     internal string GetLookupAssetKey()
     {
+        if (_contentKind == WorkspaceTabContentKind.Scene3D
+            || _contentKind == WorkspaceTabContentKind.SceneHierarchyNode)
+        {
+            return string.Empty;
+        }
+
         if (!string.IsNullOrWhiteSpace(_assetUniqueId))
         {
             return _assetUniqueId;
@@ -591,6 +978,35 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         }
 
         return string.Empty;
+    }
+
+    internal bool MatchesScene3DTarget(WorkspaceTabScene3DState? other)
+    {
+        if (!HasScene3D || _scene3DState == null || other == null || !other.HasIdentity)
+        {
+            return false;
+        }
+
+        if (_scene3DState.EntireScene != other.EntireScene
+            || _scene3DState.TargetNodePathId != other.TargetNodePathId)
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrWhiteSpace(_scene3DState.SceneCacheKey)
+            && !string.IsNullOrWhiteSpace(other.SceneCacheKey))
+        {
+            return string.Equals(_scene3DState.SceneCacheKey, other.SceneCacheKey, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (!string.IsNullOrWhiteSpace(_scene3DState.SceneSerializedFileName)
+            && !string.IsNullOrWhiteSpace(other.SceneSerializedFileName))
+        {
+            return string.Equals(_scene3DState.SceneSerializedFileName, other.SceneSerializedFileName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return !string.IsNullOrWhiteSpace(_scene3DState.SceneTitle)
+            && string.Equals(_scene3DState.SceneTitle, other.SceneTitle, StringComparison.OrdinalIgnoreCase);
     }
 
     internal void NotifyCanCloseChanged()
@@ -633,6 +1049,12 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
 
     internal static string ComputeAssetLookupKey(WorkspaceTabContext context)
     {
+        if (context.ContentKind == WorkspaceTabContentKind.Scene3D
+            || context.ContentKind == WorkspaceTabContentKind.SceneHierarchyNode)
+        {
+            return string.Empty;
+        }
+
         if (!string.IsNullOrWhiteSpace(context.AssetUniqueId))
         {
             return context.AssetUniqueId.Trim();
@@ -662,6 +1084,17 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         var cleanType = (assetType ?? string.Empty).Trim();
         var cleanFile = (serializedFileName ?? string.Empty).Trim();
         var cleanSub = (subtitle ?? string.Empty).Trim();
+        var hasAsset = !string.IsNullOrWhiteSpace(cleanUid) || pathId != 0;
+
+        var kindChanged = SetProperty(
+            ref _contentKind,
+            hasAsset ? WorkspaceTabContentKind.Asset : WorkspaceTabContentKind.Empty,
+            nameof(ContentKind));
+        var sceneChanged = SetProperty(ref _scene3DState, null, nameof(Scene3DState));
+        var hNameChanged = SetProperty(ref _hierarchyNodeName, string.Empty, nameof(HierarchyNodeName));
+        var hPathChanged = SetProperty(ref _hierarchyNodePathId, 0L, nameof(HierarchyNodePathId));
+        var hFileChanged = SetProperty(ref _hierarchySceneFileName, string.Empty, nameof(HierarchySceneFileName));
+        SetProperty(ref _hierarchyViewMode, string.Empty, nameof(HierarchyViewMode));
 
         var titleChanged = SetProperty(ref _title, cleanTitle, nameof(Title));
         var subChanged = SetProperty(ref _subtitle, cleanSub, nameof(Subtitle));
@@ -671,7 +1104,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         SetProperty(ref _assetTypeId, assetTypeId, nameof(AssetTypeId));
         var fileChanged = SetProperty(ref _serializedFileName, cleanFile, nameof(SerializedFileName));
 
-        if (titleChanged)
+        if (titleChanged || kindChanged || sceneChanged || hNameChanged)
         {
             OnPropertyChanged(nameof(DisplayTitle));
             OnPropertyChanged(nameof(AutomationName));
@@ -683,12 +1116,15 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
             OnPropertyChanged(nameof(HasSubtitle));
         }
 
-        if (uidChanged || pathChanged)
+        if (kindChanged || sceneChanged || uidChanged || pathChanged || hNameChanged || hPathChanged || hFileChanged)
         {
             OnPropertyChanged(nameof(HasAsset));
+            OnPropertyChanged(nameof(HasScene3D));
+            OnPropertyChanged(nameof(HasSceneHierarchyNode));
+            OnPropertyChanged(nameof(HasContent));
         }
 
-        if (titleChanged || subChanged || uidChanged || pathChanged || typeChanged || fileChanged)
+        if (kindChanged || sceneChanged || titleChanged || subChanged || uidChanged || pathChanged || typeChanged || fileChanged || hNameChanged || hPathChanged || hFileChanged)
         {
             OnPropertyChanged(nameof(TooltipText));
             _owner.NotifyTabAssetKeyChanged(this, previousKey, GetLookupAssetKey());
@@ -737,6 +1173,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     private int _pinnedCount;
     private int _persistenceSuspendDepth;
     private bool _hasPendingPersist;
+    private bool _hadPersistedTabsForActiveProject;
     private bool _disposed;
 
     public WorkspaceTabsViewModel(
@@ -845,6 +1282,8 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
 
     public bool IsTabStripVisible => _tabs.Count > 1 || (_tabs.Count == 1 && _tabs[0].IsPinned);
 
+    public bool ShouldPersistState => _tabs.Count > 1 || _pinnedCount > 0 || (_activeTab?.HasContent == true);
+
     public bool CanCloseActiveTab => !_disposed && _activeTab != null && CanCloseTab(_activeTab);
 
     public bool CanCycleTabs => !_disposed && _tabs.Count > 1;
@@ -876,24 +1315,40 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         ArgumentNullException.ThrowIfNull(context);
         ThrowIfDisposed();
 
-        var assetKey = WorkspaceTabItemViewModel.ComputeAssetLookupKey(context);
-        if (!string.IsNullOrEmpty(assetKey) && _tabsByAssetKey.TryGetValue(assetKey, out var existing))
+        var normalized = context.Normalize();
+        if (normalized.ContentKind == WorkspaceTabContentKind.Scene3D && normalized.Scene3DState is { HasIdentity: true } sceneState)
         {
-            if (!string.IsNullOrWhiteSpace(context.Title) && string.IsNullOrWhiteSpace(existing.Title))
+            for (var i = 0; i < _tabs.Count; i++)
             {
-                existing.Title = context.Title;
+                if (_tabs[i].MatchesScene3DTarget(sceneState))
+                {
+                    var existingSceneTab = _tabs[i];
+                    ActivateTabCore(existingSceneTab, WorkspaceTabSwitchReason.Activated, persist: true, raiseEvent: true, knownTargetIndex: i);
+                    return existingSceneTab;
+                }
             }
 
-            if (Enum.IsDefined(context.ActiveRightTab) && context.ActiveRightTab != existing.ActiveRightTab)
+            return OpenNewTab(normalized);
+        }
+
+        var assetKey = WorkspaceTabItemViewModel.ComputeAssetLookupKey(normalized);
+        if (!string.IsNullOrEmpty(assetKey) && _tabsByAssetKey.TryGetValue(assetKey, out var existing))
+        {
+            if (!string.IsNullOrWhiteSpace(normalized.Title) && string.IsNullOrWhiteSpace(existing.Title))
             {
-                existing.ActiveRightTab = context.ActiveRightTab;
+                existing.Title = normalized.Title;
+            }
+
+            if (Enum.IsDefined(normalized.ActiveRightTab) && normalized.ActiveRightTab != existing.ActiveRightTab)
+            {
+                existing.ActiveRightTab = normalized.ActiveRightTab;
             }
 
             ActivateTabCore(existing, WorkspaceTabSwitchReason.Activated, persist: true, raiseEvent: true);
             return existing;
         }
 
-        return OpenNewTab(context);
+        return OpenNewTab(normalized);
     }
 
     public WorkspaceTabItemViewModel OpenNewTab(WorkspaceTabContext? initialContext = null)
@@ -1370,6 +1825,71 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         return reopened;
     }
 
+    public bool ApplyScene3DContext(
+        WorkspaceTabScene3DState sceneState,
+        string title,
+        string subtitle = "Scene 3D",
+        bool persist = true)
+    {
+        ArgumentNullException.ThrowIfNull(sceneState);
+        ThrowIfDisposed();
+        if (_activeTab == null)
+        {
+            return false;
+        }
+
+        _activeTab.ApplyScene3DContext(sceneState, title, subtitle);
+        if (persist)
+        {
+            PersistIfAllowed();
+        }
+
+        TabsStateChanged?.Invoke();
+        return true;
+    }
+
+    public bool ApplySceneHierarchyNodeContext(
+        string nodeName,
+        long pathId,
+        string serializedFileName,
+        string sceneName,
+        string? hierarchyViewMode = null,
+        bool persist = true)
+    {
+        ThrowIfDisposed();
+        if (_activeTab == null)
+        {
+            return false;
+        }
+
+        _activeTab.ApplySceneHierarchyNodeContext(nodeName, pathId, serializedFileName, sceneName, hierarchyViewMode);
+        if (persist)
+        {
+            PersistIfAllowed();
+        }
+
+        TabsStateChanged?.Invoke();
+        return true;
+    }
+
+    public bool ClearContent(bool persist = true)
+    {
+        ThrowIfDisposed();
+        if (_activeTab == null)
+        {
+            return false;
+        }
+
+        _activeTab.ClearContent();
+        if (persist)
+        {
+            PersistIfAllowed();
+        }
+
+        TabsStateChanged?.Invoke();
+        return true;
+    }
+
     public bool RecordNavigationOnActiveTab(WorkspaceTabHistoryEntry entry)
     {
         ThrowIfDisposed();
@@ -1440,6 +1960,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             var persisted = _store.GetProjectWorkspaceTabsState(normalizedKey);
             if (persisted.Tabs.Count > 0)
             {
+                _hadPersistedTabsForActiveProject = true;
                 RestoreFromContextsInternal(
                     persisted.Tabs,
                     persisted.ActiveTabId,
@@ -1450,6 +1971,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             }
         }
 
+        _hadPersistedTabsForActiveProject = false;
         ResetToSingleDefaultTabInternal(
             WorkspaceTabSwitchReason.Loaded,
             persist: false,
@@ -1512,7 +2034,14 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             return;
         }
 
+        if (!ShouldPersistState && !_hadPersistedTabsForActiveProject)
+        {
+            _hasPendingPersist = false;
+            return;
+        }
+
         _store.SaveProjectWorkspaceTabsState(_activeProjectKey, ExportTabContexts(), ActiveTabId);
+        _hadPersistedTabsForActiveProject = ShouldPersistState;
         _hasPendingPersist = false;
     }
 

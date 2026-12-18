@@ -1176,7 +1176,7 @@ public sealed class WorkspaceProductivityStore
 
     private sealed class WorkspaceProductivityDocument
     {
-        public int SchemaVersion { get; set; } = 3;
+        public int SchemaVersion { get; set; } = 4;
         public List<AssetBookmarkEntry> Bookmarks { get; set; } = new();
         public List<RecentAssetEntry> RecentAssets { get; set; } = new();
         public List<SavedFilterQueryEntry> SavedFilterQueries { get; set; } = new();

@@ -217,6 +217,7 @@ public partial class MainWindow : Window
             _scene3DAnimWasPlayingBeforeTabSwitch = false;
         }
         _scene3DAnimationTimer?.Stop();
+        _scene3DShaderTimer?.Stop();
     }
 
     private void SuspendPreviewForHiddenTab()
@@ -288,6 +289,15 @@ public partial class MainWindow : Window
                     {
                         GLPreviewControl.IsVisible = true;
                         GLPreviewControl.ResumeAfterHiddenTab();
+                    }
+                    if (_scene3DShaderWorker != null)
+                    {
+                        _scene3DShaderTimer ??= CreateScene3DShaderTimer();
+                        if (!_scene3DShaderTimer.IsEnabled)
+                        {
+                            _scene3DShaderTimer.Start();
+                        }
+                        TickScene3DShaderView();
                     }
                     if (_scene3DAnimWasPlayingBeforeTabSwitch && _scene3DAnimationPlayback != null)
                     {
