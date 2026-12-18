@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
@@ -28,6 +29,7 @@ public partial class MainWindow
             GLPreviewControl.Scene3DObjectPicked += OnScene3DObjectPicked;
             GLPreviewControl.Scene3DResolveTerrainData = ResolveScene3DTerrainDataLazy;
             GLPreviewControl.Scene3DResolveMeshForDebug = ResolveScene3DMeshLazy;
+            GLPreviewControl.Scene3DBeginLazyResolveScope = BeginScene3DLazyResolveScope;
         }
 
         ViewModel.Scene3DPreview.FocusInHierarchyRequested += OnScene3DFocusInHierarchyRequested;
@@ -54,6 +56,7 @@ public partial class MainWindow
         if (GLPreviewControl != null)
         {
             GLPreviewControl.Scene3DObjectPicked -= OnScene3DObjectPicked;
+            GLPreviewControl.Scene3DBeginLazyResolveScope = null;
         }
 
         ViewModel.Scene3DPreview.FocusInHierarchyRequested -= OnScene3DFocusInHierarchyRequested;
@@ -69,6 +72,227 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.BrowseCustomWalkAvatarRequested -= OnScene3DBrowseCustomWalkAvatarRequested;
     }
 
+    private sealed class Scene3DScopedLazyResolveSession : IDisposable
+    {
+        private readonly MainWindow _owner;
+        private readonly CancellationToken _cancellationToken;
+        private readonly object _sessionLock = new();
+        private Scene3DShaderAssetSession? _ephemeralSession;
+        private IDisposable? _terrainCacheScope;
+        private int _disposed;
+
+        public Scene3DScopedLazyResolveSession(MainWindow owner, CancellationToken cancellationToken)
+        {
+            _owner = owner;
+            _cancellationToken = cancellationToken;
+        }
+
+        public Mesh? ResolveMesh(Scene3DUniqueMesh unique)
+        {
+            if (unique == null || Volatile.Read(ref _disposed) != 0 || _cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            if (unique.SourceMesh != null)
+            {
+                return unique.SourceMesh;
+            }
+
+            if (unique.TerrainPatch != null || string.IsNullOrWhiteSpace(unique.MeshSourceFileName) || unique.MeshPathId == 0)
+            {
+                return null;
+            }
+
+            var activeSession = _owner._scene3DShaderAssetSession;
+            if (activeSession != null && !activeSession.IsDisposed)
+            {
+                var resolved = activeSession.TryReadMeshEphemeral(unique, _cancellationToken);
+                if (resolved != null)
+                {
+                    return resolved;
+                }
+            }
+
+            var inMemory = _owner.ResolveScene3DMeshFromLoadedFilesThreadSafe(unique);
+            if (inMemory != null)
+            {
+                return inMemory;
+            }
+
+            if (_cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+            {
+                return null;
+            }
+
+            if ((activeSession == null || activeSession.IsDisposed) && _owner.assetsManager.LazyLoading)
+            {
+                var scoped = GetOrCreateEphemeralSession(withTerrainCache: false);
+                if (scoped != null)
+                {
+                    return scoped.TryReadMeshEphemeral(unique, _cancellationToken);
+                }
+            }
+
+            return null;
+        }
+
+        public TerrainData? ResolveTerrainData(string sourceFileName, long pathId)
+        {
+            if (string.IsNullOrWhiteSpace(sourceFileName)
+                || pathId == 0
+                || Volatile.Read(ref _disposed) != 0
+                || _cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            var activeSession = _owner._scene3DShaderAssetSession;
+            if (activeSession != null && !activeSession.IsDisposed)
+            {
+                var resolved = activeSession.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, _cancellationToken);
+                if (resolved != null)
+                {
+                    return resolved;
+                }
+            }
+
+            var inMemory = _owner.ResolveScene3DTerrainDataFromLoadedFilesThreadSafe(sourceFileName, pathId);
+            if (inMemory != null)
+            {
+                return inMemory;
+            }
+
+            if (_cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+            {
+                return null;
+            }
+
+            if ((activeSession == null || activeSession.IsDisposed) && _owner.assetsManager.LazyLoading)
+            {
+                var scoped = GetOrCreateEphemeralSession(withTerrainCache: true);
+                if (scoped != null)
+                {
+                    return scoped.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, _cancellationToken);
+                }
+            }
+
+            return null;
+        }
+
+        private Scene3DShaderAssetSession? GetOrCreateEphemeralSession(bool withTerrainCache)
+        {
+            lock (_sessionLock)
+            {
+                if (Volatile.Read(ref _disposed) != 0 || _cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                _ephemeralSession ??= new Scene3DShaderAssetSession(
+                    _owner.assetsManager,
+                    _owner.ResolveSceneDependencyDiskPath,
+                    maxOpenBundles: 4,
+                    maxOpenBundleBytes: 64L * 1024 * 1024);
+
+                if (withTerrainCache && _terrainCacheScope == null)
+                {
+                    _terrainCacheScope = _ephemeralSession.BeginTerrainDataCacheScope();
+                }
+
+                return _ephemeralSession;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            IDisposable? terrainScope;
+            Scene3DShaderAssetSession? session;
+            lock (_sessionLock)
+            {
+                terrainScope = _terrainCacheScope;
+                _terrainCacheScope = null;
+                session = _ephemeralSession;
+                _ephemeralSession = null;
+            }
+
+            terrainScope?.Dispose();
+            session?.Dispose();
+        }
+    }
+
+    private MeshPreviewControl.Scene3DLazyResolveScope BeginScene3DLazyResolveScope(CancellationToken cancellationToken)
+    {
+        var scoped = new Scene3DScopedLazyResolveSession(this, cancellationToken);
+        return new MeshPreviewControl.Scene3DLazyResolveScope(
+            scoped.ResolveMesh,
+            scoped.ResolveTerrainData,
+            ownedScope: scoped);
+    }
+
+    private TerrainData? ResolveScene3DTerrainDataFromLoadedFilesThreadSafe(string sourceFileName, long pathId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceFileName) || pathId == 0)
+        {
+            return null;
+        }
+
+        SerializedFile[] snapshot;
+        lock (assetsManager.loadLock)
+        {
+            snapshot = assetsManager.assetsFileList.ToArray();
+        }
+
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            var sf = snapshot[i];
+            if (sf == null || !string.Equals(sf.fileName, sourceFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (sf.ObjectsDic != null && sf.ObjectsDic.TryGetValue(pathId, out var obj) && obj is TerrainData td)
+            {
+                return td;
+            }
+        }
+
+        return null;
+    }
+
+    private Mesh? ResolveScene3DMeshFromLoadedFilesThreadSafe(Scene3DUniqueMesh unique)
+    {
+        if (unique == null || string.IsNullOrWhiteSpace(unique.MeshSourceFileName) || unique.MeshPathId == 0)
+        {
+            return null;
+        }
+
+        SerializedFile[] snapshot;
+        lock (assetsManager.loadLock)
+        {
+            snapshot = assetsManager.assetsFileList.ToArray();
+        }
+
+        for (int i = 0; i < snapshot.Length; i++)
+        {
+            var sf = snapshot[i];
+            if (sf == null || !string.Equals(sf.fileName, unique.MeshSourceFileName, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (sf.ObjectsDic != null && sf.ObjectsDic.TryGetValue(unique.MeshPathId, out var obj) && obj is Mesh mesh)
+            {
+                return mesh;
+            }
+        }
+
+        return null;
+    }
+
     private TerrainData? ResolveScene3DTerrainDataLazy(string sourceFileName, long pathId)
     {
         if (string.IsNullOrWhiteSpace(sourceFileName) || pathId == 0)
@@ -77,29 +301,29 @@ public partial class MainWindow
         }
 
         var session = _scene3DShaderAssetSession;
-        if (session != null)
+        if (session != null && !session.IsDisposed)
         {
-            var resolved = session.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, System.Threading.CancellationToken.None);
+            var resolved = session.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, CancellationToken.None);
             if (resolved != null)
             {
                 return resolved;
             }
         }
 
-        var inMemory = ResolveScene3DTerrainDataEphemeral(sourceFileName, pathId);
+        var inMemory = ResolveScene3DTerrainDataFromLoadedFilesThreadSafe(sourceFileName, pathId);
         if (inMemory != null)
         {
             return inMemory;
         }
 
-        if (session == null && assetsManager.LazyLoading)
+        if ((session == null || session.IsDisposed) && assetsManager.LazyLoading)
         {
             using var ephemeralSession = new Scene3DShaderAssetSession(
                 assetsManager,
                 ResolveSceneDependencyDiskPath,
                 maxOpenBundles: 4,
                 maxOpenBundleBytes: 64L * 1024 * 1024);
-            return ephemeralSession.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, System.Threading.CancellationToken.None);
+            return ephemeralSession.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, CancellationToken.None);
         }
 
         return null;
@@ -123,29 +347,29 @@ public partial class MainWindow
         }
 
         var session = _scene3DShaderAssetSession;
-        if (session != null)
+        if (session != null && !session.IsDisposed)
         {
-            var resolved = session.TryReadMeshEphemeral(unique, System.Threading.CancellationToken.None);
+            var resolved = session.TryReadMeshEphemeral(unique, CancellationToken.None);
             if (resolved != null)
             {
                 return resolved;
             }
         }
 
-        var inMemory = ResolveScene3DMeshForDebugEphemeral(unique);
+        var inMemory = ResolveScene3DMeshFromLoadedFilesThreadSafe(unique);
         if (inMemory != null)
         {
             return inMemory;
         }
 
-        if (session == null && assetsManager.LazyLoading)
+        if ((session == null || session.IsDisposed) && assetsManager.LazyLoading)
         {
             using var ephemeralSession = new Scene3DShaderAssetSession(
                 assetsManager,
                 ResolveSceneDependencyDiskPath,
                 maxOpenBundles: 4,
                 maxOpenBundleBytes: 64L * 1024 * 1024);
-            return ephemeralSession.TryReadMeshEphemeral(unique, System.Threading.CancellationToken.None);
+            return ephemeralSession.TryReadMeshEphemeral(unique, CancellationToken.None);
         }
 
         return null;

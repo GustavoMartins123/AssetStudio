@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using AssetStudio.Models;
 
 namespace AssetStudio.Avalonia.Services;
@@ -291,7 +292,8 @@ public sealed class Scene3DTerrainColliderAsset : IDisposable
     private byte[]? _holes;
     private readonly bool _ownsPooledHeights;
     private readonly bool _ownsPooledHoles;
-    private bool _disposed;
+    private int _refCount = 1;
+    private int _disposed;
 
     public int Width { get; }
     public int Height { get; }
@@ -302,8 +304,9 @@ public sealed class Scene3DTerrainColliderAsset : IDisposable
     public Vector3 LocalMin { get; }
     public Vector3 LocalMax { get; }
     public bool HasHoles => _holes != null && _holes.Length >= (Width - 1) * (Height - 1);
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-    public long EstimatedRetainedBytes => _disposed
+    public long EstimatedRetainedBytes => IsDisposed
         ? 0L
         : (_ownsPooledHeights && _heights != null ? (long)_heights.Length * sizeof(short) : 0L)
           + (_ownsPooledHoles && _holes != null ? (long)_holes.Length : 0L)
@@ -435,7 +438,7 @@ public sealed class Scene3DTerrainColliderAsset : IDisposable
     {
         heightY = 0f;
         localNormal = Vector3.UnitY;
-        if (_disposed || _heights == null) return false;
+        if (IsDisposed || _heights == null) return false;
 
         float fx = -localX / ScaleX;
         float fz = localZ / ScaleZ;
@@ -487,10 +490,47 @@ public sealed class Scene3DTerrainColliderAsset : IDisposable
         return true;
     }
 
-    public void Dispose()
+    internal bool TryAddRef()
     {
-        if (_disposed) return;
-        _disposed = true;
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return false;
+            }
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    internal void ReleaseRef()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _refCount, current - 1, current) == current)
+            {
+                if (current == 1)
+                {
+                    DisposeCore();
+                }
+                return;
+            }
+        }
+    }
+
+    public void Dispose() => ReleaseRef();
+
+    private void DisposeCore()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         if (_ownsPooledHeights && _heights != null)
         {
             Scene3DMemoryLessPool.Return(_heights);
@@ -537,24 +577,25 @@ public sealed class CompactMeshColliderBvh : IDisposable
     private int _vertexCount;
     private int _triangleCount;
     private int _nodeCount;
-    private bool _disposed;
+    private int _refCount = 1;
+    private int _disposed;
 
     public int VertexCount => _vertexCount;
     public int TriangleCount => _triangleCount;
     public int NodeCount => _nodeCount;
     public Vector3 LocalMin { get; private set; }
     public Vector3 LocalMax { get; private set; }
-    public bool IsDisposed => _disposed;
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-    public long EstimatedRetainedBytes => _disposed
+    public long EstimatedRetainedBytes => IsDisposed
         ? 0L
         : (long)_vertexCount * 3 * sizeof(float)
           + (long)_triangleCount * 3 * sizeof(int)
           + (long)_triangleCount * sizeof(int)
           + (long)_nodeCount * Unsafe.SizeOf<Scene3DLbvhNode>();
 
-    internal ReadOnlySpan<float> Positions => _disposed || _positions == null ? ReadOnlySpan<float>.Empty : _positions.AsSpan(0, _vertexCount * 3);
-    internal ReadOnlySpan<int> Indices => _disposed || _indices == null ? ReadOnlySpan<int>.Empty : _indices.AsSpan(0, _triangleCount * 3);
+    internal ReadOnlySpan<float> Positions => IsDisposed || _positions == null ? ReadOnlySpan<float>.Empty : _positions.AsSpan(0, _vertexCount * 3);
+    internal ReadOnlySpan<int> Indices => IsDisposed || _indices == null ? ReadOnlySpan<int>.Empty : _indices.AsSpan(0, _triangleCount * 3);
 
     private CompactMeshColliderBvh()
     {
@@ -868,7 +909,7 @@ public sealed class CompactMeshColliderBvh : IDisposable
     {
         hitT = maxDist;
         hitNormal = Vector3.UnitY;
-        if (_disposed || _nodeCount <= 0 || _nodes == null || _positions == null || _indices == null || _orderedTriangles == null)
+        if (IsDisposed || _nodeCount <= 0 || _nodes == null || _positions == null || _indices == null || _orderedTriangles == null)
             return false;
 
         var nodes = _nodes;
@@ -990,7 +1031,7 @@ public sealed class CompactMeshColliderBvh : IDisposable
         Span<ColliderContact> outContacts,
         ref int contactCount)
     {
-        if (_disposed || _nodeCount <= 0 || _nodes == null || _positions == null || _indices == null || _orderedTriangles == null)
+        if (IsDisposed || _nodeCount <= 0 || _nodes == null || _positions == null || _indices == null || _orderedTriangles == null)
             return;
 
         // Compute world AABB of the capsule and transform into local space for exact BVH pruning.
@@ -1054,10 +1095,127 @@ public sealed class CompactMeshColliderBvh : IDisposable
         }
     }
 
-    public void Dispose()
+    internal void AppendOcclusionTrianglesInLocalAabb(
+        Vector3 qMin,
+        Vector3 qMax,
+        in Matrix4x4 worldMatrix,
+        Scene3DDepthOcclusionTriangleBuffer dst)
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (IsDisposed || _nodeCount <= 0 || _nodes == null || _positions == null || _indices == null || _orderedTriangles == null)
+            return;
+
+        if (LocalMax.X < qMin.X || LocalMin.X > qMax.X
+            || LocalMax.Y < qMin.Y || LocalMin.Y > qMax.Y
+            || LocalMax.Z < qMin.Z || LocalMin.Z > qMax.Z)
+        {
+            return;
+        }
+
+        var nodes = _nodes;
+        var positions = _positions;
+        var indices = _indices;
+        var ordered = _orderedTriangles;
+
+        float qMinX = qMin.X, qMinY = qMin.Y, qMinZ = qMin.Z;
+        float qMaxX = qMax.X, qMaxY = qMax.Y, qMaxZ = qMax.Z;
+
+        Span<int> stack = stackalloc int[128];
+        int sp = 0;
+        stack[sp++] = 0;
+
+        while (sp > 0)
+        {
+            int nodeIdx = stack[--sp];
+            ref readonly var node = ref nodes[nodeIdx];
+            if (node.MaxX < qMinX || node.MinX > qMaxX
+                || node.MaxY < qMinY || node.MinY > qMaxY
+                || node.MaxZ < qMinZ || node.MinZ > qMaxZ)
+            {
+                continue;
+            }
+
+            if (node.Count > 0)
+            {
+                dst.EnsureAdditionalFloats(node.Count * 9);
+                int end = node.FirstOrRight + node.Count;
+                for (int i = node.FirstOrRight; i < end; i++)
+                {
+                    int ti = ordered[i] * 3;
+                    int o0 = indices[ti] * 3;
+                    int o1 = indices[ti + 1] * 3;
+                    int o2 = indices[ti + 2] * 3;
+
+                    float x0 = positions[o0], y0 = positions[o0 + 1], z0 = positions[o0 + 2];
+                    float x1 = positions[o1], y1 = positions[o1 + 1], z1 = positions[o1 + 2];
+                    float x2 = positions[o2], y2 = positions[o2 + 1], z2 = positions[o2 + 2];
+
+                    float tMinX = MathF.Min(x0, MathF.Min(x1, x2));
+                    float tMaxX = MathF.Max(x0, MathF.Max(x1, x2));
+                    if (tMaxX < qMinX || tMinX > qMaxX) continue;
+
+                    float tMinY = MathF.Min(y0, MathF.Min(y1, y2));
+                    float tMaxY = MathF.Max(y0, MathF.Max(y1, y2));
+                    if (tMaxY < qMinY || tMinY > qMaxY) continue;
+
+                    float tMinZ = MathF.Min(z0, MathF.Min(z1, z2));
+                    float tMaxZ = MathF.Max(z0, MathF.Max(z1, z2));
+                    if (tMaxZ < qMinZ || tMinZ > qMaxZ) continue;
+
+                    var w0 = Vector3.Transform(new Vector3(x0, y0, z0), worldMatrix);
+                    var w1 = Vector3.Transform(new Vector3(x1, y1, z1), worldMatrix);
+                    var w2 = Vector3.Transform(new Vector3(x2, y2, z2), worldMatrix);
+                    dst.AddTriangleUnchecked(w0, w1, w2);
+                }
+            }
+            else if (sp + 2 <= stack.Length)
+            {
+                stack[sp++] = node.FirstOrRight;
+                stack[sp++] = nodeIdx + 1;
+            }
+        }
+    }
+
+    internal bool TryAddRef()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return false;
+            }
+            if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+            {
+                return true;
+            }
+        }
+    }
+
+    internal void ReleaseRef()
+    {
+        while (true)
+        {
+            int current = Volatile.Read(ref _refCount);
+            if (current <= 0)
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _refCount, current - 1, current) == current)
+            {
+                if (current == 1)
+                {
+                    DisposeCore();
+                }
+                return;
+            }
+        }
+    }
+
+    public void Dispose() => ReleaseRef();
+
+    private void DisposeCore()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         if (_positions != null)
         {
             Scene3DMemoryLessPool.Return(_positions);
@@ -1081,6 +1239,76 @@ public sealed class CompactMeshColliderBvh : IDisposable
         _vertexCount = 0;
         _triangleCount = 0;
         _nodeCount = 0;
+    }
+}
+
+/// <summary>
+/// Immutable, background-prepared visual-mesh proximity collision bubble ready for atomic
+/// O(1) swap onto a <see cref="Scene3DColliderIndex"/>. If discarded without being applied,
+/// <see cref="Dispose"/> deterministically releases 100% of owned buffers and shared references.
+/// </summary>
+public sealed class PreparedVisualMeshProximityBubble : IDisposable
+{
+    private Scene3DColliderIndex? _overlay;
+    private int _disposed;
+
+    internal PreparedVisualMeshProximityBubble(
+        Scene3DColliderIndex overlay,
+        Scene3DPreviewSnapshot snapshot,
+        Vector3 center,
+        float radius,
+        bool includeInactive,
+        uint layerMask,
+        int reusedMeshBvhCount,
+        int builtMeshBvhCount,
+        int reusedTerrainAssetCount,
+        int builtTerrainAssetCount)
+    {
+        _overlay = overlay;
+        Snapshot = snapshot;
+        Center = center;
+        Radius = radius;
+        IncludeInactive = includeInactive;
+        LayerMask = layerMask;
+        ReusedMeshBvhCount = reusedMeshBvhCount;
+        BuiltMeshBvhCount = builtMeshBvhCount;
+        ReusedTerrainAssetCount = reusedTerrainAssetCount;
+        BuiltTerrainAssetCount = builtTerrainAssetCount;
+    }
+
+    public Scene3DPreviewSnapshot Snapshot { get; }
+    public Vector3 Center { get; }
+    public float Radius { get; }
+    public bool IncludeInactive { get; }
+    public uint LayerMask { get; }
+    public int ColliderCount => IsDisposed ? 0 : (_overlay?.ColliderCount ?? 0);
+    public int ReusedMeshBvhCount { get; }
+    public int BuiltMeshBvhCount { get; }
+    public int ReusedTerrainAssetCount { get; }
+    public int BuiltTerrainAssetCount { get; }
+    public long EstimatedRetainedBytes => IsDisposed ? 0L : (_overlay?.EstimatedRetainedBytes ?? 0L);
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    public bool IsApplied { get; private set; }
+
+    internal Scene3DColliderIndex? TryTakeOverlayOwnership()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return null;
+        }
+        var taken = Interlocked.Exchange(ref _overlay, null);
+        IsApplied = taken != null;
+        return taken;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        var overlay = Interlocked.Exchange(ref _overlay, null);
+        overlay?.Dispose();
     }
 }
 
@@ -1116,7 +1344,9 @@ public sealed class Scene3DColliderIndex : IDisposable
     private Scene3DTerrainColliderInstanceData[]? _terrainInstances;
 
     private CompactMeshColliderBvh[]? _meshBvhs;
+    private int[]? _meshBvhUniqueKeys;
     private Scene3DTerrainColliderAsset[]? _terrainAssets;
+    private string?[]? _terrainAssetKeys;
 
     private Scene3DLbvhNode[]? _nodes;
     private int[]? _orderedSlots;
@@ -1132,9 +1362,10 @@ public sealed class Scene3DColliderIndex : IDisposable
     private int _nodeCount;
     private long _totalMeshTriangles;
     private readonly bool _hasVisualFallbackEntries;
-    private bool _disposed;
+    private int _disposed;
 
     // On-demand memory-less proximity-windowed visual-mesh collision bubble (0 bytes when OFF)
+    private readonly object _bubbleSync = new();
     private Scene3DColliderIndex? _visualMeshOverlay;
     private Scene3DPreviewSnapshot? _visualBubbleSnapshot;
     private Vector3 _visualBubbleCenter;
@@ -1143,17 +1374,33 @@ public sealed class Scene3DColliderIndex : IDisposable
     private bool _visualBubbleIncludeInactive;
     private uint _visualBubbleLayerMask;
     private int _visualMeshBubbleVersion;
+    private int _lastVisualMeshBubbleReusedBvhCount;
+    private int _lastVisualMeshBubbleBuiltBvhCount;
+    private int _lastVisualMeshBubbleReusedTerrainCount;
+    private int _lastVisualMeshBubbleBuiltTerrainCount;
 
     public int ColliderCount => _colliderCount;
     public int ExplicitColliderCount => _colliderCount;
-    public int VisualMeshBubbleColliderCount => _visualMeshOverlay?.ColliderCount ?? 0;
-    public int TotalEffectiveColliderCount => _colliderCount + (_visualMeshOverlay?.ColliderCount ?? 0);
-    public bool HasAnyColliders => _colliderCount > 0 || (_visualMeshOverlay != null && _visualMeshOverlay.ColliderCount > 0);
-    public bool HasVisualMeshProximityBubble => _visualMeshOverlay != null;
-    public int VisualMeshBubbleVersion => _visualMeshBubbleVersion;
+    public int VisualMeshBubbleColliderCount => Volatile.Read(ref _visualMeshOverlay)?.ColliderCount ?? 0;
+    public int TotalEffectiveColliderCount => _colliderCount + (Volatile.Read(ref _visualMeshOverlay)?.ColliderCount ?? 0);
+    public bool HasAnyColliders
+    {
+        get
+        {
+            if (_colliderCount > 0) return true;
+            var overlay = Volatile.Read(ref _visualMeshOverlay);
+            return overlay != null && overlay.ColliderCount > 0;
+        }
+    }
+    public bool HasVisualMeshProximityBubble => Volatile.Read(ref _visualMeshOverlay) != null;
+    public int VisualMeshBubbleVersion => Volatile.Read(ref _visualMeshBubbleVersion);
+    public int LastVisualMeshBubbleReusedBvhCount => Volatile.Read(ref _lastVisualMeshBubbleReusedBvhCount);
+    public int LastVisualMeshBubbleBuiltBvhCount => Volatile.Read(ref _lastVisualMeshBubbleBuiltBvhCount);
+    public int LastVisualMeshBubbleReusedTerrainCount => Volatile.Read(ref _lastVisualMeshBubbleReusedTerrainCount);
+    public int LastVisualMeshBubbleBuiltTerrainCount => Volatile.Read(ref _lastVisualMeshBubbleBuiltTerrainCount);
     public Vector3 VisualMeshBubbleCenter => _visualBubbleCenter;
     public float VisualMeshBubbleRadius => _visualBubbleRadius;
-    public long VisualMeshBubbleRetainedBytes => _visualMeshOverlay?.EstimatedRetainedBytes ?? 0L;
+    public long VisualMeshBubbleRetainedBytes => Volatile.Read(ref _visualMeshOverlay)?.EstimatedRetainedBytes ?? 0L;
     public int BoxCount => _boxCount;
     public int SphereCount => _sphereCount;
     public int CapsuleCount => _capsuleCount;
@@ -1163,7 +1410,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     public int UniqueTerrainAssetCount => _terrainAssetCount;
     public long TotalMeshColliderTriangles => _totalMeshTriangles;
     public int LbvhNodeCount => _nodeCount;
-    public bool IsDisposed => _disposed;
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
     public Vector3 BoundsMin { get; private set; }
     public Vector3 BoundsMax { get; private set; }
 
@@ -1171,7 +1418,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     {
         get
         {
-            if (_disposed) return 0L;
+            if (IsDisposed) return 0L;
             long bytes =
                 (long)_colliderCount * (6 * sizeof(float) + 3 * sizeof(byte) + 2 * sizeof(int))
                 + (long)_boxCount * Unsafe.SizeOf<Scene3DBoxColliderData>()
@@ -1196,9 +1443,10 @@ public sealed class Scene3DColliderIndex : IDisposable
                     bytes += _terrainAssets[i]?.EstimatedRetainedBytes ?? 0L;
                 }
             }
-            if (_visualMeshOverlay != null)
+            var overlay = Volatile.Read(ref _visualMeshOverlay);
+            if (overlay != null)
             {
-                bytes += _visualMeshOverlay.EstimatedRetainedBytes;
+                bytes += overlay.EstimatedRetainedBytes;
             }
             return bytes;
         }
@@ -1216,7 +1464,9 @@ public sealed class Scene3DColliderIndex : IDisposable
         Scene3DTerrainColliderInstanceData[]? terrainInstances, int terrainInstanceCount,
         CompactMeshColliderBvh[]? meshBvhs, int meshBvhCount, long totalMeshTriangles,
         Scene3DTerrainColliderAsset[]? terrainAssets, int terrainAssetCount,
-        Vector3 boundsMin, Vector3 boundsMax)
+        Vector3 boundsMin, Vector3 boundsMax,
+        int[]? meshBvhUniqueKeys = null,
+        string?[]? terrainAssetKeys = null)
     {
         _minX = minX; _minY = minY; _minZ = minZ;
         _maxX = maxX; _maxY = maxY; _maxZ = maxZ;
@@ -1229,8 +1479,10 @@ public sealed class Scene3DColliderIndex : IDisposable
         _meshInstances = meshInstances; _meshInstanceCount = meshInstanceCount;
         _terrainInstances = terrainInstances; _terrainInstanceCount = terrainInstanceCount;
         _meshBvhs = meshBvhs; _meshBvhCount = meshBvhCount;
+        _meshBvhUniqueKeys = meshBvhUniqueKeys;
         _totalMeshTriangles = totalMeshTriangles;
         _terrainAssets = terrainAssets; _terrainAssetCount = terrainAssetCount;
+        _terrainAssetKeys = terrainAssetKeys;
         BoundsMin = boundsMin;
         BoundsMax = boundsMax;
 
@@ -1265,7 +1517,9 @@ public sealed class Scene3DColliderIndex : IDisposable
     internal ref readonly Scene3DMeshColliderInstanceData GetMeshInstance(int index) => ref _meshInstances![_payloadIndices![index]];
     internal ref readonly Scene3DTerrainColliderInstanceData GetTerrainInstance(int index) => ref _terrainInstances![_payloadIndices![index]];
     internal CompactMeshColliderBvh GetMeshBvh(int bvhAssetIndex) => _meshBvhs![bvhAssetIndex];
+    internal int GetMeshBvhUniqueKey(int bvhAssetIndex) => _meshBvhUniqueKeys != null && (uint)bvhAssetIndex < (uint)_meshBvhUniqueKeys.Length ? _meshBvhUniqueKeys[bvhAssetIndex] : -1;
     internal Scene3DTerrainColliderAsset GetTerrainAsset(int terrainAssetIndex) => _terrainAssets![terrainAssetIndex];
+    internal Scene3DColliderIndex? ActiveVisualMeshOverlay => Volatile.Read(ref _visualMeshOverlay);
 
     internal void GetWorldBounds(int index, out Vector3 min, out Vector3 max)
     {
@@ -1495,7 +1749,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         bool includeInactive = false,
         uint layerMask = uint.MaxValue)
     {
-        if (_disposed || snapshot == null)
+        if (IsDisposed || snapshot == null)
             return false;
         if (!_visualBubbleInitialized
             || !ReferenceEquals(_visualBubbleSnapshot, snapshot)
@@ -1511,9 +1765,374 @@ public sealed class Scene3DColliderIndex : IDisposable
     }
 
     /// <summary>
+    /// Prepares a proximity-windowed visual-mesh collision bubble off the UI thread (or synchronously),
+    /// carrying forward surviving <see cref="CompactMeshColliderBvh"/> (keyed by unique mesh index)
+    /// and <see cref="Scene3DTerrainColliderAsset"/> (keyed by terrain data id) from the currently active bubble
+    /// without re-reading or rebuilding them. Call <see cref="ApplyPreparedVisualMeshProximityBubble"/> to swap
+    /// atomically onto this index, or <see cref="PreparedVisualMeshProximityBubble.Dispose"/> to discard cleanly.
+    /// </summary>
+    public PreparedVisualMeshProximityBubble? PrepareVisualMeshProximityBubble(
+        Scene3DPreviewSnapshot snapshot,
+        Vector3 centerPosition,
+        float bubbleRadius = DefaultVisualMeshBubbleRadius,
+        IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes = null,
+        Func<Scene3DUniqueMesh, Mesh?>? resolveMesh = null,
+        bool includeInactive = false,
+        uint layerMask = uint.MaxValue,
+        Func<string, long, TerrainData?>? resolveTerrainData = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        if (IsDisposed || cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+
+        Dictionary<int, CompactMeshColliderBvh>? reusableBvhs = null;
+        Dictionary<string, Scene3DTerrainColliderAsset>? reusableTerrains = null;
+
+        // Snapshot surviving BVH/terrain handles with atomic refcount retention so the active bubble
+        // can continue serving 60 FPS queries or be disposed independently while background prep runs.
+        lock (_bubbleSync)
+        {
+            if (IsDisposed)
+            {
+                return null;
+            }
+
+            var currentOverlay = _visualMeshOverlay;
+            if (currentOverlay != null
+                && !currentOverlay.IsDisposed
+                && ReferenceEquals(_visualBubbleSnapshot, snapshot))
+            {
+                var srcBvhs = currentOverlay._meshBvhs;
+                var srcBvhKeys = currentOverlay._meshBvhUniqueKeys;
+                int srcBvhCount = currentOverlay._meshBvhCount;
+                if (srcBvhs != null && srcBvhKeys != null && srcBvhCount > 0)
+                {
+                    reusableBvhs = new Dictionary<int, CompactMeshColliderBvh>(srcBvhCount);
+                    int keyLimit = Math.Min(srcBvhCount, srcBvhKeys.Length);
+                    for (int k = 0; k < keyLimit; k++)
+                    {
+                        int meshKey = srcBvhKeys[k];
+                        var bvh = srcBvhs[k];
+                        if (meshKey >= 0 && bvh != null && !reusableBvhs.ContainsKey(meshKey) && bvh.TryAddRef())
+                        {
+                            reusableBvhs[meshKey] = bvh;
+                        }
+                    }
+                }
+
+                var srcTerrains = currentOverlay._terrainAssets;
+                var srcTerrainKeys = currentOverlay._terrainAssetKeys;
+                int srcTerrainCount = currentOverlay._terrainAssetCount;
+                if (srcTerrains != null && srcTerrainKeys != null && srcTerrainCount > 0)
+                {
+                    reusableTerrains = new Dictionary<string, Scene3DTerrainColliderAsset>(srcTerrainCount, StringComparer.OrdinalIgnoreCase);
+                    int keyLimit = Math.Min(srcTerrainCount, srcTerrainKeys.Length);
+                    for (int k = 0; k < keyLimit; k++)
+                    {
+                        string? terrainKey = srcTerrainKeys[k];
+                        var terrain = srcTerrains[k];
+                        if (!string.IsNullOrEmpty(terrainKey) && terrain != null && !reusableTerrains.ContainsKey(terrainKey) && terrain.TryAddRef())
+                        {
+                            reusableTerrains[terrainKey] = terrain;
+                        }
+                    }
+                }
+            }
+        }
+
+        try
+        {
+            if (cancellationToken.IsCancellationRequested || IsDisposed)
+            {
+                return null;
+            }
+
+            float safeRadius = float.IsFinite(bubbleRadius) && bubbleRadius >= 4f
+                ? bubbleRadius
+                : DefaultVisualMeshBubbleRadius;
+            uint effectiveLayerMask = layerMask == 0 ? uint.MaxValue : layerMask;
+            // Keep horizontal footprint within safeRadius while extending vertical reach
+            // so elevated free-cam spawns immediately include ground meshes underneath.
+            var extent = new Vector3(safeRadius, MathF.Max(safeRadius, 96f), safeRadius);
+            var bMin = centerPosition - extent;
+            var bMax = centerPosition + extent;
+            float bMinX = bMin.X, bMinY = bMin.Y, bMinZ = bMin.Z;
+            float bMaxX = bMax.X, bMaxY = bMax.Y, bMaxZ = bMax.Z;
+
+            var items = snapshot.Items;
+            var uniqueMeshes = snapshot.UniqueMeshes;
+            var candidates = new List<Scene3DRenderItem>(128);
+            List<int>? newlyNeededMeshes = null;
+            Dictionary<int, int>? meshBvhByUniqueIdx = null;
+
+            using var builder = new Scene3DColliderIndexBuilder(64);
+            int reusedMeshBvhCount = 0;
+            int builtMeshBvhCount = 0;
+            int reusedTerrainAssetCount = 0;
+            int builtTerrainAssetCount = 0;
+
+            // Pass 1: Fast broadphase spatial rejection BEFORE running string-based non-solid material/shader filters.
+            for (int i = 0; i < items.Count; i++)
+            {
+                if ((i & 255) == 0 && cancellationToken.IsCancellationRequested)
+                {
+                    return null;
+                }
+
+                var item = items[i];
+                if (item == null || item.IsCollider || item.IsShadowsOnly || item.MeshIndex < 0)
+                    continue;
+                if (!includeInactive && !item.IsActive)
+                    continue;
+                if ((effectiveLayerMask & (1u << (item.Layer & 31))) == 0)
+                    continue;
+                if (item.WorldMax.X < bMinX || item.WorldMin.X > bMaxX
+                    || item.WorldMax.Y < bMinY || item.WorldMin.Y > bMaxY
+                    || item.WorldMax.Z < bMinZ || item.WorldMin.Z > bMaxZ)
+                {
+                    continue;
+                }
+                if (ShouldSkipNonSolidVisualMeshForWalk(item))
+                    continue;
+
+                candidates.Add(item);
+
+                if (string.IsNullOrEmpty(item.TerrainDataId))
+                {
+                    meshBvhByUniqueIdx ??= new Dictionary<int, int>(64);
+                    if (!meshBvhByUniqueIdx.ContainsKey(item.MeshIndex))
+                    {
+                        if (reusableBvhs != null && reusableBvhs.Remove(item.MeshIndex, out var reusedBvh))
+                        {
+                            int reusedIdx = builder.RegisterMeshColliderBvh(reusedBvh, item.MeshIndex);
+                            meshBvhByUniqueIdx[item.MeshIndex] = reusedIdx;
+                            reusedMeshBvhCount++;
+                        }
+                        else
+                        {
+                            meshBvhByUniqueIdx[item.MeshIndex] = -1;
+                            newlyNeededMeshes ??= new List<int>(32);
+                            newlyNeededMeshes.Add(item.MeshIndex);
+                        }
+                    }
+                }
+            }
+
+            if (cancellationToken.IsCancellationRequested || IsDisposed)
+            {
+                return null;
+            }
+
+            // Pass 2: Build BVHs ONLY for newly entered unique meshes, grouped by source bundle file
+            // so lazy disk decoding reads each bundle sequentially without LRU cache thrashing.
+            if (newlyNeededMeshes != null && newlyNeededMeshes.Count > 0)
+            {
+                if (newlyNeededMeshes.Count > 1 && resolveMesh != null)
+                {
+                    newlyNeededMeshes.Sort((a, b) =>
+                    {
+                        string? fa = (uint)a < (uint)uniqueMeshes.Count ? uniqueMeshes[a].MeshSourceFileName : null;
+                        string? fb = (uint)b < (uint)uniqueMeshes.Count ? uniqueMeshes[b].MeshSourceFileName : null;
+                        int cmp = string.Compare(fa, fb, StringComparison.OrdinalIgnoreCase);
+                        if (cmp != 0) return cmp;
+                        long pa = (uint)a < (uint)uniqueMeshes.Count ? uniqueMeshes[a].MeshPathId : 0L;
+                        long pb = (uint)b < (uint)uniqueMeshes.Count ? uniqueMeshes[b].MeshPathId : 0L;
+                        return pa.CompareTo(pb);
+                    });
+                }
+
+                for (int m = 0; m < newlyNeededMeshes.Count; m++)
+                {
+                    if (cancellationToken.IsCancellationRequested || IsDisposed)
+                    {
+                        return null;
+                    }
+
+                    int meshIdx = newlyNeededMeshes[m];
+                    var bvh = TryBuildMeshBvhForUniqueMesh(meshIdx, uniqueMeshes, occluderMeshes, resolveMesh);
+                    if (bvh != null)
+                    {
+                        int bvhIdx = builder.RegisterMeshColliderBvh(bvh, meshIdx);
+                        meshBvhByUniqueIdx![meshIdx] = bvhIdx;
+                        builtMeshBvhCount++;
+                    }
+                }
+            }
+
+            // Pass 3: Register terrain and mesh collider instances in deterministic scene order.
+            Dictionary<(string TerrainId, Matrix4x4 World), int>? seenTerrainInstances = null;
+            Dictionary<string, int>? terrainAssetById = null;
+
+            for (int c = 0; c < candidates.Count; c++)
+            {
+                if ((c & 63) == 0 && (cancellationToken.IsCancellationRequested || IsDisposed))
+                {
+                    return null;
+                }
+
+                var item = candidates[c];
+                if (!string.IsNullOrEmpty(item.TerrainDataId))
+                {
+                    var uMesh = (uint)item.MeshIndex < (uint)uniqueMeshes.Count ? uniqueMeshes[item.MeshIndex] : null;
+                    seenTerrainInstances ??= new Dictionary<(string, Matrix4x4), int>();
+                    var instKey = (item.TerrainDataId, item.WorldMatrix);
+                    if (!seenTerrainInstances.ContainsKey(instKey))
+                    {
+                        terrainAssetById ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        if (!terrainAssetById.TryGetValue(item.TerrainDataId, out int terrainAssetIdx))
+                        {
+                            if (reusableTerrains != null && reusableTerrains.Remove(item.TerrainDataId, out var reusedTerrain))
+                            {
+                                terrainAssetIdx = builder.RegisterTerrainAsset(reusedTerrain, item.TerrainDataId);
+                                terrainAssetById[item.TerrainDataId] = terrainAssetIdx;
+                                reusedTerrainAssetCount++;
+                            }
+                            else
+                            {
+                                var td = uMesh?.SourceTerrain;
+                                if (td == null && uMesh != null && resolveTerrainData != null && uMesh.MeshPathId != 0)
+                                {
+                                    td = resolveTerrainData(uMesh.MeshSourceFileName, uMesh.MeshPathId);
+                                }
+
+                                var asset = Scene3DTerrainColliderAsset.TryCreateFromTerrainData(td, copyIntoPool: false);
+                                if (asset != null)
+                                {
+                                    terrainAssetIdx = builder.RegisterTerrainAsset(asset, item.TerrainDataId);
+                                    terrainAssetById[item.TerrainDataId] = terrainAssetIdx;
+                                    builtTerrainAssetCount++;
+                                }
+                                else
+                                {
+                                    terrainAssetIdx = -1;
+                                    terrainAssetById[item.TerrainDataId] = -1;
+                                }
+                            }
+                        }
+
+                        if (terrainAssetIdx >= 0)
+                        {
+                            builder.AddTerrainColliderInstance(
+                                terrainAssetIdx,
+                                item.WorldMatrix,
+                                layer: item.Layer,
+                                isActive: item.IsActive,
+                                isTrigger: false,
+                                sourceItemIndex: item.Index,
+                                isVisualFallback: true);
+                            seenTerrainInstances[instKey] = terrainAssetIdx;
+                        }
+                    }
+                    continue;
+                }
+
+                if (meshBvhByUniqueIdx != null && meshBvhByUniqueIdx.TryGetValue(item.MeshIndex, out int bvhIdx) && bvhIdx >= 0)
+                {
+                    builder.AddMeshColliderInstance(
+                        bvhIdx,
+                        item.WorldMatrix,
+                        item.Layer,
+                        item.IsActive,
+                        isTrigger: false,
+                        isVisualFallback: true,
+                        item.Index);
+                }
+            }
+
+            if (cancellationToken.IsCancellationRequested || IsDisposed)
+            {
+                return null;
+            }
+
+            var builtOverlay = builder.Build();
+            return new PreparedVisualMeshProximityBubble(
+                builtOverlay,
+                snapshot,
+                centerPosition,
+                safeRadius,
+                includeInactive,
+                layerMask,
+                reusedMeshBvhCount,
+                builtMeshBvhCount,
+                reusedTerrainAssetCount,
+                builtTerrainAssetCount);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        finally
+        {
+            if (reusableBvhs != null)
+            {
+                foreach (var bvh in reusableBvhs.Values)
+                {
+                    bvh.ReleaseRef();
+                }
+            }
+            if (reusableTerrains != null)
+            {
+                foreach (var terrain in reusableTerrains.Values)
+                {
+                    terrain.ReleaseRef();
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Atomically swaps a background-prepared visual-mesh proximity bubble onto this index in O(1),
+    /// disposing the evicted previous bubble outside the lock while keeping all surviving shared BVHs alive.
+    /// </summary>
+    public bool ApplyPreparedVisualMeshProximityBubble(PreparedVisualMeshProximityBubble? prepared)
+    {
+        if (prepared == null)
+        {
+            return false;
+        }
+
+        Scene3DColliderIndex? oldOverlay;
+        lock (_bubbleSync)
+        {
+            if (IsDisposed)
+            {
+                prepared.Dispose();
+                return false;
+            }
+
+            var nextOverlay = prepared.TryTakeOverlayOwnership();
+            if (nextOverlay == null)
+            {
+                return false;
+            }
+
+            oldOverlay = _visualMeshOverlay;
+            Volatile.Write(ref _visualMeshOverlay, nextOverlay);
+            _visualBubbleSnapshot = prepared.Snapshot;
+            _visualBubbleCenter = prepared.Center;
+            _visualBubbleRadius = prepared.Radius;
+            _visualBubbleIncludeInactive = prepared.IncludeInactive;
+            _visualBubbleLayerMask = prepared.LayerMask;
+            _visualBubbleInitialized = true;
+            Volatile.Write(ref _lastVisualMeshBubbleReusedBvhCount, prepared.ReusedMeshBvhCount);
+            Volatile.Write(ref _lastVisualMeshBubbleBuiltBvhCount, prepared.BuiltMeshBvhCount);
+            Volatile.Write(ref _lastVisualMeshBubbleReusedTerrainCount, prepared.ReusedTerrainAssetCount);
+            Volatile.Write(ref _lastVisualMeshBubbleBuiltTerrainCount, prepared.BuiltTerrainAssetCount);
+            Interlocked.Increment(ref _visualMeshBubbleVersion);
+        }
+
+        oldOverlay?.Dispose();
+        return true;
+    }
+
+    /// <summary>
     /// Builds or re-centers a strictly memory-less proximity-windowed visual-mesh collision bubble
     /// indexing ONLY visual mesh instances whose world AABB intersects <c>[center - radius, center + radius]</c>.
-    /// Always restores lazy <see cref="Mesh.ReleaseProcessedData"/> after extracting triangle geometry.
+    /// Reuses surviving mesh BVHs and terrain heightfields from the previous bubble without rebuilding them,
+    /// and always restores lazy <see cref="Mesh.ReleaseProcessedData"/> after extracting newly entered meshes.
     /// Returns <see langword="false"/> with zero heap allocations when <paramref name="centerPosition"/>
     /// remains inside <paramref name="recenterThreshold"/> of the current bubble center.
     /// </summary>
@@ -1529,7 +2148,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         Func<string, long, TerrainData?>? resolveTerrainData = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
-        if (_disposed)
+        if (IsDisposed)
             return false;
 
         if (!NeedsVisualMeshBubbleUpdate(snapshot, centerPosition, recenterThreshold, includeInactive, layerMask))
@@ -1537,122 +2156,22 @@ public sealed class Scene3DColliderIndex : IDisposable
             return false;
         }
 
-        // Release prior bubble FIRST so pooled arrays return immediately before building the new window.
-        ClearVisualMeshProximityBubbleCore(bumpVersion: false);
-
-        float safeRadius = float.IsFinite(bubbleRadius) && bubbleRadius >= 4f
-            ? bubbleRadius
-            : DefaultVisualMeshBubbleRadius;
-        uint effectiveLayerMask = layerMask == 0 ? uint.MaxValue : layerMask;
-        // Keep horizontal footprint strictly within safeRadius (e.g. 48 m) while extending vertical reach
-        // so elevated free-cam spawns immediately include ground meshes underneath.
-        var extent = new Vector3(safeRadius, MathF.Max(safeRadius, 96f), safeRadius);
-        var bMin = centerPosition - extent;
-        var bMax = centerPosition + extent;
-
-        var items = snapshot.Items;
-        var uniqueMeshes = snapshot.UniqueMeshes;
-        using var builder = new Scene3DColliderIndexBuilder(64);
-        Dictionary<int, int>? meshBvhByUniqueIdx = null;
-        Dictionary<(string TerrainId, Matrix4x4 World), int>? seenTerrainInstances = null;
-        Dictionary<string, int>? terrainAssetById = null;
-
-        for (int i = 0; i < items.Count; i++)
+        using var prepared = PrepareVisualMeshProximityBubble(
+            snapshot,
+            centerPosition,
+            bubbleRadius,
+            occluderMeshes,
+            resolveMesh,
+            includeInactive,
+            layerMask,
+            resolveTerrainData,
+            cancellationToken: default);
+        if (prepared == null)
         {
-            var item = items[i];
-            if (item == null || item.IsCollider || item.IsShadowsOnly || item.MeshIndex < 0)
-                continue;
-            if (ShouldSkipNonSolidVisualMeshForWalk(item))
-                continue;
-            if (!includeInactive && !item.IsActive)
-                continue;
-            if ((effectiveLayerMask & (1u << (item.Layer & 31))) == 0)
-                continue;
-
-            if (item.WorldMax.X < bMin.X || item.WorldMin.X > bMax.X
-                || item.WorldMax.Y < bMin.Y || item.WorldMin.Y > bMax.Y
-                || item.WorldMax.Z < bMin.Z || item.WorldMin.Z > bMax.Z)
-            {
-                continue;
-            }
-
-            if (!string.IsNullOrEmpty(item.TerrainDataId))
-            {
-                var uMesh = (uint)item.MeshIndex < (uint)uniqueMeshes.Count ? uniqueMeshes[item.MeshIndex] : null;
-                seenTerrainInstances ??= new Dictionary<(string, Matrix4x4), int>();
-                var instKey = (item.TerrainDataId, item.WorldMatrix);
-                if (!seenTerrainInstances.ContainsKey(instKey))
-                {
-                    terrainAssetById ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                    if (!terrainAssetById.TryGetValue(item.TerrainDataId, out int terrainAssetIdx))
-                    {
-                        var td = uMesh?.SourceTerrain;
-                        if (td == null && uMesh != null && resolveTerrainData != null && uMesh.MeshPathId != 0)
-                        {
-                            td = resolveTerrainData(uMesh.MeshSourceFileName, uMesh.MeshPathId);
-                        }
-
-                        var asset = Scene3DTerrainColliderAsset.TryCreateFromTerrainData(td, copyIntoPool: false);
-                        if (asset != null)
-                        {
-                            terrainAssetIdx = builder.RegisterTerrainAsset(asset);
-                            terrainAssetById[item.TerrainDataId] = terrainAssetIdx;
-                        }
-                        else
-                        {
-                            terrainAssetIdx = -1;
-                            terrainAssetById[item.TerrainDataId] = -1;
-                        }
-                    }
-
-                    if (terrainAssetIdx >= 0)
-                    {
-                        builder.AddTerrainColliderInstance(
-                            terrainAssetIdx,
-                            item.WorldMatrix,
-                            layer: item.Layer,
-                            isActive: item.IsActive,
-                            isTrigger: false,
-                            sourceItemIndex: item.Index,
-                            isVisualFallback: true);
-                        seenTerrainInstances[instKey] = terrainAssetIdx;
-                    }
-                }
-                continue;
-            }
-
-            meshBvhByUniqueIdx ??= new Dictionary<int, int>();
-            if (!meshBvhByUniqueIdx.TryGetValue(item.MeshIndex, out int bvhIdx))
-            {
-                var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes, resolveMesh);
-                bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
-                meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
-            }
-
-            // Only index real triangle geometry for visual-mesh collision; never convert unresolved
-            // visual meshes (sky domes, clouds, fog boxes, rooms, or terrain tiles) into solid AABB boxes.
-            if (bvhIdx >= 0)
-            {
-                builder.AddMeshColliderInstance(
-                    bvhIdx,
-                    item.WorldMatrix,
-                    item.Layer,
-                    item.IsActive,
-                    isTrigger: false,
-                    isVisualFallback: true,
-                    item.Index);
-            }
+            return false;
         }
 
-        _visualMeshOverlay = builder.Build();
-        _visualBubbleSnapshot = snapshot;
-        _visualBubbleCenter = centerPosition;
-        _visualBubbleRadius = safeRadius;
-        _visualBubbleIncludeInactive = includeInactive;
-        _visualBubbleLayerMask = layerMask;
-        _visualBubbleInitialized = true;
-        _visualMeshBubbleVersion++;
-        return true;
+        return ApplyPreparedVisualMeshProximityBubble(prepared);
     }
 
     /// <summary>
@@ -1757,20 +2276,26 @@ public sealed class Scene3DColliderIndex : IDisposable
 
     private void ClearVisualMeshProximityBubbleCore(bool bumpVersion)
     {
-        bool hadBubble = _visualMeshOverlay != null || _visualBubbleInitialized;
-        if (_visualMeshOverlay != null)
+        Scene3DColliderIndex? oldOverlay;
+        lock (_bubbleSync)
         {
-            _visualMeshOverlay.Dispose();
-            _visualMeshOverlay = null;
+            bool hadBubble = _visualMeshOverlay != null || _visualBubbleInitialized;
+            oldOverlay = _visualMeshOverlay;
+            Volatile.Write(ref _visualMeshOverlay, null);
+            _visualBubbleSnapshot = null;
+            _visualBubbleInitialized = false;
+            _visualBubbleRadius = 0f;
+            _visualBubbleCenter = Vector3.Zero;
+            Volatile.Write(ref _lastVisualMeshBubbleReusedBvhCount, 0);
+            Volatile.Write(ref _lastVisualMeshBubbleBuiltBvhCount, 0);
+            Volatile.Write(ref _lastVisualMeshBubbleReusedTerrainCount, 0);
+            Volatile.Write(ref _lastVisualMeshBubbleBuiltTerrainCount, 0);
+            if (bumpVersion && hadBubble)
+            {
+                Interlocked.Increment(ref _visualMeshBubbleVersion);
+            }
         }
-        _visualBubbleSnapshot = null;
-        _visualBubbleInitialized = false;
-        _visualBubbleRadius = 0f;
-        _visualBubbleCenter = Vector3.Zero;
-        if (bumpVersion && hadBubble)
-        {
-            _visualMeshBubbleVersion++;
-        }
+        oldOverlay?.Dispose();
     }
 
     /// <summary>
@@ -1785,7 +2310,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     {
         ArgumentNullException.ThrowIfNull(destination);
         destination.Clear();
-        if (_disposed)
+        if (IsDisposed)
         {
             return 0;
         }
@@ -1806,8 +2331,8 @@ public sealed class Scene3DColliderIndex : IDisposable
             AppendDepthOcclusionTrianglesFromIndex(this, destination, filter, hasRegion, rMin, rMax);
         }
 
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? _visualMeshOverlay : null;
-        if (overlay != null && !overlay._disposed)
+        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
+        if (overlay != null && !overlay.IsDisposed)
         {
             AppendDepthOcclusionTrianglesFromIndex(overlay, destination, filter, hasRegion, rMin, rMax);
         }
@@ -1829,6 +2354,14 @@ public sealed class Scene3DColliderIndex : IDisposable
             return;
         }
 
+        if (hasRegion
+            && (source.BoundsMax.X < rMin.X || source.BoundsMin.X > rMax.X
+                || source.BoundsMax.Y < rMin.Y || source.BoundsMin.Y > rMax.Y
+                || source.BoundsMax.Z < rMin.Z || source.BoundsMin.Z > rMax.Z))
+        {
+            return;
+        }
+
         var minX = source._minX!;
         var minY = source._minY!;
         var minZ = source._minZ!;
@@ -1840,53 +2373,150 @@ public sealed class Scene3DColliderIndex : IDisposable
         var layers = source._layers!;
         var payloadIndices = source._payloadIndices!;
 
+        float rMinX = rMin.X, rMinY = rMin.Y, rMinZ = rMin.Z;
+        float rMaxX = rMax.X, rMaxY = rMax.Y, rMaxZ = rMax.Z;
+
+        if (hasRegion && source._nodeCount > 0 && count > 64)
+        {
+            var nodes = source._nodes!;
+            var ordered = source._orderedSlots!;
+            Span<int> stack = stackalloc int[128];
+            int sp = 0;
+            stack[sp++] = 0;
+
+            while (sp > 0)
+            {
+                int nodeIdx = stack[--sp];
+                ref readonly var node = ref nodes[nodeIdx];
+                if (node.MaxX < rMinX || node.MinX > rMaxX
+                    || node.MaxY < rMinY || node.MinY > rMaxY
+                    || node.MaxZ < rMinZ || node.MinZ > rMaxZ)
+                {
+                    continue;
+                }
+
+                if (node.Count > 0)
+                {
+                    int end = node.FirstOrRight + node.Count;
+                    for (int i = node.FirstOrRight; i < end; i++)
+                    {
+                        int slot = ordered[i];
+                        if (maxX[slot] < rMinX || minX[slot] > rMaxX
+                            || maxY[slot] < rMinY || minY[slot] > rMaxY
+                            || maxZ[slot] < rMinZ || minZ[slot] > rMaxZ)
+                        {
+                            continue;
+                        }
+                        if (!filter.Matches((Scene3DColliderFlags)flagsArr[slot], layers[slot]))
+                        {
+                            continue;
+                        }
+
+                        bool fullyInside = minX[slot] >= rMinX && maxX[slot] <= rMaxX
+                            && minY[slot] >= rMinY && maxY[slot] <= rMaxY
+                            && minZ[slot] >= rMinZ && maxZ[slot] <= rMaxZ;
+                        EmitColliderOcclusionShape(
+                            source,
+                            (Scene3DColliderShapeType)shapeTypes[slot],
+                            payloadIndices[slot],
+                            dst,
+                            hasRegion: true,
+                            fullyInsideRegion: fullyInside,
+                            rMin,
+                            rMax);
+                    }
+                }
+                else if (sp + 2 <= stack.Length)
+                {
+                    stack[sp++] = node.FirstOrRight;
+                    stack[sp++] = nodeIdx + 1;
+                }
+            }
+            return;
+        }
+
         for (int i = 0; i < count; i++)
         {
-            var flags = (Scene3DColliderFlags)flagsArr[i];
-            if (!filter.Matches(flags, layers[i]))
-            {
-                continue;
-            }
-
             if (hasRegion
-                && (maxX[i] < rMin.X || minX[i] > rMax.X
-                    || maxY[i] < rMin.Y || minY[i] > rMax.Y
-                    || maxZ[i] < rMin.Z || minZ[i] > rMax.Z))
+                && (maxX[i] < rMinX || minX[i] > rMaxX
+                    || maxY[i] < rMinY || minY[i] > rMaxY
+                    || maxZ[i] < rMinZ || minZ[i] > rMaxZ))
             {
                 continue;
             }
 
-            int payload = payloadIndices[i];
-            switch ((Scene3DColliderShapeType)shapeTypes[i])
+            if (!filter.Matches((Scene3DColliderFlags)flagsArr[i], layers[i]))
             {
-                case Scene3DColliderShapeType.Mesh:
-                    AppendMeshOcclusionTriangles(source, payload, dst);
-                    break;
-                case Scene3DColliderShapeType.Box:
-                    AppendBoxOcclusionTriangles(in source._boxes![payload], dst);
-                    break;
-                case Scene3DColliderShapeType.Sphere:
-                    AppendSphereOcclusionTriangles(in source._spheres![payload], dst);
-                    break;
-                case Scene3DColliderShapeType.Capsule:
-                    AppendCapsuleOcclusionTriangles(in source._capsules![payload], dst);
-                    break;
-                case Scene3DColliderShapeType.Terrain:
-                    AppendTerrainOcclusionTriangles(source, payload, dst, hasRegion, rMin, rMax);
-                    break;
+                continue;
             }
+
+            bool fullyInside = !hasRegion
+                || (minX[i] >= rMinX && maxX[i] <= rMaxX
+                    && minY[i] >= rMinY && maxY[i] <= rMaxY
+                    && minZ[i] >= rMinZ && maxZ[i] <= rMaxZ);
+            EmitColliderOcclusionShape(
+                source,
+                (Scene3DColliderShapeType)shapeTypes[i],
+                payloadIndices[i],
+                dst,
+                hasRegion,
+                fullyInside,
+                rMin,
+                rMax);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EmitColliderOcclusionShape(
+        Scene3DColliderIndex source,
+        Scene3DColliderShapeType shapeType,
+        int payload,
+        Scene3DDepthOcclusionTriangleBuffer dst,
+        bool hasRegion,
+        bool fullyInsideRegion,
+        Vector3 rMin,
+        Vector3 rMax)
+    {
+        switch (shapeType)
+        {
+            case Scene3DColliderShapeType.Mesh:
+                AppendMeshOcclusionTriangles(source, payload, dst, hasRegion, fullyInsideRegion, rMin, rMax);
+                break;
+            case Scene3DColliderShapeType.Box:
+                AppendBoxOcclusionTriangles(in source._boxes![payload], dst);
+                break;
+            case Scene3DColliderShapeType.Sphere:
+                AppendSphereOcclusionTriangles(in source._spheres![payload], dst);
+                break;
+            case Scene3DColliderShapeType.Capsule:
+                AppendCapsuleOcclusionTriangles(in source._capsules![payload], dst);
+                break;
+            case Scene3DColliderShapeType.Terrain:
+                AppendTerrainOcclusionTriangles(source, payload, dst, hasRegion, rMin, rMax);
+                break;
         }
     }
 
     private static void AppendMeshOcclusionTriangles(
         Scene3DColliderIndex source,
         int payloadIndex,
-        Scene3DDepthOcclusionTriangleBuffer dst)
+        Scene3DDepthOcclusionTriangleBuffer dst,
+        bool hasRegion,
+        bool fullyInsideRegion,
+        Vector3 rMin,
+        Vector3 rMax)
     {
         ref readonly var inst = ref source._meshInstances![payloadIndex];
         var bvh = source._meshBvhs![inst.BvhAssetIndex];
         if (bvh.IsDisposed || bvh.TriangleCount <= 0)
         {
+            return;
+        }
+
+        if (hasRegion && !fullyInsideRegion && bvh.TriangleCount > 64)
+        {
+            Scene3DSceneBuilder.TransformAabb(rMin, rMax, inst.InvWorldMatrix, out var qMin, out var qMax);
+            bvh.AppendOcclusionTrianglesInLocalAabb(qMin, qMax, in inst.WorldMatrix, dst);
             return;
         }
 
@@ -2353,7 +2983,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     /// </summary>
     public int QueryAabb(Vector3 min, Vector3 max, Span<int> results, ColliderQueryFilter filter)
     {
-        if (_disposed || results.IsEmpty) return 0;
+        if (IsDisposed || results.IsEmpty) return 0;
 
         int written = 0;
         bool queryPrimary = _nodeCount > 0 && (!filter.OnlyVisualFallback || _hasVisualFallbackEntries);
@@ -2411,8 +3041,8 @@ public sealed class Scene3DColliderIndex : IDisposable
             }
         }
 
-        var overlay = _visualMeshOverlay;
-        if (overlay != null && (filter.IncludeVisualFallback || filter.OnlyVisualFallback) && written < results.Length)
+        var overlay = Volatile.Read(ref _visualMeshOverlay);
+        if (overlay != null && !overlay.IsDisposed && (filter.IncludeVisualFallback || filter.OnlyVisualFallback) && written < results.Length)
         {
             int overlayWritten = overlay.QueryAabb(min, max, results.Slice(written), filter);
             for (int i = 0; i < overlayWritten; i++)
@@ -2436,7 +3066,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     {
         terrainY = float.NegativeInfinity;
         terrainNormal = Vector3.UnitY;
-        if (_disposed)
+        if (IsDisposed)
             return false;
 
         bool hit = false;
@@ -2474,8 +3104,8 @@ public sealed class Scene3DColliderIndex : IDisposable
             }
         }
 
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? _visualMeshOverlay : null;
-        if (overlay != null && overlay.SampleTerrainHeight(worldPos, out float visY, out var visN, filter) && visY > bestY)
+        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
+        if (overlay != null && !overlay.IsDisposed && overlay.SampleTerrainHeight(worldPos, out float visY, out var visN, filter) && visY > bestY)
         {
             bestY = visY;
             bestNormal = visN;
@@ -2501,12 +3131,12 @@ public sealed class Scene3DColliderIndex : IDisposable
         ColliderQueryFilter filter)
     {
         hit = default;
-        if (_disposed || maxDistance <= 0f)
+        if (IsDisposed || maxDistance <= 0f)
             return false;
 
         bool hasPrimary = _nodeCount > 0 && (!filter.OnlyVisualFallback || _hasVisualFallbackEntries);
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? _visualMeshOverlay : null;
-        if (!hasPrimary && (overlay == null || overlay._nodeCount <= 0))
+        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
+        if (!hasPrimary && (overlay == null || overlay.IsDisposed || overlay._nodeCount <= 0))
             return false;
 
         float dirLenSq = direction.LengthSquared();
@@ -2670,7 +3300,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         Span<ColliderContact> outContacts,
         ColliderQueryFilter filter)
     {
-        if (_disposed || outContacts.IsEmpty || capsuleRadius <= 0f)
+        if (IsDisposed || outContacts.IsEmpty || capsuleRadius <= 0f)
             return 0;
 
         int contactCount = 0;
@@ -2679,8 +3309,8 @@ public sealed class Scene3DColliderIndex : IDisposable
             ComputeCapsuleContactsInto(capsuleP0, capsuleP1, capsuleRadius, outContacts, ref contactCount, filter, colliderIndexOffset: 0);
         }
 
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? _visualMeshOverlay : null;
-        if (overlay != null && overlay._nodeCount > 0)
+        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
+        if (overlay != null && !overlay.IsDisposed && overlay._nodeCount > 0)
         {
             overlay.ComputeCapsuleContactsInto(capsuleP0, capsuleP1, capsuleRadius, outContacts, ref contactCount, filter, colliderIndexOffset: _colliderCount);
         }
@@ -2697,7 +3327,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         ColliderQueryFilter filter,
         int colliderIndexOffset)
     {
-        if (_disposed || _nodeCount <= 0)
+        if (IsDisposed || _nodeCount <= 0)
             return;
 
         var pad = new Vector3(capsuleRadius + 1e-4f);
@@ -3952,8 +4582,7 @@ public sealed class Scene3DColliderIndex : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
 
         ClearVisualMeshProximityBubble();
 
@@ -3979,21 +4608,23 @@ public sealed class Scene3DColliderIndex : IDisposable
         {
             for (int i = 0; i < _meshBvhCount; i++)
             {
-                _meshBvhs[i]?.Dispose();
+                _meshBvhs[i]?.ReleaseRef();
                 _meshBvhs[i] = null!;
             }
             _meshBvhs = null;
         }
+        _meshBvhUniqueKeys = null;
 
         if (_terrainAssets != null)
         {
             for (int i = 0; i < _terrainAssetCount; i++)
             {
-                _terrainAssets[i]?.Dispose();
+                _terrainAssets[i]?.ReleaseRef();
                 _terrainAssets[i] = null!;
             }
             _terrainAssets = null;
         }
+        _terrainAssetKeys = null;
 
         ReturnPool(ref _nodes);
         ReturnPool(ref _orderedSlots);
@@ -4155,7 +4786,11 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
     private int _terrainInstanceCount;
 
     private readonly List<CompactMeshColliderBvh> _meshBvhs = new();
+    private readonly List<int> _meshBvhUniqueKeys = new();
+    private bool _hasAnyMeshBvhUniqueKey;
     private readonly List<Scene3DTerrainColliderAsset> _terrainAssets = new();
+    private readonly List<string?> _terrainAssetKeys = new();
+    private bool _hasAnyTerrainAssetKey;
     private long _totalMeshTriangles;
 
     private Vector3 _boundsMin = new(float.PositiveInfinity);
@@ -4179,19 +4814,29 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
     }
 
     public int RegisterMeshColliderBvh(CompactMeshColliderBvh bvh)
+        => RegisterMeshColliderBvh(bvh, uniqueMeshIndex: -1);
+
+    internal int RegisterMeshColliderBvh(CompactMeshColliderBvh bvh, int uniqueMeshIndex)
     {
         ArgumentNullException.ThrowIfNull(bvh);
         int idx = _meshBvhs.Count;
         _meshBvhs.Add(bvh);
+        _meshBvhUniqueKeys.Add(uniqueMeshIndex);
+        if (uniqueMeshIndex >= 0) _hasAnyMeshBvhUniqueKey = true;
         _totalMeshTriangles += bvh.TriangleCount;
         return idx;
     }
 
     public int RegisterTerrainAsset(Scene3DTerrainColliderAsset asset)
+        => RegisterTerrainAsset(asset, terrainDataId: null);
+
+    internal int RegisterTerrainAsset(Scene3DTerrainColliderAsset asset, string? terrainDataId)
     {
         ArgumentNullException.ThrowIfNull(asset);
         int idx = _terrainAssets.Count;
         _terrainAssets.Add(asset);
+        _terrainAssetKeys.Add(terrainDataId);
+        if (!string.IsNullOrEmpty(terrainDataId)) _hasAnyTerrainAssetKey = true;
         return idx;
     }
 
@@ -4340,7 +4985,9 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
             _terrainInstances, _terrainInstanceCount,
             _meshBvhs.Count > 0 ? _meshBvhs.ToArray() : null, _meshBvhs.Count, _totalMeshTriangles,
             _terrainAssets.Count > 0 ? _terrainAssets.ToArray() : null, _terrainAssets.Count,
-            bMin, bMax);
+            bMin, bMax,
+            _hasAnyMeshBvhUniqueKey ? _meshBvhUniqueKeys.ToArray() : null,
+            _hasAnyTerrainAssetKey ? _terrainAssetKeys.ToArray() : null);
 
         // Ownership transferred to Scene3DColliderIndex
         _minX = _minY = _minZ = _maxX = _maxY = _maxZ = null;
@@ -4348,7 +4995,9 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
         _payloadIndices = _sourceItemIndices = null;
         _boxes = null; _spheres = null; _capsules = null; _meshInstances = null; _terrainInstances = null;
         _meshBvhs.Clear();
+        _meshBvhUniqueKeys.Clear();
         _terrainAssets.Clear();
+        _terrainAssetKeys.Clear();
         return index;
     }
 
@@ -4432,10 +5081,12 @@ public sealed class Scene3DColliderIndexBuilder : IDisposable
         ReturnPool(ref _payloadIndices); ReturnPool(ref _sourceItemIndices);
         ReturnPool(ref _boxes); ReturnPool(ref _spheres); ReturnPool(ref _capsules);
         ReturnPool(ref _meshInstances); ReturnPool(ref _terrainInstances);
-        for (int i = 0; i < _meshBvhs.Count; i++) _meshBvhs[i].Dispose();
-        for (int i = 0; i < _terrainAssets.Count; i++) _terrainAssets[i].Dispose();
+        for (int i = 0; i < _meshBvhs.Count; i++) _meshBvhs[i].ReleaseRef();
+        for (int i = 0; i < _terrainAssets.Count; i++) _terrainAssets[i].ReleaseRef();
         _meshBvhs.Clear();
+        _meshBvhUniqueKeys.Clear();
         _terrainAssets.Clear();
+        _terrainAssetKeys.Clear();
     }
 
     private static void ReturnPool<T>(ref T[]? arr) where T : unmanaged

@@ -290,6 +290,7 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         _isProjectScanComplete = isProjectScanComplete;
     }
 
+    internal bool IsDisposed => _disposed;
     internal int OpenBundleCount => Volatile.Read(ref _openBundleCount);
     internal long OpenBundleEstimatedBytes => Volatile.Read(ref _openBundleEstimatedBytes);
     internal long OpenByteCapUsedBytes => Volatile.Read(ref _openByteCapUsedBytes);
@@ -3442,13 +3443,19 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
 
     internal TerrainData? TryReadTerrainDataEphemeral(string fileName, string? originalPath, long pathId, CancellationToken token)
     {
-        if (_disposed || string.IsNullOrWhiteSpace(fileName) || pathId == 0)
+        if (_disposed || token.IsCancellationRequested || string.IsNullOrWhiteSpace(fileName) || pathId == 0)
         {
             return null;
         }
 
+        _evictionLock.EnterReadLock();
         try
         {
+            if (_disposed || token.IsCancellationRequested)
+            {
+                return null;
+            }
+
             string effectiveFile = fileName;
             string? effectiveOriginalPath = originalPath;
             if (string.IsNullOrWhiteSpace(effectiveOriginalPath))
@@ -3466,11 +3473,19 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         {
             return null;
         }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && NeedsLruTrim())
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
+        }
     }
 
     internal Mesh? TryReadMeshEphemeral(Scene3DUniqueMesh unique, CancellationToken token)
     {
-        if (_disposed || unique == null)
+        if (_disposed || unique == null || token.IsCancellationRequested)
         {
             return null;
         }
@@ -3485,8 +3500,14 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             return null;
         }
 
+        _evictionLock.EnterReadLock();
         try
         {
+            if (_disposed || token.IsCancellationRequested)
+            {
+                return null;
+            }
+
             string rawFile = unique.MeshSourceFileName;
             string effectiveFile = rawFile;
             string? indexedOriginalPath = unique.MeshOriginalPath;
@@ -3540,6 +3561,14 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         catch
         {
             return null;
+        }
+        finally
+        {
+            _evictionLock.ExitReadLock();
+            if (!_disposed && NeedsLruTrim())
+            {
+                TryTrimLruToCapacity(blocking: false);
+            }
         }
 
         return null;
