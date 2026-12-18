@@ -175,7 +175,11 @@ public partial class MainWindow
         {
             PreviewSession.IsLoading = false;
             bool renderedWithOpenGl = preview.BackendKind == ShaderPreviewBackendKind.OpenGL;
-            var diagnostic = ShaderConversionClassifier.ClassifyPreview(
+            var diagnostic = preview.HdrpLitSurface is { } surface
+                ? ShaderConversionClassifier.ClassifyPreviewFromSurface(surface, _shaderPreviewUnityVersion,
+                    OperatingSystem.IsWindows(), d3d11Rendered: false, isMaterialPreview: true,
+                    renderedBackendName: preview.BackendName, renderPipelineLabel: "HDRP")
+                : ShaderConversionClassifier.ClassifyPreview(
                 string.IsNullOrWhiteSpace(shaderName) ? _shaderPreviewShaderName : shaderName,
                 _shaderPreviewUnityVersion,
                 OperatingSystem.IsWindows(),

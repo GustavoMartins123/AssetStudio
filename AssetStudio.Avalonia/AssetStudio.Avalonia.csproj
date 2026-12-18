@@ -41,7 +41,15 @@
     <EmbeddedResource Include="Services\Pipelines\HdrpLit.dxbc" LogicalName="HdrpLit.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpLitProbeBlend.dxbc" LogicalName="HdrpLitProbeBlend.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpLitScreen.dxbc" LogicalName="HdrpLitScreen.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitApv.dxbc" LogicalName="HdrpLitApv.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitScreenApv.dxbc" LogicalName="HdrpLitScreenApv.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitAdvanced.dxbc" LogicalName="HdrpLitAdvanced.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitAdvancedScreen.dxbc" LogicalName="HdrpLitAdvancedScreen.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitAdvancedApv.dxbc" LogicalName="HdrpLitAdvancedApv.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpLitAdvancedScreenApv.dxbc" LogicalName="HdrpLitAdvancedScreenApv.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpBloomFilter.dxbc" LogicalName="HdrpBloomFilter.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpSsao.dxbc" LogicalName="HdrpSsao.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\HdrpSsaoBlur.dxbc" LogicalName="HdrpSsaoBlur.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpVolumetricFog.dxbc" LogicalName="HdrpVolumetricFog.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpProbeFilter.dxbc" LogicalName="HdrpProbeFilter.dxbc" />
     <AvaloniaResource Include="Assets\as.ico" />

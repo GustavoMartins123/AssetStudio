@@ -774,6 +774,22 @@ public partial class MainWindow
                             MaterialAssetId: rootMatAssetId,
                             MaterialSourceFileName: rootMatSfName,
                             MaterialPathId: rootMat.m_PathID,
+                            HdrpLit: pbr.HdrpLit?.ResolveMaps(map =>
+                            {
+                                foreach (var owner in variantChain)
+                                {
+                                    if (owner.m_SavedProperties?.m_TexEnvs is not { } slots) continue;
+                                    foreach (var slot in slots)
+                                    {
+                                        if (slot.Key != map.Property || slot.Value?.m_Texture is not { IsNull: false } ptr) continue;
+                                        if (ptr.TryGet(out var value) && value is Texture2D texture)
+                                            return map with { AssetId = GetPreviewObjectKey(texture), Texture = texture };
+                                        if (FindTextureHandleForPPtr(owner, ptr) is { } handle)
+                                            return map with { AssetId = handle.UniqueID };
+                                    }
+                                }
+                                throw new InvalidOperationException($"Cannot resolve HDRP texture {map.Property}.");
+                            }),
                             IsVertexColorMaterial: isVertexColorMaterial);
                     }
 
@@ -1407,6 +1423,9 @@ public partial class MainWindow
             if (renderItem == null) continue;
             if (renderItem.TextureIndex >= 0) baseMapTextureIndices.Add(renderItem.TextureIndex);
             if (renderItem.MaskTextureIndex >= 0) maskTextureIndices.Add(renderItem.MaskTextureIndex);
+            if (renderItem.HdrpLit is { } lit)
+                foreach (var map in lit.Maps)
+                    (map.Srgb ? baseMapTextureIndices : maskTextureIndices).Add(map.TextureIndex);
         }
 
         // Prioritize BaseMap textures before Normal/Mask/Emission maps so visible surfaces receive diffuse maps first.
@@ -1863,6 +1882,13 @@ public partial class MainWindow
             DirectTexture = directBaseTex,
             DirectNormalTexture = directNormalTex,
             DirectMaskTexture = directMaskTex,
+            HdrpLit = pbr.HdrpLit?.ResolveMaps(map =>
+            {
+                string textureId = string.Empty;
+                Texture2D? texture = null;
+                TryResolveSlotTexture(map.Property, ref textureId, ref texture);
+                return map with { AssetId = textureId, Texture = texture };
+            }),
             DirectEmissionTexture = directEmissionTex
         };
     }

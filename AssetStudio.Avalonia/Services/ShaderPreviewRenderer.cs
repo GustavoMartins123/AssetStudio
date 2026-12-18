@@ -1015,7 +1015,7 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
         return mesh.Count;
     }
 
-    private static (NumericsMatrix4x4 View, NumericsVector3 Eye) CameraView(ShaderPreviewCamera camera, bool skybox)
+    internal static (NumericsMatrix4x4 View, NumericsVector3 Eye) CameraView(ShaderPreviewCamera camera, bool skybox)
     {
         var eye = new NumericsVector3(MathF.Sin(camera.Yaw) * MathF.Cos(camera.Pitch), MathF.Sin(camera.Pitch),
             MathF.Cos(camera.Yaw) * MathF.Cos(camera.Pitch)) * camera.Distance;

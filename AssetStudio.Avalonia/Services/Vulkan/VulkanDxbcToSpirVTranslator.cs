@@ -2395,10 +2395,10 @@ internal sealed class VulkanDxbcToSpirVTranslator
                     EmitUnaryFloatOp(inst, 211u);
                     return;
                 case DxbcOpcode.DerivRtxCoarse:
-                    EmitUnaryFloatOp(inst, 212u);
+                    EmitUnaryFloatOp(inst, 213u); // OpDPdxCoarse
                     return;
                 case DxbcOpcode.DerivRtyCoarse:
-                    EmitUnaryFloatOp(inst, 213u);
+                    EmitUnaryFloatOp(inst, 214u); // OpDPdyCoarse
                     return;
                 case DxbcOpcode.Eq:
                     EmitFloatCompare(inst, 180u); // OpFOrdEqual

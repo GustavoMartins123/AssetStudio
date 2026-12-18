@@ -6,7 +6,9 @@ using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -1354,10 +1356,16 @@ public sealed class RendererOptimizationCoherenceTests
     // 11. Reusable Readback Buffer (Backwards-Compatible Default + 4-Slot Ring)
     // -------------------------------------------------------------------------
 
-    [Fact]
-    public void ReusableReadbackBuffer_PreservesDefaultIsolation_ReusesFourSlotRingWithZeroPixelDiff_AndCutsPerFrameAllocs()
+    [Theory]
+    [InlineData("dx11")]
+    [InlineData("vulkan")]
+    [InlineData("opengl")]
+    [InlineData("opengl41")]
+    public void ReusableReadbackBuffer_PreservesDefaultIsolation_ReusesFourSlotRingWithZeroPixelDiff_AndCutsPerFrameAllocs(string backend)
     {
-        if (!IsD3D11Available())
+        if (backend == "dx11" && !IsD3D11Available() ||
+            backend == "vulkan" && !VulkanPreviewDevice.IsAvailable() ||
+            backend is "opengl" or "opengl41" && !OpenGlOffscreenContext.IsAvailable(out _))
         {
             return;
         }
@@ -1380,7 +1388,16 @@ public sealed class RendererOptimizationCoherenceTests
             new(0, MaterialKey: -1, MeshKey: 1, WorldUnity: Matrix4x4.Identity, ViewDepth: 4.5f, IsFallbackPbr: true)
         };
 
-        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        IShaderPreviewDevice device = backend switch
+        {
+            "dx11" => new D3D11PreviewDevice(),
+            "vulkan" => new VulkanPreviewDevice(),
+            "opengl" => new OpenGlPreviewDevice(),
+            "opengl41" => new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: true),
+            _ => throw new ArgumentOutOfRangeException(nameof(backend))
+        };
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+        using var context = device.EnterContextScope();
         renderer.SetFallbackMaterial(-1, fallbackMat);
         AddCompactBoxMesh(renderer, meshKey: 1);
 
@@ -1390,6 +1407,7 @@ public sealed class RendererOptimizationCoherenceTests
         var def1 = renderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None, defaultOpts, null, camera.NearPlane, camera.FarPlane);
         Assert.Equal(expectedBytes, def0.RgbaPixels.Length);
         Assert.False(ReferenceEquals(def0.RgbaPixels, def1.RgbaPixels), "Default ReuseReadbackBuffer=false must allocate distinct buffers per frame.");
+        long managedBeforeReuse = renderer.CaptureMemoryMetrics().ManagedBufferBytes;
 
         // 2. ReuseReadbackBuffer = true uses a 4-slot ring (slots 0..3 distinct, slot 4 == slot 0, slot 5 == slot 1) with 0 px diff.
         var reuseOpts = defaultOpts with { ReuseReadbackBuffer = true };
@@ -1411,14 +1429,17 @@ public sealed class RendererOptimizationCoherenceTests
         Assert.True(ReferenceEquals(ringBuffers[4], ringBuffers[0]), "Frame 4 must wrap and reuse ring slot 0.");
         Assert.True(ReferenceEquals(ringBuffers[5], ringBuffers[1]), "Frame 5 must wrap and reuse ring slot 1.");
         var memory = renderer.CaptureMemoryMetrics();
-        Assert.Equal(4L * expectedBytes, memory.ManagedBufferBytes);
-        Assert.Equal(expectedBytes, memory.StagingBytes);
+        Assert.Equal(4L * expectedBytes, memory.ManagedBufferBytes - managedBeforeReuse);
+        Assert.Equal(device is OpenGlPreviewDevice ? 0 : expectedBytes, memory.StagingBytes);
 
-        var shared = renderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None,
-            reuseOpts with { UseSharedPresent = true }, null, camera.NearPlane, camera.FarPlane);
-        Assert.NotEqual(0, shared.SharedPresentHandle);
-        Assert.Equal(def0.RgbaPixels, shared.RgbaPixels);
-        Assert.Equal(memory.StagingBytes, renderer.CaptureMemoryMetrics().StagingBytes);
+        if (device is D3D11PreviewDevice)
+        {
+            var shared = renderer.Render(draws, view, proj, eye, width, height, 0f, CancellationToken.None,
+                reuseOpts with { UseSharedPresent = true }, null, camera.NearPlane, camera.FarPlane);
+            Assert.NotEqual(0, shared.SharedPresentHandle);
+            Assert.Equal(def0.RgbaPixels, shared.RgbaPixels);
+            Assert.Equal(memory.StagingBytes, renderer.CaptureMemoryMetrics().StagingBytes);
+        }
 
         // 3. Steady-state allocation check: ReuseReadbackBuffer = true eliminates the 262 KB/frame pixel array churn!
         long allocBeforeDefault = GC.GetAllocatedBytesForCurrentThread();
@@ -1438,6 +1459,14 @@ public sealed class RendererOptimizationCoherenceTests
         _output.WriteLine($"Readback 256x256 allocs/frame: default={bytesPerFrameDefault:N0} B vs reuse={bytesPerFrameReuse:N0} B");
         Assert.True(bytesPerFrameDefault >= expectedBytes, $"Expected default readback to allocate >= {expectedBytes} B/frame, got {bytesPerFrameDefault}.");
         Assert.True(bytesPerFrameReuse < 16_384, $"Expected steady-state reusable readback allocs < 16 KB/frame, got {bytesPerFrameReuse} B/frame.");
+
+        var resized = renderer.Render(draws, view, proj, eye, 127, 91, 0f, CancellationToken.None,
+            reuseOpts, null, camera.NearPlane, camera.FarPlane);
+        var resizedReference = renderer.Render(draws, view, proj, eye, 127, 91, 0f, CancellationToken.None,
+            defaultOpts, null, camera.NearPlane, camera.FarPlane);
+        Assert.Equal(127 * 91 * 4, resized.RgbaPixels.Length);
+        Assert.Equal(resizedReference.RgbaPixels, resized.RgbaPixels);
+        Assert.Equal(def1.RgbaPixels, def0.RgbaPixels);
     }
 
     [Fact]

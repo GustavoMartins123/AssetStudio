@@ -2207,6 +2207,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     out _hdrpDpTexturingModeFlags,
                     out _hdrpDpTransmissionFlags);
                 _hdrpDpCachedSource = profiles;
+                _hdrpLitProfileVersion++;
                 _hdrpDpInitialized = true;
 
                 _hdrpDpShapeParams.CopyTo(_hdrpDpCbScratch, 0);

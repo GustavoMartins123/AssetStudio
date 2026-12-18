@@ -47,6 +47,8 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     public IShaderPreviewRenderer Create(ShaderPreviewScene scene)
     {
         ArgumentNullException.ThrowIfNull(scene);
+        if (scene.HdrpLitPreview is { } preview)
+            return new HdrpLitPreviewRenderer(preview, CreateDevice());
         if (scene.Operations.OfType<ShaderPreviewProgramOperation>().SelectMany(operation => operation.Stages)
             .Any(stage => stage.Bytecode.AsSpan().StartsWith("\x03\x02#\x07"u8)))
         {

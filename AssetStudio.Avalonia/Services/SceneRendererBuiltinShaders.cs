@@ -166,14 +166,14 @@ internal struct SceneFrameCb
     /// <summary>Offset 368 (4B): Active additional light count clamped to [0, 16].</summary>
     public int AdditionalLightCount;
 
-    /// <summary>Offset 372 (4B): Padding to 16-byte alignment.</summary>
-    public int AdditionalLightPad0;
+    /// <summary>Offset 372 (4B): number of 32-bit light masks per screen tile.</summary>
+    public int HdrpLightTileWords;
 
-    /// <summary>Offset 376 (4B): Padding to 16-byte alignment.</summary>
-    public int AdditionalLightPad1;
+    /// <summary>Offset 376 (4B): screen tile columns.</summary>
+    public int HdrpLightTileColumns;
 
-    /// <summary>Offset 380 (4B): Padding to 16-byte alignment.</summary>
-    public int AdditionalLightPad2;
+    /// <summary>Offset 380 (4B): screen tiles per light mask plane.</summary>
+    public int HdrpLightTileCount;
 
     /// <summary>Offset 384 (256B): xyz = direction toward light (w=0) or world position (w=1).</summary>
     public Vector4Array16 AdditionalLightPos;
@@ -2514,8 +2514,37 @@ Texture2D    ShadowMaskTex      : register(t8);
 #ifdef HDRP_LIT
 Texture2D    PreIntegratedFGD   : register(t9);
 Texture2D    HdrpReflection     : register(t11);
+#ifdef HDRP_APV
+Texture3D ApvL0  : register(t16);
+Texture3D ApvL1X : register(t17);
+Texture3D ApvL1Y : register(t18);
+Texture3D ApvL1Z : register(t19);
+cbuffer HdrpLitApvCb : register(b5)
+{
+    float4 ApvMinAndScale;
+    float4 ApvInvSize;
+    float4 ApvHalfTexel;
+};
+#endif
 #if defined(HDRP_PROBE_BLEND) || defined(HDRP_LIT_SCREEN)
 Texture2D    HdrpSecondReflection : register(t12);
+
+// Same layout and tile masks as the HDRP deferred pass.
+struct HdrpLitLight
+{
+    float4 positionRange;
+    float4 colorLayers;
+    float4 forwardAngleScale;
+    float4 attenuation;
+    float4 shadowTintDimmer;
+    float4 shadowMeta;
+    float4 rightIesCut;
+    float4 upCookieMode;
+    float4 size;
+    float4 cookieScaleOffset;
+};
+StructuredBuffer<HdrpLitLight> HdrpLights : register(t20);
+StructuredBuffer<uint> HdrpLightTileMasks : register(t21);
 
 struct HdrpProbeVolume
 {
@@ -2673,13 +2702,26 @@ VsOut FallbackPbrVs(VsIn input)
     return o;
 }
 
-float3 EvaluateAmbientSH(float3 normalWS)
+float3 EvaluateAmbientSH(float3 normalWS, float3 positionWS)
 {
     float4 n = float4(normalWS, 1.0);
     float3 x1;
     x1.r = dot(SHAr, n);
     x1.g = dot(SHAg, n);
     x1.b = dot(SHAb, n);
+
+#ifdef HDRP_APV
+    float3 p = (positionWS - ApvMinAndScale.xyz) * ApvInvSize.xyz;
+    float3 edge = saturate(p);
+    float weight = saturate(1.0 - 4.0 * length(p - edge));
+    // Grid bounds are probe centers. Match AdaptiveProbeVolumeData.TryEvaluateSh.
+    float3 uvw = lerp(ApvHalfTexel.xyz, 1.0 - ApvHalfTexel.xyz, edge);
+    float3 sh = ApvL0.SampleLevel(LinearClampSampler, uvw, 0).rgb;
+    sh += ApvL1X.SampleLevel(LinearClampSampler, uvw, 0).rgb * normalWS.x;
+    sh += ApvL1Y.SampleLevel(LinearClampSampler, uvw, 0).rgb * normalWS.y;
+    sh += ApvL1Z.SampleLevel(LinearClampSampler, uvw, 0).rgb * normalWS.z;
+    x1 = lerp(x1, sh * ApvMinAndScale.w, weight);
+#endif
 
     float4 vB = n.xyzz * n.yzzx;
     float3 x2;
@@ -2831,6 +2873,71 @@ float3 ApplyFog(float3 color, float3 posWS)
     return lerp(FogColor.rgb, color, fogFactor);
 }
 
+#ifdef HDRP_LIT
+float3 SampleHdrpEnvironment(VsOut input, float3 R, float3 N, float NdotV, float perceptualRoughness)
+{
+    float p2 = perceptualRoughness * perceptualRoughness;
+    float a = 1.0 - p2;
+    float dominant = (sqrt(a) + p2) * saturate(a * a + a * NdotV * NdotV);
+    R = lerp(lerp(N, R, dominant), R, smoothstep(0.0, 1.0, p2 * p2));
+    float lod = perceptualRoughness * (1.7 - 0.7 * perceptualRoughness);
+    float4 envSample;
+    if (SpecCubeHdr.z != 0.0)
+    {
+        float mip = lod * 6.0;
+        float2 oct = R.xy / (abs(R.x) + abs(R.y) + abs(R.z));
+        if (R.z < 0.0)
+            oct = (1.0 - abs(oct.yx)) * float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
+        float padding = abs(SpecCubeHdr.z) * exp2(max(mip - 3.0, 0.0));
+        float2 probeUv = 0.5 + 0.5 * oct * (1.0 - padding);
+        envSample = HdrpReflection.SampleLevel(LinearClampSampler, probeUv, mip);
+        envSample.rgb *= SpecCubeHdr.x;
+#if defined(HDRP_PROBE_BLEND) || defined(HDRP_LIT_SCREEN)
+        bool spatial = SpecCubeHdr.z < 0.0;
+        float2 weights = float2(1.0, 0.0);
+        if (spatial)
+            weights.x = ProbeInfluence(FirstProbe, input.posWS);
+        float3 second = 0.0;
+        if (SpecCubeHdr.w > 0.0)
+        {
+            float padding1 = SpecCubeHdr.w * exp2(max(mip - 3.0, 0.0));
+            float2 uv1 = 0.5 + 0.5 * oct * (1.0 - padding1);
+            second = HdrpSecondReflection.SampleLevel(LinearClampSampler, uv1, mip).rgb * SpecCubeHdr.y;
+            weights.y = 1.0;
+            if (spatial)
+            {
+                weights.y = ProbeInfluence(SecondProbe, input.posWS);
+                if (FirstProbe.inversePositiveBlend.w > SecondProbe.inversePositiveBlend.w)
+                    weights.y = min(weights.y, 1.0 - weights.x);
+                else if (FirstProbe.inversePositiveBlend.w < SecondProbe.inversePositiveBlend.w)
+                    weights.x = min(weights.x, 1.0 - weights.y);
+                else
+                    weights /= max(1.0, weights.x + weights.y);
+            }
+        }
+        envSample.rgb = envSample.rgb * weights.x + second * weights.y;
+        float skyWeight = saturate(1.0 - weights.x - weights.y) * FirstProbe.inverseNegativeBlend.w;
+        if (spatial && skyWeight > 0.0)
+            envSample.rgb += SpecCube0.SampleLevel(LinearClampSampler, R, lod * 5.0).rgb * skyWeight;
+#endif
+    }
+    else
+    {
+        envSample = SpecCube0.SampleLevel(LinearClampSampler, R, lod * 5.0);
+    }
+    float hdrMul = max(SpecCubeHdr.x, 0.0);
+    if (SpecCubeHdr.z != 0.0)
+        hdrMul = 1.0;
+    else if (SpecCubeHdr.y > 1e-4)
+        hdrMul *= pow(max(envSample.a, 1e-4), SpecCubeHdr.y);
+    return max(envSample.rgb, 0.0) * hdrMul;
+}
+#endif
+
+#ifdef HDRP_ADVANCED
+#include "HdrpLitMaterial.hlsl"
+#endif
+
 float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 {
     float2 uv = input.uvs.xy;
@@ -2849,10 +2956,12 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     float3 albedo = max(baseTex.rgb * BaseColor.rgb * vertexColor.rgb, float3(0.0, 0.0, 0.0));
     float alpha = saturate(baseTex.a * BaseColor.a * vertexColor.a);
 
+#ifndef HDRP_ADVANCED
     if ((SurfaceFlags & FLAG_ALPHA_CLIP) != 0u)
     {
         clip(alpha - AlphaCutoff);
     }
+#endif
 
     float3 emission = max(EmissionColor.rgb, float3(0.0, 0.0, 0.0)) * max(EmissionColor.w, 0.0);
     if ((SurfaceFlags & FLAG_HAS_EMISSION) != 0u)
@@ -2881,7 +2990,11 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
         N = -N;
     }
 
-    if ((SurfaceFlags & FLAG_HAS_NORMAL) != 0u)
+    if ((SurfaceFlags & FLAG_HAS_NORMAL) != 0u
+#ifdef HDRP_ADVANCED
+        && HdrpFeatures.z == 0.0
+#endif
+        )
     {
         float4 ns = NormalMap.SampleGrad(LinearSampler, uv, uvDx, uvDy);
         float2 nxy = (ns.rg * 2.0 - 1.0) * PbrParams.z;
@@ -2944,6 +3057,13 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
             metallic = saturate(mask.b);
         }
     }
+#ifdef HDRP_ADVANCED
+    if (HdrpFeatures.z > 0.0)
+        BlendHdrpLayers(input, uv, uvDx, uvDy, dp1, dp2, albedo, alpha, metallic, smoothness, ao, N);
+    float normalGradient = max(length(ddx(N)), length(ddy(N)));
+    if ((SurfaceFlags & FLAG_ALPHA_CLIP) != 0u)
+        clip(alpha - AlphaCutoff);
+#endif
     ao = lerp(1.0, ao, saturate(PbrParams.w));
 
 #ifdef HDRP_LIT
@@ -3007,7 +3127,7 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     }
     else
     {
-        indirectDiffuse = EvaluateAmbientSH(N);
+        indirectDiffuse = EvaluateAmbientSH(N, input.posWS);
     }
 
 #ifndef HDRP_LIT
@@ -3062,6 +3182,12 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     // Standard GGX Cook-Torrance PBR path
     float3 baseF0 = isWater ? float3(0.02, 0.02, 0.02) : float3(0.04, 0.04, 0.04);
     float3 f0 = lerp(baseF0, albedo, metallic);
+#ifdef HDRP_ADVANCED
+    MaterialBSDF mat = BuildHdrpLitMaterial(input, N, V, albedo, metallic, perceptualRoughness, NdotV,
+        uvDx, uvDy, dp1, dp2, normalGradient);
+    f0 = mat.f0;
+    perceptualRoughness = mat.perceptualRoughness;
+#endif
 #ifdef HDRP_LIT
     float2 fgdUv = (float2(sqrt(NdotV), perceptualRoughness) * 63.0 + 0.5) / 64.0;
     float3 fgd = PreIntegratedFGD.SampleLevel(LinearClampSampler, fgdUv, 0.0).rgb;
@@ -3072,6 +3198,9 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
     float diffuseWeight = (1.0 - metallic) * (builtIn ? 0.96 : 1.0);
 #endif
     float3 diffuseColor = albedo * diffuseWeight;
+#ifdef HDRP_ADVANCED
+    diffuseColor = mat.diffuse;
+#endif
 
 #ifdef HDRP_LIT_SCREEN
     if (HeightFog.w > 0.0)
@@ -3086,9 +3215,60 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 #ifdef HDRP_LIT
         mainRoughness = max(roughness, MainLightDir.w);
 #endif
+#ifdef HDRP_ADVANCED
+        direct += DirectLightingBSDF(mat, V, mainL, 3u, MainLightDir.w) * (mainColor * mainShadow);
+#else
         direct += EvaluateDirectPbr(N, V, mainL, mainColor * mainShadow, diffuseColor, f0, perceptualRoughness, mainRoughness, NdotV, energy);
+#endif
     }
 
+#if defined(HDRP_PROBE_BLEND) || defined(HDRP_LIT_SCREEN)
+    uint2 tile = (uint2)input.posCS.xy / 16;
+    uint tileIndex = tile.y * (uint)AdditionalLightCount.z + tile.x;
+    float3 relativePosition = input.posWS - CameraPos.xyz;
+    [loop] for (uint word = 0; word < (uint)AdditionalLightCount.y; word++)
+    {
+        uint mask = HdrpLightTileMasks[word * (uint)AdditionalLightCount.w + tileIndex];
+        [loop] while (mask)
+        {
+            uint index = word * 32 + firstbitlow(mask);
+            mask &= mask - 1;
+            HdrpLitLight light = HdrpLights[index];
+            uint kind = asuint(light.shadowMeta.y);
+            uint lobes = asuint(light.attenuation.w);
+            if (kind > 2u || lobes == 0u || (WorldTransformParams.x >= 0.0 &&
+                (asuint(light.colorLayers.w) & (uint)WorldTransformParams.x) == 0u))
+                continue;
+            float3 L = light.positionRange.xyz;
+            float attenuation = 1.0;
+            if (kind != 0u)
+            {
+                float3 toLight = L - relativePosition;
+                float distSq = dot(toLight, toLight);
+                float range = distSq * light.positionRange.w;
+                float window = saturate(light.attenuation.y - range * range);
+                if (window <= 0.0)
+                    continue;
+                float invDistance = rsqrt(max(1e-12, distSq + light.attenuation.z));
+                if (kind == 2u)
+                {
+                    float cosAngle = dot(-toLight, light.forwardAngleScale.xyz) * invDistance;
+                    window *= saturate(cosAngle * light.forwardAngleScale.w + light.attenuation.x);
+                }
+                L = toLight * rsqrt(max(1e-12, distSq));
+                float scale = min(invDistance, 100.0) * window;
+                attenuation = scale * scale;
+            }
+            float3 lightColor = light.colorLayers.rgb * (attenuation * MainLightColor.w);
+#ifdef HDRP_ADVANCED
+            direct += DirectLightingBSDF(mat, V, L, lobes, 0.002) * lightColor;
+#else
+            direct += EvaluateDirectPbr(N, V, L, lightColor, (lobes & 1u) ? diffuseColor : 0.0, f0,
+                perceptualRoughness, max(roughness, 0.002), NdotV, (lobes & 2u) ? energy : 0.0);
+#endif
+        }
+    }
+#elif !defined(HDRP_LIT)
     int lightCount = clamp(AdditionalLightCount.x, 0, 16);
     [loop]
     for (int i = 0; i < lightCount; i++)
@@ -3123,78 +3303,49 @@ float4 FallbackPbrPs(VsOut input, bool isFrontFace : SV_IsFrontFace) : SV_Target
 
         direct += EvaluateDirectPbr(N, V, L, max(lc.rgb, float3(0.0, 0.0, 0.0)) * atten, diffuseColor, f0, perceptualRoughness, roughness, NdotV, energy);
     }
+#endif
 
     // Indirect specular IBL from unity_SpecCube0
     float3 R = reflect(-V, N);
 #ifdef HDRP_LIT
-    float p2 = perceptualRoughness * perceptualRoughness;
-    float a = 1.0 - p2;
-    float dominant = (sqrt(a) + p2) * saturate(a * a + a * NdotV * NdotV);
-    R = lerp(lerp(N, R, dominant), R, smoothstep(0.0, 1.0, p2 * p2));
-    float lod = perceptualRoughness * (1.7 - 0.7 * perceptualRoughness);
-    float4 envSample;
-    if (SpecCubeHdr.z != 0.0)
+#ifdef HDRP_ADVANCED
+    float3 iblNormal = N;
+    float iblRoughness = perceptualRoughness;
+    if (mat.hasAniso)
     {
-        float mip = lod * 6.0;
-        float2 oct = R.xy / (abs(R.x) + abs(R.y) + abs(R.z));
-        if (R.z < 0.0)
-            oct = (1.0 - abs(oct.yx)) * float2(oct.x >= 0.0 ? 1.0 : -1.0, oct.y >= 0.0 ? 1.0 : -1.0);
-        float padding = abs(SpecCubeHdr.z) * exp2(max(mip - 3.0, 0.0));
-        float2 probeUv = 0.5 + 0.5 * oct * (1.0 - padding);
-        envSample = HdrpReflection.SampleLevel(LinearClampSampler, probeUv, mip);
-        envSample.rgb *= SpecCubeHdr.x;
-#if defined(HDRP_PROBE_BLEND) || defined(HDRP_LIT_SCREEN)
-        bool spatial = SpecCubeHdr.z < 0.0;
-        float2 weights = float2(1.0, 0.0);
-        if (spatial)
-            weights.x = ProbeInfluence(FirstProbe, input.posWS);
-        float3 second = 0.0;
-        if (SpecCubeHdr.w > 0.0)
-        {
-            float padding1 = SpecCubeHdr.w * exp2(max(mip - 3.0, 0.0));
-            float2 uv1 = 0.5 + 0.5 * oct * (1.0 - padding1);
-            second = HdrpSecondReflection.SampleLevel(LinearClampSampler, uv1, mip).rgb * SpecCubeHdr.y;
-            weights.y = 1.0;
-            if (spatial)
-            {
-                weights.y = ProbeInfluence(SecondProbe, input.posWS);
-                if (FirstProbe.inversePositiveBlend.w > SecondProbe.inversePositiveBlend.w)
-                    weights.y = min(weights.y, 1.0 - weights.x);
-                else if (FirstProbe.inversePositiveBlend.w < SecondProbe.inversePositiveBlend.w)
-                    weights.x = min(weights.x, 1.0 - weights.y);
-                else
-                    weights /= max(1.0, weights.x + weights.y);
-            }
-        }
-        envSample.rgb = envSample.rgb * weights.x + second * weights.y;
-        float skyWeight = saturate(1.0 - weights.x - weights.y) * FirstProbe.inverseNegativeBlend.w;
-        if (spatial && skyWeight > 0.0)
-            envSample.rgb += SpecCube0.SampleLevel(LinearClampSampler, R, lod * 5.0).rgb * skyWeight;
+        float3 grain = mat.anisotropy >= 0.0 ? mat.B : mat.T;
+        float3 grainNormal = V - grain * dot(V, grain);
+        grainNormal *= rsqrt(max(dot(grainNormal, grainNormal), 1e-8));
+        float stretch = abs(mat.anisotropy) * saturate(1.5 * sqrt(perceptualRoughness));
+        iblNormal = normalize(lerp(N, grainNormal, stretch));
+        iblRoughness *= saturate(1.2 - abs(mat.anisotropy));
+    }
+    float3 envSpec = SampleHdrpEnvironment(input, reflect(-V, iblNormal), N, NdotV, iblRoughness);
+#else
+    float3 envSpec = SampleHdrpEnvironment(input, R, N, NdotV, perceptualRoughness);
 #endif
-    }
-    else
-    {
-        envSample = SpecCube0.SampleLevel(LinearClampSampler, R, lod * 5.0);
-    }
 #else
     float mip = perceptualRoughness * (1.7 - 0.7 * perceptualRoughness) * (builtIn ? 6.0 : 5.0);
     float4 envSample = SpecCube0.SampleLevel(LinearClampSampler, R, mip);
-#endif
     float hdrMul = max(SpecCubeHdr.x, 0.0);
-#ifdef HDRP_LIT
-    if (SpecCubeHdr.z != 0.0)
-        hdrMul = 1.0;
-    else
-#endif
     if (SpecCubeHdr.y > 1e-4)
     {
         hdrMul *= pow(max(envSample.a, 1e-4), SpecCubeHdr.y);
     }
     float3 envSpec = max(envSample.rgb, float3(0.0, 0.0, 0.0)) * hdrMul;
+#endif
 
 #ifdef HDRP_LIT
     indirectDiffuse *= fgd.z + 0.5;
     float3 indirectSpec = lerp(fgd.xxx, fgd.yyy, f0) * envSpec * energy;
+#ifdef HDRP_ADVANCED
+    if (mat.hasCoat)
+    {
+        float coatFresnel = mat.coatMask * F_Schlick1(CLEAR_COAT_F0, NdotV);
+        float3 coat = SampleHdrpEnvironment(input, R, N, NdotV, 0.0);
+        indirectSpec = indirectSpec * Sq(1.0 - coatFresnel) + coat * coatFresnel;
+    }
+#endif
 #else
     float surfaceReduction = 1.0 / (a2 + 1.0);
     float reflectivity = builtIn ? 1.0 - diffuseWeight : max(f0.r, max(f0.g, f0.b));

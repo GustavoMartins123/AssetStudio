@@ -56,6 +56,7 @@ namespace AssetStudio.Indexing
         public float NormalScale { get; init; } = 1f;
         public int MaskTextureIndex { get; init; } = -1;
         public int MaskPackingKind { get; init; }
+        public HdrpLitMaterial? HdrpLit { get; init; }
         public int EmissionTextureIndex { get; init; } = -1;
         public string Name { get; init; } = string.Empty;
         public string HierarchyPath { get; init; } = string.Empty;
@@ -124,7 +125,7 @@ namespace AssetStudio.Indexing
     public partial class SQLiteProjectIndexCache
     {
         internal const int SceneHierarchyCacheFormatVersion = 2;
-        internal const int Scene3DLayoutCacheFormatVersion = 32;
+        internal const int Scene3DLayoutCacheFormatVersion = 33;
         private const int SceneHierarchyMagic = 0x31434853; // "SHC1"
         private const int Scene3DLayoutMagic = 0x35443353; // "S3D5"
 
@@ -975,6 +976,7 @@ namespace AssetStudio.Indexing
                     bw.Write(item.MaskTextureIndex);
                     bw.Write((byte)Math.Clamp(item.MaskPackingKind, 0, 255));
                     bw.Write(item.EmissionTextureIndex);
+                    WriteHdrpLit(bw, item.HdrpLit);
                     bw.Write(item.Name ?? string.Empty);
                     bw.Write(item.HierarchyPath ?? string.Empty);
                     bw.Write((byte)Math.Clamp(item.Layer, 0, 31));
@@ -1472,6 +1474,7 @@ namespace AssetStudio.Indexing
                 int maskTexIdx = br.ReadInt32();
                 int maskPackingKind = br.ReadByte();
                 int emissionTexIdx = br.ReadInt32();
+                var hdrpLit = ReadHdrpLit(br);
                 string name = br.ReadString();
                 string hierarchyPath = br.ReadString();
                 int layer = br.ReadByte();
@@ -1534,6 +1537,7 @@ namespace AssetStudio.Indexing
                     NormalScale = float.IsFinite(normalScale) ? normalScale : 1f,
                     MaskTextureIndex = maskTexIdx,
                     MaskPackingKind = maskPackingKind,
+                    HdrpLit = hdrpLit,
                     EmissionTextureIndex = emissionTexIdx,
                     Name = name,
                     HierarchyPath = hierarchyPath,
@@ -3118,6 +3122,80 @@ namespace AssetStudio.Indexing
         }
 
         private static uint? ReadNullableUInt(BinaryReader br) => br.ReadBoolean() ? br.ReadUInt32() : null;
+
+        private static void WriteHdrpLit(BinaryWriter writer, HdrpLitMaterial? material)
+        {
+            writer.Write(material != null);
+            if (material == null) return;
+            writer.Write((byte)material.Feature);
+            writer.Write(material.CoatMask);
+            writer.Write(material.Anisotropy);
+            writer.Write(material.IridescenceMask);
+            writer.Write(material.IridescenceThickness);
+            writer.Write(material.SubsurfaceMask);
+            writer.Write(material.DiffusionProfileHash);
+            writer.Write(material.TransmissionMask);
+            writer.Write(material.Thickness);
+            WriteVec4(writer, material.ThicknessRemap);
+            WriteVec4(writer, material.LayerMaskScaleOffset);
+            writer.Write((byte)material.VertexColorMode);
+            writer.Write((byte)material.Layers.Length);
+            foreach (var layer in material.Layers)
+            {
+                WriteVec4(writer, layer.Color);
+                WriteVec4(writer, layer.ScaleOffset);
+                writer.Write(layer.Metallic);
+                writer.Write(layer.Smoothness);
+                writer.Write(layer.NormalScale);
+                WriteVec4(writer, layer.MetallicSmoothnessRemap);
+                writer.Write(layer.OcclusionMin);
+                writer.Write(layer.OcclusionMax);
+            }
+            writer.Write((byte)material.Maps.Length);
+            foreach (var map in material.Maps)
+            {
+                writer.Write(map.Property);
+                writer.Write((byte)map.Slot);
+                writer.Write(map.Srgb);
+                writer.Write(map.TextureIndex);
+            }
+        }
+
+        private static HdrpLitMaterial? ReadHdrpLit(BinaryReader reader)
+        {
+            if (!reader.ReadBoolean()) return null;
+            var material = new HdrpLitMaterial
+            {
+                Feature = (HdrpLitFeature)reader.ReadByte(),
+                CoatMask = reader.ReadSingle(),
+                Anisotropy = reader.ReadSingle(),
+                IridescenceMask = reader.ReadSingle(),
+                IridescenceThickness = reader.ReadSingle(),
+                SubsurfaceMask = reader.ReadSingle(),
+                DiffusionProfileHash = reader.ReadUInt32(),
+                TransmissionMask = reader.ReadSingle(),
+                Thickness = reader.ReadSingle(),
+                ThicknessRemap = ReadVec4(reader),
+                LayerMaskScaleOffset = ReadVec4(reader),
+                VertexColorMode = reader.ReadByte()
+            };
+            int count = reader.ReadByte();
+            if (!Enum.IsDefined(material.Feature) || count > 4 || count == 1 || (count != 0) != (material.Feature == HdrpLitFeature.Layered))
+                throw new InvalidDataException("Invalid HDRP material or layer count.");
+            var layers = new HdrpLitLayer[count];
+            for (int i = 0; i < count; i++)
+                layers[i] = new(ReadVec4(reader), ReadVec4(reader), reader.ReadSingle(), reader.ReadSingle(),
+                    reader.ReadSingle(), ReadVec4(reader), reader.ReadSingle(), reader.ReadSingle());
+            int mapCount = reader.ReadByte();
+            if (mapCount > 10) throw new InvalidDataException("Invalid HDRP map count.");
+            var maps = new HdrpLitMap[mapCount];
+            for (int i = 0; i < mapCount; i++)
+            {
+                maps[i] = new(reader.ReadString(), reader.ReadByte(), reader.ReadBoolean(), TextureIndex: reader.ReadInt32());
+                if (maps[i].Slot >= 10) throw new InvalidDataException("Invalid HDRP map slot.");
+            }
+            return material with { Maps = maps, Layers = layers };
+        }
 
         private static void WriteNullableVec2(BinaryWriter bw, System.Numerics.Vector2? value)
         {

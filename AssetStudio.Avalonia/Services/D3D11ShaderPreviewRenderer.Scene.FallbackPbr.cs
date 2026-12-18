@@ -49,6 +49,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int RenderQueue { get; } = renderQueue;
             public int DenseSlot { get; set; }
             public ulong ShadowRevision { get; set; }
+            public HdrpLitResources? HdrpLit { get; init; }
         }
 
         private FallbackSceneMaterial?[] _denseFallbackMaterials = new FallbackSceneMaterial?[64];
@@ -153,6 +154,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             material.ShadowRevision = ++_shadowResourceRevision;
             if (TryGetFallbackMaterialSlot(key, out int existingSlot))
             {
+                ReleaseHdrpLit(_denseFallbackMaterials[existingSlot]);
                 material.DenseSlot = existingSlot;
                 _denseFallbackMaterials[existingSlot] = material;
                 return;
@@ -200,6 +202,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
+            ReleaseHdrpLit(_denseFallbackMaterials[slot]);
             _denseFallbackMaterials[slot] = null;
             _freeFallbackSlots.Push(slot);
             _fallbackMaterialCount--;
@@ -260,11 +263,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                 bool transparent = data.AlphaMode == 2;
                 int queue = data.RenderQueue > 0 ? data.RenderQueue : (transparent ? 3000 : (alphaClip ? 2450 : 2000));
-                var retainedData = (data.BaseMap != null || data.NormalMap != null || data.MaskMap != null || data.EmissionMap != null)
-                    ? data with { BaseMap = null, NormalMap = null, MaskMap = null, EmissionMap = null }
+                var retainedData = (data.BaseMap != null || data.NormalMap != null || data.MaskMap != null || data.EmissionMap != null || data.HdrpMaps.Length != 0)
+                    ? data with { BaseMap = null, NormalMap = null, MaskMap = null, EmissionMap = null, HdrpMaps = [] }
                     : data;
                 SetFallbackMaterialEntry(key, new FallbackSceneMaterial(
-                    retainedData, baseTex, normalTex, maskTex, emissionTex, materialSampler, flags, doubleSided, transparent, queue));
+                    retainedData, baseTex, normalTex, maskTex, emissionTex, materialSampler, flags, doubleSided, transparent, queue)
+                {
+                    HdrpLit = data.HdrpLit is { } lit ? CreateHdrpLitResources(lit, data.HdrpMaps) : null
+                });
             }
         }
 
@@ -790,15 +796,23 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.SceneLighting,
                 hdrpExposureScale);
 
-        private enum PbrPass : byte { Standard, HdrpLit, HdrpLitProbeBlend, HdrpLitScreen }
+        private enum PbrPass : byte
+        {
+            Standard, HdrpLit, HdrpLitProbeBlend, HdrpLitScreen, HdrpLitApv, HdrpLitScreenApv,
+            HdrpLitAdvanced, HdrpLitAdvancedScreen, HdrpLitAdvancedApv, HdrpLitAdvancedScreenApv
+        }
 
         private static bool NeedsProbeBlend(in DrawContext draw) =>
             draw.HdrpFirstProbe != null || draw.HdrpSecondProbe != null;
 
         private static PbrPass SelectPbrPass(SceneFrameContext frame, FallbackSceneMaterial material, in DrawContext draw) =>
             !UsesHdrpLit(frame, material) ? PbrPass.Standard :
+            material.HdrpLit != null ? (frame.HdrpLitApv
+                ? (frame.HdrpLitScreenActive ? PbrPass.HdrpLitAdvancedScreenApv : PbrPass.HdrpLitAdvancedApv)
+                : (frame.HdrpLitScreenActive ? PbrPass.HdrpLitAdvancedScreen : PbrPass.HdrpLitAdvanced)) :
+            frame.HdrpLitApv ? (frame.HdrpLitScreenActive ? PbrPass.HdrpLitScreenApv : PbrPass.HdrpLitApv) :
             frame.HdrpLitScreenActive ? PbrPass.HdrpLitScreen :
-            NeedsProbeBlend(in draw) ? PbrPass.HdrpLitProbeBlend : PbrPass.HdrpLit;
+            frame.HasHdrpLitLightTiles || NeedsProbeBlend(in draw) ? PbrPass.HdrpLitProbeBlend : PbrPass.HdrpLit;
 
         private static ShaderPreviewStage GetPbrFragment(PbrPass pass) => pass switch
         {
@@ -806,17 +820,30 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             PbrPass.HdrpLit => HdrpDeferredLighting.LitFragment.Value,
             PbrPass.HdrpLitProbeBlend => HdrpDeferredLighting.LitProbeBlendFragment.Value,
             PbrPass.HdrpLitScreen => HdrpDeferredLighting.LitScreenFragment.Value,
+            PbrPass.HdrpLitApv => HdrpDeferredLighting.LitApvFragment.Value,
+            PbrPass.HdrpLitScreenApv => HdrpDeferredLighting.LitScreenApvFragment.Value,
+            PbrPass.HdrpLitAdvanced => HdrpDeferredLighting.LitAdvancedFragment.Value,
+            PbrPass.HdrpLitAdvancedScreen => HdrpDeferredLighting.LitAdvancedScreenFragment.Value,
+            PbrPass.HdrpLitAdvancedApv => HdrpDeferredLighting.LitAdvancedApvFragment.Value,
+            PbrPass.HdrpLitAdvancedScreenApv => HdrpDeferredLighting.LitAdvancedScreenApvFragment.Value,
             _ => throw new ArgumentOutOfRangeException(nameof(pass))
         };
 
         private static bool UsesHdrpLit(SceneFrameContext frameCtx, FallbackSceneMaterial material) =>
-            frameCtx.HasHdrpLitDraws && material.IsLit;
+            material.HdrpLit != null || (frameCtx.HasHdrpLitDraws && material.IsLit);
 
         private void BindHdrpLitTexture(SceneFrameContext frameCtx, FallbackSceneMaterial material)
         {
             if (UsesHdrpLit(frameCtx, material))
             {
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpFgdSlot, GetHdrpFgdLut());
+                if (frameCtx.HasHdrpLitLightTiles)
+                {
+                    _device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 20, _hdrpLightBuffer);
+                    _device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, 21, _hdrpTileBuffer);
+                }
+                if (frameCtx.HdrpLitApv)
+                    BindHdrpLitApv();
                 if (frameCtx.HdrpLitScreenActive)
                 {
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 3, _hdrpLitScreenCb);
@@ -842,7 +869,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpReflectionSlot,
                     projected ? image : EnsureHdrpBlack2D());
             }
-            if (hdrpLit && (frameCtx.HdrpLitScreenActive || NeedsProbeBlend(in drawCtx)))
+            if (hdrpLit && (material.HdrpLit != null || frameCtx.HdrpLitScreenActive || frameCtx.HdrpLitApv || frameCtx.HasHdrpLitLightTiles || NeedsProbeBlend(in drawCtx)))
             {
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpSecondReflectionSlot,
                     drawCtx.HdrpSecondProbe?.HdrpProjection ?? EnsureHdrpBlack2D());
@@ -862,6 +889,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureFallbackPbrResources();
 
             float hdrpExposure = ResolveFallbackHdrpExposureScale(frameCtx);
+            if (frameCtx.HasHdrpLitDraws && frameCtx.ApvActive && _adaptiveProbeVolume is { HasSpatialVariation: true } apv)
+            {
+                PrepareHdrpLitApv(apv, hdrpExposure);
+                frameCtx.HdrpLitApv = true;
+            }
             var cb = SceneFrameCb.CreateDefault();
             cb.ViewProj = frameCtx.ViewProj;
             cb.CameraPos = new NumericsVector4(frameCtx.Eye, 1f);
@@ -869,7 +901,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 ? HdrpRenderPipelineProvider.DirectionalMinRoughness(frameCtx.SceneLighting?.MainLightInfo?.Hdrp?.AngularDiameter ?? Scene3DHdrpLight.DefaultAngularDiameter)
                 : 0f;
             cb.MainLightDir = new NumericsVector4(frameCtx.MainLightDirLH, minRoughness);
-            cb.MainLightColor = new NumericsVector4(ResolveFallbackMainLightColorLinear(frameCtx, hdrpExposure), 1f);
+            cb.MainLightColor = new NumericsVector4(ResolveFallbackMainLightColorLinear(frameCtx, hdrpExposure), hdrpExposure);
+            if (frameCtx.HasHdrpLitDraws && frameCtx.SceneLighting?.AdditionalLights is { Count: > 0 })
+            {
+                cb.HdrpLightTileWords = checked((int)PrepareHdrpLightTiles(frameCtx));
+                frameCtx.HasHdrpLitLightTiles = cb.HdrpLightTileWords > 0;
+                cb.HdrpLightTileColumns = (frameCtx.Width + HdrpLightTiles.TileSize - 1) / HdrpLightTiles.TileSize;
+                cb.HdrpLightTileCount = _hdrpVisibleTileCount;
+            }
             cb.MainLightShadowParams = frameCtx.ShadowActive ? frameCtx.PackedShadows.ShadowParams : NumericsVector4.Zero;
             cb.MainLightWorldToShadow = frameCtx.ShadowActive ? frameCtx.WorldToShadow0 : NumericsMatrix4x4.Identity;
             cb.MainLightShadowmapSize = frameCtx.PackedShadows.ShadowmapSize;
@@ -965,7 +1004,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 ObjectToWorld = draw.WorldUnity,
                 WorldToObject = invWorld,
-                WorldTransformParams = new NumericsVector4(0f, 0f, 0f, isMirrored ? -1f : 1f),
+                WorldTransformParams = new NumericsVector4(
+                    frameCtx.HasHdrpLitLightTiles && frameCtx.SceneLighting?.Environment?.HdrpSettings is { LightLayers: true }
+                        ? draw.RenderingLayerMask & 0xFFFFu : -1f, 0f, 0f, isMirrored ? -1f : 1f),
                 LightmapST = drawCtx.LightmapST,
                 BaseColor = data.BaseColorLinear,
                 EmissionColor = emissionColor,
@@ -1068,6 +1109,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
                     material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
+                if (material.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
                 bindState.LastFallbackMaterialKey = draw.MaterialKey;
             }
 
@@ -1197,6 +1239,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
                     material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
+                if (material.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
                 bindState.LastFallbackMaterialKey = first.MaterialKey;
             }
 
@@ -1427,6 +1470,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     material.MaskMap.Image.IsValid ? material.MaskMap.Image : _fallbackWhiteTex.Image);
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackEmissionMapSlot,
                     material.EmissionMap.Image.IsValid ? material.EmissionMap.Image : _fallbackWhiteTex.Image);
+                if (material.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
                 bindState.LastFallbackMaterialKey = materialKey;
             }
 
@@ -1673,6 +1717,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DisposeFallbackPbrResources()
         {
+            for (int slot = 0; slot < _fallbackSlotHighWater; slot++)
+                ReleaseHdrpLit(_denseFallbackMaterials[slot]);
             ReleaseBuffer(_fallbackFrameCb);
             ReleaseBuffer(_hdrpProbeBlendCb);
             ReleaseBuffer(_cameraColorBuffer);

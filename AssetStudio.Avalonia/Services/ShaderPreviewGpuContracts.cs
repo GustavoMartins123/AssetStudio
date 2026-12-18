@@ -708,6 +708,10 @@ internal interface IShaderPreviewDevice : IDisposable
     /// <see cref="PreviewTextureFormat.R32Float"/>, or <see cref="PreviewTextureFormat.Depth32Float"/>.
     /// </summary>
     byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format);
+
+    /// <summary>Writes the requested pixels directly into storage owned by the caller.</summary>
+    void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination) =>
+        throw new NotSupportedException($"{BackendName} cannot read into caller-provided memory.");
 }
 
 internal static class ShaderPreviewDeviceExtensions

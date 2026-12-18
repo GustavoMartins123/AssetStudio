@@ -58,6 +58,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
     internal string? PassDetails => _passDetails;
     internal ShaderPreviewBackendKind? BackendKind => _backendKind;
     internal string? BackendName => _backendName;
+    internal MaterialPbrSurface? HdrpLitSurface => _scene?.HdrpLitPreview?.Payload.Surface;
 
     internal void Open(Func<CancellationToken, ShaderPreviewScene> prepare)
     {
@@ -127,7 +128,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                     renderer ??= _rendererFactory.Create(scene);
                     if (_pendingLiveMaterialOverride != null)
                     {
-                        if (renderer.BackendKind != ShaderPreviewBackendKind.Direct3D11)
+                        if (renderer.BackendKind != ShaderPreviewBackendKind.Direct3D11 && scene.HdrpLitPreview == null)
                         {
                             throw new InvalidOperationException(
                                 "DXBC live material preview requires the Direct3D11 backend.");
@@ -220,7 +221,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             return true;
         }
 
-        if (_backendKind != ShaderPreviewBackendKind.Direct3D11)
+        if (_backendKind != ShaderPreviewBackendKind.Direct3D11 && _scene.HdrpLitPreview == null)
         {
             return false;
         }

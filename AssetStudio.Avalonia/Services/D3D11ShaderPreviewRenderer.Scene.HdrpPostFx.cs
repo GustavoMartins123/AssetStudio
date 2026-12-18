@@ -43,17 +43,27 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _urpAoHeight;
         private GpuGraphicsPipelineHandle _hdrpSsaoPipeline;
         private GpuGraphicsPipelineHandle _hdrpSsaoBlurPipeline;
+        private GpuGraphicsPipelineHandle _urpSsaoPipeline;
+        private GpuGraphicsPipelineHandle _urpSsaoBlurPipeline;
         private GpuBufferHandle _hdrpSsaoCb;
         private GpuBufferHandle _hdrpLitScreenCb;
         private GpuBufferHandle _hdrpLitDepthCb;
-        private bool _hdrpSsaoPipelinesInitialized;
 
         // --- 4-Pass GPU Auto-Exposure ---
         private GpuTextureHandle _expMeter128;
         private GpuTextureHandle _expMeter32;
         private GpuTextureHandle _expMeter8;
-        private GpuTextureHandle _expStateA;
-        private GpuTextureHandle _expStateB;
+        private sealed class CameraExposureHistory
+        {
+            public GpuTextureHandle Texture;
+            public Scene3DHdrpExposureMode Mode;
+            public Vec3 Eye;
+            public Vec3 Forward;
+            public bool Valid;
+        }
+
+        private Dictionary<Scene3DAssetRef, CameraExposureHistory>? _exposureHistories;
+        private CameraExposureHistory? _activeExposureHistory;
         private GpuTextureHandle _hdrpNeutralAutoExpTex;
         private GpuGraphicsPipelineHandle _hdrpAutoExpDown128Pipeline;
         private GpuGraphicsPipelineHandle _hdrpAutoExpReducePipeline;
@@ -62,11 +72,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuBufferHandle _hdrpAutoExpReduceCb;
         private GpuBufferHandle _hdrpAutoExpResolveCb;
         private bool _hdrpAutoExpResourcesInitialized;
-        private bool _hdrpAutoExpPingPong;
-        private bool _hdrpAutoExpHasHistory;
-        private Scene3DHdrpExposureMode _hdrpAutoExpLastMode;
-        private Vec3 _hdrpAutoExpLastEye;
-        private Vec3 _hdrpAutoExpLastForward;
         private float _hdrpAutoExpLastTime;
 
         // --- Bloom ---
@@ -141,6 +146,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private GpuGraphicsPipelineHandle _advApvApplyPipeline;
         private GpuBufferHandle _advApvApplyCb;
+        private GpuBufferHandle _hdrpLitApvCb;
         private GpuTextureHandle _apvShL0Tex;
         private GpuTextureHandle _apvShL1XTex;
         private GpuTextureHandle _apvShL1YTex;
@@ -359,34 +365,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // --- 2. Half-Res HDRP Screen-Space Ambient Occlusion (SSAO) ---
 
-        private void EnsureHdrpSsaoResources(int width, int height)
+        private void EnsureSsaoResources(int width, int height)
         {
             EnsureHdrpExposureTexture();
-            if (!_hdrpSsaoPipelinesInitialized)
-            {
-                var fsState = new ShaderPreviewState
-                {
-                    Cull = ShaderPreviewCull.Off,
-                    ZTest = ShaderPreviewDepth.Always,
-                    ZWrite = false,
-                    Blend = false
-                };
-                var fsVs = SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs);
-                _hdrpSsaoPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
-                    Vertex: fsVs,
-                    Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpSsaoPs),
-                    State: fsState,
-                    VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
-                    VertexStride: 0));
-                _hdrpSsaoBlurPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
-                    Vertex: fsVs,
-                    Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpSsaoBlurPs),
-                    State: fsState,
-                    VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
-                    VertexStride: 0));
+            if (!_hdrpSsaoCb.IsValid)
                 _hdrpSsaoCb = _device.CreateBuffer<HdrpSsaoCb>([default], PreviewBufferKind.Constant, mutable: true);
-                _hdrpSsaoPipelinesInitialized = true;
-            }
 
             int halfW = Math.Max(1, width / 2);
             int halfH = Math.Max(1, height / 2);
@@ -485,7 +468,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            EnsureHdrpSsaoResources(frameCtx.Width, frameCtx.Height);
+            EnsureSsaoResources(frameCtx.Width, frameCtx.Height);
+            if (!_hdrpSsaoPipeline.IsValid)
+                _hdrpSsaoPipeline = CreateFullscreenEffectPipeline(HdrpDeferredLighting.Ssao.Value);
+            if (!_hdrpSsaoBlurPipeline.IsValid)
+                _hdrpSsaoBlurPipeline = CreateFullscreenEffectPipeline(HdrpDeferredLighting.SsaoBlur.Value);
 
             var relView = HdrpDeferredLighting.RelativeView(frameCtx.View);
             if (!Mat4.Invert(relView * frameCtx.RenderProjection, out var invVp))
@@ -503,7 +490,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var ao = frameCtx.HdrpVolumeState.AmbientOcclusion;
             float radius = float.IsFinite(ao.Radius) && ao.Radius > 0.05f ? Math.Clamp(ao.Radius, 0.1f, 10f) : 2.0f;
-            float maxRadiusPx = Math.Clamp(ao.MaximumRadiusInPixels > 0 ? ao.MaximumRadiusInPixels : 40, 4, 128);
+            // HDRP expresses the radius in pixels at 960 x 540. The shader samples full-resolution depth.
+            float resolutionScale = MathF.Sqrt((_hdrpAoWidth * (float)_hdrpAoHeight) / (960f * 540f));
+            float maxRadiusPx = 2f * MathF.Max(16f, ao.MaximumRadiusInPixels * resolutionScale);
             float intensity = Math.Clamp(ao.Intensity, 0f, 4f);
 
             var cb = new HdrpSsaoCb
@@ -515,7 +504,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             };
             _device.UpdateBuffer<HdrpSsaoCb>(_hdrpSsaoCb, [cb]);
 
-            // Pass 1: Half-res 8-tap hemisphere occlusion into _hdrpAoScratch
+            // Store occlusion and depth together so the bilateral filter needs one texture read per tap.
             _device.ClearBindings();
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _hdrpAoScratch,
@@ -532,7 +521,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.DrawVertices(3);
             _device.ClearBindings();
 
-            // Pass 2: 5-tap depth-aware bilateral blur into _hdrpAoTexture (Texture2DArray slice 0)
+            // Filter only the occlusion mask, before shading the material.
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _hdrpAoTexture,
                 DepthTarget: default,
@@ -545,8 +534,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 RenderTargetMipSlice: 0));
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpSsaoCb.Slot, _hdrpSsaoCb);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _depthTexture);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _hdrpAoScratch);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _hdrpAoScratch);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _hdrpPointClampSampler);
             _device.DrawVertices(3);
             _device.ClearBindings();
@@ -556,7 +544,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void EnsureUrpSsaoResources(int width, int height)
         {
-            EnsureHdrpSsaoResources(width, height);
+            EnsureSsaoResources(width, height);
+            if (!_urpSsaoPipeline.IsValid)
+                _urpSsaoPipeline = CreateFullscreenEffectPipeline(SceneRendererBuiltinShaders.HdrpSsaoPs);
+            if (!_urpSsaoBlurPipeline.IsValid)
+                _urpSsaoBlurPipeline = CreateFullscreenEffectPipeline(SceneRendererBuiltinShaders.HdrpSsaoBlurPs);
             int halfW = Math.Max(1, width / 2);
             int halfH = Math.Max(1, height / 2);
             if (!_urpAoTexture.IsValid || _urpAoWidth != halfW || _urpAoHeight != halfH)
@@ -618,7 +610,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _hdrpAoScratch,
                 DepthTarget: default,
-                Pipeline: _hdrpSsaoPipeline,
+                Pipeline: _urpSsaoPipeline,
                 ViewportX: 0,
                 ViewportY: 0,
                 ViewportWidth: _urpAoWidth,
@@ -634,7 +626,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _urpAoTexture,
                 DepthTarget: default,
-                Pipeline: _hdrpSsaoBlurPipeline,
+                Pipeline: _urpSsaoBlurPipeline,
                 ViewportX: 0,
                 ViewportY: 0,
                 ViewportWidth: _urpAoWidth,
@@ -679,16 +671,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Format: PreviewTextureFormat.Rgba32Float,
                 Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
 
-            Span<float> initialState = [1f, 1f, 1f, 0f];
-            var sub = new PreviewTextureSubresource(0, 16, 16, 16);
-            var stateDesc = new PreviewTextureDesc(
-                Width: 1,
-                Height: 1,
-                Format: PreviewTextureFormat.Rgba32Float,
-                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource);
-            _expStateA = _device.CreateTexture(stateDesc, MemoryMarshal.AsBytes(initialState), [sub]);
-            _expStateB = _device.CreateTexture(stateDesc, MemoryMarshal.AsBytes(initialState), [sub]);
-
             var fsState = new ShaderPreviewState
             {
                 Cull = ShaderPreviewCull.Off,
@@ -724,31 +706,47 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void PrepareHdrpAutoExposureFrame(SceneFrameContext frameCtx)
         {
+            var camera = frameCtx.SceneLighting?.Camera?.Source ?? Scene3DAssetRef.Empty;
             if (!IsHdrpAutoExposureActive(frameCtx))
             {
                 frameCtx.HdrpAutoExposureActive = false;
                 frameCtx.HdrpAutoExposureSnapImmediate = false;
                 frameCtx.HdrpAutoExposureDeltaTime = 0f;
                 frameCtx.HdrpAutoExposureStateTex = default;
-                _hdrpAutoExpHasHistory = false;
+                if (_exposureHistories != null && _exposureHistories.TryGetValue(camera, out var inactive))
+                    inactive.Valid = false;
+                _activeExposureHistory = null;
+                _hdrpAutoExpLastTime = frameCtx.Time;
                 UpdateHdrpExposureTexture(frameCtx.HdrpExposureMultiplier, frameCtx.HdrpInverseExposureMultiplier);
                 return;
             }
 
+            _exposureHistories ??= new();
+            if (!_exposureHistories.TryGetValue(camera, out var history))
+            {
+                history = new CameraExposureHistory
+                {
+                    Texture = _device.CreateTexture(new PreviewTextureDesc(
+                        Width: 1, Height: 1, Format: PreviewTextureFormat.Rgba32Float,
+                        Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource))
+                };
+                _exposureHistories.Add(camera, history);
+            }
             var exp = frameCtx.HdrpVolumeState.Exposure;
             var camForward = NormalizeDirectionOrDefault(
                 new Vec3(-frameCtx.View.M13, -frameCtx.View.M23, -frameCtx.View.M33),
                 Vec3.UnitZ);
-            float dt = _hdrpAutoExpHasHistory && float.IsFinite(frameCtx.Time) && float.IsFinite(_hdrpAutoExpLastTime)
+            // Unity advances the selected camera by one frame, excluding the time it was inactive.
+            float dt = float.IsFinite(frameCtx.Time) && float.IsFinite(_hdrpAutoExpLastTime)
                 ? (frameCtx.Time - _hdrpAutoExpLastTime)
                 : 0f;
 
-            bool snapImmediate = !_hdrpAutoExpHasHistory
-                || _hdrpAutoExpLastMode != exp.Mode
+            bool snapImmediate = !history.Valid
+                || history.Mode != exp.Mode
                 || exp.AdaptationMode == 0
                 || dt <= 0f
-                || Vec3.DistanceSquared(frameCtx.Eye, _hdrpAutoExpLastEye) > 4.0f
-                || Vec3.Dot(camForward, _hdrpAutoExpLastForward) < 0.85f;
+                || Vec3.DistanceSquared(frameCtx.Eye, history.Eye) > 4.0f
+                || Vec3.Dot(camForward, history.Forward) < 0.85f;
 
             frameCtx.HdrpAutoExposureActive = true;
             frameCtx.HdrpAutoExposureSnapImmediate = snapImmediate;
@@ -761,6 +759,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 // On frame 0 / camera cut / static time, seed _hdrpExposureTexture with deterministic midpoint EV.
                 UpdateHdrpExposureTexture(frameCtx.HdrpExposureMultiplier, frameCtx.HdrpInverseExposureMultiplier);
             }
+            else if (history != _activeExposureHistory)
+            {
+                _device.CopySubresource(history.Texture, 0, 0, _hdrpExposureTexture, 0, 0);
+                _hdrpExposureLastValue = float.NaN;
+            }
+            _activeExposureHistory = history;
         }
 
         private void RenderHdrpAutoExposure(SceneFrameContext frameCtx)
@@ -849,9 +853,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearBindings();
 
             // Resolve percentiles, compensate, adapt, then clamp the final EV.
-            GpuTextureHandle dstState = _hdrpAutoExpPingPong ? _expStateB : _expStateA;
-            GpuTextureHandle prevState = _hdrpAutoExpPingPong ? _expStateA : _expStateB;
-            _hdrpAutoExpPingPong = !_hdrpAutoExpPingPong;
+            var history = _activeExposureHistory ?? throw new InvalidOperationException("Missing camera exposure history.");
+            GpuTextureHandle dstState = history.Texture;
 
             float lensAtten = float.IsFinite(exp.LensAttenuation) && exp.LensAttenuation > 0f
                 ? exp.LensAttenuation
@@ -885,7 +888,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpAutoExpResolveCb.Slot, _hdrpAutoExpResolveCb);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _expMeter8);
-            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, prevState);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _hdrpExposureTexture);
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _hdrpExposureTexture);
             _device.DrawVertices(3);
             _device.ClearBindings();
@@ -895,10 +898,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpExposureLastValue = float.NaN;
             frameCtx.HdrpAutoExposureStateTex = dstState;
 
-            _hdrpAutoExpHasHistory = true;
-            _hdrpAutoExpLastMode = exp.Mode;
-            _hdrpAutoExpLastEye = frameCtx.Eye;
-            _hdrpAutoExpLastForward = NormalizeDirectionOrDefault(
+            history.Valid = true;
+            history.Mode = exp.Mode;
+            history.Eye = frameCtx.Eye;
+            history.Forward = NormalizeDirectionOrDefault(
                 new Vec3(-frameCtx.View.M13, -frameCtx.View.M23, -frameCtx.View.M33),
                 Vec3.UnitZ);
             _hdrpAutoExpLastTime = frameCtx.Time;
@@ -1153,14 +1156,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _urpAoHeight = 0;
             _hdrpSsaoPipeline = default;
             _hdrpSsaoBlurPipeline = default;
+            _urpSsaoPipeline = default;
+            _urpSsaoBlurPipeline = default;
             _hdrpSsaoCb = default;
-            _hdrpSsaoPipelinesInitialized = false;
 
             ReleaseTexture(_expMeter128);
             ReleaseTexture(_expMeter32);
             ReleaseTexture(_expMeter8);
-            ReleaseTexture(_expStateA);
-            ReleaseTexture(_expStateB);
+            if (_exposureHistories != null)
+            {
+                foreach (var history in _exposureHistories.Values)
+                    ReleaseTexture(history.Texture);
+                _exposureHistories.Clear();
+            }
+            _activeExposureHistory = null;
             ReleaseTexture(_hdrpNeutralAutoExpTex);
             ReleaseBuffer(_hdrpAutoExpMeterCb);
             ReleaseBuffer(_hdrpAutoExpReduceCb);
@@ -1168,8 +1177,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _expMeter128 = default;
             _expMeter32 = default;
             _expMeter8 = default;
-            _expStateA = default;
-            _expStateB = default;
             _hdrpNeutralAutoExpTex = default;
             _hdrpAutoExpDown128Pipeline = default;
             _hdrpAutoExpReducePipeline = default;
@@ -1178,8 +1185,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpAutoExpReduceCb = default;
             _hdrpAutoExpResolveCb = default;
             _hdrpAutoExpResourcesInitialized = false;
-            _hdrpAutoExpPingPong = false;
-            _hdrpAutoExpHasHistory = false;
 
             ReleaseHdrpBloomPyramid();
             ReleaseBuffer(_hdrpBloomCb);
@@ -1462,16 +1467,34 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // --- 5B. Adaptive Probe Volume (APV) Spatial 3D SH Brick Pass ---
 
+        private void PrepareHdrpLitApv(AdaptiveProbeVolumeData apv, float exposure)
+        {
+            EnsureAdaptiveProbeVolumeResources(apv);
+            var size = apv.WorldMaxUnity - apv.WorldMinUnity;
+            ReadOnlySpan<Vec4> cb =
+            [
+                new Vec4(apv.WorldMinUnity, apv.Intensity * exposure),
+                new Vec4(Vec3.One / size, 0f),
+                new Vec4(0.5f / apv.GridX, 0.5f / apv.GridY, 0.5f / apv.GridZ, 0f)
+            ];
+            if (!_hdrpLitApvCb.IsValid)
+                _hdrpLitApvCb = _device.CreateBuffer<Vec4>(cb, PreviewBufferKind.Constant, mutable: true);
+            else
+                _device.UpdateBuffer<Vec4>(_hdrpLitApvCb, cb);
+        }
+
+        private void BindHdrpLitApv()
+        {
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 5, _hdrpLitApvCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 16, _apvShL0Tex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 17, _apvShL1XTex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 18, _apvShL1YTex);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 19, _apvShL1ZTex);
+            LastFrameApvActive = true;
+        }
+
         private void EnsureAdaptiveProbeVolumeResources(AdaptiveProbeVolumeData apv)
         {
-            EnsureFullscreenPostPipelines();
-            if (!_advApvInitialized)
-            {
-                _advApvApplyPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdaptiveProbeVolumeApplyPsBytecode);
-                _advApvApplyCb = _device.CreateBuffer<ApvApplyCb>([default], PreviewBufferKind.Constant, mutable: true);
-                _advApvInitialized = true;
-            }
-
             if (_apvUploadedGeneration == _adaptiveProbeVolumeGeneration && _apvShL0Tex.IsValid)
             {
                 return;
@@ -1517,6 +1540,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
+            EnsureFullscreenPostPipelines();
+            if (!_advApvInitialized)
+            {
+                _advApvApplyPipeline = CreateFullscreenEffectPipeline(AdvancedPostFxShaders.AdaptiveProbeVolumeApplyPsBytecode);
+                _advApvApplyCb = _device.CreateBuffer<ApvApplyCb>([default], PreviewBufferKind.Constant, mutable: true);
+                _advApvInitialized = true;
+            }
             EnsureAdaptiveProbeVolumeResources(apv);
             _device.ClearBindings();
             _device.CopyColor(_target, _opaqueCopy.Image, resolveMultisample: false);
@@ -2338,6 +2368,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseTexture(_apvShL1YTex);
             ReleaseTexture(_apvShL1ZTex);
             ReleaseBuffer(_advApvApplyCb);
+            ReleaseBuffer(_hdrpLitApvCb);
+            _hdrpLitApvCb = default;
             _advApvApplyPipeline = default;
             _advApvApplyCb = default;
             _apvShL0Tex = default;

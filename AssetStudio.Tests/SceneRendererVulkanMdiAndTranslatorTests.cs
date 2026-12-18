@@ -687,6 +687,17 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
     // -------------------------------------------------------------------------
 
     [Fact]
+    public void DxbcTranslators_HdrpLitPreservesBothCoarseTextureGradients()
+    {
+        var program = DxbcParser.Parse(HdrpDeferredLighting.LitProbeBlendFragment.Value.Bytecode);
+        byte[] spirv = VulkanDxbcToSpirVTranslator.Translate(program, VulkanShaderTargetProfile.DefaultVulkan11);
+        AssertValidSpirV(spirv, expectedExecutionModel: 4u);
+        AssertContainsSpirVOpcode(spirv, 213u); // OpDPdxCoarse
+        AssertContainsSpirVOpcode(spirv, 214u); // OpDPdyCoarse
+        VerifyVulkanShaderModuleCompilesIfAvailable(spirv);
+    }
+
+    [Fact]
     public void DxbcTranslators_RwBufferUav_LoadStoreAtomicAndBufInfo_TranslateToSpirVAndGlsl()
     {
         var prog = DxbcParser.Parse(RwBufferCsDxbc);

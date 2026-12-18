@@ -202,6 +202,7 @@ internal sealed record ShaderPreviewScene(
     BuiltInLightingPass LightingPass, ImageEffectPass? ImageEffect, IReadOnlySet<string> CameraTextures)
 {
     internal NoisePreviewSettings? NoiseSettings { get; init; }
+    internal HdrpLitPreview? HdrpLitPreview { get; init; }
     internal bool SerializedShader { get; init; }
     internal uint DepthBlitSamples { get; init; }
     internal ShaderPreviewStereoLayout? StereoLayout { get; init; }

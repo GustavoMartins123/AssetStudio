@@ -1492,6 +1492,9 @@ void main()
             {
                 return true;
             }
+            if (sessionTextureIndices != null && item.HdrpLit is { } lit)
+                foreach (var map in lit.Maps)
+                    if (sessionTextureIndices.Contains(map.TextureIndex)) return true;
 
             return false;
         }

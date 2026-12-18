@@ -701,6 +701,152 @@ public sealed class SceneShaderAndHdrpFidelityTests
     }
 
     [Fact]
+    public void HdrpLit_SamplesProbeVolumeOnceAndLeavesMetalLightmapAndUnlitUnchanged()
+    {
+        if (!IsD3D11Available())
+            return;
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        AddUnitQuadMesh(renderer, 1);
+        var diffuse = new FallbackPbrMaterialData(NumericsVector4.One, default, new(1, 1, 0, 0),
+            Smoothness: 0.75f, IsDoubleSided: true);
+        renderer.SetFallbackMaterial(1, diffuse);
+        renderer.SetFallbackMaterial(2, diffuse with { Metallic = 1f });
+        renderer.SetFallbackMaterial(3, diffuse with { IsUnlit = true, BaseColorLinear = new(0.4f, 0.1f, 0.2f, 1f) });
+        Half[] texel = [(Half)0f, (Half)0.5f, (Half)0f, (Half)1f];
+        renderer.SetLightmaps([new Scene3DLightmapGpuEntry(0, new ShaderPreviewTexture(1, 1, 1,
+            PreviewTextureFormat.Rgba16Float, 8, false, MemoryMarshal.AsBytes(texel.AsSpan()).ToArray(),
+            1, 1, 1, 0, Srgb: false))]);
+
+        var eye = new NumericsVector3(0, 0, 4);
+        var (view, projection, cameraEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY),
+            NumericsMatrix4x4.CreateOrthographic(4f, 4f, 0.1f, 50f), eye);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "HDRP",
+            HdrpVolumes = new Scene3DHdrpVolumeStack(new Scene3DHdrpVolume(true, 0, 1, 0, 0,
+                VisualEnvironment: new(Scene3DHdrpSkyType.None),
+                Exposure: new(Scene3DHdrpExposureMode.Fixed, -MathF.Log2(HdrpVolumeSettings.ImperfectLensAttenuation)),
+                Tonemapping: new(Scene3DHdrpTonemappingMode.None)), [])
+        };
+        var lighting = Scene3DSceneBuilder.ComputeEffectiveLighting([], true, env, eye);
+        var options = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
+        static Scene3DShaderDraw Quad(int index, int material, float x, float y, int lightmap = -1) =>
+            new(index, material, 1, NumericsMatrix4x4.CreateScale(0.9f) * NumericsMatrix4x4.CreateTranslation(x, y, 0),
+                4, IsFallbackPbr: true, LightmapIndex: lightmap);
+        Scene3DShaderDraw[] draws = [Quad(0, 1, 1, 1), Quad(1, 2, -1, 1), Quad(2, 1, 1, -1, 0), Quad(3, 3, -1, -1)];
+        byte[] Render(AdaptiveProbeVolumeData? volume)
+        {
+            renderer.SetAdaptiveProbeVolume(volume);
+            var frame = renderer.Render(draws, view, projection, cameraEye, 128, 128, 0, CancellationToken.None, options, lighting);
+            Assert.Equal(4, frame.RenderedItemIndices.Count);
+            Assert.Equal(0, renderer.LastFrameAdvancedPostFxPassCount);
+            Assert.Equal(volume?.HasSpatialVariation == true, renderer.LastFrameApvActive);
+            return frame.RgbaPixels;
+        }
+
+        var dark = Render(null);
+        var red = NumericsVector3.UnitX;
+        var blue = NumericsVector3.UnitZ;
+        var volume = AdaptiveProbeVolumeData.FromBrickGrid(new(-2f), new(2f), 2, 1, 1, [red, blue]);
+        var gradient = Render(volume);
+        var reversed = Render(AdaptiveProbeVolumeData.FromBrickGrid(new(-2f), new(2f), 2, 1, 1, [blue, red]));
+        var uniform = Render(AdaptiveProbeVolumeData.FromBrickGrid(new(-2f), new(2f), 1, 1, 1, [new(0.25f, 0, 0.75f)]));
+        var probe = ReadPixel(gradient, 128, 32, 32);
+        var expected = ReadPixel(uniform, 128, 32, 32);
+        Assert.True(expected.B > expected.R && expected.R > 80, $"Expected blue diffuse light, got {expected}.");
+        Assert.InRange(Math.Abs(probe.R - expected.R), 0, 2);
+        Assert.InRange(Math.Abs(probe.B - expected.B), 0, 2);
+        Assert.InRange(Math.Abs(ReadPixel(reversed, 128, 32, 32).R - probe.B), 0, 2);
+        Assert.True(ReadPixel(dark, 128, 32, 96).G > 100);
+        Assert.True(ReadPixel(dark, 128, 96, 96).R > 80);
+        foreach (var (x, y) in new[] { (96, 32), (32, 96), (96, 96) })
+        {
+            Assert.Equal(ReadPixel(dark, 128, x, y), ReadPixel(gradient, 128, x, y));
+            Assert.Equal(ReadPixel(dark, 128, x, y), ReadPixel(reversed, 128, x, y));
+        }
+        Assert.Equal(dark, Render(null));
+
+        // A native GBuffer shader still needs the spatial pass. Its presence must not alter Lit.
+        renderer.AddMaterial(4, BuildSyntheticHdrpGBufferMaterial(NumericsVector3.One, 0.5f, includeAmbientShInGbuffer3: true));
+        var native = Quad(4, 4, 1, -1) with { IsFallbackPbr = false };
+        renderer.SetAdaptiveProbeVolume(volume);
+        var nativeFrame = renderer.Render([native], view, projection, cameraEye, 128, 128, 0, CancellationToken.None, options, lighting);
+        Assert.Contains(4, nativeFrame.RenderedItemIndices);
+        var nativePixel = ReadPixel(nativeFrame.RgbaPixels, 128, 32, 96);
+        Assert.True(nativePixel.B > nativePixel.R + 20, $"Expected a spatially sampled native surface, got {nativePixel}.");
+        var mixed = renderer.Render([draws[0], native, draws[1], draws[3]], view, projection, cameraEye, 128, 128, 0,
+            CancellationToken.None, options, lighting);
+        Assert.Equal(4, mixed.RenderedItemIndices.Count);
+        Assert.Equal(1, renderer.LastFrameAdvancedPostFxPassCount);
+        Assert.Equal(nativePixel, ReadPixel(mixed.RgbaPixels, 128, 32, 96));
+        Assert.Equal(probe, ReadPixel(mixed.RgbaPixels, 128, 32, 32));
+        Assert.Equal(ReadPixel(dark, 128, 96, 32), ReadPixel(mixed.RgbaPixels, 128, 96, 32));
+
+        var metal = Quad(1, 2, 1, -1);
+        foreach (float z in new[] { -0.5f, 0.5f })
+        {
+            var layer = metal with { WorldUnity = metal.WorldUnity * NumericsMatrix4x4.CreateTranslation(0, 0, z) };
+            var overlap = renderer.Render([layer, native], view, projection, cameraEye, 128, 128, 0,
+                CancellationToken.None, options, lighting);
+            Assert.Equal(z > 0f ? ReadPixel(dark, 128, 96, 32) : nativePixel, ReadPixel(overlap.RgbaPixels, 128, 32, 96));
+        }
+        Assert.Equal(gradient, Render(volume));
+        Assert.Equal(dark, Render(null));
+    }
+
+    [Fact]
+    public void HdrpLit_UsesLightsBeyondFirstTileWordAndRespectsLayersAndRemoval()
+    {
+        if (!IsD3D11Available())
+            return;
+
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(new D3D11PreviewDevice());
+        AddUnitQuadMesh(renderer, 1, faceCamera: true);
+        renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+            NumericsVector4.One, NumericsVector4.Zero, new(1, 1, 0, 0), Metallic: 0f, Smoothness: 0.1f, IsDoubleSided: true));
+        var eye = new NumericsVector3(0, 0, 4);
+        var (view, projection, cameraEye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
+            NumericsMatrix4x4.CreateLookAt(eye, NumericsVector3.Zero, NumericsVector3.UnitY),
+            NumericsMatrix4x4.CreatePerspectiveFieldOfView(1f, 1f, 0.1f, 50f), eye);
+        var env = new Scene3DEnvironmentInfo
+        {
+            ActiveRenderPipeline = "HDRP",
+            HdrpSettings = new Scene3DHdrpFrameSettings(true, false, 3),
+            HdrpVolumes = new Scene3DHdrpVolumeStack(null,
+            [
+                new Scene3DHdrpVolume(true, 0, 1, 0, 0,
+                    VisualEnvironment: new(Scene3DHdrpSkyType.None),
+                    Exposure: new(Scene3DHdrpExposureMode.Fixed, -MathF.Log2(HdrpVolumeSettings.ImperfectLensAttenuation)),
+                    Tonemapping: new(Scene3DHdrpTonemappingMode.None))
+            ])
+        };
+        var lighting = new Scene3DEffectiveLighting(NumericsVector3.UnitZ, default, default, default, default, true, "")
+        {
+            UseSceneLights = true, Environment = env
+        };
+        var options = Scene3DShaderRenderOptions.UnifiedDefault with { EnableShadows = false, EnableSkybox = false, EnableFog = false };
+        byte[] Render(uint layer, params Scene3DLightInfo[] lights)
+        {
+            Scene3DShaderDraw[] draws = [new(0, 1, 1, NumericsMatrix4x4.Identity, 4, IsFallbackPbr: true, RenderingLayerMask: layer)];
+            return renderer.Render(draws, view, projection, cameraEye, 65, 65, 0f, CancellationToken.None,
+                options, lighting with { AdditionalLights = lights }).RgbaPixels;
+        }
+
+        var point = new Scene3DLightInfo("Point", LightType.Point, new(0, 0, 1), NumericsVector3.UnitX,
+            1f, 3f, true, RenderingLayerMask: 2);
+        var dark = Render(2);
+        var lit = Render(2, point);
+        Assert.True(ReadPixel(lit, 65, 32, 32).R > ReadPixel(dark, 65, 32, 32).R + 50);
+        Assert.Equal(dark, Render(1, point));
+        Assert.Equal(dark, Render(2, point with { IsEnabled = false }));
+        var lights = Enumerable.Repeat(point with { RenderingLayerMask = 1 }, 32).Append(point).ToArray();
+        Assert.Equal(lit, Render(2, lights));
+        Assert.Equal(dark, Render(2));
+    }
+
+    [Fact]
     public void HdrpLit_UsesOriginalProbeRadianceAndClearsItWhenRemoved()
     {
         if (!IsD3D11Available())
@@ -888,7 +1034,7 @@ public sealed class SceneShaderAndHdrpFidelityTests
         return (rgba[offset], rgba[offset + 1], rgba[offset + 2], rgba[offset + 3]);
     }
 
-    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey)
+    private static void AddUnitQuadMesh(D3D11ShaderPreviewRenderer.SceneRenderer renderer, int meshKey, bool faceCamera = false)
     {
         ShaderPreviewRenderer.Vertex[] vertices =
         [
@@ -897,7 +1043,8 @@ public sealed class SceneShaderAndHdrpFidelityTests
             new(new( 1f,  1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(1f, 1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX),
             new(new(-1f,  1f, 0f, 1f), new(0f, 0f, 1f, 0f), new(1f, 0f, 0f, 1f), NumericsVector4.One, new(0f, 1f, 0f, 0f), BlendWeights: NumericsVector4.UnitX)
         ];
-        renderer.AddMesh(meshKey, vertices, [0u, 1u, 2u, 0u, 2u, 3u]);
+        uint[] indices = faceCamera ? [0u, 2u, 1u, 0u, 3u, 2u] : [0u, 1u, 2u, 0u, 2u, 3u];
+        renderer.AddMesh(meshKey, vertices, indices);
     }
 
     private static ShaderPreviewScene BuildSyntheticHdrpGBufferMaterial(

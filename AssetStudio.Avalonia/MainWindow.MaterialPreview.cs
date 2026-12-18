@@ -314,6 +314,21 @@ public partial class MainWindow
             var emissionPayload = TryLoadSecondaryPbrTexturePayload(previewData.EmissionTexture);
             cancellationToken.ThrowIfCancellationRequested();
 
+            MaterialPbrTexturePayload[] hdrpMaps = [];
+            if (pbrSurface.HdrpLit is { Maps.Length: > 0 } lit)
+            {
+                var textures = MaterialPbrApproximationResolver.CollectEffectiveTexEnvs(m_Material);
+                hdrpMaps = Array.ConvertAll(lit.Maps, map =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (textures.TryGetValue(map.Property, out var tex) &&
+                        tex.m_Texture.TryGet(out var value) && value is Texture2D texture &&
+                        TryLoadSecondaryPbrTexturePayload(texture) is { } payload)
+                        return payload;
+                    throw new InvalidOperationException($"Cannot read HDRP texture {map.Property}.");
+                });
+            }
+
             var pbrPayload = new MaterialPbrPreviewPayload(
                 pbrSurface,
                 baseColor: baseColorPayload,
@@ -324,6 +339,12 @@ public partial class MainWindow
                 materialSourceFileName: m_Material.assetsFile?.fileName ?? string.Empty,
                 materialPathId: m_Material.m_PathID)
             {
+                HdrpMaps = hdrpMaps,
+                DiffusionProfile = pbrSurface.HdrpLit is { Feature: HdrpLitFeature.Subsurface, DiffusionProfileHash: > 0 } sss
+                    ? SceneCameraReader.ReadMaterialDiffusionProfile(
+                        m_Material.assetsFile ?? throw new InvalidOperationException("HDRP material has no serialized source."),
+                        sss.DiffusionProfileHash, cancellationToken)
+                    : null,
                 MaterialAssetId = m_Material.assetsFile == null ? string.Empty : AssetHandle.BuildUniqueID(m_Material.assetsFile, m_Material.m_PathID)
             };
 
@@ -353,6 +374,12 @@ public partial class MainWindow
                     PreviewSession.IsLoading = false;
                     PreviewSession.UpdateShaderPreviewDiagnostic(pbrDiag);
                     currentPreviewTexture = postedPreviewTexture;
+                    if (pbrSurface.HdrpLit != null)
+                    {
+                        OpenMaterialShaderPreview(previewData.InfoText, _ => HdrpLitPreview.CreateScene(pbrPayload),
+                            pbrSurface.ShaderName, m_Material.version, isMaterial: true);
+                        return;
+                    }
                     if (GLPreviewControl != null)
                     {
                         GLPreviewControl.SetMaterialPbrPreview(pbrPayload);

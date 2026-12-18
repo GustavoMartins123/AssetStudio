@@ -482,6 +482,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return false;
             }
             candMat = GetFallbackMaterialByKey(candidate.MaterialKey);
+            if (!ReferenceEquals(candMat.HdrpLit, firstMat.HdrpLit))
+                return false;
             if (candMat.DoubleSided != firstMat.DoubleSided || candMat.Transparent != firstMat.Transparent
                 || UsesHdrpLit(frameCtx, candMat) != UsesHdrpLit(frameCtx, firstMat))
             {
@@ -594,6 +596,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var specImg = firstDrawCtx.SpecCube.Image.IsValid ? firstDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
             BindPbrReflection(frameCtx, firstMat, in firstDrawCtx, specImg, ref bindState);
+            if (firstMat.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
 
             _device.SetStructuredBuffer(ShaderPreviewProgramKind.Vertex, VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataSlot, _vkMdiDrawDataBuffer);
             _device.SetStructuredBuffer(ShaderPreviewProgramKind.Pixel, VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataSlot, _vkMdiDrawDataBuffer);
@@ -760,16 +763,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             SceneFrameContext frameCtx,
             BitsetReadOnlySet rendered,
             bool unifiedTransparentPass,
-            CancellationToken token)
+            CancellationToken token,
+            Range? range = null)
         {
-            if (list.Count == 0)
-            {
+            var span = CollectionsMarshal.AsSpan(list);
+            if (range.HasValue)
+                span = span[range.Value];
+            if (span.IsEmpty)
                 return;
-            }
 
             if (EnsureCbRingBuffer())
             {
-                DrawUnifiedListRingBuffered(colorTarget, list, frameCtx, rendered, unifiedTransparentPass, token);
+                DrawUnifiedListRingBuffered(colorTarget, span, frameCtx, rendered, unifiedTransparentPass, token);
                 return;
             }
 
@@ -778,7 +783,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
             bool allowInstancing = UsesInstancedDrawing && !unifiedTransparentPass;
-            var span = CollectionsMarshal.AsSpan(list);
 
             for (int i = 0; i < span.Length; i++)
             {
@@ -834,10 +838,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     gammaBindState.LastFallbackMaterialKey = int.MinValue;
 
                     int runEnd = i;
-                    while (runEnd < list.Count)
+                    while (runEnd < span.Length)
                     {
                         token.ThrowIfCancellationRequested();
-                        var runItem = list[runEnd];
+                        var runItem = span[runEnd];
                         if (runItem.IsFallbackPbr)
                         {
                             break;
@@ -1036,7 +1040,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void DrawUnifiedListRingBuffered(
             GpuTextureHandle colorTarget,
-            List<Scene3DShaderDraw> list,
+            Span<Scene3DShaderDraw> span,
             SceneFrameContext frameCtx,
             BitsetReadOnlySet rendered,
             bool unifiedTransparentPass,
@@ -1057,7 +1061,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 SeedVulkanBindlessDefaultTextures(vkDevice!);
             }
             int fbSliceAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
-            var span = CollectionsMarshal.AsSpan(list);
             int totalCount = span.Length;
             int cursor = 0;
 

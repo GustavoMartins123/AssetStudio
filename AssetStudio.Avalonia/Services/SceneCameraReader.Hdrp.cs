@@ -572,6 +572,33 @@ internal sealed partial class SceneCameraReader
             diffusionProfiles.Count > 0 ? diffusionProfiles.ToArray() : null);
     }
 
+    internal static Scene3DHdrpDiffusionProfile ReadMaterialDiffusionProfile(
+        SerializedFile materialFile, uint hash, System.Threading.CancellationToken cancellation)
+    {
+        var files = materialFile.assetsManager.assetsFileList.Prepend(materialFile).Distinct().ToArray();
+        using var reader = new SceneCameraReader(null, materialFile.assetsManager.TypeTreeStore, cancellation, alreadyOpenFiles: files);
+        foreach (var file in files)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (file.m_Types == null || !file.m_Types.Any(type =>
+                type.m_OldTypeHash is { Length: > 0 } bytes && IsDiffusionProfileLayout(Convert.ToHexString(bytes))))
+                continue;
+            foreach (var info in file.m_Objects)
+            {
+                if (info.classID != (int)ClassIDType.MonoBehaviour ||
+                    info.serializedType?.m_OldTypeHash is not { Length: > 0 } bytes ||
+                    !IsDiffusionProfileLayout(Convert.ToHexString(bytes))) continue;
+                var component = reader.ObjectAt<MonoBehaviour>(file, info.m_PathID);
+                if (reader.ReadDiffusionProfile(component, reader.Script(component)) is { } profile && profile.Hash == hash)
+                    return profile;
+            }
+        }
+        throw new InvalidDataException($"HDRP diffusion profile {hash:X8} is missing from the loaded assets.");
+    }
+
+    private static bool IsDiffusionProfileLayout(string hash) => hash is DiffusionProfileHash8 or DiffusionProfileHash12
+        or DiffusionProfileHash13 or DiffusionProfileHash14 or DiffusionProfileHash17 or DiffusionProfileHash17Point3;
+
     private void CollectDiffusionProfilesInFile(SerializedFile file, Action<MonoBehaviour, MonoScript?> addProfile)
     {
         var scriptsByType = new Dictionary<SerializedType, MonoScript?>();
@@ -582,7 +609,7 @@ internal sealed partial class SceneCameraReader
             if (info.serializedType?.m_OldTypeHash is { Length: > 0 } hashBytes)
             {
                 string hash = Convert.ToHexString(hashBytes);
-                if (hash is DiffusionProfileHash8 or DiffusionProfileHash12 or DiffusionProfileHash13 or DiffusionProfileHash14 or DiffusionProfileHash17 or DiffusionProfileHash17Point3)
+                if (IsDiffusionProfileLayout(hash))
                 {
                     var comp = ObjectAt<MonoBehaviour>(file, info.m_PathID);
                     addProfile(comp, null);

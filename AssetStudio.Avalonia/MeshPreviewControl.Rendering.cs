@@ -72,6 +72,8 @@ namespace AssetStudio.Avalonia
         public MaterialPbrTexturePayload? MaskOrMetallicRoughness { get; }
         public MaterialPbrTexturePayload? Occlusion { get; }
         public MaterialPbrTexturePayload? Emission { get; }
+        public MaterialPbrTexturePayload[] HdrpMaps { get; init; } = [];
+        public Scene3DHdrpDiffusionProfile? DiffusionProfile { get; init; }
         public string MaterialSourceFileName { get; }
         public string MaterialAssetId { get; init; } = string.Empty;
         public long MaterialPathId { get; }
@@ -388,7 +390,8 @@ namespace AssetStudio.Avalonia
                 hasMaskTexture: hasMaskTex,
                 hasEmissionTexture: hasEmissionTex,
                 baseColorHasAlpha: baseHasAlpha,
-                materialAssetId: payload.MaterialAssetId);
+                materialAssetId: payload.MaterialAssetId,
+                diffusionProfile: payload.DiffusionProfile);
 
             var initialTextures = new List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>(4);
             int texIdx = 0;
@@ -409,6 +412,8 @@ namespace AssetStudio.Avalonia
             {
                 initialTextures.Add((texIdx++, payload.Emission!.RgbaBytes, payload.Emission.Width, payload.Emission.Height, false));
             }
+            foreach (var map in payload.HdrpMaps)
+                initialTextures.Add((texIdx++, map.RgbaBytes, map.Width, map.Height, true));
 
             LoadUnifiedAssetScene(snapshot, initialTextures, preserveCamera: false);
 

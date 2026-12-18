@@ -152,7 +152,8 @@ public static class UnifiedSingleAssetSceneBuilder
             ShaderName: effectiveShaderName,
             MaterialAssetId: materialAssetId ?? string.Empty,
             MaterialSourceFileName: materialSourceFileName ?? string.Empty,
-            MaterialPathId: materialPathId);
+            MaterialPathId: materialPathId,
+            HdrpLit: pbr.HdrpLit);
     }
 
     public static Scene3DPreviewSnapshot BuildMaterialSphereSnapshot(
@@ -164,7 +165,8 @@ public static class UnifiedSingleAssetSceneBuilder
         bool hasMaskTexture = false,
         bool hasEmissionTexture = false,
         bool baseColorHasAlpha = false,
-        string materialAssetId = "")
+        string materialAssetId = "",
+        Scene3DHdrpDiffusionProfile? diffusionProfile = null)
     {
         ArgumentNullException.ThrowIfNull(surface);
 
@@ -211,6 +213,12 @@ public static class UnifiedSingleAssetSceneBuilder
             uniqueTextures.Add(new Scene3DTextureRef(emissionTexIdx, MaterialSphereEmissionTextureId, PreserveAlpha: false));
         }
 
+        var hdrpLit = resolved.HdrpLit?.ResolveMaps(map =>
+        {
+            int index = uniqueTextures.Count;
+            uniqueTextures.Add(new Scene3DTextureRef(index, "unified:material:" + map.Property, PreserveAlpha: true));
+            return map with { TextureIndex = index };
+        });
         var spherePayload = BuildRightHandedUvSpherePayload(MaterialSphereRadius, MaterialSphereStacks, MaterialSphereSlices);
         var boundsMin = new System.Numerics.Vector3(-MaterialSphereRadius, -MaterialSphereRadius, -MaterialSphereRadius);
         var boundsMax = new System.Numerics.Vector3(MaterialSphereRadius, MaterialSphereRadius, MaterialSphereRadius);
@@ -233,6 +241,7 @@ public static class UnifiedSingleAssetSceneBuilder
             NormalScale = resolved.NormalScale,
             MaskTextureIndex = maskTexIdx,
             MaskPackingKind = maskTexIdx >= 0 ? resolved.MaskPackingKind : 0,
+            HdrpLit = hdrpLit,
             EmissionTextureIndex = emissionTexIdx,
             Name = materialName,
             HierarchyPath = materialName,
@@ -266,6 +275,10 @@ public static class UnifiedSingleAssetSceneBuilder
         return new Scene3DPreviewSnapshot
         {
             SceneTitle = materialName,
+            Environment = diffusionProfile is { } profile ? new Scene3DEnvironmentInfo
+            {
+                HdrpVolumes = new Scene3DHdrpVolumeStack(null, [], DiffusionProfiles: [profile])
+            } : null,
             UniqueMeshes = [uniqueMesh],
             UniqueTextures = uniqueTextures,
             Items = [renderItem],
@@ -423,6 +436,11 @@ public static class UnifiedSingleAssetSceneBuilder
                     NormalScale = float.IsFinite(surface.NormalScale) ? Math.Clamp(surface.NormalScale, 0f, 4f) : 1f,
                     MaskTextureIndex = maskTexIdx,
                     MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
+                    HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
+                    {
+                        TextureIndex = InternTexture(map.AssetId, true, map.Texture, isSecondary: true),
+                        Texture = null
+                    }),
                     EmissionTextureIndex = emissionTexIdx,
                     Name = itemName,
                     HierarchyPath = itemName,
@@ -719,6 +737,11 @@ public static class UnifiedSingleAssetSceneBuilder
                 NormalScale = surface.NormalScale,
                 MaskTextureIndex = maskTexIdx,
                 MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
+                HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
+                {
+                    TextureIndex = InternTex(map.AssetId, true, map.Texture),
+                    Texture = null
+                }),
                 EmissionTextureIndex = emissionTexIdx,
                 Name = subMeshes.Length > 1 ? $"{safeTitle} [{s}]" : safeTitle,
                 HierarchyPath = safeTitle,

@@ -2937,6 +2937,7 @@ public static class Scene3DStreamingSceneAssembler
             ShadingMode: shadingMode,
             ShaderName: effectiveShaderName ?? string.Empty,
             MaterialAssetId: rootRaw.UniqueId,
+            HdrpLit: pbr.HdrpLit?.ResolveMaps(map => map with { AssetId = FindSecondarySlotTextureId(map.Property) }),
             MaterialSourceFileName: rootKey.FileName,
             MaterialPathId: rootKey.PathId,
             IsVertexColorMaterial: isVertexColorMaterial);
@@ -3762,6 +3763,10 @@ public static class Scene3DStreamingSceneAssembler
                     NormalScale = float.IsFinite(surface.NormalScale) ? Math.Clamp(surface.NormalScale, 0f, 4f) : 1f,
                     MaskTextureIndex = maskTexIdx,
                     MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
+                    HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
+                    {
+                        TextureIndex = InternTexture(map.AssetId, preserveAlpha: true, isSecondary: true)
+                    }),
                     EmissionTextureIndex = emissionTexIdx,
                     Name = string.IsNullOrWhiteSpace(rec.Name) ? stringPool.Intern(meta.Name) : rec.Name,
                     HierarchyPath = rec.HierarchyPath,

@@ -1324,10 +1324,12 @@ public sealed record Scene3DResolvedSurface(
     Texture2D? DirectNormalTexture = null,
     Texture2D? DirectMaskTexture = null,
     Texture2D? DirectEmissionTexture = null,
-    bool IsVertexColorMaterial = false);
+    bool IsVertexColorMaterial = false,
+    HdrpLitMaterial? HdrpLit = null);
 
 public sealed class Scene3DRenderItem
 {
+    public HdrpLitMaterial? HdrpLit { get; init; }
     public string TerrainDataId { get; init; } = string.Empty;
     public int Index { get; init; }
     public int MeshIndex { get; init; } = -1;

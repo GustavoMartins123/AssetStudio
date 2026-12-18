@@ -69,7 +69,8 @@ public partial class MainWindow
         int BaseTexVersion,
         int NormalTexVersion,
         int MaskTexVersion,
-        int EmissionTexVersion);
+        int EmissionTexVersion,
+        int HdrpTexVersion = 0);
 
     internal sealed class Scene3DStreamTextureUsageMap(
         Scene3DPreviewSnapshot snapshot,
@@ -1608,6 +1609,15 @@ public partial class MainWindow
             if (item.MaskTextureIndex >= 0)
             {
                 linear.Add(item.MaskTextureIndex);
+            }
+            if (item.HdrpLit is { } lit)
+            {
+                foreach (var map in lit.Maps)
+                {
+                    if (map.TextureIndex < 0) continue;
+                    (map.Srgb ? srgb : linear).Add(map.TextureIndex);
+                    if (map.Srgb) baseMaps.Add(map.TextureIndex);
+                }
             }
         }
 
@@ -4006,7 +4016,12 @@ public partial class MainWindow
         int normVer = item.NormalTextureIndex >= 0 && textureMeta.TryGetValue(item.NormalTextureIndex, out var nm) ? nm.Version : 0;
         int maskVer = item.MaskTextureIndex >= 0 && textureMeta.TryGetValue(item.MaskTextureIndex, out var mm) ? mm.Version : 0;
         int emisVer = item.EmissionTextureIndex >= 0 && textureMeta.TryGetValue(item.EmissionTextureIndex, out var em) ? em.Version : 0;
-        return new Scene3DFallbackMaterialTextureSignature(baseVer, normVer, maskVer, emisVer);
+        int hdrpVer = 0;
+        if (item.HdrpLit is { } lit)
+            foreach (var map in lit.Maps)
+                if (textureMeta.TryGetValue(map.TextureIndex, out var meta))
+                    hdrpVer = HashCode.Combine(hdrpVer, map.Slot, meta.Version);
+        return new Scene3DFallbackMaterialTextureSignature(baseVer, normVer, maskVer, emisVer, hdrpVer);
     }
 
     private void SyncLiveOverrideFallbackMaterials(
@@ -4068,6 +4083,8 @@ public partial class MainWindow
             RequestTexture(item.NormalTextureIndex);
             RequestTexture(item.MaskTextureIndex);
             RequestTexture(item.EmissionTextureIndex);
+            if (item.HdrpLit is { } lit)
+                foreach (var map in lit.Maps) RequestTexture(map.TextureIndex);
             int liveKey = LiveOverrideFallbackMaterialKey(item.Index);
             activeKeys.Add(liveKey);
             var texSig = ComputeFallbackMaterialTextureSignature(item, _scene3DShaderFallbackTextureMeta);
@@ -6807,7 +6824,7 @@ public partial class MainWindow
         }
     }
 
-    private static FallbackPbrMaterialData BuildFallbackPbrMaterialData(
+    internal static FallbackPbrMaterialData BuildFallbackPbrMaterialData(
         Scene3DRenderItem item,
         MaterialLivePreviewOverride? liveOverride,
         IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta,
@@ -6986,7 +7003,15 @@ public partial class MainWindow
             MaskMapTextureIndex: maskMapIdx,
             EmissionMapTextureIndex: emissionMapIdx)
         {
-            IsUnityStandard = item.ShaderName == "Standard"
+            IsUnityStandard = item.ShaderName == "Standard",
+            HdrpLit = item.HdrpLit,
+            HdrpMaps = item.HdrpLit is { Maps.Length: > 0 } lit
+                ? Array.ConvertAll(lit.Maps, map =>
+                {
+                    var (texture, index) = ResolveSceneTexture(map.TextureIndex, map.Srgb);
+                    return new HdrpLitTexture(map.Slot, map.Srgb, texture, index);
+                })
+                : []
         };
     }
 

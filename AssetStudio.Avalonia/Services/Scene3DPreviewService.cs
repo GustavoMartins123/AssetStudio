@@ -2697,6 +2697,7 @@ public static class Scene3DSceneBuilder
             NormalScale = float.IsFinite(entry.NormalScale) ? Math.Clamp(entry.NormalScale, 0f, 4f) : 1f,
             MaskTextureIndex = entry.MaskTextureIndex,
             MaskPackingKind = entry.MaskTextureIndex >= 0 ? entry.MaskPackingKind : 0,
+            HdrpLit = entry.HdrpLit,
             EmissionTextureIndex = entry.EmissionTextureIndex,
             Name = entry.Name,
             HierarchyPath = entry.HierarchyPath,
@@ -3438,6 +3439,11 @@ public static class Scene3DSceneBuilder
                             NormalScale = float.IsFinite(surface.NormalScale) ? Math.Clamp(surface.NormalScale, 0f, 4f) : 1f,
                             MaskTextureIndex = maskTexIdx,
                             MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
+                            HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
+                            {
+                                TextureIndex = InternTexture(map.AssetId, true, map.Texture, isSecondary: true),
+                                Texture = null
+                            }),
                             EmissionTextureIndex = emissionTexIdx,
                             Name = stringPool.Intern(string.IsNullOrWhiteSpace(go.m_Name) ? resolvedMesh.m_Name : go.m_Name),
                             HierarchyPath = path,
@@ -4297,6 +4303,11 @@ public static class Scene3DSceneBuilder
             MaterialPathId: mat.m_PathID,
             DirectNormalTexture: normalTex,
             DirectMaskTexture: maskTex,
+            HdrpLit: pbr.HdrpLit?.ResolveMaps(map =>
+            {
+                var texture = TryFindDirectTexInSlot(mergedTexEnvs, map.Property, out _);
+                return map with { AssetId = BuildTexId(texture), Texture = texture };
+            }),
             DirectEmissionTexture: emissionTex,
             IsVertexColorMaterial: isVertexColorMaterial);
     }

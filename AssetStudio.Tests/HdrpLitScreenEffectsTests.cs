@@ -66,13 +66,14 @@ public sealed class HdrpLitScreenEffectsTests
             VisualEnvironment: new Scene3DHdrpVisualEnvironmentOverride(Scene3DHdrpSkyType.None),
             Exposure: new Scene3DHdrpExposureOverride(Scene3DHdrpExposureMode.Fixed, 0, 0));
 
-        byte[] Render(Scene3DHdrpVolume settings)
+        byte[] Render(Scene3DHdrpVolume settings, Scene3DCameraInfo? camera = null, float time = 0f, float lightScale = 1f)
         {
             var lighting = new Scene3DEffectiveLighting(direction, Vec3.One, Vec3.Zero,
                 Vec3.Zero, new Vec3(.34f, .38f, .44f), true, "Test")
             {
                 UseSceneLights = true,
-                MainLightInfo = main,
+                Camera = camera,
+                MainLightInfo = main with { Intensity = main.Intensity * lightScale },
                 Environment = new Scene3DEnvironmentInfo
                 {
                     ActiveRenderPipeline = "HDRP", HasRenderSettings = true, AmbientMode = 4,
@@ -85,7 +86,7 @@ public sealed class HdrpLitScreenEffectsTests
                 EnableShadows = true, EnableFog = true, EnableSkybox = false,
                 UseSharedPresent = false, RequireCpuReadback = true, ReuseReadbackBuffer = false
             };
-            var result = renderer.Render(draws, view, projection, cameraEye, 320, 180, 0f,
+            var result = renderer.Render(draws, view, projection, cameraEye, 320, 180, time,
                 CancellationToken.None, options, lighting);
             Assert.True(result.IsUnifiedSceneFrame);
             Assert.Equal(320 * 180 * 4, result.RgbaPixels.Length);
@@ -105,10 +106,53 @@ public sealed class HdrpLitScreenEffectsTests
             64, BaseHeight: 0, MaximumHeight: 50, MeanFreePath: 8, EnableVolumetricFog: false);
         var heightFog = Render(volume with { Fog = fog });
         var volumetric = Render(volume with { Fog = fog with { EnableVolumetricFog = true } });
-        Assert.False(baseline.AsSpan().SequenceEqual(ao));
+        AssertSmoothContact(baseline, ao);
         Assert.False(baseline.AsSpan().SequenceEqual(contact));
         Assert.False(baseline.AsSpan().SequenceEqual(heightFog));
         Assert.False(heightFog.AsSpan().SequenceEqual(volumetric));
         Assert.True(baseline.AsSpan().SequenceEqual(Render(volume)));
+
+        var automatic = volume with
+        {
+            Exposure = new Scene3DHdrpExposureOverride(Scene3DHdrpExposureMode.Automatic,
+                LimitMin: -8, LimitMax: 8, MeteringMode: 1, AdaptationMode: 1)
+        };
+        var cameraA = new Scene3DCameraInfo(new Scene3DAssetRef("scene", 1), "Camera", eye, -Vec3.UnitZ,
+            Vec3.UnitY, .1f, 100, 45, null, uint.MaxValue, true, true, false, null, null);
+        var cameraB = cameraA with { Source = new Scene3DAssetRef("scene", 2) };
+        var initial = Render(automatic, cameraA, 1f);
+        var brighter = Render(automatic, cameraA with { PositionRH = eye + Vec3.UnitX * .01f }, 1f + 1f / 60f, 16f);
+        var other = Render(automatic, cameraB, 1f + 2f / 60f, 16f);
+        var resumed = Render(automatic, cameraA, 1f + 3f / 60f, 16f);
+        int center = (90 * 320 + 160) * 4;
+        Assert.True(brighter[center] > initial[center] + 20);
+        Assert.True(brighter[center] > other[center] + 20);
+        Assert.True(resumed[center] > other[center] + 20);
+        Assert.True(resumed[center] <= brighter[center]);
+    }
+
+    private static void AssertSmoothContact(byte[] baseline, byte[] ao)
+    {
+        const int width = 320;
+        int Darkening(int pixel)
+        {
+            int i = pixel * 4;
+            return baseline[i] + baseline[i + 1] + baseline[i + 2] - ao[i] - ao[i + 1] - ao[i + 2];
+        }
+
+        // Measure the shadow on the large sphere just inside the left contact, away from its silhouette.
+        int shadow = 0;
+        int variation = 0;
+        for (int y = 65; y < 105; y++)
+        for (int x = 145; x < 151; x++)
+        {
+            int pixel = y * width + x;
+            int center = Darkening(pixel);
+            shadow += center;
+            variation += Math.Abs(4 * center - Darkening(pixel - 1) - Darkening(pixel + 1)
+                - Darkening(pixel - width) - Darkening(pixel + width));
+        }
+        Assert.True(shadow > 0, "Expected ambient occlusion at the sphere contact.");
+        Assert.True(variation < shadow * 0.16, $"Contact shadow variation was {variation / (double)shadow:P1}.");
     }
 }

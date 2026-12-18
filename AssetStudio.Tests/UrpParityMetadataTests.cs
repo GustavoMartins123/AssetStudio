@@ -524,7 +524,7 @@ public sealed class UrpParityMetadataTests
     [Fact]
     public void SqliteSceneCacheV31_RoundTripsUrpSettingsDecalsDefaultProfileAndExtendedVolumes()
     {
-        Assert.Equal(32, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
+        Assert.Equal(33, SQLiteProjectIndexCache.Scene3DLayoutCacheFormatVersion);
 
         string tempDir = Path.Combine(Path.GetTempPath(), $"urp_v31_cache_{Guid.NewGuid():N}");
         string cacheDir = Path.Combine(tempDir, "cache");

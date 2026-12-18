@@ -10,7 +10,7 @@ namespace AssetStudio.Avalonia.Services.Pipelines;
 internal readonly struct HdrpLightTiles
 {
     // Matches the pixel grid in HdrpDeferredLighting.hlsl.
-    private const int TileSize = 16;
+    internal const int TileSize = 16;
     private const float InvTileSize = 1f / TileSize;
 
     private readonly int _width;

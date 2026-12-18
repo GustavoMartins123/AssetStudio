@@ -460,15 +460,29 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         var resource = GetBuffer(buffer);
         uint target = MapBufferTarget(resource.Kind);
-        uint flags = GlDispatchTable.GL_MAP_WRITE_BIT |
-            (noOverwrite ? GlDispatchTable.GL_MAP_UNSYNCHRONIZED_BIT : GlDispatchTable.GL_MAP_INVALIDATE_BUFFER_BIT);
+        void* mapped;
         _gl.BindBuffer(target, resource.GlBuffer);
-        void* mapped = _gl.MapBufferRange(target, 0, resource.ByteSize, flags);
-        _gl.BindBuffer(target, 0);
+        try
+        {
+            if (!noOverwrite)
+            {
+                // Queued draws can finish reading the previous store when the ring wraps.
+                _gl.BufferData(target, resource.ByteSize, null, GlDispatchTable.GL_DYNAMIC_DRAW);
+                _gl.CheckError("MapDynamicBuffer orphan");
+            }
+            const uint flags = GlDispatchTable.GL_MAP_WRITE_BIT | GlDispatchTable.GL_MAP_UNSYNCHRONIZED_BIT;
+            mapped = _gl.MapBufferRange(target, 0, resource.ByteSize, flags);
+        }
+        finally
+        {
+            _gl.BindBuffer(target, 0);
+        }
         if (mapped == null)
         {
             throw new InvalidOperationException("OpenGL glMapBufferRange returned a null pointer.");
         }
+        // A mapped write bypasses UpdateBuffer. Only CPU readers need a fresh copy.
+        resource.CpuShadow = null;
         resource.ConstantReadbackCache = null;
         return (nint)mapped;
     }
@@ -478,12 +492,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         var resource = GetBuffer(buffer);
         uint target = MapBufferTarget(resource.Kind);
         _gl.BindBuffer(target, resource.GlBuffer);
-        _ = _gl.UnmapBuffer(target);
+        var valid = _gl.UnmapBuffer(target);
         _gl.BindBuffer(target, 0);
-        if (resource.CpuShadow != null)
-        {
-            resource.CpuShadow = ReadGlBufferBytes(resource.GlBuffer, resource.ByteSize);
-        }
+        if (valid == 0)
+            throw new InvalidOperationException("OpenGL reported invalid buffer data after unmapping.");
     }
 
     public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride)
@@ -2307,7 +2319,14 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
+    public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format) =>
+        ReadPixelsCore(source, width, height, format, default, allocate: true)!;
+
+    public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination) =>
+        ReadPixelsCore(source, width, height, format, destination, allocate: false);
+
+    private byte[]? ReadPixelsCore(GpuTextureHandle source, int width, int height, PreviewTextureFormat format,
+        Span<byte> destination, bool allocate)
     {
         var tex = GetTexture(source);
         if (width <= 0 || width > tex.Desc.Width)
@@ -2334,7 +2353,11 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
         var layout = format == tex.Desc.Format ? tex.Format : ResolveTextureFormat(format, srgb: false, out _);
         int byteCount = checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format));
-        var result = GC.AllocateUninitializedArray<byte>(byteCount);
+        byte[]? result = null;
+        if (allocate)
+            destination = result = GC.AllocateUninitializedArray<byte>(byteCount);
+        else if (destination.Length < byteCount)
+            throw new ArgumentException($"Readback requires {byteCount} bytes.", nameof(destination));
         uint attachment = tex.Desc.Format switch
         {
             PreviewTextureFormat.Depth24Stencil8 => GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT,
@@ -2362,7 +2385,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 profiler.BeginTransfer(byteCount);
                 readStart = System.Diagnostics.Stopwatch.GetTimestamp();
             }
-            fixed (byte* ptr = result)
+            fixed (byte* ptr = destination)
             {
                 _gl.ReadPixels(0, 0, width, height, layout.PixelFormat, layout.PixelType, ptr);
             }

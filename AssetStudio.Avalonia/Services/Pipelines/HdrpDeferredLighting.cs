@@ -75,7 +75,21 @@ internal static class HdrpDeferredLighting
         SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitProbeBlend.dxbc")));
     internal static readonly Lazy<ShaderPreviewStage> LitScreenFragment = new(() =>
         SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitScreen.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitApv.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitScreenApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitScreenApv.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitAdvancedFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitAdvanced.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitAdvancedScreenFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitAdvancedScreen.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitAdvancedApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitAdvancedApv.dxbc")));
+    internal static readonly Lazy<ShaderPreviewStage> LitAdvancedScreenApvFragment = new(() =>
+        SceneRendererBuiltinShaders.CreateStage(ReadBytecode("HdrpLitAdvancedScreenApv.dxbc")));
     internal static readonly Lazy<byte[]> BloomFilter = new(() => ReadBytecode("HdrpBloomFilter.dxbc"));
+    internal static readonly Lazy<byte[]> Ssao = new(() => ReadBytecode("HdrpSsao.dxbc"));
+    internal static readonly Lazy<byte[]> SsaoBlur = new(() => ReadBytecode("HdrpSsaoBlur.dxbc"));
     internal static readonly Lazy<ShaderPreviewComputeKernel> VolumetricFog = new(() =>
         SceneRendererBuiltinShaders.CreateComputeKernel("HdrpVolumetricFog", ReadBytecode("HdrpVolumetricFog.dxbc"), 8, 8, 1));
     internal static readonly Lazy<ShaderPreviewStage> ProbeFilterFragment = new(() =>

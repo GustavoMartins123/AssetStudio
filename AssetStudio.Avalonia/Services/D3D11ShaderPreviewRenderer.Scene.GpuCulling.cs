@@ -1028,7 +1028,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             IReadOnlyList<GpuTextureHandle>? extra = null,
             bool depthOnly = false,
             bool isBuiltInDepthPrePass = false,
-            bool useCurrentDepthHiZSinglePass = false)
+            bool useCurrentDepthHiZSinglePass = false,
+            Range? range = null)
         {
             if (list.Count == 0)
             {
@@ -1046,12 +1047,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 else
                 {
-                    DrawUnifiedList(colorTarget, list, frameCtx, rendered, unifiedTransparentPass: false, token);
+                    DrawUnifiedList(colorTarget, list, frameCtx, rendered, unifiedTransparentPass: false, token, range);
                 }
                 return;
             }
 
             var span = CollectionsMarshal.AsSpan(list);
+            if (range.HasValue)
+                span = span[range.Value];
             int totalCount = span.Length;
             int cursor = 0;
             bool allowInstancing = UsesInstancedDrawing;

@@ -289,23 +289,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return true;
             }
 
-            try
-            {
-                int align = Math.Max(256, _device.Capabilities.ConstantBufferOffsetAlignment);
-                align = (int)BitOperations.RoundUpToPowerOf2((uint)align);
-                _cbRingAlignment = align;
-                int capacity = ((CbRingCapacityBytes + align - 1) / align) * align;
-                _cbRingCapacity = capacity;
-                _cbRingBuffer = _device.CreateBuffer<byte>(new byte[capacity], PreviewBufferKind.Constant, mutable: true);
-                _cbRingOffset = 0;
-                return _cbRingBuffer.IsValid;
-            }
-            catch
-            {
-                _cbRingBuffer = default;
-                ForceDisableCbRingBuffer = true;
-                return false;
-            }
+            int align = Math.Max(256, _device.Capabilities.ConstantBufferOffsetAlignment);
+            align = (int)BitOperations.RoundUpToPowerOf2((uint)align);
+            int capacity = ((CbRingCapacityBytes + align - 1) / align) * align;
+            var buffer = _device.CreateBuffer<byte>(new byte[capacity], PreviewBufferKind.Constant, mutable: true);
+            if (!buffer.IsValid)
+                throw new InvalidOperationException("Could not allocate the scene constant buffer.");
+            _cbRingAlignment = align;
+            _cbRingCapacity = capacity;
+            _cbRingBuffer = buffer;
+            _cbRingOffset = 0;
+            return true;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -514,6 +508,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 || candidate.MaterialKey != first.MaterialKey
                 || candidate.MeshKey != first.MeshKey
                 || candidate.ReceiveShadows != first.ReceiveShadows
+                || (_frameContext.HasHdrpLitLightTiles && candidate.RenderingLayerMask != first.RenderingLayerMask)
                 || candidate.LightmapIndex != first.LightmapIndex
                 || candidate.ReflectionProbeIndex != first.ReflectionProbeIndex
                 || candidate.SecondaryReflectionProbeIndex != first.SecondaryReflectionProbeIndex

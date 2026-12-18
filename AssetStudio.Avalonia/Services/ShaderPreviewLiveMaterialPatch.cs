@@ -17,6 +17,8 @@ internal static class ShaderPreviewLiveMaterialPatch
         {
             return source;
         }
+        if (source.HdrpLitPreview is { } preview)
+            return source with { HdrpLitPreview = preview with { LiveOverride = liveOverride } };
 
         var values = new Dictionary<string, NumericsVector4>(source.Values, StringComparer.OrdinalIgnoreCase);
         foreach (var (name, value) in liveOverride.ShaderPropertyVectors)

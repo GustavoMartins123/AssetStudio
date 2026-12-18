@@ -791,6 +791,14 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         Assert.Equal(first.Length, second.Length);
         Assert.False(MemoryMarshal.Cast<byte, uint>(first).ContainsAnyExcept(0xff0000ffu));
         Assert.False(MemoryMarshal.Cast<byte, uint>(second).ContainsAnyExcept(0xffff0000u));
+        var destination = new byte[second.Length + 2];
+        destination[0] = destination[^1] = 0x5a;
+        Assert.Throws<ArgumentException>(() =>
+            device.ReadPixelsInto(target, width, height, PreviewTextureFormat.Rgba8Unorm, destination.AsSpan(1, second.Length - 1)));
+        device.ReadPixelsInto(target, width, height, PreviewTextureFormat.Rgba8Unorm, destination.AsSpan(1, second.Length));
+        Assert.True(destination.AsSpan(1, second.Length).SequenceEqual(second));
+        Assert.Equal(0x5a, destination[0]);
+        Assert.Equal(0x5a, destination[^1]);
         Assert.Throws<ArgumentOutOfRangeException>(() =>
             device.ReadPixels(target, width + 1, height, PreviewTextureFormat.Rgba8Unorm));
     }
@@ -806,12 +814,18 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         device.ClearDepth(depth, 0.375f);
         byte[] depthPixels = device.ReadPixels(depth, width, height, PreviewTextureFormat.Depth32Float);
         Assert.False(MemoryMarshal.Cast<byte, float>(depthPixels).ContainsAnyExcept(0.375f));
+        byte[] depthCopy = new byte[depthPixels.Length];
+        device.ReadPixelsInto(depth, width, height, PreviewTextureFormat.Depth32Float, depthCopy);
+        Assert.Equal(depthPixels, depthCopy);
 
         const PreviewTextureUsage usage = PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource;
         var color = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba32Float, usage));
         device.ClearColor(color, new NumericsVector4(1.5f, 0.25f, -0.5f, 1));
         var rgba = device.ReadPixels(color, width, height, PreviewTextureFormat.Rgba32Float);
         var half = device.ReadPixels(color, width, height, PreviewTextureFormat.Rgba16Float);
+        byte[] halfCopy = new byte[half.Length];
+        device.ReadPixelsInto(color, width, height, PreviewTextureFormat.Rgba16Float, halfCopy);
+        Assert.Equal(half, halfCopy);
         var red = device.ReadPixels(color, width, height, PreviewTextureFormat.R8Unorm);
         Assert.Equal(width * height * 16, rgba.Length);
         Assert.Equal(width * height * 8, half.Length);

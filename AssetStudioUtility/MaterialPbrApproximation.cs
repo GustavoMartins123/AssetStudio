@@ -89,6 +89,7 @@ namespace AssetStudio
 
     public sealed class MaterialPbrSurface
     {
+        public HdrpLitMaterial? HdrpLit { get; init; }
         public string MaterialName { get; init; } = string.Empty;
         public string ShaderName { get; init; } = string.Empty;
         public string ShaderFamily { get; init; } = string.Empty;
@@ -185,7 +186,7 @@ namespace AssetStudio
         }
     }
 
-    public static class MaterialPbrApproximationResolver
+    public static partial class MaterialPbrApproximationResolver
     {
         private static readonly string[] BaseColorPropertyOrderWaterPriority =
         {
@@ -1423,6 +1424,8 @@ namespace AssetStudio
                 preserved.Add("doubleSided");
             }
 
+            var hdrpLit = ResolveHdrpLit(subFamily, colors, floats, texEnvs, resolvedTextures, keywords, consumedSlotNames);
+
             // Record unmapped assigned texture slots
             foreach (var kv in texEnvs)
             {
@@ -1500,6 +1503,7 @@ namespace AssetStudio
                 EmissionColor = emissionColor,
                 AlphaCutoff = alphaCutoff,
                 ClearCoat = clearCoat,
+                HdrpLit = hdrpLit,
                 ClearCoatRoughness = clearCoatRoughness,
                 SpecularColor = specularColor,
                 Transmission = transmission,
@@ -1582,8 +1586,8 @@ namespace AssetStudio
                     approximated.Add("HDRP Unlit rendered in unlit mode (lighting bypassed).");
                     break;
                 case ShaderPreviewSubFamily.HdrpLayeredLit:
-                    approximated.Add("HDRP LayeredLit approximated using primary Layer 0 channels with Cook-Torrance GGX PBR.");
-                    unsupported.Add("Multi-layer HDRP blending (_LayerMaskMap / Layers 1-3)");
+                    approximated.Add("HDRP LayeredLit blends the base color, normal and mask maps of up to four layers.");
+                    unsupported.Add("Multi-layer height blending and main layer influence");
                     break;
                 case ShaderPreviewSubFamily.HdrpDecal:
                     approximated.Add("HDRP Decal primary albedo/normal/mask channels rendered on preview sphere.");
@@ -1648,7 +1652,7 @@ namespace AssetStudio
                 || texEnvs.ContainsKey("_SubsurfaceMaskMap")
                 || keywords.Contains("_MATERIAL_FEATURE_SUBSURFACE_SCATTERING"))
             {
-                unsupported.Add("Subsurface scattering diffusion profile");
+                unsupported.Add("Subsurface scattering across separate surfaces");
             }
 
             if (texEnvs.ContainsKey("_HeightMap") || texEnvs.ContainsKey("_ParallaxMap") || keywords.Contains("_HEIGHTMAP"))

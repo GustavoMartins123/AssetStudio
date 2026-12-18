@@ -1620,7 +1620,10 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         return result;
     }
 
-    internal void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination, int mipLevel = 0) =>
+    public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination) =>
+        ReadPixelsCore(source, width, height, format, destination, 0, allocate: false);
+
+    internal void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination, int mipLevel) =>
         ReadPixelsCore(source, width, height, format, destination, mipLevel, allocate: false);
 
     private byte[]? ReadPixelsCore(GpuTextureHandle source, int width, int height, PreviewTextureFormat format,

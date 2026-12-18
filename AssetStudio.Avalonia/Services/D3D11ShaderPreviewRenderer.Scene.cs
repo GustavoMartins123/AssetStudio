@@ -124,6 +124,8 @@ internal sealed record Scene3DReflectionProbeGpuEntry(
     public Scene3DReflectionProbeInfo? SourceProbeInfo { get; init; }
 }
 
+internal readonly record struct HdrpLitTexture(int Slot, bool Srgb, ShaderPreviewTexture? Texture, int TextureIndex);
+
 internal sealed record FallbackPbrMaterialData(
     NumericsVector4 BaseColorLinear,
     NumericsVector4 EmissionColorLinear,
@@ -154,6 +156,8 @@ internal sealed record FallbackPbrMaterialData(
     int EmissionMapTextureIndex = -1)
 {
     public bool IsUnityStandard { get; init; }
+    public HdrpLitMaterial? HdrpLit { get; init; }
+    public HdrpLitTexture[] HdrpMaps { get; init; } = [];
 
     public float ResolveMetallic(bool builtIn)
     {
@@ -1641,7 +1645,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public bool HdrpDecalPrepassActive;
             public uint HdrpActiveProbeCount;
             public bool HasHdrpLitDraws;
+            public bool HasHdrpLitLightTiles;
             public bool HdrpLitScreenActive;
+            public bool HdrpLitApv;
             public bool HdrpLitContactShadows;
             public bool HasHdrpMaterials;
             public ShaderPreviewRenderer.GpuTexture HdrpSceneReflection;
@@ -1799,7 +1805,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var existing = _readbackBufferRing[idx];
             if (existing == null || existing.Length != byteCount)
             {
-                existing = new byte[byteCount];
+                existing = GC.AllocateUninitializedArray<byte>(byteCount);
                 _readbackBufferRing[idx] = existing;
             }
             return existing;
@@ -1811,10 +1817,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int height,
             bool reuseBuffer)
         {
-            if (reuseBuffer && _device is D3D11PreviewDevice d3d11)
+            if (reuseBuffer)
             {
                 var buf = AcquireReadbackBuffer(width, height);
-                d3d11.ReadPixelsInto(source, width, height, PreviewTextureFormat.Rgba8Unorm, buf);
+                _device.ReadPixelsInto(source, width, height, PreviewTextureFormat.Rgba8Unorm, buf);
                 return buf;
             }
 
@@ -2160,7 +2166,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
             ctx.IsHdrpScene = isHdrp;
             ctx.HasHdrpLitDraws &= isHdrp;
+            ctx.HasHdrpLitLightTiles = false;
             ctx.HdrpLitScreenActive = false;
+            ctx.HdrpLitApv = false;
             ctx.HdrpLitContactShadows = false;
             ctx.HasHdrpMaterials = anyHdrpMaterial;
             ctx.HdrpDirectionalShadowActive = false;
@@ -2421,6 +2429,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bool needsProbeAtlas = false;
                 bool anyFallbackDraw = false;
                 bool anyLitDraw = false;
+                int nativeLinearCount = 0;
 
                 for (int i = 0; i < draws.Count; i++)
                 {
@@ -2555,6 +2564,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             else if (mat.IsLinear)
                             {
                                 _opaqueLinearScratch.Add(d);
+                                nativeLinearCount++;
                                 anyHdrpForwardAo |= mat.UsesHdrpAmbientOcclusion;
                                 if (mat.HasCameraTextures) anyOpaqueSamplesCamera = true;
                             }
@@ -2707,17 +2717,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 if (litAo || frameCtx.HdrpLitContactShadows || (frameCtx.HasHdrpLitDraws && (frameCtx.HdrpFog.Enabled || frameCtx.HdrpAutoExposureActive)))
                     PrepareHdrpLitScreen(frameCtx);
 
-                // 4. Unified Opaque Linear Pass (Real URP/SRP + Native Fallback PBR co-rendered into _hdrTarget + _depthTexture)
-                if (_opaqueLinearScratch.Count > 0)
+                // The opaque sort key places native shaders first. In mixed APV scenes, shade them
+                // before Lit so the spatial correction cannot be applied twice to the same surface.
+                bool mixedApv = frameCtx.HdrpLitApv && (nativeLinearCount != 0 || _hdrpDeferredScratch.Count != 0
+                    || _opaqueDeferredScratch.Count != 0 || _builtinDeferredScratch.Count != 0 || _opaqueGammaScratch.Count != 0);
+                int linearCount = mixedApv ? nativeLinearCount : _opaqueLinearScratch.Count;
+                if (linearCount > 0)
                 {
                     if (gpuCullActive)
-                    {
-                        DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token);
-                    }
+                        DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token, range: ..linearCount);
                     else
-                    {
-                        DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token);
-                    }
+                        DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token, ..linearCount);
                 }
 
                 // Deferred opaque materials share scene depth with forward opaque materials.
@@ -2766,6 +2776,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     }
                 }
 
+                if (mixedApv)
+                {
+                    _device.ClearBindings();
+                    CopyCameraDepth(CameraDepthViews.Texture2D);
+                    RenderAdaptiveProbeVolumePass(frameCtx);
+                    if (gpuCullActive)
+                        DrawOpaqueListGpuCulled(_target, _opaqueLinearScratch, frameCtx, rendered, token, range: nativeLinearCount..);
+                    else
+                        DrawUnifiedList(_target, _opaqueLinearScratch, frameCtx, rendered, unifiedTransparentPass: false, token, nativeLinearCount..);
+                }
+
                 if (gpuCullActive)
                 {
                     EndGpuOcclusionOpaquePasses(frameCtx);
@@ -2804,7 +2825,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 // 5.7 Optional Post-Opaque Advanced Effects: APV Spatial SH, Planar Reflection Composite, SSR, Volumetric Fog
-                bool needPostOpaqueApv = frameCtx.ApvActive && _adaptiveProbeVolume is { IsValid: true, HasSpatialVariation: true };
+                bool needPostOpaqueApv = frameCtx.ApvActive && !frameCtx.HdrpLitApv && _adaptiveProbeVolume is { IsValid: true, HasSpatialVariation: true };
                 bool needPostOpaquePlanar = frameCtx.PlanarReflectionReady;
                 bool needPostOpaqueSsr = frameCtx.AdvancedPostFx.HasSsr;
                 bool needPostOpaqueVolumetricFog = frameCtx.AdvancedPostFx.HasVolumetricFog && options.EnableFog;
@@ -3005,33 +3026,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private ReadOnlySpan<Half> ReadRawHdrPixelsView(GpuTextureHandle colorTarget, int width, int height)
         {
             int halfCount = checked(width * height * 4);
-            if (_device is D3D11PreviewDevice d3d11)
-            {
-                if (_hdrReadbackScratch == null || _hdrReadbackScratch.Length < halfCount)
-                {
-                    _hdrReadbackScratch = new Half[halfCount];
-                }
-                var span = _hdrReadbackScratch.AsSpan(0, halfCount);
-                d3d11.ReadPixelsInto(colorTarget, width, height, PreviewTextureFormat.Rgba16Float, MemoryMarshal.AsBytes(span));
-                return span;
-            }
-
-            var bytes = _device.ReadPixels(colorTarget, width, height, PreviewTextureFormat.Rgba16Float);
-            return MemoryMarshal.Cast<byte, Half>(bytes);
+            if (_hdrReadbackScratch == null || _hdrReadbackScratch.Length < halfCount)
+                _hdrReadbackScratch = GC.AllocateUninitializedArray<Half>(halfCount);
+            var span = _hdrReadbackScratch.AsSpan(0, halfCount);
+            _device.ReadPixelsInto(colorTarget, width, height, PreviewTextureFormat.Rgba16Float, MemoryMarshal.AsBytes(span));
+            return span;
         }
 
         private Half[] ReadRawHdrPixelsCopy(GpuTextureHandle colorTarget, int width, int height)
         {
             int halfCount = checked(width * height * 4);
-            var copy = new Half[halfCount];
-            if (_device is D3D11PreviewDevice d3d11)
-            {
-                d3d11.ReadPixelsInto(colorTarget, width, height, PreviewTextureFormat.Rgba16Float, MemoryMarshal.AsBytes(copy.AsSpan()));
-                return copy;
-            }
-
-            var bytes = _device.ReadPixels(colorTarget, width, height, PreviewTextureFormat.Rgba16Float);
-            MemoryMarshal.Cast<byte, Half>(bytes).CopyTo(copy);
+            var copy = GC.AllocateUninitializedArray<Half>(halfCount);
+            _device.ReadPixelsInto(colorTarget, width, height, PreviewTextureFormat.Rgba16Float, MemoryMarshal.AsBytes(copy.AsSpan()));
             return copy;
         }
 
@@ -3048,17 +3054,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private float[] ReadDepthPixels(GpuTextureHandle depthTarget, int width, int height)
         {
-            float[] depth;
-            if (_device is D3D11PreviewDevice d3d11)
-            {
-                depth = new float[checked(width * height)];
-                d3d11.ReadPixelsInto(depthTarget, width, height, PreviewTextureFormat.Depth32Float, MemoryMarshal.AsBytes(depth.AsSpan()));
-            }
-            else
-            {
-                var depthBytes = _device.ReadPixels(depthTarget, width, height, PreviewTextureFormat.Depth32Float);
-                depth = MemoryMarshal.Cast<byte, float>(depthBytes).ToArray();
-            }
+            var depth = GC.AllocateUninitializedArray<float>(checked(width * height));
+            _device.ReadPixelsInto(depthTarget, width, height, PreviewTextureFormat.Depth32Float, MemoryMarshal.AsBytes(depth.AsSpan()));
 
             for (int i = 0; i < depth.Length; i++)
             {
