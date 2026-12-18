@@ -110,6 +110,7 @@ public partial class MainWindow : Window
             if (!string.Equals(_currentlySelectedUniqueID, id, StringComparison.Ordinal))
             {
                 PreviewSession.ShaderPreview.Clear();
+                PreviewSession.ClearComputeShaderPreview();
             }
             _currentlySelectedUniqueID = id;
             RecordRecentAssetSelection(assetItem);
@@ -1386,6 +1387,7 @@ public partial class MainWindow : Window
         _2dAnimWasPlayingBeforeTabSwitch = false;
         _scene3DAnimWasPlayingBeforeTabSwitch = false;
         PreviewSession.ShaderPreview.Clear();
+        PreviewSession.ClearComputeShaderPreview();
         Interlocked.Increment(ref texturePreviewIdCounter);
         _lastPreviewedAssetUniqueId = assetItem.Handle != null ? assetItem.Handle.UniqueID : assetItem.UniqueID;
         if (!ViewModel.Options.EnablePreview)
@@ -1505,6 +1507,12 @@ public partial class MainWindow : Window
                     break;
                 case Shader m_Shader:
                     PreviewShader(assetItem, m_Shader);
+                    break;
+                case ComputeShader m_ComputeShader:
+                    ShowComputeShaderPreview(assetItem, m_ComputeShader);
+                    break;
+                case Object obj when obj.type == ClassIDType.ComputeShader:
+                    ShowComputeShaderPreview(assetItem, obj);
                     break;
                 case MonoBehaviour m_MonoBehaviour:
                     PreviewMonoBehaviour(assetItem, m_MonoBehaviour, fbxHeader);

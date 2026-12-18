@@ -365,6 +365,10 @@ public static class StructuredInspectorService
             if (fields != null && fields.Count > 0)
             {
                 AppendOrderedDictionaryNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
+                if (target.type == ClassIDType.ComputeShader)
+                {
+                    AppendComputeShaderInspectionSummaryNode(target, parentPath: string.Empty, roots, state);
+                }
                 bool ownerEditable = editSupportLevel is EditSupportLevel.Supported or EditSupportLevel.Experimental;
                 AnnotateNodeListWithContracts(
                     roots,
@@ -2057,6 +2061,14 @@ public static class StructuredInspectorService
 
                 break;
 
+            case ComputeShader computeShader:
+                AppendComputeShaderFallbackFields(computeShader, parentPath, targetList, state);
+                break;
+
+            case AssetStudio.Object computeObj when computeObj.type == ClassIDType.ComputeShader:
+                AppendComputeShaderFallbackFields(computeObj, parentPath, targetList, state);
+                break;
+
             case NamedObject namedObject:
                 TryAddScalarFallback(targetList, parentPath, "m_Name", namedObject.m_Name ?? string.Empty, state);
                 break;
@@ -2070,6 +2082,398 @@ public static class StructuredInspectorService
             TryAddScalarFallback(targetList, parentPath, "byteSize", obj.byteSize, state);
             TryAddScalarFallback(targetList, parentPath, "platform", obj.platform, state);
         }
+    }
+
+    private static void AppendComputeShaderInspectionSummaryNode(
+        AssetStudio.Object obj,
+        string parentPath,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        state.CancellationToken.ThrowIfCancellationRequested();
+        var report = ComputeShaderInspector.TryInspect(obj);
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, "ComputeShaderInspection");
+        var children = new List<StructuredInspectorNode>();
+        PopulateComputeShaderReportNodes(report, path, children, state, includeName: false);
+
+        string summaryValue = report.Success
+            ? (report.IsIncludeOnly
+                ? "Include-Only (0 variants)"
+                : $"{report.Variants.Count.ToString(CultureInfo.InvariantCulture)} platform(s), {report.TotalUniqueVariantCount.ToString(CultureInfo.InvariantCulture)} variant(s)")
+            : $"Parse error ({report.Diagnostics.Count.ToString(CultureInfo.InvariantCulture)} diagnostic(s))";
+
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = "ComputeShaderInspection",
+            CanonicalFieldPath = path,
+            TypeName = "ComputeShaderInspectionReport",
+            ValueText = summaryValue,
+            Children = children
+        });
+    }
+
+    private static void AppendComputeShaderFallbackFields(
+        AssetStudio.Object obj,
+        string parentPath,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        state.CancellationToken.ThrowIfCancellationRequested();
+        var report = ComputeShaderInspector.TryInspect(obj);
+        PopulateComputeShaderReportNodes(report, parentPath, targetList, state, includeName: true);
+    }
+
+    private static void PopulateComputeShaderReportNodes(
+        ComputeShaderInspectionReport report,
+        string parentPath,
+        List<StructuredInspectorNode> targetList,
+        BuildState state,
+        bool includeName)
+    {
+        if (includeName)
+        {
+            TryAddScalarFallback(targetList, parentPath, "m_Name", report.Name, state);
+        }
+
+        TryAddScalarFallback(targetList, parentPath, "success", report.Success, state);
+        if (report.UnityVersion.Length > 0)
+        {
+            TryAddScalarFallback(targetList, parentPath, "unityVersion", string.Join(".", report.UnityVersion), state);
+        }
+        if (report.EffectiveUnityVersion.Length > 0)
+        {
+            TryAddScalarFallback(targetList, parentPath, "effectiveUnityVersion", string.Join(".", report.EffectiveUnityVersion), state);
+        }
+        TryAddScalarFallback(targetList, parentPath, "isIncludeOnly", report.IsIncludeOnly, state);
+        TryAddScalarFallback(targetList, parentPath, "parsedWithTypeTreeFallback", report.ParsedWithTypeTreeFallback, state);
+        TryAddScalarFallback(targetList, parentPath, "totalPayloadBytes", report.TotalPayloadBytes, state);
+        TryAddScalarFallback(targetList, parentPath, "bytesConsumed", report.BytesConsumed, state);
+        TryAddScalarFallback(targetList, parentPath, "trailingBytes", report.TrailingBytes, state);
+        TryAddScalarFallback(targetList, parentPath, "variantCount", report.Variants.Count, state);
+        TryAddScalarFallback(targetList, parentPath, "totalKernelParentCount", report.TotalKernelParentCount, state);
+        TryAddScalarFallback(targetList, parentPath, "totalUniqueVariantCount", report.TotalUniqueVariantCount, state);
+
+        // Variants array
+        TryAddComputeShaderContainerArray(
+            targetList,
+            parentPath,
+            "variants",
+            report.Variants,
+            state,
+            static (variant, variantPath, variantChildren, buildState) =>
+            {
+                string rendererName = ComputeShaderInspector.GetRendererDisplayName(variant.TargetRenderer);
+                TryAddScalarFallback(variantChildren, variantPath, "targetRenderer", rendererName, buildState);
+                TryAddScalarFallback(variantChildren, variantPath, "rawTargetRenderer", variant.RawTargetRenderer, buildState);
+                TryAddScalarFallback(variantChildren, variantPath, "targetLevel", variant.TargetLevel, buildState);
+                TryAddScalarFallback(variantChildren, variantPath, "resourcesResolved", variant.ResourcesResolved, buildState);
+
+                TryAddComputeShaderContainerArray(
+                    variantChildren,
+                    variantPath,
+                    "constantBuffers",
+                    variant.ConstantBuffers,
+                    buildState,
+                    static (cb, cbPath, cbChildren, s) =>
+                    {
+                        TryAddScalarFallback(cbChildren, cbPath, "variantBufferIndex", cb.VariantBufferIndex, s);
+                        TryAddScalarFallback(cbChildren, cbPath, "name", cb.Name, s);
+                        TryAddScalarFallback(cbChildren, cbPath, "byteSize", cb.ByteSize, s);
+                        TryAddComputeShaderContainerArray(
+                            cbChildren,
+                            cbPath,
+                            "params",
+                            cb.Params,
+                            s,
+                            static (prm, prmPath, prmChildren, ps) =>
+                            {
+                                TryAddScalarFallback(prmChildren, prmPath, "name", prm.Name, ps);
+                                TryAddScalarFallback(prmChildren, prmPath, "type", prm.Type.ToString(), ps);
+                                TryAddScalarFallback(prmChildren, prmPath, "offset", prm.Offset, ps);
+                                TryAddScalarFallback(prmChildren, prmPath, "arraySize", prm.ArraySize, ps);
+                                TryAddScalarFallback(prmChildren, prmPath, "rowCount", prm.RowCount, ps);
+                                TryAddScalarFallback(prmChildren, prmPath, "colCount", prm.ColCount, ps);
+                                return $"{prm.Name} ({prm.Type}, offset {prm.Offset.ToString(CultureInfo.InvariantCulture)})";
+                            });
+                        return $"{cb.Name} ({cb.ByteSize.ToString(CultureInfo.InvariantCulture)} B, {cb.Params.Count.ToString(CultureInfo.InvariantCulture)} params)";
+                    });
+
+                TryAddComputeShaderContainerArray(
+                    variantChildren,
+                    variantPath,
+                    "kernels",
+                    variant.KernelParents,
+                    buildState,
+                    static (parent, pPath, pChildren, s) =>
+                    {
+                        TryAddScalarFallback(pChildren, pPath, "name", parent.Name, s);
+                        if (parent.GlobalKeywords.Count > 0)
+                        {
+                            TryAddScalarFallback(pChildren, pPath, "globalKeywords", string.Join(", ", parent.GlobalKeywords), s);
+                        }
+                        if (parent.LocalKeywords.Count > 0)
+                        {
+                            TryAddScalarFallback(pChildren, pPath, "localKeywords", string.Join(", ", parent.LocalKeywords), s);
+                        }
+                        if (parent.DynamicKeywords.Count > 0)
+                        {
+                            TryAddScalarFallback(pChildren, pPath, "dynamicKeywords", string.Join(", ", parent.DynamicKeywords), s);
+                        }
+                        if (parent.ValidKeywords.Count > 0)
+                        {
+                            TryAddScalarFallback(pChildren, pPath, "validKeywords", string.Join(", ", parent.ValidKeywords), s);
+                        }
+                        if (parent.InvalidKeywords.Count > 0)
+                        {
+                            TryAddScalarFallback(pChildren, pPath, "invalidKeywords", string.Join(", ", parent.InvalidKeywords), s);
+                        }
+                        TryAddScalarFallback(pChildren, pPath, "variantAliasCount", parent.VariantAliases.Count, s);
+
+                        TryAddComputeShaderContainerArray(
+                            pChildren,
+                            pPath,
+                            "uniqueVariants",
+                            parent.UniqueVariants,
+                            s,
+                            static (uv, uvPath, uvChildren, uvs) =>
+                            {
+                                string numthreads = string.Create(
+                                    CultureInfo.InvariantCulture,
+                                    $"[numthreads({uv.ThreadGroupSizeX}, {uv.ThreadGroupSizeY}, {uv.ThreadGroupSizeZ})]");
+                                TryAddScalarFallback(uvChildren, uvPath, "uniqueVariantIndex", uv.UniqueVariantIndex, uvs);
+                                if (!string.IsNullOrEmpty(uv.CacheKey))
+                                {
+                                    TryAddScalarFallback(uvChildren, uvPath, "cacheKey", uv.CacheKey, uvs);
+                                }
+                                if (uv.Keywords.Count > 0)
+                                {
+                                    TryAddScalarFallback(uvChildren, uvPath, "keywords", string.Join(" ", uv.Keywords), uvs);
+                                }
+                                TryAddScalarFallback(uvChildren, uvPath, "numthreads", numthreads, uvs);
+                                TryAddScalarFallback(uvChildren, uvPath, "requirements", string.Create(CultureInfo.InvariantCulture, $"0x{uv.Requirements:X}"), uvs);
+                                TryAddScalarFallback(uvChildren, uvPath, "bytecodeFormat", uv.BytecodeFormat.ToString(), uvs);
+                                TryAddScalarFallback(uvChildren, uvPath, "bytecodeSize", uv.BytecodeSize, uvs);
+
+                                if (!string.IsNullOrEmpty(uv.BytecodeReflection.ShaderModel))
+                                {
+                                    TryAddScalarFallback(uvChildren, uvPath, "shaderModel", uv.BytecodeReflection.ShaderModel!, uvs);
+                                }
+                                if (!string.IsNullOrEmpty(uv.BytecodeReflection.EntryPoint))
+                                {
+                                    TryAddScalarFallback(uvChildren, uvPath, "entryPoint", uv.BytecodeReflection.EntryPoint!, uvs);
+                                }
+                                if (!string.IsNullOrEmpty(uv.BytecodeReflection.SourcePathComment))
+                                {
+                                    TryAddScalarFallback(uvChildren, uvPath, "sourcePathComment", uv.BytecodeReflection.SourcePathComment!, uvs);
+                                }
+                                if (uv.BytecodeReflection.ContainerChunks.Count > 0)
+                                {
+                                    TryAddScalarFallback(uvChildren, uvPath, "containerChunks", string.Join(", ", uv.BytecodeReflection.ContainerChunks), uvs);
+                                }
+
+                                TryAddComputeShaderResourceArray(uvChildren, uvPath, "constantBuffers", uv.ConstantBuffers, uvs);
+                                TryAddComputeShaderResourceArray(uvChildren, uvPath, "textures", uv.Textures, uvs);
+
+                                if (uv.BuiltinSamplers.Count > 0)
+                                {
+                                    TryAddComputeShaderContainerArray(
+                                        uvChildren,
+                                        uvPath,
+                                        "builtinSamplers",
+                                        uv.BuiltinSamplers,
+                                        uvs,
+                                        static (smp, smpPath, smpChildren, ss) =>
+                                        {
+                                            TryAddScalarFallback(smpChildren, smpPath, "name", smp.HlslSamplerName, ss);
+                                            TryAddScalarFallback(smpChildren, smpPath, "slot", smp.Slot, ss);
+                                            TryAddScalarFallback(smpChildren, smpPath, "rawSamplerState", string.Create(CultureInfo.InvariantCulture, $"0x{smp.RawSamplerState:X8}"), ss);
+                                            TryAddScalarFallback(smpChildren, smpPath, "isComparison", smp.IsComparison, ss);
+                                            return $"{smp.HlslSamplerName} (slot {smp.Slot.ToString(CultureInfo.InvariantCulture)})";
+                                        });
+                                }
+
+                                TryAddComputeShaderResourceArray(uvChildren, uvPath, "inBuffers", uv.InBuffers, uvs);
+                                TryAddComputeShaderResourceArray(uvChildren, uvPath, "outBuffers", uv.OutBuffers, uvs);
+
+                                if (uv.CounterResources.Count > 0)
+                                {
+                                    TryAddComputeShaderResourceArray(uvChildren, uvPath, "counterResources", uv.CounterResources, uvs);
+                                }
+                                if (uv.IndirectArgumentBuffers.Count > 0)
+                                {
+                                    TryAddComputeShaderResourceArray(uvChildren, uvPath, "indirectArgumentBuffers", uv.IndirectArgumentBuffers, uvs);
+                                }
+                                if (uv.Diagnostics.Count > 0)
+                                {
+                                    TryAddComputeShaderDiagnosticArray(uvChildren, uvPath, "diagnostics", uv.Diagnostics, uvs);
+                                }
+
+                                return $"{numthreads} • {uv.BytecodeFormat} ({uv.BytecodeSize.ToString(CultureInfo.InvariantCulture)} B)";
+                            });
+
+                        return $"{parent.Name} ({parent.UniqueVariants.Count.ToString(CultureInfo.InvariantCulture)} variant(s))";
+                    });
+
+                return $"{rendererName} (level {variant.TargetLevel.ToString(CultureInfo.InvariantCulture)}, {variant.KernelParents.Count.ToString(CultureInfo.InvariantCulture)} kernel(s))";
+            });
+
+        if (report.Diagnostics.Count > 0)
+        {
+            TryAddComputeShaderDiagnosticArray(targetList, parentPath, "diagnostics", report.Diagnostics, state);
+        }
+    }
+
+    private static void TryAddComputeShaderResourceArray(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        IReadOnlyList<ComputeShaderResourceReport> resources,
+        BuildState state)
+    {
+        if (resources.Count == 0)
+        {
+            return;
+        }
+
+        TryAddComputeShaderContainerArray(
+            targetList,
+            parentPath,
+            name,
+            resources,
+            state,
+            static (res, resPath, resChildren, s) =>
+            {
+                TryAddScalarFallback(resChildren, resPath, "name", res.Name, s);
+                if (!string.IsNullOrEmpty(res.GeneratedName))
+                {
+                    TryAddScalarFallback(resChildren, resPath, "generatedName", res.GeneratedName, s);
+                }
+                TryAddScalarFallback(resChildren, resPath, "slot", res.Slot, s);
+                TryAddScalarFallback(
+                    resChildren,
+                    resPath,
+                    "rawBindPoint",
+                    res.DecodedBindPoint.IsBitPacked
+                        ? string.Create(CultureInfo.InvariantCulture, $"0x{unchecked((uint)res.RawBindPoint):X8}")
+                        : res.RawBindPoint.ToString(CultureInfo.InvariantCulture),
+                    s);
+                TryAddScalarFallback(resChildren, resPath, "inferredKind", res.InferredKind.ToString(), s);
+                if (res.SecondaryBindPoint >= 0)
+                {
+                    TryAddScalarFallback(resChildren, resPath, "secondaryBindPoint", res.SecondaryBindPoint, s);
+                }
+                if (res.TextureDimension > 0)
+                {
+                    TryAddScalarFallback(resChildren, resPath, "textureDimension", res.TextureDimension, s);
+                }
+                if (res.CounterSlot >= 0)
+                {
+                    TryAddScalarFallback(resChildren, resPath, "counterSlot", res.CounterSlot, s);
+                }
+                if (!string.IsNullOrEmpty(res.StorageFormat))
+                {
+                    TryAddScalarFallback(resChildren, resPath, "storageFormat", res.StorageFormat!, s);
+                }
+                if (res.ConstantBufferLayout != null)
+                {
+                    TryAddScalarFallback(resChildren, resPath, "constantBufferVariantIndex", res.ConstantBufferVariantIndex, s);
+                    TryAddScalarFallback(resChildren, resPath, "byteSize", res.ConstantBufferLayout.ByteSize, s);
+                    TryAddScalarFallback(resChildren, resPath, "paramCount", res.ConstantBufferLayout.Params.Count, s);
+                }
+
+                return $"{res.Name} (slot {res.Slot.ToString(CultureInfo.InvariantCulture)}, {res.InferredKind})";
+            });
+    }
+
+    private static void TryAddComputeShaderDiagnosticArray(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        IReadOnlyList<ComputeShaderDiagnostic> diagnostics,
+        BuildState state)
+    {
+        TryAddComputeShaderContainerArray(
+            targetList,
+            parentPath,
+            name,
+            diagnostics,
+            state,
+            static (diag, diagPath, diagChildren, s) =>
+            {
+                TryAddScalarFallback(diagChildren, diagPath, "severity", diag.Severity.ToString(), s);
+                TryAddScalarFallback(diagChildren, diagPath, "code", diag.Code, s);
+                TryAddScalarFallback(diagChildren, diagPath, "message", diag.Message, s);
+                if (diag.StreamOffset.HasValue)
+                {
+                    TryAddScalarFallback(diagChildren, diagPath, "streamOffset", diag.StreamOffset.Value, s);
+                }
+                return $"[{diag.Severity}] {diag.Code}: {diag.Message}";
+            });
+    }
+
+    private static void TryAddComputeShaderContainerArray<T>(
+        List<StructuredInspectorNode> targetList,
+        string parentPath,
+        string name,
+        IReadOnlyList<T> items,
+        BuildState state,
+        Func<T, string, List<StructuredInspectorNode>, BuildState, string> populateItem)
+    {
+        state.CancellationToken.ThrowIfCancellationRequested();
+        if (!state.TryConsumeNodeBudget())
+        {
+            state.MarkNodeBudgetExceeded();
+            return;
+        }
+
+        var path = CombineFieldPath(parentPath, name);
+        var children = new List<StructuredInspectorNode>(Math.Min(items.Count, state.Options.MaxArrayElements));
+        for (int i = 0; i < items.Count; i++)
+        {
+            state.CancellationToken.ThrowIfCancellationRequested();
+            if (i >= state.Options.MaxArrayElements)
+            {
+                state.MarkArrayCapped();
+                children.Add(CreateTruncationNoticeNode($"... ({(items.Count - i).ToString(CultureInfo.InvariantCulture)} more items truncated)"));
+                break;
+            }
+
+            if (!state.TryConsumeNodeBudget())
+            {
+                state.MarkNodeBudgetExceeded();
+                children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node budget)"));
+                break;
+            }
+
+            var idxLabel = $"[{i.ToString(CultureInfo.InvariantCulture)}]";
+            var itemPath = $"{path}{idxLabel}";
+            var itemChildren = new List<StructuredInspectorNode>();
+            var summary = populateItem(items[i], itemPath, itemChildren, state);
+            children.Add(new StructuredInspectorNode
+            {
+                DisplayName = idxLabel,
+                CanonicalFieldPath = itemPath,
+                TypeName = typeof(T).Name,
+                ValueText = summary,
+                Children = itemChildren
+            });
+        }
+
+        targetList.Add(new StructuredInspectorNode
+        {
+            DisplayName = name,
+            CanonicalFieldPath = path,
+            TypeName = "Array",
+            ValueText = $"[{items.Count.ToString(CultureInfo.InvariantCulture)} {(items.Count == 1 ? "item" : "items")}]",
+            IsArrayContainer = true,
+            Children = children
+        });
     }
 
     private static void AppendTransformFallbackFields(

@@ -37,6 +37,7 @@ namespace AssetStudio.Avalonia.ViewModels
         Prefab = 15,
         UiCanvas = 16,
         ParticleSystem = 17,
+        ComputeShader = 18,
     }
 
     public enum TextAssetDisplayMode
@@ -251,6 +252,7 @@ namespace AssetStudio.Avalonia.ViewModels
         // Scene Hierarchy GameObject Component Inspector
         private bool _isGameObjectInspectorVisible;
         private bool _isGameObjectInspectorLoading;
+        private bool _isComputeShaderPreviewVisible;
         private GameObjectInspectorSnapshot? _inspectedGameObject;
         private IReadOnlyList<GameObjectComponentInfo> _allInspectorComponents = Array.Empty<GameObjectComponentInfo>();
         private string _inspectorFilterText = string.Empty;
@@ -317,6 +319,7 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             _dispatchToUi = dispatchToUi ?? (static action => action());
             ShaderPreview = new ShaderPreviewViewModel(_dispatchToUi);
+            ComputeShaderPreview = new ComputeShaderPreviewViewModel(_dispatchToUi);
             DialogueCards = new BulkObservableCollection<TextAssetDialogueCardViewModel>();
             PreviewCandidates = new BulkObservableCollection<PreviewCandidateItem>();
             FilteredReferencedByItems = new BulkObservableCollection<AssetReferenceItem>();
@@ -394,6 +397,20 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public ShaderPreviewViewModel ShaderPreview { get; }
 
+        public ComputeShaderPreviewViewModel ComputeShaderPreview { get; }
+
+        public bool IsComputeShaderPreviewVisible
+        {
+            get => _isComputeShaderPreviewVisible;
+            private set
+            {
+                if (SetProperty(ref _isComputeShaderPreviewVisible, value))
+                {
+                    OnPropertyChanged(nameof(IsTextSurfaceVisible));
+                }
+            }
+        }
+
         public PreviewSurfaceKind ActiveKind
         {
             get => _activeKind;
@@ -431,7 +448,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 or PreviewSurfaceKind.Prefab
             && !_isDialogueCardsVisible
             && !_hasMonoBehaviourTree
-            && !_isGameObjectInspectorVisible;
+            && !_isGameObjectInspectorVisible
+            && !_isComputeShaderPreviewVisible;
 
         public bool IsImageSurfaceVisible =>
             _activeKind is PreviewSurfaceKind.Texture
@@ -466,6 +484,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     {
                         ClearMonoBehaviourTreeCore();
                         ClearGameObjectInspectorCore();
+                        ClearComputeShaderPreviewCore();
                     }
                 }
             }
@@ -2621,6 +2640,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 lock (_stateLock)
                 {
                     ClearGameObjectInspectorCore();
+                    ClearComputeShaderPreviewCore();
                     ActiveKind = PreviewSurfaceKind.MonoBehaviour;
                     if (asset != null)
                     {
@@ -2792,6 +2812,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyGameObjectInspectorCore(GameObjectInspectorSnapshot snapshot)
         {
+            ClearComputeShaderPreviewCore();
             IsGameObjectInspectorLoading = false;
             InspectedGameObject = snapshot;
             _allInspectorComponents = snapshot.Components ?? Array.Empty<GameObjectComponentInfo>();
@@ -2940,6 +2961,56 @@ namespace AssetStudio.Avalonia.ViewModels
                 : DefaultNavigateForwardTooltip;
         }
 
+        // ComputeShader Inspector & Disassembly Preview operations
+
+        public void ShowComputeShaderPreview(
+            AssetItem? asset,
+            ComputeShaderInspectionReport report,
+            Action<string>? copyTextAction = null,
+            Func<string, string, Task>? exportFileAction = null)
+        {
+            ArgumentNullException.ThrowIfNull(report);
+            _dispatchToUi(() =>
+            {
+                lock (_stateLock)
+                {
+                    ClearGameObjectInspectorCore();
+                    ClearMonoBehaviourTreeCore();
+                    HasDialoguePreview = false;
+                    IsDialogueCardsVisible = false;
+                    ActiveKind = PreviewSurfaceKind.ComputeShader;
+                    if (asset != null)
+                    {
+                        ActiveAsset = asset;
+                    }
+
+                    PreviewTitle = asset != null
+                        ? $"{asset.DisplayType}: {asset.Name}"
+                        : $"ComputeShader: {report.Name}";
+                    ComputeShaderPreview.Load(report, copyTextAction, exportFileAction);
+                    IsComputeShaderPreviewVisible = true;
+                    IsLoading = false;
+                }
+            });
+        }
+
+        public void ClearComputeShaderPreview()
+        {
+            _dispatchToUi(() =>
+            {
+                lock (_stateLock)
+                {
+                    ClearComputeShaderPreviewCore();
+                }
+            });
+        }
+
+        private void ClearComputeShaderPreviewCore()
+        {
+            IsComputeShaderPreviewVisible = false;
+            ComputeShaderPreview.Clear();
+        }
+
         public void ActivateSurface(
             PreviewSurfaceKind kind,
             AssetItem? asset = null,
@@ -2956,6 +3027,10 @@ namespace AssetStudio.Avalonia.ViewModels
                     if (kind != PreviewSurfaceKind.MonoBehaviour)
                     {
                         ClearMonoBehaviourTreeCore();
+                    }
+                    if (kind != PreviewSurfaceKind.ComputeShader)
+                    {
+                        ClearComputeShaderPreviewCore();
                     }
                 }
 
@@ -3011,6 +3086,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     ClearGameObjectInspectorCore();
                     ClearMonoBehaviourTreeCore();
+                    ClearComputeShaderPreviewCore();
                 }
 
                 ActiveKind = kind;
@@ -3050,6 +3126,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     ClearGameObjectInspectorCore();
                     ClearMonoBehaviourTreeCore();
+                    ClearComputeShaderPreviewCore();
                 }
 
                 ActiveKind = PreviewSurfaceKind.Text;
@@ -3421,6 +3498,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     ClearCandidatesCore();
                     ClearMonoBehaviourTreeCore();
                     ClearGameObjectInspectorCore();
+                    ClearComputeShaderPreviewCore();
                     LastPreviewWasFromCache = false;
                     LastPreviewSourceKind = null;
                     LastPreviewMaterialsLoading = false;
@@ -3457,6 +3535,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     ClearReferencesCore();
                     ClearMonoBehaviourTreeCore();
                     ClearGameObjectInspectorCore();
+                    ClearComputeShaderPreviewCore();
                     ClearNavigationHistoryCore();
                     ClearScriptCore();
                     ClearAssemblyExplorerCore();
@@ -3489,6 +3568,7 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             DisposeVisualTextureCardsCore();
             ShaderPreview.Dispose();
+            ComputeShaderPreview.Clear();
             _previewCoordinator.Dispose();
             _dumpCoordinator.Dispose();
             _referencesCoordinator.Dispose();
