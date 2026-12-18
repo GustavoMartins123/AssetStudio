@@ -108,7 +108,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private double _walkCapsuleHeight = 1.70;
     private double _walkCapsuleRadius = 0.32;
     private double _walkMoveSpeed = 4.5;
-    private double _walkStepOffset = 0.35;
+    private double _walkStepOffset = 0.42;
     private bool _walkUseVisualMeshFallback = true;
     private bool _useVisualMeshColliders;
     private uint _visibleLayerMask = uint.MaxValue;
@@ -118,6 +118,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private bool _showLightOverlay;
     private int _selectedMeshDebugModeIndex;
     private string _walkStatusText = string.Empty;
+    private int _selectedWalkAvatarModeIndex;
+    private string? _customWalkAvatarPath;
+    private string _customWalkAvatarError = string.Empty;
+    private bool _suppressBrowseOnCustomModeSelect;
 
     public Scene3DPreviewViewModel()
         : this(isShaderViewAvailable: null)
@@ -288,6 +292,9 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ToggleWalkPerspectiveCommand = new RelayCommand(
             () => IsThirdPersonWalkCamera = !IsThirdPersonWalkCamera,
             () => IsWalkModeEnabled);
+        BrowseCustomWalkAvatarCommand = new RelayCommand(
+            () => BrowseCustomWalkAvatarRequested?.Invoke(),
+            () => IsWalkModeEnabled);
     }
 
     public event Action? FiltersChanged;
@@ -316,6 +323,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     public event Action? ShaderOptionsChanged;
     public event Action<bool>? WalkModeChanged;
     public event Action? WalkSettingsChanged;
+    public event Action? WalkAvatarChanged;
+    public event Action? BrowseCustomWalkAvatarRequested;
     public event Action? SpatialOverlaysChanged;
     public event Action<Scene3DMeshDebugMode>? MeshDebugModeChanged;
 
@@ -723,8 +732,16 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         "Bone Weights"
     };
 
+    public IReadOnlyList<string> WalkAvatarModeOptions { get; } = new[]
+    {
+        "Character",
+        "Capsule",
+        "Custom .glb"
+    };
+
     public RelayCommand ToggleWalkModeCommand { get; }
     public RelayCommand ToggleWalkPerspectiveCommand { get; }
+    public RelayCommand BrowseCustomWalkAvatarCommand { get; }
 
     public ICommand ResetCameraCommand { get; }
     public ICommand SelectAllLayersCommand { get; }
@@ -883,6 +900,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CameraModeBadgeText));
                 OnPropertyChanged(nameof(WalkPerspectiveLabel));
                 ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
+                BrowseCustomWalkAvatarCommand.NotifyCanExecuteChanged();
                 FiltersChanged?.Invoke();
                 WalkModeChanged?.Invoke(effective);
             }
@@ -953,7 +971,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         get => _walkStepOffset;
         set
         {
-            double clamped = Math.Clamp(double.IsFinite(value) ? value : 0.35, 0.0, 1.2);
+            double clamped = Math.Clamp(double.IsFinite(value) ? value : 0.42, 0.0, 1.2);
             if (SetProperty(ref _walkStepOffset, clamped))
             {
                 WalkSettingsChanged?.Invoke();
@@ -985,6 +1003,110 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
                 WalkSettingsChanged?.Invoke();
                 FiltersChanged?.Invoke();
             }
+        }
+    }
+
+    public int SelectedWalkAvatarModeIndex
+    {
+        get => _selectedWalkAvatarModeIndex;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, WalkAvatarModeOptions.Count - 1);
+            if (SetProperty(ref _selectedWalkAvatarModeIndex, clamped))
+            {
+                if (clamped != (int)Scene3DWalkAvatarMode.CustomGlb && !string.IsNullOrEmpty(_customWalkAvatarError))
+                {
+                    _customWalkAvatarError = string.Empty;
+                    OnPropertyChanged(nameof(CustomWalkAvatarError));
+                }
+
+                OnPropertyChanged(nameof(WalkAvatarMode));
+                OnPropertyChanged(nameof(WalkAvatarToolTip));
+                WalkAvatarChanged?.Invoke();
+                WalkSettingsChanged?.Invoke();
+                FiltersChanged?.Invoke();
+
+                if (clamped == (int)Scene3DWalkAvatarMode.CustomGlb
+                    && !_suppressBrowseOnCustomModeSelect
+                    && string.IsNullOrWhiteSpace(_customWalkAvatarPath))
+                {
+                    BrowseCustomWalkAvatarRequested?.Invoke();
+                }
+            }
+        }
+    }
+
+    public Scene3DWalkAvatarMode WalkAvatarMode
+    {
+        get => (Scene3DWalkAvatarMode)_selectedWalkAvatarModeIndex;
+        set => SelectedWalkAvatarModeIndex = (int)value;
+    }
+
+    public string? CustomWalkAvatarPath => _customWalkAvatarPath;
+    public string CustomWalkAvatarError => _customWalkAvatarError;
+
+    public string WalkAvatarToolTip => WalkAvatarMode switch
+    {
+        Scene3DWalkAvatarMode.Capsule => "Procedural capsule avatar (0 bytes character memory retained)",
+        Scene3DWalkAvatarMode.CustomGlb when !string.IsNullOrEmpty(_customWalkAvatarError) =>
+            $"Custom .glb error: {_customWalkAvatarError}",
+        Scene3DWalkAvatarMode.CustomGlb when !string.IsNullOrWhiteSpace(_customWalkAvatarPath) =>
+            $"Custom .glb avatar: {System.IO.Path.GetFileName(_customWalkAvatarPath)}",
+        Scene3DWalkAvatarMode.CustomGlb => "Select a custom .glb 3rd-person avatar via '...'",
+        _ => "Built-in animated 3rd-person character avatar with Foot IK"
+    };
+
+    public void ApplyCustomWalkAvatarPath(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return;
+        }
+
+        _customWalkAvatarPath = filePath;
+        _customWalkAvatarError = string.Empty;
+        OnPropertyChanged(nameof(CustomWalkAvatarPath));
+        OnPropertyChanged(nameof(CustomWalkAvatarError));
+
+        bool prevSuppress = _suppressBrowseOnCustomModeSelect;
+        _suppressBrowseOnCustomModeSelect = true;
+        try
+        {
+            if (_selectedWalkAvatarModeIndex != (int)Scene3DWalkAvatarMode.CustomGlb)
+            {
+                SetProperty(ref _selectedWalkAvatarModeIndex, (int)Scene3DWalkAvatarMode.CustomGlb, nameof(SelectedWalkAvatarModeIndex));
+                OnPropertyChanged(nameof(WalkAvatarMode));
+            }
+        }
+        finally
+        {
+            _suppressBrowseOnCustomModeSelect = prevSuppress;
+        }
+
+        OnPropertyChanged(nameof(WalkAvatarToolTip));
+        WalkAvatarChanged?.Invoke();
+        WalkSettingsChanged?.Invoke();
+        FiltersChanged?.Invoke();
+    }
+
+    public void ResetCustomWalkAvatarSelectionIfEmpty()
+    {
+        if (_selectedWalkAvatarModeIndex == (int)Scene3DWalkAvatarMode.CustomGlb
+            && string.IsNullOrWhiteSpace(_customWalkAvatarPath))
+        {
+            SelectedWalkAvatarModeIndex = (int)Scene3DWalkAvatarMode.Character;
+        }
+    }
+
+    public void ReportCustomWalkAvatarLoadFailed(string? reason)
+    {
+        string clean = string.IsNullOrWhiteSpace(reason) ? "Unsupported or invalid .glb file" : reason.Trim();
+        _customWalkAvatarError = clean;
+        OnPropertyChanged(nameof(CustomWalkAvatarError));
+        OnPropertyChanged(nameof(WalkAvatarToolTip));
+        if (_isWalkModeEnabled)
+        {
+            UpdateWalkStatus($"Custom avatar failed ({clean}) · Using Capsule");
         }
     }
 
@@ -1139,12 +1261,19 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             OnPropertyChanged(nameof(CameraModeBadgeText));
             OnPropertyChanged(nameof(HasWalkStatusText));
             ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
+            BrowseCustomWalkAvatarCommand.NotifyCanExecuteChanged();
             WalkModeChanged?.Invoke(false);
         }
         if (_useVisualMeshColliders)
         {
             _useVisualMeshColliders = false;
             OnPropertyChanged(nameof(UseVisualMeshColliders));
+        }
+        if (!string.IsNullOrEmpty(_customWalkAvatarError))
+        {
+            _customWalkAvatarError = string.Empty;
+            OnPropertyChanged(nameof(CustomWalkAvatarError));
+            OnPropertyChanged(nameof(WalkAvatarToolTip));
         }
         WalkStatusText = string.Empty;
 
@@ -1195,6 +1324,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             OnPropertyChanged(nameof(IsWalkModeEnabled));
             OnPropertyChanged(nameof(HasWalkStatusText));
             ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();
+            BrowseCustomWalkAvatarCommand.NotifyCanExecuteChanged();
             WalkModeChanged?.Invoke(false);
         }
         OnPropertyChanged(nameof(CanUseFreeCamera));

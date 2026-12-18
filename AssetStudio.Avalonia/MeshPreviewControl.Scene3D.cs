@@ -2880,6 +2880,7 @@ void main()
             ReleaseWalkAndOverlayCpuResources();
             _scene3DMeshDebugMode = Scene3DMeshDebugMode.None;
             pendingReleaseOverlayGlBuffers = true;
+            pendingReleaseWalkAvatarGlBuffers = true;
             pendingReleaseMeshDebugVbos = true;
             activeSceneSnapshot = null;
             activeSceneViewModel = null;
@@ -3634,7 +3635,13 @@ void main()
                 if (pendingReleaseWalkAvatarGlBuffers && !IsWalkModeActive)
                 {
                     pendingReleaseWalkAvatarGlBuffers = false;
+                    pendingReleaseWalkCharacterGlOnly = false;
                     ReleaseSceneWalkAvatarGlBuffers();
+                }
+                else if (pendingReleaseWalkCharacterGlOnly)
+                {
+                    pendingReleaseWalkCharacterGlOnly = false;
+                    ReleaseSceneWalkCharacterGlOnly();
                 }
 
                 var activeDisplayMode = ResolveCurrentScene3DDisplayMode();
@@ -3724,7 +3731,7 @@ void main()
                 }
                 if (IsWalkModeActive && sceneWalkController.IsThirdPerson)
                 {
-                    RenderScene3DWalkAvatar(ref fastGlView, ref fastGlProj, activeCamPos);
+                    RenderScene3DWalkAvatar(ref fastGlView, ref fastGlProj, activeCamPos, sceneShaderFrame, unifiedPresented);
                 }
                 if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
                 {
@@ -4666,7 +4673,7 @@ void main()
             // 3.6) 3rd-person Walk Mode Character Avatar (0 draws when Walk Mode is OFF or 1st-person)
             if (!isUnifiedSingle && IsWalkModeActive && sceneWalkController.IsThirdPerson)
             {
-                RenderScene3DWalkAvatar(ref glView, ref glProj, activeCamPos);
+                RenderScene3DWalkAvatar(ref glView, ref glProj, activeCamPos, sceneShaderFrame, unifiedPresented);
             }
 
             // 4) Selection highlight wireframe bounding box for currently picked 3D object
@@ -4922,9 +4929,7 @@ void main()
             m.M31, m.M32, m.M33, m.M34,
             m.M41, m.M42, m.M43, m.M44);
 
-        // =========================================================================
         // Walk Mode Avatar & Memory-Less Spatial Overlays / Mesh Debug Helpers
-        // =========================================================================
 
         private Scene3DSpatialOverlayFlags ResolveEffectiveSpatialOverlayFlags(Scene3DPreviewViewModel? vm)
             => vm?.ActiveSpatialOverlayFlags ?? Scene3DSpatialOverlayFlags.None;
@@ -4985,7 +4990,8 @@ void main()
                 includeVisualMeshFallbackWhenNoColliders: wantFullFallback,
                 occluderMeshes: occMap,
                 resolveTerrainData: Scene3DResolveTerrainData,
-                skipNativeColliders: skipNativeColliders);
+                skipNativeColliders: skipNativeColliders,
+                resolveMesh: Scene3DResolveMeshForDebug);
             sceneColliderIndexSnapshot = snapshot;
             sceneColliderIndexUsedVisualFallback = wantFullFallback;
             sceneColliderIndexSkippedNativeColliders = skipNativeColliders;
@@ -5109,6 +5115,7 @@ void main()
             cfg.WalkSpeed = (float)vm.WalkMoveSpeed;
             cfg.StepOffset = (float)vm.WalkStepOffset;
             sceneWalkController.IsThirdPerson = vm.IsThirdPersonWalkCamera;
+            SyncWalkAvatarModeFromViewModel(vm);
 
             if (walkNow && !walkModeWasActive)
             {
@@ -5183,6 +5190,7 @@ void main()
             {
                 EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
                 UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm);
+                UpdateWalkCharacterAnimationAndFootIk(0f);
                 // Re-verify gravity & ground support whenever layers, triggers, inactive, or visual-mesh settings change.
                 sceneWalkController.InvalidateGroundSupport();
                 EnsureSceneFlyTimerRunning();
@@ -5307,7 +5315,10 @@ void main()
             string lookLabel = mouseLocked
                 ? "360° Look (Esc)"
                 : (mousePaused ? "Cursor Free (Click=Look)" : "Mouse Look (Click=360°)");
-            vm.UpdateWalkStatus($"Walk ({persp}) · {ground} · {colLabel} · {lookLabel}");
+            string customErr = vm.WalkAvatarMode == Scene3DWalkAvatarMode.CustomGlb && !string.IsNullOrEmpty(vm.CustomWalkAvatarError)
+                ? $" · Custom avatar failed ({vm.CustomWalkAvatarError})"
+                : string.Empty;
+            vm.UpdateWalkStatus($"Walk ({persp}) · {ground} · {colLabel} · {lookLabel}{customErr}");
         }
 
         private void EnsureSceneOverlayLinesShaderReady()
@@ -5479,8 +5490,17 @@ void main()
         private void RenderScene3DWalkAvatar(
             ref Matrix4 glView,
             ref Matrix4 glProj,
-            System.Numerics.Vector3 cameraPos)
+            System.Numerics.Vector3 cameraPos,
+            Scene3DShaderFrame? sceneShaderFrame = null,
+            bool unifiedPresented = false)
         {
+            // 1. Populate real OpenGL depth buffer in Shader View (Path A pixel depth or Path B zero-readback geometry)
+            RenderWalkDepthOcclusionPrePass(sceneShaderFrame, unifiedPresented, ref glView, ref glProj, cameraPos);
+
+            // 2. Render ground-aligned contact & blob shadow beneath the avatar before drawing the avatar body
+            RenderScene3DWalkContactShadow(ref glView, ref glProj);
+
+            // 3. Draw animated / custom .glb character, or fall back cleanly to procedural capsule
             if (TryRenderScene3DWalkCharacter(ref glView, ref glProj, cameraPos))
             {
                 return;
@@ -5701,8 +5721,7 @@ void main()
             ReleaseSceneWalkAvatarGlBuffers();
             DeleteProgramIfCreated(ref pgmSceneWalkAvatarID);
             sceneWalkAvatarCompileAttempted = false;
-            DeleteProgramIfCreated(ref pgmSceneWalkCharacterID);
-            sceneWalkCharacterCompileAttempted = false;
+            CleanupSceneWalkCharacterAndDepthPrograms();
         }
     }
 }

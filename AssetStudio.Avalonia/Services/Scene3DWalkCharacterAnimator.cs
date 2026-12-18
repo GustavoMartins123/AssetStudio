@@ -29,6 +29,7 @@ public readonly struct WalkCharacterMotionInput
     public readonly bool IsOnTooSteepSlope;
     public readonly float SlopeLimitCos;
     public readonly Matrix4x4 AvatarWorldMatrix;
+    public readonly float TurnAngularVelocity;
 
     public WalkCharacterMotionInput(
         float horizontalSpeed,
@@ -40,7 +41,8 @@ public readonly struct WalkCharacterMotionInput
         bool justLanded,
         bool isOnTooSteepSlope,
         float slopeLimitCos,
-        Matrix4x4 avatarWorldMatrix)
+        Matrix4x4 avatarWorldMatrix,
+        float turnAngularVelocity = 0f)
     {
         HorizontalSpeed = horizontalSpeed;
         VerticalSpeed = verticalSpeed;
@@ -52,6 +54,7 @@ public readonly struct WalkCharacterMotionInput
         IsOnTooSteepSlope = isOnTooSteepSlope;
         SlopeLimitCos = slopeLimitCos;
         AvatarWorldMatrix = avatarWorldMatrix;
+        TurnAngularVelocity = turnAngularVelocity;
     }
 }
 
@@ -98,13 +101,11 @@ public readonly struct WalkFootIkTelemetry
 /// </summary>
 public sealed class Scene3DWalkCharacterAnimator
 {
-    public const float CalibratedWalkSpeed = 1.24f;
-    public const float CalibratedRunSpeed = 3.24f;
+    public const float CalibratedWalkSpeed = 4.50f;
+    public const float CalibratedRunSpeed = 9.00f;
 
     private const float WalkEnterSpeedThreshold = 0.20f;
     private const float WalkExitSpeedThreshold = 0.12f;
-    private const float RunEnterSpeedThreshold = 2.65f;
-    private const float RunExitSpeedThreshold = 2.15f;
 
     // Jump clip (1.3333s) phase markers: takeoff -> apex/airborne hold -> landing compression
     private const float JumpAirborneHoldStart = 0.48f;
@@ -120,6 +121,7 @@ public sealed class Scene3DWalkCharacterAnimator
     private const float MaxFootTiltRadians = 35f * (MathF.PI / 180f);
     private const float PlantFullClearance = 0.055f;
     private const float PlantZeroClearance = 0.22f;
+    public const float MaxTurnLeanRadians = 8.0f * (MathF.PI / 180f);
 
     private readonly Scene3DWalkCharacterAsset _asset;
     private readonly int _jointCount;
@@ -162,7 +164,7 @@ public sealed class Scene3DWalkCharacterAnimator
     private float _blendElapsed;
     private float _blendDuration;
 
-    // Smoothed Foot IK state
+    // Smoothed Foot IK & procedural turn lean state
     private float _groundedIkBlend;
     private float _smoothedPelvisOffsetY;
     private float _smoothedLeftFootOffsetY;
@@ -170,6 +172,7 @@ public sealed class Scene3DWalkCharacterAnimator
     private Vector3 _smoothedLeftNormal = Vector3.UnitY;
     private Vector3 _smoothedRightNormal = Vector3.UnitY;
     private WalkFootIkTelemetry _lastIkTelemetry;
+    private float _smoothedTurnLeanRadians;
 
     public Scene3DWalkCharacterAsset Asset => _asset;
     public int JointCount => _jointCount;
@@ -178,6 +181,7 @@ public sealed class Scene3DWalkCharacterAnimator
     public float ActiveClipTime => _activeTime;
     public bool IsPlayingBridge => _activeIsBridge;
     public WalkFootIkTelemetry LastIkTelemetry => _lastIkTelemetry;
+    public float CurrentTurnLeanRadians => _smoothedTurnLeanRadians;
     public bool EnableFootIk { get; set; } = true;
 
     public ReadOnlySpan<Matrix4x4> WorldMatrices => _worldMats;
@@ -211,6 +215,21 @@ public sealed class Scene3DWalkCharacterAnimator
         asset.Animations.TryGetValue("Walk_to_Run", out _clipWalkToRun);
         asset.Animations.TryGetValue("Run_to_Walk", out _clipRunToWalk);
 
+        // Graceful clip fallback for arbitrary custom .glb avatars with non-standard clip names
+        if (asset.Animations.Count > 0 && (_clipIdle == null || _clipWalk == null || _clipRun == null || _clipJump == null))
+        {
+            WalkCharacterAnimationClip? firstClip = null;
+            foreach (var kv in asset.Animations)
+            {
+                firstClip ??= kv.Value;
+                if (_clipIdle == null && kv.Key.Contains("idle", StringComparison.OrdinalIgnoreCase)) _clipIdle = kv.Value;
+                if (_clipWalk == null && kv.Key.Contains("walk", StringComparison.OrdinalIgnoreCase)) _clipWalk = kv.Value;
+                if (_clipRun == null && (kv.Key.Contains("run", StringComparison.OrdinalIgnoreCase) || kv.Key.Contains("sprint", StringComparison.OrdinalIgnoreCase))) _clipRun = kv.Value;
+                if (_clipJump == null && kv.Key.Contains("jump", StringComparison.OrdinalIgnoreCase)) _clipJump = kv.Value;
+            }
+            _clipIdle ??= firstClip;
+        }
+
         Reset();
     }
 
@@ -232,6 +251,7 @@ public sealed class Scene3DWalkCharacterAnimator
         _smoothedLeftNormal = Vector3.UnitY;
         _smoothedRightNormal = Vector3.UnitY;
         _lastIkTelemetry = default;
+        _smoothedTurnLeanRadians = 0f;
 
         EvaluateBindPose();
     }
@@ -319,11 +339,25 @@ public sealed class Scene3DWalkCharacterAnimator
             }
         }
 
-        // 6. Build forward kinematics local & character-space world matrices
-        BuildHierarchyFromLocalTrs();
+        // 5.5. Update smooth procedural upper-body / pelvis turn lean (clamped strictly to +/-8 deg)
+        float targetLean = 0f;
+        if (motion.IsGrounded && !motion.IsOnTooSteepSlope && float.IsFinite(motion.TurnAngularVelocity))
+        {
+            float speedScale = Math.Clamp(motion.HorizontalSpeed / CalibratedWalkSpeed, 0f, 1f);
+            targetLean = Math.Clamp(motion.TurnAngularVelocity * 0.045f * speedScale, -MaxTurnLeanRadians, MaxTurnLeanRadians);
+        }
+        float leanT = dt > 0f ? (1f - MathF.Exp(-dt * 10.0f)) : 1f;
+        _smoothedTurnLeanRadians = Math.Clamp(_smoothedTurnLeanRadians + (targetLean - _smoothedTurnLeanRadians) * leanT, -MaxTurnLeanRadians, MaxTurnLeanRadians);
+        if (MathF.Abs(_smoothedTurnLeanRadians) < 1e-4f && MathF.Abs(targetLean) < 1e-4f)
+        {
+            _smoothedTurnLeanRadians = 0f;
+        }
+
+        // 6. Build forward kinematics local & character-space world matrices (including subtle turn lean)
+        BuildHierarchyFromLocalTrs(_smoothedTurnLeanRadians);
 
         // 7. Apply analytical Two-Bone Leg & Foot IK + Pelvis Vertical Drop + Surface Normal Tilt
-        if (EnableFootIk && _asset.HumanoidRig.HasValidLegs)
+        if (EnableFootIk && _asset.IsSkinned && _asset.HumanoidRig.HasValidLegs)
         {
             ApplyAnalyticalFootIk(dt, in motion, colliderIndex, colliderFilter);
         }
@@ -334,6 +368,30 @@ public sealed class Scene3DWalkCharacterAnimator
 
         // 8. Compute GPU matrix palette (IBM * WorldMat) and pack into flat OpenGL uniform buffer
         ComputeSkinMatricesAndUniforms();
+    }
+
+    public void GetSolvedFootWorldPositions(
+        in Matrix4x4 avatarWorldMatrix,
+        out Vector3? leftFootWorld,
+        out Vector3? rightFootWorld)
+    {
+        leftFootWorld = null;
+        rightFootWorld = null;
+        if (_asset.IsDisposed || !_asset.IsSkinned || !_asset.HumanoidRig.HasValidLegs)
+        {
+            return;
+        }
+
+        var rig = _asset.HumanoidRig;
+        var effectiveWorld = _asset.LocalNormalizationMatrix * avatarWorldMatrix;
+        if ((uint)rig.LeftFootJoint < (uint)_jointCount)
+        {
+            leftFootWorld = Vector3.Transform(_worldMats[rig.LeftFootJoint].Translation, effectiveWorld);
+        }
+        if ((uint)rig.RightFootJoint < (uint)_jointCount)
+        {
+            rightFootWorld = Vector3.Transform(_worldMats[rig.RightFootJoint].Translation, effectiveWorld);
+        }
     }
 
     private WalkLocomotionState ResolveDesiredLocomotionState(in WalkCharacterMotionInput motion)
@@ -357,31 +415,32 @@ public sealed class Scene3DWalkCharacterAnimator
         }
 
         float speed = motion.HorizontalSpeed;
-        if (motion.IsSprinting && motion.HasMoveIntent && speed >= WalkEnterSpeedThreshold)
-        {
-            return WalkLocomotionState.Run;
-        }
+        bool isMoving = speed >= WalkEnterSpeedThreshold || (motion.HasMoveIntent && speed >= 0.08f);
 
+        // Classic 3rd-person locomotion controls:
+        // - Idle: no movement input and horizontally at rest
+        // - Walk: default WASD locomotion (never auto-upgrades to Run without Shift)
+        // - Run: explicit Shift sprint while moving (uses Idle_to_Run / Walk_to_Run / Run_to_Walk / Run_to_Idle bridges)
         switch (_currentState)
         {
             case WalkLocomotionState.Run:
                 if (speed < WalkExitSpeedThreshold && !motion.HasMoveIntent)
                     return WalkLocomotionState.Idle;
-                if (speed < RunExitSpeedThreshold && !motion.IsSprinting)
+                if (!motion.IsSprinting)
                     return WalkLocomotionState.Walk;
                 return WalkLocomotionState.Run;
 
             case WalkLocomotionState.Walk:
                 if (speed < WalkExitSpeedThreshold && !motion.HasMoveIntent)
                     return WalkLocomotionState.Idle;
-                if (speed >= RunEnterSpeedThreshold)
+                if (motion.IsSprinting && motion.HasMoveIntent)
                     return WalkLocomotionState.Run;
                 return WalkLocomotionState.Walk;
 
             default:
-                if (speed >= RunEnterSpeedThreshold)
+                if (motion.IsSprinting && motion.HasMoveIntent && isMoving)
                     return WalkLocomotionState.Run;
-                if (speed >= WalkEnterSpeedThreshold || (motion.HasMoveIntent && speed >= 0.08f))
+                if (isMoving)
                     return WalkLocomotionState.Walk;
                 return WalkLocomotionState.Idle;
         }
@@ -464,16 +523,15 @@ public sealed class Scene3DWalkCharacterAnimator
         float rate = 1f;
         if (_activeClip == _clipWalk)
         {
-            rate = Math.Clamp(motion.HorizontalSpeed / CalibratedWalkSpeed, 0.70f, 1.90f);
+            rate = Math.Clamp(motion.HorizontalSpeed / CalibratedWalkSpeed, 0.72f, 1.22f);
         }
         else if (_activeClip == _clipRun)
         {
-            rate = Math.Clamp(motion.HorizontalSpeed / CalibratedRunSpeed, 0.75f, 1.85f);
+            rate = Math.Clamp(motion.HorizontalSpeed / CalibratedRunSpeed, 0.80f, 1.18f);
         }
         else if (_activeIsBridge)
         {
-            // Snappy bridge playback so transitions feel responsive while preserving matched limb trajectories
-            rate = 1.35f;
+            rate = 1.05f;
         }
         else if (_activeClip == _clipJump)
         {
@@ -647,10 +705,40 @@ public sealed class Scene3DWalkCharacterAnimator
         }
     }
 
-    private void BuildHierarchyFromLocalTrs()
+    private void BuildHierarchyFromLocalTrs(float turnLeanRadians = 0f)
     {
         var parents = _asset.JointParents;
         var order = _asset.JointEvaluationOrder;
+        var rig = _asset.HumanoidRig;
+        bool applyLean = _asset.IsSkinned && MathF.Abs(turnLeanRadians) > 1e-4f
+            && (rig.PelvisJoint >= 0 || rig.SpineJoint >= 0);
+
+        Quaternion pelvisLeanQ = Quaternion.Identity;
+        Quaternion spineLeanQ = Quaternion.Identity;
+        int pelvisJoint = -1;
+        int spineJoint = -1;
+        if (applyLean)
+        {
+            float clampedLean = Math.Clamp(turnLeanRadians, -MaxTurnLeanRadians, MaxTurnLeanRadians);
+            if (rig.PelvisJoint >= 0 && rig.SpineJoint >= 0)
+            {
+                pelvisJoint = rig.PelvisJoint;
+                spineJoint = rig.SpineJoint;
+                pelvisLeanQ = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -clampedLean * 0.35f);
+                spineLeanQ = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -clampedLean * 0.65f);
+            }
+            else if (rig.SpineJoint >= 0)
+            {
+                spineJoint = rig.SpineJoint;
+                spineLeanQ = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -clampedLean);
+            }
+            else if (rig.PelvisJoint >= 0)
+            {
+                pelvisJoint = rig.PelvisJoint;
+                pelvisLeanQ = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -clampedLean);
+            }
+        }
+
         for (int i = 0; i < _jointCount; i++)
         {
             int j = order[i];
@@ -659,7 +747,19 @@ public sealed class Scene3DWalkCharacterAnimator
                 * Matrix4x4.CreateTranslation(_curPos[j]);
             _localMats[j] = local;
             int p = parents[j];
-            _worldMats[j] = p >= 0 ? local * _worldMats[p] : local;
+            var world = p >= 0 ? local * _worldMats[p] : local;
+            if (applyLean)
+            {
+                if (j == pelvisJoint)
+                {
+                    world = RotateMatrixAroundPivot(world, world.Translation, pelvisLeanQ);
+                }
+                else if (j == spineJoint)
+                {
+                    world = RotateMatrixAroundPivot(world, world.Translation, spineLeanQ);
+                }
+            }
+            _worldMats[j] = world;
         }
     }
 
@@ -688,11 +788,13 @@ public sealed class Scene3DWalkCharacterAnimator
             return;
         }
 
-        if (!Matrix4x4.Invert(motion.AvatarWorldMatrix, out var invAvatarWorld))
+        var effectiveAvatarWorld = _asset.LocalNormalizationMatrix * motion.AvatarWorldMatrix;
+        if (!Matrix4x4.Invert(effectiveAvatarWorld, out var invAvatarWorld))
         {
             return;
         }
 
+        float normScale = _asset.NormalizationScale > 1e-4f ? _asset.NormalizationScale : 1f;
         float cosSlope = float.IsFinite(motion.SlopeLimitCos) ? Math.Clamp(motion.SlopeLimitCos, 0.25f, 0.99f) : 0.5735f;
         float smoothT = 1f - MathF.Exp(-dt * 18f);
 
@@ -706,8 +808,10 @@ public sealed class Scene3DWalkCharacterAnimator
         bool lHit = ProbeFootGround(
             colliderIndex,
             colliderFilter,
-            motion.AvatarWorldMatrix,
+            effectiveAvatarWorld,
             invAvatarWorld,
+            motion.AvatarWorldMatrix.Translation.Y,
+            normScale,
             lAnkleAnim,
             cosSlope,
             out float rawLeftOffsetY,
@@ -715,8 +819,10 @@ public sealed class Scene3DWalkCharacterAnimator
         bool rHit = ProbeFootGround(
             colliderIndex,
             colliderFilter,
-            motion.AvatarWorldMatrix,
+            effectiveAvatarWorld,
             invAvatarWorld,
+            motion.AvatarWorldMatrix.Translation.Y,
+            normScale,
             rAnkleAnim,
             cosSlope,
             out float rawRightOffsetY,
@@ -757,7 +863,7 @@ public sealed class Scene3DWalkCharacterAnimator
                 _curPos[shiftJoint].X,
                 _curPos[shiftJoint].Y + _smoothedPelvisOffsetY,
                 _curPos[shiftJoint].Z);
-            BuildHierarchyFromLocalTrs();
+            BuildHierarchyFromLocalTrs(_smoothedTurnLeanRadians);
         }
 
         // Solve analytical two-bone IK for each leg independently
@@ -802,8 +908,10 @@ public sealed class Scene3DWalkCharacterAnimator
     private static bool ProbeFootGround(
         Scene3DColliderIndex? index,
         ColliderQueryFilter filter,
-        in Matrix4x4 avatarWorld,
+        in Matrix4x4 effectiveAvatarWorld,
         in Matrix4x4 invAvatarWorld,
+        float baseFeetWorldY,
+        float normalizationScale,
         Vector3 footLocalPos,
         float cosSlopeLimit,
         out float localSoleOffsetY,
@@ -817,8 +925,7 @@ public sealed class Scene3DWalkCharacterAnimator
             return false;
         }
 
-        var footWorld = Vector3.Transform(footLocalPos, avatarWorld);
-        float baseFeetWorldY = avatarWorld.Translation.Y;
+        var footWorld = Vector3.Transform(footLocalPos, effectiveAvatarWorld);
         var rayOrigin = new Vector3(footWorld.X, baseFeetWorldY + FootProbeUp, footWorld.Z);
         float maxDist = FootProbeUp + FootProbeDown;
 
@@ -832,7 +939,7 @@ public sealed class Scene3DWalkCharacterAnimator
             return false;
         }
 
-        float deltaY = hit.Point.Y - baseFeetWorldY;
+        float deltaY = (hit.Point.Y - baseFeetWorldY) / normalizationScale;
         localSoleOffsetY = Math.Clamp(deltaY, -MaxFootOffsetY, MaxFootOffsetY);
         localGroundNormal = NormalizeSafe(Vector3.TransformNormal(hit.Normal, invAvatarWorld), Vector3.UnitY);
         return true;

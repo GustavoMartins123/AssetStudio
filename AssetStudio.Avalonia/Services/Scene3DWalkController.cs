@@ -6,6 +6,7 @@ using System.Runtime.CompilerServices;
 namespace AssetStudio.Avalonia.Services;
 
 using Matrix4x4 = System.Numerics.Matrix4x4;
+using Vector2 = System.Numerics.Vector2;
 using Vector3 = System.Numerics.Vector3;
 
 /// <summary>
@@ -47,15 +48,15 @@ public struct WalkAvatarConfig
         Radius = 0.35f,
         Height = 1.75f,
         EyeHeightRatio = 0.90f,
-        StepOffset = 0.35f,
+        StepOffset = 0.42f,
         SlopeLimitDegrees = 55f,
         Gravity = -18.0f,
         JumpSpeed = 6.8f,
         WalkSpeed = 4.5f,
         SprintMultiplier = 2.0f,
         SlowMultiplier = 0.40f,
-        GroundAcceleration = 38.0f,
-        GroundDeceleration = 42.0f,
+        GroundAcceleration = 48.0f,
+        GroundDeceleration = 52.0f,
         TurnFrictionMultiplier = 2.1f,
         SlopeUphillTractionMin = 0.85f,
         AirAcceleration = 18.0f,
@@ -472,24 +473,40 @@ public sealed class ProceduralCapsuleAvatarDescriptor : IAvatarVisualDescriptor
 public sealed class Scene3DWalkController
 {
     public const float MaxPitchRadians = FreeFlyCameraState.MaxPitchRadians;
-    private const int ContactBufferCapacity = 16;
+    private const int ContactBufferCapacity = 64;
     private const int MaxDepenetrationIterations = 4;
     private const int MaxSubstepsPerFrame = 16;
 
     private WalkAvatarConfig _config = WalkAvatarConfig.Default;
     private IAvatarVisualDescriptor _avatarVisual;
+    private Vector3 _feetPosition;
+    private bool _insidePhysicsStep;
     private float _coyoteTimer;
     private float _jumpBufferTimer;
     private float _currentSpringArmDistance;
     private float _lastTargetSpringArmDistance;
     private float _smoothedStepOffsetY;
+    private float _smoothedCameraPivotY;
+    private bool _cameraPivotYInitialized;
+    private float _smoothedTurnRateRadPerSec;
     private bool _springArmInitialized;
     private bool _needsPhysicsSettle;
     private Vector3 _desiredHorizVelXZ;
     private Vector3 _steepSlideVelXZ;
     private Vector3 _lastSteepSlopeNormal = Vector3.UnitY;
 
-    public Vector3 FeetPosition { get; set; }
+    public Vector3 FeetPosition
+    {
+        get => _feetPosition;
+        set
+        {
+            _feetPosition = value;
+            if (!_insidePhysicsStep)
+            {
+                _cameraPivotYInitialized = false;
+            }
+        }
+    }
     public Vector3 Velocity { get; set; }
     public float YawRadians { get; set; } = MathF.PI;
     public float PitchRadians { get; set; } = -0.15f;
@@ -503,6 +520,12 @@ public sealed class Scene3DWalkController
     public Scene3DColliderShapeType LastGroundShapeType { get; private set; }
     public float HorizontalSpeed => MathF.Sqrt(Velocity.X * Velocity.X + Velocity.Z * Velocity.Z);
     public float VerticalSpeed => Velocity.Y;
+    public float HeightAboveGround { get; private set; }
+    public bool HasGroundBeneath { get; private set; }
+    public Vector3 ShadowGroundPoint { get; private set; }
+    public Vector3 ShadowGroundNormal { get; private set; } = Vector3.UnitY;
+    public float TurnAngularVelocityRadPerSec => _smoothedTurnRateRadPerSec;
+    public float SmoothedCameraPivotY => _cameraPivotYInitialized ? _smoothedCameraPivotY : ComputeRawThirdPersonPivotY();
     public bool JustJumped { get; private set; }
     public bool JustLanded { get; private set; }
     public bool IsSprinting { get; private set; }
@@ -519,7 +542,8 @@ public sealed class Scene3DWalkController
         justLanded: JustLanded,
         isOnTooSteepSlope: IsOnTooSteepSlope,
         slopeLimitCos: _config.SafeCosSlopeLimit(),
-        avatarWorldMatrix: ComputeAvatarWorldMatrix());
+        avatarWorldMatrix: ComputeAvatarWorldMatrix(),
+        turnAngularVelocity: _smoothedTurnRateRadPerSec);
 
     public ref WalkAvatarConfig Config => ref _config;
 
@@ -543,6 +567,7 @@ public sealed class Scene3DWalkController
         || _steepSlideVelXZ.LengthSquared() > 1e-4f
         || MathF.Abs(_smoothedStepOffsetY) > 1e-3f
         || _jumpBufferTimer > 0f
+        || (IsThirdPerson && _cameraPivotYInitialized && MathF.Abs(ComputeRawThirdPersonPivotY() - _smoothedCameraPivotY) > 1e-3f)
         || (IsThirdPerson && _springArmInitialized && MathF.Abs(_lastTargetSpringArmDistance - _currentSpringArmDistance) > 1e-3f);
 
     /// <summary>
@@ -730,6 +755,12 @@ public sealed class Scene3DWalkController
         _coyoteTimer = 0f;
         _jumpBufferTimer = 0f;
         _smoothedStepOffsetY = 0f;
+        _smoothedTurnRateRadPerSec = 0f;
+        _cameraPivotYInitialized = false;
+        HeightAboveGround = 0f;
+        HasGroundBeneath = false;
+        ShadowGroundPoint = feetPosition;
+        ShadowGroundNormal = Vector3.UnitY;
         _needsPhysicsSettle = true;
         if (yawRadians.HasValue && float.IsFinite(yawRadians.Value))
         {
@@ -779,7 +810,9 @@ public sealed class Scene3DWalkController
             var fwd = CameraForward;
             float spawnDist = desiredDist;
 
-            if (index != null && index.HasAnyColliders && index.Raycast(freeCamera.Position, fwd, desiredDist + radius, out var hit, filter))
+            if (index != null && index.HasAnyColliders
+                && index.Raycast(freeCamera.Position, fwd, desiredDist + radius, out var hit, filter)
+                && hit.Distance > 1e-3f)
             {
                 spawnDist = MathF.Max(0.4f, hit.Distance - radius - 0.10f);
             }
@@ -819,11 +852,20 @@ public sealed class Scene3DWalkController
         _coyoteTimer = 0f;
         _jumpBufferTimer = 0f;
         _smoothedStepOffsetY = 0f;
+        _smoothedTurnRateRadPerSec = 0f;
+        _cameraPivotYInitialized = false;
         _needsPhysicsSettle = true;
 
         if (index != null && index.HasAnyColliders)
         {
+            var preDepenetrateFeet = FeetPosition;
             DepenetrateAtCurrentPosition(index, filter, out _, out _, out _, out _);
+            float maxSpawnShift = MathF.Max(height * 1.5f, 2.5f);
+            if (!float.IsFinite(FeetPosition.X) || !float.IsFinite(FeetPosition.Y) || !float.IsFinite(FeetPosition.Z)
+                || Vector3.DistanceSquared(FeetPosition, preDepenetrateFeet) > maxSpawnShift * maxSpawnShift)
+            {
+                FeetPosition = preDepenetrateFeet;
+            }
             if (CheckGroundSupport(index, filter, out var supportN, out int supportIdx, out var supportShape))
             {
                 IsGrounded = true;
@@ -833,6 +875,8 @@ public sealed class Scene3DWalkController
                 _coyoteTimer = _config.CoyoteTimeSeconds;
             }
         }
+
+        UpdateGroundHeightProbe(index, filter);
     }
 
     /// <summary>
@@ -868,14 +912,18 @@ public sealed class Scene3DWalkController
         if (!IsThirdPerson)
         {
             float eyeH = _config.SafeEyeHeight();
-            eyePosition = new Vector3(FeetPosition.X, visualFeetY + eyeH, FeetPosition.Z);
+            eyePosition = new Vector3(_feetPosition.X, visualFeetY + eyeH, _feetPosition.Z);
             lookTarget = eyePosition + forward;
             return;
         }
 
-        float height = _config.SafeHeight();
-        float pivotOffsetY = MathF.Min(_config.ThirdPersonHeightOffset, height * 0.88f);
-        var pivot = new Vector3(FeetPosition.X, visualFeetY + pivotOffsetY, FeetPosition.Z);
+        if (!_cameraPivotYInitialized)
+        {
+            _smoothedCameraPivotY = ComputeRawThirdPersonPivotY();
+            _cameraPivotYInitialized = true;
+        }
+
+        var pivot = new Vector3(_feetPosition.X, _smoothedCameraPivotY, _feetPosition.Z);
         float desiredDist = _config.SafeThirdPersonDistance();
         float actualDist = EvaluateSpringArmCollisionDistance(pivot, -forward, desiredDist, index, filter);
         _lastTargetSpringArmDistance = actualDist;
@@ -1013,20 +1061,36 @@ public sealed class Scene3DWalkController
             float scale = wishLen > 1f ? (1f / wishLen) : 1f;
             wishVelXZ = wishDir * (scale * moveSpeed);
 
-            // Smoothly face movement direction in 3rd-person
+            // Frame-rate-independent smooth angular heading damping in 3rd-person
             if (IsThirdPerson)
             {
                 float targetHeading = MathF.Atan2(wishVelXZ.X, wishVelXZ.Z);
-                AvatarHeadingYawRadians = LerpAngleRadians(AvatarHeadingYawRadians, targetHeading, Math.Clamp(dt * 14f, 0f, 1f));
+                float deltaAngle = WrapAngleRadians(targetHeading - AvatarHeadingYawRadians);
+                float dampingT = 1f - MathF.Exp(-dt * 17.5f);
+                float stepAngle = deltaAngle * dampingT;
+                AvatarHeadingYawRadians = WrapAngleRadians(AvatarHeadingYawRadians + stepAngle);
+                float rawTurnRate = stepAngle / dt;
+                float turnSmoothT = 1f - MathF.Exp(-dt * 10.0f);
+                _smoothedTurnRateRadPerSec += (rawTurnRate - _smoothedTurnRateRadPerSec) * turnSmoothT;
             }
             else
             {
                 AvatarHeadingYawRadians = YawRadians;
+                _smoothedTurnRateRadPerSec = 0f;
             }
         }
         else if (!IsThirdPerson)
         {
             AvatarHeadingYawRadians = YawRadians;
+            _smoothedTurnRateRadPerSec = 0f;
+        }
+        else if (MathF.Abs(_smoothedTurnRateRadPerSec) > 1e-4f)
+        {
+            _smoothedTurnRateRadPerSec *= MathF.Exp(-dt * 12.0f);
+            if (MathF.Abs(_smoothedTurnRateRadPerSec) < 1e-3f)
+            {
+                _smoothedTurnRateRadPerSec = 0f;
+            }
         }
 
         // Decay visual step smoothing quickly for buttery stair transitions
@@ -1114,12 +1178,14 @@ public sealed class Scene3DWalkController
                     : 1f;
                 Velocity = new Vector3(smoothHorizVel.X, MathF.Max(Velocity.Y + _config.Gravity * gravMult * dt, -50f), smoothHorizVel.Z);
             }
-            FeetPosition += Velocity * dt;
+            _feetPosition += Velocity * dt;
             IsGrounded = false;
             IsSteppingUp = false;
             IsOnTooSteepSlope = false;
             _steepSlideVelXZ = Vector3.Zero;
             _needsPhysicsSettle = false;
+            UpdateGroundHeightProbe(null, filter);
+            UpdateThirdPersonCameraPivotSmoothing(dt);
             UpdateSpringArmSmoothing(null, filter, dt, height);
             return;
         }
@@ -1137,15 +1203,23 @@ public sealed class Scene3DWalkController
         float subDt = dt / substeps;
 
         IsSteppingUp = false;
-        Vector3 frameStartPos = FeetPosition;
+        Vector3 frameStartPos = _feetPosition;
 
-        for (int s = 0; s < substeps; s++)
+        _insidePhysicsStep = true;
+        try
         {
-            StepSingleSubstep(index, smoothHorizVel, input.JumpHeld, subDt, radius, height, stepOffset, cosSlopeLimit, filter);
+            for (int s = 0; s < substeps; s++)
+            {
+                StepSingleSubstep(index, smoothHorizVel, input.JumpHeld, subDt, radius, height, stepOffset, cosSlopeLimit, filter);
+            }
+        }
+        finally
+        {
+            _insidePhysicsStep = false;
         }
 
         JustLanded = !wasGroundedBeforeStep && IsGrounded;
-        Vector3 achievedHoriz = new Vector3(FeetPosition.X - frameStartPos.X, 0f, FeetPosition.Z - frameStartPos.Z) / dt;
+        Vector3 achievedHoriz = new Vector3(_feetPosition.X - frameStartPos.X, 0f, _feetPosition.Z - frameStartPos.Z) / dt;
         if (wishLenSq <= 1e-6f && !IsOnTooSteepSlope && achievedHoriz.LengthSquared() < 1e-4f)
         {
             achievedHoriz = Vector3.Zero;
@@ -1153,8 +1227,104 @@ public sealed class Scene3DWalkController
         Velocity = new Vector3(achievedHoriz.X, Velocity.Y, achievedHoriz.Z);
         _needsPhysicsSettle = false;
 
+        UpdateGroundHeightProbe(index, filter);
+        UpdateThirdPersonCameraPivotSmoothing(dt);
         // Update spring-arm distance cleanly after physics pose settles
         UpdateSpringArmSmoothing(index, filter, dt, height);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private float ComputeRawThirdPersonPivotY()
+    {
+        float height = _config.SafeHeight();
+        float pivotOffsetY = MathF.Min(_config.ThirdPersonHeightOffset, height * 0.88f);
+        return (_feetPosition.Y - _smoothedStepOffsetY) + pivotOffsetY;
+    }
+
+    private void UpdateThirdPersonCameraPivotSmoothing(float dt)
+    {
+        if (!IsThirdPerson)
+        {
+            return;
+        }
+
+        float targetPivotY = ComputeRawThirdPersonPivotY();
+        if (!_cameraPivotYInitialized)
+        {
+            _smoothedCameraPivotY = targetPivotY;
+            _cameraPivotYInitialized = true;
+            return;
+        }
+
+        float rate = IsGrounded ? 13.0f : 24.0f;
+        float t = 1f - MathF.Exp(-dt * rate);
+        _smoothedCameraPivotY += (targetPivotY - _smoothedCameraPivotY) * t;
+        float lag = targetPivotY - _smoothedCameraPivotY;
+        if (MathF.Abs(lag) > 0.45f)
+        {
+            _smoothedCameraPivotY = targetPivotY - MathF.Sign(lag) * 0.45f;
+        }
+        else if (MathF.Abs(lag) < 1e-4f)
+        {
+            _smoothedCameraPivotY = targetPivotY;
+        }
+    }
+
+    private void UpdateGroundHeightProbe(Scene3DColliderIndex? index, ColliderQueryFilter filter)
+    {
+        if (IsGrounded)
+        {
+            HeightAboveGround = 0f;
+            HasGroundBeneath = true;
+            ShadowGroundPoint = new Vector3(_feetPosition.X, _feetPosition.Y - _smoothedStepOffsetY, _feetPosition.Z);
+            ShadowGroundNormal = GroundNormal.LengthSquared() > 1e-6f
+                ? Vector3.Normalize(GroundNormal)
+                : Vector3.UnitY;
+            return;
+        }
+
+        const float maxProbeHeight = 30.0f;
+        if (index != null && index.HasAnyColliders)
+        {
+            var probeOrigin = new Vector3(_feetPosition.X, _feetPosition.Y + 0.12f, _feetPosition.Z);
+            if (index.Raycast(probeOrigin, -Vector3.UnitY, maxProbeHeight + 0.12f, out var hit, filter)
+                && hit.Normal.Y > 0.20f)
+            {
+                HeightAboveGround = MathF.Max(0f, _feetPosition.Y - hit.Point.Y);
+                HasGroundBeneath = true;
+                ShadowGroundPoint = hit.Point;
+                ShadowGroundNormal = hit.Normal.LengthSquared() > 1e-6f
+                    ? Vector3.Normalize(hit.Normal)
+                    : Vector3.UnitY;
+                return;
+            }
+        }
+
+        HeightAboveGround = maxProbeHeight;
+        HasGroundBeneath = false;
+        ShadowGroundPoint = _feetPosition;
+        ShadowGroundNormal = Vector3.UnitY;
+    }
+
+    public WalkContactShadowParams ComputeContactShadow(
+        Vector3 lightDirectionToSun,
+        in WalkFootIkTelemetry ikTelemetry = default,
+        Vector3? leftFootWorldPosition = null,
+        Vector3? rightFootWorldPosition = null,
+        bool includeFootContacts = false)
+    {
+        return WalkContactShadowParams.Compute(
+            hasGroundBeneath: HasGroundBeneath,
+            groundPoint: ShadowGroundPoint,
+            groundNormal: ShadowGroundNormal,
+            heightAboveGround: HeightAboveGround,
+            capsuleRadius: _config.SafeRadius(),
+            facingYawRadians: AvatarHeadingYawRadians,
+            lightDirectionToSun: lightDirectionToSun,
+            ikTelemetry: in ikTelemetry,
+            leftFootWorldPosition: leftFootWorldPosition,
+            rightFootWorldPosition: rightFootWorldPosition,
+            includeFootContacts: includeFootContacts);
     }
 
     private void UpdateSpringArmSmoothing(
@@ -1168,8 +1338,12 @@ public sealed class Scene3DWalkController
             return;
         }
 
-        float pivotOffsetY = MathF.Min(_config.ThirdPersonHeightOffset, height * 0.88f);
-        var pivot = new Vector3(FeetPosition.X, FeetPosition.Y - _smoothedStepOffsetY + pivotOffsetY, FeetPosition.Z);
+        if (!_cameraPivotYInitialized)
+        {
+            _smoothedCameraPivotY = ComputeRawThirdPersonPivotY();
+            _cameraPivotYInitialized = true;
+        }
+        var pivot = new Vector3(_feetPosition.X, _smoothedCameraPivotY, _feetPosition.Z);
         float targetArm = EvaluateSpringArmCollisionDistance(pivot, -CameraForward, _config.SafeThirdPersonDistance(), index, filter);
         _lastTargetSpringArmDistance = targetArm;
         if (!_springArmInitialized || targetArm < _currentSpringArmDistance)
@@ -1338,6 +1512,7 @@ public sealed class Scene3DWalkController
         bool hitSteepSlope = false;
         Vector3 steepSlopeNormal = Vector3.UnitY;
 
+        float capsuleHeight = _config.SafeHeight();
         Span<ColliderContact> contacts = stackalloc ColliderContact[ContactBufferCapacity];
         for (int iter = 0; iter < MaxDepenetrationIterations; iter++)
         {
@@ -1349,7 +1524,7 @@ public sealed class Scene3DWalkController
             for (int c = 0; c < count; c++)
             {
                 ref readonly var ct = ref contacts[c];
-                if (ct.PenetrationDepth <= 1e-5f) continue;
+                if (ct.PenetrationDepth <= 1e-5f || IsEngulfingInteriorContact(in ct, capR, capsuleHeight)) continue;
 
                 // Resolve penetration: for walkable floor contacts, lift purely vertically (d / N.Y) so gravity settle
                 // never introduces spurious horizontal downhill drift (true static slope friction / floor_stop_on_slope).
@@ -1533,9 +1708,11 @@ public sealed class Scene3DWalkController
     {
         int maxPlanes = Math.Clamp(_config.MaxSlidePlanes, 1, 8);
         Span<Vector3> planes = stackalloc Vector3[8];
+        Span<Vector3> blocking = stackalloc Vector3[8];
         Span<ColliderContact> contacts = stackalloc ColliderContact[ContactBufferCapacity];
         int planeCount = 0;
 
+        float capsuleHeight = _config.SafeHeight();
         Vector3 remaining = moveVec;
         bool hitAnyWall = false;
 
@@ -1558,7 +1735,9 @@ public sealed class Scene3DWalkController
 
                 for (int c = 0; c < count; c++)
                 {
-                    if (contacts[c].PenetrationDepth > 1e-5f && contacts[c].Normal.Y < -0.35f)
+                    if (contacts[c].PenetrationDepth > 1e-5f
+                        && !IsEngulfingInteriorContact(in contacts[c], capR, capsuleHeight)
+                        && contacts[c].Normal.Y < -0.35f)
                     {
                         hitCeilingThisBounce = true;
                         break;
@@ -1569,7 +1748,7 @@ public sealed class Scene3DWalkController
                 for (int c = 0; c < count; c++)
                 {
                     ref readonly var ct = ref contacts[c];
-                    if (ct.PenetrationDepth <= 1e-5f) continue;
+                    if (ct.PenetrationDepth <= 1e-5f || IsEngulfingInteriorContact(in ct, capR, capsuleHeight)) continue;
 
                     if (!hitCeilingThisBounce && IsWalkableSlopeLiftContact(in ct, FeetPosition.Y, cosSlopeLimit))
                     {
@@ -1635,7 +1814,9 @@ public sealed class Scene3DWalkController
                 int cCount = index.ComputeCapsuleContacts(cp0, cp1, cCapR, contacts, filter);
                 for (int c = 0; c < cCount; c++)
                 {
-                    if (contacts[c].PenetrationDepth > 0.008f && contacts[c].Normal.Y < -0.35f)
+                    if (contacts[c].PenetrationDepth > 0.008f
+                        && !IsEngulfingInteriorContact(in contacts[c], cCapR, capsuleHeight)
+                        && contacts[c].Normal.Y < -0.35f)
                     {
                         FeetPosition = posBeforeBounce;
                         hitAnyWall = true;
@@ -1650,61 +1831,95 @@ public sealed class Scene3DWalkController
                 break;
             }
 
-            // Clip remaining horizontal movement against all accumulated slide planes cleanly:
-            // - Obtuse / shallow multi-triangle seams (Dot > 0.1f): slide along averaged/dominant tangent (never freeze!).
-            // - Acute / 90° / opposing corners (Dot <= 0.1f and moving into both planes): stop cleanly without corner jitter.
+            // Clip remaining horizontal movement against accumulated blocking planes using unobstructed
+            // slide selection: ignore opposing back-faces of thin double-sided meshes and only dead-stop
+            // when genuinely wedged in an acute/90° closed corner with zero unobstructed forward slide.
             var remainingXZ = new Vector3(remaining.X, 0f, remaining.Z);
-            Vector3 clipped = remainingXZ;
+            Vector3 clipped = Vector3.Zero;
 
-            if (planeCount == 1)
+            int blockingCount = 0;
+            for (int p = 0; p < planeCount; p++)
             {
-                float vn = Vector3.Dot(clipped, planes[0]);
-                if (vn < 0f) clipped -= planes[0] * vn;
+                if (Vector3.Dot(remainingXZ, planes[p]) < -1e-6f)
+                {
+                    blocking[blockingCount++] = planes[p];
+                }
+            }
+
+            if (blockingCount == 0)
+            {
+                clipped = remainingXZ;
+            }
+            else if (blockingCount == 1)
+            {
+                float vn = Vector3.Dot(remainingXZ, blocking[0]);
+                clipped = remainingXZ - blocking[0] * vn;
             }
             else
             {
-                bool wedgedInCorner = false;
-                for (int i = 0; i < planeCount && !wedgedInCorner; i++)
+                // Prefer the longest unobstructed tangential slide along any active blocking plane
+                // that still progresses in the desired movement direction.
+                float bestProgressSq = 0f;
+                for (int i = 0; i < blockingCount; i++)
                 {
-                    if (Vector3.Dot(remainingXZ, planes[i]) >= -1e-6f) continue;
-                    for (int j = i + 1; j < planeCount; j++)
+                    float vn = Vector3.Dot(remainingXZ, blocking[i]);
+                    var cand = remainingXZ - blocking[i] * vn;
+                    cand.Y = 0f;
+                    if (Vector3.Dot(cand, moveVec) <= 1e-6f)
                     {
-                        if (Vector3.Dot(remainingXZ, planes[j]) >= -1e-6f) continue;
-                        if (Vector3.Dot(planes[i], planes[j]) <= 0.1f)
+                        continue;
+                    }
+
+                    bool obstructed = false;
+                    for (int j = 0; j < blockingCount; j++)
+                    {
+                        if (j == i) continue;
+                        // Ignore nearly anti-parallel back-face normals from thin double-sided mesh triangles.
+                        if (Vector3.Dot(blocking[i], blocking[j]) < -0.90f) continue;
+                        if (Vector3.Dot(cand, blocking[j]) < -1e-4f)
                         {
-                            wedgedInCorner = true;
+                            obstructed = true;
                             break;
+                        }
+                    }
+
+                    if (!obstructed)
+                    {
+                        float lenSq = cand.LengthSquared();
+                        if (lenSq > bestProgressSq)
+                        {
+                            bestProgressSq = lenSq;
+                            clipped = cand;
                         }
                     }
                 }
 
-                if (wedgedInCorner)
+                // Fallback for smooth multi-triangle obtuse seams (all planes face broadly the same side):
+                // project onto the averaged normal if all blocking planes are obtuse (Dot > 0.1).
+                if (bestProgressSq <= 1e-10f)
                 {
-                    clipped = Vector3.Zero;
-                }
-                else
-                {
-                    // Curved / faceted obtuse multi-triangle seam (or sliding out of one wall of a corner):
-                    // compute averaged normal of active blocking planes and project onto its horizontal tangent!
+                    bool anyAcute = false;
                     Vector3 avgN = Vector3.Zero;
-                    int blockingCount = 0;
-                    for (int p = 0; p < planeCount; p++)
+                    for (int i = 0; i < blockingCount; i++)
                     {
-                        if (Vector3.Dot(remainingXZ, planes[p]) < 0f)
+                        avgN += blocking[i];
+                        for (int j = i + 1; j < blockingCount; j++)
                         {
-                            avgN += planes[p];
-                            blockingCount++;
+                            float d = Vector3.Dot(blocking[i], blocking[j]);
+                            if (d <= 0.1f && d >= -0.90f)
+                            {
+                                anyAcute = true;
+                            }
                         }
                     }
-                    if (blockingCount > 0 && avgN.LengthSquared() > 1e-6f)
+                    if (!anyAcute && avgN.LengthSquared() > 1e-6f)
                     {
                         avgN = Vector3.Normalize(avgN);
-                        float vn = Vector3.Dot(clipped, avgN);
-                        if (vn < 0f) clipped -= avgN * vn;
-                    }
-                    else
-                    {
-                        clipped = Vector3.Zero;
+                        float vn = Vector3.Dot(remainingXZ, avgN);
+                        if (vn < 0f)
+                        {
+                            clipped = remainingXZ - avgN * vn;
+                        }
                     }
                 }
             }
@@ -1851,8 +2066,11 @@ public sealed class Scene3DWalkController
             return false;
         }
 
-        // 3. Verify that there is a walkable flat or sloped step surface (normal.Y >= cosSlopeLimit) within stepOffset
-        //    using a 5-point leading fan (center, forward-mid, forward-edge, and +/-35 deg diagonals for angular mesh risers).
+        // 3. Verify that there is a walkable flat or sloped step surface (normal.Y >= cosSlopeLimit) within stepOffset.
+        //    Probe along the actual unobstructed advance direction (advDirXZ) out to radius + 0.04m so small
+        //    substeps and diagonal approaches alongside bridge handrails/walls always reach the step deck cleanly.
+        float advDist = MathF.Sqrt(advDistSq);
+        var advDirXZ = new Vector3(advDx / advDist, 0f, advDz / advDist);
         float rayTopY = startPos.Y + lift + 0.04f;
         float dropMax = lift + 0.04f;
         bool foundWalkableSurface = false;
@@ -1860,25 +2078,26 @@ public sealed class Scene3DWalkController
         Vector3 surfaceNormal = Vector3.UnitY;
         int surfaceColliderIdx = -1;
         Scene3DColliderShapeType surfaceShape = default;
-        var sideDirXZ = new Vector3(-moveDirXZ.Z, 0f, moveDirXZ.X);
+        var sideDirXZ = new Vector3(-advDirXZ.Z, 0f, advDirXZ.X);
+        float edgeReach = radius + 0.04f;
 
-        for (int probe = 0; probe < 5; probe++)
+        for (int probe = 0; probe < 7; probe++)
         {
-            float fwdOff;
-            float sideOff;
-            switch (probe)
+            Vector3 probeXZ = probe switch
             {
-                case 0: fwdOff = 0f; sideOff = 0f; break;
-                case 1: fwdOff = radius * 0.50f; sideOff = 0f; break;
-                case 2: fwdOff = radius * 0.95f; sideOff = 0f; break;
-                case 3: fwdOff = radius * 0.65f; sideOff = radius * 0.45f; break;
-                default: fwdOff = radius * 0.65f; sideOff = -radius * 0.45f; break;
-            }
+                0 => Vector3.Zero,
+                1 => advDirXZ * (radius * 0.55f),
+                2 => advDirXZ * edgeReach,
+                3 => advDirXZ * (radius * 0.80f) + sideDirXZ * (radius * 0.40f),
+                4 => advDirXZ * (radius * 0.80f) - sideDirXZ * (radius * 0.40f),
+                5 => moveDirXZ * edgeReach,
+                _ => advDirXZ * (radius * 0.50f) + moveDirXZ * (radius * 0.55f)
+            };
 
             var rayOrigin = new Vector3(
-                advancedPos.X + moveDirXZ.X * fwdOff + sideDirXZ.X * sideOff,
+                advancedPos.X + probeXZ.X,
                 rayTopY,
-                advancedPos.Z + moveDirXZ.Z * fwdOff + sideDirXZ.Z * sideOff);
+                advancedPos.Z + probeXZ.Z);
             // Require hit.Distance > 0.005f so rays originating inside a tall solid wall are rejected!
             if (index.Raycast(rayOrigin, -Vector3.UnitY, dropMax, out var hit, filter)
                 && hit.Distance > 0.005f
@@ -1922,10 +2141,13 @@ public sealed class Scene3DWalkController
 
         FeetPosition = new Vector3(advancedPos.X, targetY, advancedPos.Z);
         GetCapsuleSegment(FeetPosition, out var vp0, out var vp1, out float vr);
+        float verifyHeight = _config.SafeHeight();
         int verifyCount = index.ComputeCapsuleContacts(vp0, vp1, vr, contacts, filter);
         for (int i = 0; i < verifyCount; i++)
         {
-            if (contacts[i].PenetrationDepth > 0.025f && contacts[i].Normal.Y < cosSlopeLimit)
+            if (contacts[i].PenetrationDepth > 0.025f
+                && !IsEngulfingInteriorContact(in contacts[i], vr, verifyHeight)
+                && contacts[i].Normal.Y < -0.35f)
             {
                 return false;
             }
@@ -2047,6 +2269,21 @@ public sealed class Scene3DWalkController
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsEngulfingInteriorContact(in ColliderContact ct, float radius, float height)
+    {
+        if (ct.ShapeType == Scene3DColliderShapeType.Mesh)
+        {
+            return false;
+        }
+
+        // Solid volumetric primitives (Box/Sphere/Capsule) that completely enclose the avatar
+        // (for example map bounds, water volumes, skyboxes, or room boxes) report deep interior
+        // penetration distances that would otherwise eject the character out of the map.
+        float maxSaneDepth = MathF.Max(height * 1.25f, radius * 4.0f);
+        return !float.IsFinite(ct.PenetrationDepth) || ct.PenetrationDepth > maxSaneDepth;
+    }
+
     private void DepenetrateAtCurrentPosition(
         Scene3DColliderIndex index,
         ColliderQueryFilter filter,
@@ -2061,6 +2298,7 @@ public sealed class Scene3DWalkController
         groundShapeType = default;
 
         float cosSlopeLimit = _config.SafeCosSlopeLimit();
+        float capsuleHeight = _config.SafeHeight();
         Span<ColliderContact> contacts = stackalloc ColliderContact[ContactBufferCapacity];
 
         for (int iter = 0; iter < MaxDepenetrationIterations; iter++)
@@ -2073,7 +2311,7 @@ public sealed class Scene3DWalkController
             for (int i = 0; i < count; i++)
             {
                 ref readonly var ct = ref contacts[i];
-                if (ct.PenetrationDepth <= 1e-5f) continue;
+                if (ct.PenetrationDepth <= 1e-5f || IsEngulfingInteriorContact(in ct, capR, capsuleHeight)) continue;
 
                 FeetPosition += ct.Normal * ct.PenetrationDepth;
                 moved = true;
@@ -2111,7 +2349,7 @@ public sealed class Scene3DWalkController
         float minDist = desiredDistance;
 
         // Primary center ray from pivot to desired camera position
-        if (index.Raycast(pivot, armDirNormalized, maxProbe, out var centerHit, filter))
+        if (index.Raycast(pivot, armDirNormalized, maxProbe, out var centerHit, filter) && centerHit.Distance > 1e-3f)
         {
             float pulled = MathF.Max(0.25f, centerHit.Distance - camRadius);
             if (pulled < minDist) minDist = pulled;
@@ -2148,7 +2386,7 @@ public sealed class Scene3DWalkController
         ColliderQueryFilter filter,
         ref float minDist)
     {
-        if (index.Raycast(origin, dir, maxProbe, out var hit, filter))
+        if (index.Raycast(origin, dir, maxProbe, out var hit, filter) && hit.Distance > 1e-3f)
         {
             float pulled = MathF.Max(0.25f, hit.Distance - camRadius);
             if (pulled < minDist) minDist = pulled;
@@ -2156,11 +2394,181 @@ public sealed class Scene3DWalkController
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float WrapAngleRadians(float angle)
+    {
+        float wrapped = angle % (MathF.PI * 2f);
+        if (wrapped > MathF.PI) wrapped -= MathF.PI * 2f;
+        else if (wrapped < -MathF.PI) wrapped += MathF.PI * 2f;
+        return wrapped;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float LerpAngleRadians(float from, float to, float t)
     {
-        float diff = (to - from) % (MathF.PI * 2f);
-        if (diff > MathF.PI) diff -= MathF.PI * 2f;
-        else if (diff < -MathF.PI) diff += MathF.PI * 2f;
+        float diff = WrapAngleRadians(to - from);
         return from + diff * t;
+    }
+}
+
+/// <summary>
+/// Pure-math contact and ground-projected blob shadow parameters aligned to the ground normal,
+/// attenuated smoothly with height above ground, biased away from the directional light,
+/// and enriched with optional dual foot-sole contact darkening from Foot IK telemetry.
+/// </summary>
+public readonly struct WalkContactShadowParams
+{
+    public const float GroundNormalOffsetMeters = 0.008f;
+    public const float HeightFadeExponent = 1.8f;
+    public const float BaseGroundedOpacity = 0.56f;
+
+    public readonly Matrix4x4 WorldMatrix;
+    public readonly Vector3 CenterWorld;
+    public readonly Vector3 GroundNormal;
+    public readonly float Opacity;
+    public readonly float Radius;
+    public readonly Vector2 LeftFootLocalXZ;
+    public readonly Vector2 RightFootLocalXZ;
+    public readonly float LeftFootContactStrength;
+    public readonly float RightFootContactStrength;
+    public readonly bool IsVisible;
+
+    public WalkContactShadowParams(
+        Matrix4x4 worldMatrix,
+        Vector3 centerWorld,
+        Vector3 groundNormal,
+        float opacity,
+        float radius,
+        Vector2 leftFootLocalXZ,
+        Vector2 rightFootLocalXZ,
+        float leftFootContactStrength,
+        float rightFootContactStrength,
+        bool isVisible)
+    {
+        WorldMatrix = worldMatrix;
+        CenterWorld = centerWorld;
+        GroundNormal = groundNormal;
+        Opacity = opacity;
+        Radius = radius;
+        LeftFootLocalXZ = leftFootLocalXZ;
+        RightFootLocalXZ = rightFootLocalXZ;
+        LeftFootContactStrength = leftFootContactStrength;
+        RightFootContactStrength = rightFootContactStrength;
+        IsVisible = isVisible;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float ComputeHeightAttenuation(float heightAboveGround)
+    {
+        if (!float.IsFinite(heightAboveGround))
+        {
+            return 0f;
+        }
+
+        float h = MathF.Max(0f, heightAboveGround);
+        return MathF.Exp(-h * HeightFadeExponent);
+    }
+
+    public static WalkContactShadowParams Compute(
+        bool hasGroundBeneath,
+        Vector3 groundPoint,
+        Vector3 groundNormal,
+        float heightAboveGround,
+        float capsuleRadius,
+        float facingYawRadians,
+        Vector3 lightDirectionToSun,
+        in WalkFootIkTelemetry ikTelemetry = default,
+        Vector3? leftFootWorldPosition = null,
+        Vector3? rightFootWorldPosition = null,
+        bool includeFootContacts = false)
+    {
+        if (!hasGroundBeneath)
+        {
+            return default;
+        }
+
+        float fade = ComputeHeightAttenuation(heightAboveGround);
+        float opacity = BaseGroundedOpacity * fade;
+        if (opacity < 0.005f)
+        {
+            return default;
+        }
+
+        Vector3 n = groundNormal.LengthSquared() > 1e-6f
+            ? Vector3.Normalize(groundNormal)
+            : Vector3.UnitY;
+
+        float safeHeight = float.IsFinite(heightAboveGround) ? MathF.Max(0f, heightAboveGround) : 0f;
+        float baseRadius = MathF.Max(Math.Clamp(capsuleRadius, 0.15f, 2.0f) * 1.75f, 0.56f);
+        float radius = baseRadius * (1f + MathF.Min(safeHeight, 4.0f) * 0.24f);
+
+        Vector3 sunShift = Vector3.Zero;
+        if (lightDirectionToSun.LengthSquared() > 1e-6f)
+        {
+            Vector3 sunDir = Vector3.Normalize(lightDirectionToSun);
+            Vector3 awayFromSun = -sunDir - n * Vector3.Dot(-sunDir, n);
+            float awayLenSq = awayFromSun.LengthSquared();
+            if (awayLenSq > 1e-6f)
+            {
+                float sunElev = Math.Clamp(Vector3.Dot(sunDir, n), 0.15f, 1.0f);
+                float shiftMag = MathF.Min(0.65f, (0.10f + safeHeight * 0.18f) * (1.0f - sunElev * 0.65f));
+                sunShift = (awayFromSun / MathF.Sqrt(awayLenSq)) * shiftMag;
+            }
+        }
+
+        var avatarFwd = new Vector3(MathF.Sin(facingYawRadians), 0f, MathF.Cos(facingYawRadians));
+        var fwdOnPlane = avatarFwd - n * Vector3.Dot(avatarFwd, n);
+        if (fwdOnPlane.LengthSquared() < 1e-5f)
+        {
+            fwdOnPlane = MathF.Abs(n.Z) < 0.9f
+                ? Vector3.UnitZ - n * n.Z
+                : Vector3.UnitX - n * n.X;
+        }
+        Vector3 f = Vector3.Normalize(fwdOnPlane);
+        Vector3 r = Vector3.Normalize(Vector3.Cross(n, f));
+
+        Vector3 centerWorld = groundPoint + sunShift + n * GroundNormalOffsetMeters;
+        var worldMatrix = new Matrix4x4(
+            r.X * radius, r.Y * radius, r.Z * radius, 0f,
+            n.X,          n.Y,          n.Z,          0f,
+            f.X * radius, f.Y * radius, f.Z * radius, 0f,
+            centerWorld.X, centerWorld.Y, centerWorld.Z, 1f);
+
+        Vector2 leftFootLocal = new(0.22f, 0f);
+        Vector2 rightFootLocal = new(-0.22f, 0f);
+        float leftStrength = 0f;
+        float rightStrength = 0f;
+
+        if (includeFootContacts && fade > 0.25f)
+        {
+            float invR = 1f / MathF.Max(radius, 0.1f);
+            if (leftFootWorldPosition.HasValue)
+            {
+                var rel = leftFootWorldPosition.Value - centerWorld;
+                leftFootLocal = new Vector2(
+                    Math.Clamp(Vector3.Dot(rel, r) * invR, -0.85f, 0.85f),
+                    Math.Clamp(Vector3.Dot(rel, f) * invR, -0.85f, 0.85f));
+                leftStrength = Math.Clamp(ikTelemetry.LeftFootWeight, 0f, 1f) * fade * (ikTelemetry.LeftFootHit ? 1.0f : 0.35f);
+            }
+            if (rightFootWorldPosition.HasValue)
+            {
+                var rel = rightFootWorldPosition.Value - centerWorld;
+                rightFootLocal = new Vector2(
+                    Math.Clamp(Vector3.Dot(rel, r) * invR, -0.85f, 0.85f),
+                    Math.Clamp(Vector3.Dot(rel, f) * invR, -0.85f, 0.85f));
+                rightStrength = Math.Clamp(ikTelemetry.RightFootWeight, 0f, 1f) * fade * (ikTelemetry.RightFootHit ? 1.0f : 0.35f);
+            }
+        }
+
+        return new WalkContactShadowParams(
+            worldMatrix,
+            centerWorld,
+            n,
+            opacity,
+            radius,
+            leftFootLocal,
+            rightFootLocal,
+            leftStrength,
+            rightStrength,
+            isVisible: true);
     }
 }

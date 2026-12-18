@@ -3440,6 +3440,111 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
         return data;
     }
 
+    internal TerrainData? TryReadTerrainDataEphemeral(string fileName, string? originalPath, long pathId, CancellationToken token)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(fileName) || pathId == 0)
+        {
+            return null;
+        }
+
+        try
+        {
+            string effectiveFile = fileName;
+            string? effectiveOriginalPath = originalPath;
+            if (string.IsNullOrWhiteSpace(effectiveOriginalPath))
+            {
+                TryResolveIndexedOriginForAsset(fileName, pathId, ClassIDType.TerrainData, out var originSf, out effectiveOriginalPath);
+                if (!string.IsNullOrWhiteSpace(originSf))
+                {
+                    effectiveFile = originSf;
+                }
+            }
+
+            return ReadTerrainData(effectiveFile, effectiveOriginalPath, pathId, token);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal Mesh? TryReadMeshEphemeral(Scene3DUniqueMesh unique, CancellationToken token)
+    {
+        if (_disposed || unique == null)
+        {
+            return null;
+        }
+
+        if (unique.SourceMesh != null)
+        {
+            return unique.SourceMesh;
+        }
+
+        if (unique.TerrainPatch != null || unique.MeshPathId == 0 || string.IsNullOrWhiteSpace(unique.MeshSourceFileName))
+        {
+            return null;
+        }
+
+        try
+        {
+            string rawFile = unique.MeshSourceFileName;
+            string effectiveFile = rawFile;
+            string? indexedOriginalPath = unique.MeshOriginalPath;
+            if (string.IsNullOrWhiteSpace(indexedOriginalPath))
+            {
+                TryResolveIndexedOriginForAsset(rawFile, unique.MeshPathId, ClassIDType.Mesh, out var originSf, out indexedOriginalPath);
+                if (!string.IsNullOrWhiteSpace(originSf))
+                {
+                    effectiveFile = originSf;
+                }
+            }
+
+            var mainMesh = TryGetObjectReadOnly<Mesh>(_mainAssetsManager, effectiveFile, unique.MeshPathId, ClassIDType.Mesh, indexedOriginalPath);
+            if (mainMesh != null)
+            {
+                return mainMesh;
+            }
+
+            if (indexedOriginalPath == null
+                && !string.Equals(rawFile, effectiveFile, StringComparison.OrdinalIgnoreCase))
+            {
+                mainMesh = TryGetObjectReadOnly<Mesh>(_mainAssetsManager, rawFile, unique.MeshPathId, ClassIDType.Mesh);
+                if (mainMesh != null)
+                {
+                    return mainMesh;
+                }
+            }
+
+            var ephemeralMesh = TryLoadObjectEphemerally<Mesh>(
+                effectiveFile,
+                unique.MeshPathId,
+                ClassIDType.Mesh,
+                token,
+                preferredDiskPath: indexedOriginalPath);
+            if (ephemeralMesh != null)
+            {
+                return ephemeralMesh;
+            }
+
+            if (indexedOriginalPath == null
+                && !string.Equals(rawFile, effectiveFile, StringComparison.OrdinalIgnoreCase))
+            {
+                return TryLoadObjectEphemerally<Mesh>(
+                    rawFile,
+                    unique.MeshPathId,
+                    ClassIDType.Mesh,
+                    token,
+                    preferredDiskPath: null);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+
+        return null;
+    }
+
     internal static PreparedScene3DShaderMesh? PrepareMeshVertices(
         Mesh? sourceMesh,
         int firstSubMesh,

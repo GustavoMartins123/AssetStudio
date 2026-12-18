@@ -26,6 +26,8 @@ public partial class MainWindow
         if (GLPreviewControl != null)
         {
             GLPreviewControl.Scene3DObjectPicked += OnScene3DObjectPicked;
+            GLPreviewControl.Scene3DResolveTerrainData = ResolveScene3DTerrainDataLazy;
+            GLPreviewControl.Scene3DResolveMeshForDebug = ResolveScene3DMeshLazy;
         }
 
         ViewModel.Scene3DPreview.FocusInHierarchyRequested += OnScene3DFocusInHierarchyRequested;
@@ -38,6 +40,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectDumpRequested += OnScene3DInspectDumpRequested;
         ViewModel.Scene3DPreview.InspectReferencesRequested += OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared += OnScene3DSelectionCleared;
+        ViewModel.Scene3DPreview.BrowseCustomWalkAvatarRequested += OnScene3DBrowseCustomWalkAvatarRequested;
     }
 
     private void UnwireScene3DPickingHooks()
@@ -63,6 +66,135 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.InspectDumpRequested -= OnScene3DInspectDumpRequested;
         ViewModel.Scene3DPreview.InspectReferencesRequested -= OnScene3DInspectReferencesRequested;
         ViewModel.Scene3DPreview.SelectionCleared -= OnScene3DSelectionCleared;
+        ViewModel.Scene3DPreview.BrowseCustomWalkAvatarRequested -= OnScene3DBrowseCustomWalkAvatarRequested;
+    }
+
+    private TerrainData? ResolveScene3DTerrainDataLazy(string sourceFileName, long pathId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceFileName) || pathId == 0)
+        {
+            return null;
+        }
+
+        var session = _scene3DShaderAssetSession;
+        if (session != null)
+        {
+            var resolved = session.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, System.Threading.CancellationToken.None);
+            if (resolved != null)
+            {
+                return resolved;
+            }
+        }
+
+        var inMemory = ResolveScene3DTerrainDataEphemeral(sourceFileName, pathId);
+        if (inMemory != null)
+        {
+            return inMemory;
+        }
+
+        if (session == null && assetsManager.LazyLoading)
+        {
+            using var ephemeralSession = new Scene3DShaderAssetSession(
+                assetsManager,
+                ResolveSceneDependencyDiskPath,
+                maxOpenBundles: 4,
+                maxOpenBundleBytes: 64L * 1024 * 1024);
+            return ephemeralSession.TryReadTerrainDataEphemeral(sourceFileName, originalPath: null, pathId, System.Threading.CancellationToken.None);
+        }
+
+        return null;
+    }
+
+    private Mesh? ResolveScene3DMeshLazy(Scene3DUniqueMesh unique)
+    {
+        if (unique == null)
+        {
+            return null;
+        }
+
+        if (unique.SourceMesh != null)
+        {
+            return unique.SourceMesh;
+        }
+
+        if (unique.TerrainPatch != null || string.IsNullOrWhiteSpace(unique.MeshSourceFileName) || unique.MeshPathId == 0)
+        {
+            return null;
+        }
+
+        var session = _scene3DShaderAssetSession;
+        if (session != null)
+        {
+            var resolved = session.TryReadMeshEphemeral(unique, System.Threading.CancellationToken.None);
+            if (resolved != null)
+            {
+                return resolved;
+            }
+        }
+
+        var inMemory = ResolveScene3DMeshForDebugEphemeral(unique);
+        if (inMemory != null)
+        {
+            return inMemory;
+        }
+
+        if (session == null && assetsManager.LazyLoading)
+        {
+            using var ephemeralSession = new Scene3DShaderAssetSession(
+                assetsManager,
+                ResolveSceneDependencyDiskPath,
+                maxOpenBundles: 4,
+                maxOpenBundleBytes: 64L * 1024 * 1024);
+            return ephemeralSession.TryReadMeshEphemeral(unique, System.Threading.CancellationToken.None);
+        }
+
+        return null;
+    }
+
+    private void OnScene3DBrowseCustomWalkAvatarRequested()
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        _ = BrowseCustomWalkAvatarAsync();
+    }
+
+    private async Task BrowseCustomWalkAvatarAsync()
+    {
+        GLPreviewControl?.ReleaseWalkMouseLookLock(pauseHover: false);
+        try
+        {
+            var files = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
+                title: "Select Custom Walk Avatar (.glb)",
+                allowMultiple: false,
+                suggestedStartDirectory: appSettings.LoadFolderPath,
+                fileTypeFilters: [new FileTypeFilterSpec("glTF Binary (.glb)", "*.glb")]));
+
+            if (IsWindowClosingOrClosed)
+            {
+                return;
+            }
+
+            if (files == null || files.Count == 0 || string.IsNullOrWhiteSpace(files[0]))
+            {
+                ViewModel.Scene3DPreview.ResetCustomWalkAvatarSelectionIfEmpty();
+                return;
+            }
+
+            string pickedPath = files[0];
+            ViewModel.Scene3DPreview.ApplyCustomWalkAvatarPath(pickedPath);
+            StatusStripUpdate($"Walk avatar set to: {Path.GetFileName(pickedPath)}");
+        }
+        catch (Exception ex)
+        {
+            if (!IsWindowClosingOrClosed)
+            {
+                ViewModel.Scene3DPreview.ReportCustomWalkAvatarLoadFailed(ex.Message);
+                StatusStripUpdate($"Failed to select custom walk avatar: {ex.Message}");
+            }
+        }
     }
 
     private void OnScene3DObjectPicked(Scene3DPickHit? hit)

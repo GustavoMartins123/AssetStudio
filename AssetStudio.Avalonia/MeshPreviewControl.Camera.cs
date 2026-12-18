@@ -756,7 +756,10 @@ namespace AssetStudio.Avalonia
                 bool hasInput = walkFwd != 0f || walkRight != 0f || jumpPressed || jumpHeld;
                 if (!hasInput && !sceneWalkController.IsPhysicsActive)
                 {
-                    if (sceneWalkController.IsThirdPerson && ShouldUseRiggedWalkCharacter() && !scene3DSuspendedByHiddenTab)
+                    bool needsIdleAnimLoop = sceneWalkController.IsThirdPerson
+                        && ShouldUseRiggedWalkCharacter()
+                        && (!HasActiveAnimatedWalkCharacter || sceneWalkCharacterAsset!.IsSkinned || sceneWalkCharacterAsset.Animations.Count > 0);
+                    if (needsIdleAnimLoop && !scene3DSuspendedByHiddenTab)
                     {
                         // Keep Idle breathing, transition bridges, and Foot IK settle fluid without forcing heavy scene re-renders.
                         UpdateWalkCharacterAnimationAndFootIk(walkDt);
@@ -883,8 +886,14 @@ namespace AssetStudio.Avalonia
 
                 if (IsWalkModeActive)
                 {
-                    flyShiftHeld = (e.KeyModifiers & KeyModifiers.Shift) != 0;
-                    flyAltHeld = (e.KeyModifiers & KeyModifiers.Alt) != 0;
+                    flyShiftHeld = (e.KeyModifiers & KeyModifiers.Shift) != 0 || e.Key is Key.LeftShift or Key.RightShift;
+                    flyAltHeld = (e.KeyModifiers & KeyModifiers.Alt) != 0 || e.Key is Key.LeftAlt or Key.RightAlt;
+                    if (e.Key is Key.LeftShift or Key.RightShift)
+                    {
+                        EnsureSceneFlyTimerRunning();
+                        e.Handled = true;
+                        return;
+                    }
                     if (e.Key == Key.Escape)
                     {
                         ReleaseWalkMouseLookLock(pauseHover: true);

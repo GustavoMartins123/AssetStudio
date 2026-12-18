@@ -1142,6 +1142,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     private bool _visualBubbleInitialized;
     private bool _visualBubbleIncludeInactive;
     private uint _visualBubbleLayerMask;
+    private int _visualMeshBubbleVersion;
 
     public int ColliderCount => _colliderCount;
     public int ExplicitColliderCount => _colliderCount;
@@ -1149,6 +1150,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     public int TotalEffectiveColliderCount => _colliderCount + (_visualMeshOverlay?.ColliderCount ?? 0);
     public bool HasAnyColliders => _colliderCount > 0 || (_visualMeshOverlay != null && _visualMeshOverlay.ColliderCount > 0);
     public bool HasVisualMeshProximityBubble => _visualMeshOverlay != null;
+    public int VisualMeshBubbleVersion => _visualMeshBubbleVersion;
     public Vector3 VisualMeshBubbleCenter => _visualBubbleCenter;
     public float VisualMeshBubbleRadius => _visualBubbleRadius;
     public long VisualMeshBubbleRetainedBytes => _visualMeshOverlay?.EstimatedRetainedBytes ?? 0L;
@@ -1280,7 +1282,8 @@ public sealed class Scene3DColliderIndex : IDisposable
         bool includeVisualMeshFallbackWhenNoColliders = false,
         IReadOnlyDictionary<int, Scene3DOccluderMesh>? occluderMeshes = null,
         Func<string, long, TerrainData?>? resolveTerrainData = null,
-        bool skipNativeColliders = false)
+        bool skipNativeColliders = false,
+        Func<Scene3DUniqueMesh, Mesh?>? resolveMesh = null)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         using var builder = new Scene3DColliderIndexBuilder(skipNativeColliders ? 0 : Math.Max(16, snapshot.ColliderItemCount));
@@ -1425,7 +1428,7 @@ public sealed class Scene3DColliderIndex : IDisposable
                     }
                     else if (item.MeshIndex >= 0)
                     {
-                        var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes);
+                        var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes, resolveMesh);
                         bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
                         meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
                     }
@@ -1458,23 +1461,21 @@ public sealed class Scene3DColliderIndex : IDisposable
                 var item = items[i];
                 if (item == null || item.IsCollider || item.IsShadowsOnly || !item.IsActive || item.MeshIndex < 0)
                     continue;
+                if (ShouldSkipNonSolidVisualMeshForWalk(item))
+                    continue;
 
                 if (!meshBvhByUniqueIdx.TryGetValue(item.MeshIndex, out int bvhIdx))
                 {
-                    var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes);
+                    var bvh = TryBuildMeshBvhForUniqueMesh(item.MeshIndex, uniqueMeshes, occluderMeshes, resolveMesh);
                     bvhIdx = bvh != null ? builder.RegisterMeshColliderBvh(bvh) : -1;
                     meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
                 }
 
+                // Only add real triangle meshes for visual fallback; never fabricate a solid AABB brick
+                // around unresolved hollow meshes (sky domes, terrains, caves, rooms, or fog volumes).
                 if (bvhIdx >= 0)
                 {
                     builder.AddMeshColliderInstance(bvhIdx, item.WorldMatrix, item.Layer, item.IsActive, isTrigger: false, isVisualFallback: true, item.Index);
-                }
-                else
-                {
-                    var center = (item.WorldMin + item.WorldMax) * 0.5f;
-                    var half = Vector3.Max((item.WorldMax - item.WorldMin) * 0.5f, new Vector3(1e-4f));
-                    builder.AddBoxCollider(center, half, Matrix4x4.Identity, item.Layer, item.IsActive, isTrigger: false, item.Index, isVisualFallback: true);
                 }
             }
         }
@@ -1537,7 +1538,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         }
 
         // Release prior bubble FIRST so pooled arrays return immediately before building the new window.
-        ClearVisualMeshProximityBubble();
+        ClearVisualMeshProximityBubbleCore(bumpVersion: false);
 
         float safeRadius = float.IsFinite(bubbleRadius) && bubbleRadius >= 4f
             ? bubbleRadius
@@ -1560,6 +1561,8 @@ public sealed class Scene3DColliderIndex : IDisposable
         {
             var item = items[i];
             if (item == null || item.IsCollider || item.IsShadowsOnly || item.MeshIndex < 0)
+                continue;
+            if (ShouldSkipNonSolidVisualMeshForWalk(item))
                 continue;
             if (!includeInactive && !item.IsActive)
                 continue;
@@ -1613,13 +1616,9 @@ public sealed class Scene3DColliderIndex : IDisposable
                             sourceItemIndex: item.Index,
                             isVisualFallback: true);
                         seenTerrainInstances[instKey] = terrainAssetIdx;
-                        continue;
                     }
                 }
-                else
-                {
-                    continue;
-                }
+                continue;
             }
 
             meshBvhByUniqueIdx ??= new Dictionary<int, int>();
@@ -1630,6 +1629,8 @@ public sealed class Scene3DColliderIndex : IDisposable
                 meshBvhByUniqueIdx[item.MeshIndex] = bvhIdx;
             }
 
+            // Only index real triangle geometry for visual-mesh collision; never convert unresolved
+            // visual meshes (sky domes, clouds, fog boxes, rooms, or terrain tiles) into solid AABB boxes.
             if (bvhIdx >= 0)
             {
                 builder.AddMeshColliderInstance(
@@ -1641,20 +1642,6 @@ public sealed class Scene3DColliderIndex : IDisposable
                     isVisualFallback: true,
                     item.Index);
             }
-            else if ((uint)item.MeshIndex < (uint)uniqueMeshes.Count
-                && (uniqueMeshes[item.MeshIndex].LocalMax - uniqueMeshes[item.MeshIndex].LocalMin).LengthSquared() > 1e-10f)
-            {
-                var um = uniqueMeshes[item.MeshIndex];
-                var center = (um.LocalMin + um.LocalMax) * 0.5f;
-                var half = Vector3.Max((um.LocalMax - um.LocalMin) * 0.5f, new Vector3(1e-4f));
-                builder.AddBoxCollider(center, half, item.WorldMatrix, item.Layer, item.IsActive, isTrigger: false, item.Index, isVisualFallback: true);
-            }
-            else
-            {
-                var center = (item.WorldMin + item.WorldMax) * 0.5f;
-                var half = Vector3.Max((item.WorldMax - item.WorldMin) * 0.5f, new Vector3(1e-4f));
-                builder.AddBoxCollider(center, half, Matrix4x4.Identity, item.Layer, item.IsActive, isTrigger: false, item.Index, isVisualFallback: true);
-            }
         }
 
         _visualMeshOverlay = builder.Build();
@@ -1664,14 +1651,113 @@ public sealed class Scene3DColliderIndex : IDisposable
         _visualBubbleIncludeInactive = includeInactive;
         _visualBubbleLayerMask = layerMask;
         _visualBubbleInitialized = true;
+        _visualMeshBubbleVersion++;
         return true;
+    }
+
+    /// <summary>
+    /// Filters non-solid visual renderers (transparent water/VFX/particles/fog, stacked non-LOD0 shells,
+    /// IgnoreRaycast/Water/UI layers, and alpha-cutout grass/bushes/flowers/leaves) from visual-mesh Walk
+    /// collision while preserving opaque floors, bridges, stairs, walls, buildings, rocks, and terrains.
+    /// </summary>
+    internal static bool ShouldSkipNonSolidVisualMeshForWalk(Scene3DRenderItem item)
+    {
+        if (item.AlphaMode == 2)
+        {
+            return true;
+        }
+
+        if (item.Layer is 2 or 4 or 5)
+        {
+            return true;
+        }
+
+        if (item.LodGroupIndex >= 0 && item.LodMask != 0 && (item.LodMask & 1u) == 0)
+        {
+            return true;
+        }
+
+        if (HasNonSolidShaderKeyword(item.ShaderName))
+        {
+            return true;
+        }
+
+        if (item.AlphaMode == 1)
+        {
+            if (item.IsDoubleSided
+                || HasFoliageOrClutterKeyword(item.Name)
+                || HasFoliageOrClutterKeyword(item.MaterialName)
+                || HasFoliageOrClutterKeyword(item.ShaderName))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasNonSolidShaderKeyword(string? shaderName)
+    {
+        if (string.IsNullOrEmpty(shaderName))
+        {
+            return false;
+        }
+
+        return shaderName.Contains("particle", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("vfx", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("skybox", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("water", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("decal", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("sprite", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("billboard", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("foliage", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("grass", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("speedtree", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("treecreator", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("leaves", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("vegetation", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("fog", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("cloud", StringComparison.OrdinalIgnoreCase)
+            || shaderName.Contains("ui/", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasFoliageOrClutterKeyword(string? text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        return text.Contains("grass", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("bush", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("leaf", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("leaves", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("foliage", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("flower", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("fern", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("plant", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("shrub", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("weed", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("vine", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("ivy", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("tree", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("canopy", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("crown", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("petal", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("reed", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("moss", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("fx", StringComparison.OrdinalIgnoreCase);
     }
 
     /// <summary>
     /// Deterministically releases 100% of visual-mesh proximity collision buffers back to the shared pool.
     /// </summary>
     public void ClearVisualMeshProximityBubble()
+        => ClearVisualMeshProximityBubbleCore(bumpVersion: true);
+
+    private void ClearVisualMeshProximityBubbleCore(bool bumpVersion)
     {
+        bool hadBubble = _visualMeshOverlay != null || _visualBubbleInitialized;
         if (_visualMeshOverlay != null)
         {
             _visualMeshOverlay.Dispose();
@@ -1681,6 +1767,369 @@ public sealed class Scene3DColliderIndex : IDisposable
         _visualBubbleInitialized = false;
         _visualBubbleRadius = 0f;
         _visualBubbleCenter = Vector3.Zero;
+        if (bumpVersion && hadBubble)
+        {
+            _visualMeshBubbleVersion++;
+        }
+    }
+
+    /// <summary>
+    /// Streams world-space occlusion triangles (3 floats/vertex, 9 floats/triangle) from the active
+    /// visual-mesh proximity bubble and/or solid colliders into <paramref name="destination"/> with zero artificial count limits.
+    /// </summary>
+    public int ExportDepthOcclusionTriangles(
+        Scene3DDepthOcclusionTriangleBuffer destination,
+        ColliderQueryFilter filter,
+        Vector3? regionCenter = null,
+        float regionRadius = 0f)
+    {
+        ArgumentNullException.ThrowIfNull(destination);
+        destination.Clear();
+        if (_disposed)
+        {
+            return 0;
+        }
+
+        bool hasRegion = regionCenter.HasValue && float.IsFinite(regionRadius) && regionRadius > 0f;
+        Vector3 rMin = default;
+        Vector3 rMax = default;
+        if (hasRegion)
+        {
+            var c = regionCenter!.Value;
+            var ext = new Vector3(regionRadius, MathF.Max(regionRadius, 96f), regionRadius);
+            rMin = c - ext;
+            rMax = c + ext;
+        }
+
+        if (!filter.OnlyVisualFallback || _hasVisualFallbackEntries)
+        {
+            AppendDepthOcclusionTrianglesFromIndex(this, destination, filter, hasRegion, rMin, rMax);
+        }
+
+        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? _visualMeshOverlay : null;
+        if (overlay != null && !overlay._disposed)
+        {
+            AppendDepthOcclusionTrianglesFromIndex(overlay, destination, filter, hasRegion, rMin, rMax);
+        }
+
+        return destination.TriangleCount;
+    }
+
+    private static void AppendDepthOcclusionTrianglesFromIndex(
+        Scene3DColliderIndex source,
+        Scene3DDepthOcclusionTriangleBuffer dst,
+        ColliderQueryFilter filter,
+        bool hasRegion,
+        Vector3 rMin,
+        Vector3 rMax)
+    {
+        int count = source._colliderCount;
+        if (count <= 0)
+        {
+            return;
+        }
+
+        var minX = source._minX!;
+        var minY = source._minY!;
+        var minZ = source._minZ!;
+        var maxX = source._maxX!;
+        var maxY = source._maxY!;
+        var maxZ = source._maxZ!;
+        var shapeTypes = source._shapeTypes!;
+        var flagsArr = source._flags!;
+        var layers = source._layers!;
+        var payloadIndices = source._payloadIndices!;
+
+        for (int i = 0; i < count; i++)
+        {
+            var flags = (Scene3DColliderFlags)flagsArr[i];
+            if (!filter.Matches(flags, layers[i]))
+            {
+                continue;
+            }
+
+            if (hasRegion
+                && (maxX[i] < rMin.X || minX[i] > rMax.X
+                    || maxY[i] < rMin.Y || minY[i] > rMax.Y
+                    || maxZ[i] < rMin.Z || minZ[i] > rMax.Z))
+            {
+                continue;
+            }
+
+            int payload = payloadIndices[i];
+            switch ((Scene3DColliderShapeType)shapeTypes[i])
+            {
+                case Scene3DColliderShapeType.Mesh:
+                    AppendMeshOcclusionTriangles(source, payload, dst);
+                    break;
+                case Scene3DColliderShapeType.Box:
+                    AppendBoxOcclusionTriangles(in source._boxes![payload], dst);
+                    break;
+                case Scene3DColliderShapeType.Sphere:
+                    AppendSphereOcclusionTriangles(in source._spheres![payload], dst);
+                    break;
+                case Scene3DColliderShapeType.Capsule:
+                    AppendCapsuleOcclusionTriangles(in source._capsules![payload], dst);
+                    break;
+                case Scene3DColliderShapeType.Terrain:
+                    AppendTerrainOcclusionTriangles(source, payload, dst, hasRegion, rMin, rMax);
+                    break;
+            }
+        }
+    }
+
+    private static void AppendMeshOcclusionTriangles(
+        Scene3DColliderIndex source,
+        int payloadIndex,
+        Scene3DDepthOcclusionTriangleBuffer dst)
+    {
+        ref readonly var inst = ref source._meshInstances![payloadIndex];
+        var bvh = source._meshBvhs![inst.BvhAssetIndex];
+        if (bvh.IsDisposed || bvh.TriangleCount <= 0)
+        {
+            return;
+        }
+
+        var positions = bvh.Positions;
+        var indices = bvh.Indices;
+        int triCount = bvh.TriangleCount;
+        dst.EnsureAdditionalFloats(triCount * 9);
+
+        var world = inst.WorldMatrix;
+        for (int t = 0; t < triCount; t++)
+        {
+            int ti = t * 3;
+            int o0 = indices[ti] * 3;
+            int o1 = indices[ti + 1] * 3;
+            int o2 = indices[ti + 2] * 3;
+            var w0 = Vector3.Transform(new Vector3(positions[o0], positions[o0 + 1], positions[o0 + 2]), world);
+            var w1 = Vector3.Transform(new Vector3(positions[o1], positions[o1 + 1], positions[o1 + 2]), world);
+            var w2 = Vector3.Transform(new Vector3(positions[o2], positions[o2 + 1], positions[o2 + 2]), world);
+            dst.AddTriangleUnchecked(w0, w1, w2);
+        }
+    }
+
+    private static void AppendBoxOcclusionTriangles(
+        in Scene3DBoxColliderData box,
+        Scene3DDepthOcclusionTriangleBuffer dst)
+    {
+        Vector3 c = box.LocalCenter;
+        Vector3 h = box.LocalHalfExtents;
+        var m = box.WorldMatrix;
+
+        var v000 = Vector3.Transform(new Vector3(c.X - h.X, c.Y - h.Y, c.Z - h.Z), m);
+        var v100 = Vector3.Transform(new Vector3(c.X + h.X, c.Y - h.Y, c.Z - h.Z), m);
+        var v110 = Vector3.Transform(new Vector3(c.X + h.X, c.Y + h.Y, c.Z - h.Z), m);
+        var v010 = Vector3.Transform(new Vector3(c.X - h.X, c.Y + h.Y, c.Z - h.Z), m);
+        var v001 = Vector3.Transform(new Vector3(c.X - h.X, c.Y - h.Y, c.Z + h.Z), m);
+        var v101 = Vector3.Transform(new Vector3(c.X + h.X, c.Y - h.Y, c.Z + h.Z), m);
+        var v111 = Vector3.Transform(new Vector3(c.X + h.X, c.Y + h.Y, c.Z + h.Z), m);
+        var v011 = Vector3.Transform(new Vector3(c.X - h.X, c.Y + h.Y, c.Z + h.Z), m);
+
+        dst.EnsureAdditionalFloats(12 * 9);
+        // -Z, +Z
+        dst.AddTriangleUnchecked(v000, v010, v110);
+        dst.AddTriangleUnchecked(v000, v110, v100);
+        dst.AddTriangleUnchecked(v001, v101, v111);
+        dst.AddTriangleUnchecked(v001, v111, v011);
+        // -X, +X
+        dst.AddTriangleUnchecked(v000, v001, v011);
+        dst.AddTriangleUnchecked(v000, v011, v010);
+        dst.AddTriangleUnchecked(v100, v110, v111);
+        dst.AddTriangleUnchecked(v100, v111, v101);
+        // -Y, +Y
+        dst.AddTriangleUnchecked(v000, v100, v101);
+        dst.AddTriangleUnchecked(v000, v101, v001);
+        dst.AddTriangleUnchecked(v010, v011, v111);
+        dst.AddTriangleUnchecked(v010, v111, v110);
+    }
+
+    private static void AppendSphereOcclusionTriangles(
+        in Scene3DSphereColliderData sphere,
+        Scene3DDepthOcclusionTriangleBuffer dst)
+    {
+        const int rings = 6;
+        const int segs = 12;
+        Vector3 c = sphere.LocalCenter;
+        float r = sphere.LocalRadius;
+        var m = sphere.WorldMatrix;
+
+        dst.EnsureAdditionalFloats(rings * segs * 2 * 9);
+        for (int lat = 0; lat < rings; lat++)
+        {
+            float phi0 = -MathF.PI * 0.5f + (float)lat / rings * MathF.PI;
+            float phi1 = -MathF.PI * 0.5f + (float)(lat + 1) / rings * MathF.PI;
+            float cp0 = MathF.Cos(phi0), sp0 = MathF.Sin(phi0);
+            float cp1 = MathF.Cos(phi1), sp1 = MathF.Sin(phi1);
+
+            for (int lon = 0; lon < segs; lon++)
+            {
+                float t0 = (float)lon / segs * (MathF.PI * 2f);
+                float t1 = (float)(lon + 1) / segs * (MathF.PI * 2f);
+                float ct0 = MathF.Cos(t0), st0 = MathF.Sin(t0);
+                float ct1 = MathF.Cos(t1), st1 = MathF.Sin(t1);
+
+                var p00 = Vector3.Transform(c + new Vector3(cp0 * st0, sp0, cp0 * ct0) * r, m);
+                var p10 = Vector3.Transform(c + new Vector3(cp0 * st1, sp0, cp0 * ct1) * r, m);
+                var p01 = Vector3.Transform(c + new Vector3(cp1 * st0, sp1, cp1 * ct0) * r, m);
+                var p11 = Vector3.Transform(c + new Vector3(cp1 * st1, sp1, cp1 * ct1) * r, m);
+
+                if (lat > 0) dst.AddTriangleUnchecked(p00, p10, p11);
+                if (lat < rings - 1) dst.AddTriangleUnchecked(p00, p11, p01);
+            }
+        }
+    }
+
+    private static void AppendCapsuleOcclusionTriangles(
+        in Scene3DCapsuleColliderData cap,
+        Scene3DDepthOcclusionTriangleBuffer dst)
+    {
+        const int hemiRings = 3;
+        const int segs = 10;
+        float r = cap.LocalRadius;
+        Vector3 localP0 = cap.LocalP0;
+        Vector3 localP1 = cap.LocalP1;
+        var m = cap.WorldMatrix;
+
+        Vector3 axis;
+        Vector3 uAxis;
+        Vector3 vAxis;
+        switch (cap.Direction)
+        {
+            case 0:
+                axis = Vector3.UnitX; uAxis = Vector3.UnitY; vAxis = Vector3.UnitZ;
+                break;
+            case 2:
+                axis = Vector3.UnitZ; uAxis = Vector3.UnitX; vAxis = Vector3.UnitY;
+                break;
+            default:
+                axis = Vector3.UnitY; uAxis = Vector3.UnitX; vAxis = Vector3.UnitZ;
+                break;
+        }
+
+        int totalRings = hemiRings * 2 + 1;
+        dst.EnsureAdditionalFloats(totalRings * segs * 2 * 9);
+
+        Vector3 RingPoint(int ringIndex, int segIndex)
+        {
+            float theta = (float)segIndex / segs * (MathF.PI * 2f);
+            float ct = MathF.Cos(theta);
+            float st = MathF.Sin(theta);
+            float phi;
+            Vector3 center;
+            if (ringIndex <= hemiRings)
+            {
+                phi = -MathF.PI * 0.5f + (float)ringIndex / hemiRings * (MathF.PI * 0.5f);
+                center = localP0;
+            }
+            else
+            {
+                phi = (float)(ringIndex - hemiRings - 1) / hemiRings * (MathF.PI * 0.5f);
+                center = localP1;
+            }
+            float cp = MathF.Cos(phi);
+            float sp = MathF.Sin(phi);
+            var local = center + (uAxis * (cp * ct) + vAxis * (cp * st) + axis * sp) * r;
+            return Vector3.Transform(local, m);
+        }
+
+        for (int ring = 0; ring < totalRings; ring++)
+        {
+            for (int seg = 0; seg < segs; seg++)
+            {
+                int nextSeg = (seg + 1) % segs;
+                var a0 = RingPoint(ring, seg);
+                var a1 = RingPoint(ring, nextSeg);
+                var b0 = RingPoint(ring + 1, seg);
+                var b1 = RingPoint(ring + 1, nextSeg);
+                if (ring > 0) dst.AddTriangleUnchecked(a0, a1, b1);
+                if (ring < totalRings - 1) dst.AddTriangleUnchecked(a0, b1, b0);
+            }
+        }
+    }
+
+    private static void AppendTerrainOcclusionTriangles(
+        Scene3DColliderIndex source,
+        int payloadIndex,
+        Scene3DDepthOcclusionTriangleBuffer dst,
+        bool hasRegion,
+        Vector3 rMin,
+        Vector3 rMax)
+    {
+        ref readonly var inst = ref source._terrainInstances![payloadIndex];
+        var terrain = source._terrainAssets![inst.TerrainAssetIndex];
+        int cellsX = terrain.Width - 1;
+        int cellsZ = terrain.Height - 1;
+        if (cellsX <= 0 || cellsZ <= 0)
+        {
+            return;
+        }
+
+        int gxStart = 0;
+        int gxEnd = cellsX;
+        int gzStart = 0;
+        int gzEnd = cellsZ;
+
+        if (hasRegion)
+        {
+            var inv = inst.InvWorldMatrix;
+            float lMinX = float.PositiveInfinity, lMaxX = float.NegativeInfinity;
+            float lMinZ = float.PositiveInfinity, lMaxZ = float.NegativeInfinity;
+            for (int c = 0; c < 8; c++)
+            {
+                var corner = new Vector3(
+                    (c & 1) != 0 ? rMax.X : rMin.X,
+                    (c & 2) != 0 ? rMax.Y : rMin.Y,
+                    (c & 4) != 0 ? rMax.Z : rMin.Z);
+                var lp = Vector3.Transform(corner, inv);
+                if (lp.X < lMinX) lMinX = lp.X;
+                if (lp.X > lMaxX) lMaxX = lp.X;
+                if (lp.Z < lMinZ) lMinZ = lp.Z;
+                if (lp.Z > lMaxZ) lMaxZ = lp.Z;
+            }
+
+            // Local terrain X runs along [-cellsX * ScaleX, 0]
+            gxStart = Math.Clamp((int)MathF.Floor(-lMaxX / terrain.ScaleX), 0, cellsX);
+            gxEnd = Math.Clamp((int)MathF.Ceiling(-lMinX / terrain.ScaleX), 0, cellsX);
+            gzStart = Math.Clamp((int)MathF.Floor(lMinZ / terrain.ScaleZ), 0, cellsZ);
+            gzEnd = Math.Clamp((int)MathF.Ceiling(lMaxZ / terrain.ScaleZ), 0, cellsZ);
+            if (gxStart >= gxEnd || gzStart >= gzEnd)
+            {
+                return;
+            }
+        }
+
+        int spanX = gxEnd - gxStart;
+        int spanZ = gzEnd - gzStart;
+        dst.EnsureAdditionalFloats(spanX * spanZ * 2 * 9);
+
+        var world = inst.WorldMatrix;
+        float sx = terrain.ScaleX;
+        float sz = terrain.ScaleZ;
+        bool hasHoles = terrain.HasHoles;
+
+        for (int gz = gzStart; gz < gzEnd; gz++)
+        {
+            float z0 = gz * sz;
+            float z1 = (gz + 1) * sz;
+            for (int gx = gxStart; gx < gxEnd; gx++)
+            {
+                if (hasHoles && terrain.IsCellHole(gx, gz))
+                {
+                    continue;
+                }
+
+                float x0 = -gx * sx;
+                float x1 = -(gx + 1) * sx;
+                var p00 = Vector3.Transform(new Vector3(x0, terrain.GetGridHeight(gx, gz), z0), world);
+                var p10 = Vector3.Transform(new Vector3(x1, terrain.GetGridHeight(gx + 1, gz), z0), world);
+                var p01 = Vector3.Transform(new Vector3(x0, terrain.GetGridHeight(gx, gz + 1), z1), world);
+                var p11 = Vector3.Transform(new Vector3(x1, terrain.GetGridHeight(gx + 1, gz + 1), z1), world);
+
+                dst.AddTriangleUnchecked(p00, p10, p11);
+                dst.AddTriangleUnchecked(p00, p11, p01);
+            }
+        }
     }
 
     private static CompactMeshColliderBvh? TryBuildMeshBvhForUniqueMesh(
@@ -2346,9 +2795,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         }
     }
 
-    // =========================================================================
     // Narrow-phase Raycast Implementations (Zero-Allocation)
-    // =========================================================================
 
     private static bool RaycastBox(
         Vector3 worldOrigin,
@@ -2712,9 +3159,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         return hit;
     }
 
-    // =========================================================================
     // Narrow-phase Capsule Contact Implementations (Zero-Allocation)
-    // =========================================================================
 
     private static bool TestCapsuleBox(
         Vector3 worldP0,
@@ -2958,9 +3403,7 @@ public sealed class Scene3DColliderIndex : IDisposable
         }
     }
 
-    // =========================================================================
     // Geometry & Morton Math Primitives (Zero-Allocation)
-    // =========================================================================
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void InsertContact(Span<ColliderContact> contacts, ref int count, in ColliderContact candidate)
@@ -3574,6 +4017,109 @@ public sealed class Scene3DColliderIndex : IDisposable
             Scene3DMemoryLessPool.Return(arr);
             arr = null;
         }
+    }
+}
+
+/// <summary>
+/// Reusable, zero-artificial-limit pooled buffer holding world-space triangle positions
+/// [x0,y0,z0, x1,y1,z1, x2,y2,z2, ...] for depth-only occlusion pre-passes.
+/// Deterministically releases pooled memory on <see cref="Dispose"/> or <see cref="Release"/>.
+/// </summary>
+public sealed class Scene3DDepthOcclusionTriangleBuffer : IDisposable
+{
+    private float[]? _positions;
+    private int _floatCount;
+    private bool _disposed;
+
+    public int FloatCount => _floatCount;
+    public int VertexCount => _floatCount / 3;
+    public int TriangleCount => _floatCount / 9;
+    public bool IsEmpty => _floatCount < 9;
+    public bool IsDisposed => _disposed;
+
+    public ReadOnlySpan<float> WorldTrianglePositions =>
+        _disposed || _positions == null || _floatCount <= 0
+            ? ReadOnlySpan<float>.Empty
+            : _positions.AsSpan(0, _floatCount);
+
+    public long EstimatedRetainedBytes =>
+        _disposed || _positions == null
+            ? 0L
+            : (long)_positions.Length * sizeof(float);
+
+    public void Clear()
+    {
+        _floatCount = 0;
+    }
+
+    public void Release()
+    {
+        if (_positions != null)
+        {
+            Scene3DMemoryLessPool.Return(_positions);
+            _positions = null;
+        }
+        _floatCount = 0;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        Release();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void EnsureAdditionalFloats(int additionalFloats)
+    {
+        if (additionalFloats <= 0)
+        {
+            return;
+        }
+
+        int required = checked(_floatCount + additionalFloats);
+        if (_positions != null && required <= _positions.Length)
+        {
+            return;
+        }
+
+        Grow(required);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void AddTriangleUnchecked(Vector3 a, Vector3 b, Vector3 c)
+    {
+        var arr = _positions!;
+        int o = _floatCount;
+        arr[o + 0] = a.X; arr[o + 1] = a.Y; arr[o + 2] = a.Z;
+        arr[o + 3] = b.X; arr[o + 4] = b.Y; arr[o + 5] = b.Z;
+        arr[o + 6] = c.X; arr[o + 7] = c.Y; arr[o + 8] = c.Z;
+        _floatCount = o + 9;
+    }
+
+    private void Grow(int required)
+    {
+        int currentLen = _positions?.Length ?? 0;
+        long nextLen = currentLen == 0 ? 4096L : (long)currentLen * 2L;
+        if (nextLen < required)
+        {
+            nextLen = required;
+        }
+
+        int allocLen = checked((int)nextLen);
+        float[] next = Scene3DMemoryLessPool.Rent<float>(allocLen);
+        if (_positions != null)
+        {
+            if (_floatCount > 0)
+            {
+                Array.Copy(_positions, 0, next, 0, _floatCount);
+            }
+            Scene3DMemoryLessPool.Return(_positions);
+        }
+        _positions = next;
     }
 }
 

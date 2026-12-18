@@ -17,33 +17,169 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUv;
 layout(location = 3) in vec4 aJoints;
 layout(location = 4) in vec4 aWeights;
-uniform mat4 uBones[65];
+layout(location = 5) in vec3 aSmoothNormal;
+uniform mat4 uBones[128];
 uniform mat4 modelMatrix;
 uniform mat4 viewMatrix;
 uniform mat4 projMatrix;
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
+out vec3 vWorldSmoothNormal;
 out vec2 vUv;
 void main()
 {
-    ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(64));
+    ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(127));
+    mat4 skinMat =
+        uBones[j.x] * aWeights.x +
+        uBones[j.y] * aWeights.y +
+        uBones[j.z] * aWeights.z +
+        uBones[j.w] * aWeights.w;
+    mat3 skinRot = mat3(skinMat);
+    vec4 skinnedPos = skinMat * vec4(aPos, 1.0);
+    vec3 skinnedNrm = skinRot * aNormal;
+    vec3 skinnedSmoothNrm = skinRot * aSmoothNormal;
+    vec4 worldPos = modelMatrix * skinnedPos;
+    gl_Position = projMatrix * viewMatrix * worldPos;
+    vWorldPos = worldPos.xyz;
+    vWorldNormal = mat3(modelMatrix) * skinnedNrm;
+    vWorldSmoothNormal = mat3(modelMatrix) * skinnedSmoothNrm;
+    vUv = aUv;
+}";
+
+        private const string vsSceneWalkCharacterOutlineSource = @"
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in vec4 aJoints;
+layout(location = 4) in vec4 aWeights;
+layout(location = 5) in vec3 aSmoothNormal;
+uniform mat4 uBones[128];
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+uniform vec3 uCameraPos;
+uniform float uOutlineWidth;
+void main()
+{
+    ivec4 j = clamp(ivec4(aJoints + 0.5), ivec4(0), ivec4(127));
     mat4 skinMat =
         uBones[j.x] * aWeights.x +
         uBones[j.y] * aWeights.y +
         uBones[j.z] * aWeights.z +
         uBones[j.w] * aWeights.w;
     vec4 skinnedPos = skinMat * vec4(aPos, 1.0);
-    vec3 skinnedNrm = mat3(skinMat) * aNormal;
+    vec3 skinnedSmoothNrm = mat3(skinMat) * aSmoothNormal;
     vec4 worldPos = modelMatrix * skinnedPos;
+    vec3 worldN = mat3(modelMatrix) * skinnedSmoothNrm;
+    float nLen = length(worldN);
+    worldN = nLen > 1e-5 ? (worldN / nLen) : vec3(0.0, 1.0, 0.0);
+    float camDist = length(uCameraPos - worldPos.xyz);
+    float adaptiveWidth = uOutlineWidth * clamp(camDist * 0.28, 0.65, 2.2);
+    worldPos.xyz += worldN * adaptiveWidth;
     gl_Position = projMatrix * viewMatrix * worldPos;
-    vWorldPos = worldPos.xyz;
-    vWorldNormal = mat3(modelMatrix) * skinnedNrm;
-    vUv = aUv;
+}";
+
+        private const string fsSceneWalkCharacterOutlineSource = @"
+uniform vec3 uOutlineColor;
+layout(location = 0) out vec4 outputColor;
+void main()
+{
+    outputColor = vec4(uOutlineColor, 1.0);
+}";
+
+        private const string vsSceneWalkDepthOnlySource = @"
+layout(location = 0) in vec3 aPos;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+void main()
+{
+    gl_Position = projMatrix * viewMatrix * vec4(aPos, 1.0);
+}";
+
+        private const string vsSceneWalkGlMeshDepthOnlySource = @"
+layout(location = 0) in vec3 aPos;
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+void main()
+{
+    gl_Position = projMatrix * viewMatrix * modelMatrix * vec4(aPos, 1.0);
+}";
+
+        private const string fsSceneWalkDepthOnlySource = @"
+void main()
+{
+}";
+
+        private const string vsSceneWalkDepthBlitSource = @"
+out vec2 vUv;
+void main()
+{
+    vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+    vUv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}";
+
+        private const string fsSceneWalkDepthBlitSource = @"
+in vec2 vUv;
+uniform sampler2D uDepth;
+void main()
+{
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    float d = texture(uDepth, uv).r;
+    if (!(d >= 0.0 && d < 1.0))
+    {
+        discard;
+    }
+    gl_FragDepth = d;
+}";
+
+        private const string vsSceneWalkShadowSource = @"
+layout(location = 0) in vec2 aLocalXZ;
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projMatrix;
+out vec2 vLocalXZ;
+void main()
+{
+    vec4 worldPos = modelMatrix * vec4(aLocalXZ.x, 0.0, aLocalXZ.y, 1.0);
+    gl_Position = projMatrix * viewMatrix * worldPos;
+    vLocalXZ = aLocalXZ;
+}";
+
+        private const string fsSceneWalkShadowSource = @"
+in vec2 vLocalXZ;
+uniform float uOpacity;
+uniform vec2 uLeftFootXZ;
+uniform vec2 uRightFootXZ;
+uniform vec2 uFootStrengths;
+layout(location = 0) out vec4 outputColor;
+void main()
+{
+    float r2 = dot(vLocalXZ, vLocalXZ);
+    float dist = sqrt(r2);
+    if (dist > 1.0)
+    {
+        discard;
+    }
+    float radial = exp(-r2 * 2.85) * smoothstep(1.0, 0.08, dist);
+    vec2 dl = (vLocalXZ - uLeftFootXZ) * vec2(3.6, 2.5);
+    vec2 dr = (vLocalXZ - uRightFootXZ) * vec2(3.6, 2.5);
+    float leftSole = exp(-dot(dl, dl) * 2.5) * uFootStrengths.x;
+    float rightSole = exp(-dot(dr, dr) * 2.5) * uFootStrengths.y;
+    float soleContact = clamp(max(leftSole, rightSole), 0.0, 1.0);
+    float alpha = clamp(radial * uOpacity + soleContact * (uOpacity * 0.62), 0.0, 0.84);
+    if (alpha < 0.004)
+    {
+        discard;
+    }
+    outputColor = vec4(0.025, 0.030, 0.045, alpha);
 }";
 
         private const string fsSceneWalkCharacterSource = @"
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
+in vec3 vWorldSmoothNormal;
 in vec2 vUv;
 uniform vec3 uCameraPos;
 uniform vec4 uBaseColorFactor;
@@ -63,6 +199,7 @@ layout(location = 0) out vec4 outputColor;
 vec3 perturbNormal(vec3 N, vec3 pos, vec2 uv)
 {
     vec3 mapN = texture(uNormalMap, uv).xyz * 2.0 - 1.0;
+    mapN.xy *= 0.45;
     vec3 dp1 = dFdx(pos);
     vec3 dp2 = dFdy(pos);
     vec2 duv1 = dFdx(uv);
@@ -78,8 +215,16 @@ vec3 perturbNormal(vec3 N, vec3 pos, vec2 uv)
 
 void main()
 {
-    vec3 N = length(vWorldNormal) > 1e-5 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
-    if (!gl_FrontFacing) N = -N;
+    vec3 rawN = length(vWorldNormal) > 1e-5 ? normalize(vWorldNormal) : vec3(0.0, 1.0, 0.0);
+    vec3 smoothN = length(vWorldSmoothNormal) > 1e-5 ? normalize(vWorldSmoothNormal) : rawN;
+    if (!gl_FrontFacing)
+    {
+        rawN = -rawN;
+        smoothN = -smoothN;
+    }
+
+    // Soften hard low-poly facet creases by blending welded smooth normal into stylized cel lighting.
+    vec3 N = normalize(mix(rawN, smoothN, 0.38));
     if (uHasNormalMap != 0)
     {
         N = perturbNormal(N, vWorldPos, vUv);
@@ -93,11 +238,11 @@ void main()
     }
 
     float metallic = clamp(uMetallicRoughness.x, 0.0, 1.0);
-    float roughness = clamp(uMetallicRoughness.y, 0.04, 1.0);
+    float roughness = clamp(uMetallicRoughness.y, 0.08, 1.0);
     if (uHasMetallicRoughnessMap != 0)
     {
         vec3 mr = texture(uMetallicRoughnessMap, vUv).rgb;
-        roughness = clamp(roughness * mr.g, 0.04, 1.0);
+        roughness = clamp(roughness * mr.g, 0.08, 1.0);
         metallic = clamp(metallic * mr.b, 0.0, 1.0);
     }
 
@@ -105,38 +250,39 @@ void main()
     vec3 L = normalize(uLightDir);
     vec3 H = normalize(V + L);
 
-    float NdotL = max(dot(N, L), 0.0);
-    float NdotV = max(dot(N, V), 1e-4);
+    float halfLambert = dot(N, L) * 0.5 + 0.5;
+    float NdotV = max(dot(N, V), 0.0);
     float NdotH = max(dot(N, H), 0.0);
-    float HdotV = max(dot(H, V), 0.0);
 
-    vec3 F0 = mix(vec3(0.04), baseColor, metallic);
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    float D = a2 / (3.14159265 * denom * denom + 1e-5);
-    float k = (roughness + 1.0);
-    k = (k * k) * 0.125;
-    float Gv = NdotV / (NdotV * (1.0 - k) + k);
-    float Gl = NdotL / (NdotL * (1.0 - k) + k);
-    vec3 F = F0 + (1.0 - F0) * pow(1.0 - HdotV, 5.0);
+    // Stylized 2-band cel-shaded diffuse ramp with soft anti-aliased terminator and cool shadow tint
+    float celMain = smoothstep(0.45, 0.54, halfLambert);
+    float celMid = smoothstep(0.18, 0.34, halfLambert);
 
-    vec3 spec = (D * Gv * Gl) * F / max(4.0 * NdotV * NdotL, 1e-4);
-    vec3 kD = (1.0 - F) * (1.0 - metallic);
-    vec3 direct = (kD * baseColor / 3.14159265 + spec) * uLightColor * NdotL;
+    vec3 normalizedLight = clamp(uLightColor * 0.72, vec3(0.70), vec3(1.45));
+    vec3 skyTint = mix(vec3(0.58, 0.64, 0.78), clamp(uAmbientSky, vec3(0.25), vec3(1.1)), 0.55);
+    vec3 groundTint = mix(vec3(0.32, 0.30, 0.34), clamp(uAmbientGround, vec3(0.15), vec3(0.75)), 0.55);
 
-    // Gentle cool fill + subtle grazing rim light so character contours read cleanly in shadowed scenes
-    vec3 fillDir = normalize(vec3(-L.x, 0.45, -L.z));
-    float fillNdotL = max(dot(N, fillDir), 0.0);
-    vec3 fill = (kD * baseColor / 3.14159265) * (uAmbientSky * 0.45) * fillNdotL;
+    vec3 deepShadowColor = baseColor * mix(groundTint * 0.95, skyTint * 0.70, 0.45);
+    vec3 midShadowColor = baseColor * mix(vec3(0.56, 0.60, 0.70), skyTint, 0.35);
+    vec3 shadowColor = mix(deepShadowColor, midShadowColor, celMid);
+    vec3 litColor = baseColor * (normalizedLight * 0.96 + skyTint * 0.18);
 
-    float hemi = N.y * 0.5 + 0.5;
-    vec3 ambientColor = mix(uAmbientGround, uAmbientSky, hemi);
-    vec3 diffuseIbl = kD * baseColor * ambientColor * 0.85;
-    vec3 specIbl = mix(F0, vec3(1.0), pow(1.0 - NdotV, 4.0) * (1.0 - roughness)) * ambientColor * (1.0 - roughness * 0.75) * 0.35;
+    // Subtle lift for very dark cloth/armor materials so silhouette and folds remain legible
+    vec3 color = mix(shadowColor, litColor, celMain) + baseColor * 0.035;
 
-    vec3 color = direct + fill + diffuseIbl + specIbl;
-    // ACES filmic tone map + linear -> sRGB
+    // Stylized soft-stepped specular band (clean anime highlight without faceted PBR noise)
+    float specPow = mix(48.0, 12.0, roughness);
+    float specVal = pow(NdotH, specPow);
+    float specBand = smoothstep(0.45, 0.58, specVal) * (1.0 - roughness * 0.78) * (0.16 + metallic * 0.38) * celMain;
+    vec3 specTint = mix(vec3(1.0), baseColor + vec3(0.25), metallic * 0.6);
+    color += specTint * normalizedLight * specBand;
+
+    // Crisp Fresnel rim highlight separating character contour against dark or busy scenes
+    float fresnel = pow(1.0 - NdotV, 2.75);
+    float rim = smoothstep(0.48, 0.80, fresnel) * (0.28 + 0.72 * celMain);
+    color += mix(skyTint, normalizedLight, 0.45) * rim * 0.36;
+
+    // Filmic tone map + linear -> sRGB
     color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
     color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
     outputColor = vec4(color, 1.0);
@@ -162,14 +308,66 @@ void main()
         private int uniformWalkCharAmbientSky = -1;
         private int uniformWalkCharAmbientGround = -1;
 
+        private int pgmSceneWalkCharacterOutlineID;
+        private bool sceneWalkCharacterOutlineCompileAttempted;
+        private int uniformWalkOutlineBones = -1;
+        private int uniformWalkOutlineModel = -1;
+        private int uniformWalkOutlineView = -1;
+        private int uniformWalkOutlineProj = -1;
+        private int uniformWalkOutlineCamPos = -1;
+        private int uniformWalkOutlineWidth = -1;
+        private int uniformWalkOutlineColor = -1;
+
         private Scene3DWalkCharacterAsset? sceneWalkCharacterAsset;
         private Scene3DWalkCharacterAnimator? sceneWalkCharacterAnimator;
         private bool sceneWalkCharacterLoadAttempted;
+        private Scene3DWalkAvatarMode sceneWalkCharacterLoadedMode = Scene3DWalkAvatarMode.Character;
+        private string? sceneWalkCharacterLoadedCustomPath;
+        private bool pendingReleaseWalkCharacterGlOnly;
         private int sceneWalkCharacterVao;
         private int sceneWalkCharacterVbo;
         private int sceneWalkCharacterEbo;
         private int[]? sceneWalkCharacterGlTextures;
         private bool sceneWalkCharacterUploadedToGpu;
+
+        // Depth-occlusion pre-pass GL state (0 bytes VRAM when Walk Mode is OFF)
+        private int pgmSceneWalkDepthOnlyID;
+        private bool sceneWalkDepthOnlyCompileAttempted;
+        private int uniformWalkDepthView = -1;
+        private int uniformWalkDepthProj = -1;
+        private int pgmSceneWalkGlMeshDepthOnlyID;
+        private bool sceneWalkGlMeshDepthOnlyCompileAttempted;
+        private int uniformWalkGlMeshDepthModel = -1;
+        private int uniformWalkGlMeshDepthView = -1;
+        private int uniformWalkGlMeshDepthProj = -1;
+        private int pgmSceneWalkDepthBlitID;
+        private bool sceneWalkDepthBlitCompileAttempted;
+        private int uniformWalkDepthBlitTex = -1;
+        private int sceneWalkDepthBlitVao;
+        private int sceneWalkShaderDepthTexture;
+        private int sceneWalkShaderDepthWidth;
+        private int sceneWalkShaderDepthHeight;
+        private Scene3DShaderFrame? sceneWalkUploadedDepthFrame;
+        private int sceneWalkDepthVao;
+        private int sceneWalkDepthVbo;
+        private int sceneWalkDepthVertexCount;
+        private Scene3DColliderIndex? sceneWalkDepthUploadedIndex;
+        private int sceneWalkDepthUploadedBubbleVersion = -1;
+        private int sceneWalkDepthUploadedFilterHash;
+        private System.Numerics.Vector3 sceneWalkDepthUploadedCenter;
+
+        // Contact shadow GL state (0 bytes VRAM when Walk Mode is OFF)
+        private int pgmSceneWalkShadowID;
+        private bool sceneWalkShadowCompileAttempted;
+        private int uniformWalkShadowModel = -1;
+        private int uniformWalkShadowView = -1;
+        private int uniformWalkShadowProj = -1;
+        private int uniformWalkShadowOpacity = -1;
+        private int uniformWalkShadowLeftFoot = -1;
+        private int uniformWalkShadowRightFoot = -1;
+        private int uniformWalkShadowFootStrengths = -1;
+        private int sceneWalkShadowVao;
+        private int sceneWalkShadowVbo;
 
         internal bool HasActiveAnimatedWalkCharacter =>
             sceneWalkCharacterAnimator != null
@@ -178,9 +376,54 @@ void main()
 
         private bool ShouldUseRiggedWalkCharacter()
         {
-            // Keep custom IAvatarVisualDescriptor pluggability intact while defaulting to the real character
-            // whenever the controller uses the default built-in placeholder descriptor.
-            return sceneWalkController.AvatarVisual is ProceduralCapsuleAvatarDescriptor;
+            if (sceneWalkController.AvatarVisual is not ProceduralCapsuleAvatarDescriptor)
+            {
+                return false;
+            }
+
+            var mode = activeSceneViewModel?.WalkAvatarMode ?? Scene3DWalkAvatarMode.Character;
+            if (mode == Scene3DWalkAvatarMode.Capsule)
+            {
+                return false;
+            }
+            if (mode == Scene3DWalkAvatarMode.CustomGlb
+                && string.IsNullOrWhiteSpace(activeSceneViewModel?.CustomWalkAvatarPath))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private void SyncWalkAvatarModeFromViewModel(AssetStudio.Avalonia.ViewModels.Scene3DPreviewViewModel vm)
+        {
+            var desiredMode = vm.WalkAvatarMode;
+            string? desiredPath = desiredMode == Scene3DWalkAvatarMode.CustomGlb ? vm.CustomWalkAvatarPath : null;
+
+            if (desiredMode == Scene3DWalkAvatarMode.Capsule)
+            {
+                if (sceneWalkCharacterAsset != null || sceneWalkCharacterLoadAttempted || sceneWalkCharacterVao != 0 || sceneWalkCharacterGlTextures != null)
+                {
+                    ReleaseSceneWalkCharacterCpuResources();
+                    pendingReleaseWalkCharacterGlOnly = true;
+                }
+                sceneWalkCharacterLoadedMode = Scene3DWalkAvatarMode.Capsule;
+                sceneWalkCharacterLoadedCustomPath = null;
+                return;
+            }
+
+            bool sourceChanged = sceneWalkCharacterLoadedMode != desiredMode
+                || !string.Equals(sceneWalkCharacterLoadedCustomPath, desiredPath, StringComparison.OrdinalIgnoreCase);
+            if (sourceChanged)
+            {
+                ReleaseSceneWalkCharacterCpuResources();
+                pendingReleaseWalkCharacterGlOnly = true;
+                sceneWalkCharacterLoadedMode = desiredMode;
+                sceneWalkCharacterLoadedCustomPath = desiredPath;
+            }
+            else if (desiredMode == Scene3DWalkAvatarMode.CustomGlb && sceneWalkCharacterAsset != null && !sceneWalkCharacterAsset.IsDisposed)
+            {
+                sceneWalkCharacterAsset.NormalizeToHeight(sceneWalkController.Config.SafeHeight());
+            }
         }
 
         private void EnsureWalkCharacterCpuLoadedIfNeeded()
@@ -191,15 +434,26 @@ void main()
             }
 
             sceneWalkCharacterLoadAttempted = true;
+            var vm = activeSceneViewModel;
+            var mode = vm?.WalkAvatarMode ?? Scene3DWalkAvatarMode.Character;
+            string? customPath = mode == Scene3DWalkAvatarMode.CustomGlb ? vm?.CustomWalkAvatarPath : null;
+            sceneWalkCharacterLoadedMode = mode;
+            sceneWalkCharacterLoadedCustomPath = customPath;
+
             try
             {
-                string? glbPath = Scene3DWalkCharacterAsset.TryResolveDefaultAssetPath();
+                string? glbPath = mode == Scene3DWalkAvatarMode.CustomGlb
+                    ? customPath
+                    : Scene3DWalkCharacterAsset.TryResolveDefaultAssetPath();
                 if (string.IsNullOrWhiteSpace(glbPath))
                 {
                     return;
                 }
 
-                var asset = Scene3DWalkCharacterAsset.LoadFromGlbFile(glbPath);
+                float? targetHeight = mode == Scene3DWalkAvatarMode.CustomGlb
+                    ? sceneWalkController.Config.SafeHeight()
+                    : null;
+                var asset = Scene3DWalkCharacterAsset.LoadFromGlbFile(glbPath, targetHeight);
                 var animator = new Scene3DWalkCharacterAnimator(asset);
                 sceneWalkCharacterAsset = asset;
                 sceneWalkCharacterAnimator = animator;
@@ -209,6 +463,11 @@ void main()
             {
                 AssetStudio.Logger.Warning($"Walk Mode character asset unavailable, falling back to procedural capsule: {ex.Message}");
                 ReleaseSceneWalkCharacterCpuResources();
+                sceneWalkCharacterLoadAttempted = true;
+                if (mode == Scene3DWalkAvatarMode.CustomGlb)
+                {
+                    vm?.ReportCustomWalkAvatarLoadFailed(ex.Message);
+                }
             }
         }
 
@@ -272,6 +531,33 @@ void main()
                 AssetStudio.Logger.Warning($"Walk Mode character shader compile failed, falling back to procedural capsule: {ex.Message}");
                 pgmSceneWalkCharacterID = 0;
             }
+
+            if (pgmSceneWalkCharacterOutlineID == 0 && !sceneWalkCharacterOutlineCompileAttempted)
+            {
+                sceneWalkCharacterOutlineCompileAttempted = true;
+                try
+                {
+                    string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
+                    string precision = isGles ? "precision highp float;" : "";
+                    pgmSceneWalkCharacterOutlineID = CreateShaderProgram(
+                        glslVersion,
+                        precision,
+                        vsSceneWalkCharacterOutlineSource,
+                        fsSceneWalkCharacterOutlineSource,
+                        nameof(pgmSceneWalkCharacterOutlineID));
+                    uniformWalkOutlineBones = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uBones");
+                    uniformWalkOutlineModel = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "modelMatrix");
+                    uniformWalkOutlineView = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "viewMatrix");
+                    uniformWalkOutlineProj = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "projMatrix");
+                    uniformWalkOutlineCamPos = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uCameraPos");
+                    uniformWalkOutlineWidth = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uOutlineWidth");
+                    uniformWalkOutlineColor = GL.GetUniformLocation(pgmSceneWalkCharacterOutlineID, "uOutlineColor");
+                }
+                catch
+                {
+                    pgmSceneWalkCharacterOutlineID = 0;
+                }
+            }
         }
 
         private bool EnsureSceneWalkCharacterGpuUploaded()
@@ -321,6 +607,8 @@ void main()
             GL.VertexAttribPointer(3, 4, VertexAttribPointerType.Float, false, strideBytes, 8 * sizeof(float));
             GL.EnableVertexAttribArray(4);
             GL.VertexAttribPointer(4, 4, VertexAttribPointerType.Float, false, strideBytes, 12 * sizeof(float));
+            GL.EnableVertexAttribArray(5);
+            GL.VertexAttribPointer(5, 3, VertexAttribPointerType.Float, false, strideBytes, 16 * sizeof(float));
 
             GL.BindBuffer(BufferTarget.ElementArrayBuffer, sceneWalkCharacterEbo);
             var indices = asset.Indices;
@@ -426,22 +714,70 @@ void main()
                 return false;
             }
 
-            var glModel = ToOpenTkMatrix(sceneWalkController.ComputeAvatarWorldMatrix());
+            var glModel = ToOpenTkMatrix(asset.LocalNormalizationMatrix * sceneWalkController.ComputeAvatarWorldMatrix());
+            var skinFloats = animator.GlSkinMatrixFloats;
+            int uploadJoints = Math.Min(animator.JointCount, Scene3DWalkCharacterAsset.MaxGpuUniformJoints);
+            var batches = asset.DrawBatches;
+
+            GL.Enable(EnableCap.DepthTest);
+            GL.DepthFunc(DepthFunction.Lequal);
+            GL.DepthMask(true);
+            GL.Disable(EnableCap.Blend);
+            GL.BindVertexArray(sceneWalkCharacterVao);
+
+            // Pass 1: seamless inverted-hull Toon outline extruded along welded smooth normals
+            if (pgmSceneWalkCharacterOutlineID != 0 && batches.Length > 0)
+            {
+                GL.UseProgram(pgmSceneWalkCharacterOutlineID);
+                if (uniformWalkOutlineModel >= 0) GL.UniformMatrix4(uniformWalkOutlineModel, false, ref glModel);
+                if (uniformWalkOutlineView >= 0) GL.UniformMatrix4(uniformWalkOutlineView, false, ref glView);
+                if (uniformWalkOutlineProj >= 0) GL.UniformMatrix4(uniformWalkOutlineProj, false, ref glProj);
+                if (uniformWalkOutlineCamPos >= 0) GL.Uniform3(uniformWalkOutlineCamPos, cameraPos.X, cameraPos.Y, cameraPos.Z);
+                if (uniformWalkOutlineWidth >= 0) GL.Uniform1(uniformWalkOutlineWidth, 0.0052f);
+                if (uniformWalkOutlineColor >= 0) GL.Uniform3(uniformWalkOutlineColor, 0.055f, 0.060f, 0.088f);
+                if (uniformWalkOutlineBones >= 0 && uploadJoints > 0 && skinFloats.Length >= uploadJoints * 16)
+                {
+                    unsafe
+                    {
+                        fixed (float* bonePtr = skinFloats)
+                        {
+                            GL.UniformMatrix4(uniformWalkOutlineBones, uploadJoints, false, bonePtr);
+                        }
+                    }
+                }
+
+                GL.Enable(EnableCap.CullFace);
+                GL.CullFace(CullFaceMode.Front);
+                GL.FrontFace(FrontFaceDirection.Ccw);
+                for (int b = 0; b < batches.Length; b++)
+                {
+                    ref readonly var batch = ref batches[b];
+                    if (batch.IndexCount <= 0) continue;
+                    GL.DrawElements(
+                        PrimitiveType.Triangles,
+                        batch.IndexCount,
+                        DrawElementsType.UnsignedInt,
+                        (IntPtr)(batch.IndexOffset * sizeof(uint)));
+                }
+                GL.CullFace(CullFaceMode.Back);
+                GL.Disable(EnableCap.CullFace);
+            }
+
+            // Pass 2: stylized Cel-Toon shaded character surface
             GL.UseProgram(pgmSceneWalkCharacterID);
             if (uniformWalkCharModel >= 0) GL.UniformMatrix4(uniformWalkCharModel, false, ref glModel);
             if (uniformWalkCharView >= 0) GL.UniformMatrix4(uniformWalkCharView, false, ref glView);
             if (uniformWalkCharProj >= 0) GL.UniformMatrix4(uniformWalkCharProj, false, ref glProj);
             if (uniformWalkCharCamPos >= 0) GL.Uniform3(uniformWalkCharCamPos, cameraPos.X, cameraPos.Y, cameraPos.Z);
 
-            // Upload active GPU skinning palette (65 mat4 uniforms = 4.1 KB, zero heap allocations)
-            var skinFloats = animator.GlSkinMatrixFloats;
-            if (uniformWalkCharBones >= 0 && animator.JointCount > 0 && skinFloats.Length >= animator.JointCount * 16)
+            // Upload active GPU skinning palette (zero heap allocations)
+            if (uniformWalkCharBones >= 0 && uploadJoints > 0 && skinFloats.Length >= uploadJoints * 16)
             {
                 unsafe
                 {
                     fixed (float* bonePtr = skinFloats)
                     {
-                        GL.UniformMatrix4(uniformWalkCharBones, animator.JointCount, false, bonePtr);
+                        GL.UniformMatrix4(uniformWalkCharBones, uploadJoints, false, bonePtr);
                     }
                 }
             }
@@ -456,13 +792,6 @@ void main()
             if (uniformWalkCharMrMap >= 0) GL.Uniform1(uniformWalkCharMrMap, 1);
             if (uniformWalkCharNormalMap >= 0) GL.Uniform1(uniformWalkCharNormalMap, 2);
 
-            GL.Enable(EnableCap.DepthTest);
-            GL.DepthFunc(DepthFunction.Lequal);
-            GL.DepthMask(true);
-            GL.Disable(EnableCap.Blend);
-            GL.BindVertexArray(sceneWalkCharacterVao);
-
-            var batches = asset.DrawBatches;
             var materials = asset.Materials;
             var textures = sceneWalkCharacterGlTextures;
             int lastMatIndex = -1;
@@ -619,6 +948,474 @@ void main()
             }
         }
 
+        private void EnsureSceneWalkDepthShadersReady()
+        {
+            string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
+            string precision = isGles ? "precision highp float;" : "";
+
+            if (pgmSceneWalkDepthOnlyID == 0 && !sceneWalkDepthOnlyCompileAttempted)
+            {
+                sceneWalkDepthOnlyCompileAttempted = true;
+                try
+                {
+                    pgmSceneWalkDepthOnlyID = CreateShaderProgram(
+                        glslVersion,
+                        precision,
+                        vsSceneWalkDepthOnlySource,
+                        fsSceneWalkDepthOnlySource,
+                        nameof(pgmSceneWalkDepthOnlyID));
+                    uniformWalkDepthView = GL.GetUniformLocation(pgmSceneWalkDepthOnlyID, "viewMatrix");
+                    uniformWalkDepthProj = GL.GetUniformLocation(pgmSceneWalkDepthOnlyID, "projMatrix");
+                }
+                catch
+                {
+                    pgmSceneWalkDepthOnlyID = 0;
+                }
+            }
+
+            if (pgmSceneWalkGlMeshDepthOnlyID == 0 && !sceneWalkGlMeshDepthOnlyCompileAttempted)
+            {
+                sceneWalkGlMeshDepthOnlyCompileAttempted = true;
+                try
+                {
+                    pgmSceneWalkGlMeshDepthOnlyID = CreateShaderProgram(
+                        glslVersion,
+                        precision,
+                        vsSceneWalkGlMeshDepthOnlySource,
+                        fsSceneWalkDepthOnlySource,
+                        nameof(pgmSceneWalkGlMeshDepthOnlyID));
+                    uniformWalkGlMeshDepthModel = GL.GetUniformLocation(pgmSceneWalkGlMeshDepthOnlyID, "modelMatrix");
+                    uniformWalkGlMeshDepthView = GL.GetUniformLocation(pgmSceneWalkGlMeshDepthOnlyID, "viewMatrix");
+                    uniformWalkGlMeshDepthProj = GL.GetUniformLocation(pgmSceneWalkGlMeshDepthOnlyID, "projMatrix");
+                }
+                catch
+                {
+                    pgmSceneWalkGlMeshDepthOnlyID = 0;
+                }
+            }
+
+            if (pgmSceneWalkDepthBlitID == 0 && !sceneWalkDepthBlitCompileAttempted)
+            {
+                sceneWalkDepthBlitCompileAttempted = true;
+                try
+                {
+                    string blitPrecision = isGles ? "precision highp float;\nprecision highp sampler2D;" : "";
+                    pgmSceneWalkDepthBlitID = CreateShaderProgram(
+                        glslVersion,
+                        blitPrecision,
+                        vsSceneWalkDepthBlitSource,
+                        fsSceneWalkDepthBlitSource,
+                        nameof(pgmSceneWalkDepthBlitID));
+                    uniformWalkDepthBlitTex = GL.GetUniformLocation(pgmSceneWalkDepthBlitID, "uDepth");
+                }
+                catch
+                {
+                    pgmSceneWalkDepthBlitID = 0;
+                }
+            }
+        }
+
+        private void EnsureSceneWalkShadowShaderReady()
+        {
+            if (pgmSceneWalkShadowID != 0 || sceneWalkShadowCompileAttempted)
+            {
+                return;
+            }
+
+            sceneWalkShadowCompileAttempted = true;
+            try
+            {
+                string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
+                string precision = isGles ? "precision mediump float;" : "";
+                pgmSceneWalkShadowID = CreateShaderProgram(
+                    glslVersion,
+                    precision,
+                    vsSceneWalkShadowSource,
+                    fsSceneWalkShadowSource,
+                    nameof(pgmSceneWalkShadowID));
+                uniformWalkShadowModel = GL.GetUniformLocation(pgmSceneWalkShadowID, "modelMatrix");
+                uniformWalkShadowView = GL.GetUniformLocation(pgmSceneWalkShadowID, "viewMatrix");
+                uniformWalkShadowProj = GL.GetUniformLocation(pgmSceneWalkShadowID, "projMatrix");
+                uniformWalkShadowOpacity = GL.GetUniformLocation(pgmSceneWalkShadowID, "uOpacity");
+                uniformWalkShadowLeftFoot = GL.GetUniformLocation(pgmSceneWalkShadowID, "uLeftFootXZ");
+                uniformWalkShadowRightFoot = GL.GetUniformLocation(pgmSceneWalkShadowID, "uRightFootXZ");
+                uniformWalkShadowFootStrengths = GL.GetUniformLocation(pgmSceneWalkShadowID, "uFootStrengths");
+            }
+            catch
+            {
+                pgmSceneWalkShadowID = 0;
+            }
+        }
+
+        private void RenderWalkDepthOcclusionPrePass(
+            Scene3DShaderFrame? sceneShaderFrame,
+            bool unifiedPresented,
+            ref Matrix4 glView,
+            ref Matrix4 glProj,
+            System.Numerics.Vector3 cameraPos)
+        {
+            if (!unifiedPresented)
+            {
+                return;
+            }
+
+            EnsureSceneWalkDepthShadersReady();
+
+            // Path A: pixel-exact depth blit when the shader frame carries float depth values
+            if (sceneShaderFrame != null
+                && sceneShaderFrame.Depth != null
+                && sceneShaderFrame.Width > 0
+                && sceneShaderFrame.Height > 0
+                && sceneShaderFrame.Depth.Length >= (long)sceneShaderFrame.Width * sceneShaderFrame.Height
+                && pgmSceneWalkDepthBlitID != 0)
+            {
+                if (TryRenderWalkShaderDepthTextureBlit(sceneShaderFrame))
+                {
+                    return;
+                }
+            }
+
+            // Path B: zero-CPU-readback depth-only pre-pass from cached proximity bubble / collider triangles
+            // plus any loaded GL scene meshes intersecting the camera-to-avatar volume
+            RenderWalkGeometryDepthOcclusionPass(ref glView, ref glProj, cameraPos);
+        }
+
+        private bool TryRenderWalkShaderDepthTextureBlit(Scene3DShaderFrame frame)
+        {
+            int w = frame.Width;
+            int h = frame.Height;
+            var depth = frame.Depth;
+            if (depth == null || w <= 0 || h <= 0 || depth.Length < (long)w * h)
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(sceneWalkUploadedDepthFrame, frame) || sceneWalkShaderDepthTexture == 0)
+            {
+                bool needsAlloc = sceneWalkShaderDepthTexture == 0
+                    || sceneWalkShaderDepthWidth != w
+                    || sceneWalkShaderDepthHeight != h;
+
+                GL.ActiveTexture(TextureUnit.Texture0);
+                if (sceneWalkShaderDepthTexture == 0)
+                {
+                    sceneWalkShaderDepthTexture = GL.GenTexture();
+                    GL.BindTexture(TextureTarget.Texture2D, sceneWalkShaderDepthTexture);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureBaseLevel, 0);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMaxLevel, 0);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Nearest);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Nearest);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapS, (int)TextureWrapMode.ClampToEdge);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureWrapT, (int)TextureWrapMode.ClampToEdge);
+                }
+                else
+                {
+                    GL.BindTexture(TextureTarget.Texture2D, sceneWalkShaderDepthTexture);
+                }
+
+                GL.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
+                try
+                {
+                    if (needsAlloc)
+                    {
+                        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.R32f, w, h, 0, PixelFormat.Red, PixelType.Float, depth);
+                        sceneWalkShaderDepthWidth = w;
+                        sceneWalkShaderDepthHeight = h;
+                    }
+                    else
+                    {
+                        GL.TexSubImage2D(TextureTarget.Texture2D, 0, 0, 0, w, h, PixelFormat.Red, PixelType.Float, depth);
+                    }
+                }
+                finally
+                {
+                    GL.PixelStore(PixelStoreParameter.UnpackAlignment, 4);
+                }
+
+                sceneWalkUploadedDepthFrame = frame;
+            }
+
+            if (sceneWalkDepthBlitVao == 0)
+            {
+                sceneWalkDepthBlitVao = GL.GenVertexArray();
+            }
+
+            GL.ColorMask(false, false, false, false);
+            GL.Enable(EnableCap.DepthTest);
+            GL.DepthFunc(DepthFunction.Always);
+            GL.DepthMask(true);
+            GL.Disable(EnableCap.Blend);
+            GL.Disable(EnableCap.CullFace);
+
+            GL.UseProgram(pgmSceneWalkDepthBlitID);
+            GL.ActiveTexture(TextureUnit.Texture0);
+            GL.BindTexture(TextureTarget.Texture2D, sceneWalkShaderDepthTexture);
+            if (uniformWalkDepthBlitTex >= 0) GL.Uniform1(uniformWalkDepthBlitTex, 0);
+            GL.BindVertexArray(sceneWalkDepthBlitVao);
+            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+            GL.BindVertexArray(0);
+            GL.BindTexture(TextureTarget.Texture2D, 0);
+
+            GL.DepthFunc(DepthFunction.Lequal);
+            GL.ColorMask(true, true, true, true);
+            return true;
+        }
+
+        private void RenderWalkGeometryDepthOcclusionPass(
+            ref Matrix4 glView,
+            ref Matrix4 glProj,
+            System.Numerics.Vector3 cameraPos)
+        {
+            var index = sceneColliderIndex;
+            var filter = GetActiveWalkColliderFilter();
+            int filterHash = HashCode.Combine(
+                filter.LayerMask,
+                filter.IncludeInactive,
+                filter.IncludeVisualFallback,
+                filter.OnlyVisualFallback,
+                filter.RejectAllLayers);
+
+            bool hasColliderDepth = false;
+            if (index != null && !index.IsDisposed && index.HasAnyColliders && pgmSceneWalkDepthOnlyID != 0)
+            {
+                bool bubbleActive = index.HasVisualMeshProximityBubble;
+                var avatarFeet = sceneWalkController.FeetPosition;
+                bool needsRebuild = sceneWalkDepthVao == 0
+                    || !ReferenceEquals(sceneWalkDepthUploadedIndex, index)
+                    || sceneWalkDepthUploadedBubbleVersion != index.VisualMeshBubbleVersion
+                    || sceneWalkDepthUploadedFilterHash != filterHash
+                    || (!bubbleActive && System.Numerics.Vector3.DistanceSquared(avatarFeet, sceneWalkDepthUploadedCenter) > 16f * 16f);
+
+                if (needsRebuild)
+                {
+                    using var triBuf = new Scene3DDepthOcclusionTriangleBuffer();
+                    index.ExportDepthOcclusionTriangles(
+                        triBuf,
+                        filter,
+                        regionCenter: bubbleActive ? null : avatarFeet,
+                        regionRadius: bubbleActive ? 0f : Scene3DColliderIndex.DefaultVisualMeshBubbleRadius);
+
+                    if (sceneWalkDepthVao == 0)
+                    {
+                        sceneWalkDepthVao = GL.GenVertexArray();
+                        sceneWalkDepthVbo = GL.GenBuffer();
+                        GL.BindVertexArray(sceneWalkDepthVao);
+                        GL.BindBuffer(BufferTarget.ArrayBuffer, sceneWalkDepthVbo);
+                        GL.EnableVertexAttribArray(0);
+                        GL.VertexAttribPointer(0, 3, VertexAttribPointerType.Float, false, 3 * sizeof(float), 0);
+                    }
+                    else
+                    {
+                        GL.BindVertexArray(sceneWalkDepthVao);
+                        GL.BindBuffer(BufferTarget.ArrayBuffer, sceneWalkDepthVbo);
+                    }
+
+                    var verts = triBuf.WorldTrianglePositions;
+                    if (verts.Length >= 9)
+                    {
+                        unsafe
+                        {
+                            fixed (float* ptr = verts)
+                            {
+                                GL.BufferData(
+                                    BufferTarget.ArrayBuffer,
+                                    (IntPtr)(verts.Length * sizeof(float)),
+                                    (IntPtr)ptr,
+                                    BufferUsageHint.StaticDraw);
+                            }
+                        }
+                        sceneWalkDepthVertexCount = triBuf.VertexCount;
+                    }
+                    else
+                    {
+                        GL.BufferData(BufferTarget.ArrayBuffer, IntPtr.Zero, IntPtr.Zero, BufferUsageHint.StaticDraw);
+                        sceneWalkDepthVertexCount = 0;
+                    }
+
+                    GL.BindVertexArray(0);
+                    sceneWalkDepthUploadedIndex = index;
+                    sceneWalkDepthUploadedBubbleVersion = index.VisualMeshBubbleVersion;
+                    sceneWalkDepthUploadedFilterHash = filterHash;
+                    sceneWalkDepthUploadedCenter = avatarFeet;
+                }
+
+                hasColliderDepth = sceneWalkDepthVao != 0 && sceneWalkDepthVertexCount >= 3;
+            }
+
+            bool drawLoadedGlMeshes = (index == null || !index.HasVisualMeshProximityBubble)
+                && sceneUniqueGpuMeshes != null
+                && activeSceneSnapshot != null
+                && pgmSceneWalkGlMeshDepthOnlyID != 0;
+
+            if (!hasColliderDepth && !drawLoadedGlMeshes)
+            {
+                return;
+            }
+
+            GL.ColorMask(false, false, false, false);
+            GL.Enable(EnableCap.DepthTest);
+            GL.DepthFunc(DepthFunction.Less);
+            GL.DepthMask(true);
+            GL.Disable(EnableCap.Blend);
+            GL.Disable(EnableCap.CullFace);
+
+            if (hasColliderDepth)
+            {
+                GL.UseProgram(pgmSceneWalkDepthOnlyID);
+                if (uniformWalkDepthView >= 0) GL.UniformMatrix4(uniformWalkDepthView, false, ref glView);
+                if (uniformWalkDepthProj >= 0) GL.UniformMatrix4(uniformWalkDepthProj, false, ref glProj);
+                GL.BindVertexArray(sceneWalkDepthVao);
+                GL.DrawArrays(PrimitiveType.Triangles, 0, sceneWalkDepthVertexCount);
+            }
+
+            if (drawLoadedGlMeshes)
+            {
+                var snapshot = activeSceneSnapshot!;
+                var gpuMeshes = sceneUniqueGpuMeshes!;
+                var items = snapshot.Items;
+                var feet = sceneWalkController.FeetPosition;
+                var head = feet + new System.Numerics.Vector3(0f, sceneWalkController.Config.SafeHeight(), 0f);
+                var pad = new System.Numerics.Vector3(2.0f, 2.0f, 2.0f);
+                var segMin = System.Numerics.Vector3.Min(cameraPos, System.Numerics.Vector3.Min(feet, head)) - pad;
+                var segMax = System.Numerics.Vector3.Max(cameraPos, System.Numerics.Vector3.Max(feet, head)) + pad;
+                bool includeInactive = activeSceneViewModel?.ShowInactiveObjects == true;
+                uint layerMask = activeSceneViewModel?.VisibleLayerMask ?? uint.MaxValue;
+                bool rejectAll = activeSceneViewModel?.HasAllLayersHidden == true;
+
+                if (!rejectAll)
+                {
+                    GL.UseProgram(pgmSceneWalkGlMeshDepthOnlyID);
+                    if (uniformWalkGlMeshDepthView >= 0) GL.UniformMatrix4(uniformWalkGlMeshDepthView, false, ref glView);
+                    if (uniformWalkGlMeshDepthProj >= 0) GL.UniformMatrix4(uniformWalkGlMeshDepthProj, false, ref glProj);
+
+                    for (int i = 0; i < items.Count; i++)
+                    {
+                        var item = items[i];
+                        if (item == null || item.IsCollider || item.IsShadowsOnly || item.AlphaMode == 2)
+                            continue;
+                        if (!includeInactive && !item.IsActive)
+                            continue;
+                        if ((layerMask & (1u << (item.Layer & 31))) == 0)
+                            continue;
+                        if (item.WorldMax.X < segMin.X || item.WorldMin.X > segMax.X
+                            || item.WorldMax.Y < segMin.Y || item.WorldMin.Y > segMax.Y
+                            || item.WorldMax.Z < segMin.Z || item.WorldMin.Z > segMax.Z)
+                            continue;
+                        if ((uint)item.MeshIndex >= (uint)gpuMeshes.Length)
+                            continue;
+                        var gm = gpuMeshes[item.MeshIndex];
+                        if (gm == null || gm.Vao == 0 || gm.IndexCount <= 0)
+                            continue;
+
+                        var glModel = ToOpenTkMatrix(item.WorldMatrix);
+                        if (uniformWalkGlMeshDepthModel >= 0) GL.UniformMatrix4(uniformWalkGlMeshDepthModel, false, ref glModel);
+                        GL.BindVertexArray(gm.Vao);
+                        GL.DrawElements(PrimitiveType.Triangles, gm.IndexCount, DrawElementsType.UnsignedInt, IntPtr.Zero);
+                    }
+                }
+            }
+
+            GL.BindVertexArray(0);
+            GL.DepthFunc(DepthFunction.Lequal);
+            GL.ColorMask(true, true, true, true);
+        }
+
+        private void RenderScene3DWalkContactShadow(
+            ref Matrix4 glView,
+            ref Matrix4 glProj)
+        {
+            EnsureSceneWalkShadowShaderReady();
+            if (pgmSceneWalkShadowID == 0)
+            {
+                return;
+            }
+
+            ResolveWalkCharacterLighting(out var lightDir, out _, out _, out _);
+
+            WalkFootIkTelemetry ikTelemetry = default;
+            System.Numerics.Vector3? leftFootWorld = null;
+            System.Numerics.Vector3? rightFootWorld = null;
+            bool includeFootContacts = false;
+
+            if (HasActiveAnimatedWalkCharacter && sceneWalkController.IsGrounded && sceneWalkCharacterAnimator != null)
+            {
+                ikTelemetry = sceneWalkCharacterAnimator.LastIkTelemetry;
+                var avatarWorld = sceneWalkController.ComputeAvatarWorldMatrix();
+                sceneWalkCharacterAnimator.GetSolvedFootWorldPositions(in avatarWorld, out leftFootWorld, out rightFootWorld);
+                includeFootContacts = leftFootWorld.HasValue || rightFootWorld.HasValue;
+            }
+
+            var shadow = sceneWalkController.ComputeContactShadow(
+                lightDir,
+                in ikTelemetry,
+                leftFootWorld,
+                rightFootWorld,
+                includeFootContacts);
+            if (!shadow.IsVisible)
+            {
+                return;
+            }
+
+            if (sceneWalkShadowVao == 0)
+            {
+                ReadOnlySpan<float> quadVerts =
+                [
+                    -1f, -1f,
+                     1f, -1f,
+                     1f,  1f,
+                    -1f, -1f,
+                     1f,  1f,
+                    -1f,  1f
+                ];
+                sceneWalkShadowVao = GL.GenVertexArray();
+                sceneWalkShadowVbo = GL.GenBuffer();
+                GL.BindVertexArray(sceneWalkShadowVao);
+                GL.BindBuffer(BufferTarget.ArrayBuffer, sceneWalkShadowVbo);
+                unsafe
+                {
+                    fixed (float* ptr = quadVerts)
+                    {
+                        GL.BufferData(
+                            BufferTarget.ArrayBuffer,
+                            (IntPtr)(quadVerts.Length * sizeof(float)),
+                            (IntPtr)ptr,
+                            BufferUsageHint.StaticDraw);
+                    }
+                }
+                GL.EnableVertexAttribArray(0);
+                GL.VertexAttribPointer(0, 2, VertexAttribPointerType.Float, false, 2 * sizeof(float), 0);
+            }
+            else
+            {
+                GL.BindVertexArray(sceneWalkShadowVao);
+            }
+
+            var glModel = ToOpenTkMatrix(shadow.WorldMatrix);
+            GL.UseProgram(pgmSceneWalkShadowID);
+            if (uniformWalkShadowModel >= 0) GL.UniformMatrix4(uniformWalkShadowModel, false, ref glModel);
+            if (uniformWalkShadowView >= 0) GL.UniformMatrix4(uniformWalkShadowView, false, ref glView);
+            if (uniformWalkShadowProj >= 0) GL.UniformMatrix4(uniformWalkShadowProj, false, ref glProj);
+            if (uniformWalkShadowOpacity >= 0) GL.Uniform1(uniformWalkShadowOpacity, shadow.Opacity);
+            if (uniformWalkShadowLeftFoot >= 0) GL.Uniform2(uniformWalkShadowLeftFoot, shadow.LeftFootLocalXZ.X, shadow.LeftFootLocalXZ.Y);
+            if (uniformWalkShadowRightFoot >= 0) GL.Uniform2(uniformWalkShadowRightFoot, shadow.RightFootLocalXZ.X, shadow.RightFootLocalXZ.Y);
+            if (uniformWalkShadowFootStrengths >= 0) GL.Uniform2(uniformWalkShadowFootStrengths, shadow.LeftFootContactStrength, shadow.RightFootContactStrength);
+
+            GL.Enable(EnableCap.DepthTest);
+            GL.DepthFunc(DepthFunction.Lequal);
+            GL.DepthMask(false);
+            GL.Enable(EnableCap.PolygonOffsetFill);
+            GL.PolygonOffset(-2.0f, -2.0f);
+            GL.Enable(EnableCap.Blend);
+            GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+            GL.Disable(EnableCap.CullFace);
+
+            GL.DrawArrays(PrimitiveType.Triangles, 0, 6);
+
+            GL.Disable(EnableCap.PolygonOffsetFill);
+            GL.DepthMask(true);
+            GL.BindVertexArray(0);
+        }
+
         private void DeleteSceneWalkCharacterGlTextures()
         {
             var textures = sceneWalkCharacterGlTextures;
@@ -649,7 +1446,7 @@ void main()
             sceneWalkCharacterUploadedToGpu = false;
         }
 
-        private void ReleaseSceneWalkCharacterGlResources()
+        private void ReleaseSceneWalkCharacterGlOnly()
         {
             DeleteSceneWalkCharacterGlTextures();
             if (sceneWalkCharacterVao != 0)
@@ -667,7 +1464,73 @@ void main()
                 GL.DeleteBuffer(sceneWalkCharacterEbo);
                 sceneWalkCharacterEbo = 0;
             }
+            sceneWalkCharacterUploadedToGpu = false;
+        }
+
+        private void ReleaseSceneWalkDepthAndShadowGlBuffers()
+        {
+            if (sceneWalkDepthVao != 0)
+            {
+                GL.DeleteVertexArray(sceneWalkDepthVao);
+                sceneWalkDepthVao = 0;
+            }
+            if (sceneWalkDepthVbo != 0)
+            {
+                GL.DeleteBuffer(sceneWalkDepthVbo);
+                sceneWalkDepthVbo = 0;
+            }
+            sceneWalkDepthVertexCount = 0;
+            sceneWalkDepthUploadedIndex = null;
+            sceneWalkDepthUploadedBubbleVersion = -1;
+            sceneWalkDepthUploadedFilterHash = 0;
+
+            if (sceneWalkDepthBlitVao != 0)
+            {
+                GL.DeleteVertexArray(sceneWalkDepthBlitVao);
+                sceneWalkDepthBlitVao = 0;
+            }
+            if (sceneWalkShaderDepthTexture != 0)
+            {
+                GL.DeleteTexture(sceneWalkShaderDepthTexture);
+                sceneWalkShaderDepthTexture = 0;
+            }
+            sceneWalkShaderDepthWidth = 0;
+            sceneWalkShaderDepthHeight = 0;
+            sceneWalkUploadedDepthFrame = null;
+
+            if (sceneWalkShadowVao != 0)
+            {
+                GL.DeleteVertexArray(sceneWalkShadowVao);
+                sceneWalkShadowVao = 0;
+            }
+            if (sceneWalkShadowVbo != 0)
+            {
+                GL.DeleteBuffer(sceneWalkShadowVbo);
+                sceneWalkShadowVbo = 0;
+            }
+        }
+
+        private void ReleaseSceneWalkCharacterGlResources()
+        {
+            ReleaseSceneWalkCharacterGlOnly();
+            ReleaseSceneWalkDepthAndShadowGlBuffers();
             ReleaseSceneWalkCharacterCpuResources();
+        }
+
+        private void CleanupSceneWalkCharacterAndDepthPrograms()
+        {
+            DeleteProgramIfCreated(ref pgmSceneWalkCharacterID);
+            sceneWalkCharacterCompileAttempted = false;
+            DeleteProgramIfCreated(ref pgmSceneWalkCharacterOutlineID);
+            sceneWalkCharacterOutlineCompileAttempted = false;
+            DeleteProgramIfCreated(ref pgmSceneWalkDepthOnlyID);
+            sceneWalkDepthOnlyCompileAttempted = false;
+            DeleteProgramIfCreated(ref pgmSceneWalkGlMeshDepthOnlyID);
+            sceneWalkGlMeshDepthOnlyCompileAttempted = false;
+            DeleteProgramIfCreated(ref pgmSceneWalkDepthBlitID);
+            sceneWalkDepthBlitCompileAttempted = false;
+            DeleteProgramIfCreated(ref pgmSceneWalkShadowID);
+            sceneWalkShadowCompileAttempted = false;
         }
     }
 }

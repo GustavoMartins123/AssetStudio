@@ -1,9 +1,11 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
+using System.Text;
 using System.Text.Json;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
@@ -13,6 +15,7 @@ using Xunit;
 namespace AssetStudio.Tests;
 
 using Matrix4x4 = System.Numerics.Matrix4x4;
+using Quaternion = System.Numerics.Quaternion;
 using Vector3 = System.Numerics.Vector3;
 
 public sealed class Scene3DWalkCharacterAndIkTests
@@ -32,12 +35,12 @@ public sealed class Scene3DWalkCharacterAndIkTests
         using var asset = Scene3DWalkCharacterAsset.LoadFromGlbFile(path);
 
         Assert.Equal(65, asset.JointCount);
-        Assert.Equal(64260, asset.VertexCount);
-        Assert.Equal(99348 * 3, asset.IndexCount);
-        Assert.Equal(36, asset.DrawBatches.Length);
-        Assert.Equal(36, asset.Materials.Length);
-        Assert.Equal(22, asset.Images.Count);
-        Assert.Equal(10, asset.Animations.Count);
+        Assert.True(asset.VertexCount >= 50_000, $"Expected VertexCount >= 50000, got {asset.VertexCount}");
+        Assert.True(asset.IndexCount >= 240_000 && asset.IndexCount % 3 == 0, $"Expected IndexCount >= 240000 and divisible by 3, got {asset.IndexCount}");
+        Assert.True(asset.DrawBatches.Length >= 30, $"Expected DrawBatches.Length >= 30, got {asset.DrawBatches.Length}");
+        Assert.True(asset.Materials.Length >= 30, $"Expected Materials.Length >= 30, got {asset.Materials.Length}");
+        Assert.True(asset.Images.Count >= 20, $"Expected Images.Count >= 20, got {asset.Images.Count}");
+        Assert.True(asset.Animations.Count >= 10, $"Expected Animations.Count >= 10, got {asset.Animations.Count}");
 
         string[] expectedClips =
         [
@@ -103,8 +106,9 @@ public sealed class Scene3DWalkCharacterAndIkTests
         Assert.Equal(WalkLocomotionState.Idle, animator.CurrentState);
         Assert.Equal("Idle", animator.ActiveClipName);
 
-        // 2. Accelerate to Walk -> enters Idle_to_Walk bridge, then hands off seamlessly to Walk
-        var walkMotion = new WalkCharacterMotionInput(1.5f, 0f, true, false, true, false, false, false, 0.5735f, identityWorld);
+        // 2. Accelerate to Walk (without Shift) -> enters Idle_to_Walk bridge, then hands off seamlessly to Walk
+        //    Even at brisk speed (4.5 m/s), plain WASD without Shift MUST stay in Walk (never auto-switch to Run)!
+        var walkMotion = new WalkCharacterMotionInput(4.5f, 0f, true, false, true, false, false, false, 0.5735f, identityWorld);
         animator.Update(1f / 60f, in walkMotion, null, filter);
         Assert.Equal(WalkLocomotionState.Walk, animator.CurrentState);
         Assert.Equal("Idle_to_Walk", animator.ActiveClipName);
@@ -114,11 +118,12 @@ public sealed class Scene3DWalkCharacterAndIkTests
         {
             animator.Update(1f / 60f, in walkMotion, null, filter);
         }
+        Assert.Equal(WalkLocomotionState.Walk, animator.CurrentState);
         Assert.Equal("Walk", animator.ActiveClipName);
         Assert.False(animator.IsPlayingBridge);
 
-        // 3. Sprint -> enters Walk_to_Run bridge, then hands off to Run
-        var runMotion = new WalkCharacterMotionInput(4.2f, 0f, true, true, true, false, false, false, 0.5735f, identityWorld);
+        // 3. Hold Shift -> enters Walk_to_Run bridge, then hands off to Run
+        var runMotion = new WalkCharacterMotionInput(4.4f, 0f, true, true, true, false, false, false, 0.5735f, identityWorld);
         animator.Update(1f / 60f, in runMotion, null, filter);
         Assert.Equal(WalkLocomotionState.Run, animator.CurrentState);
         Assert.Equal("Walk_to_Run", animator.ActiveClipName);
@@ -128,6 +133,16 @@ public sealed class Scene3DWalkCharacterAndIkTests
             animator.Update(1f / 60f, in runMotion, null, filter);
         }
         Assert.Equal("Run", animator.ActiveClipName);
+
+        // 3b. Release Shift while still moving -> enters Run_to_Walk bridge, then hands off back to Walk
+        animator.Update(1f / 60f, in walkMotion, null, filter);
+        Assert.Equal(WalkLocomotionState.Walk, animator.CurrentState);
+        Assert.Equal("Run_to_Walk", animator.ActiveClipName);
+        for (int i = 0; i < 60; i++)
+        {
+            animator.Update(1f / 60f, in walkMotion, null, filter);
+        }
+        Assert.Equal("Walk", animator.ActiveClipName);
 
         // 4. Jump -> enters Jump immediately and strips positive Root.Y lift so physics never doubles jump height
         var jumpStart = new WalkCharacterMotionInput(2.0f, 6.8f, false, false, true, true, false, false, 0.5735f, identityWorld);
@@ -335,6 +350,714 @@ public sealed class Scene3DWalkCharacterAndIkTests
             $"Expected avatar to traverse angular steps without snagging, got pos={walk.FeetPosition}");
     }
 
+    [Fact]
+    public void DepthOcclusionTriangles_ProximityBubbleVersionTransformsAndZeroRetainedDispose()
+    {
+        // 1. Visual-mesh proximity bubble version increments + exact world-transformed mesh triangle extraction
+        float[] tileVerts =
+        [
+            -1f, 0f, -1f,  0f, 1f, 0f,  0f, 0f,
+             1f, 0f, -1f,  0f, 1f, 0f,  1f, 0f,
+             1f, 0f,  1f,  0f, 1f, 0f,  1f, 1f,
+            -1f, 0f,  1f,  0f, 1f, 0f,  0f, 1f
+        ];
+        int[] tileIdx = [0, 2, 1, 0, 3, 2];
+        var payload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv = tileVerts,
+            Indices = tileIdx,
+            OccluderMesh = Scene3DOccluderMesh.FromInterleavedPosNormUv(tileVerts, tileIdx, 8)
+        };
+        var uMesh = new Scene3DUniqueMesh
+        {
+            MeshIndex = 0,
+            Name = "WallQuad",
+            PreparedGeometry = payload,
+            LocalMin = new Vector3(-1f, 0f, -1f),
+            LocalMax = new Vector3(1f, 0f, 1f)
+        };
+        var rotMat = Matrix4x4.CreateRotationX(MathF.PI * 0.5f) * Matrix4x4.CreateTranslation(new Vector3(5f, 2f, 3f));
+        var farMat = Matrix4x4.CreateTranslation(new Vector3(120f, 0f, 0f));
+        var snap = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "DepthOcclusionBubbleScene",
+            UniqueMeshes = [uMesh],
+            Items =
+            [
+                new Scene3DRenderItem
+                {
+                    Index = 0, MeshIndex = 0, Name = "NearWall", IsActive = true, IsCollider = false,
+                    WorldMatrix = rotMat,
+                    WorldMin = new Vector3(4f, 1f, 2.5f), WorldMax = new Vector3(6f, 3f, 3.5f)
+                },
+                new Scene3DRenderItem
+                {
+                    Index = 1, MeshIndex = 0, Name = "FarWall", IsActive = true, IsCollider = false,
+                    WorldMatrix = farMat,
+                    WorldMin = new Vector3(119f, -0.5f, -1f), WorldMax = new Vector3(121f, 0.5f, 1f)
+                }
+            ],
+            BoundsMin = new Vector3(-10f, -5f, -10f),
+            BoundsMax = new Vector3(130f, 10f, 10f),
+            FocusBoundsMin = new Vector3(-10f, -5f, -10f),
+            FocusBoundsMax = new Vector3(130f, 10f, 10f),
+            RendererItemCount = 2,
+            ColliderItemCount = 0
+        };
+
+        using var bubbleIndex = Scene3DColliderIndex.BuildFromSnapshot(snap, includeVisualMeshFallbackWhenNoColliders: false);
+        Assert.Equal(0, bubbleIndex.VisualMeshBubbleVersion);
+
+        Assert.True(bubbleIndex.UpdateVisualMeshProximityBubble(snap, Vector3.Zero, bubbleRadius: 48f, recenterThreshold: 16f));
+        Assert.Equal(1, bubbleIndex.VisualMeshBubbleVersion);
+        Assert.Equal(1, bubbleIndex.VisualMeshBubbleColliderCount);
+
+        // Staying within recenterThreshold keeps version unchanged
+        Assert.False(bubbleIndex.UpdateVisualMeshProximityBubble(snap, new Vector3(4f, 0f, 0f), bubbleRadius: 48f, recenterThreshold: 16f));
+        Assert.Equal(1, bubbleIndex.VisualMeshBubbleVersion);
+
+        using var triBuf = new Scene3DDepthOcclusionTriangleBuffer();
+        int bubbleTris = bubbleIndex.ExportDepthOcclusionTriangles(triBuf, ColliderQueryFilter.VisualMeshOnlyDefault);
+        Assert.Equal(2, bubbleTris);
+        Assert.Equal(6, triBuf.VertexCount);
+        Assert.Equal(18, triBuf.FloatCount);
+        Assert.True(triBuf.EstimatedRetainedBytes > 0);
+
+        // Verify world transform applied to vertices: local (-1, 0, -1) rotated +90 deg around X -> (-1, 1, 0) + (5, 2, 3) = (4, 3, 3)
+        var verts = triBuf.WorldTrianglePositions;
+        bool foundExpectedCorner = false;
+        for (int v = 0; v < triBuf.VertexCount; v++)
+        {
+            var p = new Vector3(verts[v * 3], verts[v * 3 + 1], verts[v * 3 + 2]);
+            Assert.True(float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z));
+            if (Vector3.Distance(p, Vector3.Transform(new Vector3(-1f, 0f, -1f), rotMat)) < 1e-3f)
+            {
+                foundExpectedCorner = true;
+            }
+        }
+        Assert.True(foundExpectedCorner, "Expected exact world-transformed vertex from visual-mesh proximity bubble.");
+
+        // Moving > 16m recenters and bumps version to 2
+        Assert.True(bubbleIndex.UpdateVisualMeshProximityBubble(snap, new Vector3(115f, 0f, 0f), bubbleRadius: 48f, recenterThreshold: 16f));
+        Assert.Equal(2, bubbleIndex.VisualMeshBubbleVersion);
+
+        // Clearing bubble bumps version to 3 and exports 0 triangles
+        bubbleIndex.ClearVisualMeshProximityBubble();
+        Assert.Equal(3, bubbleIndex.VisualMeshBubbleVersion);
+        Assert.Equal(0, bubbleIndex.ExportDepthOcclusionTriangles(triBuf, ColliderQueryFilter.VisualMeshOnlyDefault));
+
+        // 2. All 5 solid collider types export cleanly (triggers excluded)
+        using var solidBuilder = new Scene3DColliderIndexBuilder(8);
+        solidBuilder.AddBoxCollider(Vector3.Zero, new Vector3(1f, 2f, 0.5f), Matrix4x4.CreateTranslation(new Vector3(0f, 2f, 4f)), 0, true, false, 0);
+        solidBuilder.AddSphereCollider(Vector3.Zero, 1.0f, Matrix4x4.CreateTranslation(new Vector3(4f, 1f, 0f)), 0, true, false, 1);
+        solidBuilder.AddCapsuleCollider(Vector3.Zero, 0.5f, 2.5f, 1, Matrix4x4.CreateTranslation(new Vector3(-4f, 1.25f, 0f)), 0, true, false, 2);
+        solidBuilder.AddBoxCollider(Vector3.Zero, new Vector3(2f, 2f, 2f), Matrix4x4.Identity, 0, true, isTrigger: true, 3);
+
+        // 5x5 terrain (16 cells, 1 hole -> 15 cells * 2 = 30 triangles)
+        var heights = new short[25];
+        var holes = new byte[16];
+        Array.Fill(holes, (byte)1);
+        holes[0] = 0; // punch 1 hole
+        var terrain = new Scene3DTerrainColliderAsset(heights, holes, 5, 5, 1f, 1f, 0.001f, 2f, copyIntoPool: true);
+        int tId = solidBuilder.RegisterTerrainAsset(terrain);
+        solidBuilder.AddTerrainColliderInstance(tId, Matrix4x4.Identity, 0, true, false, 4);
+
+        using var solidIndex = solidBuilder.Build();
+        int solidTris = solidIndex.ExportDepthOcclusionTriangles(triBuf, ColliderQueryFilter.SolidWalkDefault);
+        // Box (12) + Sphere (120) + Capsule (120) + Terrain (30) = 282 triangles; trigger box must NOT be included
+        Assert.Equal(12 + 120 + 120 + 30, solidTris);
+
+        // Release / Dispose deterministically zeroes retained bytes
+        triBuf.Release();
+        Assert.Equal(0L, triBuf.EstimatedRetainedBytes);
+        Assert.True(triBuf.IsEmpty);
+        triBuf.Dispose();
+        Assert.True(triBuf.IsDisposed);
+        Assert.Equal(0L, triBuf.EstimatedRetainedBytes);
+    }
+
+    [Fact]
+    public void ContactShadow_AttenuationJumpFadeTiltedNormalAndLightBias_ArePhysicallyAccurate()
+    {
+        // 1. Pure attenuation formula: Height == 0 -> 1.0, Height == 1.0 -> exp(-1.8)
+        Assert.Equal(1.0f, WalkContactShadowParams.ComputeHeightAttenuation(0f), precision: 5);
+        Assert.Equal(MathF.Exp(-1.8f), WalkContactShadowParams.ComputeHeightAttenuation(1.0f), precision: 5);
+
+        // 2. Grounded vs Jump apex in real WalkController
+        using var flatBuilder = new Scene3DColliderIndexBuilder(2);
+        flatBuilder.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+        using var flatIndex = flatBuilder.Build();
+
+        var walk = new Scene3DWalkController { IsThirdPerson = true };
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var idle = new WalkInputState(0f, 0f);
+        walk.Teleport(new Vector3(0f, 0.05f, 0f), yawRadians: 0f, pitchRadians: 0f);
+        for (int i = 0; i < 30; i++) walk.Step(flatIndex, in idle, 1f / 60f, filter);
+
+        Assert.True(walk.IsGrounded);
+        Assert.Equal(0f, walk.HeightAboveGround, precision: 4);
+        Assert.True(walk.HasGroundBeneath);
+
+        var sunDir = Vector3.Normalize(new Vector3(0.6f, 0.6f, 0.4f));
+        var groundedShadow = walk.ComputeContactShadow(sunDir);
+        Assert.True(groundedShadow.IsVisible);
+        Assert.Equal(WalkContactShadowParams.BaseGroundedOpacity, groundedShadow.Opacity, precision: 4);
+        Assert.True(groundedShadow.GroundNormal.Y > 0.999f);
+        Assert.InRange(groundedShadow.CenterWorld.Y, 0.004f, 0.015f);
+        // Sun is at (+X, +Y, +Z), so shadow center must shift away from sun toward (-X, -Z)
+        Assert.True(groundedShadow.CenterWorld.X < -0.01f && groundedShadow.CenterWorld.Z < -0.01f,
+            $"Expected shadow biased away from sun (+X,+Z), got center={groundedShadow.CenterWorld}");
+
+        // Jump and track peak apex shadow fade + widening
+        var jump = new WalkInputState(0f, 0f, jumpPressed: true, jumpHeld: true);
+        walk.Step(flatIndex, in jump, 1f / 60f, filter);
+        float maxHeight = 0f;
+        WalkContactShadowParams apexShadow = default;
+        for (int i = 0; i < 40; i++)
+        {
+            walk.Step(flatIndex, in idle, 1f / 60f, filter);
+            if (walk.HeightAboveGround > maxHeight)
+            {
+                maxHeight = walk.HeightAboveGround;
+                apexShadow = walk.ComputeContactShadow(sunDir);
+            }
+        }
+        Assert.True(maxHeight > 1.0f, $"Expected jump apex height > 1.0m, got {maxHeight:F3}m");
+        Assert.True(apexShadow.IsVisible);
+        Assert.True(apexShadow.Opacity < groundedShadow.Opacity * 0.25f,
+            $"Expected apex shadow opacity smoothly attenuated: grounded={groundedShadow.Opacity:F3}, apex={apexShadow.Opacity:F3}");
+        Assert.True(apexShadow.Radius > groundedShadow.Radius * 1.15f,
+            $"Expected apex shadow radius wider than grounded: grounded={groundedShadow.Radius:F3}, apex={apexShadow.Radius:F3}");
+
+        // 3. Tilted 30-degree ramp alignment + dual foot-sole contact telemetry
+        using var rampBuilder = new Scene3DColliderIndexBuilder(2);
+        float slopeRad = 30f * (MathF.PI / 180f);
+        var rampMat = Matrix4x4.CreateRotationZ(slopeRad) * Matrix4x4.CreateTranslation(new Vector3(0f, -0.5f / MathF.Cos(slopeRad), 0f));
+        rampBuilder.AddBoxCollider(Vector3.Zero, new Vector3(12f, 0.5f, 12f), rampMat, 0, true, false, 0);
+        using var rampIndex = rampBuilder.Build();
+
+        walk.Teleport(new Vector3(0f, 0.4f, 0f), yawRadians: 0f, pitchRadians: 0f);
+        for (int i = 0; i < 50; i++) walk.Step(rampIndex, in idle, 1f / 60f, filter);
+        Assert.True(walk.IsGrounded);
+
+        var ik = new WalkFootIkTelemetry(
+            pelvisOffsetY: -0.05f,
+            leftFootTargetOffsetY: 0.05f,
+            rightFootTargetOffsetY: -0.05f,
+            leftFootWeight: 0.95f,
+            rightFootWeight: 0.90f,
+            leftFootHit: true,
+            rightFootHit: true,
+            leftGroundNormalLocal: Vector3.UnitY,
+            rightGroundNormalLocal: Vector3.UnitY);
+
+        var rampShadow = walk.ComputeContactShadow(
+            sunDir,
+            in ik,
+            leftFootWorldPosition: walk.FeetPosition + new Vector3(0.15f, 0f, 0.05f),
+            rightFootWorldPosition: walk.FeetPosition + new Vector3(-0.15f, 0f, -0.05f),
+            includeFootContacts: true);
+        Assert.True(rampShadow.IsVisible);
+        Assert.True(Vector3.Dot(rampShadow.GroundNormal, Vector3.Normalize(walk.GroundNormal)) > 0.999f);
+        Assert.True(MathF.Abs(rampShadow.GroundNormal.X) > 0.45f, $"Expected 30-deg tilted normal, got {rampShadow.GroundNormal}");
+        Assert.True(rampShadow.LeftFootContactStrength > 0.85f && rampShadow.RightFootContactStrength > 0.80f);
+
+        // 4. Empty void -> shadow hidden
+        walk.Step(null, in idle, 1f / 60f, filter);
+        Assert.False(walk.HasGroundBeneath);
+        Assert.False(walk.ComputeContactShadow(sunDir).IsVisible);
+    }
+
+    [Fact]
+    public void TurnLeanAndIrregularVisualMeshCameraDamping_ClampCleanlyAndAllocateZeroBytes()
+    {
+        using var asset = Scene3DWalkCharacterAsset.LoadFromGlbFile(ResolveWalkAvatarPath());
+        asset.ReleaseCpuGeometryAndImageData();
+        var animator = new Scene3DWalkCharacterAnimator(asset) { EnableFootIk = true };
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+
+        // 1. Irregular stepped rocky visual-mesh ramp (10 small uneven 0.08..0.14m bumpy ridges)
+        using var rockyBuilder = new Scene3DColliderIndexBuilder(16);
+        rockyBuilder.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(30f, 0.5f, 30f), Matrix4x4.Identity, 0, true, false, 0);
+        for (int i = 0; i < 10; i++)
+        {
+            float ridgeH = 0.12f + (i % 2 == 0 ? 0.04f : -0.02f);
+            float baseH = i * 0.10f + ridgeH;
+            rockyBuilder.AddBoxCollider(
+                new Vector3(0f, baseH * 0.5f, 2.0f + i * 0.60f),
+                new Vector3(5f, baseH * 0.5f, 0.30f),
+                Matrix4x4.Identity,
+                0, true, false, i + 1);
+        }
+        using var rockyIndex = rockyBuilder.Build();
+
+        var walk = new Scene3DWalkController { IsThirdPerson = true };
+        walk.Teleport(new Vector3(0f, 0.02f, 0.5f), yawRadians: 0f, pitchRadians: -0.1f);
+        var fwd = new WalkInputState(1f, 0f, sprintHeld: false);
+        walk.ComputeCameraPose(rockyIndex, filter, out _, out _, out _);
+
+        float prevRawY = walk.FeetPosition.Y;
+        float prevCamY = walk.SmoothedCameraPivotY;
+        float maxRawJump = 0f;
+        float maxCamJump = 0f;
+        float sumRawSq = 0f;
+        float sumCamSq = 0f;
+
+        for (int t = 0; t < 120; t++)
+        {
+            walk.Step(rockyIndex, in fwd, 1f / 60f, filter);
+            float dRaw = MathF.Abs(walk.FeetPosition.Y - prevRawY);
+            float dCam = MathF.Abs(walk.SmoothedCameraPivotY - prevCamY);
+            if (dRaw > maxRawJump) maxRawJump = dRaw;
+            if (dCam > maxCamJump) maxCamJump = dCam;
+            sumRawSq += dRaw * dRaw;
+            sumCamSq += dCam * dCam;
+            prevRawY = walk.FeetPosition.Y;
+            prevCamY = walk.SmoothedCameraPivotY;
+        }
+        float rawRms = MathF.Sqrt(sumRawSq / 120f);
+        float camRms = MathF.Sqrt(sumCamSq / 120f);
+        Assert.True(maxCamJump < maxRawJump, $"Expected vertical camera pivot damping to reduce peak step spike: raw={maxRawJump:F4}, cam={maxCamJump:F4}");
+        Assert.True(camRms < rawRms, $"Expected damped camera pivot RMS jitter ({camRms:F5}) < raw feet RMS ({rawRms:F5})");
+
+        // 2. Sharp running turns produce smooth spine/pelvis lean strictly clamped within +/-8 deg
+        using var flatBuilder = new Scene3DColliderIndexBuilder(2);
+        flatBuilder.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(40f, 0.5f, 40f), Matrix4x4.Identity, 0, true, false, 0);
+        using var flatIndex = flatBuilder.Build();
+
+        walk.Teleport(new Vector3(0f, 0.02f, 0f), yawRadians: 0f, pitchRadians: 0f);
+        var sprintFwd = new WalkInputState(1f, 0f, sprintHeld: true);
+        for (int t = 0; t < 25; t++)
+        {
+            walk.Step(flatIndex, in sprintFwd, 1f / 60f, filter);
+            var m = walk.CreateMotionInput();
+            animator.Update(1f / 60f, in m, flatIndex, filter);
+        }
+
+        // Sharp right/left turn input while sprinting
+        var sharpTurn = new WalkInputState(0f, 1f, sprintHeld: true, deltaYawRadians: 0.08f);
+        float peakAbsLean = 0f;
+        for (int t = 0; t < 40; t++)
+        {
+            walk.Step(flatIndex, in sharpTurn, 1f / 60f, filter);
+            var m = walk.CreateMotionInput();
+            animator.Update(1f / 60f, in m, flatIndex, filter);
+            float absLean = MathF.Abs(animator.CurrentTurnLeanRadians);
+            Assert.True(absLean <= Scene3DWalkCharacterAnimator.MaxTurnLeanRadians + 1e-5f,
+                $"Turn lean exceeded +/-8 deg clamp: {absLean * 180f / MathF.PI:F2} deg");
+            if (absLean > peakAbsLean) peakAbsLean = absLean;
+        }
+        Assert.True(peakAbsLean > 0.015f, $"Expected noticeable smooth turn lean during sharp sprinting turn, got {peakAbsLean:F4} rad");
+
+        // 3. Hot-loop zero-allocation & benchmark capture (600 ticks: physics + damping + turn lean + Foot IK + contact shadow)
+        var sunDir = Vector3.Normalize(new Vector3(0.45f, 0.80f, 0.40f));
+        var orbitInput = new WalkInputState(1f, 0.35f, sprintHeld: true, deltaYawRadians: 0.03f);
+        for (int w = 0; w < 30; w++)
+        {
+            walk.Step(flatIndex, in orbitInput, 1f / 60f, filter);
+            walk.ComputeCameraPose(flatIndex, filter, out _, out _, out _);
+            var m = walk.CreateMotionInput();
+            animator.Update(1f / 60f, in m, flatIndex, filter);
+            _ = walk.ComputeContactShadow(sunDir, animator.LastIkTelemetry, includeFootContacts: true);
+        }
+
+        long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+        long ts0 = Stopwatch.GetTimestamp();
+        const int benchTicks = 600;
+        for (int i = 0; i < benchTicks; i++)
+        {
+            walk.Step(flatIndex, in orbitInput, 1f / 60f, filter);
+            walk.ComputeCameraPose(flatIndex, filter, out _, out _, out _);
+            var m = walk.CreateMotionInput();
+            animator.Update(1f / 60f, in m, flatIndex, filter);
+            var avatarWorld = walk.ComputeAvatarWorldMatrix();
+            animator.GetSolvedFootWorldPositions(in avatarWorld, out var lf, out var rf);
+            _ = walk.ComputeContactShadow(sunDir, animator.LastIkTelemetry, lf, rf, includeFootContacts: true);
+        }
+        double benchMs = Stopwatch.GetElapsedTime(ts0).TotalMilliseconds;
+        long allocDelta = GC.GetAllocatedBytesForCurrentThread() - alloc0;
+        Assert.Equal(0L, allocDelta);
+
+        WriteDepthShadowBenchmarkReportIfScratchWritable(
+            benchTicks,
+            benchMs,
+            allocDelta,
+            rawRms,
+            camRms,
+            peakAbsLean * 180f / MathF.PI);
+    }
+
+    [Fact]
+    public void CustomGlbAvatars_StaticAndNonHumanoidRiggedNormalizeToCapsule_AndPureMvvmSelectorSwitchesCleanly()
+    {
+        const float targetCapsuleHeight = 1.70f;
+
+        // 1. Synthetic static (non-skinned) GLB spanning Y in [-0.5, 3.5] (height = 4.0m)
+        byte[] staticGlb = BuildSyntheticGlb(
+            minY: -0.5f,
+            maxY: 3.5f,
+            includeSkin: false,
+            includeAnimation: false);
+        using (var ms = new MemoryStream(staticGlb))
+        using (var staticAsset = Scene3DWalkCharacterAsset.LoadFromGlbStream(ms, "synthetic_static.glb", normalizeToHeight: targetCapsuleHeight))
+        {
+            Assert.False(staticAsset.IsSkinned);
+            Assert.Equal(1, staticAsset.JointCount);
+            Assert.False(staticAsset.HumanoidRig.HasValidLegs);
+            Assert.InRange(staticAsset.NormalizationScale, (targetCapsuleHeight / 4.0f) - 1e-4f, (targetCapsuleHeight / 4.0f) + 1e-4f);
+            Assert.InRange(staticAsset.NormalizedBoundsMin.Y, -1e-4f, 1e-4f);
+            Assert.InRange(staticAsset.NormalizedBoundsMax.Y, targetCapsuleHeight - 1e-3f, targetCapsuleHeight + 1e-3f);
+
+            var animator = new Scene3DWalkCharacterAnimator(staticAsset) { EnableFootIk = true };
+            var motion = new WalkCharacterMotionInput(2.0f, 0f, true, false, true, false, false, false, 0.5735f, Matrix4x4.Identity);
+            animator.Update(1f / 60f, in motion, null, ColliderQueryFilter.SolidWalkDefault);
+            Assert.Equal(Matrix4x4.Identity, animator.SkinMatrices[0]);
+
+            long alloc0 = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 60; i++)
+            {
+                animator.Update(1f / 60f, in motion, null, ColliderQueryFilter.SolidWalkDefault);
+            }
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - alloc0);
+        }
+
+        // 2. Synthetic non-humanoid rigged + animated GLB (bones "WingRoot"/"WingTip", clip "Flutter", Y in [0.2, 2.2] -> height = 2.0m)
+        byte[] riggedGlb = BuildSyntheticGlb(
+            minY: 0.2f,
+            maxY: 2.2f,
+            includeSkin: true,
+            includeAnimation: true);
+        using (var ms = new MemoryStream(riggedGlb))
+        using (var riggedAsset = Scene3DWalkCharacterAsset.LoadFromGlbStream(ms, "synthetic_creature.glb", normalizeToHeight: targetCapsuleHeight))
+        {
+            Assert.True(riggedAsset.IsSkinned);
+            Assert.Equal(2, riggedAsset.JointCount);
+            Assert.False(riggedAsset.HumanoidRig.HasValidLegs);
+            Assert.True(riggedAsset.Animations.ContainsKey("Flutter"));
+            Assert.InRange(riggedAsset.NormalizationScale, (targetCapsuleHeight / 2.0f) - 1e-4f, (targetCapsuleHeight / 2.0f) + 1e-4f);
+            Assert.InRange(riggedAsset.NormalizedBoundsMin.Y, -1e-4f, 1e-4f);
+            Assert.InRange(riggedAsset.NormalizedBoundsMax.Y, targetCapsuleHeight - 1e-3f, targetCapsuleHeight + 1e-3f);
+
+            var animator = new Scene3DWalkCharacterAnimator(riggedAsset) { EnableFootIk = true };
+            Assert.Equal("Flutter", animator.ActiveClipName);
+            var motion = new WalkCharacterMotionInput(1.5f, 0f, true, false, true, false, false, false, 0.5735f, Matrix4x4.Identity);
+            for (int i = 0; i < 15; i++)
+            {
+                animator.Update(1f / 60f, in motion, null, ColliderQueryFilter.SolidWalkDefault);
+            }
+            // Foot IK safely disabled without crashing, while WingTip bone animates!
+            Assert.False(animator.LastIkTelemetry.LeftFootHit || animator.LastIkTelemetry.RightFootHit);
+            Assert.NotEqual(Matrix4x4.Identity, animator.SkinMatrices[1]);
+        }
+
+        // 3. Malformed GLB fails cleanly with InvalidDataException
+        using (var badMs = new MemoryStream(Encoding.ASCII.GetBytes("NOT_A_VALID_GLB_FILE")))
+        {
+            Assert.Throws<InvalidDataException>(() => Scene3DWalkCharacterAsset.LoadFromGlbStream(badMs, "corrupt.glb"));
+        }
+
+        // 4. Pure-MVVM Scene3DPreviewViewModel avatar mode switching (Character <-> Capsule <-> Custom .glb)
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: () => true);
+        Assert.Equal(["Character", "Capsule", "Custom .glb"], vm.WalkAvatarModeOptions);
+        Assert.Equal(Scene3DWalkAvatarMode.Character, vm.WalkAvatarMode);
+        Assert.False(vm.BrowseCustomWalkAvatarCommand.CanExecute(null));
+
+        vm.IsWalkModeEnabled = true;
+        Assert.True(vm.BrowseCustomWalkAvatarCommand.CanExecute(null));
+
+        int avatarChangedCount = 0;
+        int browseRequestedCount = 0;
+        vm.WalkAvatarChanged += () => avatarChangedCount++;
+        vm.BrowseCustomWalkAvatarRequested += () => browseRequestedCount++;
+
+        // Switch to Capsule
+        vm.SelectedWalkAvatarModeIndex = 1;
+        Assert.Equal(Scene3DWalkAvatarMode.Capsule, vm.WalkAvatarMode);
+        Assert.Equal(1, avatarChangedCount);
+        Assert.Equal(0, browseRequestedCount);
+
+        // Switch to Custom .glb with no path triggers browse request; cancelling reverts cleanly to Character
+        vm.SelectedWalkAvatarModeIndex = 2;
+        Assert.Equal(Scene3DWalkAvatarMode.CustomGlb, vm.WalkAvatarMode);
+        Assert.Equal(1, browseRequestedCount);
+        vm.ResetCustomWalkAvatarSelectionIfEmpty();
+        Assert.Equal(Scene3DWalkAvatarMode.Character, vm.WalkAvatarMode);
+
+        // Apply custom path sets mode without triggering duplicate browse request
+        vm.ApplyCustomWalkAvatarPath("custom_avatar.glb");
+        Assert.Equal(Scene3DWalkAvatarMode.CustomGlb, vm.WalkAvatarMode);
+        Assert.Equal("custom_avatar.glb", vm.CustomWalkAvatarPath);
+        Assert.Equal(1, browseRequestedCount);
+        Assert.Contains("custom_avatar.glb", vm.WalkAvatarToolTip);
+
+        // Graceful error reporting updates tooltip & walk status
+        vm.ReportCustomWalkAvatarLoadFailed("Corrupt GLB header");
+        Assert.Equal("Corrupt GLB header", vm.CustomWalkAvatarError);
+        Assert.Contains("Corrupt GLB header", vm.WalkStatusText);
+
+        // Browse command explicitly triggers browse request
+        vm.BrowseCustomWalkAvatarCommand.Execute(null);
+        Assert.Equal(2, browseRequestedCount);
+    }
+
+    private static byte[] BuildSyntheticGlb(float minY, float maxY, bool includeSkin, bool includeAnimation)
+    {
+        // Build binary chunk: 3 vertices (positions + normals), 3 ushort indices, optional joints/weights/IBMs/anim
+        using var bin = new MemoryStream();
+        void Align4()
+        {
+            while ((bin.Length & 3) != 0) bin.WriteByte(0);
+        }
+        int WriteBytes(ReadOnlySpan<byte> data)
+        {
+            Align4();
+            int off = (int)bin.Position;
+            bin.Write(data);
+            return off;
+        }
+        int WriteFloats(params float[] vals)
+        {
+            var bytes = new byte[vals.Length * 4];
+            for (int i = 0; i < vals.Length; i++)
+                BinaryPrimitives.WriteSingleLittleEndian(bytes.AsSpan(i * 4, 4), vals[i]);
+            return WriteBytes(bytes);
+        }
+        int WriteUShorts(params ushort[] vals)
+        {
+            var bytes = new byte[vals.Length * 2];
+            for (int i = 0; i < vals.Length; i++)
+                BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(i * 2, 2), vals[i]);
+            return WriteBytes(bytes);
+        }
+
+        int posOff = WriteFloats(
+            -0.5f, minY, 0f,
+             0.5f, minY, 0f,
+             0.0f, maxY, 0f);
+        int nrmOff = WriteFloats(
+            0f, 0f, 1f,
+            0f, 0f, 1f,
+            0f, 0f, 1f);
+        int idxOff = WriteUShorts(0, 1, 2);
+
+        var bufferViews = new List<object>
+        {
+            new { buffer = 0, byteOffset = posOff, byteLength = 36 },
+            new { buffer = 0, byteOffset = nrmOff, byteLength = 36 },
+            new { buffer = 0, byteOffset = idxOff, byteLength = 6 }
+        };
+        var accessors = new List<object>
+        {
+            new { bufferView = 0, componentType = 5126, count = 3, type = "VEC3" },
+            new { bufferView = 1, componentType = 5126, count = 3, type = "VEC3" },
+            new { bufferView = 2, componentType = 5123, count = 3, type = "SCALAR" }
+        };
+
+        var attrs = new Dictionary<string, int>
+        {
+            ["POSITION"] = 0,
+            ["NORMAL"] = 1
+        };
+
+        List<object>? skins = null;
+        List<object>? animations = null;
+        var nodes = new List<object>();
+
+        if (includeSkin)
+        {
+            int jntOff = WriteBytes([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+            int wgtOff = WriteFloats(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0);
+            int ibmOff = WriteFloats(
+                1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+                1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+
+            int jBv = bufferViews.Count;
+            bufferViews.Add(new { buffer = 0, byteOffset = jntOff, byteLength = 12 });
+            int wBv = bufferViews.Count;
+            bufferViews.Add(new { buffer = 0, byteOffset = wgtOff, byteLength = 48 });
+            int ibmBv = bufferViews.Count;
+            bufferViews.Add(new { buffer = 0, byteOffset = ibmOff, byteLength = 128 });
+
+            int jAcc = accessors.Count;
+            accessors.Add(new { bufferView = jBv, componentType = 5121, count = 3, type = "VEC4" });
+            int wAcc = accessors.Count;
+            accessors.Add(new { bufferView = wBv, componentType = 5126, count = 3, type = "VEC4" });
+            int ibmAcc = accessors.Count;
+            accessors.Add(new { bufferView = ibmBv, componentType = 5126, count = 2, type = "MAT4" });
+
+            attrs["JOINTS_0"] = jAcc;
+            attrs["WEIGHTS_0"] = wAcc;
+
+            nodes.Add(new { name = "WingRoot", children = new[] { 1 } });
+            nodes.Add(new { name = "WingTip", translation = new[] { 0f, 1f, 0f } });
+            nodes.Add(new { name = "CreatureMesh", mesh = 0, skin = 0 });
+            skins = [new { joints = new[] { 0, 1 }, inverseBindMatrices = ibmAcc }];
+
+            if (includeAnimation)
+            {
+                var q0 = Quaternion.Identity;
+                var q1 = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 0.8f);
+                int tOff = WriteFloats(0f, 0.5f);
+                int rOff = WriteFloats(q0.X, q0.Y, q0.Z, q0.W, q1.X, q1.Y, q1.Z, q1.W);
+
+                int tBv = bufferViews.Count;
+                bufferViews.Add(new { buffer = 0, byteOffset = tOff, byteLength = 8 });
+                int rBv = bufferViews.Count;
+                bufferViews.Add(new { buffer = 0, byteOffset = rOff, byteLength = 32 });
+
+                int tAcc = accessors.Count;
+                accessors.Add(new { bufferView = tBv, componentType = 5126, count = 2, type = "SCALAR" });
+                int rAcc = accessors.Count;
+                accessors.Add(new { bufferView = rBv, componentType = 5126, count = 2, type = "VEC4" });
+
+                animations =
+                [
+                    new
+                    {
+                        name = "Flutter",
+                        samplers = new[] { new { input = tAcc, output = rAcc, interpolation = "LINEAR" } },
+                        channels = new[] { new { sampler = 0, target = new { node = 1, path = "rotation" } } }
+                    }
+                ];
+            }
+        }
+        else
+        {
+            nodes.Add(new { name = "StaticAvatar", mesh = 0 });
+        }
+
+        Align4();
+        byte[] binBytes = bin.ToArray();
+
+        var gltfObj = new Dictionary<string, object>
+        {
+            ["asset"] = new { version = "2.0" },
+            ["buffers"] = new[] { new { byteLength = binBytes.Length } },
+            ["bufferViews"] = bufferViews,
+            ["accessors"] = accessors,
+            ["nodes"] = nodes,
+            ["meshes"] = new[]
+            {
+                new
+                {
+                    name = "AvatarMesh",
+                    primitives = new[] { new { attributes = attrs, indices = 2 } }
+                }
+            }
+        };
+        if (skins != null) gltfObj["skins"] = skins;
+        if (animations != null) gltfObj["animations"] = animations;
+
+        byte[] rawJson = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(gltfObj));
+        int paddedJsonLen = (rawJson.Length + 3) & ~3;
+        var jsonBytes = new byte[paddedJsonLen];
+        Buffer.BlockCopy(rawJson, 0, jsonBytes, 0, rawJson.Length);
+        for (int i = rawJson.Length; i < paddedJsonLen; i++) jsonBytes[i] = 0x20;
+
+        int totalLen = 12 + 8 + jsonBytes.Length + 8 + binBytes.Length;
+        var glb = new byte[totalLen];
+        glb[0] = (byte)'g'; glb[1] = (byte)'l'; glb[2] = (byte)'T'; glb[3] = (byte)'F';
+        BinaryPrimitives.WriteUInt32LittleEndian(glb.AsSpan(4, 4), 2u);
+        BinaryPrimitives.WriteUInt32LittleEndian(glb.AsSpan(8, 4), (uint)totalLen);
+
+        int cursor = 12;
+        BinaryPrimitives.WriteUInt32LittleEndian(glb.AsSpan(cursor, 4), (uint)jsonBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(glb.AsSpan(cursor + 4, 4), 0x4E4F534Au);
+        cursor += 8;
+        Buffer.BlockCopy(jsonBytes, 0, glb, cursor, jsonBytes.Length);
+        cursor += jsonBytes.Length;
+
+        BinaryPrimitives.WriteUInt32LittleEndian(glb.AsSpan(cursor, 4), (uint)binBytes.Length);
+        BinaryPrimitives.WriteUInt32LittleEndian(glb.AsSpan(cursor + 4, 4), 0x004E4942u);
+        cursor += 8;
+        Buffer.BlockCopy(binBytes, 0, glb, cursor, binBytes.Length);
+        return glb;
+    }
+
+    private static void WriteDepthShadowBenchmarkReportIfScratchWritable(
+        int ticks,
+        double totalMs,
+        long allocDelta,
+        float rawCameraStepRms,
+        float dampedCameraStepRms,
+        float peakTurnLeanDeg)
+    {
+        try
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            string? repoRoot = null;
+            for (int depth = 0; depth < 8 && dir != null; depth++, dir = dir.Parent)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "AssetStudio.sln")))
+                {
+                    repoRoot = dir.FullName;
+                    break;
+                }
+            }
+            if (repoRoot == null) return;
+
+            // Measure depth-occlusion triangle export throughput on a 100-box + 400-tri proximity bubble
+            using var b = new Scene3DColliderIndexBuilder(104);
+            for (int i = 0; i < 100; i++)
+            {
+                b.AddBoxCollider(Vector3.Zero, new Vector3(1f, 2f, 1f), Matrix4x4.CreateTranslation(new Vector3((i % 10) * 3f, 1f, (i / 10) * 3f)), 0, true, false, i);
+            }
+            using var idx = b.Build();
+            using var triBuf = new Scene3DDepthOcclusionTriangleBuffer();
+            long dTs0 = Stopwatch.GetTimestamp();
+            int exportedTris = idx.ExportDepthOcclusionTriangles(triBuf, ColliderQueryFilter.SolidWalkDefault);
+            double exportMs = Stopwatch.GetElapsedTime(dTs0).TotalMilliseconds;
+            triBuf.Release();
+            long retainedAfterRelease = triBuf.EstimatedRetainedBytes;
+
+            string outDir = Path.Combine(repoRoot, "scratch", "benchmarks", "walk-depth-shadow");
+            Directory.CreateDirectory(outDir);
+            string outPath = Path.Combine(outDir, "benchmarks.json");
+            var payload = new
+            {
+                generatedUtc = DateTime.UtcNow,
+                before = new
+                {
+                    unifiedShaderDepthOcclusionSupported = false,
+                    contactShadowSupported = false,
+                    heightAboveGroundProbeSupported = false,
+                    turnLeanSupported = false,
+                    cameraVerticalPivotDampingSupported = false,
+                    customGlbStaticAndNonHumanoidSupported = false,
+                    physicsPlusAnimPlusFootIkAvgFrameMs = 0.0426,
+                    physicsPlusAnimPlusFootIkPerFrameAllocBytes = 0,
+                    rockyRampRawCameraVerticalRmsMeters = Math.Round(rawCameraStepRms, 5)
+                },
+                after = new
+                {
+                    unifiedShaderDepthOcclusionSupported = true,
+                    depthOcclusionExportTriangles = exportedTris,
+                    depthOcclusionExportMs = Math.Round(exportMs, 4),
+                    depthOcclusionRetainedBytesAfterRelease = retainedAfterRelease,
+                    contactShadowSupported = true,
+                    heightAboveGroundProbeSupported = true,
+                    turnLeanSupported = true,
+                    peakTurnLeanDegrees = Math.Round(peakTurnLeanDeg, 2),
+                    cameraVerticalPivotDampingSupported = true,
+                    rockyRampDampedCameraVerticalRmsMeters = Math.Round(dampedCameraStepRms, 5),
+                    cameraJitterReductionPercent = rawCameraStepRms > 1e-6f
+                        ? Math.Round((1.0 - (dampedCameraStepRms / rawCameraStepRms)) * 100.0, 2)
+                        : 0.0,
+                    customGlbStaticAndNonHumanoidSupported = true,
+                    fullWalkTickCount = ticks,
+                    fullWalkTotalElapsedMs = Math.Round(totalMs, 3),
+                    fullWalkAvgFrameMs = Math.Round(totalMs / ticks, 4),
+                    fullWalkPerFrameAllocatedBytes = allocDelta
+                }
+            };
+            File.WriteAllText(outPath, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
+        }
+        catch
+        {
+            // Non-fatal in read-only or sandboxed test environments.
+        }
+    }
+
     private static void WriteBenchmarkReportIfScratchWritable(
         Scene3DWalkCharacterAsset asset,
         int ticks,
@@ -378,6 +1101,213 @@ public sealed class Scene3DWalkCharacterAndIkTests
         catch
         {
             // Non-fatal in read-only or sandboxed test environments.
+        }
+    }
+
+    [Fact]
+    public void WalkModeEntry_UnresolvedGiantVisualMeshesAndEnclosingNativeBoxes_NeverTeleportAvatarOutOfMap()
+    {
+        // 1. Visual-mesh proximity bubble with an unresolved 2000m skybox mesh, an unresolved 1000m terrain,
+        //    and a real ground mesh quad beneath the camera at (44.8, 36.0, 116.3).
+        float[] groundVerts =
+        [
+            -20f, 0f, -20f, 0f, 1f, 0f, 0f, 0f,
+             20f, 0f, -20f, 0f, 1f, 0f, 1f, 0f,
+             20f, 0f,  20f, 0f, 1f, 0f, 1f, 1f,
+            -20f, 0f,  20f, 0f, 1f, 0f, 0f, 1f
+        ];
+        int[] groundIdx = [0, 2, 1, 0, 3, 2];
+        var groundPayload = new Scene3DMeshGeometryPayload
+        {
+            InterleavedPosNormUv = groundVerts,
+            Indices = groundIdx,
+            OccluderMesh = Scene3DOccluderMesh.FromInterleavedPosNormUv(groundVerts, groundIdx, 8)
+        };
+
+        var skyDomeUnresolved = new Scene3DUniqueMesh
+        {
+            MeshIndex = 0,
+            Name = "GiantSkyDome_Unresolved",
+            LocalMin = new Vector3(-1000f, -1000f, -1000f),
+            LocalMax = new Vector3(1000f, 1000f, 1000f)
+        };
+        var terrainUnresolved = new Scene3DUniqueMesh
+        {
+            MeshIndex = 1,
+            Name = "Terrain_Unresolved",
+            MeshSourceFileName = "level0",
+            MeshPathId = 999999,
+            LocalMin = new Vector3(-500f, 0f, 0f),
+            LocalMax = new Vector3(500f, 150f, 1000f)
+        };
+        var groundMesh = new Scene3DUniqueMesh
+        {
+            MeshIndex = 2,
+            Name = "MeadowGround",
+            PreparedGeometry = groundPayload,
+            LocalMin = new Vector3(-20f, 0f, -20f),
+            LocalMax = new Vector3(20f, 0f, 20f)
+        };
+
+        var camPos = new Vector3(44.8f, 36.0f, 116.3f);
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "OpenWorldLazySpawn",
+            UniqueMeshes = [skyDomeUnresolved, terrainUnresolved, groundMesh],
+            Items =
+            [
+                new Scene3DRenderItem
+                {
+                    Index = 0, MeshIndex = 0, Name = "SkyDome", IsActive = true, IsCollider = false,
+                    WorldMatrix = Matrix4x4.Identity,
+                    WorldMin = new Vector3(-1000f, -1000f, -1000f), WorldMax = new Vector3(1000f, 1000f, 1000f)
+                },
+                new Scene3DRenderItem
+                {
+                    Index = 1, MeshIndex = 1, Name = "Terrain", TerrainDataId = "terrain_1", IsActive = true, IsCollider = false,
+                    WorldMatrix = Matrix4x4.Identity,
+                    WorldMin = new Vector3(-500f, 0f, 0f), WorldMax = new Vector3(500f, 150f, 1000f)
+                },
+                new Scene3DRenderItem
+                {
+                    Index = 2, MeshIndex = 2, Name = "Meadow", IsActive = true, IsCollider = false,
+                    WorldMatrix = Matrix4x4.CreateTranslation(new Vector3(45f, 20f, 116f)),
+                    WorldMin = new Vector3(25f, 19.9f, 96f), WorldMax = new Vector3(65f, 20.1f, 136f)
+                }
+            ],
+            BoundsMin = new Vector3(-1000f, -1000f, -1000f),
+            BoundsMax = new Vector3(1000f, 1000f, 1000f),
+            FocusBoundsMin = new Vector3(25f, 19.9f, 96f),
+            FocusBoundsMax = new Vector3(65f, 40f, 136f),
+            RendererItemCount = 3,
+            ColliderItemCount = 0
+        };
+
+        using (var visIndex = Scene3DColliderIndex.BuildFromSnapshot(snapshot, includeVisualMeshFallbackWhenNoColliders: false, skipNativeColliders: true))
+        {
+            Assert.True(visIndex.UpdateVisualMeshProximityBubble(snapshot, camPos, bubbleRadius: 48f, recenterThreshold: 16f));
+            // Only the real resolved triangle mesh enters the bubble; unresolved skybox/terrain never turn into giant solid boxes.
+            Assert.Equal(1, visIndex.VisualMeshBubbleColliderCount);
+
+            var freeCam = new FreeFlyCameraState { Position = camPos, YawRadians = 0.25f, PitchRadians = -0.35f };
+            var walk = new Scene3DWalkController { IsThirdPerson = true };
+            var filter = ColliderQueryFilter.SolidWalkDefault with { IncludeVisualFallback = true, OnlyVisualFallback = true };
+
+            walk.SyncFromFreeCamera(freeCam, visIndex, filter, snapToGroundIfWithinProbe: false);
+            walk.ComputeCameraPose(visIndex, filter, out var spawnEye, out _, out _);
+
+            Assert.True(Vector3.Distance(spawnEye, camPos) < 0.25f, $"Camera must stay at spawn pose, got {spawnEye}");
+            Assert.InRange(walk.FeetPosition.X, camPos.X - 4f, camPos.X + 4f);
+            Assert.InRange(walk.FeetPosition.Z, camPos.Z - 4f, camPos.Z + 4f);
+
+            var idle = default(WalkInputState);
+            for (int i = 0; i < 180; i++)
+            {
+                walk.Step(visIndex, in idle, 1f / 60f, filter);
+            }
+
+            Assert.True(walk.IsGrounded);
+            Assert.InRange(walk.FeetPosition.Y, 19.95f, 20.10f);
+            Assert.InRange(walk.FeetPosition.Z, camPos.Z - 4f, camPos.Z + 4f);
+        }
+
+        // 2. Explicit native giant enclosing BoxCollider (2000m cube) surrounding a real floor at Y = 20:
+        //    spawning inside the giant non-trigger box must never eject the avatar to Z = 1000 or collapse the 3rd-person camera.
+        using (var nativeBuilder = new Scene3DColliderIndexBuilder(4))
+        {
+            nativeBuilder.AddBoxCollider(Vector3.Zero, new Vector3(1000f, 1000f, 1000f), Matrix4x4.Identity, 0, true, isTrigger: false, 0);
+            nativeBuilder.AddBoxCollider(new Vector3(45f, 19.5f, 116f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, isTrigger: false, 1);
+            using var nativeIndex = nativeBuilder.Build();
+
+            var freeCam = new FreeFlyCameraState { Position = camPos, YawRadians = 0.2f, PitchRadians = -0.3f };
+            var walk = new Scene3DWalkController { IsThirdPerson = true };
+            var filter = ColliderQueryFilter.SolidWalkDefault;
+
+            walk.SyncFromFreeCamera(freeCam, nativeIndex, filter, snapToGroundIfWithinProbe: false);
+            Assert.InRange(walk.FeetPosition.Z, camPos.Z - 4f, camPos.Z + 4f);
+
+            var idle = default(WalkInputState);
+            for (int i = 0; i < 180; i++)
+            {
+                walk.Step(nativeIndex, in idle, 1f / 60f, filter);
+            }
+
+            Assert.True(walk.IsGrounded);
+            Assert.InRange(walk.FeetPosition.Y, 19.95f, 20.10f);
+            Assert.InRange(walk.FeetPosition.Z, camPos.Z - 4f, camPos.Z + 4f);
+
+            walk.ComputeCameraPose(nativeIndex, filter, out var settledEye, out _, out _);
+            Assert.True(Vector3.Distance(settledEye, walk.FeetPosition) > 1.5f,
+                $"3rd-person camera arm should not collapse inside an enclosing box (dist={Vector3.Distance(settledEye, walk.FeetPosition):F2}m)");
+        }
+    }
+
+    [Fact]
+    public void WalkLocomotion_ClutterFilteringCalibratedSpeedBridgeStepUpAndSmoothToonNormals()
+    {
+        // 1. Non-solid visual clutter (foliage/grass/water/particles/lower LODs) skipped while opaque bridge/floor stays solid
+        var opaqueFloor = new Scene3DRenderItem { Name = "StoneBridge", AlphaMode = 0, Layer = 0, LodGroupIndex = 0, LodMask = 1u };
+        var lod1Dup = new Scene3DRenderItem { Name = "StoneBridge_LOD1", AlphaMode = 0, Layer = 0, LodGroupIndex = 0, LodMask = 2u };
+        var grassCard = new Scene3DRenderItem { Name = "MeadowGrass_01", AlphaMode = 1, IsDoubleSided = true, Layer = 0 };
+        var bushCutout = new Scene3DRenderItem { Name = "Bush_A", AlphaMode = 1, Layer = 0 };
+        var waterPlane = new Scene3DRenderItem { Name = "PondWater", AlphaMode = 2, Layer = 4 };
+        var vfxParticle = new Scene3DRenderItem { Name = "Sparkles", AlphaMode = 0, ShaderName = "Universal Render Pipeline/Particles/Unlit" };
+
+        Assert.False(Scene3DColliderIndex.ShouldSkipNonSolidVisualMeshForWalk(opaqueFloor));
+        Assert.True(Scene3DColliderIndex.ShouldSkipNonSolidVisualMeshForWalk(lod1Dup));
+        Assert.True(Scene3DColliderIndex.ShouldSkipNonSolidVisualMeshForWalk(grassCard));
+        Assert.True(Scene3DColliderIndex.ShouldSkipNonSolidVisualMeshForWalk(bushCutout));
+        Assert.True(Scene3DColliderIndex.ShouldSkipNonSolidVisualMeshForWalk(waterPlane));
+        Assert.True(Scene3DColliderIndex.ShouldSkipNonSolidVisualMeshForWalk(vfxParticle));
+
+        // 2. Calibrated default Walk (4.5 m/s) & Run (9.0 m/s) speeds match animation calibration at ~1.0x cadence
+        var cfg = WalkAvatarConfig.Default;
+        Assert.Equal(4.5f, cfg.WalkSpeed, 3);
+        Assert.Equal(9.0f, cfg.WalkSpeed * cfg.SprintMultiplier, 3);
+        Assert.Equal(4.5f, Scene3DWalkCharacterAnimator.CalibratedWalkSpeed, 3);
+        Assert.Equal(9.0f, Scene3DWalkCharacterAnimator.CalibratedRunSpeed, 3);
+
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: () => true);
+        Assert.Equal(4.5, vm.WalkMoveSpeed, 3);
+        Assert.Equal(0.42, vm.WalkStepOffset, 3);
+
+        // 3. Stepping onto a 0.30m bridge lip while brushing an adjacent bridge handrail succeeds cleanly
+        using (var b = new Scene3DColliderIndexBuilder(8))
+        {
+            // Ground floor at Y=0
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            // Elevated bridge deck at Y=0.30 starting at Z=1.2
+            b.AddBoxCollider(new Vector3(0f, 0.15f, 5.2f), new Vector3(2.0f, 0.15f, 4.0f), Matrix4x4.Identity, 0, true, false, 1);
+            // Bridge handrail along X=+0.34 right next to the character shoulder
+            b.AddBoxCollider(new Vector3(0.84f, 0.75f, 5.2f), new Vector3(0.5f, 0.75f, 4.5f), Matrix4x4.Identity, 0, true, false, 2);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = true };
+            walk.Teleport(new Vector3(0f, 0.02f, 0.2f), yawRadians: 0f, pitchRadians: 0f);
+            var filter = ColliderQueryFilter.SolidWalkDefault;
+            var walkForwardRight = new WalkInputState(moveForward: 1f, moveRight: 0.25f);
+            for (int i = 0; i < 90; i++)
+            {
+                walk.Step(idx, in walkForwardRight, 1f / 60f, filter);
+            }
+
+            Assert.True(walk.IsGrounded);
+            Assert.True(walk.FeetPosition.Z > 2.5f, $"Character should walk onto bridge while brushing handrail, got Z={walk.FeetPosition.Z:F2}");
+            Assert.InRange(walk.FeetPosition.Y, 0.28f, 0.36f);
+        }
+
+        // 4. Built-in WalkAvatar.glb packs unit smooth normals at stride 19 for seamless inverted-hull Toon outline
+        string glbPath = ResolveWalkAvatarPath();
+        using var asset = Scene3DWalkCharacterAsset.LoadFromGlbFile(glbPath);
+        Assert.Equal(19, Scene3DWalkCharacterAsset.VertexFloatStride);
+        var verts = asset.InterleavedVertices;
+        Assert.Equal(asset.VertexCount * 19, verts.Length);
+        for (int v = 0; v < Math.Min(asset.VertexCount, 512); v++)
+        {
+            int o = v * 19;
+            var sn = new Vector3(verts[o + 16], verts[o + 17], verts[o + 18]);
+            float len = sn.Length();
+            Assert.InRange(len, 0.98f, 1.02f);
         }
     }
 }

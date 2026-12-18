@@ -15,6 +15,13 @@ using Vector2 = System.Numerics.Vector2;
 using Vector3 = System.Numerics.Vector3;
 using Vector4 = System.Numerics.Vector4;
 
+public enum Scene3DWalkAvatarMode
+{
+    Character = 0,
+    Capsule = 1,
+    CustomGlb = 2
+}
+
 public readonly record struct WalkCharacterDrawBatch(
     int IndexOffset,
     int IndexCount,
@@ -129,10 +136,10 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 {
     /// <summary>
     /// Interleaved GPU vertex stride in floats:
-    /// pos(3) + normal(3) + uv(2) + joints(4) + weights(4) = 16 floats (64 bytes).
+    /// pos(3) + normal(3) + uv(2) + joints(4) + weights(4) + smoothNormal(3) = 19 floats (76 bytes).
     /// </summary>
-    public const int VertexFloatStride = 16;
-    public const int MaxSupportedJoints = 65;
+    public const int VertexFloatStride = 19;
+    public const int MaxGpuUniformJoints = 128;
 
     private float[] _interleavedVertices;
     private uint[] _indices;
@@ -151,11 +158,17 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
     private bool _disposed;
 
     public string SourcePath { get; }
+    public bool IsSkinned { get; }
     public int VertexCount { get; private set; }
     public int IndexCount { get; private set; }
     public int JointCount { get; private set; }
     public Vector3 BoundsMin { get; }
     public Vector3 BoundsMax { get; }
+    public float NormalizationScale { get; private set; } = 1f;
+    public float GroundShiftY { get; private set; }
+    public Vector3 NormalizedBoundsMin { get; private set; }
+    public Vector3 NormalizedBoundsMax { get; private set; }
+    public Matrix4x4 LocalNormalizationMatrix { get; private set; } = Matrix4x4.Identity;
     public WalkCharacterHumanoidRig HumanoidRig { get; }
     public bool HasCpuGeometry => !_disposed && _interleavedVertices.Length > 0 && _indices.Length > 0;
     public bool IsDisposed => _disposed;
@@ -215,6 +228,7 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
     private Scene3DWalkCharacterAsset(
         string sourcePath,
+        bool isSkinned,
         float[] interleavedVertices,
         uint[] indices,
         WalkCharacterDrawBatch[] batches,
@@ -233,6 +247,7 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         WalkCharacterHumanoidRig humanoidRig)
     {
         SourcePath = sourcePath;
+        IsSkinned = isSkinned;
         _interleavedVertices = interleavedVertices;
         _indices = indices;
         _batches = batches;
@@ -251,7 +266,31 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         JointCount = jointNames.Length;
         BoundsMin = boundsMin;
         BoundsMax = boundsMax;
+        NormalizedBoundsMin = boundsMin;
+        NormalizedBoundsMax = boundsMax;
         HumanoidRig = humanoidRig;
+    }
+
+    /// <summary>
+    /// Normalizes the asset's bounding height to <paramref name="targetHeight"/> and shifts
+    /// local <see cref="BoundsMin"/>.Y to 0 so arbitrary custom .glb avatars stand flush on the ground.
+    /// </summary>
+    public void NormalizeToHeight(float targetHeight)
+    {
+        float minY = float.IsFinite(BoundsMin.Y) ? BoundsMin.Y : 0f;
+        float maxY = float.IsFinite(BoundsMax.Y) ? BoundsMax.Y : minY;
+        float sourceHeight = maxY - minY;
+        float scale = (float.IsFinite(sourceHeight) && sourceHeight > 1e-4f
+            && float.IsFinite(targetHeight) && targetHeight > 0.05f)
+            ? (targetHeight / sourceHeight)
+            : 1f;
+        float shiftY = -minY;
+
+        NormalizationScale = scale;
+        GroundShiftY = shiftY;
+        LocalNormalizationMatrix = Matrix4x4.CreateTranslation(0f, shiftY, 0f) * Matrix4x4.CreateScale(scale);
+        NormalizedBoundsMin = Vector3.Transform(BoundsMin, LocalNormalizationMatrix);
+        NormalizedBoundsMax = Vector3.Transform(BoundsMax, LocalNormalizationMatrix);
     }
 
     /// <summary>
@@ -331,7 +370,7 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         return null;
     }
 
-    public static Scene3DWalkCharacterAsset LoadFromGlbFile(string filePath)
+    public static Scene3DWalkCharacterAsset LoadFromGlbFile(string filePath, float? normalizeToHeight = null)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
@@ -339,10 +378,10 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         }
 
         using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        return LoadFromGlbStream(fs, filePath);
+        return LoadFromGlbStream(fs, filePath, normalizeToHeight);
     }
 
-    public static Scene3DWalkCharacterAsset LoadFromGlbStream(Stream stream, string sourcePath = "<stream>")
+    public static Scene3DWalkCharacterAsset LoadFromGlbStream(Stream stream, string sourcePath = "<stream>", float? normalizeToHeight = null)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
@@ -404,86 +443,133 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         var images = ParseImages(root, bufferViews, binChunk);
         var materials = ParseMaterials(root, textures);
 
-        // Parse primary skin & joint hierarchy
-        if (!root.TryGetProperty("skins", out var skinsEl) || skinsEl.GetArrayLength() == 0)
-        {
-            throw new InvalidDataException("Walk character GLB has no skin definition.");
-        }
+        // Parse primary skin & joint hierarchy if present; otherwise synthesize a 1-joint rigid identity skeleton
+        bool isSkinned = false;
+        int jointCount;
+        Dictionary<int, int> nodeToJoint;
+        string[] jointNames;
+        int[] jointParents;
+        int[] evalOrder;
+        Vector3[] restTranslations;
+        Quaternion[] restRotations;
+        Vector3[] restScales;
+        Matrix4x4[] inverseBindMatrices;
 
-        var skin0 = skinsEl[0];
-        var jointsEl = skin0.GetProperty("joints");
-        int jointCount = jointsEl.GetArrayLength();
-        if (jointCount <= 0 || jointCount > MaxSupportedJoints)
+        if (root.TryGetProperty("skins", out var skinsEl)
+            && skinsEl.ValueKind == JsonValueKind.Array
+            && skinsEl.GetArrayLength() > 0
+            && skinsEl[0].TryGetProperty("joints", out var jointsEl)
+            && jointsEl.ValueKind == JsonValueKind.Array
+            && jointsEl.GetArrayLength() > 0)
         {
-            throw new InvalidDataException($"Walk character skin joint count {jointCount} is outside [1..{MaxSupportedJoints}].");
-        }
+            var skin0 = skinsEl[0];
+            jointCount = jointsEl.GetArrayLength();
+            isSkinned = true;
 
-        var jointNodeIndices = new int[jointCount];
-        var nodeToJoint = new Dictionary<int, int>(jointCount);
-        for (int i = 0; i < jointCount; i++)
-        {
-            int nid = jointsEl[i].GetInt32();
-            jointNodeIndices[i] = nid;
-            nodeToJoint[nid] = i;
-        }
-
-        var jointNames = new string[jointCount];
-        var jointParents = new int[jointCount];
-        Array.Fill(jointParents, -1);
-        var restTranslations = new Vector3[jointCount];
-        var restRotations = new Quaternion[jointCount];
-        var restScales = new Vector3[jointCount];
-
-        for (int j = 0; j < jointCount; j++)
-        {
-            var n = nodes[jointNodeIndices[j]];
-            jointNames[j] = n.Name;
-            restTranslations[j] = n.Translation;
-            restRotations[j] = n.Rotation;
-            restScales[j] = n.Scale;
-            for (int c = 0; c < n.Children.Length; c++)
+            var jointNodeIndices = new int[jointCount];
+            nodeToJoint = new Dictionary<int, int>(jointCount);
+            for (int i = 0; i < jointCount; i++)
             {
-                if (nodeToJoint.TryGetValue(n.Children[c], out int childJoint))
+                int nid = jointsEl[i].GetInt32();
+                if ((uint)nid >= (uint)nodes.Length)
                 {
-                    jointParents[childJoint] = j;
+                    throw new InvalidDataException($"GLB skin joint node index {nid} is out of range.");
+                }
+                jointNodeIndices[i] = nid;
+                nodeToJoint[nid] = i;
+            }
+
+            jointNames = new string[jointCount];
+            jointParents = new int[jointCount];
+            Array.Fill(jointParents, -1);
+            restTranslations = new Vector3[jointCount];
+            restRotations = new Quaternion[jointCount];
+            restScales = new Vector3[jointCount];
+
+            for (int j = 0; j < jointCount; j++)
+            {
+                var n = nodes[jointNodeIndices[j]];
+                jointNames[j] = n.Name;
+                restTranslations[j] = n.Translation;
+                restRotations[j] = n.Rotation;
+                restScales[j] = n.Scale;
+                for (int c = 0; c < n.Children.Length; c++)
+                {
+                    if (nodeToJoint.TryGetValue(n.Children[c], out int childJoint))
+                    {
+                        jointParents[childJoint] = j;
+                    }
                 }
             }
-        }
 
-        var evalOrder = BuildTopologicalJointOrder(jointParents);
-        var inverseBindMatrices = new Matrix4x4[jointCount];
-        if (skin0.TryGetProperty("inverseBindMatrices", out var ibmEl))
-        {
-            ReadMat4Accessor(accessors[ibmEl.GetInt32()], bufferViews, binChunk, inverseBindMatrices);
+            evalOrder = BuildTopologicalJointOrder(jointParents);
+            inverseBindMatrices = new Matrix4x4[jointCount];
+            if (skin0.TryGetProperty("inverseBindMatrices", out var ibmEl))
+            {
+                int ibmIdx = ibmEl.GetInt32();
+                if ((uint)ibmIdx >= (uint)accessors.Length)
+                {
+                    throw new InvalidDataException($"GLB inverseBindMatrices accessor {ibmIdx} is out of range.");
+                }
+                ReadMat4Accessor(accessors[ibmIdx], bufferViews, binChunk, inverseBindMatrices);
+            }
+            else
+            {
+                Array.Fill(inverseBindMatrices, Matrix4x4.Identity);
+            }
         }
         else
         {
-            Array.Fill(inverseBindMatrices, Matrix4x4.Identity);
+            jointCount = 1;
+            nodeToJoint = new Dictionary<int, int>();
+            jointNames = ["Root"];
+            jointParents = [-1];
+            evalOrder = [0];
+            restTranslations = [Vector3.Zero];
+            restRotations = [Quaternion.Identity];
+            restScales = [Vector3.One];
+            inverseBindMatrices = [Matrix4x4.Identity];
         }
 
         // Parse all meshes/primitives into a single interleaved vertex & index buffer with draw batches
-        if (!root.TryGetProperty("meshes", out var meshesEl) || meshesEl.GetArrayLength() == 0)
+        if (!root.TryGetProperty("meshes", out var meshesEl) || meshesEl.ValueKind != JsonValueKind.Array || meshesEl.GetArrayLength() == 0)
         {
             throw new InvalidDataException("Walk character GLB has no meshes.");
         }
+
+        int meshCount = meshesEl.GetArrayLength();
+        var staticMeshTransforms = isSkinned ? null : ResolveStaticMeshWorldMatrices(nodes, meshCount);
 
         int totalVertices = 0;
         int totalIndices = 0;
         int batchCount = 0;
         foreach (var meshEl in meshesEl.EnumerateArray())
         {
-            foreach (var primEl in meshEl.GetProperty("primitives").EnumerateArray())
+            if (!meshEl.TryGetProperty("primitives", out var primsEl) || primsEl.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+            foreach (var primEl in primsEl.EnumerateArray())
             {
                 var attrs = primEl.GetProperty("attributes");
                 int posAccIdx = attrs.GetProperty("POSITION").GetInt32();
+                if ((uint)posAccIdx >= (uint)accessors.Length)
+                {
+                    throw new InvalidDataException($"GLB POSITION accessor {posAccIdx} is out of range.");
+                }
                 int vc = accessors[posAccIdx].Count;
                 int ic = primEl.TryGetProperty("indices", out var idxProp)
-                    ? accessors[idxProp.GetInt32()].Count
+                    ? accessors[ValidateAccessorIndex(idxProp.GetInt32(), accessors.Length)].Count
                     : vc;
                 totalVertices += vc;
                 totalIndices += ic;
                 batchCount++;
             }
+        }
+
+        if (totalVertices <= 0 || totalIndices <= 0 || batchCount <= 0)
+        {
+            throw new InvalidDataException("Walk character GLB contains no drawable primitives.");
         }
 
         var interleaved = new float[totalVertices * VertexFloatStride];
@@ -496,104 +582,145 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
         int vCursor = 0;
         int iCursor = 0;
         int bCursor = 0;
+        int meshIndex = 0;
 
         foreach (var meshEl in meshesEl.EnumerateArray())
         {
-            foreach (var primEl in meshEl.GetProperty("primitives").EnumerateArray())
+            Matrix4x4 staticWorld = (!isSkinned && staticMeshTransforms != null && meshIndex < staticMeshTransforms.Length)
+                ? staticMeshTransforms[meshIndex]
+                : Matrix4x4.Identity;
+            bool applyStaticTransform = !isSkinned && staticWorld != Matrix4x4.Identity;
+            Matrix4x4 staticNormalMat = Matrix4x4.Identity;
+            if (applyStaticTransform)
             {
-                var attrs = primEl.GetProperty("attributes");
-                int posAccIdx = attrs.GetProperty("POSITION").GetInt32();
-                int nrmAccIdx = attrs.TryGetProperty("NORMAL", out var nProp) ? nProp.GetInt32() : -1;
-                int uvAccIdx = attrs.TryGetProperty("TEXCOORD_0", out var uProp) ? uProp.GetInt32() : -1;
-                int jntAccIdx = attrs.TryGetProperty("JOINTS_0", out var jProp) ? jProp.GetInt32() : -1;
-                int wgtAccIdx = attrs.TryGetProperty("WEIGHTS_0", out var wProp) ? wProp.GetInt32() : -1;
-
-                int vc = accessors[posAccIdx].Count;
-                int baseVertex = vCursor;
-
-                var posAcc = accessors[posAccIdx];
-                var nrmAcc = nrmAccIdx >= 0 ? accessors[nrmAccIdx] : default;
-                var uvAcc = uvAccIdx >= 0 ? accessors[uvAccIdx] : default;
-                var jntAcc = jntAccIdx >= 0 ? accessors[jntAccIdx] : default;
-                var wgtAcc = wgtAccIdx >= 0 ? accessors[wgtAccIdx] : default;
-
-                for (int v = 0; v < vc; v++)
+                if (Matrix4x4.Invert(staticWorld, out var invStatic))
                 {
-                    var p = ReadVec3(posAcc, bufferViews, binChunk, v);
-                    var n = nrmAccIdx >= 0 ? ReadVec3(nrmAcc, bufferViews, binChunk, v) : Vector3.UnitY;
-                    var uv = uvAccIdx >= 0 ? ReadVec2(uvAcc, bufferViews, binChunk, v) : Vector2.Zero;
-                    var j = jntAccIdx >= 0 ? ReadJointVec4(jntAcc, bufferViews, binChunk, v) : Vector4.Zero;
-                    var w = wgtAccIdx >= 0 ? ReadWeightVec4(wgtAcc, bufferViews, binChunk, v) : new Vector4(1f, 0f, 0f, 0f);
-
-                    float wSum = w.X + w.Y + w.Z + w.W;
-                    if (wSum > 1e-6f)
-                    {
-                        float invW = 1f / wSum;
-                        w *= invW;
-                    }
-                    else
-                    {
-                        w = new Vector4(1f, 0f, 0f, 0f);
-                    }
-
-                    bMin = Vector3.Min(bMin, p);
-                    bMax = Vector3.Max(bMax, p);
-
-                    int dst = (baseVertex + v) * VertexFloatStride;
-                    interleaved[dst + 0] = p.X;
-                    interleaved[dst + 1] = p.Y;
-                    interleaved[dst + 2] = p.Z;
-                    interleaved[dst + 3] = n.X;
-                    interleaved[dst + 4] = n.Y;
-                    interleaved[dst + 5] = n.Z;
-                    interleaved[dst + 6] = uv.X;
-                    interleaved[dst + 7] = uv.Y;
-                    interleaved[dst + 8] = j.X;
-                    interleaved[dst + 9] = j.Y;
-                    interleaved[dst + 10] = j.Z;
-                    interleaved[dst + 11] = j.W;
-                    interleaved[dst + 12] = w.X;
-                    interleaved[dst + 13] = w.Y;
-                    interleaved[dst + 14] = w.Z;
-                    interleaved[dst + 15] = w.W;
-                }
-
-                int idxOffset = iCursor;
-                int ic;
-                if (primEl.TryGetProperty("indices", out var idxProp))
-                {
-                    var idxAcc = accessors[idxProp.GetInt32()];
-                    ic = idxAcc.Count;
-                    for (int k = 0; k < ic; k++)
-                    {
-                        indices[iCursor++] = (uint)baseVertex + ReadIndex(idxAcc, bufferViews, binChunk, k);
-                    }
+                    staticNormalMat = Matrix4x4.Transpose(invStatic);
                 }
                 else
                 {
-                    ic = vc;
-                    for (int k = 0; k < ic; k++)
-                    {
-                        indices[iCursor++] = (uint)(baseVertex + k);
-                    }
+                    staticNormalMat = staticWorld;
                 }
-
-                int matIdx = primEl.TryGetProperty("material", out var mProp) ? mProp.GetInt32() : 0;
-                if ((uint)matIdx >= (uint)materials.Length)
-                {
-                    matIdx = 0;
-                }
-
-                batches[bCursor++] = new WalkCharacterDrawBatch(idxOffset, ic, matIdx);
-                vCursor += vc;
             }
+
+            if (meshEl.TryGetProperty("primitives", out var primsEl) && primsEl.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var primEl in primsEl.EnumerateArray())
+                {
+                    var attrs = primEl.GetProperty("attributes");
+                    int posAccIdx = attrs.GetProperty("POSITION").GetInt32();
+                    int nrmAccIdx = attrs.TryGetProperty("NORMAL", out var nProp) ? ValidateAccessorIndex(nProp.GetInt32(), accessors.Length) : -1;
+                    int uvAccIdx = attrs.TryGetProperty("TEXCOORD_0", out var uProp) ? ValidateAccessorIndex(uProp.GetInt32(), accessors.Length) : -1;
+                    int jntAccIdx = isSkinned && attrs.TryGetProperty("JOINTS_0", out var jProp) ? ValidateAccessorIndex(jProp.GetInt32(), accessors.Length) : -1;
+                    int wgtAccIdx = isSkinned && attrs.TryGetProperty("WEIGHTS_0", out var wProp) ? ValidateAccessorIndex(wProp.GetInt32(), accessors.Length) : -1;
+
+                    int vc = accessors[posAccIdx].Count;
+                    int baseVertex = vCursor;
+
+                    var posAcc = accessors[posAccIdx];
+                    var nrmAcc = nrmAccIdx >= 0 ? accessors[nrmAccIdx] : default;
+                    var uvAcc = uvAccIdx >= 0 ? accessors[uvAccIdx] : default;
+                    var jntAcc = jntAccIdx >= 0 ? accessors[jntAccIdx] : default;
+                    var wgtAcc = wgtAccIdx >= 0 ? accessors[wgtAccIdx] : default;
+
+                    for (int v = 0; v < vc; v++)
+                    {
+                        var p = ReadVec3(posAcc, bufferViews, binChunk, v);
+                        var n = nrmAccIdx >= 0 ? ReadVec3(nrmAcc, bufferViews, binChunk, v) : Vector3.UnitY;
+                        if (applyStaticTransform)
+                        {
+                            p = Vector3.Transform(p, staticWorld);
+                            n = Vector3.TransformNormal(n, staticNormalMat);
+                            float nLenSq = n.LengthSquared();
+                            n = nLenSq > 1e-10f ? n / MathF.Sqrt(nLenSq) : Vector3.UnitY;
+                        }
+
+                        var uv = uvAccIdx >= 0 ? ReadVec2(uvAcc, bufferViews, binChunk, v) : Vector2.Zero;
+                        var j = jntAccIdx >= 0 ? ReadJointVec4(jntAcc, bufferViews, binChunk, v) : Vector4.Zero;
+                        var w = wgtAccIdx >= 0 ? ReadWeightVec4(wgtAcc, bufferViews, binChunk, v) : new Vector4(1f, 0f, 0f, 0f);
+
+                        float wSum = w.X + w.Y + w.Z + w.W;
+                        if (wSum > 1e-6f)
+                        {
+                            float invW = 1f / wSum;
+                            w *= invW;
+                        }
+                        else
+                        {
+                            w = new Vector4(1f, 0f, 0f, 0f);
+                        }
+
+                        bMin = Vector3.Min(bMin, p);
+                        bMax = Vector3.Max(bMax, p);
+
+                        int dst = (baseVertex + v) * VertexFloatStride;
+                        interleaved[dst + 0] = p.X;
+                        interleaved[dst + 1] = p.Y;
+                        interleaved[dst + 2] = p.Z;
+                        interleaved[dst + 3] = n.X;
+                        interleaved[dst + 4] = n.Y;
+                        interleaved[dst + 5] = n.Z;
+                        interleaved[dst + 6] = uv.X;
+                        interleaved[dst + 7] = uv.Y;
+                        interleaved[dst + 8] = j.X;
+                        interleaved[dst + 9] = j.Y;
+                        interleaved[dst + 10] = j.Z;
+                        interleaved[dst + 11] = j.W;
+                        interleaved[dst + 12] = w.X;
+                        interleaved[dst + 13] = w.Y;
+                        interleaved[dst + 14] = w.Z;
+                        interleaved[dst + 15] = w.W;
+                        interleaved[dst + 16] = n.X;
+                        interleaved[dst + 17] = n.Y;
+                        interleaved[dst + 18] = n.Z;
+                    }
+
+                    int idxOffset = iCursor;
+                    int ic;
+                    if (primEl.TryGetProperty("indices", out var idxProp))
+                    {
+                        var idxAcc = accessors[idxProp.GetInt32()];
+                        ic = idxAcc.Count;
+                        for (int k = 0; k < ic; k++)
+                        {
+                            indices[iCursor++] = (uint)baseVertex + ReadIndex(idxAcc, bufferViews, binChunk, k);
+                        }
+                    }
+                    else
+                    {
+                        ic = vc;
+                        for (int k = 0; k < ic; k++)
+                        {
+                            indices[iCursor++] = (uint)(baseVertex + k);
+                        }
+                    }
+
+                    int matIdx = primEl.TryGetProperty("material", out var mProp) ? mProp.GetInt32() : 0;
+                    if ((uint)matIdx >= (uint)materials.Length)
+                    {
+                        matIdx = 0;
+                    }
+
+                    batches[bCursor++] = new WalkCharacterDrawBatch(idxOffset, ic, matIdx);
+                    vCursor += vc;
+                }
+            }
+
+            meshIndex++;
         }
 
-        var animations = ParseAnimations(root, nodeToJoint, jointCount, accessors, bufferViews, binChunk);
+        // Compute welded smooth normals across coincident vertices so the inverted-hull Toon outline
+        // extrudes continuously without cracks across UV seams or hard low-poly edges.
+        ComputeWeldedSmoothNormals(interleaved, totalVertices);
+
+        var animations = isSkinned
+            ? ParseAnimations(root, nodeToJoint, jointCount, accessors, bufferViews, binChunk)
+            : new Dictionary<string, WalkCharacterAnimationClip>(StringComparer.OrdinalIgnoreCase);
         var humanoidRig = ResolveHumanoidRig(jointNames, jointParents, evalOrder, restTranslations, restRotations, restScales, bMin, bMax);
 
-        return new Scene3DWalkCharacterAsset(
+        var asset = new Scene3DWalkCharacterAsset(
             sourcePath,
+            isSkinned,
             interleaved,
             indices,
             batches,
@@ -610,6 +737,127 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
             bMin,
             bMax,
             humanoidRig);
+
+        if (normalizeToHeight.HasValue)
+        {
+            asset.NormalizeToHeight(normalizeToHeight.Value);
+        }
+
+        return asset;
+    }
+
+    private static void ComputeWeldedSmoothNormals(float[] interleaved, int vertexCount)
+    {
+        if (vertexCount <= 0)
+        {
+            return;
+        }
+
+        var sumByPos = new Dictionary<(int X, int Y, int Z), Vector3>(vertexCount);
+        for (int v = 0; v < vertexCount; v++)
+        {
+            int o = v * VertexFloatStride;
+            var key = (
+                (int)MathF.Round(interleaved[o + 0] * 2000f),
+                (int)MathF.Round(interleaved[o + 1] * 2000f),
+                (int)MathF.Round(interleaved[o + 2] * 2000f));
+            var n = new Vector3(interleaved[o + 3], interleaved[o + 4], interleaved[o + 5]);
+            if (sumByPos.TryGetValue(key, out var acc))
+            {
+                sumByPos[key] = acc + n;
+            }
+            else
+            {
+                sumByPos[key] = n;
+            }
+        }
+
+        for (int v = 0; v < vertexCount; v++)
+        {
+            int o = v * VertexFloatStride;
+            var key = (
+                (int)MathF.Round(interleaved[o + 0] * 2000f),
+                (int)MathF.Round(interleaved[o + 1] * 2000f),
+                (int)MathF.Round(interleaved[o + 2] * 2000f));
+            var sn = sumByPos[key];
+            float lenSq = sn.LengthSquared();
+            if (lenSq > 1e-10f)
+            {
+                sn /= MathF.Sqrt(lenSq);
+            }
+            else
+            {
+                sn = new Vector3(interleaved[o + 3], interleaved[o + 4], interleaved[o + 5]);
+                float nLenSq = sn.LengthSquared();
+                sn = nLenSq > 1e-10f ? sn / MathF.Sqrt(nLenSq) : Vector3.UnitY;
+            }
+
+            interleaved[o + 16] = sn.X;
+            interleaved[o + 17] = sn.Y;
+            interleaved[o + 18] = sn.Z;
+        }
+    }
+
+    private static int ValidateAccessorIndex(int idx, int accessorCount)
+    {
+        if ((uint)idx >= (uint)accessorCount)
+        {
+            throw new InvalidDataException($"GLB accessor index {idx} is out of range.");
+        }
+        return idx;
+    }
+
+    private static Matrix4x4[] ResolveStaticMeshWorldMatrices(GlbNode[] nodes, int meshCount)
+    {
+        var result = new Matrix4x4[meshCount];
+        Array.Fill(result, Matrix4x4.Identity);
+        if (nodes.Length == 0)
+        {
+            return result;
+        }
+
+        var parents = new int[nodes.Length];
+        Array.Fill(parents, -1);
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            var children = nodes[i].Children;
+            for (int c = 0; c < children.Length; c++)
+            {
+                int childIdx = children[c];
+                if ((uint)childIdx < (uint)nodes.Length)
+                {
+                    parents[childIdx] = i;
+                }
+            }
+        }
+
+        var order = BuildTopologicalJointOrder(parents);
+        var worldMats = new Matrix4x4[nodes.Length];
+        for (int k = 0; k < order.Length; k++)
+        {
+            int idx = order[k];
+            var n = nodes[idx];
+            var local = n.HasMatrix
+                ? n.Matrix
+                : Matrix4x4.CreateScale(n.Scale)
+                    * Matrix4x4.CreateFromQuaternion(n.Rotation)
+                    * Matrix4x4.CreateTranslation(n.Translation);
+            int p = parents[idx];
+            worldMats[idx] = p >= 0 ? local * worldMats[p] : local;
+        }
+
+        var assigned = new bool[meshCount];
+        for (int i = 0; i < nodes.Length; i++)
+        {
+            int m = nodes[i].MeshIndex;
+            if ((uint)m < (uint)meshCount && !assigned[m])
+            {
+                result[m] = worldMats[i];
+                assigned[m] = true;
+            }
+        }
+
+        return result;
     }
 
     private static WalkCharacterHumanoidRig ResolveHumanoidRig(
@@ -725,11 +973,14 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
     private readonly record struct GlbBufferView(int ByteOffset, int ByteLength, int ByteStride);
     private readonly record struct GlbAccessor(int BufferView, int ByteOffset, int ComponentType, int Count, string Type);
-    private readonly record struct GlbNode(string Name, Vector3 Translation, Quaternion Rotation, Vector3 Scale, int[] Children);
+    private readonly record struct GlbNode(string Name, Vector3 Translation, Quaternion Rotation, Vector3 Scale, int[] Children, int MeshIndex, bool HasMatrix, Matrix4x4 Matrix);
 
     private static GlbBufferView[] ParseBufferViews(JsonElement root)
     {
-        var arr = root.GetProperty("bufferViews");
+        if (!root.TryGetProperty("bufferViews", out var arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<GlbBufferView>();
+        }
         var list = new GlbBufferView[arr.GetArrayLength()];
         int idx = 0;
         foreach (var el in arr.EnumerateArray())
@@ -744,7 +995,10 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
     private static GlbAccessor[] ParseAccessors(JsonElement root)
     {
-        var arr = root.GetProperty("accessors");
+        if (!root.TryGetProperty("accessors", out var arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<GlbAccessor>();
+        }
         var list = new GlbAccessor[arr.GetArrayLength()];
         int idx = 0;
         foreach (var el in arr.EnumerateArray())
@@ -761,28 +1015,52 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
     private static GlbNode[] ParseNodes(JsonElement root)
     {
-        var arr = root.GetProperty("nodes");
+        if (!root.TryGetProperty("nodes", out var arr) || arr.ValueKind != JsonValueKind.Array)
+        {
+            return Array.Empty<GlbNode>();
+        }
         var list = new GlbNode[arr.GetArrayLength()];
         int idx = 0;
         foreach (var el in arr.EnumerateArray())
         {
             string name = el.TryGetProperty("name", out var n) ? (n.GetString() ?? $"Node_{idx}") : $"Node_{idx}";
             var t = Vector3.Zero;
-            if (el.TryGetProperty("translation", out var tp) && tp.GetArrayLength() == 3)
-            {
-                t = new Vector3(tp[0].GetSingle(), tp[1].GetSingle(), tp[2].GetSingle());
-            }
-
             var r = Quaternion.Identity;
-            if (el.TryGetProperty("rotation", out var rp) && rp.GetArrayLength() == 4)
-            {
-                r = Quaternion.Normalize(new Quaternion(rp[0].GetSingle(), rp[1].GetSingle(), rp[2].GetSingle(), rp[3].GetSingle()));
-            }
-
             var s = Vector3.One;
-            if (el.TryGetProperty("scale", out var sp) && sp.GetArrayLength() == 3)
+            bool hasMatrix = false;
+            var matrix = Matrix4x4.Identity;
+
+            if (el.TryGetProperty("matrix", out var mp) && mp.ValueKind == JsonValueKind.Array && mp.GetArrayLength() == 16)
             {
-                s = new Vector3(sp[0].GetSingle(), sp[1].GetSingle(), sp[2].GetSingle());
+                hasMatrix = true;
+                matrix = new Matrix4x4(
+                    mp[0].GetSingle(), mp[1].GetSingle(), mp[2].GetSingle(), mp[3].GetSingle(),
+                    mp[4].GetSingle(), mp[5].GetSingle(), mp[6].GetSingle(), mp[7].GetSingle(),
+                    mp[8].GetSingle(), mp[9].GetSingle(), mp[10].GetSingle(), mp[11].GetSingle(),
+                    mp[12].GetSingle(), mp[13].GetSingle(), mp[14].GetSingle(), mp[15].GetSingle());
+                if (Matrix4x4.Decompose(matrix, out var decS, out var decR, out var decT))
+                {
+                    t = decT;
+                    r = Quaternion.Normalize(decR);
+                    s = decS;
+                }
+            }
+            else
+            {
+                if (el.TryGetProperty("translation", out var tp) && tp.GetArrayLength() == 3)
+                {
+                    t = new Vector3(tp[0].GetSingle(), tp[1].GetSingle(), tp[2].GetSingle());
+                }
+
+                if (el.TryGetProperty("rotation", out var rp) && rp.GetArrayLength() == 4)
+                {
+                    r = Quaternion.Normalize(new Quaternion(rp[0].GetSingle(), rp[1].GetSingle(), rp[2].GetSingle(), rp[3].GetSingle()));
+                }
+
+                if (el.TryGetProperty("scale", out var sp) && sp.GetArrayLength() == 3)
+                {
+                    s = new Vector3(sp[0].GetSingle(), sp[1].GetSingle(), sp[2].GetSingle());
+                }
             }
 
             int[] children = Array.Empty<int>();
@@ -796,7 +1074,8 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
                 }
             }
 
-            list[idx++] = new GlbNode(name, t, r, s, children);
+            int meshIdx = el.TryGetProperty("mesh", out var meshProp) ? meshProp.GetInt32() : -1;
+            list[idx++] = new GlbNode(name, t, r, s, children, meshIdx, hasMatrix, matrix);
         }
         return list;
     }
@@ -1045,10 +1324,19 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
     private static int ElementOffset(in GlbAccessor acc, GlbBufferView[] bvs, int elemIndex, int components)
     {
+        if ((uint)acc.BufferView >= (uint)bvs.Length)
+        {
+            throw new InvalidDataException($"GLB accessor references invalid bufferView {acc.BufferView}.");
+        }
         var bv = bvs[acc.BufferView];
         int elemSize = ComponentByteSize(acc.ComponentType) * components;
         int stride = bv.ByteStride > 0 ? bv.ByteStride : elemSize;
-        return bv.ByteOffset + acc.ByteOffset + elemIndex * stride;
+        int offset = checked(bv.ByteOffset + acc.ByteOffset + elemIndex * stride);
+        if (offset < 0 || offset + elemSize > bv.ByteOffset + bv.ByteLength)
+        {
+            throw new InvalidDataException("GLB accessor element offset exceeds bufferView bounds.");
+        }
+        return offset;
     }
 
     private static float ReadScalarFloat(in GlbAccessor acc, GlbBufferView[] bvs, byte[] bin, int index)
