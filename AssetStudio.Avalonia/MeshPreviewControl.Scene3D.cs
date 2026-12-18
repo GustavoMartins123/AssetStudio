@@ -3724,7 +3724,7 @@ void main()
                 }
                 if (IsWalkModeActive && sceneWalkController.IsThirdPerson)
                 {
-                    RenderScene3DWalkAvatar(ref fastGlView, ref fastGlProj);
+                    RenderScene3DWalkAvatar(ref fastGlView, ref fastGlProj, activeCamPos);
                 }
                 if ((uint)scene3DSelectedItemIndex < (uint)items.Count)
                 {
@@ -4663,10 +4663,10 @@ void main()
                 RenderScene3DSpatialOverlays(snapshot, vm, ref glView, ref glProj);
             }
 
-            // 3.6) 3rd-person Walk Mode Capsule Avatar (0 draws when Walk Mode is OFF or 1st-person)
+            // 3.6) 3rd-person Walk Mode Character Avatar (0 draws when Walk Mode is OFF or 1st-person)
             if (!isUnifiedSingle && IsWalkModeActive && sceneWalkController.IsThirdPerson)
             {
-                RenderScene3DWalkAvatar(ref glView, ref glProj);
+                RenderScene3DWalkAvatar(ref glView, ref glProj, activeCamPos);
             }
 
             // 4) Selection highlight wireframe bounding box for currently picked 3D object
@@ -5086,6 +5086,7 @@ void main()
             walkStatusLastColliderCount = -1;
             walkStatusLastVisualBubbleCount = -1;
             ReleaseWalkMouseLookLock(pauseHover: false);
+            ReleaseSceneWalkCharacterCpuResources();
             ReleaseSceneColliderIndex();
             if (sceneSpatialOverlayBuffer != null)
             {
@@ -5132,6 +5133,7 @@ void main()
                 sceneWalkController.SyncFromFreeCamera(NavigationCamera, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
                 UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm);
                 sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
+                UpdateWalkCharacterAnimationAndFootIk(0f);
                 vm.UpdateCameraReadout(eye);
                 UpdateWalkStatusReadout(vm);
                 // Always start physics loop on Walk Mode entry so gravity and ground-support settle
@@ -5168,6 +5170,7 @@ void main()
                 StopSceneFlyTimer();
                 vm.UpdateCameraReadout(NavigationCamera.Position);
                 vm.UpdateWalkStatus(string.Empty);
+                ReleaseSceneWalkCharacterCpuResources();
                 pendingReleaseWalkAvatarGlBuffers = true;
                 sceneColliderIndex?.ClearVisualMeshProximityBubble();
                 if ((ResolveEffectiveSpatialOverlayFlags(vm) & Scene3DSpatialOverlayFlags.Colliders) == 0)
@@ -5248,6 +5251,7 @@ void main()
             var filter = GetActiveWalkColliderFilter();
             var input = new WalkInputState(fwd, right, jumpPressed, jumpHeld, sprintHeld, slowHeld);
             sceneWalkController.Step(sceneColliderIndex, in input, dt, filter);
+            UpdateWalkCharacterAnimationAndFootIk(dt);
             sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
             vm.UpdateCameraReadout(eye);
             UpdateWalkStatusReadout(vm);
@@ -5472,8 +5476,16 @@ void main()
             GL.BindVertexArray(0);
         }
 
-        private void RenderScene3DWalkAvatar(ref Matrix4 glView, ref Matrix4 glProj)
+        private void RenderScene3DWalkAvatar(
+            ref Matrix4 glView,
+            ref Matrix4 glProj,
+            System.Numerics.Vector3 cameraPos)
         {
+            if (TryRenderScene3DWalkCharacter(ref glView, ref glProj, cameraPos))
+            {
+                return;
+            }
+
             EnsureSceneWalkAvatarShaderReady();
             if (pgmSceneWalkAvatarID == 0)
             {
@@ -5660,6 +5672,7 @@ void main()
 
         private void ReleaseSceneWalkAvatarGlBuffers()
         {
+            ReleaseSceneWalkCharacterGlResources();
             if (sceneWalkAvatarVao != 0)
             {
                 GL.DeleteVertexArray(sceneWalkAvatarVao);
@@ -5688,6 +5701,8 @@ void main()
             ReleaseSceneWalkAvatarGlBuffers();
             DeleteProgramIfCreated(ref pgmSceneWalkAvatarID);
             sceneWalkAvatarCompileAttempted = false;
+            DeleteProgramIfCreated(ref pgmSceneWalkCharacterID);
+            sceneWalkCharacterCompileAttempted = false;
         }
     }
 }

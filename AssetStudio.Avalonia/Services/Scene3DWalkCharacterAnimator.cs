@@ -1,0 +1,1083 @@
+#nullable enable
+using System;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+
+namespace AssetStudio.Avalonia.Services;
+
+using Matrix4x4 = System.Numerics.Matrix4x4;
+using Quaternion = System.Numerics.Quaternion;
+using Vector3 = System.Numerics.Vector3;
+
+public enum WalkLocomotionState
+{
+    Idle = 0,
+    Walk = 1,
+    Run = 2,
+    Jump = 3
+}
+
+public readonly struct WalkCharacterMotionInput
+{
+    public readonly float HorizontalSpeed;
+    public readonly float VerticalSpeed;
+    public readonly bool IsGrounded;
+    public readonly bool IsSprinting;
+    public readonly bool HasMoveIntent;
+    public readonly bool JustJumped;
+    public readonly bool JustLanded;
+    public readonly bool IsOnTooSteepSlope;
+    public readonly float SlopeLimitCos;
+    public readonly Matrix4x4 AvatarWorldMatrix;
+
+    public WalkCharacterMotionInput(
+        float horizontalSpeed,
+        float verticalSpeed,
+        bool isGrounded,
+        bool isSprinting,
+        bool hasMoveIntent,
+        bool justJumped,
+        bool justLanded,
+        bool isOnTooSteepSlope,
+        float slopeLimitCos,
+        Matrix4x4 avatarWorldMatrix)
+    {
+        HorizontalSpeed = horizontalSpeed;
+        VerticalSpeed = verticalSpeed;
+        IsGrounded = isGrounded;
+        IsSprinting = isSprinting;
+        HasMoveIntent = hasMoveIntent;
+        JustJumped = justJumped;
+        JustLanded = justLanded;
+        IsOnTooSteepSlope = isOnTooSteepSlope;
+        SlopeLimitCos = slopeLimitCos;
+        AvatarWorldMatrix = avatarWorldMatrix;
+    }
+}
+
+public readonly struct WalkFootIkTelemetry
+{
+    public readonly float PelvisOffsetY;
+    public readonly float LeftFootTargetOffsetY;
+    public readonly float RightFootTargetOffsetY;
+    public readonly float LeftFootWeight;
+    public readonly float RightFootWeight;
+    public readonly bool LeftFootHit;
+    public readonly bool RightFootHit;
+    public readonly Vector3 LeftGroundNormalLocal;
+    public readonly Vector3 RightGroundNormalLocal;
+
+    public WalkFootIkTelemetry(
+        float pelvisOffsetY,
+        float leftFootTargetOffsetY,
+        float rightFootTargetOffsetY,
+        float leftFootWeight,
+        float rightFootWeight,
+        bool leftFootHit,
+        bool rightFootHit,
+        Vector3 leftGroundNormalLocal,
+        Vector3 rightGroundNormalLocal)
+    {
+        PelvisOffsetY = pelvisOffsetY;
+        LeftFootTargetOffsetY = leftFootTargetOffsetY;
+        RightFootTargetOffsetY = rightFootTargetOffsetY;
+        LeftFootWeight = leftFootWeight;
+        RightFootWeight = rightFootWeight;
+        LeftFootHit = leftFootHit;
+        RightFootHit = rightFootHit;
+        LeftGroundNormalLocal = leftGroundNormalLocal;
+        RightGroundNormalLocal = rightGroundNormalLocal;
+    }
+}
+
+/// <summary>
+/// Zero-allocation-per-tick connected locomotion state machine and analytical two-bone Foot IK solver
+/// for the Scene 3D Walk Mode character avatar.
+/// Drives Idle, Walk, Run, Jump and all six matched transition bridges with stride-matched speed,
+/// Jump vertical root-motion compensation, smooth pelvis lowering, and ground-normal foot alignment.
+/// </summary>
+public sealed class Scene3DWalkCharacterAnimator
+{
+    public const float CalibratedWalkSpeed = 1.24f;
+    public const float CalibratedRunSpeed = 3.24f;
+
+    private const float WalkEnterSpeedThreshold = 0.20f;
+    private const float WalkExitSpeedThreshold = 0.12f;
+    private const float RunEnterSpeedThreshold = 2.65f;
+    private const float RunExitSpeedThreshold = 2.15f;
+
+    // Jump clip (1.3333s) phase markers: takeoff -> apex/airborne hold -> landing compression
+    private const float JumpAirborneHoldStart = 0.48f;
+    private const float JumpAirborneHoldEnd = 0.78f;
+    private const float JumpLandingStart = 0.84f;
+
+    // Analytical Foot IK tuning
+    private const float FootProbeUp = 0.55f;
+    private const float FootProbeDown = 0.60f;
+    private const float MaxFootOffsetY = 0.42f;
+    private const float MaxPelvisDropY = -0.36f;
+    private const float MaxPelvisLiftY = 0.04f;
+    private const float MaxFootTiltRadians = 35f * (MathF.PI / 180f);
+    private const float PlantFullClearance = 0.055f;
+    private const float PlantZeroClearance = 0.22f;
+
+    private readonly Scene3DWalkCharacterAsset _asset;
+    private readonly int _jointCount;
+
+    private readonly WalkCharacterAnimationClip? _clipIdle;
+    private readonly WalkCharacterAnimationClip? _clipWalk;
+    private readonly WalkCharacterAnimationClip? _clipRun;
+    private readonly WalkCharacterAnimationClip? _clipJump;
+    private readonly WalkCharacterAnimationClip? _clipIdleToWalk;
+    private readonly WalkCharacterAnimationClip? _clipWalkToIdle;
+    private readonly WalkCharacterAnimationClip? _clipIdleToRun;
+    private readonly WalkCharacterAnimationClip? _clipRunToIdle;
+    private readonly WalkCharacterAnimationClip? _clipWalkToRun;
+    private readonly WalkCharacterAnimationClip? _clipRunToWalk;
+
+    // Pre-allocated per-joint scratch buffers (0 heap allocations per Update!)
+    private readonly Vector3[] _curPos;
+    private readonly Quaternion[] _curRot;
+    private readonly Vector3[] _curScale;
+    private readonly Vector3[] _prevPos;
+    private readonly Quaternion[] _prevRot;
+    private readonly Vector3[] _prevScale;
+    private readonly Matrix4x4[] _localMats;
+    private readonly Matrix4x4[] _worldMats;
+    private readonly Matrix4x4[] _skinMats;
+    private readonly float[] _glUniformFloats;
+
+    // State machine runtime fields
+    private WalkCharacterAnimationClip? _activeClip;
+    private float _activeTime;
+    private bool _activeLoop = true;
+    private bool _activeIsBridge;
+    private WalkLocomotionState _activeTargetState = WalkLocomotionState.Idle;
+    private WalkLocomotionState _currentState = WalkLocomotionState.Idle;
+
+    // Crossfade source snapshot
+    private WalkCharacterAnimationClip? _blendFromClip;
+    private float _blendFromTime;
+    private bool _blendFromLoop = true;
+    private float _blendElapsed;
+    private float _blendDuration;
+
+    // Smoothed Foot IK state
+    private float _groundedIkBlend;
+    private float _smoothedPelvisOffsetY;
+    private float _smoothedLeftFootOffsetY;
+    private float _smoothedRightFootOffsetY;
+    private Vector3 _smoothedLeftNormal = Vector3.UnitY;
+    private Vector3 _smoothedRightNormal = Vector3.UnitY;
+    private WalkFootIkTelemetry _lastIkTelemetry;
+
+    public Scene3DWalkCharacterAsset Asset => _asset;
+    public int JointCount => _jointCount;
+    public WalkLocomotionState CurrentState => _currentState;
+    public string ActiveClipName => _activeClip?.Name ?? "Bind";
+    public float ActiveClipTime => _activeTime;
+    public bool IsPlayingBridge => _activeIsBridge;
+    public WalkFootIkTelemetry LastIkTelemetry => _lastIkTelemetry;
+    public bool EnableFootIk { get; set; } = true;
+
+    public ReadOnlySpan<Matrix4x4> WorldMatrices => _worldMats;
+    public ReadOnlySpan<Matrix4x4> SkinMatrices => _skinMats;
+    public ReadOnlySpan<float> GlSkinMatrixFloats => _glUniformFloats;
+
+    public Scene3DWalkCharacterAnimator(Scene3DWalkCharacterAsset asset)
+    {
+        _asset = asset ?? throw new ArgumentNullException(nameof(asset));
+        _jointCount = asset.JointCount;
+
+        _curPos = new Vector3[_jointCount];
+        _curRot = new Quaternion[_jointCount];
+        _curScale = new Vector3[_jointCount];
+        _prevPos = new Vector3[_jointCount];
+        _prevRot = new Quaternion[_jointCount];
+        _prevScale = new Vector3[_jointCount];
+        _localMats = new Matrix4x4[_jointCount];
+        _worldMats = new Matrix4x4[_jointCount];
+        _skinMats = new Matrix4x4[_jointCount];
+        _glUniformFloats = new float[_jointCount * 16];
+
+        asset.Animations.TryGetValue("Idle", out _clipIdle);
+        asset.Animations.TryGetValue("Walk", out _clipWalk);
+        asset.Animations.TryGetValue("Run", out _clipRun);
+        asset.Animations.TryGetValue("Jump", out _clipJump);
+        asset.Animations.TryGetValue("Idle_to_Walk", out _clipIdleToWalk);
+        asset.Animations.TryGetValue("Walk_to_Idle", out _clipWalkToIdle);
+        asset.Animations.TryGetValue("Idle_to_Run", out _clipIdleToRun);
+        asset.Animations.TryGetValue("Run_to_Idle", out _clipRunToIdle);
+        asset.Animations.TryGetValue("Walk_to_Run", out _clipWalkToRun);
+        asset.Animations.TryGetValue("Run_to_Walk", out _clipRunToWalk);
+
+        Reset();
+    }
+
+    public void Reset()
+    {
+        _currentState = WalkLocomotionState.Idle;
+        _activeTargetState = WalkLocomotionState.Idle;
+        _activeClip = _clipIdle;
+        _activeTime = 0f;
+        _activeLoop = true;
+        _activeIsBridge = false;
+        _blendFromClip = null;
+        _blendElapsed = 0f;
+        _blendDuration = 0f;
+        _groundedIkBlend = 1f;
+        _smoothedPelvisOffsetY = 0f;
+        _smoothedLeftFootOffsetY = 0f;
+        _smoothedRightFootOffsetY = 0f;
+        _smoothedLeftNormal = Vector3.UnitY;
+        _smoothedRightNormal = Vector3.UnitY;
+        _lastIkTelemetry = default;
+
+        EvaluateBindPose();
+    }
+
+    /// <summary>
+    /// Evaluates the exact rest/bind pose with zero allocations (SkinMatrices == Identity).
+    /// </summary>
+    public void EvaluateBindPose()
+    {
+        var restT = _asset.RestTranslations;
+        var restR = _asset.RestRotations;
+        var restS = _asset.RestScales;
+        for (int j = 0; j < _jointCount; j++)
+        {
+            _curPos[j] = restT[j];
+            _curRot[j] = restR[j];
+            _curScale[j] = restS[j];
+        }
+
+        BuildHierarchyFromLocalTrs();
+        ComputeSkinMatricesAndUniforms();
+    }
+
+    /// <summary>
+    /// Advances animation state machine, crossfade blending, Jump vertical compensation,
+    /// analytical two-bone Foot IK, and GPU skinning palette with zero heap allocations.
+    /// </summary>
+    public void Update(
+        float dtSeconds,
+        in WalkCharacterMotionInput motion,
+        Scene3DColliderIndex? colliderIndex,
+        ColliderQueryFilter colliderFilter)
+    {
+        if (_asset.IsDisposed || _jointCount == 0)
+        {
+            return;
+        }
+
+        float dt = float.IsFinite(dtSeconds) ? Math.Clamp(dtSeconds, 0f, 0.05f) : 0f;
+
+        // 1. Determine desired locomotion state with hysteresis
+        WalkLocomotionState desired = ResolveDesiredLocomotionState(in motion);
+
+        // 2. Drive state transitions (preferring matched artist bridges, instant crossfade on jump/interrupts)
+        UpdateStateMachineTransitions(desired, in motion);
+
+        // 3. Advance active clip playback time (stride-matched for Walk/Run, airborne hold for Jump)
+        AdvanceClipPlayback(dt, in motion);
+
+        // 4. Sample active pose (+ optional SLERP crossfade from previous clip)
+        SampleLocalTrs(_activeClip, _activeTime, _activeLoop, _curPos, _curRot, _curScale);
+        if (_blendFromClip != null && _blendDuration > 1e-4f)
+        {
+            _blendElapsed += dt;
+            if (_blendElapsed >= _blendDuration)
+            {
+                _blendFromClip = null;
+                _blendDuration = 0f;
+            }
+            else
+            {
+                float alpha = SmoothStep01(_blendElapsed / _blendDuration);
+                SampleLocalTrs(_blendFromClip, _blendFromTime, _blendFromLoop, _prevPos, _prevRot, _prevScale);
+                for (int j = 0; j < _jointCount; j++)
+                {
+                    _curPos[j] = Vector3.Lerp(_prevPos[j], _curPos[j], alpha);
+                    _curRot[j] = Quaternion.Slerp(_prevRot[j], _curRot[j], alpha);
+                    _curScale[j] = Vector3.Lerp(_prevScale[j], _curScale[j], alpha);
+                }
+            }
+        }
+
+        // 5. Jump vertical root compensation:
+        // Jump clip contains baked Root.Y upward arc up to +0.35m; physics already drives the real ballistic jump height.
+        // Strip positive upward lift while preserving negative crouch anticipation & landing knee compression!
+        int rootIdx = _asset.HumanoidRig.RootJoint;
+        if (rootIdx >= 0 && rootIdx < _jointCount)
+        {
+            if (_currentState == WalkLocomotionState.Jump || _activeClip == _clipJump || _blendFromClip == _clipJump)
+            {
+                if (_curPos[rootIdx].Y > 0f)
+                {
+                    _curPos[rootIdx] = new Vector3(_curPos[rootIdx].X, 0f, _curPos[rootIdx].Z);
+                }
+            }
+        }
+
+        // 6. Build forward kinematics local & character-space world matrices
+        BuildHierarchyFromLocalTrs();
+
+        // 7. Apply analytical Two-Bone Leg & Foot IK + Pelvis Vertical Drop + Surface Normal Tilt
+        if (EnableFootIk && _asset.HumanoidRig.HasValidLegs)
+        {
+            ApplyAnalyticalFootIk(dt, in motion, colliderIndex, colliderFilter);
+        }
+        else
+        {
+            _lastIkTelemetry = default;
+        }
+
+        // 8. Compute GPU matrix palette (IBM * WorldMat) and pack into flat OpenGL uniform buffer
+        ComputeSkinMatricesAndUniforms();
+    }
+
+    private WalkLocomotionState ResolveDesiredLocomotionState(in WalkCharacterMotionInput motion)
+    {
+        if (motion.JustJumped || (!motion.IsGrounded && (motion.VerticalSpeed > 0.35f || motion.VerticalSpeed < -1.25f || _currentState == WalkLocomotionState.Jump)))
+        {
+            return WalkLocomotionState.Jump;
+        }
+
+        if (_currentState == WalkLocomotionState.Jump && _clipJump != null && _activeClip == _clipJump)
+        {
+            // Allow landing absorption to complete briefly unless player is actively running away
+            if (!motion.IsGrounded)
+            {
+                return WalkLocomotionState.Jump;
+            }
+            if (!motion.HasMoveIntent && _activeTime < _clipJump.DurationSeconds - 0.04f)
+            {
+                return WalkLocomotionState.Jump;
+            }
+        }
+
+        float speed = motion.HorizontalSpeed;
+        if (motion.IsSprinting && motion.HasMoveIntent && speed >= WalkEnterSpeedThreshold)
+        {
+            return WalkLocomotionState.Run;
+        }
+
+        switch (_currentState)
+        {
+            case WalkLocomotionState.Run:
+                if (speed < WalkExitSpeedThreshold && !motion.HasMoveIntent)
+                    return WalkLocomotionState.Idle;
+                if (speed < RunExitSpeedThreshold && !motion.IsSprinting)
+                    return WalkLocomotionState.Walk;
+                return WalkLocomotionState.Run;
+
+            case WalkLocomotionState.Walk:
+                if (speed < WalkExitSpeedThreshold && !motion.HasMoveIntent)
+                    return WalkLocomotionState.Idle;
+                if (speed >= RunEnterSpeedThreshold)
+                    return WalkLocomotionState.Run;
+                return WalkLocomotionState.Walk;
+
+            default:
+                if (speed >= RunEnterSpeedThreshold)
+                    return WalkLocomotionState.Run;
+                if (speed >= WalkEnterSpeedThreshold || (motion.HasMoveIntent && speed >= 0.08f))
+                    return WalkLocomotionState.Walk;
+                return WalkLocomotionState.Idle;
+        }
+    }
+
+    private void UpdateStateMachineTransitions(WalkLocomotionState desired, in WalkCharacterMotionInput motion)
+    {
+        // Immediate Jump entry (never delay jump responsiveness!)
+        if (desired == WalkLocomotionState.Jump && _currentState != WalkLocomotionState.Jump)
+        {
+            if (_clipJump != null)
+            {
+                StartClip(_clipJump, loop: false, isBridge: false, targetState: WalkLocomotionState.Jump, crossfadeSeconds: 0.08f);
+                // Jump clip starts with Idle->crouch; when jumping mid-stride jump slightly forward to takeoff crouch (0.14s) for snappy response
+                if (_currentState is WalkLocomotionState.Walk or WalkLocomotionState.Run)
+                {
+                    _activeTime = 0.14f;
+                }
+                _currentState = WalkLocomotionState.Jump;
+                return;
+            }
+        }
+
+        // Exiting Jump upon landing with movement intent or completion
+        if (_currentState == WalkLocomotionState.Jump && desired != WalkLocomotionState.Jump)
+        {
+            _currentState = desired;
+            var bridge = desired == WalkLocomotionState.Run
+                ? _clipIdleToRun
+                : (desired == WalkLocomotionState.Walk ? _clipIdleToWalk : null);
+            var targetClip = ResolveLoopClip(desired);
+            if (bridge != null && motion.HorizontalSpeed < 1.2f)
+            {
+                StartClip(bridge, loop: false, isBridge: true, targetState: desired, crossfadeSeconds: 0.12f);
+            }
+            else if (targetClip != null)
+            {
+                StartClip(targetClip, loop: true, isBridge: false, targetState: desired, crossfadeSeconds: 0.12f);
+            }
+            return;
+        }
+
+        if (desired == _currentState && (!_activeIsBridge || desired == _activeTargetState))
+        {
+            return;
+        }
+
+        // Locomotion ground transitions (Idle <-> Walk <-> Run)
+        var matchedBridge = ResolveBridgeClip(_currentState, desired);
+        _currentState = desired;
+        if (matchedBridge != null && !_activeIsBridge)
+        {
+            // Short crossfade into the exact artist-authored bridge clip (zero foot penetration!)
+            StartClip(matchedBridge, loop: false, isBridge: true, targetState: desired, crossfadeSeconds: 0.09f);
+        }
+        else
+        {
+            var loopClip = ResolveLoopClip(desired);
+            if (loopClip != null)
+            {
+                StartClip(loopClip, loop: true, isBridge: false, targetState: desired, crossfadeSeconds: 0.12f);
+            }
+        }
+    }
+
+    private void AdvanceClipPlayback(float dt, in WalkCharacterMotionInput motion)
+    {
+        if (_activeClip == null)
+        {
+            return;
+        }
+
+        float dur = _activeClip.DurationSeconds;
+        if (dur <= 1e-4f)
+        {
+            _activeTime = 0f;
+            return;
+        }
+
+        float rate = 1f;
+        if (_activeClip == _clipWalk)
+        {
+            rate = Math.Clamp(motion.HorizontalSpeed / CalibratedWalkSpeed, 0.70f, 1.90f);
+        }
+        else if (_activeClip == _clipRun)
+        {
+            rate = Math.Clamp(motion.HorizontalSpeed / CalibratedRunSpeed, 0.75f, 1.85f);
+        }
+        else if (_activeIsBridge)
+        {
+            // Snappy bridge playback so transitions feel responsive while preserving matched limb trajectories
+            rate = 1.35f;
+        }
+        else if (_activeClip == _clipJump)
+        {
+            if (!motion.IsGrounded)
+            {
+                // In mid-air: move swiftly through takeoff, then gently slow across the airborne apex band
+                if (_activeTime < JumpAirborneHoldStart)
+                {
+                    rate = 1.25f;
+                }
+                else if (_activeTime < JumpAirborneHoldEnd)
+                {
+                    rate = 0.28f;
+                }
+                else
+                {
+                    rate = 0.05f;
+                }
+            }
+            else
+            {
+                // Just landed: jump to landing compression if still in early air phase and finish cleanly
+                if (motion.JustLanded && _activeTime < JumpLandingStart)
+                {
+                    _activeTime = JumpLandingStart;
+                }
+                rate = 1.25f;
+            }
+        }
+
+        _activeTime += dt * rate;
+
+        if (_activeLoop)
+        {
+            _activeTime %= dur;
+            if (_activeTime < 0f) _activeTime += dur;
+        }
+        else if (_activeTime >= dur)
+        {
+            if (_activeIsBridge)
+            {
+                // Seamless handoff from matched bridge end -> target loop start (0.0 boundary matrix error!)
+                var targetLoop = ResolveLoopClip(_activeTargetState);
+                if (targetLoop != null)
+                {
+                    float overflow = _activeTime - dur;
+                    _activeClip = targetLoop;
+                    _activeLoop = true;
+                    _activeIsBridge = false;
+                    _activeTime = targetLoop.DurationSeconds > 1e-4f ? overflow % targetLoop.DurationSeconds : 0f;
+                    _blendFromClip = null;
+                    _blendDuration = 0f;
+                }
+                else
+                {
+                    _activeTime = dur;
+                }
+            }
+            else if (_activeClip == _clipJump && motion.IsGrounded)
+            {
+                _currentState = WalkLocomotionState.Idle;
+                var idle = _clipIdle;
+                if (idle != null)
+                {
+                    StartClip(idle, loop: true, isBridge: false, targetState: WalkLocomotionState.Idle, crossfadeSeconds: 0.06f);
+                }
+            }
+            else
+            {
+                _activeTime = dur;
+            }
+        }
+    }
+
+    private void StartClip(
+        WalkCharacterAnimationClip clip,
+        bool loop,
+        bool isBridge,
+        WalkLocomotionState targetState,
+        float crossfadeSeconds)
+    {
+        if (_activeClip != null && crossfadeSeconds > 1e-4f)
+        {
+            _blendFromClip = _activeClip;
+            _blendFromTime = _activeTime;
+            _blendFromLoop = _activeLoop;
+            _blendElapsed = 0f;
+            _blendDuration = crossfadeSeconds;
+        }
+        else
+        {
+            _blendFromClip = null;
+            _blendDuration = 0f;
+        }
+
+        _activeClip = clip;
+        _activeTime = 0f;
+        _activeLoop = loop;
+        _activeIsBridge = isBridge;
+        _activeTargetState = targetState;
+    }
+
+    private WalkCharacterAnimationClip? ResolveLoopClip(WalkLocomotionState state) => state switch
+    {
+        WalkLocomotionState.Walk => _clipWalk ?? _clipIdle,
+        WalkLocomotionState.Run => _clipRun ?? _clipWalk ?? _clipIdle,
+        WalkLocomotionState.Jump => _clipJump ?? _clipIdle,
+        _ => _clipIdle
+    };
+
+    private WalkCharacterAnimationClip? ResolveBridgeClip(WalkLocomotionState from, WalkLocomotionState to) => (from, to) switch
+    {
+        (WalkLocomotionState.Idle, WalkLocomotionState.Walk) => _clipIdleToWalk,
+        (WalkLocomotionState.Walk, WalkLocomotionState.Idle) => _clipWalkToIdle,
+        (WalkLocomotionState.Idle, WalkLocomotionState.Run) => _clipIdleToRun,
+        (WalkLocomotionState.Run, WalkLocomotionState.Idle) => _clipRunToIdle,
+        (WalkLocomotionState.Walk, WalkLocomotionState.Run) => _clipWalkToRun,
+        (WalkLocomotionState.Run, WalkLocomotionState.Walk) => _clipRunToWalk,
+        _ => null
+    };
+
+    private void SampleLocalTrs(
+        WalkCharacterAnimationClip? clip,
+        float time,
+        bool loop,
+        Vector3[] dstPos,
+        Quaternion[] dstRot,
+        Vector3[] dstScale)
+    {
+        var restT = _asset.RestTranslations;
+        var restR = _asset.RestRotations;
+        var restS = _asset.RestScales;
+
+        if (clip == null)
+        {
+            for (int j = 0; j < _jointCount; j++)
+            {
+                dstPos[j] = restT[j];
+                dstRot[j] = restR[j];
+                dstScale[j] = restS[j];
+            }
+            return;
+        }
+
+        float dur = clip.DurationSeconds;
+        float t = dur > 1e-4f
+            ? (loop ? ((time % dur) + dur) % dur : Math.Clamp(time, 0f, dur))
+            : 0f;
+
+        var tracks = clip.TracksByJoint;
+        for (int j = 0; j < _jointCount; j++)
+        {
+            var tr = tracks[j];
+            if (tr == null)
+            {
+                dstPos[j] = restT[j];
+                dstRot[j] = restR[j];
+                dstScale[j] = restS[j];
+                continue;
+            }
+
+            dstPos[j] = tr.TranslationTimes != null && tr.Translations != null
+                ? SampleVec3(tr.TranslationTimes, tr.Translations, t)
+                : restT[j];
+            dstRot[j] = tr.RotationTimes != null && tr.Rotations != null
+                ? SampleQuat(tr.RotationTimes, tr.Rotations, t)
+                : restR[j];
+            dstScale[j] = tr.ScaleTimes != null && tr.Scales != null
+                ? SampleVec3(tr.ScaleTimes, tr.Scales, t)
+                : restS[j];
+        }
+    }
+
+    private void BuildHierarchyFromLocalTrs()
+    {
+        var parents = _asset.JointParents;
+        var order = _asset.JointEvaluationOrder;
+        for (int i = 0; i < _jointCount; i++)
+        {
+            int j = order[i];
+            var local = Matrix4x4.CreateScale(_curScale[j])
+                * Matrix4x4.CreateFromQuaternion(_curRot[j])
+                * Matrix4x4.CreateTranslation(_curPos[j]);
+            _localMats[j] = local;
+            int p = parents[j];
+            _worldMats[j] = p >= 0 ? local * _worldMats[p] : local;
+        }
+    }
+
+    private void ApplyAnalyticalFootIk(
+        float dt,
+        in WalkCharacterMotionInput motion,
+        Scene3DColliderIndex? colliderIndex,
+        ColliderQueryFilter colliderFilter)
+    {
+        var rig = _asset.HumanoidRig;
+
+        // Smoothly fade overall Foot IK in when grounded and out when airborne
+        bool allowIk = motion.IsGrounded && !motion.IsOnTooSteepSlope && colliderIndex is { HasAnyColliders: true };
+        float targetBlend = allowIk ? 1f : 0f;
+        float blendRate = allowIk ? 14f : 22f;
+        _groundedIkBlend += (targetBlend - _groundedIkBlend) * (1f - MathF.Exp(-dt * blendRate));
+        if (_groundedIkBlend < 0.002f)
+        {
+            _groundedIkBlend = 0f;
+            _smoothedPelvisOffsetY = 0f;
+            _smoothedLeftFootOffsetY = 0f;
+            _smoothedRightFootOffsetY = 0f;
+            _smoothedLeftNormal = Vector3.UnitY;
+            _smoothedRightNormal = Vector3.UnitY;
+            _lastIkTelemetry = default;
+            return;
+        }
+
+        if (!Matrix4x4.Invert(motion.AvatarWorldMatrix, out var invAvatarWorld))
+        {
+            return;
+        }
+
+        float cosSlope = float.IsFinite(motion.SlopeLimitCos) ? Math.Clamp(motion.SlopeLimitCos, 0.25f, 0.99f) : 0.5735f;
+        float smoothT = 1f - MathF.Exp(-dt * 18f);
+
+        // Compute stride-aware per-foot plant weights from animated foot clearance above ground
+        Vector3 lAnkleAnim = _worldMats[rig.LeftFootJoint].Translation;
+        Vector3 rAnkleAnim = _worldMats[rig.RightFootJoint].Translation;
+        float lPlant = ComputeFootPlantWeight(lAnkleAnim.Y - rig.LeftFootRestAnkleHeight) * _groundedIkBlend;
+        float rPlant = ComputeFootPlantWeight(rAnkleAnim.Y - rig.RightFootRestAnkleHeight) * _groundedIkBlend;
+
+        // Probe ground beneath both feet in world space
+        bool lHit = ProbeFootGround(
+            colliderIndex,
+            colliderFilter,
+            motion.AvatarWorldMatrix,
+            invAvatarWorld,
+            lAnkleAnim,
+            cosSlope,
+            out float rawLeftOffsetY,
+            out Vector3 rawLeftNormalLocal);
+        bool rHit = ProbeFootGround(
+            colliderIndex,
+            colliderFilter,
+            motion.AvatarWorldMatrix,
+            invAvatarWorld,
+            rAnkleAnim,
+            cosSlope,
+            out float rawRightOffsetY,
+            out Vector3 rawRightNormalLocal);
+
+        float targetLeftY = lHit ? rawLeftOffsetY : 0f;
+        float targetRightY = rHit ? rawRightOffsetY : 0f;
+        Vector3 targetLeftN = lHit ? rawLeftNormalLocal : Vector3.UnitY;
+        Vector3 targetRightN = rHit ? rawRightNormalLocal : Vector3.UnitY;
+
+        _smoothedLeftFootOffsetY += (targetLeftY - _smoothedLeftFootOffsetY) * smoothT;
+        _smoothedRightFootOffsetY += (targetRightY - _smoothedRightFootOffsetY) * smoothT;
+        _smoothedLeftNormal = NormalizeSafe(Vector3.Lerp(_smoothedLeftNormal, targetLeftN, smoothT), Vector3.UnitY);
+        _smoothedRightNormal = NormalizeSafe(Vector3.Lerp(_smoothedRightNormal, targetRightN, smoothT), Vector3.UnitY);
+
+        // Pelvis vertical drop: lower hips to the lower planted foot so neither leg hyperextends on stairs or slopes
+        float desiredPelvisY = 0f;
+        if (lHit && rHit)
+        {
+            desiredPelvisY = MathF.Min(_smoothedLeftFootOffsetY, _smoothedRightFootOffsetY);
+        }
+        else if (lHit)
+        {
+            desiredPelvisY = _smoothedLeftFootOffsetY;
+        }
+        else if (rHit)
+        {
+            desiredPelvisY = _smoothedRightFootOffsetY;
+        }
+
+        desiredPelvisY = Math.Clamp(desiredPelvisY, MaxPelvisDropY, MaxPelvisLiftY) * _groundedIkBlend;
+        _smoothedPelvisOffsetY += (desiredPelvisY - _smoothedPelvisOffsetY) * smoothT;
+
+        if (MathF.Abs(_smoothedPelvisOffsetY) > 1e-4f)
+        {
+            int shiftJoint = rig.RootJoint >= 0 ? rig.RootJoint : rig.PelvisJoint;
+            _curPos[shiftJoint] = new Vector3(
+                _curPos[shiftJoint].X,
+                _curPos[shiftJoint].Y + _smoothedPelvisOffsetY,
+                _curPos[shiftJoint].Z);
+            BuildHierarchyFromLocalTrs();
+        }
+
+        // Solve analytical two-bone IK for each leg independently
+        if (lPlant > 0.005f && lHit)
+        {
+            SolveTwoBoneLegIk(
+                rig.LeftThighJoint,
+                rig.LeftShinJoint,
+                rig.LeftFootJoint,
+                rig.LeftToeJoint,
+                rig.LeftFootRestAnkleHeight,
+                _smoothedLeftFootOffsetY,
+                _smoothedLeftNormal,
+                lPlant);
+        }
+
+        if (rPlant > 0.005f && rHit)
+        {
+            SolveTwoBoneLegIk(
+                rig.RightThighJoint,
+                rig.RightShinJoint,
+                rig.RightFootJoint,
+                rig.RightToeJoint,
+                rig.RightFootRestAnkleHeight,
+                _smoothedRightFootOffsetY,
+                _smoothedRightNormal,
+                rPlant);
+        }
+
+        _lastIkTelemetry = new WalkFootIkTelemetry(
+            _smoothedPelvisOffsetY,
+            _smoothedLeftFootOffsetY,
+            _smoothedRightFootOffsetY,
+            lPlant,
+            rPlant,
+            lHit,
+            rHit,
+            _smoothedLeftNormal,
+            _smoothedRightNormal);
+    }
+
+    private static bool ProbeFootGround(
+        Scene3DColliderIndex? index,
+        ColliderQueryFilter filter,
+        in Matrix4x4 avatarWorld,
+        in Matrix4x4 invAvatarWorld,
+        Vector3 footLocalPos,
+        float cosSlopeLimit,
+        out float localSoleOffsetY,
+        out Vector3 localGroundNormal)
+    {
+        localSoleOffsetY = 0f;
+        localGroundNormal = Vector3.UnitY;
+
+        if (index == null || !index.HasAnyColliders)
+        {
+            return false;
+        }
+
+        var footWorld = Vector3.Transform(footLocalPos, avatarWorld);
+        float baseFeetWorldY = avatarWorld.Translation.Y;
+        var rayOrigin = new Vector3(footWorld.X, baseFeetWorldY + FootProbeUp, footWorld.Z);
+        float maxDist = FootProbeUp + FootProbeDown;
+
+        if (!index.Raycast(rayOrigin, -Vector3.UnitY, maxDist, out var hit, filter))
+        {
+            return false;
+        }
+
+        if (hit.Normal.Y < cosSlopeLimit)
+        {
+            return false;
+        }
+
+        float deltaY = hit.Point.Y - baseFeetWorldY;
+        localSoleOffsetY = Math.Clamp(deltaY, -MaxFootOffsetY, MaxFootOffsetY);
+        localGroundNormal = NormalizeSafe(Vector3.TransformNormal(hit.Normal, invAvatarWorld), Vector3.UnitY);
+        return true;
+    }
+
+    private void SolveTwoBoneLegIk(
+        int thighJoint,
+        int shinJoint,
+        int footJoint,
+        int toeJoint,
+        float restAnkleHeight,
+        float targetSoleOffsetY,
+        Vector3 localGroundNormal,
+        float weight)
+    {
+        Vector3 hipPos = _worldMats[thighJoint].Translation;
+        Vector3 kneePos = _worldMats[shinJoint].Translation;
+        Vector3 anklePos = _worldMats[footJoint].Translation;
+
+        float l1 = Vector3.Distance(hipPos, kneePos);
+        float l2 = Vector3.Distance(kneePos, anklePos);
+        if (l1 < 0.02f || l2 < 0.02f)
+        {
+            return;
+        }
+
+        // Preserve animated foot lift clearance above target sole ground
+        float animClearance = MathF.Max(0f, (anklePos.Y - _smoothedPelvisOffsetY) - restAnkleHeight);
+        float desiredAnkleY = targetSoleOffsetY + restAnkleHeight + animClearance;
+        var targetAnkle = new Vector3(
+            anklePos.X,
+            anklePos.Y + (desiredAnkleY - anklePos.Y) * weight,
+            anklePos.Z);
+
+        var hipToTarget = targetAnkle - hipPos;
+        float rawDist = hipToTarget.Length();
+        if (rawDist < 1e-4f)
+        {
+            return;
+        }
+
+        float minReach = MathF.Abs(l1 - l2) + 0.01f;
+        float maxReach = (l1 + l2) * 0.992f;
+        float clampedDist = Math.Clamp(rawDist, minReach, maxReach);
+        Vector3 dir = hipToTarget / rawDist;
+        targetAnkle = hipPos + dir * clampedDist;
+
+        // Law of cosines for upper-leg bend angle at the hip
+        float cosAlpha = Math.Clamp((l1 * l1 + clampedDist * clampedDist - l2 * l2) / (2f * l1 * clampedDist), -1f, 1f);
+        float sinAlpha = MathF.Sqrt(MathF.Max(0f, 1f - cosAlpha * cosAlpha));
+
+        // Anatomical knee bend pole: combine current animated bend plane with character +Z forward hint
+        Vector3 hipToAnkleCur = anklePos - hipPos;
+        Vector3 kneeProj = Vector3.Zero;
+        float curLenSq = hipToAnkleCur.LengthSquared();
+        if (curLenSq > 1e-6f)
+        {
+            Vector3 hipToKnee = kneePos - hipPos;
+            kneeProj = hipToKnee - hipToAnkleCur * (Vector3.Dot(hipToKnee, hipToAnkleCur) / curLenSq);
+        }
+
+        // Bias gently toward local +Z (anatomical forward knee direction) so straight legs never snap backward
+        Vector3 poleHint = kneeProj * 2.5f + Vector3.UnitZ * 0.35f;
+        Vector3 bendAxis = poleHint - dir * Vector3.Dot(poleHint, dir);
+        if (bendAxis.LengthSquared() < 1e-6f)
+        {
+            bendAxis = Vector3.UnitZ - dir * Vector3.Dot(Vector3.UnitZ, dir);
+        }
+        bendAxis = NormalizeSafe(bendAxis, Vector3.UnitZ);
+
+        Vector3 targetKnee = hipPos + dir * (l1 * cosAlpha) + bendAxis * (l1 * sinAlpha);
+
+        // 1. Rotate thigh world matrix around hipPos so shin moves to targetKnee
+        Vector3 curThighDir = NormalizeSafe(kneePos - hipPos, -Vector3.UnitY);
+        Vector3 newThighDir = NormalizeSafe(targetKnee - hipPos, -Vector3.UnitY);
+        Quaternion deltaThigh = FromToRotation(curThighDir, newThighDir);
+        _worldMats[thighJoint] = RotateMatrixAroundPivot(_worldMats[thighJoint], hipPos, deltaThigh);
+        _worldMats[shinJoint] = _localMats[shinJoint] * _worldMats[thighJoint];
+
+        // 2. Rotate shin world matrix around new kneePos so ankle moves to targetAnkle
+        Vector3 solvedKneePos = _worldMats[shinJoint].Translation;
+        _worldMats[footJoint] = _localMats[footJoint] * _worldMats[shinJoint];
+        Vector3 intermediateAnkle = _worldMats[footJoint].Translation;
+
+        Vector3 curShinDir = NormalizeSafe(intermediateAnkle - solvedKneePos, -Vector3.UnitY);
+        Vector3 newShinDir = NormalizeSafe(targetAnkle - solvedKneePos, -Vector3.UnitY);
+        Quaternion deltaShin = FromToRotation(curShinDir, newShinDir);
+        _worldMats[shinJoint] = RotateMatrixAroundPivot(_worldMats[shinJoint], solvedKneePos, deltaShin);
+        _worldMats[footJoint] = _localMats[footJoint] * _worldMats[shinJoint];
+
+        // 3. Align foot sole orientation to sloped ground surface normal (clamped to +/-35 deg)
+        Vector3 solvedAnklePos = _worldMats[footJoint].Translation;
+        Quaternion fullTilt = FromToRotationClamped(Vector3.UnitY, localGroundNormal, MaxFootTiltRadians);
+        Quaternion weightedTilt = Quaternion.Slerp(Quaternion.Identity, fullTilt, weight);
+        _worldMats[footJoint] = RotateMatrixAroundPivot(_worldMats[footJoint], solvedAnklePos, weightedTilt);
+
+        // 4. Propagate solved foot transform cleanly to child toe bone
+        if (toeJoint >= 0 && toeJoint < _jointCount)
+        {
+            _worldMats[toeJoint] = _localMats[toeJoint] * _worldMats[footJoint];
+        }
+    }
+
+    private void ComputeSkinMatricesAndUniforms()
+    {
+        var ibms = _asset.InverseBindMatrices;
+        for (int j = 0; j < _jointCount; j++)
+        {
+            var m = ibms[j] * _worldMats[j];
+            _skinMats[j] = m;
+
+            int o = j * 16;
+            _glUniformFloats[o + 0] = m.M11;
+            _glUniformFloats[o + 1] = m.M12;
+            _glUniformFloats[o + 2] = m.M13;
+            _glUniformFloats[o + 3] = m.M14;
+            _glUniformFloats[o + 4] = m.M21;
+            _glUniformFloats[o + 5] = m.M22;
+            _glUniformFloats[o + 6] = m.M23;
+            _glUniformFloats[o + 7] = m.M24;
+            _glUniformFloats[o + 8] = m.M31;
+            _glUniformFloats[o + 9] = m.M32;
+            _glUniformFloats[o + 10] = m.M33;
+            _glUniformFloats[o + 11] = m.M34;
+            _glUniformFloats[o + 12] = m.M41;
+            _glUniformFloats[o + 13] = m.M42;
+            _glUniformFloats[o + 14] = m.M43;
+            _glUniformFloats[o + 15] = m.M44;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Matrix4x4 RotateMatrixAroundPivot(in Matrix4x4 m, Vector3 pivot, Quaternion q)
+    {
+        return Matrix4x4.CreateTranslation(-pivot)
+            * Matrix4x4.CreateFromQuaternion(q)
+            * Matrix4x4.CreateTranslation(pivot)
+            is var pivotRot
+            ? m * pivotRot
+            : m;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float ComputeFootPlantWeight(float clearanceAboveGround)
+    {
+        if (clearanceAboveGround <= PlantFullClearance) return 1f;
+        if (clearanceAboveGround >= PlantZeroClearance) return 0f;
+        float t = (clearanceAboveGround - PlantFullClearance) / (PlantZeroClearance - PlantFullClearance);
+        return 1f - SmoothStep01(t);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SmoothStep01(float x)
+    {
+        x = Math.Clamp(x, 0f, 1f);
+        return x * x * (3f - 2f * x);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector3 NormalizeSafe(Vector3 v, Vector3 fallback)
+    {
+        float lenSq = v.LengthSquared();
+        return lenSq > 1e-10f ? v / MathF.Sqrt(lenSq) : fallback;
+    }
+
+    private static Quaternion FromToRotation(Vector3 fromUnit, Vector3 toUnit)
+    {
+        float dot = Math.Clamp(Vector3.Dot(fromUnit, toUnit), -1f, 1f);
+        if (dot > 0.99999f)
+        {
+            return Quaternion.Identity;
+        }
+
+        if (dot < -0.99999f)
+        {
+            Vector3 ortho = MathF.Abs(fromUnit.X) < 0.9f ? Vector3.UnitX : Vector3.UnitZ;
+            Vector3 axis = NormalizeSafe(Vector3.Cross(fromUnit, ortho), Vector3.UnitX);
+            return Quaternion.CreateFromAxisAngle(axis, MathF.PI);
+        }
+
+        Vector3 cross = Vector3.Cross(fromUnit, toUnit);
+        return Quaternion.Normalize(new Quaternion(cross.X, cross.Y, cross.Z, 1f + dot));
+    }
+
+    private static Quaternion FromToRotationClamped(Vector3 fromUnit, Vector3 toUnit, float maxAngleRadians)
+    {
+        float dot = Math.Clamp(Vector3.Dot(fromUnit, toUnit), -1f, 1f);
+        float angle = MathF.Acos(dot);
+        if (angle < 1e-4f)
+        {
+            return Quaternion.Identity;
+        }
+
+        Vector3 cross = Vector3.Cross(fromUnit, toUnit);
+        if (cross.LengthSquared() < 1e-10f)
+        {
+            return Quaternion.Identity;
+        }
+
+        Vector3 axis = Vector3.Normalize(cross);
+        return Quaternion.CreateFromAxisAngle(axis, MathF.Min(angle, maxAngleRadians));
+    }
+
+    private static int FindKeyframeInterval(float[] times, float t, out float alpha)
+    {
+        int n = times.Length;
+        if (n <= 1 || t <= times[0])
+        {
+            alpha = 0f;
+            return 0;
+        }
+
+        if (t >= times[n - 1])
+        {
+            alpha = 1f;
+            return n - 2;
+        }
+
+        int lo = 0;
+        int hi = n - 1;
+        while (lo + 1 < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (times[mid] <= t) lo = mid;
+            else hi = mid;
+        }
+
+        float dt = times[hi] - times[lo];
+        alpha = dt > 1e-6f ? Math.Clamp((t - times[lo]) / dt, 0f, 1f) : 0f;
+        return lo;
+    }
+
+    private static Vector3 SampleVec3(float[] times, Vector3[] values, float t)
+    {
+        if (values.Length == 1) return values[0];
+        int i = FindKeyframeInterval(times, t, out float a);
+        int j = Math.Min(i + 1, values.Length - 1);
+        return Vector3.Lerp(values[i], values[j], a);
+    }
+
+    private static Quaternion SampleQuat(float[] times, Quaternion[] values, float t)
+    {
+        if (values.Length == 1) return values[0];
+        int i = FindKeyframeInterval(times, t, out float a);
+        int j = Math.Min(i + 1, values.Length - 1);
+        return Quaternion.Slerp(values[i], values[j], a);
+    }
+}

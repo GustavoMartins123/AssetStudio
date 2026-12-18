@@ -105,8 +105,8 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
     private Scene3DGizmoSpace _gizmoSpace = Scene3DGizmoSpace.World;
     private bool _isWalkModeEnabled;
     private bool _isThirdPersonWalkCamera = true;
-    private double _walkCapsuleHeight = 1.75;
-    private double _walkCapsuleRadius = 0.35;
+    private double _walkCapsuleHeight = 1.70;
+    private double _walkCapsuleRadius = 0.32;
     private double _walkMoveSpeed = 4.5;
     private double _walkStepOffset = 0.35;
     private bool _walkUseVisualMeshFallback = true;
@@ -867,6 +867,19 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
             bool effective = value && CanUseWalkMode;
             if (SetProperty(ref _isWalkModeEnabled, effective))
             {
+                // Default Vis Col ON upon entering Walk Mode so visual meshes act as responsive walkable colliders immediately;
+                // exiting Walk Mode turns it off to release proximity bubble memory cleanly.
+                if (effective && !_useVisualMeshColliders)
+                {
+                    _useVisualMeshColliders = true;
+                    OnPropertyChanged(nameof(UseVisualMeshColliders));
+                }
+                else if (!effective && _useVisualMeshColliders)
+                {
+                    _useVisualMeshColliders = false;
+                    OnPropertyChanged(nameof(UseVisualMeshColliders));
+                }
+
                 OnPropertyChanged(nameof(CameraModeBadgeText));
                 OnPropertyChanged(nameof(WalkPerspectiveLabel));
                 ToggleWalkPerspectiveCommand.NotifyCanExecuteChanged();

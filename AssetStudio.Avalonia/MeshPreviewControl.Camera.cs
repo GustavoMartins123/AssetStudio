@@ -756,6 +756,14 @@ namespace AssetStudio.Avalonia
                 bool hasInput = walkFwd != 0f || walkRight != 0f || jumpPressed || jumpHeld;
                 if (!hasInput && !sceneWalkController.IsPhysicsActive)
                 {
+                    if (sceneWalkController.IsThirdPerson && ShouldUseRiggedWalkCharacter() && !scene3DSuspendedByHiddenTab)
+                    {
+                        // Keep Idle breathing, transition bridges, and Foot IK settle fluid without forcing heavy scene re-renders.
+                        UpdateWalkCharacterAnimationAndFootIk(walkDt);
+                        RequestNextFrameRendering();
+                        return;
+                    }
+
                     StopSceneFlyTimer();
                     if (isScene3DMode && !scene3DSuspendedByHiddenTab)
                     {

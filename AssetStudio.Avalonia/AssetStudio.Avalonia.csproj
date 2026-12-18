@@ -46,6 +46,7 @@
     <EmbeddedResource Include="Services\Pipelines\HdrpProbeFilter.dxbc" LogicalName="HdrpProbeFilter.dxbc" />
     <AvaloniaResource Include="Assets\as.ico" />
     <AvaloniaResource Include="Assets\as.png" />
+    <Content Include="Assets\WalkAvatar.glb" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <Target Name="CopyExtraFiles" AfterTargets="AfterBuild">
