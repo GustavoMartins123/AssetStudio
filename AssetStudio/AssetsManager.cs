@@ -94,7 +94,7 @@ namespace AssetStudio
         public int LastSkippedExternalDependencyCount { get; private set; }
         public DecompressedBundleCache? DecompressionCache { get; set; }
         /// <summary>TypeTrees loaded from extracted TypeTree data archives (Unity 6000.5+ ExtractTypeTree builds).</summary>
-        public TypeTreeStore TypeTreeStore { get; } = new TypeTreeStore();
+        public TypeTreeStore TypeTreeStore { get; private set; } = new TypeTreeStore();
         /// <summary>Project-scoped canonical pool deduplicating parsed TypeTrees and field strings without fixed caps.</summary>
         public TypeTreeCanonicalPool TypeTreePool { get; } = new TypeTreeCanonicalPool();
 
@@ -136,6 +136,7 @@ namespace AssetStudio
             lock (diagnosticsLock)
             {
                 diagnostics.Clear();
+                diagnostics.TrimExcess();
             }
         }
 
@@ -818,6 +819,7 @@ namespace AssetStudio
 
             resourceFileReaders.Clear();
             bundleResourceFileReaders.Clear();
+            ownedResourceReaders.Clear();
         }
 
         private System.Threading.ManualResetEventSlim GetAssetsFileLoadEvent(string? fileName)
@@ -4176,6 +4178,51 @@ namespace AssetStudio
             }
         }
 
+        /// <summary>
+        /// Clears process-wide session caches held by core asset readers without resetting
+        /// persistent handle key origin IDs or user-configured decryption profiles.
+        /// </summary>
+        public static void TrimGlobalCaches()
+        {
+            try
+            {
+                UnityFsBlockStream.TrimGlobalCache(0);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                AddressablesCatalogDependencyResolver.ClearCache();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                DecryptionHelper.ClearSessionCaches();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                AssetHandle.ClearSourceHashCache();
+            }
+            catch
+            {
+            }
+
+            lock (activeManagersLock)
+            {
+                activeManagers.RemoveAll(static w => !w.TryGetTarget(out _));
+                activeManagers.TrimExcess();
+            }
+        }
+
         public void Clear()
         {
             Clear(resetSharedState: true);
@@ -4203,6 +4250,7 @@ namespace AssetStudio
                 LazyLoading = false;
                 ProjectRoot = null;
                 inferredFileProjectRoot = null;
+                TypeTreeStore = new TypeTreeStore();
                 LruCache.Clear();
                 ProjectIndex.Clear();
                 while (pendingAssetContainers.TryDequeue(out _))
@@ -4211,6 +4259,7 @@ namespace AssetStudio
 
                 filesToDispose = new List<SerializedFile>(assetsFileList);
                 assetsFileList.Clear();
+                assetsFileList.TrimExcess();
                 assetsFileListHash.Clear();
 
                 eventsToDispose = new List<ManualResetEventSlim>(assetsFileLoadEvents.Values);
@@ -4226,6 +4275,7 @@ namespace AssetStudio
                         streamsToDispose.Add(stream);
                     }
                 }
+                bundleStreams.Clear();
 
                 InvalidateFileIndices();
                 inferredUnityVersion = "";
@@ -4270,8 +4320,7 @@ namespace AssetStudio
 
             if (resetSharedState)
             {
-                DecryptionHelper.ClearSessionCaches();
-                AssetHandle.ClearSourceHashCache();
+                TrimGlobalCaches();
             }
         }
 
@@ -6441,6 +6490,7 @@ namespace AssetStudio
                 {
                     list.Clear();
                     map.Clear();
+                    map.TrimExcess();
                     currentEstimatedBytes = 0;
                 }
             }

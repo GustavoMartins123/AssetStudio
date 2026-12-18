@@ -661,9 +661,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 IsArenaMode = true;
 
                 _eagerExportableAssets.Clear();
+                _eagerExportableAssets.TrimExcess();
+                _eagerExportableAssets = new List<AssetItem>();
                 _eagerVisibleAssets.Clear();
+                _eagerVisibleAssets.TrimExcess();
+                _eagerVisibleAssets = new List<AssetItem>();
                 _lazyAssetItemsByHandleId.Clear();
+                _lazyAssetItemsByHandleId.TrimExcess();
+                _lazyAssetItemsByHandleId = new Dictionary<AssetHandleKey, AssetItem>();
                 _exportableAssetHandleIds.Clear();
+                _exportableAssetHandleIds.TrimExcess();
+                _exportableAssetHandleIds = new HashSet<AssetHandleKey>();
 
                 _exportableArenaIndices.Clear();
                 var arenaCount = arena.Count;
@@ -2160,20 +2168,41 @@ namespace AssetStudio.Avalonia.ViewModels
                 IsArenaMode = false;
 
                 _eagerExportableAssets.Clear();
+                _eagerExportableAssets.TrimExcess();
+                _eagerExportableAssets = new List<AssetItem>();
                 _eagerVisibleAssets.Clear();
-                VisibleItems.Clear();
-                VisibleItems.ReplaceBacking(_eagerVisibleAssets);
+                _eagerVisibleAssets.TrimExcess();
+                _eagerVisibleAssets = new List<AssetItem>();
+                VisibleItems.BeginUpdate();
+                try
+                {
+                    VisibleItems.Clear();
+                    VisibleItems.ReplaceBacking(_eagerVisibleAssets);
+                }
+                finally
+                {
+                    VisibleItems.EndUpdate();
+                }
 
                 _lazyAssetItemsByHandleId.Clear();
+                _lazyAssetItemsByHandleId.TrimExcess();
+                _lazyAssetItemsByHandleId = new Dictionary<AssetHandleKey, AssetItem>();
                 _exportableAssetHandleIds.Clear();
+                _exportableAssetHandleIds.TrimExcess();
+                _exportableAssetHandleIds = new HashSet<AssetHandleKey>();
                 _exportableAssetTypes.Clear();
+                _exportableAssetTypes.TrimExcess();
+                _exportableAssetTypes = new HashSet<ClassIDType>();
                 OnPropertyChanged(nameof(AvailableClassTypes));
 
                 _allAssetClasses.Clear();
+                _allAssetClasses.TrimExcess();
+                _allAssetClasses = new List<AssetClassItem>();
                 OnPropertyChanged(nameof(AllAssetClasses));
                 AssetClasses.Clear();
 
                 _selectedClassTypes.Clear();
+                _selectedClassTypes.TrimExcess();
                 IsAllTypesSelected = true;
                 OnPropertyChanged(nameof(SelectedClassTypes));
 
@@ -2184,7 +2213,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 SortAscending = true;
 
                 _selectedItems.Clear();
+                _selectedItems.TrimExcess();
                 _selectedKeys.Clear();
+                _selectedKeys.TrimExcess();
                 _primarySelectedItem = null;
                 _primarySelectedKey = default;
                 SelectedAssetCount = 0;

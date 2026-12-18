@@ -304,11 +304,12 @@ namespace AssetStudio
             }
         }
 
-        internal static void ClearSharedSegmentCache()
+        public static void ClearSharedSegmentCache()
         {
             lock (s_segmentCacheLock)
             {
                 s_sharedSegments.Clear();
+                s_sharedSegments.TrimExcess();
                 s_sharedSegmentLru.Clear();
                 s_sharedSegmentBytes = 0;
             }

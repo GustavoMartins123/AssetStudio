@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Updates;
 using Avalonia;
@@ -362,9 +363,17 @@ public partial class App : Application
                 nextWindow.Show();
                 nextWindow.Activate();
             },
-            teardownCurrentWindow: currentWindow.TeardownProjectSession,
+            teardownCurrentWindow: () =>
+            {
+                currentWindow.TeardownProjectSession();
+                currentWindow.DataContext = null;
+            },
             closeCurrentWindow: currentWindow.Close,
-            onAfterTransition: nextWindow => nextWindow.BeginRefreshProjects(selectedProjectId));
+            onAfterTransition: nextWindow =>
+            {
+                nextWindow.BeginRefreshProjects(selectedProjectId);
+                _ = ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync();
+            });
     }
 
     private void AssignDesktopMainWindow(Window nextWindow)

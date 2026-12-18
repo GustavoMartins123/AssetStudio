@@ -96,6 +96,7 @@ public partial class ProjectManagerWindow : Window
         ViewModel.ShowError = null;
         ViewModel.LaunchProject = null;
         ViewModel.Dispose();
+        DataContext = null;
         base.OnClosed(e);
     }
 

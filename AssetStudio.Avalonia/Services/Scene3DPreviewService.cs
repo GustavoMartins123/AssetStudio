@@ -1094,6 +1094,12 @@ public static class Scene3DSceneBuilder
     private static EffectiveLightingCacheEntry? _cachedSceneEffectiveLighting;
     private static EffectiveLightingCacheEntry? _cachedStudioEffectiveLighting;
 
+    public static void ClearStaticLightingCache()
+    {
+        Volatile.Write(ref _cachedSceneEffectiveLighting, null);
+        Volatile.Write(ref _cachedStudioEffectiveLighting, null);
+    }
+
     public static Scene3DEffectiveLighting ComputeEffectiveLighting(
         IReadOnlyList<Scene3DLightInfo>? sceneLights,
         bool useSceneLights,
