@@ -821,6 +821,9 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     [Fact]
     public void ReadPixels_ReturnsCurrentFrameAndPreservesPreviousPixels()
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var device = new OpenGlPreviewDevice();
         using var context = device.EnterContextScope();
         const int width = 257, height = 129;
@@ -849,6 +852,9 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     [Fact]
     public void ReadPixels_PreservesDepthAndColorFormats()
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var device = new OpenGlPreviewDevice();
         using var context = device.EnterContextScope();
         const int width = 5, height = 3;
@@ -881,6 +887,9 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     [Fact]
     public void DrawVertices_UsesBoundVertexStreamWithoutAnIndexBuffer()
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var device = new OpenGlPreviewDevice(forceSoftware: null);
         using var context = device.EnterContextScope();
         const int size = 32;
@@ -1038,6 +1047,44 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
             Assert.Equal(255, slice1[center + 2]);
             Assert.Equal(255, slice1[center + 3]);
         }
+    }
+
+    [Fact]
+    public void TranslateGraphics_SynthesizedLayerGeometryShader_MatchesAdjacentStageVaryingNames()
+    {
+        var translated = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(
+            TestDxbc.BuildLayerSelectVs(),
+            TestDxbc.BuildCb0ColorPs(),
+            GlslTargetProfile.OpenGl41Core));
+
+        Assert.True(translated.UsesSynthesizedLayerGeometryShader);
+        Assert.NotNull(translated.Geometry);
+        Assert.NotNull(translated.Fragment);
+
+        static HashSet<string> ParseVaryings(string glsl, string direction)
+        {
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            var matches = System.Text.RegularExpressions.Regex.Matches(
+                glsl,
+                $@"layout\s*\(\s*location\s*=\s*\d+\s*\)\s*(?:(?:flat|smooth|noperspective|centroid|sample)\s+)*{direction}\s+(?:int|vec4)\s+(\w+)\s*(?:\[\s*\])?\s*;");
+            foreach (System.Text.RegularExpressions.Match match in matches)
+            {
+                names.Add(match.Groups[1].Value);
+            }
+            return names;
+        }
+
+        var vsOuts = ParseVaryings(translated.Vertex.GlslSource, "out");
+        var gsIns = ParseVaryings(translated.Geometry!.GlslSource, "in");
+        var gsOuts = ParseVaryings(translated.Geometry.GlslSource, "out");
+        var psIns = ParseVaryings(translated.Fragment!.GlslSource, "in");
+
+        Assert.Contains("dxbc_layer_out", vsOuts);
+        Assert.NotEmpty(gsIns);
+        Assert.All(gsIns, name => Assert.Contains(name, vsOuts));
+        Assert.NotEmpty(psIns);
+        Assert.All(psIns, name => Assert.Contains(name, gsOuts));
+        Assert.Empty(gsIns.Intersect(gsOuts, StringComparer.Ordinal));
     }
 
     [Fact]

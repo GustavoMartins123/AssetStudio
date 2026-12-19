@@ -23,6 +23,8 @@ public sealed class RenderStageMetricsTests
             return;
         if (backend == "Vulkan" && !VulkanPreviewDevice.IsAvailable(out _, forceSoftware: false))
             return;
+        if (backend == "OpenGL" && OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
 
         IShaderPreviewDevice device = backend switch
         {

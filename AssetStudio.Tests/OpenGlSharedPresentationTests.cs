@@ -17,6 +17,9 @@ public sealed class OpenGlSharedPresentationTests
     [Fact]
     public void SharedViewportReleasesReadbackTextureAndRecreatesItAtTheCaptureSize()
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var consumer = OpenGlOffscreenContext.Create();
         using var current = consumer.EnterScope();
         using var viewport = OpenGlOffscreenContext.Viewport.Capture(consumer.GetProcAddress);
@@ -57,8 +60,13 @@ public sealed class OpenGlSharedPresentationTests
     }
 
     [Fact]
-    public Task SharedTexture_PreservesColorsAcrossRepaintsResizeAndDroppedFrames() =>
-        Task.Factory.StartNew(VerifySharedTexture, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    public Task SharedTexture_PreservesColorsAcrossRepaintsResizeAndDroppedFrames()
+    {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return Task.CompletedTask;
+
+        return Task.Factory.StartNew(VerifySharedTexture, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+    }
 
     private static void VerifySharedTexture()
     {

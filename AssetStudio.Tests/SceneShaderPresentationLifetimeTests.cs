@@ -16,6 +16,9 @@ public sealed class SceneShaderPresentationLifetimeTests
     [Fact]
     public void SceneClearSurvivesReplacementBeforeTheNextPaint()
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var context = OpenGlOffscreenContext.Create();
         using var current = context.EnterScope();
         GL.LoadBindings(new Bindings(context));
@@ -45,6 +48,9 @@ public sealed class SceneShaderPresentationLifetimeTests
     [Fact]
     public void SharedPresentationReleasesUploadsAndReusesTheSurfaceAcrossSlots()
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var context = OpenGlOffscreenContext.Create();
         using var current = context.EnterScope();
         GL.LoadBindings(new Bindings(context));
@@ -77,6 +83,9 @@ public sealed class SceneShaderPresentationLifetimeTests
     [Fact]
     public void ResizeReleasesBothUploadBuffersEvenIfOnlyOneNewFrameArrives()
     {
+        if (OperatingSystem.IsWindows() && !OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
         using var context = OpenGlOffscreenContext.Create();
         using var current = context.EnterScope();
         GL.LoadBindings(new Bindings(context));

@@ -84,11 +84,11 @@ internal static class DxbcToGlslTranslator
         var allocator = new BindingAllocator();
 
         // Determine inter-stage output interface for each stage
-        var vsOutInterface = StageInterfaceMap.BuildFromOutputs(vsProgram.Outputs);
-        StageInterfaceMap? tcsOutInterface = hsProgram != null ? StageInterfaceMap.BuildFromOutputs(hsProgram.Outputs) : null;
-        StageInterfaceMap? tcsPatchInterface = hsProgram != null ? StageInterfaceMap.BuildFromOutputs(hsProgram.PatchConstants) : null;
-        StageInterfaceMap? tesOutInterface = dsProgram != null ? StageInterfaceMap.BuildFromOutputs(dsProgram.Outputs) : null;
-        StageInterfaceMap? gsOutInterface = gsProgram != null ? StageInterfaceMap.BuildFromOutputs(gsProgram.Outputs) : null;
+        var vsOutInterface = StageInterfaceMap.BuildFromOutputs(vsProgram.Outputs, "vs_io");
+        StageInterfaceMap? tcsOutInterface = hsProgram != null ? StageInterfaceMap.BuildFromOutputs(hsProgram.Outputs, "tcs_io") : null;
+        StageInterfaceMap? tcsPatchInterface = hsProgram != null ? StageInterfaceMap.BuildFromOutputs(hsProgram.PatchConstants, "patch_io") : null;
+        StageInterfaceMap? tesOutInterface = dsProgram != null ? StageInterfaceMap.BuildFromOutputs(dsProgram.Outputs, "tes_io") : null;
+        StageInterfaceMap? gsOutInterface = gsProgram != null ? StageInterfaceMap.BuildFromOutputs(gsProgram.Outputs, "gs_io") : null;
 
         bool vsAppliesClipTransform = hsProgram == null && gsProgram == null && !synthesizeLayerGs;
         var vsEmitter = new StageEmitter(
@@ -176,9 +176,10 @@ internal static class DxbcToGlslTranslator
         }
         else if (synthesizeLayerGs)
         {
-            string synthGs = EmitSynthesizedLayerGeometryShader(profile, vsOutInterface, vsEmitter.SynthesizedLayerLocation);
+            var synthGsOutInterface = StageInterfaceMap.BuildFromOutputs(vsProgram.Outputs, "sgs_io");
+            string synthGs = EmitSynthesizedLayerGeometryShader(profile, vsOutInterface, synthGsOutInterface, vsEmitter.SynthesizedLayerLocation);
             gsStage = new TranslatedGlslStage(DxbcShaderStage.Geometry, synthGs);
-            psProducerInterface = vsOutInterface;
+            psProducerInterface = synthGsOutInterface;
         }
         else
         {
@@ -289,24 +290,29 @@ internal static class DxbcToGlslTranslator
 
     private static string EmitSynthesizedLayerGeometryShader(
         GlslTargetProfile profile,
-        StageInterfaceMap iface,
+        StageInterfaceMap inputInterface,
+        StageInterfaceMap outputInterface,
         int layerLocation)
     {
         var sb = new StringBuilder();
         sb.AppendLine($"#version {profile.GlslVersion} core");
         sb.AppendLine("layout(triangles) in;");
         sb.AppendLine("layout(triangle_strip, max_vertices = 3) out;");
-        sb.AppendLine($"layout(location = {layerLocation}) flat in int dxbc_layer_in[];");
+        sb.AppendLine($"layout(location = {layerLocation}) flat in int dxbc_layer_out[];");
 
-        foreach (var slot in iface.VaryingSlots)
+        foreach (var slot in inputInterface.VaryingSlots)
         {
             string flat = slot.Flat ? "flat " : "";
-            sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+            sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}[];");
+        }
+        foreach (var slot in outputInterface.VaryingSlots)
+        {
+            string flat = slot.Flat ? "flat " : "";
             sb.AppendLine($"layout(location = {slot.Location}) {flat}out vec4 {slot.GlslName};");
         }
 
         sb.AppendLine("void main() {");
-        sb.AppendLine("    int layer = dxbc_layer_in[0];");
+        sb.AppendLine("    int layer = dxbc_layer_out[0];");
         sb.AppendLine("    for (int i = 0; i < 3; ++i) {");
         sb.AppendLine("        gl_Layer = layer;");
         sb.AppendLine("        vec4 pos = gl_in[i].gl_Position;");
@@ -319,9 +325,10 @@ internal static class DxbcToGlslTranslator
             sb.AppendLine("        pos.z = pos.z * 2.0 - pos.w;");
         }
         sb.AppendLine("        gl_Position = pos;");
-        foreach (var slot in iface.VaryingSlots)
+        foreach (var slot in outputInterface.VaryingSlots)
         {
-            sb.AppendLine($"        {slot.GlslName} = {slot.GlslName}_in[i];");
+            var src = inputInterface.ByRegister[slot.Register];
+            sb.AppendLine($"        {slot.GlslName} = {src.GlslName}[i];");
         }
         sb.AppendLine("        EmitVertex();");
         sb.AppendLine("    }");
@@ -363,7 +370,7 @@ internal static class DxbcToGlslTranslator
         public uint? ClipDistance1Register { get; private set; }
         public int NextFreeLocation { get; private set; }
 
-        public static StageInterfaceMap BuildFromOutputs(IReadOnlyList<DxbcSignatureElement> outputs)
+        public static StageInterfaceMap BuildFromOutputs(IReadOnlyList<DxbcSignatureElement> outputs, string prefix)
         {
             var map = new StageInterfaceMap();
             int loc = 0;
@@ -398,7 +405,7 @@ internal static class DxbcToGlslTranslator
                 if (!map.ByRegister.TryGetValue(elem.Register, out var slot))
                 {
                     bool flat = elem.ComponentType is DxbcComponentType.SInt32 or DxbcComponentType.UInt32;
-                    slot = new VaryingSlot(elem.Register, loc++, $"v_io_{elem.Register}", elem.ComponentType, flat);
+                    slot = new VaryingSlot(elem.Register, loc++, $"{prefix}_{elem.Register}", elem.ComponentType, flat);
                     map.ByRegister.Add(elem.Register, slot);
                     map.VaryingSlots.Add(slot);
                 }
@@ -1280,7 +1287,7 @@ internal static class DxbcToGlslTranslator
                     foreach (var slot in _producerInterface.VaryingSlots)
                     {
                         string flat = slot.Flat ? "flat " : "";
-                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}[];");
                     }
                 }
                 if (_outputInterface != null)
@@ -1299,7 +1306,7 @@ internal static class DxbcToGlslTranslator
                     foreach (var slot in _producerInterface.VaryingSlots)
                     {
                         string flat = slot.Flat ? "flat " : "";
-                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}[];");
                     }
                 }
                 if (_outputInterface != null)
@@ -1315,7 +1322,7 @@ internal static class DxbcToGlslTranslator
                     int baseLoc = _outputInterface?.NextFreeLocation ?? 0;
                     foreach (var slot in _outputPatchInterface.VaryingSlots)
                     {
-                        sb.AppendLine($"layout(location = {baseLoc + slot.Location}) patch out vec4 patch_out_{slot.Register};");
+                        sb.AppendLine($"layout(location = {baseLoc + slot.Location}) patch out vec4 {slot.GlslName};");
                     }
                 }
             }
@@ -1326,7 +1333,7 @@ internal static class DxbcToGlslTranslator
                     foreach (var slot in _producerInterface.VaryingSlots)
                     {
                         string flat = slot.Flat ? "flat " : "";
-                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}_in[];");
+                        sb.AppendLine($"layout(location = {slot.Location}) {flat}in vec4 {slot.GlslName}[];");
                     }
                 }
                 if (_producerPatchInterface != null)
@@ -1334,7 +1341,7 @@ internal static class DxbcToGlslTranslator
                     int baseLoc = _producerInterface?.NextFreeLocation ?? 0;
                     foreach (var slot in _producerPatchInterface.VaryingSlots)
                     {
-                        sb.AppendLine($"layout(location = {baseLoc + slot.Location}) patch in vec4 patch_in_{slot.Register};");
+                        sb.AppendLine($"layout(location = {baseLoc + slot.Location}) patch in vec4 {slot.GlslName};");
                     }
                 }
                 if (_outputInterface != null)
@@ -1545,7 +1552,7 @@ internal static class DxbcToGlslTranslator
                     {
                         if (_producerInterface.ByRegister.TryGetValue(slot.Register, out var src))
                         {
-                            sb.AppendLine($"    {slot.GlslName}[gl_InvocationID] = {src.GlslName}_in[gl_InvocationID];");
+                            sb.AppendLine($"    {slot.GlslName}[gl_InvocationID] = {src.GlslName}[gl_InvocationID];");
                         }
                     }
                 }
@@ -1567,9 +1574,9 @@ internal static class DxbcToGlslTranslator
                     string comp = CompChar(FirstMaskBit(pc.Mask));
                     sb.AppendLine($"        gl_TessLevelInner[{pc.SemanticIndex}] = opc{pc.Register}.{comp};");
                 }
-                else if (_outputPatchInterface != null && _outputPatchInterface.ByRegister.ContainsKey(pc.Register))
+                else if (_outputPatchInterface != null && _outputPatchInterface.ByRegister.TryGetValue(pc.Register, out var patchSlot))
                 {
-                    sb.AppendLine($"        patch_out_{pc.Register} = opc{pc.Register};");
+                    sb.AppendLine($"        {patchSlot.GlslName} = opc{pc.Register};");
                 }
             }
             sb.AppendLine("    }");
@@ -3334,7 +3341,7 @@ internal static class DxbcToGlslTranslator
                 }
                 if (_producerInterface.ByRegister.TryGetValue(reg, out var slot))
                 {
-                    return $"{slot.GlslName}_in[{vIdx}]";
+                    return $"{slot.GlslName}[{vIdx}]";
                 }
             }
             return "vec4(0.0)";
@@ -3343,9 +3350,9 @@ internal static class DxbcToGlslTranslator
         private string FormatPatchConstantInput(DxbcOperand op)
         {
             uint reg = op.Indices[0].Immediate;
-            if (_producerPatchInterface != null && _producerPatchInterface.ByRegister.ContainsKey(reg))
+            if (_producerPatchInterface != null && _producerPatchInterface.ByRegister.TryGetValue(reg, out var patchSlot))
             {
-                return $"patch_in_{reg}";
+                return patchSlot.GlslName;
             }
             return "vec4(0.0)";
         }
