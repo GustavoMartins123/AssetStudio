@@ -47,6 +47,17 @@ namespace AssetStudio.Fuzzing.Targets
             Dictionary = Dictionaries.ArchiveSecurity
         };
 
+        private static readonly AddressablesCatalogUpdateOptions FuzzCatalogUpdateOptions = new()
+        {
+            BundleNameMatch = "fuzz_bundle",
+            ExplicitCrc32 = 0x12345678u,
+            ExplicitBundleSize = 4096L,
+            UpdateBundleHash = true,
+            UpdateSidecarHash = false,
+            CreateBackup = false,
+            OverwriteOutput = true
+        };
+
         public IEnumerable<NamedSeed> BuiltinSeeds()
         {
             yield return new NamedSeed("path_vectors_adversarial", BuildPathVectorSeed());
@@ -59,11 +70,14 @@ namespace AssetStudio.Fuzzing.Targets
             yield return new NamedSeed("zip_unix_symlink_apk", BuildUnixSymlinkZipSeed(isAsmod: false));
             yield return new NamedSeed("zip_forged_size_bomb", BuildForgedSizeDeflateZipSeed());
             yield return new NamedSeed("zip_high_ratio_bomb", BuildZipBombSeed(isAsmod: false));
+            yield return new NamedSeed("addressables_v1_catalog_json", BuildAddressablesV1CatalogJsonSeed());
+            yield return new NamedSeed("addressables_v2_catalog_bin", BuildAddressablesV2CatalogBinSeed(malformedCycle: false));
+            yield return new NamedSeed("addressables_v2_malformed_cycle", BuildAddressablesV2CatalogBinSeed(malformedCycle: true));
         }
 
         public byte[] Generate(FuzzRng rng)
         {
-            return rng.Next(8) switch
+            return rng.Next(11) switch
             {
                 0 => BuildRandomPathVectorBlob(rng),
                 1 => BuildValidAsmodSeed(),
@@ -72,7 +86,10 @@ namespace AssetStudio.Fuzzing.Targets
                 4 => BuildZipBombSeed(rng.NextBool()),
                 5 => BuildApkValidSeed(),
                 6 => BuildTraversalZipSeed(),
-                _ => BuildForgedSizeDeflateZipSeed()
+                7 => BuildForgedSizeDeflateZipSeed(),
+                8 => BuildAddressablesV1CatalogJsonSeed(),
+                9 => BuildAddressablesV2CatalogBinSeed(malformedCycle: false),
+                _ => BuildAddressablesV2CatalogBinSeed(malformedCycle: true)
             };
         }
 
@@ -96,12 +113,113 @@ namespace AssetStudio.Fuzzing.Targets
             {
                 FuzzZipArchiveSurface(data, sandboxRoot, context, fb);
             }
+            else if (HasBinaryCatalogMagic(data))
+            {
+                FuzzAddressablesV2Surface(data, sandboxRoot, context, fb);
+            }
+            else if (LooksLikeAddressablesJson(data))
+            {
+                FuzzAddressablesV1Surface(data, sandboxRoot, context, fb);
+            }
             else
             {
                 FuzzPathGuardSurface(data, sandboxRoot, fb);
             }
 
             return fb.ToString();
+        }
+
+        private static bool HasBinaryCatalogMagic(byte[] data) =>
+            data.Length >= 4
+            && BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(0, 4)) == AddressablesCatalogDependencyResolver.BinaryCatalogMagic;
+
+        private static bool LooksLikeAddressablesJson(byte[] data)
+        {
+            int i = 0;
+            if (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
+            {
+                i = 3;
+            }
+            while (i < data.Length && (data[i] == (byte)' ' || data[i] == (byte)'\t' || data[i] == (byte)'\r' || data[i] == (byte)'\n'))
+            {
+                i++;
+            }
+            if (i >= data.Length || data[i] != (byte)'{')
+            {
+                return false;
+            }
+            return data.AsSpan().IndexOf("\"m_InternalIds\""u8) >= 0
+                || data.AsSpan().IndexOf("\"m_EntryDataString\""u8) >= 0;
+        }
+
+        private static void FuzzAddressablesV2Surface(byte[] data, string sandboxRoot, FuzzContext context, Feedback fb)
+        {
+            if (AddressablesCatalogDependencyResolver.TryParseBinaryCatalogBytes(data, Path.Combine(sandboxRoot, "catalog.bin"), sandboxRoot, out var catalog)
+                && catalog != null)
+            {
+                fb.Add($"addrv2:ok={Fz.Bucket(catalog.Bundles.Count)}");
+                AssertResolvedCatalogPathsContained(catalog, sandboxRoot);
+            }
+            else
+            {
+                fb.Add("addrv2:rej");
+            }
+
+            string catPath = context.WriteScratch("fuzz-catalog.bin", data);
+            string outCatPath = Path.Combine(context.ScratchDirectory, "fuzz-catalog.out.bin");
+            string bundlePath = context.WriteScratch("fuzz.bundle", new byte[] { 1, 2, 3, 4 });
+
+            _ = AddressablesCatalogUpdater.TryVerifyCatalogAndHash(catPath, out _, requireSidecarHashIfPresent: false);
+            Fz.Controlled(() =>
+            {
+                var updated = AddressablesCatalogUpdater.UpdateCatalogForBundle(catPath, bundlePath, outCatPath, FuzzCatalogUpdateOptions);
+                fb.Add($"addrv2:upd={Fz.Bucket(updated.UpdatedEntryCount)}");
+            }, fb, "addrv2-upd");
+        }
+
+        private static void FuzzAddressablesV1Surface(byte[] data, string sandboxRoot, FuzzContext context, Feedback fb)
+        {
+            string catPath = context.WriteScratch("fuzz-catalog.json", data);
+            if (AddressablesCatalogDependencyResolver.TryParseJsonCatalog(catPath, out var catalog) && catalog != null)
+            {
+                fb.Add($"addrv1:ok={Fz.Bucket(catalog.Bundles.Count)}");
+                AssertResolvedCatalogPathsContained(catalog, sandboxRoot);
+            }
+            else
+            {
+                fb.Add("addrv1:rej");
+            }
+
+            string outCatPath = Path.Combine(context.ScratchDirectory, "fuzz-catalog.out.json");
+            string bundlePath = context.WriteScratch("fuzz.bundle", new byte[] { 1, 2, 3, 4 });
+
+            _ = AddressablesCatalogUpdater.TryVerifyCatalogAndHash(catPath, out _, requireSidecarHashIfPresent: false);
+            Fz.Controlled(() =>
+            {
+                var updated = AddressablesCatalogUpdater.UpdateCatalogForBundle(catPath, bundlePath, outCatPath, FuzzCatalogUpdateOptions);
+                fb.Add($"addrv1:upd={Fz.Bucket(updated.UpdatedEntryCount)}");
+            }, fb, "addrv1-upd");
+        }
+
+        private static void AssertResolvedCatalogPathsContained(ParsedAddressablesCatalog catalog, string sandboxRoot)
+        {
+            int checkedCount = 0;
+            foreach (var node in catalog.Bundles)
+            {
+                if (checkedCount++ >= 64)
+                {
+                    break;
+                }
+
+                string? resolved = AddressablesCatalogDependencyResolver.TryResolveLocalBundlePath(catalog, node.InternalId, sandboxRoot);
+                if (!string.IsNullOrEmpty(resolved)
+                    && !SafePathValidator.IsPathWithinRoot(sandboxRoot, resolved, allowEqualToRoot: false)
+                    && (string.IsNullOrEmpty(catalog.CatalogDirectory)
+                        || !SafePathValidator.IsPathWithinRoot(catalog.CatalogDirectory, resolved, allowEqualToRoot: false)))
+                {
+                    throw new InvalidOperationException($"Addressables catalog resolved '{node.InternalId}' outside allowed roots '{sandboxRoot}' / '{catalog.CatalogDirectory}': '{resolved}'.");
+                }
+            }
         }
 
         private static void FuzzPathGuardSurface(byte[] data, string sandboxRoot, Feedback fb)
@@ -568,6 +686,140 @@ namespace AssetStudio.Fuzzing.Targets
             bw.Write(cdSize);
             bw.Write(cdOffset);
             bw.Write((ushort)0);
+            bw.Flush();
+            return ms.ToArray();
+        }
+
+        private static byte[] BuildAddressablesV1CatalogJsonSeed()
+        {
+            using var bucketMs = new MemoryStream();
+            using (var bbw = new BinaryWriter(bucketMs, Encoding.UTF8, leaveOpen: true))
+            {
+                bbw.Write(1);
+                bbw.Write(0);
+                bbw.Write(2);
+                bbw.Write(0);
+                bbw.Write(1);
+            }
+
+            using var extraMs = new MemoryStream();
+            using var entryMs = new MemoryStream();
+            using (var ebw = new BinaryWriter(entryMs, Encoding.UTF8, leaveOpen: true))
+            using (var xbw = new BinaryWriter(extraMs, Encoding.UTF8, leaveOpen: true))
+            {
+                ebw.Write(2);
+                int dataIdx = (int)extraMs.Position;
+                string optJson = "{\"m_BundleName\":\"fuzz_bundle\",\"m_Hash\":\"00112233445566778899aabbccddeeff\",\"m_Crc\":12345,\"m_BundleSize\":4096}";
+                xbw.Write((byte)7);
+                byte[] asm = Encoding.ASCII.GetBytes("Unity.ResourceManager");
+                xbw.Write((byte)asm.Length);
+                xbw.Write(asm);
+                byte[] cls = Encoding.ASCII.GetBytes("AssetBundleRequestOptions");
+                xbw.Write((byte)cls.Length);
+                xbw.Write(cls);
+                byte[] jsonBytes = Encoding.Unicode.GetBytes(optJson);
+                xbw.Write(jsonBytes.Length);
+                xbw.Write(jsonBytes);
+
+                ebw.Write(0); ebw.Write(0); ebw.Write(0); ebw.Write(0); ebw.Write(dataIdx); ebw.Write(0); ebw.Write(0);
+                ebw.Write(1); ebw.Write(1); ebw.Write(0); ebw.Write(0); ebw.Write(-1); ebw.Write(0); ebw.Write(0);
+            }
+
+            string catalog = JsonSerializer.Serialize(new
+            {
+                m_LocatorId = "AddressablesMainContentCatalog",
+                m_ProviderIds = new[]
+                {
+                    "UnityEngine.ResourceManagement.ResourceProviders.AssetBundleProvider",
+                    "UnityEngine.ResourceManagement.ResourceProviders.BundledAssetProvider"
+                },
+                m_InternalIdPrefixes = new[] { "{UnityEngine.AddressableAssets.Addressables.RuntimePath}/" },
+                m_InternalIds = new[] { "0#fuzz.bundle", "Assets/Fuzz/Root.prefab" },
+                m_KeyDataString = Convert.ToBase64String(new byte[] { 1, 0, 0, 0, 0, 0, 0, 0, 0 }),
+                m_BucketDataString = Convert.ToBase64String(bucketMs.ToArray()),
+                m_EntryDataString = Convert.ToBase64String(entryMs.ToArray()),
+                m_ExtraDataString = Convert.ToBase64String(extraMs.ToArray())
+            });
+            return Encoding.UTF8.GetBytes(catalog);
+        }
+
+        private static byte[] BuildAddressablesV2CatalogBinSeed(bool malformedCycle)
+        {
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+
+            const uint keysOffset = 36u;
+            const int keysByteSize = 8;
+            bw.Write(new byte[32]);
+            bw.Write(keysByteSize);
+            bw.Write(new byte[keysByteSize]);
+
+            uint WriteAsciiString(string s)
+            {
+                byte[] bytes = Encoding.ASCII.GetBytes(s);
+                bw.Write(bytes.Length);
+                uint off = (uint)ms.Position;
+                bw.Write(bytes);
+                return off;
+            }
+
+            uint idOffset = WriteAsciiString("AddressablesMainContentCatalog");
+            uint providerOffset = WriteAsciiString("UnityEngine.ResourceManagement.ResourceProviders.AssetBundleProvider");
+            uint keyOff = WriteAsciiString("fuzz_bundle");
+            uint internalIdOff;
+            if (malformedCycle)
+            {
+                uint nodeOff = (uint)ms.Position;
+                uint selfId = nodeOff | 0x40000000u;
+                bw.Write(selfId);
+                bw.Write(selfId);
+                internalIdOff = selfId;
+            }
+            else
+            {
+                internalIdOff = WriteAsciiString("{UnityEngine.AddressableAssets.Addressables.RuntimePath}/StandaloneWindows64/fuzz.bundle");
+            }
+
+            uint hashOff = (uint)ms.Position;
+            bw.Write(new byte[16]);
+            uint bundleNameOff = WriteAsciiString("fuzz_bundle");
+            uint serializedDataOff = (uint)ms.Position;
+            bw.Write(hashOff);
+            bw.Write(bundleNameOff);
+            bw.Write(12345u);
+            bw.Write(4096u);
+            bw.Write(uint.MaxValue);
+
+            uint extraDataOff = (uint)ms.Position;
+            bw.Write(uint.MaxValue);
+            bw.Write(serializedDataOff);
+
+            uint locOff = (uint)ms.Position;
+            bw.Write(keyOff);
+            bw.Write(internalIdOff);
+            bw.Write(providerOffset);
+            bw.Write(uint.MaxValue);
+            bw.Write(0);
+            bw.Write(extraDataOff);
+            bw.Write(uint.MaxValue);
+
+            bw.Write(4);
+            uint locSetOff = (uint)ms.Position;
+            bw.Write(locOff);
+
+            ms.Position = keysOffset;
+            bw.Write(keyOff);
+            bw.Write(locSetOff);
+
+            ms.Position = 0;
+            bw.Write(AddressablesCatalogDependencyResolver.BinaryCatalogMagic);
+            bw.Write(2);
+            bw.Write(keysOffset);
+            bw.Write(idOffset);
+            bw.Write(uint.MaxValue);
+            bw.Write(uint.MaxValue);
+            bw.Write(uint.MaxValue);
+            bw.Write(uint.MaxValue);
             bw.Flush();
             return ms.ToArray();
         }

@@ -14,7 +14,7 @@ namespace AssetStudio.CLI
         public const string CommandName = "export-scene";
 
         public const string Usage =
-            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--additive-scene <file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--render-pipeline builtin|auto|urp|hdrp] [--terrain-mode mesh|native] [--native-terrain] [--include-physics] [--script-recovery-mode none|recovered|stubs-for-missing|stubs-only] [--generate-stubs] [--il2cpp-dummy-dir <dir>] [--validate-ui-resolutions] [--verify-unity-editor] [--unity-editor-exe <path>] [--roundtrip-report <json>] [--no-ui] [--no-particles] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
+            "export-scene <input> --output <dir or file> [--mode glb|gltf|fbx|unity-project|prefab|unitypackage] [--scene-name <name>] [--file <name or source path>] [--path-id <id>] [--filter <substring>] [--root <file> <id>] [--clip <file> <id>] [--material <file> <id>] [--texture <file> <id>] [--dependency <serialized file>] [--additive-scene <file>] [--assemblies <Managed folder>] [--also-package [path.unitypackage]] [--include-inactive|--active-only] [--lod lod0|all] [--render-pipeline builtin|auto|urp|hdrp] [--terrain-mode mesh|native] [--native-terrain] [--include-physics] [--script-recovery-mode none|recovered|stubs-for-missing|stubs-only] [--generate-stubs] [--il2cpp-dummy-dir <dir>] [--validate-ui-resolutions] [--verify-unity-editor] [--unity-editor-exe <path>] [--roundtrip-report <json>] [--no-ui] [--no-particles] [--no-timelines] [--no-prefab-variants] [--no-cameras-lights] [--no-manifest] [--ascii] [--combine-meshes] [--scale <float>] [--image-format png|webp|tga|jpeg|bmp] [--report <json>] [--format text|json] [--json]";
 
         public const string UnityRoundtripCommandName = "unity-roundtrip";
 
@@ -95,6 +95,8 @@ namespace AssetStudio.CLI
             stdout.WriteLine("  --roundtrip-report <file.json> Write UnityReconstructionIntegrityReport JSON after verification");
             stdout.WriteLine("  --no-ui                        Disable UI Canvas component export in unity-project/prefab");
             stdout.WriteLine("  --no-particles                 Disable ParticleSystem component export in unity-project/prefab");
+            stdout.WriteLine("  --no-timelines                 Disable PlayableDirector and TimelineAsset export in unity-project/prefab");
+            stdout.WriteLine("  --no-prefab-variants           Disable PrefabInstance and Prefab Variant reconstruction in unity-project/prefab");
             stdout.WriteLine("  --no-cameras-lights            Exclude Camera and Light components in glb/gltf");
             stdout.WriteLine("  --no-manifest                  Skip writing scene/project manifest JSON");
             stdout.WriteLine("  --ascii                        Write ASCII FBX instead of binary FBX (fbx mode)");
@@ -136,6 +138,8 @@ namespace AssetStudio.CLI
             string? roundtripReportPath = null;
             bool exportUi = true;
             bool exportParticles = true;
+            bool exportTimelines = true;
+            bool exportPrefabVariants = true;
             bool exportPhysics = false;
             bool exportCamerasAndLights = true;
             bool writeManifest = true;
@@ -356,6 +360,14 @@ namespace AssetStudio.CLI
                 {
                     exportParticles = false;
                 }
+                else if (string.Equals(arg, "--no-timelines", StringComparison.Ordinal))
+                {
+                    exportTimelines = false;
+                }
+                else if (string.Equals(arg, "--no-prefab-variants", StringComparison.Ordinal))
+                {
+                    exportPrefabVariants = false;
+                }
                 else if (string.Equals(arg, "--no-cameras-lights", StringComparison.Ordinal))
                 {
                     exportCamerasAndLights = false;
@@ -453,6 +465,8 @@ namespace AssetStudio.CLI
                 ["lodMode"] = lodMode.ToString(),
                 ["exportUiComponents"] = exportUi.ToString(CultureInfo.InvariantCulture),
                 ["exportParticleSystems"] = exportParticles.ToString(CultureInfo.InvariantCulture),
+                ["exportPlayableDirectors"] = exportTimelines.ToString(CultureInfo.InvariantCulture),
+                ["exportPrefabInstances"] = exportPrefabVariants.ToString(CultureInfo.InvariantCulture),
                 ["exportCamerasAndLights"] = exportCamerasAndLights.ToString(CultureInfo.InvariantCulture),
                 ["imageFormat"] = imageFormat.ToString().ToLowerInvariant()
             };
@@ -754,6 +768,7 @@ namespace AssetStudio.CLI
 
                     ExportReport report;
                     string successTextLine;
+                    UnityProjectExportResult? unityExportResult = null;
 
                     switch (mode)
                     {
@@ -998,6 +1013,8 @@ namespace AssetStudio.CLI
                                 ExportColliderAuxiliaryMeshes = true,
                                 ExportUiComponents = exportUi,
                                 ExportParticleSystems = exportParticles,
+                                ExportPlayableDirectors = exportTimelines,
+                                ExportPrefabInstances = exportPrefabVariants,
                                 ExportPhysicsComponents = exportPhysics,
                                 ScriptRecoveryMode = scriptRecoveryMode,
                                 GenerateMonoBehaviourStubs = generateStubs,
@@ -1080,6 +1097,7 @@ namespace AssetStudio.CLI
                                     ? exporterService.ExportPrefabToUnityProject(roots[0], unityOptions, progressCallback: null, cancellationToken: cancellationToken)
                                     : exporterService.ExportSceneToUnityProject(roots, unityOptions, progressCallback: null, cancellationToken: cancellationToken);
                             }
+                            unityExportResult = unityResult;
                             resolverContext.ReleasePooledReaders();
 
                             string effectiveDestination = isPackageOnly && !string.IsNullOrWhiteSpace(packageOutPath)
@@ -1241,6 +1259,18 @@ namespace AssetStudio.CLI
                     fallbackInputPath: Path.GetFullPath(inputPath),
                     fallbackOutputDir: CliExportAutomation.SafeFullPath(outputPath),
                     extraOptions: reportOptions);
+
+                    if (unityExportResult != null)
+                    {
+                        return EmitEnrichedUnityProjectReportAndExit(
+                            normalized,
+                            unityExportResult,
+                            reportPath,
+                            jsonStdout,
+                            stdout,
+                            stderr,
+                            successTextLine);
+                    }
 
                     return CliExportAutomation.EmitExportReportAndExit(
                         normalized,
@@ -1528,6 +1558,229 @@ namespace AssetStudio.CLI
             }
 
             return types;
+        }
+
+        private static int EmitEnrichedUnityProjectReportAndExit(
+            ExportReport report,
+            UnityProjectExportResult unityResult,
+            string? reportPath,
+            bool jsonStdout,
+            TextWriter stdout,
+            TextWriter stderr,
+            string textSuccessLine)
+        {
+            var manifest = unityResult.Manifest;
+            var stats = manifest?.Statistics;
+            var additiveScenes = manifest?.AdditiveScenes ?? new List<UnityAdditiveSceneManifestEntry>();
+            var prefabLineageNotes = manifest?.PrefabLineageNotes ?? new List<string>();
+            var timelineExports = manifest?.TimelineExports ?? new List<UnityProjectTimelineExportEntry>();
+
+            int terrains = stats?.Terrains ?? 0;
+            int nativeTerrains = stats?.NativeTerrains ?? 0;
+            int terrainLayers = stats?.TerrainLayers ?? 0;
+            int prefabInstances = stats?.PrefabInstances ?? 0;
+            int prefabVariants = stats?.PrefabVariants ?? 0;
+            int playableDirectors = stats?.PlayableDirectors ?? 0;
+            int timelineAssets = stats?.TimelineAssets ?? 0;
+            int timelineTracks = stats?.TimelineTracks ?? 0;
+            int timelineClips = stats?.TimelineClips ?? 0;
+
+            var payload = new SceneExportReportPayload
+            {
+                SchemaVersion = report.SchemaVersion,
+                Operation = report.Operation,
+                Status = report.Status,
+                ExporterVersion = report.ExporterVersion,
+                CommitHash = report.CommitHash,
+                BuildChannel = report.BuildChannel,
+                TimestampUtc = report.TimestampUtc,
+                ElapsedMs = report.ElapsedMs,
+                InputPath = report.InputPath,
+                OutputDirectory = report.OutputDirectory,
+                DryRun = report.DryRun,
+                Options = report.Options,
+                ExportedCount = report.ExportedCount,
+                SkippedCount = report.SkippedCount,
+                PartialCount = report.PartialCount,
+                FailedCount = report.FailedCount,
+                CancelledCount = report.CancelledCount,
+                MissingDependencies = report.MissingDependencies,
+                Diagnostics = report.Diagnostics,
+                AdditiveScenes = additiveScenes,
+                NativeTerrains = nativeTerrains,
+                TerrainLayers = terrainLayers,
+                Terrains = terrains,
+                PrefabInstances = prefabInstances,
+                PrefabVariants = prefabVariants,
+                PrefabLineageNotes = prefabLineageNotes,
+                PlayableDirectors = playableDirectors,
+                TimelineAssets = timelineAssets,
+                TimelineTracks = timelineTracks,
+                TimelineClips = timelineClips,
+                TimelineExports = timelineExports
+            };
+
+            string json = System.Text.Json.JsonSerializer.Serialize(payload, ExportReport.JsonOptions);
+
+            if (!string.IsNullOrWhiteSpace(reportPath))
+            {
+                try
+                {
+                    var fullReportPath = Path.GetFullPath(reportPath);
+                    var dir = Path.GetDirectoryName(fullReportPath);
+                    if (!string.IsNullOrEmpty(dir))
+                    {
+                        Directory.CreateDirectory(dir);
+                    }
+                    var tmpPath = fullReportPath + ".tmp." + Guid.NewGuid().ToString("N");
+                    try
+                    {
+                        File.WriteAllText(tmpPath, json, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                        File.Move(tmpPath, fullReportPath, overwrite: true);
+                    }
+                    catch
+                    {
+                        try
+                        {
+                            if (File.Exists(tmpPath)) File.Delete(tmpPath);
+                        }
+                        catch
+                        {
+                        }
+                        throw;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    stderr.WriteLine($"Error: failed to write export report '{reportPath}': {ex.Message}");
+                }
+            }
+
+            CliExportAutomation.EmitDiagnosticMessagesToStderr(report, stderr);
+
+            if (jsonStdout)
+            {
+                stdout.WriteLine(json);
+            }
+            else
+            {
+                switch (report.Status)
+                {
+                    case ExportOutcomeStatus.Completed:
+                        stdout.WriteLine(textSuccessLine);
+                        WriteReconstructionMetricsSummary(
+                            stdout,
+                            additiveScenes,
+                            terrains,
+                            nativeTerrains,
+                            terrainLayers,
+                            prefabInstances,
+                            prefabVariants,
+                            prefabLineageNotes,
+                            playableDirectors,
+                            timelineAssets,
+                            timelineTracks,
+                            timelineClips);
+                        break;
+                    case ExportOutcomeStatus.Partial:
+                        stdout.WriteLine(report.FormatSummaryLine());
+                        WriteReconstructionMetricsSummary(
+                            stdout,
+                            additiveScenes,
+                            terrains,
+                            nativeTerrains,
+                            terrainLayers,
+                            prefabInstances,
+                            prefabVariants,
+                            prefabLineageNotes,
+                            playableDirectors,
+                            timelineAssets,
+                            timelineTracks,
+                            timelineClips);
+                        break;
+                    case ExportOutcomeStatus.Cancelled:
+                        stderr.WriteLine(report.FormatSummaryLine());
+                        break;
+                    default:
+                        break;
+                }
+            }
+
+            return CliExportAutomation.MapExportOutcomeToExitCode(report.Status);
+        }
+
+        private static void WriteReconstructionMetricsSummary(
+            TextWriter stdout,
+            IReadOnlyList<UnityAdditiveSceneManifestEntry> additiveScenes,
+            int terrains,
+            int nativeTerrains,
+            int terrainLayers,
+            int prefabInstances,
+            int prefabVariants,
+            IReadOnlyList<string> prefabLineageNotes,
+            int playableDirectors,
+            int timelineAssets,
+            int timelineTracks,
+            int timelineClips)
+        {
+            if (additiveScenes.Count > 0)
+            {
+                stdout.WriteLine($"  AdditiveScenes: {additiveScenes.Count} ({string.Join(", ", additiveScenes.Select(static s => s.AssetPath))})");
+            }
+            if (terrains > 0 || nativeTerrains > 0 || terrainLayers > 0)
+            {
+                stdout.WriteLine($"  Terrains: {terrains} (native={nativeTerrains}, layers={terrainLayers})");
+            }
+            if (prefabInstances > 0 || prefabVariants > 0)
+            {
+                stdout.WriteLine($"  Prefabs: instances={prefabInstances}, variants={prefabVariants}");
+            }
+            for (int i = 0; i < prefabLineageNotes.Count; i++)
+            {
+                if (!string.IsNullOrWhiteSpace(prefabLineageNotes[i]))
+                {
+                    stdout.WriteLine($"  PrefabLineage: {prefabLineageNotes[i]}");
+                }
+            }
+            if (playableDirectors > 0 || timelineAssets > 0 || timelineTracks > 0 || timelineClips > 0)
+            {
+                stdout.WriteLine($"  Timelines: directors={playableDirectors}, assets={timelineAssets}, tracks={timelineTracks}, clips={timelineClips}");
+            }
+        }
+
+        private sealed class SceneExportReportPayload
+        {
+            public int SchemaVersion { get; init; }
+            public string Operation { get; init; } = string.Empty;
+            public ExportOutcomeStatus Status { get; init; }
+            public string ExporterVersion { get; init; } = string.Empty;
+            public string CommitHash { get; init; } = string.Empty;
+            public string BuildChannel { get; init; } = string.Empty;
+            public string TimestampUtc { get; init; } = string.Empty;
+            public long ElapsedMs { get; init; }
+            public string InputPath { get; init; } = string.Empty;
+            public string OutputDirectory { get; init; } = string.Empty;
+            public bool DryRun { get; init; }
+            public SortedDictionary<string, string> Options { get; init; } = new(StringComparer.Ordinal);
+            public int ExportedCount { get; init; }
+            public int SkippedCount { get; init; }
+            public int PartialCount { get; init; }
+            public int FailedCount { get; init; }
+            public int CancelledCount { get; init; }
+            public List<string> MissingDependencies { get; init; } = new();
+            public List<ExportDiagnostic> Diagnostics { get; init; } = new();
+            public List<UnityAdditiveSceneManifestEntry> AdditiveScenes { get; init; } = new();
+            public int NativeTerrains { get; init; }
+            public int TerrainLayers { get; init; }
+            public int Terrains { get; init; }
+            public int PrefabInstances { get; init; }
+            public int PrefabVariants { get; init; }
+            public List<string> PrefabLineageNotes { get; init; } = new();
+            public int PlayableDirectors { get; init; }
+            public int TimelineAssets { get; init; }
+            public int TimelineTracks { get; init; }
+            public int TimelineClips { get; init; }
+            public List<UnityProjectTimelineExportEntry> TimelineExports { get; init; } = new();
         }
 
         private static List<ExportDiagnostic> BuildMissingDependencyDiagnostics(IReadOnlyList<string> missingDeps, string sceneName)

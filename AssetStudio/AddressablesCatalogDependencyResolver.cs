@@ -1,4 +1,5 @@
 #nullable enable
+using AssetStudio.Security;
 using K4os.Compression.LZ4;
 using System;
 using System.Buffers.Binary;
@@ -19,6 +20,7 @@ namespace AssetStudio
         public string PrimaryKey { get; set; } = string.Empty;
         public string Hash { get; set; } = string.Empty;
         public string Crc { get; set; } = string.Empty;
+        public long Size { get; set; } = -1;
         public string ProviderId { get; set; } = string.Empty;
         public List<string> DirectDependencyInternalIds { get; } = new List<string>();
     }
@@ -41,6 +43,7 @@ namespace AssetStudio
         public string CatalogPath { get; init; } = string.Empty;
         public string CatalogDirectory { get; init; } = string.Empty;
         public string Format { get; init; } = string.Empty;
+        public int FormatVersion { get; set; }
         public string LocatorId { get; set; } = string.Empty;
         public List<CatalogBundleNode> Bundles { get; } = new List<CatalogBundleNode>();
         public List<string> Providers { get; } = new List<string>();
@@ -1206,7 +1209,24 @@ namespace AssetStudio
                 return true;
             }
 
-            bool ok = string.Equals(Path.GetExtension(fullPath), ".bin", StringComparison.OrdinalIgnoreCase)
+            bool isBinary = string.Equals(Path.GetExtension(fullPath), ".bin", StringComparison.OrdinalIgnoreCase);
+            if (!isBinary)
+            {
+                try
+                {
+                    Span<byte> magic = stackalloc byte[4];
+                    using var probe = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    if (probe.Read(magic) == 4 && BinaryPrimitives.ReadUInt32LittleEndian(magic) == BinaryCatalogMagic)
+                    {
+                        isBinary = true;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            bool ok = isBinary
                 ? TryParseBinaryCatalog(fullPath, out catalog)
                 : TryParseJsonCatalog(fullPath, out catalog);
 
@@ -1345,7 +1365,7 @@ namespace AssetStudio
                         continue;
                     }
 
-                    TryParseExtraBundleOptions(extraJson, out var bundleName, out var hash, out var crc);
+                    TryParseExtraBundleOptions(extraJson, out var bundleName, out var hash, out var crc, out _);
                     if (string.IsNullOrEmpty(bundleName) || string.IsNullOrEmpty(hash))
                     {
                         continue;
@@ -1396,11 +1416,25 @@ namespace AssetStudio
                 }
 
                 var root = doc.RootElement;
+                bool hasInternalIds = root.TryGetProperty("m_InternalIds", out var internalIdsEl)
+                    && internalIdsEl.ValueKind == JsonValueKind.Array;
+                bool hasEntryData = root.TryGetProperty("m_EntryDataString", out var entryDataEl)
+                    && entryDataEl.ValueKind == JsonValueKind.String;
+                bool hasLocatorAndProviders = root.TryGetProperty("m_LocatorId", out var locatorIdEl)
+                    && locatorIdEl.ValueKind == JsonValueKind.String
+                    && root.TryGetProperty("m_ProviderIds", out var providerIdsEl)
+                    && providerIdsEl.ValueKind == JsonValueKind.Array;
+                if (!hasInternalIds && !hasEntryData && !hasLocatorAndProviders)
+                {
+                    return false;
+                }
+
                 var parsed = new ParsedAddressablesCatalog
                 {
                     CatalogPath = fullPath,
                     CatalogDirectory = catalogDir,
                     Format = "json",
+                    FormatVersion = 1,
                     LocatorId = ReadJsonStringProperty(root, "m_LocatorId") ?? string.Empty,
                     ImmediateSubdirectories = GetImmediateSubdirectoriesSafe(catalogDir)
                 };
@@ -1507,6 +1541,7 @@ namespace AssetStudio
                             PrimaryKey = e.PrimaryKey,
                             Hash = e.Hash,
                             Crc = e.Crc,
+                            Size = e.Size,
                             ProviderId = e.ProviderId
                         };
                         parsed.IndexNode(node);
@@ -1528,6 +1563,10 @@ namespace AssetStudio
                         if (string.IsNullOrEmpty(node.Crc) && !string.IsNullOrEmpty(e.Crc))
                         {
                             node.Crc = e.Crc;
+                        }
+                        if (node.Size < 0 && e.Size >= 0)
+                        {
+                            node.Size = e.Size;
                         }
                         if (string.IsNullOrEmpty(node.ProviderId) && !string.IsNullOrEmpty(e.ProviderId))
                         {
@@ -1760,7 +1799,7 @@ namespace AssetStudio
             var keysOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
             var idOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(12, 4));
 
-            if (keysOffset == uint.MaxValue || keysOffset < 4 || keysOffset > data.Length)
+            if (keysOffset == uint.MaxValue || keysOffset < 36 || keysOffset > data.Length)
             {
                 return false;
             }
@@ -1776,15 +1815,22 @@ namespace AssetStudio
                 CatalogPath = catalogPath,
                 CatalogDirectory = catalogDirectory,
                 Format = "bin",
+                FormatVersion = version,
                 LocatorId = ReadBinaryCatalogString(data, idOffset, '\0') ?? string.Empty,
                 ImmediateSubdirectories = GetImmediateSubdirectoriesSafe(catalogDirectory)
             };
+
+            long maxTotalLinks = Math.Max(262_144L, (long)data.Length * 16L);
+            long totalKeyLinks = 0;
+            long totalDepLinks = 0;
 
             var keyCount = keysByteSize / 8;
             var allLocationOffsets = new List<uint>();
             var seenLocationOffsets = new HashSet<uint>();
             var locationQueue = new Queue<uint>();
             var keysByLocationOffset = new Dictionary<uint, List<string>>();
+            var keySetsByLocationOffset = new Dictionary<uint, HashSet<string>>();
+            var locSetsByOffset = new Dictionary<uint, uint[]>();
 
             for (int k = 0; k < keyCount; k++)
             {
@@ -1792,11 +1838,22 @@ namespace AssetStudio
                 var keyObjectOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(keyEntryOffset, 4));
                 var keyString = TryReadBinaryKeyString(data, keyObjectOffset);
                 var locationSetOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(keyEntryOffset + 4, 4));
-                var locOffsets = ReadBinaryUInt32Array(data, locationSetOffset);
+                if (!locSetsByOffset.TryGetValue(locationSetOffset, out var locOffsets))
+                {
+                    locOffsets = ReadBinaryUInt32Array(data, locationSetOffset);
+                    locSetsByOffset[locationSetOffset] = locOffsets;
+                }
+
+                totalKeyLinks += locOffsets.Length;
+                if (totalKeyLinks > maxTotalLinks)
+                {
+                    return false;
+                }
+
                 for (int i = 0; i < locOffsets.Length; i++)
                 {
                     var locOff = locOffsets[i];
-                    if (locOff != uint.MaxValue && (long)locOff + 28 <= data.Length)
+                    if (locOff != uint.MaxValue && locOff >= 32 && (long)locOff + 28 <= data.Length)
                     {
                         if (seenLocationOffsets.Add(locOff))
                         {
@@ -1810,11 +1867,27 @@ namespace AssetStudio
                             {
                                 locKeys = new List<string>(2);
                                 keysByLocationOffset[locOff] = locKeys;
-                            }
-
-                            if (!locKeys.Contains(keyString, StringComparer.OrdinalIgnoreCase))
-                            {
                                 locKeys.Add(keyString);
+                            }
+                            else if (locKeys.Count < 16)
+                            {
+                                if (!ContainsIgnoreCaseSmall(locKeys, keyString))
+                                {
+                                    locKeys.Add(keyString);
+                                }
+                            }
+                            else
+                            {
+                                if (!keySetsByLocationOffset.TryGetValue(locOff, out var locKeySet))
+                                {
+                                    locKeySet = new HashSet<string>(locKeys, StringComparer.OrdinalIgnoreCase);
+                                    keySetsByLocationOffset[locOff] = locKeySet;
+                                }
+
+                                if (locKeySet.Add(keyString))
+                                {
+                                    locKeys.Add(keyString);
+                                }
                             }
                         }
                     }
@@ -1827,7 +1900,7 @@ namespace AssetStudio
             {
                 var locOff = locationQueue.Dequeue();
                 var depSetOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 12, 4));
-                if (depSetOff == uint.MaxValue || depSetOff < 4 || depSetOff > data.Length)
+                if (depSetOff == uint.MaxValue || depSetOff < 36 || depSetOff > data.Length)
                 {
                     continue;
                 }
@@ -1838,10 +1911,16 @@ namespace AssetStudio
                     depSetsByOffset[depSetOff] = depLocs;
                 }
 
+                totalDepLinks += depLocs.Length;
+                if (totalDepLinks > maxTotalLinks)
+                {
+                    return false;
+                }
+
                 for (int i = 0; i < depLocs.Length; i++)
                 {
                     var targetOff = depLocs[i];
-                    if (targetOff != uint.MaxValue && (long)targetOff + 28 <= data.Length && seenLocationOffsets.Add(targetOff))
+                    if (targetOff != uint.MaxValue && targetOff >= 32 && (long)targetOff + 28 <= data.Length && seenLocationOffsets.Add(targetOff))
                     {
                         allLocationOffsets.Add(targetOff);
                         locationQueue.Enqueue(targetOff);
@@ -1879,9 +1958,9 @@ namespace AssetStudio
                     parsed.Providers.Add(providerId);
                 }
 
-                TryReadBinaryBundleRequestOptions(data, extraDataOff, out var bundleName, out var hash, out var crc);
+                TryReadBinaryBundleRequestOptions(data, extraDataOff, out var bundleName, out var hash, out var crc, out var bundleSize);
 
-                var record = new BinaryLocationRecord(locOff, primaryKey, internalId, providerId, depSetOff, bundleName, hash, crc);
+                var record = new BinaryLocationRecord(locOff, primaryKey, internalId, providerId, depSetOff, bundleName, hash, crc, bundleSize);
                 locationsByOffset[locOff] = record;
 
                 var isBundle = IsBundleProvider(providerId)
@@ -1904,6 +1983,7 @@ namespace AssetStudio
                         PrimaryKey = primaryKey,
                         Hash = hash,
                         Crc = crc,
+                        Size = bundleSize,
                         ProviderId = providerId
                     };
                     parsed.IndexNode(node);
@@ -1925,6 +2005,10 @@ namespace AssetStudio
                     if (string.IsNullOrEmpty(node.Crc) && !string.IsNullOrEmpty(crc))
                     {
                         node.Crc = crc;
+                    }
+                    if (node.Size < 0 && bundleSize >= 0)
+                    {
+                        node.Size = bundleSize;
                     }
                     if (string.IsNullOrEmpty(node.ProviderId) && !string.IsNullOrEmpty(providerId))
                     {
@@ -2043,26 +2127,56 @@ namespace AssetStudio
             }
 
             var cleanId = StripQueryString(internalId.Trim());
-            if (string.IsNullOrWhiteSpace(cleanId) || IsRemoteUrl(cleanId))
+            if (string.IsNullOrWhiteSpace(cleanId)
+                || IsRemoteUrl(cleanId)
+                || HasUnsafeCatalogPathCharactersOrPrefix(cleanId)
+                || HasParentTraversalSegment(cleanId))
             {
                 return null;
             }
 
             var catalogDir = catalog.CatalogDirectory;
             var substituted = SubstitutePlaceholders(cleanId, catalogDir);
+            if (HasParentTraversalSegment(substituted))
+            {
+                return null;
+            }
 
-            // 1. Direct placeholder-substituted path (or relative to catalogDirectory)
+            bool isRootedOrDrive = IsRootedOrDriveQualifiedPath(cleanId);
+            if (isRootedOrDrive && !Path.IsPathRooted(NormalizeRelativeSeparators(cleanId)))
+            {
+                return null;
+            }
+
+            // 1. Direct placeholder-substituted path (must stay contained within catalogDirectory or sourceBundleDirectory)
             if (!string.IsNullOrWhiteSpace(substituted))
             {
                 var candidate = NormalizeLocalPathCandidate(substituted, catalogDir);
-                if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
+                if (!string.IsNullOrEmpty(candidate)
+                    && IsContainedWithinAllowedRoots(candidate, catalogDir, sourceBundleDirectory))
                 {
-                    return candidate;
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                    if (isRootedOrDrive)
+                    {
+                        return null;
+                    }
                 }
+                else if (isRootedOrDrive)
+                {
+                    return null;
+                }
+            }
+            else if (isRootedOrDrive)
+            {
+                return null;
             }
 
             var fileName = ExtractBundleFileName(cleanId);
-            if (string.IsNullOrWhiteSpace(fileName))
+            if (string.IsNullOrWhiteSpace(fileName)
+                || !SafePathGuard.TryValidateRelativeEntryPath(fileName.AsSpan(), out _))
             {
                 return null;
             }
@@ -2071,7 +2185,9 @@ namespace AssetStudio
             if (!string.IsNullOrWhiteSpace(sourceBundleDirectory))
             {
                 var inSourceDir = Path.Combine(sourceBundleDirectory, fileName);
-                if (File.Exists(inSourceDir))
+                if (SafePathValidator.IsPathWithinRoot(sourceBundleDirectory, inSourceDir, allowEqualToRoot: false)
+                    && SafePathValidator.TryValidateNoSymlinkEscape(sourceBundleDirectory, inSourceDir, out _)
+                    && File.Exists(inSourceDir))
                 {
                     return inSourceDir;
                 }
@@ -2081,13 +2197,17 @@ namespace AssetStudio
             if (!string.IsNullOrWhiteSpace(catalogDir))
             {
                 var direct = Path.Combine(catalogDir, fileName);
-                if (File.Exists(direct))
+                if (SafePathValidator.IsPathWithinRoot(catalogDir, direct, allowEqualToRoot: false)
+                    && SafePathValidator.TryValidateNoSymlinkEscape(catalogDir, direct, out _)
+                    && File.Exists(direct))
                 {
                     return direct;
                 }
 
                 var embed = Path.Combine(catalogDir, "Embed", fileName);
-                if (File.Exists(embed))
+                if (SafePathValidator.IsPathWithinRoot(catalogDir, embed, allowEqualToRoot: false)
+                    && SafePathValidator.TryValidateNoSymlinkEscape(catalogDir, embed, out _)
+                    && File.Exists(embed))
                 {
                     return embed;
                 }
@@ -2096,7 +2216,9 @@ namespace AssetStudio
                 foreach (var subDir in catalog.ImmediateSubdirectories)
                 {
                     var inSubDir = Path.Combine(subDir, fileName);
-                    if (File.Exists(inSubDir))
+                    if (SafePathValidator.IsPathWithinRoot(catalogDir, inSubDir, allowEqualToRoot: false)
+                        && SafePathValidator.TryValidateNoSymlinkEscape(catalogDir, inSubDir, out _)
+                        && File.Exists(inSubDir))
                     {
                         return inSubDir;
                     }
@@ -2104,6 +2226,75 @@ namespace AssetStudio
             }
 
             return null;
+        }
+
+        private static bool HasUnsafeCatalogPathCharactersOrPrefix(string value)
+        {
+            for (int i = 0; i < value.Length; i++)
+            {
+                char ch = value[i];
+                if (ch < 0x20 || ch == 0x7F)
+                {
+                    return true;
+                }
+            }
+
+            return value.StartsWith("\\\\", StringComparison.Ordinal)
+                || value.StartsWith("//", StringComparison.Ordinal);
+        }
+
+        private static bool HasParentTraversalSegment(string value)
+        {
+            int start = 0;
+            for (int i = 0; i <= value.Length; i++)
+            {
+                if (i == value.Length || value[i] == '/' || value[i] == '\\')
+                {
+                    if (i - start == 2 && value[start] == '.' && value[start + 1] == '.')
+                    {
+                        return true;
+                    }
+                    start = i + 1;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool IsRootedOrDriveQualifiedPath(string value)
+        {
+            if (value.Length == 0)
+            {
+                return false;
+            }
+
+            if (value[0] == '/' || value[0] == '\\')
+            {
+                return true;
+            }
+
+            return value.Length >= 2
+                && value[1] == ':'
+                && ((value[0] >= 'a' && value[0] <= 'z') || (value[0] >= 'A' && value[0] <= 'Z'));
+        }
+
+        private static bool IsContainedWithinAllowedRoots(string candidatePath, string catalogDir, string? sourceBundleDirectory)
+        {
+            if (!string.IsNullOrWhiteSpace(catalogDir)
+                && SafePathValidator.IsPathWithinRoot(catalogDir, candidatePath, allowEqualToRoot: false)
+                && SafePathValidator.TryValidateNoSymlinkEscape(catalogDir, candidatePath, out _))
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(sourceBundleDirectory)
+                && SafePathValidator.IsPathWithinRoot(sourceBundleDirectory, candidatePath, allowEqualToRoot: false)
+                && SafePathValidator.TryValidateNoSymlinkEscape(sourceBundleDirectory, candidatePath, out _))
+            {
+                return true;
+            }
+
+            return false;
         }
 
         public static string SubstitutePlaceholders(string internalId, string catalogDirectory)
@@ -2168,17 +2359,61 @@ namespace AssetStudio
                 return null;
             }
 
+            const int maxDynamicStringChars = 64 * 1024;
             if (separator != '\0' && (id & DynamicStringFlag) != 0)
             {
                 var parts = new Stack<uint>();
+                HashSet<int>? visitedOffsets = null;
+                Span<int> smallVisited = stackalloc int[16];
+                int smallCount = 0;
+
                 var currentId = id;
                 int guard = 0;
                 while (currentId != uint.MaxValue && guard++ < 256)
                 {
                     var offset = (int)(currentId & ClearStringFlagsMask);
-                    if (offset < 0 || offset + 8 > data.Length)
+                    if (offset < 0 || (long)offset + 8 > data.Length)
                     {
                         break;
+                    }
+
+                    bool alreadySeen = false;
+                    if (visitedOffsets != null)
+                    {
+                        alreadySeen = !visitedOffsets.Add(offset);
+                    }
+                    else
+                    {
+                        for (int v = 0; v < smallCount; v++)
+                        {
+                            if (smallVisited[v] == offset)
+                            {
+                                alreadySeen = true;
+                                break;
+                            }
+                        }
+
+                        if (!alreadySeen)
+                        {
+                            if (smallCount < smallVisited.Length)
+                            {
+                                smallVisited[smallCount++] = offset;
+                            }
+                            else
+                            {
+                                visitedOffsets = new HashSet<int>(smallVisited.Length * 2);
+                                for (int v = 0; v < smallCount; v++)
+                                {
+                                    visitedOffsets.Add(smallVisited[v]);
+                                }
+                                visitedOffsets.Add(offset);
+                            }
+                        }
+                    }
+
+                    if (alreadySeen)
+                    {
+                        return null;
                     }
 
                     var partStringId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(offset, 4));
@@ -2199,11 +2434,19 @@ namespace AssetStudio
                     var seg = ReadBinaryAutoEncodedString(data, partId);
                     if (!string.IsNullOrEmpty(seg))
                     {
+                        if (sb.Length + seg.Length > maxDynamicStringChars)
+                        {
+                            return null;
+                        }
                         sb.Append(seg);
                     }
 
                     if (parts.Count > 0)
                     {
+                        if (sb.Length + 1 > maxDynamicStringChars)
+                        {
+                            return null;
+                        }
                         sb.Append(separator);
                     }
                 }
@@ -2216,6 +2459,7 @@ namespace AssetStudio
 
         private static string? ReadBinaryAutoEncodedString(ReadOnlySpan<byte> data, uint id)
         {
+            const int maxStringBytes = 16 * 1024 * 1024;
             if (id == uint.MaxValue)
             {
                 return null;
@@ -2229,7 +2473,10 @@ namespace AssetStudio
             }
 
             var byteLength = BinaryPrimitives.ReadInt32LittleEndian(data.Slice(offset - 4, 4));
-            if (byteLength < 0 || offset + byteLength > data.Length)
+            if (byteLength < 0
+                || byteLength > maxStringBytes
+                || (long)offset + byteLength > data.Length
+                || (isUnicode && (byteLength & 1) != 0))
             {
                 return null;
             }
@@ -2273,20 +2520,22 @@ namespace AssetStudio
             uint extraDataOffset,
             out string bundleName,
             out string hash,
-            out string crc)
+            out string crc,
+            out long bundleSize)
         {
             bundleName = string.Empty;
             hash = string.Empty;
             crc = string.Empty;
+            bundleSize = -1;
 
-            if (extraDataOffset == uint.MaxValue || (long)extraDataOffset + 8 > data.Length)
+            if (extraDataOffset == uint.MaxValue || extraDataOffset < 32 || (long)extraDataOffset + 8 > data.Length)
             {
                 return;
             }
 
             // ObjectTypeData: { uint32 typeId; uint32 objectId; }
             var objectId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)extraDataOffset + 4, 4));
-            if (objectId == uint.MaxValue || (long)objectId + 20 > data.Length)
+            if (objectId == uint.MaxValue || objectId < 32 || (long)objectId + 20 > data.Length)
             {
                 return;
             }
@@ -2296,14 +2545,16 @@ namespace AssetStudio
             var hashId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)objectId, 4));
             var bundleNameId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)objectId + 4, 4));
             var crcVal = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)objectId + 8, 4));
+            var sizeVal = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)objectId + 12, 4));
 
             var decodedName = ReadBinaryCatalogString(data, bundleNameId, '_');
             if (!string.IsNullOrWhiteSpace(decodedName) && IsPrintableToken(decodedName))
             {
                 bundleName = decodedName;
                 crc = crcVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                bundleSize = sizeVal;
 
-                if (hashId != uint.MaxValue && (long)hashId + 16 <= data.Length)
+                if (hashId != uint.MaxValue && hashId >= 32 && (long)hashId + 16 <= data.Length)
                 {
                     hash = Convert.ToHexString(data.Slice((int)hashId, 16)).ToLowerInvariant();
                 }
@@ -2539,17 +2790,22 @@ namespace AssetStudio
                     }
 
                     var depFileName = Path.GetFileName(depToken.Replace('\\', '/'));
-                    if (string.IsNullOrWhiteSpace(depFileName))
+                    if (string.IsNullOrWhiteSpace(depFileName)
+                        || !SafePathGuard.TryValidateRelativeEntryPath(depFileName.AsSpan(), out _))
                     {
                         continue;
                     }
 
                     var candidate = Path.Combine(bundleDir, depFileName);
-                    if (File.Exists(candidate))
+                    if (SafePathValidator.IsPathWithinRoot(bundleDir, candidate, allowEqualToRoot: false)
+                        && SafePathValidator.TryValidateNoSymlinkEscape(bundleDir, candidate, out _)
+                        && File.Exists(candidate))
                     {
                         results.Add(Path.GetFullPath(candidate));
                     }
-                    else if (File.Exists(candidate + ".bundle"))
+                    else if (SafePathValidator.IsPathWithinRoot(bundleDir, candidate + ".bundle", allowEqualToRoot: false)
+                        && SafePathValidator.TryValidateNoSymlinkEscape(bundleDir, candidate + ".bundle", out _)
+                        && File.Exists(candidate + ".bundle"))
                     {
                         results.Add(Path.GetFullPath(candidate + ".bundle"));
                     }
@@ -2571,7 +2827,7 @@ namespace AssetStudio
             }
 
             var bucketCount = BinaryPrimitives.ReadInt32LittleEndian(bucketBytes.AsSpan(0, 4));
-            if (bucketCount <= 0 || bucketCount > 1_000_000)
+            if (bucketCount <= 0 || bucketCount > 1_000_000 || bucketCount > (bucketBytes.Length - 4) / 8)
             {
                 return buckets;
             }
@@ -2650,13 +2906,14 @@ namespace AssetStudio
                 var bundleName = string.Empty;
                 var hash = string.Empty;
                 var crc = string.Empty;
+                long bundleSize = -1;
 
                 if (extraBytes != null && dataIdx >= 0)
                 {
                     var extraJson = ReadSerializedExtraJson(extraBytes, dataIdx);
                     if (!string.IsNullOrWhiteSpace(extraJson))
                     {
-                        TryParseExtraBundleOptions(extraJson, out bundleName, out hash, out crc);
+                        TryParseExtraBundleOptions(extraJson, out bundleName, out hash, out crc, out bundleSize);
                     }
                 }
 
@@ -2667,7 +2924,8 @@ namespace AssetStudio
                     primaryKey,
                     bundleName,
                     hash,
-                    crc));
+                    crc,
+                    bundleSize));
             }
 
             return entries;
@@ -2684,27 +2942,27 @@ namespace AssetStudio
             switch (objType)
             {
                 case 0: // AsciiString
-                    if (offset + 4 > data.Length) return string.Empty;
+                    if ((long)offset + 4 > data.Length) return string.Empty;
                     var asciiLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset, 4));
                     offset += 4;
-                    if (asciiLen < 0 || offset + asciiLen > data.Length) return string.Empty;
+                    if (asciiLen < 0 || (long)offset + asciiLen > data.Length) return string.Empty;
                     return Encoding.ASCII.GetString(data, offset, asciiLen);
 
                 case 1: // UnicodeString
-                    if (offset + 4 > data.Length) return string.Empty;
+                    if ((long)offset + 4 > data.Length) return string.Empty;
                     var uniLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset, 4));
                     offset += 4;
-                    if (uniLen < 0 || offset + uniLen > data.Length) return string.Empty;
+                    if (uniLen < 0 || (uniLen & 1) != 0 || (long)offset + uniLen > data.Length) return string.Empty;
                     return Encoding.Unicode.GetString(data, offset, uniLen);
 
                 case 4: // Int32
-                    if (offset + 4 > data.Length) return string.Empty;
+                    if ((long)offset + 4 > data.Length) return string.Empty;
                     return BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset, 4)).ToString(System.Globalization.CultureInfo.InvariantCulture);
 
                 case 5: // Hash128
                     if (offset >= data.Length) return string.Empty;
                     var hashLen = data[offset++];
-                    if (offset + hashLen > data.Length) return string.Empty;
+                    if ((long)offset + hashLen > data.Length) return string.Empty;
                     return Encoding.ASCII.GetString(data, offset, hashLen);
 
                 default:
@@ -2722,19 +2980,19 @@ namespace AssetStudio
             var objType = data[offset++];
             if (objType == 0) // AsciiString
             {
-                if (offset + 4 > data.Length) return null;
+                if ((long)offset + 4 > data.Length) return null;
                 var len = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset, 4));
                 offset += 4;
-                if (len < 0 || offset + len > data.Length) return null;
+                if (len < 0 || (long)offset + len > data.Length) return null;
                 return Encoding.ASCII.GetString(data, offset, len);
             }
 
             if (objType == 1) // UnicodeString
             {
-                if (offset + 4 > data.Length) return null;
+                if ((long)offset + 4 > data.Length) return null;
                 var len = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset, 4));
                 offset += 4;
-                if (len < 0 || offset + len > data.Length) return null;
+                if (len < 0 || (len & 1) != 0 || (long)offset + len > data.Length) return null;
                 return Encoding.Unicode.GetString(data, offset, len);
             }
 
@@ -2742,14 +3000,14 @@ namespace AssetStudio
             {
                 if (offset >= data.Length) return null;
                 var asmLen = data[offset++];
+                if ((long)offset + asmLen >= data.Length) return null;
                 offset += asmLen;
-                if (offset >= data.Length) return null;
                 var clsLen = data[offset++];
+                if ((long)offset + clsLen + 4 > data.Length) return null;
                 offset += clsLen;
-                if (offset + 4 > data.Length) return null;
                 var jsonLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(offset, 4));
                 offset += 4;
-                if (jsonLen < 0 || offset + jsonLen > data.Length) return null;
+                if (jsonLen < 0 || (jsonLen & 1) != 0 || (long)offset + jsonLen > data.Length) return null;
                 return Encoding.Unicode.GetString(data, offset, jsonLen);
             }
 
@@ -2893,11 +3151,13 @@ namespace AssetStudio
             string json,
             out string bundleName,
             out string hash,
-            out string crc)
+            out string crc,
+            out long bundleSize)
         {
             bundleName = string.Empty;
             hash = string.Empty;
             crc = string.Empty;
+            bundleSize = -1;
 
             // Fast zero-JsonDocument path for standard Unity AssetBundleRequestOptions JSON.
             if (TryExtractSimpleJsonStringField(json, "\"m_BundleName\"", out var fastName)
@@ -2909,12 +3169,18 @@ namespace AssetStudio
                 {
                     crc = fastCrc;
                 }
+                if (TryExtractSimpleJsonScalarField(json, "\"m_BundleSize\"", out var fastSize)
+                    && long.TryParse(fastSize, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsedFastSize)
+                    && parsedFastSize >= 0)
+                {
+                    bundleSize = parsedFastSize;
+                }
                 return;
             }
 
             try
             {
-                using var doc = JsonDocument.Parse(json);
+                using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
                 if (doc.RootElement.ValueKind != JsonValueKind.Object)
                 {
                     return;
@@ -2931,6 +3197,19 @@ namespace AssetStudio
                         JsonValueKind.String => crcProp.GetString() ?? string.Empty,
                         _ => string.Empty
                     };
+                }
+                if (TryGetJsonPropertyCaseInsensitive(root, "m_BundleSize", out var sizeProp))
+                {
+                    if (sizeProp.ValueKind == JsonValueKind.Number && sizeProp.TryGetInt64(out var parsedSize) && parsedSize >= 0)
+                    {
+                        bundleSize = parsedSize;
+                    }
+                    else if (sizeProp.ValueKind == JsonValueKind.String
+                        && long.TryParse(sizeProp.GetString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsedStrSize)
+                        && parsedStrSize >= 0)
+                    {
+                        bundleSize = parsedStrSize;
+                    }
                 }
             }
             catch
@@ -3375,7 +3654,8 @@ namespace AssetStudio
             string PrimaryKey,
             string BundleName,
             string Hash,
-            string Crc);
+            string Crc,
+            long Size);
 
         private readonly record struct BinaryLocationRecord(
             uint Offset,
@@ -3385,6 +3665,7 @@ namespace AssetStudio
             uint DependencySetOffset,
             string BundleName,
             string Hash,
-            string Crc);
+            string Crc,
+            long Size);
     }
 }

@@ -471,6 +471,11 @@ public static class AddressablesCatalogUpdater
         string? newBundleHash,
         out int updatedCount)
     {
+        if (newBundleSize < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(newBundleSize), "Bundle size cannot be negative.");
+        }
+
         ReadOnlySpan<byte> jsonSpan = sourceBytes;
         if (jsonSpan.Length >= 3 && jsonSpan[0] == 0xEF && jsonSpan[1] == 0xBB && jsonSpan[2] == 0xBF)
         {
@@ -478,28 +483,16 @@ public static class AddressablesCatalogUpdater
         }
 
         JsonObject rootNode;
-        try
-        {
-            rootNode = JsonNode.Parse(jsonSpan)?.AsObject()
-                ?? throw new InvalidDataException("Catalog JSON root must be a JSON object.");
-        }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
-        {
-            throw new InvalidDataException($"Malformed Addressables JSON catalog: {ex.Message}", ex);
-        }
-
-        var internalIds = ReadStringArray(rootNode["m_InternalIds"]);
-        var prefixes = ReadStringArray(rootNode["m_InternalIdPrefixes"]);
-        var expandedIds = new string[internalIds.Count];
-        for (int i = 0; i < internalIds.Count; i++)
-        {
-            expandedIds[i] = ExpandInternalId(internalIds[i], prefixes);
-        }
-
+        List<string> internalIds;
+        List<string> prefixes;
         byte[] entryBytes;
         byte[] extraBytes;
         try
         {
+            rootNode = JsonNode.Parse(jsonSpan, documentOptions: new JsonDocumentOptions { MaxDepth = 64 })?.AsObject()
+                ?? throw new InvalidDataException("Catalog JSON root must be a JSON object.");
+            internalIds = ReadStringArray(rootNode["m_InternalIds"]);
+            prefixes = ReadStringArray(rootNode["m_InternalIdPrefixes"]);
             entryBytes = Convert.FromBase64String(rootNode["m_EntryDataString"]?.GetValue<string>()
                 ?? throw new InvalidDataException("Catalog JSON is missing m_EntryDataString."));
             extraBytes = Convert.FromBase64String(rootNode["m_ExtraDataString"]?.GetValue<string>()
@@ -508,6 +501,16 @@ public static class AddressablesCatalogUpdater
         catch (FormatException ex)
         {
             throw new InvalidDataException($"Malformed base64 data in Addressables JSON catalog: {ex.Message}", ex);
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            throw new InvalidDataException($"Malformed Addressables JSON catalog: {ex.Message}", ex);
+        }
+
+        var expandedIds = new string[internalIds.Count];
+        for (int i = 0; i < internalIds.Count; i++)
+        {
+            expandedIds[i] = ExpandInternalId(internalIds[i], prefixes);
         }
 
         if (entryBytes.Length < 4)
@@ -525,6 +528,7 @@ public static class AddressablesCatalogUpdater
         using var newExtraMs = new MemoryStream(extraBytes.Length + 256);
 
         var remappedUnchanged = new Dictionary<int, int>();
+        var remappedChanged = new Dictionary<int, int>();
         updatedCount = 0;
 
         for (int i = 0; i < entryCount; i++)
@@ -553,9 +557,13 @@ public static class AddressablesCatalogUpdater
 
             if (isTarget && !string.IsNullOrEmpty(decodedJson))
             {
-                string rewrittenJson = RewriteBundleOptionsJson(decodedJson, newCrc32, newBundleSize, newBundleHash);
-                int newDataIdx = checked((int)newExtraMs.Position);
-                WriteRewrittenExtraRecord(newExtraMs, extraBytes, dataIdx, objType, jsonBytesOffset, rewrittenJson);
+                if (!remappedChanged.TryGetValue(dataIdx, out int newDataIdx))
+                {
+                    string rewrittenJson = RewriteBundleOptionsJson(decodedJson, newCrc32, newBundleSize, newBundleHash);
+                    newDataIdx = checked((int)newExtraMs.Position);
+                    WriteRewrittenExtraRecord(newExtraMs, extraBytes, dataIdx, objType, jsonBytesOffset, rewrittenJson);
+                    remappedChanged[dataIdx] = newDataIdx;
+                }
                 BinaryPrimitives.WriteInt32LittleEndian(updatedEntryBytes.AsSpan(recOffset + 16, 4), newDataIdx);
                 updatedCount++;
             }
@@ -574,7 +582,15 @@ public static class AddressablesCatalogUpdater
         rootNode["m_EntryDataString"] = Convert.ToBase64String(updatedEntryBytes);
         rootNode["m_ExtraDataString"] = Convert.ToBase64String(newExtraMs.ToArray());
 
-        string outputJson = rootNode.ToJsonString(new JsonSerializerOptions { WriteIndented = false });
+        string outputJson;
+        try
+        {
+            outputJson = rootNode.ToJsonString(new JsonSerializerOptions { WriteIndented = false });
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            throw new InvalidDataException($"Malformed Addressables JSON catalog: {ex.Message}", ex);
+        }
         return Utf8NoBom.GetBytes(outputJson);
     }
 
@@ -621,7 +637,7 @@ public static class AddressablesCatalogUpdater
         }
 
         uint keysOffset = BinaryPrimitives.ReadUInt32LittleEndian(sourceBytes.AsSpan(8, 4));
-        if (keysOffset == uint.MaxValue || keysOffset < 4 || keysOffset > sourceBytes.Length)
+        if (keysOffset == uint.MaxValue || keysOffset < 36 || keysOffset > sourceBytes.Length)
         {
             throw new InvalidDataException("Invalid binary catalog keys offset.");
         }
@@ -634,15 +650,36 @@ public static class AddressablesCatalogUpdater
 
         var data = sourceBytes.AsSpan();
         int keyCount = keysByteSize / 8;
+        long maxTotalLinks = Math.Max(262_144L, (long)data.Length * 16L);
+        long totalKeyLinks = 0;
+        long totalDepLinks = 0;
 
         var seenLocs = new HashSet<uint>();
+        var locSetCounts = new Dictionary<uint, int>();
+        var depSetCounts = new Dictionary<uint, int>();
         var queue = new Queue<uint>();
         for (int k = 0; k < keyCount; k++)
         {
             uint locSetOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)keysOffset + k * 8 + 4, 4));
-            foreach (var locOff in ReadBinaryUInt32Array(data, locSetOff))
+            if (locSetCounts.TryGetValue(locSetOff, out int cachedLocCount))
             {
-                if (locOff != uint.MaxValue && (long)locOff + 28 <= data.Length && seenLocs.Add(locOff))
+                totalKeyLinks += cachedLocCount;
+                if (totalKeyLinks > maxTotalLinks)
+                {
+                    throw new InvalidDataException("Binary catalog location table exceeds safety link budget.");
+                }
+                continue;
+            }
+            var locOffsets = ReadBinaryUInt32Array(data, locSetOff);
+            locSetCounts[locSetOff] = locOffsets.Length;
+            totalKeyLinks += locOffsets.Length;
+            if (totalKeyLinks > maxTotalLinks)
+            {
+                throw new InvalidDataException("Binary catalog location table exceeds safety link budget.");
+            }
+            foreach (var locOff in locOffsets)
+            {
+                if (locOff != uint.MaxValue && locOff >= 32 && (long)locOff + 28 <= data.Length && seenLocs.Add(locOff))
                 {
                     queue.Enqueue(locOff);
                 }
@@ -653,9 +690,25 @@ public static class AddressablesCatalogUpdater
         {
             uint locOff = queue.Dequeue();
             uint depSetOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 12, 4));
-            foreach (var depOff in ReadBinaryUInt32Array(data, depSetOff))
+            if (depSetCounts.TryGetValue(depSetOff, out int cachedDepCount))
             {
-                if (depOff != uint.MaxValue && (long)depOff + 28 <= data.Length && seenLocs.Add(depOff))
+                totalDepLinks += cachedDepCount;
+                if (totalDepLinks > maxTotalLinks)
+                {
+                    throw new InvalidDataException("Binary catalog dependency table exceeds safety link budget.");
+                }
+                continue;
+            }
+            var depOffsets = ReadBinaryUInt32Array(data, depSetOff);
+            depSetCounts[depSetOff] = depOffsets.Length;
+            totalDepLinks += depOffsets.Length;
+            if (totalDepLinks > maxTotalLinks)
+            {
+                throw new InvalidDataException("Binary catalog dependency table exceeds safety link budget.");
+            }
+            foreach (var depOff in depOffsets)
+            {
+                if (depOff != uint.MaxValue && depOff >= 32 && (long)depOff + 28 <= data.Length && seenLocs.Add(depOff))
                 {
                     queue.Enqueue(depOff);
                 }
@@ -668,21 +721,19 @@ public static class AddressablesCatalogUpdater
         foreach (var locOff in seenLocs)
         {
             uint extraDataOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 20, 4));
-            if (extraDataOff == uint.MaxValue || (long)extraDataOff + 8 > data.Length) continue;
+            if (extraDataOff == uint.MaxValue || extraDataOff < 32 || (long)extraDataOff + 8 > data.Length) continue;
             uint objectId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)extraDataOff + 4, 4));
-            if (objectId == uint.MaxValue || (long)objectId + 20 > data.Length) continue;
+            if (objectId == uint.MaxValue || objectId < 32 || (long)objectId + 20 > data.Length) continue;
             if (!seenObjects.Add(objectId)) continue;
 
             uint hashId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)objectId, 4));
-            if (hashId != uint.MaxValue && (long)hashId + 16 <= data.Length)
+            if (hashId != uint.MaxValue && hashId >= 32 && (long)hashId + 16 <= data.Length)
             {
                 hashRefCounts[hashId] = hashRefCounts.GetValueOrDefault(hashId) + 1;
             }
         }
 
-        using var outputMs = new MemoryStream(sourceBytes.Length + 64);
-        outputMs.Write(sourceBytes, 0, sourceBytes.Length);
-        byte[] outputBuf = outputMs.GetBuffer();
+        byte[] outputBuf = (byte[])sourceBytes.Clone();
 
         var patchedObjectOffsets = new HashSet<uint>();
         var appendedHashPatches = new List<(uint ObjectId, byte[] HashBytes)>();
@@ -694,13 +745,13 @@ public static class AddressablesCatalogUpdater
             uint internalIdOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 4, 4));
             uint extraDataOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 20, 4));
 
-            if (extraDataOff == uint.MaxValue || (long)extraDataOff + 8 > data.Length)
+            if (extraDataOff == uint.MaxValue || extraDataOff < 32 || (long)extraDataOff + 8 > data.Length)
             {
                 continue;
             }
 
             uint objectId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)extraDataOff + 4, 4));
-            if (objectId == uint.MaxValue || (long)objectId + 20 > data.Length)
+            if (objectId == uint.MaxValue || objectId < 32 || (long)objectId + 20 > data.Length)
             {
                 continue;
             }
@@ -730,6 +781,7 @@ public static class AddressablesCatalogUpdater
                 {
                     uint existingHashId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)objectId, 4));
                     bool canPatchHashInPlace = existingHashId != uint.MaxValue
+                        && existingHashId >= 32
                         && (long)existingHashId + 16 <= sourceBytes.Length
                         && hashRefCounts.GetValueOrDefault(existingHashId) == 1;
                     if (canPatchHashInPlace)
@@ -746,23 +798,27 @@ public static class AddressablesCatalogUpdater
             }
         }
 
-        if (appendedHashPatches.Count > 0)
+        if (appendedHashPatches.Count == 0)
         {
-            Span<byte> offBuf = stackalloc byte[4];
-            foreach (var (objectId, hashBytes) in appendedHashPatches)
-            {
-                long newHashOffset = outputMs.Length;
-                if (newHashOffset > uint.MaxValue - 16)
-                {
-                    throw new NotSupportedException("Binary catalog exceeds 4 GiB offset limit.");
-                }
-                outputMs.Position = newHashOffset;
-                outputMs.Write(hashBytes, 0, 16);
+            return outputBuf;
+        }
 
-                outputMs.Position = objectId;
-                BinaryPrimitives.WriteUInt32LittleEndian(offBuf, checked((uint)newHashOffset));
-                outputMs.Write(offBuf);
+        using var outputMs = new MemoryStream(outputBuf.Length + appendedHashPatches.Count * 16);
+        outputMs.Write(outputBuf, 0, outputBuf.Length);
+        Span<byte> offBuf = stackalloc byte[4];
+        foreach (var (objectId, hashBytes) in appendedHashPatches)
+        {
+            long newHashOffset = outputMs.Length;
+            if (newHashOffset > uint.MaxValue - 16)
+            {
+                throw new NotSupportedException("Binary catalog exceeds 4 GiB offset limit.");
             }
+            outputMs.Position = newHashOffset;
+            outputMs.Write(hashBytes, 0, 16);
+
+            outputMs.Position = objectId;
+            BinaryPrimitives.WriteUInt32LittleEndian(offBuf, checked((uint)newHashOffset));
+            outputMs.Write(offBuf);
         }
 
         return outputMs.ToArray();
@@ -843,19 +899,22 @@ public static class AddressablesCatalogUpdater
             var data = raw.AsSpan();
             if (data.Length < 32) return false;
             uint keysOffset = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
-            if (keysOffset == uint.MaxValue || keysOffset < 4 || keysOffset > data.Length) return false;
+            if (keysOffset == uint.MaxValue || keysOffset < 36 || keysOffset > data.Length) return false;
             int keysByteSize = BinaryPrimitives.ReadInt32LittleEndian(data.Slice((int)keysOffset - 4, 4));
             if (keysByteSize < 0 || (long)keysOffset + keysByteSize > data.Length || (keysByteSize % 8) != 0) return false;
 
             var seenLocs = new HashSet<uint>();
+            var seenLocSets = new HashSet<uint>();
+            var seenDepSets = new HashSet<uint>();
             var queue = new Queue<uint>();
             int keyCount = keysByteSize / 8;
             for (int k = 0; k < keyCount; k++)
             {
                 uint locSetOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)keysOffset + k * 8 + 4, 4));
+                if (!seenLocSets.Add(locSetOff)) continue;
                 foreach (var locOff in ReadBinaryUInt32Array(data, locSetOff))
                 {
-                    if (locOff != uint.MaxValue && (long)locOff + 28 <= data.Length && seenLocs.Add(locOff))
+                    if (locOff != uint.MaxValue && locOff >= 32 && (long)locOff + 28 <= data.Length && seenLocs.Add(locOff))
                         queue.Enqueue(locOff);
                 }
             }
@@ -863,9 +922,10 @@ public static class AddressablesCatalogUpdater
             {
                 uint locOff = queue.Dequeue();
                 uint depSetOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 12, 4));
+                if (!seenDepSets.Add(depSetOff)) continue;
                 foreach (var depOff in ReadBinaryUInt32Array(data, depSetOff))
                 {
-                    if (depOff != uint.MaxValue && (long)depOff + 28 <= data.Length && seenLocs.Add(depOff))
+                    if (depOff != uint.MaxValue && depOff >= 32 && (long)depOff + 28 <= data.Length && seenLocs.Add(depOff))
                         queue.Enqueue(depOff);
                 }
             }
@@ -875,9 +935,9 @@ public static class AddressablesCatalogUpdater
                 uint primaryKeyOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff, 4));
                 uint internalIdOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 4, 4));
                 uint extraDataOff = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)locOff + 20, 4));
-                if (extraDataOff == uint.MaxValue || (long)extraDataOff + 8 > data.Length) continue;
+                if (extraDataOff == uint.MaxValue || extraDataOff < 32 || (long)extraDataOff + 8 > data.Length) continue;
                 uint objectId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)extraDataOff + 4, 4));
-                if (objectId == uint.MaxValue || (long)objectId + 20 > data.Length) continue;
+                if (objectId == uint.MaxValue || objectId < 32 || (long)objectId + 20 > data.Length) continue;
 
                 string internalId = ReadBinaryCatalogString(data, internalIdOff, '/') ?? string.Empty;
                 string primaryKey = ReadBinaryCatalogString(data, primaryKeyOff, '/') ?? string.Empty;
@@ -904,7 +964,7 @@ public static class AddressablesCatalogUpdater
             jsonSpan = jsonSpan.Slice(3);
         }
 
-        using var doc = JsonDocument.Parse(jsonSpan.ToArray());
+        using var doc = JsonDocument.Parse(jsonSpan.ToArray(), new JsonDocumentOptions { MaxDepth = 64 });
         var root = doc.RootElement;
         if (!root.TryGetProperty("m_EntryDataString", out var entryProp)
             || !root.TryGetProperty("m_ExtraDataString", out var extraProp))
@@ -916,6 +976,7 @@ public static class AddressablesCatalogUpdater
         byte[] extraBytes = Convert.FromBase64String(extraProp.GetString() ?? string.Empty);
         if (entryBytes.Length < 4) return false;
         int entryCount = BinaryPrimitives.ReadInt32LittleEndian(entryBytes.AsSpan(0, 4));
+        if (entryCount < 0) return false;
 
         var internalIds = new List<string>();
         if (root.TryGetProperty("m_InternalIds", out var idsEl) && idsEl.ValueKind == JsonValueKind.Array)
@@ -928,7 +989,7 @@ public static class AddressablesCatalogUpdater
             foreach (var item in prefEl.EnumerateArray()) prefixes.Add(item.GetString() ?? string.Empty);
         }
 
-        for (int i = 0; i < entryCount && 4 + i * 28 + 28 <= entryBytes.Length; i++)
+        for (int i = 0; i < entryCount && 4L + (long)i * 28L + 28L <= entryBytes.Length; i++)
         {
             int recOffset = 4 + i * 28;
             int internalIdIdx = BinaryPrimitives.ReadInt32LittleEndian(entryBytes.AsSpan(recOffset, 4));
@@ -946,7 +1007,7 @@ public static class AddressablesCatalogUpdater
                 || (!string.IsNullOrEmpty(bundleNameMatch) && JsonContainsBundleName(decodedJson, bundleNameMatch));
             if (!isTarget) continue;
 
-            using var optDoc = JsonDocument.Parse(decodedJson);
+            using var optDoc = JsonDocument.Parse(decodedJson, new JsonDocumentOptions { MaxDepth = 64 });
             if (optDoc.RootElement.TryGetProperty("m_BundleSize", out var sizeEl)
                 && sizeEl.TryGetInt64(out long actualSize)
                 && actualSize == expectedBundleSize)
@@ -1094,7 +1155,7 @@ public static class AddressablesCatalogUpdater
     {
         try
         {
-            using var doc = JsonDocument.Parse(json);
+            using var doc = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 64 });
             if (doc.RootElement.ValueKind == JsonValueKind.Object
                 && doc.RootElement.TryGetProperty("m_BundleName", out var prop)
                 && prop.ValueKind == JsonValueKind.String)
@@ -1111,7 +1172,7 @@ public static class AddressablesCatalogUpdater
         JsonObject obj;
         try
         {
-            obj = JsonNode.Parse(json)?.AsObject()
+            obj = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 64 })?.AsObject()
                 ?? throw new InvalidDataException("Expected JSON object in Addressables extra bundle options.");
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException)
@@ -1146,10 +1207,10 @@ public static class AddressablesCatalogUpdater
         objType = data[pos++];
         if (objType is 0 or 1)
         {
-            if (pos + 4 > data.Length) return false;
+            if ((long)pos + 4 > data.Length) return false;
             jsonBytesLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos, 4));
             pos += 4;
-            if (jsonBytesLen < 0 || pos + jsonBytesLen > data.Length) return false;
+            if (jsonBytesLen < 0 || (objType == 1 && (jsonBytesLen & 1) != 0) || (long)pos + jsonBytesLen > data.Length) return false;
             jsonBytesOffset = pos;
             recordLength = (pos + jsonBytesLen) - offset;
             return true;
@@ -1159,14 +1220,14 @@ public static class AddressablesCatalogUpdater
         {
             if (pos >= data.Length) return false;
             byte asmLen = data[pos++];
-            if (pos + asmLen >= data.Length) return false;
+            if ((long)pos + asmLen >= data.Length) return false;
             pos += asmLen;
             byte clsLen = data[pos++];
-            if (pos + clsLen + 4 > data.Length) return false;
+            if ((long)pos + clsLen + 4 > data.Length) return false;
             pos += clsLen;
             jsonBytesLen = BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(pos, 4));
             pos += 4;
-            if (jsonBytesLen < 0 || pos + jsonBytesLen > data.Length) return false;
+            if (jsonBytesLen < 0 || (jsonBytesLen & 1) != 0 || (long)pos + jsonBytesLen > data.Length) return false;
             jsonBytesOffset = pos;
             recordLength = (pos + jsonBytesLen) - offset;
             return true;
@@ -1264,39 +1325,6 @@ public static class AddressablesCatalogUpdater
         return res;
     }
 
-    private static string? ReadBinaryCatalogString(ReadOnlySpan<byte> data, uint id, char sep)
-    {
-        const uint kUnicodeFlag = 0x80000000u;
-        const uint kDynamicStringFlag = 0x40000000u;
-        const uint kOffsetMask = 0x3FFFFFFFu;
-
-        if (id == uint.MaxValue) return null;
-        if ((id & kDynamicStringFlag) != 0)
-        {
-            var parts = new List<string>();
-            uint cur = id;
-            int guard = 0;
-            while (cur != uint.MaxValue && guard++ < 64)
-            {
-                uint off = cur & kOffsetMask;
-                if ((long)off + 8 > data.Length) break;
-                uint partId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)off, 4));
-                uint nextId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice((int)off + 4, 4));
-                string? part = ReadBinaryCatalogString(data, partId, sep);
-                if (part != null) parts.Add(part);
-                cur = nextId;
-            }
-            parts.Reverse();
-            return sep == '\0' ? string.Concat(parts) : string.Join(sep, parts);
-        }
-
-        bool isUnicode = (id & kUnicodeFlag) != 0;
-        uint strOff = id & kOffsetMask;
-        if (strOff < 4 || strOff > data.Length) return null;
-        int len = BinaryPrimitives.ReadInt32LittleEndian(data.Slice((int)strOff - 4, 4));
-        if (len < 0 || (long)strOff + len > data.Length) return null;
-        return isUnicode
-            ? Encoding.Unicode.GetString(data.Slice((int)strOff, len))
-            : Encoding.ASCII.GetString(data.Slice((int)strOff, len));
-    }
+    private static string? ReadBinaryCatalogString(ReadOnlySpan<byte> data, uint id, char sep) =>
+        AddressablesCatalogDependencyResolver.ReadBinaryCatalogString(data, id, sep);
 }

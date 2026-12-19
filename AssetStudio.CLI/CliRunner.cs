@@ -118,6 +118,7 @@ namespace AssetStudio.CLI
                     return ExitSuccess;
                 }
                 else if (CliExternalMiddlewareCommands.TryPrintCommandHelp(command, stdout)
+                    || CliAddressablesCommands.TryPrintCommandHelp(command, stdout)
                     || CliPluginCommands.TryPrintCommandHelp(command, stdout)
                     || CliProfileCommands.TryPrintCommandHelp(command, stdout)
                     || CliRecipeRunner.TryPrintCommandHelp(command, stdout)
@@ -218,6 +219,11 @@ namespace AssetStudio.CLI
 
             if (string.Equals(command, "update-catalog", StringComparison.OrdinalIgnoreCase))
                 return CliAssetEditing.RunUpdateCatalog(subArgs, stdout, stderr, cancellationToken);
+
+            if (CliAddressablesCommands.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int addressablesExitCode))
+            {
+                return addressablesExitCode;
+            }
 
             if (string.Equals(command, "export-live2d", StringComparison.OrdinalIgnoreCase))
                 return CliLive2DExport.Run(subArgs, stdout, stderr, cancellationToken);
@@ -1597,6 +1603,7 @@ namespace AssetStudio.CLI
             writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModConflictsUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliModdingCommands.ModHistoryUsage}");
             writer.WriteLine($"  AssetStudio.CLI {CliAssetEditing.UpdateCatalogUsage}");
+            CliAddressablesCommands.WriteUsageSummary(writer);
             writer.WriteLine($"  AssetStudio.CLI {CliLive2DExport.Usage}");
             CliExternalMiddlewareCommands.WriteUsageSummary(writer);
             writer.WriteLine("  AssetStudio.CLI plugins <list|inspect|verify|enable|disable|run> [options]");
