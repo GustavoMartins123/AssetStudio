@@ -260,14 +260,15 @@ jobs:
           assert data["schemaVersion"] == 1
           assert data["command"] == "compute inspect"
           assert data["count"] >= 1 and data["failedCount"] == 0
-          assert all(a["trailingBytes"] == 0 for a in data["assets"])
+          assert len(data["computeShaders"]) >= 1
+          assert all(a["trailingBytes"] == 0 for a in data["computeShaders"])
           PY
           "$cli_bin" middleware-modules --format json > "$tmp_cli/middleware.json"
           python3 - "$tmp_cli/middleware.json" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as fh:
               data = json.load(fh)
-          ids = {m["id"] for m in data["modules"]}
+          ids = {m["moduleId"] for m in data["modules"]}
           for expected in ("criware-audio", "external-auxiliary", "external-video", "fmod-audio", "wwise-audio"):
               assert expected in ids, f"Missing middleware module '{expected}'"
           PY

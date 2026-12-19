@@ -482,6 +482,16 @@ cleanup_non_macos_artifacts() {
     find "$target_dir" -type f -name '*.pdb' -delete 2>/dev/null || true
 }
 
+adhoc_codesign() {
+    local target="$1"
+    if codesign --force --timestamp=none --sign - "$target" >/dev/null; then
+        return 0
+    fi
+    touch "$target" 2>/dev/null || true
+    sleep 1
+    codesign --force --timestamp=none --sign - "$target" >/dev/null
+}
+
 stage_native_decoder() {
     local target_dir="$1"
     if [[ -z "$NATIVE_DYLIB" || ! -s "$NATIVE_DYLIB" ]]; then
@@ -491,8 +501,8 @@ stage_native_decoder() {
     cp -f "$NATIVE_DYLIB" "$target_dir/$ARCH_FOLDER/libTexture2DDecoderNative.dylib"
     cp -f "$NATIVE_DYLIB" "$target_dir/libTexture2DDecoderNative.dylib"
     if [[ "$HOST_OS" == "Darwin" && "$NO_SIGN" != "true" ]] && command -v codesign >/dev/null 2>&1; then
-        codesign --force --sign - "$target_dir/$ARCH_FOLDER/libTexture2DDecoderNative.dylib" >/dev/null 2>&1 || true
-        codesign --force --sign - "$target_dir/libTexture2DDecoderNative.dylib" >/dev/null 2>&1 || true
+        codesign --force --timestamp=none --sign - "$target_dir/$ARCH_FOLDER/libTexture2DDecoderNative.dylib" >/dev/null 2>&1 || true
+        codesign --force --timestamp=none --sign - "$target_dir/libTexture2DDecoderNative.dylib" >/dev/null 2>&1 || true
     fi
     echo "    Staged libTexture2DDecoderNative.dylib -> $target_dir/$ARCH_FOLDER/ and $target_dir/"
 }
@@ -806,6 +816,7 @@ EOF
         if command -v xattr >/dev/null 2>&1; then
             xattr -cr "$app_bundle" 2>/dev/null || true
         fi
+        find "$app_bundle" -exec touch {} + 2>/dev/null || true
         local candidate file_desc
         local main_exe="$macos_dir/AssetStudio.Avalonia"
         # macOS 15 (Sequoia) treats every regular file inside Contents/MacOS/ (including managed
@@ -814,14 +825,14 @@ EOF
         # sealing the outer .app bundle.
         while IFS= read -r candidate; do
             [[ -n "$candidate" ]] || continue
-            codesign --force --sign - "$candidate" >/dev/null
+            adhoc_codesign "$candidate"
         done < <(find "$frameworks_dir" -type f)
         while IFS= read -r candidate; do
             [[ -n "$candidate" ]] || continue
             if [[ "$candidate" == "$main_exe" ]]; then
                 continue
             fi
-            codesign --force --sign - "$candidate" >/dev/null
+            adhoc_codesign "$candidate"
         done < <(find "$macos_dir" -type f)
         while IFS= read -r candidate; do
             [[ -n "$candidate" ]] || continue
@@ -831,13 +842,13 @@ EOF
             file_desc="$(file -b "$candidate" 2>/dev/null || true)"
             case "$file_desc" in
                 *Mach-O*)
-                    codesign --force --sign - "$candidate" >/dev/null
+                    adhoc_codesign "$candidate"
                     ;;
             esac
         done < <(find "$app_bundle" -type f ! -path "$macos_dir/*" ! -path "$frameworks_dir/*" ! -path "$contents_dir/_CodeSignature/*")
         # Sign the outer .app bundle last to sign $main_exe and seal Contents/Resources/ and
         # Info.plist into Contents/_CodeSignature/CodeResources.
-        codesign --force --sign - "$app_bundle"
+        adhoc_codesign "$app_bundle"
         codesign --verify --deep --strict "$app_bundle"
     fi
 
