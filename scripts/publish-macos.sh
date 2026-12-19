@@ -802,9 +802,27 @@ EOF
     fi
 
     if [[ "$HOST_OS" == "Darwin" && "$NO_SIGN" != "true" ]] && command -v codesign >/dev/null 2>&1; then
-        echo "    Ad-hoc signing AssetStudio.app inside-out (Mach-O binaries + bundle CodeResources, no xattr dependency)..."
+        echo "    Ad-hoc signing AssetStudio.app inside-out (Frameworks, MacOS payloads, Mach-O binaries, then bundle)..."
+        if command -v xattr >/dev/null 2>&1; then
+            xattr -cr "$app_bundle" 2>/dev/null || true
+        fi
         local candidate file_desc
         local main_exe="$macos_dir/AssetStudio.Avalonia"
+        # macOS 15 (Sequoia) treats every regular file inside Contents/MacOS/ (including managed
+        # .dll and .json files) as a nested code object during `codesign --verify --deep --strict`.
+        # Sign inside-out so non-Mach-O payloads receive com.apple.cs.* xattr signatures before
+        # sealing the outer .app bundle.
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" ]] || continue
+            codesign --force --sign - "$candidate" >/dev/null
+        done < <(find "$frameworks_dir" -type f)
+        while IFS= read -r candidate; do
+            [[ -n "$candidate" ]] || continue
+            if [[ "$candidate" == "$main_exe" ]]; then
+                continue
+            fi
+            codesign --force --sign - "$candidate" >/dev/null
+        done < <(find "$macos_dir" -type f)
         while IFS= read -r candidate; do
             [[ -n "$candidate" ]] || continue
             if [[ "$candidate" == "$main_exe" ]]; then
@@ -816,22 +834,29 @@ EOF
                     codesign --force --sign - "$candidate" >/dev/null
                     ;;
             esac
-        done < <(find "$app_bundle" -type f)
-        # Sign the .app bundle top-level WITHOUT --deep so managed *.dll/*.json files are sealed
-        # in Contents/_CodeSignature/CodeResources rather than com.apple.cs.* xattrs (survives tar).
+        done < <(find "$app_bundle" -type f ! -path "$macos_dir/*" ! -path "$frameworks_dir/*" ! -path "$contents_dir/_CodeSignature/*")
+        # Sign the outer .app bundle last to sign $main_exe and seal Contents/Resources/ and
+        # Info.plist into Contents/_CodeSignature/CodeResources.
         codesign --force --sign - "$app_bundle"
         codesign --verify --deep --strict "$app_bundle"
     fi
 
     if [[ "$SKIP_ARCHIVE" != "true" ]]; then
         local app_tarball="$RESOLVED_DIST_DIR/AssetStudio-${RID}-${RESOLVED_VERSION}.app.tar.gz"
-        tar -czf "$app_tarball" -C "$RESOLVED_DIST_DIR" AssetStudio.app
+        if [[ "$HOST_OS" == "Darwin" && "$NO_SIGN" != "true" ]]; then
+            # Unset COPYFILE_DISABLE so macOS bsdtar archives com.apple.cs.* xattrs produced for
+            # signed non-Mach-O files inside Contents/MacOS/, keeping strict deep verify valid.
+            env -u COPYFILE_DISABLE tar -czf "$app_tarball" -C "$RESOLVED_DIST_DIR" AssetStudio.app
+        else
+            tar -czf "$app_tarball" -C "$RESOLVED_DIST_DIR" AssetStudio.app
+        fi
         echo "    Created app bundle archive: $app_tarball"
 
         if [[ "$HOST_OS" == "Darwin" && "$NO_SIGN" != "true" ]] && command -v codesign >/dev/null 2>&1; then
             local verify_extract_dir verify_rc=0
             verify_extract_dir="$(mktemp -d "${TMPDIR:-/tmp}/assetstudio-app-verify.XXXXXX")"
-            tar -xzf "$app_tarball" -C "$verify_extract_dir"
+            # Unset COPYFILE_DISABLE so macOS bsdtar restores com.apple.cs.* xattrs during check.
+            env -u COPYFILE_DISABLE tar -xzf "$app_tarball" -C "$verify_extract_dir"
             codesign --verify --deep --strict "$verify_extract_dir/AssetStudio.app" || verify_rc=$?
             rm -rf "$verify_extract_dir"
             if [[ "$verify_rc" -ne 0 ]]; then
