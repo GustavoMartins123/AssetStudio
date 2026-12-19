@@ -1436,8 +1436,15 @@ namespace AssetStudio.Tests
                 var ctrlText = File.ReadAllText(ctrlPath, Encoding.UTF8);
                 Assert.Contains("%YAML 1.1", ctrlText, StringComparison.Ordinal);
                 Assert.Contains("AnimatorController:", ctrlText, StringComparison.Ordinal);
-                Assert.Contains("m_Name: fixture_ctrl", ctrlText, StringComparison.Ordinal);
-                Assert.Contains("fixture_move", ctrlText, StringComparison.Ordinal);
+                Assert.Contains("m_Name: \"fixture_ctrl\"", ctrlText, StringComparison.Ordinal);
+                Assert.Contains("AnimatorStateMachine:", ctrlText, StringComparison.Ordinal);
+                Assert.Contains("AnimatorState:", ctrlText, StringComparison.Ordinal);
+                Assert.Contains("m_Name: \"fixture_move\"", ctrlText, StringComparison.Ordinal);
+                Assert.True(File.Exists(ctrlPath + ".meta"), $"Missing controller meta: {ctrlPath}.meta");
+                var companionDir = Path.Combine(Path.GetDirectoryName(ctrlPath)!, "Animations");
+                Assert.Contains(
+                    Directory.GetFiles(companionDir, "fixture_move_*.anim"),
+                    animPath => File.Exists(animPath + ".meta"));
             }
 
             var graphDoc = AnimatorGraphService.BuildDocument(controller);

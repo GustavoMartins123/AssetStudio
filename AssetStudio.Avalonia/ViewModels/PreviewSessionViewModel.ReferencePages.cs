@@ -54,10 +54,12 @@ public sealed partial class PreviewSessionViewModel
     private void CloseReferenceBrowser()
     {
         _referencePageCoordinator.CancelCurrent();
+        var hadState = _referenceBrowser != null || _referencePages != null;
         _referenceBrowser?.Dispose();
         _referenceBrowser = null;
         _referencePages = null;
-        NotifyPageState();
+        if (hadState)
+            NotifyPageState();
     }
 
     // Called on the UI thread once the new graph and its first pages are ready.

@@ -65,7 +65,7 @@ public sealed class BatchAssetEditorTests
                 tex1PathId = textures[0].m_PathID;
                 tex2PathId = textures[1].m_PathID;
 
-                meshPathId = sf.Objects.OfType<Mesh>().First().m_PathID;
+                meshPathId = sf.Objects.OfType<Mesh>().First(m => (m.m_BindPose?.Length ?? 0) == 0).m_PathID;
 
                 var sineClip = sf.Objects.OfType<AudioClip>().Single(a => a.m_Name == "sine_pcm");
                 var stereoClip = sf.Objects.OfType<AudioClip>().Single(a => a.m_Name == "stereo_pcm");
@@ -481,7 +481,7 @@ public sealed class BatchAssetEditorTests
                 matPathId = sf.Objects.OfType<Material>().First(m => m.m_Name == "fixture_standard").m_PathID;
                 mbPathId = sf.Objects.OfType<MonoBehaviour>().Single(m => m.m_PathID == 2257676177298787208L).m_PathID;
                 texPathId = sf.Objects.OfType<Texture2D>().First().m_PathID;
-                meshPathId = sf.Objects.OfType<Mesh>().First().m_PathID;
+                meshPathId = sf.Objects.OfType<Mesh>().First(m => (m.m_BindPose?.Length ?? 0) == 0).m_PathID;
                 audioPathId = sf.Objects.OfType<AudioClip>().Single(a => a.m_Name == "sine_pcm").m_PathID;
                 var anim = sf.Objects.OfType<AnimationClip>().Single(a => a.m_Name == "fixture_move");
                 animPathId = anim.m_PathID;
