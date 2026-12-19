@@ -20,10 +20,19 @@ public static class CliExternalMiddlewareCommands
     public const string DemuxCommand = "middleware-demux";
 
     public const string ModulesUsage = "middleware-modules [--format text|json]";
-    public const string ScanUsage = "middleware-scan <dir> [--no-recursive] [--probe-unknown] [--format text|json|jsonl|ndjson]";
-    public const string InspectUsage = "middleware-inspect <file> [--format text|json]";
-    public const string ExportUsage = "middleware-export <file-or-dir> -o|--output <dir> [--stream <id>] [--raw] [--decode-audio] [--key <u64-or-hex>] [--no-metadata] [--no-recursive] [--format text|json]";
-    public const string DemuxUsage = "middleware-demux <file> -o|--output <dir> [--track <id>] [--decode-audio] [--key <u64-or-hex>] [--no-metadata] [--format text|json|ndjson]";
+    public const string ScanUsage = "middleware-scan <dir> [--no-recursive] [--probe-unknown] [--key-profile <path.json>] [--key <u64-or-hex>] [--hca-subkey <u16-or-hex>] [--fmod-key <string-or-hex>] [--fmod-xor-mode <auto|plain|bitreverse>] [--format text|json|jsonl|ndjson]";
+    public const string InspectUsage = "middleware-inspect <file> [--key-profile <path.json>] [--key <u64-or-hex>] [--hca-subkey <u16-or-hex>] [--fmod-key <string-or-hex>] [--fmod-xor-mode <auto|plain|bitreverse>] [--format text|json]";
+    public const string ExportUsage = "middleware-export <file-or-dir> -o|--output <dir> [--stream <id>] [--raw] [--decode-audio] [--key-profile <path.json>] [--key <u64-or-hex>] [--hca-subkey <u16-or-hex>] [--fmod-key <string-or-hex>] [--fmod-xor-mode <auto|plain|bitreverse>] [--no-metadata] [--no-recursive] [--format text|json]";
+    public const string DemuxUsage = "middleware-demux <file> -o|--output <dir> [--track <id>] [--decode-audio] [--key-profile <path.json>] [--key <u64-or-hex>] [--hca-subkey <u16-or-hex>] [--fmod-key <string-or-hex>] [--fmod-xor-mode <auto|plain|bitreverse>] [--no-metadata] [--format text|json|ndjson]";
+
+    private sealed class MiddlewareKeyCliArgs
+    {
+        public string? KeyProfilePath { get; set; }
+        public ulong? DecryptionKey { get; set; }
+        public ushort? HcaSubkey { get; set; }
+        public string? FmodKey { get; set; }
+        public FmodFsbCipherMode? FmodXorMode { get; set; }
+    }
 
     private enum MiddlewareOutputFormat
     {
@@ -107,30 +116,32 @@ public static class CliExternalMiddlewareCommands
                 stdout.WriteLine($"Usage: AssetStudio.CLI {ScanUsage}");
                 stdout.WriteLine("Scans a directory for external middleware banks, archives, video containers, and auxiliary resources.");
                 stdout.WriteLine("Options:");
-                stdout.WriteLine("  --no-recursive              Scan only the top-level directory.");
-                stdout.WriteLine("  --probe-unknown             Probe files with unrecognized extensions by header signature.");
-                stdout.WriteLine("  --format text|json|jsonl    Output format (default: text).");
+                stdout.WriteLine("  --no-recursive                           Scan only the top-level directory.");
+                stdout.WriteLine("  --probe-unknown                          Probe files with unrecognized extensions by header signature.");
+                WriteKeyOptionHelp(stdout);
+                stdout.WriteLine("  --format text|json|jsonl|ndjson          Output format (default: text).");
                 return true;
 
             case InspectCommand:
                 stdout.WriteLine($"Usage: AssetStudio.CLI {InspectUsage}");
-                stdout.WriteLine("Inspects a single external middleware file and prints streams, events, metadata, and diagnostics.");
+                stdout.WriteLine("Inspects a single external middleware file (including CRIWARE .cpk, .acb/.awb/.hca, .usm, FMOD .bank/.fsb, Wwise .bnk/.wem) and prints streams, events, associations, metadata, and diagnostics.");
                 stdout.WriteLine("Options:");
-                stdout.WriteLine("  --format text|json    Output format (default: text).");
+                WriteKeyOptionHelp(stdout);
+                stdout.WriteLine("  --format text|json                       Output format (default: text).");
                 return true;
 
             case ExportCommand:
                 stdout.WriteLine($"Usage: AssetStudio.CLI {ExportUsage}");
-                stdout.WriteLine("Exports decoded audio, elementary video streams, or raw payloads from a middleware file or directory.");
+                stdout.WriteLine("Exports decoded audio, elementary video streams, CRIWARE .cpk archive entries, or raw payloads from a middleware file or directory.");
                 stdout.WriteLine("Options:");
-                stdout.WriteLine("  -o, --output <dir>      Destination output directory (required).");
-                stdout.WriteLine("  --stream <id>           Export only the stream/track matching the given ID or name.");
-                stdout.WriteLine("  --raw                   Export raw embedded/elementary payloads without WAV decoding.");
-                stdout.WriteLine("  --decode-audio          Also decode demuxed USM '@SFA' audio tracks to WAV when supported.");
-                stdout.WriteLine("  --key <u64-or-hex>      Optional user-supplied 64-bit decryption key (decimal or 0x hex).");
-                stdout.WriteLine("  --no-metadata           Skip writing per-resource .metadata.json sidecar files.");
-                stdout.WriteLine("  --no-recursive          When input is a directory, scan only the top-level directory.");
-                stdout.WriteLine("  --format text|json      Output format (default: text).");
+                stdout.WriteLine("  -o, --output <dir>                       Destination output directory (required).");
+                stdout.WriteLine("  --stream <id>                            Export only the stream/track matching the given ID or name.");
+                stdout.WriteLine("  --raw                                    Export raw embedded/elementary payloads without WAV decoding.");
+                stdout.WriteLine("  --decode-audio                           Decode Wwise Opus (0x3039/0x3040/0x3041), Wwise XMA/XMA2 (0x0165/0x0166), and USM '@SFA' audio tracks directly to PCM16 WAV.");
+                WriteKeyOptionHelp(stdout);
+                stdout.WriteLine("  --no-metadata                            Skip writing per-resource .metadata.json sidecar files.");
+                stdout.WriteLine("  --no-recursive                           When input is a directory, scan only the top-level directory.");
+                stdout.WriteLine("  --format text|json                       Output format (default: text).");
                 stdout.WriteLine("Exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 3=partial failure, 130=cancelled.");
                 return true;
 
@@ -138,12 +149,12 @@ public static class CliExternalMiddlewareCommands
                 stdout.WriteLine($"Usage: AssetStudio.CLI {DemuxUsage}");
                 stdout.WriteLine("Demuxes elementary video/audio/subtitle/alpha tracks from a CRIWARE Sofdec (.usm) container.");
                 stdout.WriteLine("Options:");
-                stdout.WriteLine("  -o, --output <dir>         Destination output directory (required).");
-                stdout.WriteLine("  --track <id>               Demux only the specified track ID (may be repeated).");
-                stdout.WriteLine("  --decode-audio             Also decode demuxed '@SFA' audio tracks to PCM WAV.");
-                stdout.WriteLine("  --key <u64-or-hex>         Optional user-supplied 64-bit decryption key (decimal or 0x hex).");
-                stdout.WriteLine("  --no-metadata              Skip writing the .video.metadata.json sidecar file.");
-                stdout.WriteLine("  --format text|json|ndjson  Output format (default: text).");
+                stdout.WriteLine("  -o, --output <dir>                       Destination output directory (required).");
+                stdout.WriteLine("  --track <id>                             Demux only the specified track ID (may be repeated).");
+                stdout.WriteLine("  --decode-audio                           Also decode demuxed '@SFA' audio tracks (incl. encrypted HCA with key/profile) to PCM16 WAV.");
+                WriteKeyOptionHelp(stdout);
+                stdout.WriteLine("  --no-metadata                            Skip writing the .video.metadata.json sidecar file.");
+                stdout.WriteLine("  --format text|json|ndjson                Output format (default: text).");
                 stdout.WriteLine("Exit codes: 0=completed, 1=error/failed, 2=invalid arguments, 130=cancelled.");
                 return true;
 
@@ -281,6 +292,7 @@ public static class CliExternalMiddlewareCommands
         bool recursive = true;
         bool probeUnknown = false;
         var format = MiddlewareOutputFormat.Text;
+        var keyArgs = new MiddlewareKeyCliArgs();
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -292,6 +304,13 @@ public static class CliExternalMiddlewareCommands
             else if (string.Equals(arg, "--probe-unknown", StringComparison.Ordinal))
             {
                 probeUnknown = true;
+            }
+            else if (TryParseKeyOption(args, ref i, arg, keyArgs, stderr, out bool keyOptFailed))
+            {
+                if (keyOptFailed)
+                {
+                    return CliRunner.ExitInvalidArguments;
+                }
             }
             else if (string.Equals(arg, "--format", StringComparison.Ordinal))
             {
@@ -331,8 +350,19 @@ public static class CliExternalMiddlewareCommands
             return CliRunner.ExitRuntimeError;
         }
 
+        if (!TryBuildEffectiveKeyProfiles(keyArgs, stderr, out var effectiveProfiles, out int keyExitCode))
+        {
+            return keyExitCode;
+        }
+
+        var previousProfiles = useCases.KeyProfiles;
         try
         {
+            if (effectiveProfiles != null && effectiveProfiles.HasAnyKeys)
+            {
+                useCases.SetKeyProfiles(previousProfiles.HasAnyKeys ? previousProfiles.Merge(effectiveProfiles) : effectiveProfiles);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             var scanResult = useCases.ScanDirectory(
                 fullDir,
@@ -459,6 +489,10 @@ public static class CliExternalMiddlewareCommands
             stderr.WriteLine($"Error scanning directory '{targetDir}': {ex.Message}");
             return CliRunner.ExitRuntimeError;
         }
+        finally
+        {
+            useCases.SetKeyProfiles(previousProfiles);
+        }
     }
 
     private static int RunInspect(
@@ -470,11 +504,19 @@ public static class CliExternalMiddlewareCommands
     {
         string? targetFile = null;
         var format = MiddlewareOutputFormat.Text;
+        var keyArgs = new MiddlewareKeyCliArgs();
 
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i];
-            if (string.Equals(arg, "--format", StringComparison.Ordinal))
+            if (TryParseKeyOption(args, ref i, arg, keyArgs, stderr, out bool keyOptFailed))
+            {
+                if (keyOptFailed)
+                {
+                    return CliRunner.ExitInvalidArguments;
+                }
+            }
+            else if (string.Equals(arg, "--format", StringComparison.Ordinal))
             {
                 if (!CliRunner.TryReadOptionValue(args, ref i, "--format", stderr, out string? val)
                     || !TryParseFormat(val!, allowJsonl: false, stderr, out format))
@@ -512,8 +554,19 @@ public static class CliExternalMiddlewareCommands
             return CliRunner.ExitRuntimeError;
         }
 
+        if (!TryBuildEffectiveKeyProfiles(keyArgs, stderr, out var effectiveProfiles, out int keyExitCode))
+        {
+            return keyExitCode;
+        }
+
+        var previousProfiles = useCases.KeyProfiles;
         try
         {
+            if (effectiveProfiles != null && effectiveProfiles.HasAnyKeys)
+            {
+                useCases.SetKeyProfiles(previousProfiles.HasAnyKeys ? previousProfiles.Merge(effectiveProfiles) : effectiveProfiles);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             string? parentDir = Path.GetDirectoryName(fullFile);
             var readResult = useCases.InspectFile(fullFile, parentDir, limits: null, cancellationToken);
@@ -614,6 +667,27 @@ public static class CliExternalMiddlewareCommands
                     }
                 }
 
+                if (res.Associations.Count > 0)
+                {
+                    stdout.WriteLine($"Associations ({res.Associations.Count}):");
+                    foreach (var assoc in res.Associations
+                        .OrderByDescending(a => a.Confidence)
+                        .ThenByDescending(a => a.IsExactMatch)
+                        .ThenBy(a => a.UnityAssetPath, StringComparer.OrdinalIgnoreCase)
+                        .ThenBy(a => a.UnityPathId ?? long.MinValue))
+                    {
+                        string tierLabel = assoc.IsExactMatch ? $"exact:{assoc.MatchTier}" : $"heuristic:{assoc.MatchTier}";
+                        string pathIdPart = assoc.UnityPathId.HasValue ? $" pathId={assoc.UnityPathId.Value}" : string.Empty;
+                        stdout.WriteLine(
+                            $"  [{tierLabel}] conf={assoc.Confidence.ToString("0.###", CultureInfo.InvariantCulture)} " +
+                            $"{assoc.EvidenceKind} -> {assoc.UnityAssetType} '{assoc.UnityAssetName}' ({assoc.UnityAssetPath}){pathIdPart}");
+                        foreach (var detail in assoc.EvidenceDetails)
+                        {
+                            stdout.WriteLine($"    evidence: {detail}");
+                        }
+                    }
+                }
+
                 if (readResult.Diagnostics.Count > 0)
                 {
                     stdout.WriteLine($"Diagnostics ({readResult.Diagnostics.Count}):");
@@ -637,6 +711,10 @@ public static class CliExternalMiddlewareCommands
             stderr.WriteLine($"Error inspecting '{targetFile}': {ex.Message}");
             return CliRunner.ExitRuntimeError;
         }
+        finally
+        {
+            useCases.SetKeyProfiles(previousProfiles);
+        }
     }
 
     private static int RunExport(
@@ -651,10 +729,10 @@ public static class CliExternalMiddlewareCommands
         string? streamId = null;
         bool exportRaw = false;
         bool decodeAudio = false;
-        ulong? decryptionKey = null;
         bool writeMetadata = true;
         bool recursive = true;
         var format = MiddlewareOutputFormat.Text;
+        var keyArgs = new MiddlewareKeyCliArgs();
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -683,15 +761,12 @@ public static class CliExternalMiddlewareCommands
             {
                 decodeAudio = true;
             }
-            else if (string.Equals(arg, "--key", StringComparison.Ordinal))
+            else if (TryParseKeyOption(args, ref i, arg, keyArgs, stderr, out bool keyOptFailed))
             {
-                if (!CliRunner.TryReadOptionValue(args, ref i, "--key", stderr, out string? keyRaw)
-                    || !TryParseDecryptionKey(keyRaw!, stderr, out ulong parsedKey))
+                if (keyOptFailed)
                 {
                     return CliRunner.ExitInvalidArguments;
                 }
-
-                decryptionKey = parsedKey;
             }
             else if (string.Equals(arg, "--no-metadata", StringComparison.Ordinal))
             {
@@ -752,17 +827,33 @@ public static class CliExternalMiddlewareCommands
             return CliRunner.ExitRuntimeError;
         }
 
+        if (!TryBuildEffectiveKeyProfiles(keyArgs, stderr, out var effectiveProfiles, out int keyExitCode))
+        {
+            return keyExitCode;
+        }
+
+        var previousProfiles = useCases.KeyProfiles;
         var exportOptions = new ExternalExportOptions
         {
             WriteMetadataSidecar = writeMetadata,
             InjectWavSmplLoopChunk = true,
             OverwriteExisting = false,
+            DecodeAudioToWav = decodeAudio,
             DecodeVideoAudioToWav = decodeAudio,
-            DecryptionKey = decryptionKey
+            DecryptionKey = keyArgs.DecryptionKey,
+            DecryptionSubkey = keyArgs.HcaSubkey,
+            FsbDecryptionKey = keyArgs.FmodKey,
+            FsbCipherMode = keyArgs.FmodXorMode,
+            KeyProfiles = effectiveProfiles
         };
 
         try
         {
+            if (effectiveProfiles != null && effectiveProfiles.HasAnyKeys)
+            {
+                useCases.SetKeyProfiles(previousProfiles.HasAnyKeys ? previousProfiles.Merge(effectiveProfiles) : effectiveProfiles);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
 
             if (isFile)
@@ -802,6 +893,10 @@ public static class CliExternalMiddlewareCommands
         {
             stderr.WriteLine($"Error exporting external middleware from '{inputPath}': {ex.Message}");
             return CliRunner.ExitRuntimeError;
+        }
+        finally
+        {
+            useCases.SetKeyProfiles(previousProfiles);
         }
     }
 
@@ -888,7 +983,16 @@ public static class CliExternalMiddlewareCommands
         if (!exportResult.Success)
         {
             stderr.WriteLine($"Error: {exportResult.ErrorMessage ?? $"Export failed for '{fullInputFile}'."}");
+            foreach (var diag in exportResult.Diagnostics.Where(d => d.Severity == ExternalDiagnosticSeverity.Error))
+            {
+                stderr.WriteLine($"  [{diag.Severity}] {diag.Code}: {diag.Message}");
+            }
             return CliRunner.ExitRuntimeError;
+        }
+
+        if (exportResult.Diagnostics.Any(d => d.Severity == ExternalDiagnosticSeverity.Error))
+        {
+            return exportedStreamCount > 0 ? CliRunner.ExitPartialFailure : CliRunner.ExitRuntimeError;
         }
 
         return CliRunner.ExitSuccess;
@@ -1003,9 +1107,9 @@ public static class CliExternalMiddlewareCommands
         string? outputDir = null;
         var trackIds = new List<string>();
         bool decodeAudio = false;
-        ulong? decryptionKey = null;
         bool writeMetadata = true;
         var format = MiddlewareOutputFormat.Text;
+        var keyArgs = new MiddlewareKeyCliArgs();
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -1032,15 +1136,12 @@ public static class CliExternalMiddlewareCommands
             {
                 decodeAudio = true;
             }
-            else if (string.Equals(arg, "--key", StringComparison.Ordinal))
+            else if (TryParseKeyOption(args, ref i, arg, keyArgs, stderr, out bool keyOptFailed))
             {
-                if (!CliRunner.TryReadOptionValue(args, ref i, "--key", stderr, out string? keyRaw)
-                    || !TryParseDecryptionKey(keyRaw!, stderr, out ulong parsedKey))
+                if (keyOptFailed)
                 {
                     return CliRunner.ExitInvalidArguments;
                 }
-
-                decryptionKey = parsedKey;
             }
             else if (string.Equals(arg, "--no-metadata", StringComparison.Ordinal))
             {
@@ -1095,8 +1196,19 @@ public static class CliExternalMiddlewareCommands
             return CliRunner.ExitRuntimeError;
         }
 
+        if (!TryBuildEffectiveKeyProfiles(keyArgs, stderr, out var effectiveProfiles, out int keyExitCode))
+        {
+            return keyExitCode;
+        }
+
+        var previousProfiles = useCases.KeyProfiles;
         try
         {
+            if (effectiveProfiles != null && effectiveProfiles.HasAnyKeys)
+            {
+                useCases.SetKeyProfiles(previousProfiles.HasAnyKeys ? previousProfiles.Merge(effectiveProfiles) : effectiveProfiles);
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             var inspect = useCases.InspectFile(fullInputFile, Path.GetDirectoryName(fullInputFile), limits: null, cancellationToken);
             if (!inspect.Success || inspect.Resource == null)
@@ -1112,7 +1224,9 @@ public static class CliExternalMiddlewareCommands
                 {
                     TrackIds = trackIds.Count > 0 ? trackIds : null,
                     DecodeAudioToWav = decodeAudio,
-                    DecryptionKey = decryptionKey,
+                    DecryptionKey = keyArgs.DecryptionKey,
+                    DecryptionSubkey = keyArgs.HcaSubkey,
+                    KeyProfiles = effectiveProfiles,
                     WriteMetadataSidecar = writeMetadata,
                     OverwriteExisting = false
                 },
@@ -1201,31 +1315,247 @@ public static class CliExternalMiddlewareCommands
             stderr.WriteLine($"Error demuxing '{inputFile}': {ex.Message}");
             return CliRunner.ExitRuntimeError;
         }
+        finally
+        {
+            useCases.SetKeyProfiles(previousProfiles);
+        }
+    }
+
+    private static void WriteKeyOptionHelp(TextWriter stdout)
+    {
+        stdout.WriteLine("  --key-profile <path.json>                Load CRIWARE HCA and FMOD FSB5 key profiles from a JSON file.");
+        stdout.WriteLine("  --key <u64-or-hex>                       Optional user-supplied 64-bit decryption key (decimal or 0x hex).");
+        stdout.WriteLine("  --hca-subkey <u16-or-hex>                Optional 16-bit CRIWARE HCA/AWB subkey (combined with --key for Type 56).");
+        stdout.WriteLine("  --fmod-key <string-or-hex>               Optional FMOD FSB5/.bank XOR key (ASCII string or hex bytes).");
+        stdout.WriteLine("  --fmod-xor-mode <auto|plain|bitreverse>  FMOD FSB5 XOR cipher mode (default: auto).");
+    }
+
+    private static bool TryParseKeyOption(
+        string[] args,
+        ref int index,
+        string arg,
+        MiddlewareKeyCliArgs target,
+        TextWriter stderr,
+        out bool failed)
+    {
+        failed = false;
+        if (string.Equals(arg, "--key-profile", StringComparison.Ordinal))
+        {
+            if (!CliRunner.TryReadOptionValue(args, ref index, "--key-profile", stderr, out string? profilePath)
+                || string.IsNullOrWhiteSpace(profilePath)
+                || !TryValidatePathSyntax(profilePath, "key profile", stderr, out string fullProfilePath))
+            {
+                failed = true;
+                return true;
+            }
+
+            target.KeyProfilePath = fullProfilePath;
+            return true;
+        }
+
+        if (string.Equals(arg, "--key", StringComparison.Ordinal))
+        {
+            if (!CliRunner.TryReadOptionValue(args, ref index, "--key", stderr, out string? keyRaw)
+                || !TryParseDecryptionKey(keyRaw!, stderr, out ulong parsedKey))
+            {
+                failed = true;
+                return true;
+            }
+
+            target.DecryptionKey = parsedKey;
+            return true;
+        }
+
+        if (string.Equals(arg, "--hca-subkey", StringComparison.Ordinal))
+        {
+            if (!CliRunner.TryReadOptionValue(args, ref index, "--hca-subkey", stderr, out string? subRaw))
+            {
+                failed = true;
+                return true;
+            }
+
+            if (!ExternalMiddlewareKeyProfileSet.TryParseUInt16Subkey(subRaw, out ushort parsedSubkey))
+            {
+                stderr.WriteLine($"Error: invalid --hca-subkey value '{subRaw}'. Expected unsigned 16-bit integer or hex (e.g. 0x1234).");
+                failed = true;
+                return true;
+            }
+
+            target.HcaSubkey = parsedSubkey;
+            return true;
+        }
+
+        if (string.Equals(arg, "--fmod-key", StringComparison.Ordinal))
+        {
+            if (!CliRunner.TryReadOptionValue(args, ref index, "--fmod-key", stderr, out string? fmodRaw))
+            {
+                failed = true;
+                return true;
+            }
+
+            if (!ExternalMiddlewareKeyProfileSet.TryParseFmodKeyBytes(fmodRaw, out _, out string? fmodErr))
+            {
+                stderr.WriteLine($"Error: {fmodErr ?? "invalid --fmod-key value."}");
+                failed = true;
+                return true;
+            }
+
+            target.FmodKey = fmodRaw;
+            return true;
+        }
+
+        if (string.Equals(arg, "--fmod-xor-mode", StringComparison.Ordinal))
+        {
+            if (!CliRunner.TryReadOptionValue(args, ref index, "--fmod-xor-mode", stderr, out string? modeRaw)
+                || !TryParseFmodXorMode(modeRaw!, stderr, out var parsedMode))
+            {
+                failed = true;
+                return true;
+            }
+
+            target.FmodXorMode = parsedMode;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool TryParseFmodXorMode(string raw, TextWriter stderr, out FmodFsbCipherMode mode)
+    {
+        mode = FmodFsbCipherMode.Auto;
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = FmodFsbCipherMode.Auto;
+            return true;
+        }
+        if (string.Equals(trimmed, "plain", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "plainXor", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "plain_xor", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "xor", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = FmodFsbCipherMode.PlainXor;
+            return true;
+        }
+        if (string.Equals(trimmed, "bitreverse", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "bitReversedKeyXor", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "bit_reversed_key_xor", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "fsb5", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "fmod", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = FmodFsbCipherMode.BitReversedKeyXor;
+            return true;
+        }
+        if (string.Equals(trimmed, "bitreversedata", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "bitReversedDataXor", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "bit_reversed_data_xor", StringComparison.OrdinalIgnoreCase))
+        {
+            mode = FmodFsbCipherMode.BitReversedDataXor;
+            return true;
+        }
+
+        stderr.WriteLine($"Error: invalid --fmod-xor-mode '{raw}'. Supported: auto, plain, bitreverse (or bitreversedata).");
+        return false;
+    }
+
+    private static bool TryBuildEffectiveKeyProfiles(
+        MiddlewareKeyCliArgs keyArgs,
+        TextWriter stderr,
+        out ExternalMiddlewareKeyProfileSet? effectiveProfiles,
+        out int exitCode)
+    {
+        effectiveProfiles = null;
+        exitCode = CliRunner.ExitSuccess;
+
+        if (!string.IsNullOrWhiteSpace(keyArgs.KeyProfilePath))
+        {
+            if (!File.Exists(keyArgs.KeyProfilePath))
+            {
+                stderr.WriteLine($"Error: key profile file does not exist: '{keyArgs.KeyProfilePath}'.");
+                exitCode = CliRunner.ExitRuntimeError;
+                return false;
+            }
+
+            if (!ExternalMiddlewareKeyProfileSet.TryLoadFromFile(keyArgs.KeyProfilePath, out var loaded, out string? loadErr) || loaded == null)
+            {
+                stderr.WriteLine($"Error: failed to load --key-profile '{keyArgs.KeyProfilePath}': {loadErr}");
+                exitCode = CliRunner.ExitInvalidArguments;
+                return false;
+            }
+
+            effectiveProfiles = loaded;
+        }
+
+        if (keyArgs.DecryptionKey.HasValue)
+        {
+            var hcaProfile = new CriwareHcaKeyProfile
+            {
+                Name = "cli",
+                Pattern = "*",
+                KeyCode = keyArgs.DecryptionKey.Value,
+                SubKey = keyArgs.HcaSubkey
+            };
+            effectiveProfiles = (effectiveProfiles ?? ExternalMiddlewareKeyProfileSet.Empty).WithCriwareHcaKey(hcaProfile);
+        }
+        else if (keyArgs.HcaSubkey.HasValue)
+        {
+            if (effectiveProfiles == null || effectiveProfiles.CriwareHcaKeys.Count == 0)
+            {
+                stderr.WriteLine("Error: --hca-subkey requires --key or a --key-profile containing CRIWARE HCA keys.");
+                exitCode = CliRunner.ExitInvalidArguments;
+                return false;
+            }
+
+            var updatedHca = effectiveProfiles.CriwareHcaKeys
+                .Select(k => new CriwareHcaKeyProfile
+                {
+                    Name = k.Name,
+                    Pattern = k.Pattern,
+                    KeyCode = k.KeyCode,
+                    SubKey = keyArgs.HcaSubkey.Value,
+                    CipherType = k.CipherType
+                })
+                .ToArray();
+            effectiveProfiles = new ExternalMiddlewareKeyProfileSet(updatedHca, effectiveProfiles.FmodFsbKeys);
+        }
+
+        if (!string.IsNullOrEmpty(keyArgs.FmodKey))
+        {
+            var fmodProfile = new FmodFsbKeyProfile
+            {
+                Name = "cli",
+                Pattern = "*",
+                FsbKey = keyArgs.FmodKey,
+                CipherMode = keyArgs.FmodXorMode ?? FmodFsbCipherMode.Auto
+            };
+            effectiveProfiles = (effectiveProfiles ?? ExternalMiddlewareKeyProfileSet.Empty).WithFmodFsbKey(fmodProfile);
+        }
+        else if (keyArgs.FmodXorMode.HasValue && keyArgs.FmodXorMode.Value != FmodFsbCipherMode.Auto)
+        {
+            if (effectiveProfiles != null && effectiveProfiles.FmodFsbKeys.Count > 0)
+            {
+                var updatedFmod = effectiveProfiles.FmodFsbKeys
+                    .Select(k => new FmodFsbKeyProfile
+                    {
+                        Name = k.Name,
+                        Pattern = k.Pattern,
+                        FsbKey = k.FsbKey,
+                        RawKeyBytes = k.RawKeyBytes,
+                        CipherMode = keyArgs.FmodXorMode.Value
+                    })
+                    .ToArray();
+                effectiveProfiles = new ExternalMiddlewareKeyProfileSet(effectiveProfiles.CriwareHcaKeys, updatedFmod);
+            }
+        }
+
+        return true;
     }
 
     private static bool TryParseDecryptionKey(string raw, TextWriter stderr, out ulong key)
     {
-        key = 0;
-        if (string.IsNullOrWhiteSpace(raw))
+        if (!ExternalMiddlewareKeyProfileSet.TryParseUInt64Key(raw, out key))
         {
-            stderr.WriteLine("Error: --key requires a non-empty unsigned 64-bit decimal or 0x-prefixed hexadecimal value.");
-            return false;
-        }
-
-        string trimmed = raw.Trim();
-        bool parsed;
-        if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-        {
-            parsed = ulong.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out key);
-        }
-        else
-        {
-            parsed = ulong.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out key);
-        }
-
-        if (!parsed)
-        {
-            stderr.WriteLine($"Error: invalid --key value '{raw}'. Expected decimal or 0x-prefixed 64-bit hex.");
+            stderr.WriteLine($"Error: invalid --key value '{raw}'. Expected unsigned 64-bit integer or hex (e.g. 0x0123456789ABCDEF).");
             return false;
         }
 

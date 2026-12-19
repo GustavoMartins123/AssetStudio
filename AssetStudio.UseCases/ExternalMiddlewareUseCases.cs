@@ -592,6 +592,7 @@ public sealed class ExternalMiddlewareUseCases
             DecryptionKey = options.DecryptionKey,
             DecryptionSubkey = options.DecryptionSubkey,
             FsbDecryptionKey = options.FsbDecryptionKey,
+            FsbCipherMode = options.FsbCipherMode,
             KeyProfiles = merged
         };
     }
@@ -613,10 +614,12 @@ public sealed class ExternalMiddlewareUseCases
             WriteMetadataSidecar = options.WriteMetadataSidecar,
             InjectWavSmplLoopChunk = options.InjectWavSmplLoopChunk,
             OverwriteExisting = options.OverwriteExisting,
+            DecodeAudioToWav = options.DecodeAudioToWav,
             DecodeVideoAudioToWav = options.DecodeVideoAudioToWav,
             DecryptionKey = options.DecryptionKey,
             DecryptionSubkey = options.DecryptionSubkey,
             FsbDecryptionKey = options.FsbDecryptionKey,
+            FsbCipherMode = options.FsbCipherMode,
             KeyProfiles = merged,
             Limits = options.Limits
         };
@@ -661,7 +664,23 @@ public sealed class ExternalMiddlewareUseCases
             };
         }
 
-        return extractor.ExtractStreams(descriptor.FilePath, outputDirectory, options, cancellationToken);
+        var mergedProfiles = _keyProfiles.HasAnyKeys
+            ? (options?.KeyProfiles != null && options.KeyProfiles.HasAnyKeys
+                ? options.KeyProfiles.Merge(_keyProfiles)
+                : _keyProfiles)
+            : options?.KeyProfiles;
+        var effectiveOptions = new VideoStreamExtractionOptions
+        {
+            Limits = options?.Limits,
+            OverwriteExisting = options?.OverwriteExisting ?? false,
+            TrackIds = options?.TrackIds,
+            WriteMetadataSidecar = options?.WriteMetadataSidecar ?? true,
+            DecodeAudioToWav = options?.DecodeAudioToWav ?? false,
+            DecryptionKey = options?.DecryptionKey,
+            DecryptionSubkey = options?.DecryptionSubkey,
+            KeyProfiles = mergedProfiles
+        };
+        return extractor.ExtractStreams(descriptor.FilePath, outputDirectory, effectiveOptions, cancellationToken);
     }
 
     public ExternalVideoPreviewResult PrepareVideoPreviewFile(
@@ -1332,8 +1351,10 @@ public sealed class ExternalMiddlewareUseCases
                 OverwriteExisting = options.OverwriteExisting,
                 TrackIds = trackIds,
                 WriteMetadataSidecar = options.WriteMetadataSidecar,
-                DecodeAudioToWav = options.DecodeVideoAudioToWav,
-                DecryptionKey = options.DecryptionKey
+                DecodeAudioToWav = options.DecodeAudioToWav || options.DecodeVideoAudioToWav,
+                DecryptionKey = options.DecryptionKey,
+                DecryptionSubkey = options.DecryptionSubkey,
+                KeyProfiles = options.KeyProfiles
             },
             cancellationToken);
 
@@ -1428,13 +1449,17 @@ public sealed class ExternalMiddlewareUseCases
             sidecarPath = WriteResourceMetadataSidecar(descriptor, fullRoot, options.OverwriteExisting, reservedPaths, exportedEntries, diagnostics);
         }
 
+        ExternalDiagnostic? cpkError = diagnostics.FirstOrDefault(
+            d => d.Severity == ExternalDiagnosticSeverity.Error
+                && (d.Code == "CRI_CPK_UNSAFE_PATH" || d.Code == "CRI_CPK_RAW_EXPORT_ERROR"));
         return new ExternalExportResult
         {
-            Success = true,
+            Success = cpkError == null,
             OutputDirectory = fullRoot,
             MetadataSidecarPath = sidecarPath,
             Streams = exportedEntries,
-            Diagnostics = diagnostics
+            Diagnostics = diagnostics,
+            ErrorMessage = cpkError?.Message
         };
     }
 
@@ -1449,7 +1474,7 @@ public sealed class ExternalMiddlewareUseCases
         CancellationToken cancellationToken)
     {
         using var fs = new FileStream(descriptor.FilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 65536, FileOptions.RandomAccess);
-        var archive = CriwareCpkArchiveReader.Read(fs, limits, cancellationToken);
+        var archive = CriwareCpkArchiveReader.Read(fs, limits, options.KeyProfiles, options.DecryptionKey, cancellationToken);
         var allowedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < descriptor.Streams.Count; i++)
         {
@@ -1466,9 +1491,37 @@ public sealed class ExternalMiddlewareUseCases
                 continue;
             }
 
-            string rawName = string.IsNullOrWhiteSpace(entry.FileName) ? $"entry_{entry.Index:D4}.bin" : entry.FileName;
-            string safeFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(Path.GetFileNameWithoutExtension(rawName)) + Path.GetExtension(rawName);
-            string targetPath = ResolveSafeExportPath(fullRoot, safeFileName, options.OverwriteExisting, reservedPaths);
+            string targetPath;
+            try
+            {
+                string validatedPosix = CriwareCpkArchiveReader.ValidateEntryPath(entry);
+                string relPath = validatedPosix.Replace('/', Path.DirectorySeparatorChar);
+                targetPath = options.OverwriteExisting
+                    ? SafePathValidator.ResolveSafeOutputPath(fullRoot, relPath, validateNoSymlinkEscape: true)
+                    : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, relPath, reservedPaths, checkExistingOnDisk: true);
+            }
+            catch (InvalidDataException ex)
+            {
+                string reason = $"Blocked unsafe CPK entry path '{entry.FullPath}': {ex.Message}";
+                diagnostics.Add(new ExternalDiagnostic("CRI_CPK_UNSAFE_PATH", ExternalDiagnosticSeverity.Error, reason, streamId));
+                exportedEntries.Add(new ExternalExportedStreamEntry
+                {
+                    StreamId = streamId,
+                    StreamName = entry.FullPath,
+                    Codec = entry.IsCompressed ? "CRILAYLA" : "RAW",
+                    Exported = false,
+                    SkippedReason = reason
+                });
+                continue;
+            }
+
+            string? parentDir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrEmpty(parentDir))
+            {
+                SafePathValidator.ValidateTargetWithinRoot(fullRoot, parentDir, allowEqualToRoot: true);
+                Directory.CreateDirectory(parentDir);
+                SafePathValidator.ValidateTargetWithinRoot(fullRoot, targetPath, allowEqualToRoot: false);
+            }
 
             try
             {
@@ -1478,6 +1531,7 @@ public sealed class ExternalMiddlewareUseCases
                     entry,
                     outFs,
                     decompressCrilayla: false,
+                    contentXorKey: options.DecryptionKey,
                     cancellationToken: cancellationToken);
                 exportedEntries.Add(new ExternalExportedStreamEntry
                 {
@@ -1491,6 +1545,17 @@ public sealed class ExternalMiddlewareUseCases
             }
             catch (Exception ex) when (ex is InvalidDataException or IOException)
             {
+                try
+                {
+                    if (File.Exists(targetPath))
+                    {
+                        File.Delete(targetPath);
+                    }
+                }
+                catch
+                {
+                }
+
                 string reason = $"Failed raw CPK entry extraction for '{entry.FullPath}': {ex.Message}";
                 diagnostics.Add(new ExternalDiagnostic("CRI_CPK_RAW_EXPORT_ERROR", ExternalDiagnosticSeverity.Error, reason, streamId));
                 exportedEntries.Add(new ExternalExportedStreamEntry

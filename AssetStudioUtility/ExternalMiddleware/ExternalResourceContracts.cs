@@ -252,6 +252,8 @@ namespace AssetStudio.ExternalMiddleware
     {
         public ExternalAssociationEvidenceKind EvidenceKind { get; init; }
         public double Confidence { get; init; }
+        public bool IsExactMatch { get; init; }
+        public string MatchTier { get; init; } = "name-heuristic";
         public string UnityAssetPath { get; init; } = string.Empty;
         public string UnityAssetName { get; init; } = string.Empty;
         public string UnityAssetType { get; init; } = string.Empty;
@@ -297,6 +299,7 @@ namespace AssetStudio.ExternalMiddleware
         public ulong? DecryptionKey { get; init; }
         public ushort? DecryptionSubkey { get; init; }
         public string? FsbDecryptionKey { get; init; }
+        public FmodFsbCipherMode? FsbCipherMode { get; init; }
         public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; init; }
     }
 
@@ -326,6 +329,7 @@ namespace AssetStudio.ExternalMiddleware
         public ulong? DecryptionKey { get; init; }
         public ushort? DecryptionSubkey { get; init; }
         public string? FsbDecryptionKey { get; init; }
+        public FmodFsbCipherMode? FsbCipherMode { get; init; }
         public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; init; }
     }
 
@@ -349,10 +353,12 @@ namespace AssetStudio.ExternalMiddleware
         public bool WriteMetadataSidecar { get; init; } = true;
         public bool InjectWavSmplLoopChunk { get; init; } = true;
         public bool OverwriteExisting { get; init; } = false;
+        public bool DecodeAudioToWav { get; init; } = false;
         public bool DecodeVideoAudioToWav { get; init; } = false;
         public ulong? DecryptionKey { get; init; }
         public ushort? DecryptionSubkey { get; init; }
         public string? FsbDecryptionKey { get; init; }
+        public FmodFsbCipherMode? FsbCipherMode { get; init; }
         public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; init; }
         public ExternalResourceLimits? Limits { get; init; }
     }

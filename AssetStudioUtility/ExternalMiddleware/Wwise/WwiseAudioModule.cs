@@ -898,8 +898,22 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     && stream.Metadata != null
                     && stream.Metadata.TryGetValue("xma2ContainerExtractable", out string? xmaFlag)
                     && xmaFlag.Equals("true", StringComparison.OrdinalIgnoreCase);
+                bool decodeToPcmWav = options.DecodeAudioToWav || options.DecodeVideoAudioToWav;
+                bool isOpusStream = stream.Codec.Contains("Opus", StringComparison.OrdinalIgnoreCase)
+                    || (stream.Metadata != null
+                        && stream.Metadata.TryGetValue("formatTag", out string? opusTagRaw)
+                        && TryParseFormatTag(opusTagRaw, out ushort opusTag)
+                        && WwiseOpusExtractor.IsOpusFormatTag(opusTag));
+                bool isXmaStream = isXmaContainerExtractable
+                    || stream.Codec.Equals("XMA", StringComparison.OrdinalIgnoreCase)
+                    || stream.Codec.Equals("XMA2", StringComparison.OrdinalIgnoreCase)
+                    || (stream.Metadata != null
+                        && stream.Metadata.TryGetValue("formatTag", out string? xmaTagRaw)
+                        && TryParseFormatTag(xmaTagRaw, out ushort xmaTag)
+                        && WwiseXma2Extractor.IsXmaFormatTag(xmaTag));
+                bool allowWwisePcmDecode = decodeToPcmWav && (isOpusStream || isXmaStream);
 
-                if (!isXmaContainerExtractable && (!stream.IsDecodable || !_module.CanDecodeCodec(stream.Codec)))
+                if (!isXmaContainerExtractable && !allowWwisePcmDecode && (!stream.IsDecodable || !_module.CanDecodeCodec(stream.Codec)))
                 {
                     string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
                         ? stream.UnsupportedReason
@@ -966,12 +980,16 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     using var wemSubStream = new SubStream(activeSourceStream, wemOffset, wemLength, leaveOpen: true);
                     var wemInfo = WwiseWemParser.Parse(wemSubStream, limits, cancellationToken);
                     bool isXmaCodec = WwiseXma2Extractor.IsXmaFormatTag(wemInfo.FormatTag) || wemInfo.HasXma2Chunk;
-                    bool isXmaContainerOnlyExport = isXmaCodec && !wemInfo.IsDecodable;
-                    string ext = isXmaContainerOnlyExport
-                        ? ".xma"
-                        : (WwiseOpusExtractor.IsOpusFormatTag(wemInfo.FormatTag)
-                            ? ".opus"
-                            : (wemInfo.Codec == WwiseWemCodec.Vorbis ? ".ogg" : ".wav"));
+                    bool isOpusCodec = WwiseOpusExtractor.IsOpusFormatTag(wemInfo.FormatTag);
+                    bool useDirectPcmWav = decodeToPcmWav && (isOpusCodec || isXmaCodec);
+                    bool isXmaContainerOnlyExport = isXmaCodec && !wemInfo.IsDecodable && !useDirectPcmWav;
+                    string ext = useDirectPcmWav
+                        ? ".wav"
+                        : (isXmaContainerOnlyExport
+                            ? ".xma"
+                            : (isOpusCodec
+                                ? ".opus"
+                                : (wemInfo.Codec == WwiseWemCodec.Vorbis ? ".ogg" : ".wav")));
                     string rawStem = !string.IsNullOrWhiteSpace(stream.Name)
                         ? stream.Name
                         : (!string.IsNullOrWhiteSpace(stream.Id) ? stream.Id : $"stream_{i:D4}");
@@ -984,7 +1002,21 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     try
                     {
                         using var outFs = new FileStream(targetPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 64 * 1024);
-                        if (isXmaContainerOnlyExport)
+                        if (useDirectPcmWav)
+                        {
+                            long? maxOutBytes = limits.MaxDecompressedBytes > 0 && limits.MaxDecompressedBytes < long.MaxValue
+                                ? limits.MaxDecompressedBytes
+                                : null;
+                            decodeRes = WwiseWemParser.DecodeToPcmWavStream(
+                                wemSubStream,
+                                outFs,
+                                wemInfo,
+                                maxDurationSeconds: 0.0,
+                                maxOutputBytes: maxOutBytes,
+                                injectSmplLoopChunk: options.InjectWavSmplLoopChunk,
+                                cancellationToken: cancellationToken);
+                        }
+                        else if (isXmaContainerOnlyExport)
                         {
                             var xmaOut = WwiseXma2Extractor.ExtractToRiffXma2Stream(wemSubStream, outFs, cancellationToken);
                             decodeRes = new WwiseStreamDecodeResult
@@ -1026,7 +1058,10 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     {
                         TryDeleteQuietly(targetPath);
                         string reason = decodeRes.Diagnostic ?? $"Decode failed for stream '{stream.Name}'.";
-                        diagnostics.Add(new ExternalDiagnostic("WWISE_DECODE_FAILED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                        ExternalDiagnosticSeverity failSeverity = useDirectPcmWav
+                            ? ExternalDiagnosticSeverity.Error
+                            : ExternalDiagnosticSeverity.Warning;
+                        diagnostics.Add(new ExternalDiagnostic("WWISE_DECODE_FAILED", failSeverity, reason, stream.Id));
                         exportedEntries.Add(new ExternalExportedStreamEntry
                         {
                             StreamId = stream.Id,
@@ -1086,14 +1121,54 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 File.WriteAllText(metadataSidecarPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }
 
+            bool anyExported = false;
+            for (int i = 0; i < exportedEntries.Count; i++)
+            {
+                if (exportedEntries[i].Exported)
+                {
+                    anyExported = true;
+                    break;
+                }
+            }
+
+            string? firstError = null;
+            for (int i = 0; i < diagnostics.Count; i++)
+            {
+                if (diagnostics[i].Severity == ExternalDiagnosticSeverity.Error)
+                {
+                    firstError = diagnostics[i].Message;
+                    break;
+                }
+            }
+
+            bool exportOk = firstError == null || anyExported;
+
             return new ExternalExportResult
             {
-                Success = true,
+                Success = exportOk,
                 OutputDirectory = fullRoot,
                 MetadataSidecarPath = metadataSidecarPath,
                 Streams = exportedEntries,
-                Diagnostics = diagnostics
+                Diagnostics = diagnostics,
+                ErrorMessage = exportOk ? null : firstError
             };
+        }
+
+        private static bool TryParseFormatTag(string? raw, out ushort tag)
+        {
+            tag = 0;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return false;
+            }
+
+            string trimmed = raw.Trim();
+            if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return ushort.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out tag);
+            }
+
+            return ushort.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out tag);
         }
 
         private static void TryDeleteQuietly(string path)

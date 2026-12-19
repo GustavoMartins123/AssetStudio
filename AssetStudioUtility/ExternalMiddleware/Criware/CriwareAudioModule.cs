@@ -1684,6 +1684,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     long outputBytes = 0;
                     string? failureMessage = null;
                     bool failureProtected = false;
+                    bool explicitKeyFailed = false;
 
                     using (ownedTemp)
                     using (sliceStream)
@@ -1749,6 +1750,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                                 else
                                 {
                                     failureProtected = dec.IsProtectedOrEncrypted || dec.Header?.IsEncrypted == true;
+                                    explicitKeyFailed = failureProtected && (options.DecryptionKey.HasValue || options.DecryptionSubkey.HasValue || resolvedKey.HasValue);
                                     failureMessage = dec.Diagnostic ?? "CRI HCA decode failed.";
                                 }
                             }
@@ -1799,9 +1801,10 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     if (!wroteFile)
                     {
                         string reason = failureMessage ?? $"Decode failed for stream '{stream.Name}'.";
+                        bool isWarningOnly = failureProtected && !explicitKeyFailed;
                         diagnostics.Add(new ExternalDiagnostic(
                             failureProtected ? "CRI_DECODE_PROTECTED" : "CRI_EXPORT_DECODE_ERROR",
-                            failureProtected ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
+                            isWarningOnly ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Error,
                             reason,
                             stream.Id));
                         exportedEntries.Add(new ExternalExportedStreamEntry
@@ -1865,13 +1868,35 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 File.WriteAllText(metadataSidecarPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }
 
+            bool anyExported = false;
+            for (int i = 0; i < exportedEntries.Count; i++)
+            {
+                if (exportedEntries[i].Exported)
+                {
+                    anyExported = true;
+                    break;
+                }
+            }
+
+            ExternalDiagnostic? firstError = null;
+            for (int i = 0; i < diagnostics.Count; i++)
+            {
+                if (diagnostics[i].Severity == ExternalDiagnosticSeverity.Error)
+                {
+                    firstError = diagnostics[i];
+                    break;
+                }
+            }
+
+            bool exportSucceeded = firstError == null || anyExported;
             return new ExternalExportResult
             {
-                Success = true,
+                Success = exportSucceeded,
                 OutputDirectory = fullRoot,
                 MetadataSidecarPath = metadataSidecarPath,
                 Streams = exportedEntries,
-                Diagnostics = diagnostics
+                Diagnostics = diagnostics,
+                ErrorMessage = exportSucceeded ? null : firstError?.Message
             };
         }
 
@@ -1911,7 +1936,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     };
                 }
 
-                var archive = CriwareCpkArchiveReader.Read(cpkStream, limits, cancellationToken);
+                var archive = CriwareCpkArchiveReader.Read(cpkStream, limits, options.KeyProfiles, options.DecryptionKey, cancellationToken);
                 HashSet<string>? selectedStreamIds = null;
                 if (descriptor.Streams.Count > 0 && descriptor.Streams.Count < archive.Entries.Count)
                 {
@@ -1931,15 +1956,37 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     {
                         continue;
                     }
-                    string relPath = BuildSafeCpkRelativePath(entry);
-                    string targetPath = options.OverwriteExisting
-                        ? SafePathValidator.ResolveSafeOutputPath(fullRoot, relPath)
-                        : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, relPath, reservedPaths, checkExistingOnDisk: true);
+
+                    string targetPath;
+                    try
+                    {
+                        string validatedPosix = CriwareCpkArchiveReader.ValidateEntryPath(entry);
+                        string relPath = validatedPosix.Replace('/', Path.DirectorySeparatorChar);
+                        targetPath = options.OverwriteExisting
+                            ? SafePathValidator.ResolveSafeOutputPath(fullRoot, relPath, validateNoSymlinkEscape: true)
+                            : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, relPath, reservedPaths, checkExistingOnDisk: true);
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        string reason = $"Blocked unsafe CPK entry path '{entry.FullPath}': {ex.Message}";
+                        diagnostics.Add(new ExternalDiagnostic("CRI_CPK_UNSAFE_PATH", ExternalDiagnosticSeverity.Error, reason, streamId));
+                        exportedEntries.Add(new ExternalExportedStreamEntry
+                        {
+                            StreamId = streamId,
+                            StreamName = entry.FullPath,
+                            Codec = entry.IsCompressed ? "CRILAYLA" : "RAW",
+                            Exported = false,
+                            SkippedReason = reason
+                        });
+                        continue;
+                    }
 
                     string? parentDir = Path.GetDirectoryName(targetPath);
                     if (!string.IsNullOrEmpty(parentDir))
                     {
+                        SafePathValidator.ValidateTargetWithinRoot(fullRoot, parentDir, allowEqualToRoot: true);
                         Directory.CreateDirectory(parentDir);
+                        SafePathValidator.ValidateTargetWithinRoot(fullRoot, targetPath, allowEqualToRoot: false);
                     }
 
                     long written;
@@ -1951,6 +1998,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                             entry,
                             outFs,
                             decompressCrilayla: true,
+                            contentXorKey: options.DecryptionKey,
                             cancellationToken: cancellationToken);
                     }
                     catch (Exception ex) when (ex is InvalidDataException or IOException)
@@ -2015,46 +2063,36 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 File.WriteAllText(metadataSidecarPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }
 
-            return new ExternalExportResult
+            bool anyUnsafeOrFatal = false;
+            bool anyExported = false;
+            string? firstError = null;
+            for (int i = 0; i < exportedEntries.Count; i++)
             {
-                Success = true,
-                OutputDirectory = fullRoot,
-                MetadataSidecarPath = metadataSidecarPath,
-                Streams = exportedEntries,
-                Diagnostics = diagnostics
-            };
-        }
-
-        private static string BuildSafeCpkRelativePath(CriCpkEntry entry)
-        {
-            string raw = string.IsNullOrWhiteSpace(entry.FullPath) ? entry.FileName : entry.FullPath;
-            string[] parts = raw.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
-            var safeParts = new List<string>(parts.Length);
-            for (int i = 0; i < parts.Length; i++)
+                if (exportedEntries[i].Exported) anyExported = true;
+            }
+            for (int i = 0; i < diagnostics.Count; i++)
             {
-                string seg = parts[i].Trim();
-                if (seg.Length == 0 || seg == "." || seg == "..")
+                if (diagnostics[i].Severity == ExternalDiagnosticSeverity.Error)
                 {
-                    continue;
-                }
-
-                if (i == parts.Length - 1)
-                {
-                    string ext = Path.GetExtension(seg);
-                    string stem = Path.GetFileNameWithoutExtension(seg);
-                    string safeStem = DefaultExternalResourceExporter.SanitizeFileNameSegment(stem);
-                    string safeExt = string.IsNullOrEmpty(ext)
-                        ? string.Empty
-                        : "." + DefaultExternalResourceExporter.SanitizeFileNameSegment(ext.TrimStart('.'));
-                    safeParts.Add(safeStem + safeExt);
-                }
-                else
-                {
-                    safeParts.Add(DefaultExternalResourceExporter.SanitizeFileNameSegment(seg));
+                    firstError ??= diagnostics[i].Message;
+                    if (diagnostics[i].Code == "CRI_CPK_UNSAFE_PATH")
+                    {
+                        anyUnsafeOrFatal = true;
+                    }
                 }
             }
 
-            return safeParts.Count > 0 ? Path.Combine(safeParts.ToArray()) : $"entry_{entry.Index:D4}.bin";
+            bool ok = !anyUnsafeOrFatal && (firstError == null || anyExported);
+
+            return new ExternalExportResult
+            {
+                Success = ok,
+                OutputDirectory = fullRoot,
+                MetadataSidecarPath = metadataSidecarPath,
+                Streams = exportedEntries,
+                Diagnostics = diagnostics,
+                ErrorMessage = ok ? null : firstError
+            };
         }
 
         private static void TryDeleteQuietly(string path)

@@ -310,7 +310,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
         internal ExternalMiddlewareKeyProfileSet? ResolveEffectiveKeyProfiles(
             string? explicitFsbKey,
-            ExternalMiddlewareKeyProfileSet? optionsProfiles)
+            ExternalMiddlewareKeyProfileSet? optionsProfiles,
+            FmodFsbCipherMode? explicitCipherMode = null)
         {
             ExternalMiddlewareKeyProfileSet? combined = null;
             if (!string.IsNullOrEmpty(explicitFsbKey))
@@ -320,7 +321,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     Name = "explicit",
                     Pattern = "*",
                     FsbKey = explicitFsbKey,
-                    CipherMode = FmodFsbCipherMode.Auto
+                    CipherMode = explicitCipherMode ?? FmodFsbCipherMode.Auto
                 });
             }
 
@@ -334,15 +335,39 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 combined = combined != null ? combined.Merge(KeyProfiles) : KeyProfiles;
             }
 
+            if (combined != null
+                && string.IsNullOrEmpty(explicitFsbKey)
+                && explicitCipherMode.HasValue
+                && explicitCipherMode.Value != FmodFsbCipherMode.Auto
+                && combined.FmodFsbKeys.Count > 0)
+            {
+                var overridden = new List<FmodFsbKeyProfile>(combined.FmodFsbKeys.Count);
+                for (int i = 0; i < combined.FmodFsbKeys.Count; i++)
+                {
+                    var p = combined.FmodFsbKeys[i];
+                    overridden.Add(new FmodFsbKeyProfile
+                    {
+                        Name = p.Name,
+                        Pattern = p.Pattern,
+                        FsbKey = p.FsbKey,
+                        RawKeyBytes = p.RawKeyBytes,
+                        CipherMode = explicitCipherMode.Value
+                    });
+                }
+
+                combined = new ExternalMiddlewareKeyProfileSet(combined.CriwareHcaKeys, overridden);
+            }
+
             return combined;
         }
 
         internal bool HasFmodKeySource(
             ExternalDiscoveryInput input,
             string? explicitFsbKey,
-            ExternalMiddlewareKeyProfileSet? optionsProfiles)
+            ExternalMiddlewareKeyProfileSet? optionsProfiles,
+            FmodFsbCipherMode? explicitCipherMode = null)
         {
-            var effective = ResolveEffectiveKeyProfiles(explicitFsbKey, optionsProfiles);
+            var effective = ResolveEffectiveKeyProfiles(explicitFsbKey, optionsProfiles, explicitCipherMode);
             if (effective == null)
             {
                 return false;
@@ -360,7 +385,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             ExternalMiddlewareKeyProfileSet? optionsProfiles,
             out byte[]? keyBytes,
             out FmodFsbCipherMode cipherMode,
-            out string? error)
+            out string? error,
+            FmodFsbCipherMode? explicitCipherMode = null)
         {
             keyBytes = null;
             cipherMode = subsound.DecryptedCipherMode;
@@ -371,7 +397,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 return true;
             }
 
-            var effective = ResolveEffectiveKeyProfiles(explicitFsbKey, optionsProfiles);
+            var effective = ResolveEffectiveKeyProfiles(explicitFsbKey, optionsProfiles, explicitCipherMode);
             string? matchPath = input.FilePath ?? input.RelativePath ?? input.FileName;
             var candidates = effective?.ResolveFmodFsbKeys(matchPath);
             if (candidates == null || candidates.Count == 0)
@@ -426,7 +452,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
             var limits = options?.Limits ?? ExternalResourceLimits.Default;
             bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
-            bool hasKeySource = HasFmodKeySource(input, options?.FsbDecryptionKey, options?.KeyProfiles);
+            bool hasKeySource = HasFmodKeySource(input, options?.FsbDecryptionKey, options?.KeyProfiles, options?.FsbCipherMode);
 
             if (isProtected && !hasKeySource)
             {
@@ -470,7 +496,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 };
             }
 
-            var effectiveProfiles = ResolveEffectiveKeyProfiles(options?.FsbDecryptionKey, options?.KeyProfiles);
+            var effectiveProfiles = ResolveEffectiveKeyProfiles(options?.FsbDecryptionKey, options?.KeyProfiles, options?.FsbCipherMode);
             FmodSubsoundInfo? subsound = isProtected ? null : TryBuildSubsoundFromMetadata(stream);
             if (subsound == null)
             {
@@ -528,7 +554,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 options?.KeyProfiles,
                 out byte[]? keyBytes,
                 out var cipherMode,
-                out string? keyErr))
+                out string? keyErr,
+                options?.FsbCipherMode))
             {
                 return new ExternalDecodeResult
                 {
@@ -760,7 +787,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
 
             options ??= new ExternalPreviewOptions();
             bool isProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
-            bool hasKeySource = _module.HasFmodKeySource(input, options.FsbDecryptionKey, options.KeyProfiles);
+            bool hasKeySource = _module.HasFmodKeySource(input, options.FsbDecryptionKey, options.KeyProfiles, options.FsbCipherMode);
 
             if (isProtected && !hasKeySource)
             {
@@ -808,6 +835,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     Limits = options.Limits,
                     MaxDurationSeconds = maxDur,
                     FsbDecryptionKey = options.FsbDecryptionKey,
+                    FsbCipherMode = options.FsbCipherMode,
                     KeyProfiles = options.KeyProfiles ?? _module.KeyProfiles
                 },
                 cancellationToken);
@@ -928,8 +956,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             }
 
             FmodBankParseResult? fallbackParsed = null;
-            var effectiveProfiles = _module.ResolveEffectiveKeyProfiles(options.FsbDecryptionKey, options.KeyProfiles);
-            bool hasKeySource = _module.HasFmodKeySource(input, options.FsbDecryptionKey, options.KeyProfiles);
+            var effectiveProfiles = _module.ResolveEffectiveKeyProfiles(options.FsbDecryptionKey, options.KeyProfiles, options.FsbCipherMode);
+            bool hasKeySource = _module.HasFmodKeySource(input, options.FsbDecryptionKey, options.KeyProfiles, options.FsbCipherMode);
 
             // If descriptor contained only opaque encrypted placeholders but the user now provided a matching key profile,
             // decrypt and expand all real subsounds seamlessly.
@@ -1017,7 +1045,11 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     string reason = hasKeySource
                         ? (stream.UnsupportedReason ?? "FMOD FSB5 decryption failed with supplied key profile.")
                         : $"Protected stream ({stream.ProtectionStatus}) was not decoded or exported.";
-                    diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                    diagnostics.Add(new ExternalDiagnostic(
+                        "EXT_EXPORT_PROTECTED",
+                        hasKeySource ? ExternalDiagnosticSeverity.Error : ExternalDiagnosticSeverity.Warning,
+                        reason,
+                        stream.Id));
                     exportedEntries.Add(new ExternalExportedStreamEntry
                     {
                         StreamId = stream.Id,
@@ -1083,7 +1115,8 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                     options.KeyProfiles,
                     out byte[]? keyBytes,
                     out var cipherMode,
-                    out string? keyErr))
+                    out string? keyErr,
+                    options.FsbCipherMode))
                 {
                     string reason = keyErr ?? $"FMOD FSB5 decryption key mismatch for '{stream.Name}'.";
                     diagnostics.Add(new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
@@ -1191,13 +1224,35 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 File.WriteAllText(metadataSidecarPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }
 
+            bool anyExported = false;
+            for (int i = 0; i < exportedEntries.Count; i++)
+            {
+                if (exportedEntries[i].Exported)
+                {
+                    anyExported = true;
+                    break;
+                }
+            }
+
+            ExternalDiagnostic? firstError = null;
+            for (int i = 0; i < diagnostics.Count; i++)
+            {
+                if (diagnostics[i].Severity == ExternalDiagnosticSeverity.Error)
+                {
+                    firstError = diagnostics[i];
+                    break;
+                }
+            }
+
+            bool exportSucceeded = firstError == null || anyExported;
             return new ExternalExportResult
             {
-                Success = true,
+                Success = exportSucceeded,
                 OutputDirectory = fullRoot,
                 MetadataSidecarPath = metadataSidecarPath,
                 Streams = exportedEntries,
-                Diagnostics = diagnostics
+                Diagnostics = diagnostics,
+                ErrorMessage = exportSucceeded ? null : firstError?.Message
             };
         }
 

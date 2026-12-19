@@ -63,6 +63,8 @@ namespace AssetStudio.ExternalMiddleware.Video
         public bool WriteMetadataSidecar { get; init; } = true;
         public bool DecodeAudioToWav { get; init; } = false;
         public ulong? DecryptionKey { get; init; }
+        public ushort? DecryptionSubkey { get; init; }
+        public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; init; }
     }
 
     public sealed class VideoExtractedTrackEntry

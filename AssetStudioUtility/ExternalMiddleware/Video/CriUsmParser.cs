@@ -864,6 +864,9 @@ namespace AssetStudio.ExternalMiddleware.Video
             var writers = new Dictionary<(uint StmId, int ChNo), StreamWriterState>();
             var entries = new List<VideoExtractedTrackEntry>(doc.Tracks.Count);
             var entryIndexByKey = new Dictionary<(uint StmId, int ChNo), int>();
+            var profileHcaKeys = options.KeyProfiles?.ResolveCriwareHcaKeys(sourceFileName);
+            bool hasKeyProfile = profileHcaKeys != null && profileHcaKeys.Count > 0;
+            ulong? effectiveUsmKey = options.DecryptionKey ?? (hasKeyProfile ? profileHcaKeys![0].KeyCode : null);
 
             try
             {
@@ -876,7 +879,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                     }
 
                     bool isTrackProtected = track.IsEncrypted || track.ProtectionStatus != ExternalProtectionStatus.None;
-                    if (isTrackProtected && !options.DecryptionKey.HasValue)
+                    if (isTrackProtected && !effectiveUsmKey.HasValue && !hasKeyProfile)
                     {
                         string reason = $"CRI USM track '{track.TrackId}' is encrypted or obfuscated ({track.ProtectionStatus}); elementary stream extraction is skipped without bypassing protection.";
                         diagnostics.Add(new ExternalDiagnostic("VID_EXTRACT_PROTECTED", ExternalDiagnosticSeverity.Warning, reason, track.TrackId));
@@ -913,7 +916,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                         ? SafePathValidator.ResolveSafeOutputPath(fullRoot, fileName)
                         : SafePathValidator.ReserveUniqueSafeOutputPath(fullRoot, fileName, reservedPaths, checkExistingOnDisk: true);
 
-                    bool applyUsmXor = isTrackProtected && options.DecryptionKey.HasValue && ShouldApplyUsmXorCipher(track);
+                    bool applyUsmXor = isTrackProtected && effectiveUsmKey.HasValue && ShouldApplyUsmXorCipher(track);
                     var fs = new FileStream(outPath, FileMode.Create, FileAccess.Write, FileShare.None, CopyBufferSize);
                     writers[key] = new StreamWriterState(track, outPath, fs, applyUsmXor);
                     entryIndexByKey[key] = entries.Count;
@@ -966,7 +969,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                                 && chunk.PayloadLength > 0
                                 && writers.TryGetValue((chunk.FourCCValue, chunk.ChannelNumber), out var writerState))
                             {
-                                if (writerState.ApplyUsmXor && options.DecryptionKey.HasValue)
+                                if (writerState.ApplyUsmXor && effectiveUsmKey.HasValue)
                                 {
                                     if (chunk.FourCCValue == FourCC_SFV || chunk.FourCCValue == FourCC_ALP)
                                     {
@@ -974,7 +977,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                                             sourceStream,
                                             chunk.PayloadLength,
                                             writerState.Stream,
-                                            options.DecryptionKey.Value,
+                                            effectiveUsmKey.Value,
                                             copyBuf,
                                             cancellationToken);
                                     }
@@ -984,7 +987,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                                             sourceStream,
                                             chunk.PayloadLength,
                                             writerState.Stream,
-                                            options.DecryptionKey.Value,
+                                            effectiveUsmKey.Value,
                                             copyBuf,
                                             cancellationToken);
                                     }
@@ -1048,6 +1051,8 @@ namespace AssetStudio.ExternalMiddleware.Video
                 }
             }
 
+            bool audioProtectedDecodeFailed = false;
+            string? audioDecodeErrorMessage = null;
             if (options.DecodeAudioToWav)
             {
                 for (int i = 0; i < entries.Count; i++)
@@ -1074,7 +1079,11 @@ namespace AssetStudio.ExternalMiddleware.Video
                             trackDesc,
                             limits,
                             options.DecryptionKey,
+                            options.DecryptionSubkey,
+                            options.KeyProfiles,
+                            sourceFileName,
                             out long decodedBytes,
+                            out bool protectedFail,
                             out string? decodeDiagnostic,
                             cancellationToken))
                     {
@@ -1092,13 +1101,27 @@ namespace AssetStudio.ExternalMiddleware.Video
                             SkippedReason = entry.SkippedReason
                         };
                     }
-                    else if (!string.IsNullOrWhiteSpace(decodeDiagnostic))
+                    else
                     {
-                        diagnostics.Add(new ExternalDiagnostic(
-                            "CRI_USM_AUDIO_DECODE_INFO",
-                            ExternalDiagnosticSeverity.Warning,
-                            decodeDiagnostic,
-                            entry.TrackId));
+                        bool treatProtectedFailure = protectedFail || (trackDesc?.IsEncrypted == true);
+                        if (treatProtectedFailure)
+                        {
+                            audioProtectedDecodeFailed = true;
+                            audioDecodeErrorMessage ??= decodeDiagnostic ?? $"Protected audio track '{entry.TrackId}' failed decryption/CRC16 verification.";
+                            diagnostics.Add(new ExternalDiagnostic(
+                                "CRI_DECODE_PROTECTED",
+                                ExternalDiagnosticSeverity.Error,
+                                decodeDiagnostic ?? audioDecodeErrorMessage,
+                                entry.TrackId));
+                        }
+                        else if (!string.IsNullOrWhiteSpace(decodeDiagnostic))
+                        {
+                            diagnostics.Add(new ExternalDiagnostic(
+                                "CRI_USM_AUDIO_DECODE_INFO",
+                                ExternalDiagnosticSeverity.Warning,
+                                decodeDiagnostic,
+                                entry.TrackId));
+                        }
                     }
                 }
             }
@@ -1134,11 +1157,12 @@ namespace AssetStudio.ExternalMiddleware.Video
 
             return new VideoStreamExtractionResult
             {
-                Success = true,
+                Success = !audioProtectedDecodeFailed,
                 OutputDirectory = fullRoot,
                 MetadataSidecarPath = sidecarPath,
                 Tracks = entries,
-                Diagnostics = diagnostics
+                Diagnostics = diagnostics,
+                ErrorMessage = audioProtectedDecodeFailed ? audioDecodeErrorMessage : null
             };
         }
 
@@ -1151,8 +1175,32 @@ namespace AssetStudio.ExternalMiddleware.Video
             ExternalResourceLimits? limits = null,
             CancellationToken cancellationToken = default)
         {
+            return DemuxTrackToStream(
+                sourceStream,
+                sourceName,
+                trackId,
+                destination,
+                decryptionKey,
+                decryptionSubkey: null,
+                keyProfiles: null,
+                limits,
+                cancellationToken);
+        }
+
+        public static CriUsmTrackDemuxResult DemuxTrackToStream(
+            Stream sourceStream,
+            string sourceName,
+            string trackId,
+            Stream destination,
+            ulong? decryptionKey,
+            ushort? decryptionSubkey,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            ExternalResourceLimits? limits = null,
+            CancellationToken cancellationToken = default)
+        {
             ArgumentNullException.ThrowIfNull(sourceStream);
             ArgumentNullException.ThrowIfNull(destination);
+            _ = decryptionSubkey;
             if (!sourceStream.CanSeek)
             {
                 return new CriUsmTrackDemuxResult
@@ -1178,8 +1226,12 @@ namespace AssetStudio.ExternalMiddleware.Video
                 };
             }
 
+            var profileHcaKeys = keyProfiles?.ResolveCriwareHcaKeys(sourceName);
+            bool hasKeyProfile = profileHcaKeys != null && profileHcaKeys.Count > 0;
+            ulong? effectiveUsmKey = decryptionKey ?? (hasKeyProfile ? profileHcaKeys![0].KeyCode : null);
+
             bool isProtected = track.IsEncrypted || track.ProtectionStatus != ExternalProtectionStatus.None;
-            if (isProtected && !decryptionKey.HasValue)
+            if (isProtected && !effectiveUsmKey.HasValue && !hasKeyProfile)
             {
                 return new CriUsmTrackDemuxResult
                 {
@@ -1193,7 +1245,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
             uint targetStmId = ResolveFourCCFromTrack(track);
             int targetChNo = track.ChannelNumber;
-            bool applyUsmXor = isProtected && decryptionKey.HasValue && ShouldApplyUsmXorCipher(track);
+            bool applyUsmXor = isProtected && effectiveUsmKey.HasValue && ShouldApplyUsmXorCipher(track);
 
             sourceStream.Position = 0;
             long streamLength = sourceStream.Length;
@@ -1230,15 +1282,15 @@ namespace AssetStudio.ExternalMiddleware.Video
                         && chunk.FourCCValue == targetStmId
                         && chunk.ChannelNumber == targetChNo)
                     {
-                        if (applyUsmXor && decryptionKey.HasValue)
+                        if (applyUsmXor && effectiveUsmKey.HasValue)
                         {
                             if (chunk.FourCCValue == FourCC_SFV || chunk.FourCCValue == FourCC_ALP)
                             {
-                                CriUsmCipher.DecryptVideoChunkToStream(sourceStream, chunk.PayloadLength, destination, decryptionKey.Value, copyBuf, cancellationToken);
+                                CriUsmCipher.DecryptVideoChunkToStream(sourceStream, chunk.PayloadLength, destination, effectiveUsmKey.Value, copyBuf, cancellationToken);
                             }
                             else if (chunk.FourCCValue == FourCC_SFA)
                             {
-                                CriUsmCipher.DecryptAudioChunkToStream(sourceStream, chunk.PayloadLength, destination, decryptionKey.Value, copyBuf, cancellationToken);
+                                CriUsmCipher.DecryptAudioChunkToStream(sourceStream, chunk.PayloadLength, destination, effectiveUsmKey.Value, copyBuf, cancellationToken);
                             }
                             else
                             {
@@ -1379,7 +1431,8 @@ namespace AssetStudio.ExternalMiddleware.Video
             }
 
             bool isProtected = audioTrack.IsEncrypted || audioTrack.ProtectionStatus != ExternalProtectionStatus.None;
-            if (isProtected && !options.DecryptionKey.HasValue)
+            bool hasKeyProfile = options.KeyProfiles != null && options.KeyProfiles.ResolveCriwareHcaKeys(sourceName).Count > 0;
+            if (isProtected && !options.DecryptionKey.HasValue && !hasKeyProfile)
             {
                 string msg = $"Protected CRI USM audio track '{audioTrack.TrackId}' ({audioTrack.ProtectionStatus}) cannot be previewed without an explicit decryption key.";
                 return new ExternalPreviewResult
@@ -1423,6 +1476,8 @@ namespace AssetStudio.ExternalMiddleware.Video
                     audioTrack.TrackId,
                     demuxBuffer,
                     options.DecryptionKey,
+                    options.DecryptionSubkey,
+                    options.KeyProfiles,
                     limits,
                     cancellationToken);
 
@@ -1449,6 +1504,9 @@ namespace AssetStudio.ExternalMiddleware.Video
                     audioTrack,
                     limits,
                     options.DecryptionKey,
+                    options.DecryptionSubkey,
+                    options.KeyProfiles,
+                    sourceName,
                     maxDuration,
                     maxBytes,
                     out int outSampleRate,
@@ -1512,11 +1570,16 @@ namespace AssetStudio.ExternalMiddleware.Video
             VideoTrackDescriptor? track,
             ExternalResourceLimits limits,
             ulong? decryptionKey,
+            ushort? decryptionSubkey,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            string? sourceName,
             out long decodedBytes,
+            out bool protectedFailure,
             out string? diagnostic,
             CancellationToken cancellationToken)
         {
             decodedBytes = 0;
+            protectedFailure = false;
             diagnostic = null;
 
             using var inFs = new FileStream(demuxedAudioPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, CopyBufferSize, FileOptions.RandomAccess);
@@ -1529,6 +1592,9 @@ namespace AssetStudio.ExternalMiddleware.Video
                     track,
                     limits,
                     decryptionKey,
+                    decryptionSubkey,
+                    keyProfiles,
+                    sourceName,
                     maxDurationSeconds: limits.MaxMediaDurationSeconds > 0d && limits.MaxMediaDurationSeconds < double.MaxValue ? limits.MaxMediaDurationSeconds : null,
                     maxOutputBytes: limits.MaxDecompressedBytes > 0 && limits.MaxDecompressedBytes < long.MaxValue ? limits.MaxDecompressedBytes : null,
                     out _,
@@ -1536,7 +1602,7 @@ namespace AssetStudio.ExternalMiddleware.Video
                     out _,
                     out _,
                     out _,
-                    out _,
+                    out protectedFailure,
                     out diagnostic,
                     cancellationToken);
                 if (success)
@@ -1559,6 +1625,9 @@ namespace AssetStudio.ExternalMiddleware.Video
             VideoTrackDescriptor? track,
             ExternalResourceLimits limits,
             ulong? decryptionKey,
+            ushort? decryptionSubkey,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            string? sourceName,
             double? maxDurationSeconds,
             long? maxOutputBytes,
             out int sampleRate,
@@ -1610,11 +1679,68 @@ namespace AssetStudio.ExternalMiddleware.Video
 
             if (CriHcaInspector.IsHcaStream(probeSpan))
             {
+                ushort requestedSubkey = decryptionSubkey ?? 0;
+                ulong? resolvedKey = decryptionKey;
+                ushort resolvedSubkey = requestedSubkey;
+
+                if (CriHcaInspector.TryInspect(source, requestedSubkey, out var inspectedHca, out string? inspectErr)
+                    && inspectedHca != null
+                    && inspectedHca.IsEncrypted)
+                {
+                    if (!resolvedKey.HasValue)
+                    {
+                        var candidates = keyProfiles?.ResolveCriwareHcaKeys(sourceName);
+                        if (CriHcaDecoder.TryResolveMatchingKeyProfile(
+                                inspectedHca,
+                                source,
+                                requestedSubkey,
+                                candidates,
+                                out _,
+                                out ulong matchedKey,
+                                out ushort matchedSubkey,
+                                out string? matchErr))
+                        {
+                            resolvedKey = matchedKey;
+                            resolvedSubkey = matchedSubkey;
+                        }
+                        else
+                        {
+                            protectedFailure = true;
+                            diagnostic = matchErr ?? $"Encrypted HCA requires matching key profile (cipher={inspectedHca.CipherType}, subkey=0x{requestedSubkey:X4}).";
+                            return false;
+                        }
+                    }
+                    else if (requestedSubkey == 0 && keyProfiles != null)
+                    {
+                        var candidates = keyProfiles.ResolveCriwareHcaKeys(sourceName);
+                        if (CriHcaDecoder.TryResolveMatchingKeyProfile(
+                                inspectedHca,
+                                source,
+                                requestedSubkey,
+                                candidates,
+                                out _,
+                                out ulong matchedKey,
+                                out ushort matchedSubkey,
+                                out _))
+                        {
+                            resolvedKey = matchedKey;
+                            resolvedSubkey = matchedSubkey;
+                        }
+                    }
+                }
+                else if (inspectedHca == null && !string.IsNullOrWhiteSpace(inspectErr))
+                {
+                    protectedFailure = track?.IsEncrypted == true;
+                    diagnostic = inspectErr;
+                    return false;
+                }
+
+                source.Seek(0, SeekOrigin.Begin);
                 var hca = CriHcaDecoder.DecodeToStream(
                     source,
                     wavDestination,
-                    awbSubkey: 0,
-                    decryptionKey: decryptionKey,
+                    awbSubkey: resolvedSubkey,
+                    decryptionKey: resolvedKey,
                     maxDurationSeconds: maxDurationSeconds,
                     maxOutputBytes: maxOutputBytes,
                     embedSmplLoopChunk: true,

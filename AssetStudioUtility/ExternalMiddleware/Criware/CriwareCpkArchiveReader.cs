@@ -255,7 +255,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     {
                         if (compRemaining <= 0)
                         {
-                            return 0;
+                            throw new InvalidDataException("Unexpected EOF in CRILAYLA compressed bitstream.");
                         }
                         int toRead = (int)Math.Min(IoChunkSize, compRemaining);
                         long readOffset = compStart + compRemaining - toRead;
@@ -369,7 +369,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     long remaining = bodyTarget - bytesOutput;
                     if (matchLen > remaining)
                     {
-                        matchLen = (int)remaining;
+                        throw new InvalidDataException(
+                            $"CRILAYLA back-reference length ({matchLen}) exceeds remaining output bytes ({remaining}).");
                     }
 
                     for (int i = 0; i < matchLen; i++)
@@ -589,9 +590,152 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
         }
 
+        /// <summary>
+        /// Validates a CPK entry directory/filename pair against path traversal, rooted/UNC/drive paths,
+        /// null bytes, control characters, and reserved Windows device names. Fails closed without stripping segments.
+        /// </summary>
+        public static bool TryValidateEntryPath(
+            string? directory,
+            string? fileName,
+            out string normalizedPosixPath,
+            out string? error)
+        {
+            normalizedPosixPath = string.Empty;
+            error = null;
+
+            string rawDir = directory ?? string.Empty;
+            string rawFile = fileName ?? string.Empty;
+
+            if (rawDir.Length > 0 && HasUnsafeRawPathSyntax(rawDir, allowTrailingSlash: true, out string? dirErr))
+            {
+                error = $"CPK entry directory '{rawDir}' rejected: {dirErr}";
+                return false;
+            }
+
+            if (rawFile.Length == 0)
+            {
+                error = "CPK entry file name cannot be empty.";
+                return false;
+            }
+
+            if (HasUnsafeRawPathSyntax(rawFile, allowTrailingSlash: false, out string? fileErr))
+            {
+                error = $"CPK entry file name '{rawFile}' rejected: {fileErr}";
+                return false;
+            }
+
+            string cleanDir = rawDir.Replace('\\', '/').TrimEnd('/');
+            string cleanFile = rawFile.Replace('\\', '/');
+            if (cleanDir == ".")
+            {
+                cleanDir = string.Empty;
+            }
+            else if (cleanDir.StartsWith("./", StringComparison.Ordinal))
+            {
+                cleanDir = cleanDir.Substring(2);
+            }
+
+            string candidate = cleanDir.Length == 0 ? cleanFile : $"{cleanDir}/{cleanFile}";
+            if (!SafePathValidator.TryNormalizeRelativePath(candidate, out normalizedPosixPath, out string? normErr))
+            {
+                error = $"CPK entry path '{candidate}' rejected: {normErr}";
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Validates a <see cref="CriCpkEntry"/> path and returns its canonical POSIX relative path,
+        /// throwing <see cref="InvalidDataException"/> on any unsafe path component.
+        /// </summary>
+        public static string ValidateEntryPath(CriCpkEntry entry)
+        {
+            ArgumentNullException.ThrowIfNull(entry);
+            if (!string.IsNullOrEmpty(entry.FullPath))
+            {
+                if (HasUnsafeRawPathSyntax(entry.FullPath, allowTrailingSlash: false, out string? fullErr))
+                {
+                    throw new InvalidDataException($"CPK entry path '{entry.FullPath}' rejected: {fullErr}");
+                }
+
+                if (!SafePathValidator.TryNormalizeRelativePath(entry.FullPath, out string fullNorm, out string? normErr))
+                {
+                    throw new InvalidDataException($"CPK entry path '{entry.FullPath}' rejected: {normErr}");
+                }
+
+                if (!string.IsNullOrEmpty(entry.Directory) || !string.IsNullOrEmpty(entry.FileName))
+                {
+                    if (!TryValidateEntryPath(entry.Directory, entry.FileName, out _, out string? partErr))
+                    {
+                        throw new InvalidDataException(partErr ?? $"CPK entry path '{entry.FullPath}' rejected.");
+                    }
+                }
+
+                return fullNorm;
+            }
+
+            if (!TryValidateEntryPath(entry.Directory, entry.FileName, out string normalized, out string? err))
+            {
+                throw new InvalidDataException(err ?? "CPK entry path is invalid.");
+            }
+
+            return normalized;
+        }
+
+        private static bool HasUnsafeRawPathSyntax(string raw, bool allowTrailingSlash, out string? error)
+        {
+            error = null;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if (ch == '\0' || ch < 0x20 || ch == 0x7F)
+                {
+                    error = "contains NUL or control characters.";
+                    return true;
+                }
+            }
+
+            if (raw.StartsWith("\\\\", StringComparison.Ordinal) || raw.StartsWith("//", StringComparison.Ordinal))
+            {
+                error = "uses UNC or extended device prefix.";
+                return true;
+            }
+
+            if (raw.StartsWith('/') || raw.StartsWith('\\'))
+            {
+                error = "must not be rooted.";
+                return true;
+            }
+
+            if (raw.IndexOf(':') >= 0)
+            {
+                error = "must not contain drive letters or colons.";
+                return true;
+            }
+
+            if (!allowTrailingSlash && (raw.EndsWith('/') || raw.EndsWith('\\')))
+            {
+                error = "must not end with a directory separator.";
+                return true;
+            }
+
+            return false;
+        }
+
         public static CriCpkArchiveInfo Read(
             Stream stream,
             ExternalResourceLimits? limits = null,
+            CancellationToken cancellationToken = default)
+        {
+            return Read(stream, limits, keyProfiles: null, contentXorKey: null, cancellationToken);
+        }
+
+        public static CriCpkArchiveInfo Read(
+            Stream stream,
+            ExternalResourceLimits? limits,
+            ExternalMiddlewareKeyProfileSet? keyProfiles,
+            ulong? contentXorKey = null,
             CancellationToken cancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(stream);
@@ -610,6 +754,8 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
 
             var diagnostics = new List<string>();
+            _ = keyProfiles;
+            _ = contentXorKey;
             var headerTable = ReadChunkUtfTable(stream, 0, "CPK ", limits, out bool headerXor, cancellationToken);
             if (headerTable.Rows.Count == 0)
             {
@@ -707,8 +853,22 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     long extSize = (long)ReadUInt64OrDefault(row, "ExtractSize", (ulong)Math.Max(0L, fSize));
                     uint id = (uint)ReadUInt64OrDefault(row, "ID", (ulong)i);
 
-                    string normDir = NormalizeRelativePathSegment(dirName);
-                    string normName = NormalizeFileNameOnly(fileName, id, i);
+                    string rawDir = dirName ?? string.Empty;
+                    string rawName = string.IsNullOrEmpty(fileName) ? $"entry_{id:D6}_{i:D4}.bin" : fileName;
+                    string normDir = rawDir.Replace('\\', '/');
+                    if (normDir.EndsWith('/'))
+                    {
+                        normDir = normDir.TrimEnd('/');
+                    }
+                    if (normDir == ".")
+                    {
+                        normDir = string.Empty;
+                    }
+                    else if (normDir.StartsWith("./", StringComparison.Ordinal))
+                    {
+                        normDir = normDir.Substring(2);
+                    }
+                    string normName = rawName.Replace('\\', '/');
                     string fullPath = string.IsNullOrEmpty(normDir) ? normName : $"{normDir}/{normName}";
 
                     string? localDir = null;
@@ -902,9 +1062,22 @@ namespace AssetStudio.ExternalMiddleware.Criware
             bool decompressCrilayla = true,
             CancellationToken cancellationToken = default)
         {
+            return ExtractEntryToStream(cpkStream, entry, destination, decompressCrilayla, contentXorKey: null, cancellationToken);
+        }
+
+        public static long ExtractEntryToStream(
+            Stream cpkStream,
+            CriCpkEntry entry,
+            Stream destination,
+            bool decompressCrilayla,
+            ulong? contentXorKey,
+            CancellationToken cancellationToken = default)
+        {
             ArgumentNullException.ThrowIfNull(cpkStream);
             ArgumentNullException.ThrowIfNull(entry);
             ArgumentNullException.ThrowIfNull(destination);
+
+            ValidateEntryPath(entry);
 
             if (!cpkStream.CanRead || !cpkStream.CanSeek)
             {
@@ -919,6 +1092,44 @@ namespace AssetStudio.ExternalMiddleware.Criware
             if (entry.FileSize == 0)
             {
                 return 0L;
+            }
+
+            if (contentXorKey.HasValue)
+            {
+                using var xorView = new RepeatingXorSubStream(cpkStream, entry.Offset, entry.FileSize, contentXorKey.Value);
+                if (decompressCrilayla && entry.IsCompressed)
+                {
+                    return CriLaylaDecompressor.DecompressStream(
+                        xorView,
+                        0,
+                        entry.FileSize,
+                        destination,
+                        cancellationToken);
+                }
+
+                long xorWritten = 0;
+                byte[] xorBuf = ArrayPool<byte>.Shared.Rent(StreamCopyBufferSize);
+                try
+                {
+                    while (true)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int got = xorView.Read(xorBuf, 0, xorBuf.Length);
+                        if (got <= 0)
+                        {
+                            break;
+                        }
+
+                        destination.Write(xorBuf, 0, got);
+                        xorWritten += got;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(xorBuf);
+                }
+
+                return xorWritten;
             }
 
             if (decompressCrilayla && entry.IsCompressed)
@@ -1016,6 +1227,10 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     if (IsXorEncryptedUtf(payload))
                     {
                         TransformUtfXorInPlace(payload);
+                        if (!CriUtfTableReader.IsUtfTable(payload))
+                        {
+                            throw new InvalidDataException($"CPK '{expectedFourCc}' XOR-decrypted payload does not start with '@UTF'.");
+                        }
                         wasXorEncrypted = true;
                     }
                     else
@@ -1042,10 +1257,14 @@ namespace AssetStudio.ExternalMiddleware.Criware
             {
                 if (!IsXorEncryptedUtf(working))
                 {
-                    return;
+                    throw new InvalidDataException("CPK ITOC sub-table payload is neither plain nor standard XOR-obfuscated @UTF.");
                 }
                 working = (byte[])rawBlob.Clone();
                 TransformUtfXorInPlace(working);
+                if (!CriUtfTableReader.IsUtfTable(working))
+                {
+                    throw new InvalidDataException("CPK ITOC sub-table XOR-decrypted payload does not start with '@UTF'.");
+                }
             }
 
             var sub = CriUtfTableReader.Read(working, limits, currentDepth: 1);
@@ -1187,27 +1406,76 @@ namespace AssetStudio.ExternalMiddleware.Criware
             };
         }
 
-        private static string NormalizeRelativePathSegment(string? raw)
+        private sealed class RepeatingXorSubStream : Stream
         {
-            if (string.IsNullOrWhiteSpace(raw))
-            {
-                return string.Empty;
-            }
-            string normalized = raw.Replace('\\', '/').Trim('/');
-            while (normalized.StartsWith("./", StringComparison.Ordinal))
-            {
-                normalized = normalized.Substring(2);
-            }
-            return normalized;
-        }
+            private readonly Stream _inner;
+            private readonly long _baseOffset;
+            private readonly long _length;
+            private readonly byte[] _keyBytes;
+            private long _position;
 
-        private static string NormalizeFileNameOnly(string? raw, uint id, int index)
-        {
-            if (string.IsNullOrWhiteSpace(raw))
+            public RepeatingXorSubStream(Stream inner, long baseOffset, long length, ulong key)
             {
-                return $"entry_{id:D6}_{index:D4}.bin";
+                _inner = inner;
+                _baseOffset = baseOffset;
+                _length = length;
+                _keyBytes = new byte[8];
+                BinaryPrimitives.WriteUInt64LittleEndian(_keyBytes, key);
             }
-            return raw.Replace('\\', '/').Trim('/');
+
+            public override bool CanRead => true;
+            public override bool CanSeek => true;
+            public override bool CanWrite => false;
+            public override long Length => _length;
+
+            public override long Position
+            {
+                get => _position;
+                set
+                {
+                    if (value < 0 || value > _length)
+                    {
+                        throw new ArgumentOutOfRangeException(nameof(value));
+                    }
+                    _position = value;
+                }
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                if (_position >= _length || count <= 0)
+                {
+                    return 0;
+                }
+
+                int toRead = (int)Math.Min(count, _length - _position);
+                _inner.Position = _baseOffset + _position;
+                int read = _inner.Read(buffer, offset, toRead);
+                for (int i = 0; i < read; i++)
+                {
+                    buffer[offset + i] ^= _keyBytes[(_position + i) & 7];
+                }
+
+                _position += read;
+                return read;
+            }
+
+            public override long Seek(long offset, SeekOrigin origin)
+            {
+                long next = origin switch
+                {
+                    SeekOrigin.Begin => offset,
+                    SeekOrigin.Current => _position + offset,
+                    SeekOrigin.End => _length + offset,
+                    _ => throw new ArgumentOutOfRangeException(nameof(origin))
+                };
+                Position = next;
+                return next;
+            }
+
+            public override void Flush() { }
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
         private static bool TryReadExact(Stream stream, Span<byte> destination)
