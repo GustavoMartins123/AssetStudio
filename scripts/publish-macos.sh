@@ -619,8 +619,10 @@ publish_dotnet_project() {
 
     # packages.lock.json tracks win-x64;win-x86;linux-x64.
     # For native macOS framework-dependent builds, use strict --locked-mode (matching cli-portability.yml).
-    # For self-contained or cross-arch macOS RID builds, disable lockfile validation/writing so NuGet
-    # resolves macOS runtime packs via Central Package Management without dirtying packages.lock.json.
+    # For self-contained or cross-arch macOS RID builds, disable lockfile validation/writing and point
+    # NuGetLockFilePath at a non-existent file inside an empty temp dir; otherwise NuGet raises NU1005
+    # because the tracked packages.lock.json still exists on disk while RestorePackagesWithLockFile=false.
+    # This resolves macOS runtime packs via Central Package Management without mutating packages.lock.json.
     local use_locked_framework_dependent="false"
     if [[ "$SELF_CONTAINED" == "false" && "$HOST_OS" == "Darwin" && "$RID" == "$HOST_RID" ]]; then
         use_locked_framework_dependent="true"
@@ -639,23 +641,33 @@ publish_dotnet_project() {
             -p:ReleaseVersion="$RESOLVED_VERSION" \
             -o "$out_dir"
     else
+        local nolock_dir rc=0
+        nolock_dir="$(mktemp -d "${TMPDIR:-/tmp}/assetstudio-nolock.XXXXXX")"
         if [[ "$NO_RESTORE" != "true" ]]; then
             dotnet restore "$project_path" \
                 -r "$RID" \
                 -p:RestorePackagesWithLockFile=false \
-                -p:RestoreLockedMode=false
+                -p:RestoreLockedMode=false \
+                -p:NuGetLockFilePath="$nolock_dir/packages.lock.json" || rc=$?
         fi
-        dotnet publish "$project_path" \
-            -c "$CONFIGURATION" \
-            -f "$FRAMEWORK" \
-            -r "$RID" \
-            --self-contained "$SELF_CONTAINED" \
-            --no-restore \
-            -p:RestorePackagesWithLockFile=false \
-            -p:RestoreLockedMode=false \
-            -m:1 \
-            -p:ReleaseVersion="$RESOLVED_VERSION" \
-            -o "$out_dir"
+        if [[ "$rc" -eq 0 ]]; then
+            dotnet publish "$project_path" \
+                -c "$CONFIGURATION" \
+                -f "$FRAMEWORK" \
+                -r "$RID" \
+                --self-contained "$SELF_CONTAINED" \
+                --no-restore \
+                -p:RestorePackagesWithLockFile=false \
+                -p:RestoreLockedMode=false \
+                -p:NuGetLockFilePath="$nolock_dir/packages.lock.json" \
+                -m:1 \
+                -p:ReleaseVersion="$RESOLVED_VERSION" \
+                -o "$out_dir" || rc=$?
+        fi
+        rm -rf "$nolock_dir"
+        if [[ "$rc" -ne 0 ]]; then
+            return "$rc"
+        fi
     fi
 
     cleanup_non_macos_artifacts "$out_dir"
