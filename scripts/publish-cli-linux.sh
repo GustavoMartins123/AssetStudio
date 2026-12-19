@@ -6,7 +6,7 @@ RUNTIME="linux-x64"
 VERSION="${RELEASE_VERSION:-}"
 OUTPUT_DIR=""
 DIST_DIR="dist"
-FIXTURE_PATH=""
+FIXTURE_PATHS=()
 SKIP_NATIVE="false"
 SKIP_SMOKE_TEST="false"
 NO_RESTORE="false"
@@ -34,7 +34,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --fixture)
-      FIXTURE_PATH="$2"
+      FIXTURE_PATHS+=("$2")
       shift 2
       ;;
     --skip-native)
@@ -50,7 +50,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      echo "Usage: $0 [--configuration Release] [--runtime linux-x64] [--version VER] [--output DIR] [--dist-dir DIR] [--fixture FILE] [--skip-native] [--skip-smoke-test] [--no-restore]"
+      echo "Usage: $0 [--configuration Release] [--runtime linux-x64] [--version VER] [--output DIR] [--dist-dir DIR] [--fixture FILE (repeatable)] [--skip-native] [--skip-smoke-test] [--no-restore]"
       exit 0
       ;;
     *)
@@ -145,19 +145,28 @@ if [[ "$SKIP_SMOKE_TEST" != "true" ]]; then
   UNPACK_DIR="$(mktemp -d)"
   trap 'rm -rf "$UNPACK_DIR"' EXIT
   tar -xzf "$CLI_TARBALL" -C "$UNPACK_DIR"
-  SMOKE_ARGS=("$UNPACK_DIR/$OUT_LEAF/AssetStudio.CLI")
-  if [[ "$VERSION" != "dev" ]]; then
-    SMOKE_ARGS+=("$VERSION")
-  fi
-  SMOKE_ARGS+=("--require-native-decoder")
-  if [[ -n "$FIXTURE_PATH" ]]; then
-    if [[ "$FIXTURE_PATH" = /* ]]; then
-      SMOKE_ARGS+=("--fixture" "$FIXTURE_PATH")
-    else
-      SMOKE_ARGS+=("--fixture" "$REPO_ROOT/$FIXTURE_PATH")
+  if [[ ${#FIXTURE_PATHS[@]} -eq 0 ]]; then
+    SMOKE_ARGS=("$UNPACK_DIR/$OUT_LEAF/AssetStudio.CLI")
+    if [[ "$VERSION" != "dev" ]]; then
+      SMOKE_ARGS+=("$VERSION")
     fi
+    SMOKE_ARGS+=("--require-native-decoder")
+    bash "$SCRIPT_DIR/smoke-test-cli.sh" "${SMOKE_ARGS[@]}"
+  else
+    for fixture_item in "${FIXTURE_PATHS[@]}"; do
+      SMOKE_ARGS=("$UNPACK_DIR/$OUT_LEAF/AssetStudio.CLI")
+      if [[ "$VERSION" != "dev" ]]; then
+        SMOKE_ARGS+=("$VERSION")
+      fi
+      SMOKE_ARGS+=("--require-native-decoder")
+      if [[ "$fixture_item" = /* ]]; then
+        SMOKE_ARGS+=("--fixture" "$fixture_item")
+      else
+        SMOKE_ARGS+=("--fixture" "$REPO_ROOT/$fixture_item")
+      fi
+      bash "$SCRIPT_DIR/smoke-test-cli.sh" "${SMOKE_ARGS[@]}"
+    done
   fi
-  bash "$SCRIPT_DIR/smoke-test-cli.sh" "${SMOKE_ARGS[@]}"
 fi
 
 (

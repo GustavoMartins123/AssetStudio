@@ -235,6 +235,42 @@ jobs:
           with open(sys.argv[1], "rb") as fh:
               assert fh.read(4) == b"glTF"
           PY
+          "$cli_bin" export --no-local-profiles --no-decompression-cache \
+            AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture \
+            --type Texture2D --filter tex_dxt1 --image-format bmp --output "$tmp_cli/decoded67"
+          python3 - "$tmp_cli/decoded67/Texture2D/tex_dxt1.bmp" <<'PY'
+          import struct, sys
+          with open(sys.argv[1], "rb") as fh:
+              raw = fh.read()
+          offset = struct.unpack_from("<I", raw, 10)[0]
+          width = struct.unpack_from("<i", raw, 18)[0]
+          height = struct.unpack_from("<i", raw, 22)[0]
+          assert width == 64 and height == 64 and len(raw) == offset + 64 * 64 * 4
+          white = offset + 63 * 64 * 4
+          assert raw[white] == 255 and raw[white + 1] == 255 and raw[white + 2] == 255
+          assert raw[offset + 2] <= 48 and raw[offset + 63 * 4 + 2] >= 207
+          PY
+          "$cli_bin" compute inspect --no-local-profiles --no-decompression-cache \
+            AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture \
+            --format json > "$tmp_cli/compute67.json"
+          python3 - "$tmp_cli/compute67.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          assert data["schemaVersion"] == 1
+          assert data["command"] == "compute inspect"
+          assert data["count"] >= 1 and data["failedCount"] == 0
+          assert all(a["trailingBytes"] == 0 for a in data["assets"])
+          PY
+          "$cli_bin" middleware-modules --format json > "$tmp_cli/middleware.json"
+          python3 - "$tmp_cli/middleware.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          ids = {m["id"] for m in data["modules"]}
+          for expected in ("criware-audio", "external-auxiliary", "external-video", "fmod-audio", "wwise-audio"):
+              assert expected in ids, f"Missing middleware module '{expected}'"
+          PY
 
       - name: Verify NuGet packages.lock.json remained clean
         shell: bash

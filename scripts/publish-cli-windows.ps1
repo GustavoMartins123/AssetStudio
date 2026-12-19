@@ -15,7 +15,7 @@ param(
 
     [string]$DistDir = "dist",
 
-    [string]$FixturePath = "",
+    [string[]]$FixturePath = @(),
 
     [switch]$SkipNative,
 
@@ -182,18 +182,31 @@ if (-not $SkipSmokeTest) {
     try {
         Expand-Archive -LiteralPath $zipPath -DestinationPath $unpackDir -Force
         $smokeScript = Join-Path $PSScriptRoot "smoke-test-cli.ps1"
-        $smokeArgs = @{
-            CliExecutable        = (Join-Path $unpackDir "AssetStudio.CLI.exe")
-            RequireNativeDecoder = $true
+        $fixturesToRun = @($FixturePath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($fixturesToRun.Count -eq 0) {
+            $smokeArgs = @{
+                CliExecutable        = (Join-Path $unpackDir "AssetStudio.CLI.exe")
+                RequireNativeDecoder = $true
+            }
+            if ($Version -ne "dev") {
+                $smokeArgs["ExpectedVersion"] = $Version
+            }
+            & $smokeScript @smokeArgs
         }
-        if ($Version -ne "dev") {
-            $smokeArgs["ExpectedVersion"] = $Version
+        else {
+            foreach ($fixtureItem in $fixturesToRun) {
+                $smokeArgs = @{
+                    CliExecutable        = (Join-Path $unpackDir "AssetStudio.CLI.exe")
+                    RequireNativeDecoder = $true
+                }
+                if ($Version -ne "dev") {
+                    $smokeArgs["ExpectedVersion"] = $Version
+                }
+                $resolvedFixture = if ([System.IO.Path]::IsPathRooted($fixtureItem)) { $fixtureItem } else { Join-Path $RepoRoot $fixtureItem }
+                $smokeArgs["FixturePath"] = $resolvedFixture
+                & $smokeScript @smokeArgs
+            }
         }
-        if (-not [string]::IsNullOrWhiteSpace($FixturePath)) {
-            $resolvedFixture = if ([System.IO.Path]::IsPathRooted($FixturePath)) { $FixturePath } else { Join-Path $RepoRoot $FixturePath }
-            $smokeArgs["FixturePath"] = $resolvedFixture
-        }
-        & $smokeScript @smokeArgs
     }
     finally {
         if (Test-Path -LiteralPath $unpackDir) {

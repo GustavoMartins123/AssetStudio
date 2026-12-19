@@ -223,7 +223,10 @@ jobs:
             -Runtime win-x64 `
             -Version "$($env:RELEASE_VERSION)" `
             -SkipNative `
-            -FixturePath "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
+            -FixturePath @(
+              "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture",
+              "AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture"
+            )
 
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
@@ -448,7 +451,8 @@ jobs:
             --runtime linux-x64 \
             --version "${RELEASE_VERSION}" \
             --skip-native \
-            --fixture "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
+            --fixture "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture" \
+            --fixture "AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture"
           ls -lh dist/
 
       - name: Upload Linux release artifacts

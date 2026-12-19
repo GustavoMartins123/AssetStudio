@@ -188,7 +188,7 @@ public sealed class CiWorkflowAndSmokeScriptParityTests
             Assert.Contains("6000.7/fixture/StandaloneWindows64/lz4/fixture", paths);
         }
 
-        foreach (var workflowName in new[] { "build.yml", "avalonia.yml", "cli-portability.yml" })
+        foreach (var workflowName in new[] { "build.yml", "avalonia.yml", "cli-portability.yml", "release.yml", "macos.yml" })
         {
             var yaml = ReadRepoFile(".github", "workflows", workflowName);
             AssertBasicYamlIntegrity(yaml, workflowName);
@@ -198,6 +198,15 @@ public sealed class CiWorkflowAndSmokeScriptParityTests
 
         var portability = ReadRepoFile(".github", "workflows", "cli-portability.yml");
         Assert.Contains("compute inspect", portability, StringComparison.Ordinal);
+
+        var macos = ReadRepoFile(".github", "workflows", "macos.yml");
+        Assert.Contains("compute inspect", macos, StringComparison.Ordinal);
+        Assert.Contains("middleware-modules", macos, StringComparison.Ordinal);
+
+        var publishCliWin = ReadRepoFile("scripts", "publish-cli-windows.ps1");
+        Assert.Contains("[string[]]$FixturePath", publishCliWin, StringComparison.Ordinal);
+        var publishCliLinux = ReadRepoFile("scripts", "publish-cli-linux.sh");
+        Assert.Contains("FIXTURE_PATHS+=(\"$2\")", publishCliLinux, StringComparison.Ordinal);
     }
 
     [Fact]
