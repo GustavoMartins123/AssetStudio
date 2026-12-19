@@ -715,8 +715,13 @@ internal interface IShaderPreviewDevice : IDisposable
     byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format);
 
     /// <summary>Writes the requested pixels directly into storage owned by the caller.</summary>
-    void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination) =>
-        throw new NotSupportedException($"{BackendName} cannot read into caller-provided memory.");
+    void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
+    {
+        var pixels = ReadPixels(source, width, height, format);
+        if (destination.Length < pixels.Length)
+            throw new ArgumentException($"Destination span ({destination.Length} bytes) is smaller than readback payload ({pixels.Length} bytes).", nameof(destination));
+        pixels.AsSpan().CopyTo(destination);
+    }
 }
 
 internal static class ShaderPreviewDeviceExtensions

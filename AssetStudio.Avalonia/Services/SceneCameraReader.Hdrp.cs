@@ -4208,10 +4208,19 @@ internal sealed partial class SceneCameraReader
     private static T ReadBinaryBody<T>(MonoBehaviour asset, Func<ObjectReader, long, T> read)
     {
         var file = asset.assetsFile;
+        if (file?.reader == null)
+        {
+            throw new InvalidDataException($"Binary reader is unavailable for MonoBehaviour '{asset.m_Name}' (PathID {asset.m_PathID}).");
+        }
         using var stream = file.reader.Clone();
-        var info = file.ObjectInfoDic.TryGetValue(asset.m_PathID, out var found)
-            ? found
-            : new ObjectInfo
+        ObjectInfo info;
+        if (file.ObjectInfoDic.TryGetValue(asset.m_PathID, out var found))
+        {
+            info = found;
+        }
+        else if (asset.reader != null)
+        {
+            info = new ObjectInfo
             {
                 byteStart = asset.reader.byteStart,
                 byteSize = asset.byteSize,
@@ -4219,10 +4228,20 @@ internal sealed partial class SceneCameraReader
                 m_PathID = asset.m_PathID,
                 serializedType = asset.serializedType
             };
+        }
+        else
+        {
+            throw new InvalidDataException($"Binary object metadata is unavailable for MonoBehaviour '{asset.m_Name}' (PathID {asset.m_PathID}).");
+        }
         var reader = new ObjectReader(stream, file, info);
         reader.Reset();
         _ = new MonoBehaviour(reader);
-        return read(reader, reader.byteStart + reader.byteSize);
+        long end = reader.byteStart + reader.byteSize;
+        if (reader.Position > end)
+        {
+            throw new InvalidDataException($"MonoBehaviour '{asset.m_Name}' (PathID {asset.m_PathID}) header exceeded serialized byte size.");
+        }
+        return read(reader, end);
     }
 
     private static Scene3DHdrpSkyBaseOverride ReadSkyBaseOverride(IDictionary fields) => new(

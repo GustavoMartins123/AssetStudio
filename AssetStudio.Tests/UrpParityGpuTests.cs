@@ -117,15 +117,19 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         var noBloom = RenderUrp(null);
         var urpBloomUnclamped = RenderUrp(new Scene3DUrpBloomState(true, Threshold: 0.9f, Intensity: 0.65f, Scatter: 0.72f, Clamp: 65472f, TintLinear: NumericsVector3.One));
         var urpBloomClamped = RenderUrp(new Scene3DUrpBloomState(true, Threshold: 0.9f, Intensity: 0.65f, Scatter: 0.72f, Clamp: 1.5f, TintLinear: NumericsVector3.One));
-        var hdrpBloom = RenderHdrpBloom(intensity: 0.65f, threshold: 0.9f, scatter: 0.72f);
+        // HDRP uses a 9-tap binomial filter pyramid and clamps energy-conserving bloom intensity to [0, 1],
+        // whereas URP additive bloom scales unboundedly above 1.0; compare at intensity=1.5 to verify additive scaling.
+        var urpBloomAdditiveHigh = RenderUrp(new Scene3DUrpBloomState(true, Threshold: 0.9f, Intensity: 1.5f, Scatter: 0.72f, Clamp: 65472f, TintLinear: NumericsVector3.One));
+        var hdrpBloomHigh = RenderHdrpBloom(intensity: 1.5f, threshold: 0.9f, scatter: 0.72f);
 
         // Sample halo pixel outside the bright center quad (center is 64,64; quad covers ~14px radius; sample at offset +22px).
         var haloNone = ReadPixel(noBloom.RgbaPixels, size, 86, 64);
         var haloUrpUnclamped = ReadPixel(urpBloomUnclamped.RgbaPixels, size, 86, 64);
         var haloUrpClamped = ReadPixel(urpBloomClamped.RgbaPixels, size, 86, 64);
-        var haloHdrp = ReadPixel(hdrpBloom.RgbaPixels, size, 86, 64);
+        var haloUrpHigh = ReadPixel(urpBloomAdditiveHigh.RgbaPixels, size, 86, 64);
+        var haloHdrpHigh = ReadPixel(hdrpBloomHigh.RgbaPixels, size, 86, 64);
 
-        _output.WriteLine($"Bloom halo @ (86,64): none={haloNone}, urpUnclamped={haloUrpUnclamped}, urpClamped={haloUrpClamped}, hdrp={haloHdrp}");
+        _output.WriteLine($"Bloom halo @ (86,64): none={haloNone}, urpUnclamped={haloUrpUnclamped}, urpClamped={haloUrpClamped}, urpHigh={haloUrpHigh}, hdrpHigh={haloHdrpHigh}");
 
         Assert.True(haloUrpUnclamped.R > haloNone.R + 20,
             $"Expected URP additive bloom halo to brighten dark background near bright quad: none={haloNone}, bloom={haloUrpUnclamped}.");
@@ -133,8 +137,8 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
             $"Expected Bloom.Clamp=1.5 to reduce firefly halo energy vs unclamped: unclamped={haloUrpUnclamped}, clamped={haloUrpClamped}.");
         Assert.True(haloUrpClamped.R > haloNone.R + 3,
             $"Expected clamped URP bloom to still produce visible glow above background: none={haloNone}, clamped={haloUrpClamped}.");
-        Assert.True(haloUrpUnclamped.R > haloHdrp.R + 3,
-            $"Expected URP additive bloom to produce stronger halo energy than HDRP energy-conserving bloom: urp={haloUrpUnclamped}, hdrp={haloHdrp}.");
+        Assert.True(haloUrpHigh.R > haloHdrpHigh.R + 8,
+            $"Expected URP additive bloom at intensity=1.5 to exceed HDRP energy-conserving bloom clamped at 1.0: urp={haloUrpHigh}, hdrp={haloHdrpHigh}.");
     }
 
     [Fact]

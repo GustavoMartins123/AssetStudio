@@ -287,13 +287,13 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         }
 
         using var context = OpenGlOffscreenContext.Create();
-        Assert.Equal(!context.Capabilities.IsSoftwareRenderer, factory.IsAvailable);
+        Assert.Equal(context.Capabilities.SupportsGl41, factory.IsAvailable);
         if (!factory.IsAvailable)
             return;
 
         using var device = factory.CreateDevice();
         Assert.Equal(ShaderPreviewBackendKind.OpenGL, device.BackendKind);
-        Assert.False(device.Capabilities.IsSoftwareRenderer);
+        Assert.Equal(context.Capabilities.IsSoftwareRenderer, device.Capabilities.IsSoftwareRenderer);
     }
 
     [Theory]

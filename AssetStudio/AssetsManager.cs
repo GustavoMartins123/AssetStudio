@@ -28,7 +28,7 @@ namespace AssetStudio
         private static readonly List<WeakReference<AssetsManager>> activeManagers = new List<WeakReference<AssetsManager>>();
         private static readonly object activeManagersLock = new object();
 
-        public double MaxZipCompressionRatio { get; set; } = 500.0;
+        public double MaxZipCompressionRatio { get; set; } = ContainerExtractionBudget.MaxExpansionRatio;
 
         private void RegisterManager()
         {

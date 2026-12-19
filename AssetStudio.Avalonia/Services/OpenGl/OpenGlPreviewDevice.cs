@@ -942,6 +942,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         bool ok = format switch
         {
             PreviewTextureFormat.Bc1Unorm => TextureDecoder.DecodeDXT1(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc2Unorm => TextureDecoder.DecodeDXT3(compressed, width, height, bgraOut),
             PreviewTextureFormat.Bc3Unorm => TextureDecoder.DecodeDXT5(compressed, width, height, bgraOut),
             PreviewTextureFormat.Bc4Unorm => TextureDecoder.DecodeBC4(compressed, width, height, bgraOut),
             PreviewTextureFormat.Bc5Unorm => TextureDecoder.DecodeBC5(compressed, width, height, bgraOut),
@@ -2922,6 +2923,10 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 return new(GlDispatchTable.GL_RGBA4, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_SHORT_4_4_4_4_REV, false);
             case PreviewTextureFormat.Bc1Unorm:
                 if (_caps.SupportsS3tc) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT : GlDispatchTable.GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0, true);
+                needsCpuDecode = true;
+                return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Bc2Unorm:
+                if (_caps.SupportsS3tc) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT : GlDispatchTable.GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, 0, true);
                 needsCpuDecode = true;
                 return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
             case PreviewTextureFormat.Bc3Unorm:

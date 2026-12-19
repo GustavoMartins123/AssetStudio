@@ -1427,7 +1427,16 @@ internal sealed partial class SceneCameraReader(Func<string, string?>? resolveDi
         {
         }
 
-        byte[] body = ReadBinaryBody(asset, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
+        byte[] body;
+        try
+        {
+            body = ReadBinaryBody(asset, static (reader, end) => reader.ReadBytes(checked((int)(end - reader.Position))));
+        }
+        catch (InvalidDataException)
+        {
+            data = default;
+            return false;
+        }
         if (LegacySrpStrippedDecoders.TryDecodeLegacyUrpPipelineAsset(body, out var legacy))
         {
             var renderers = new PPtr<MonoBehaviour>[legacy.Renderers.Count];

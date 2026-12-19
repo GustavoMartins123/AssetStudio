@@ -200,8 +200,10 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_DEPTH24_STENCIL8 = 0x88F0;
 
     internal const uint GL_COMPRESSED_RGBA_S3TC_DXT1_EXT = 0x83F1;
+    internal const uint GL_COMPRESSED_RGBA_S3TC_DXT3_EXT = 0x83F2;
     internal const uint GL_COMPRESSED_RGBA_S3TC_DXT5_EXT = 0x83F3;
     internal const uint GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT = 0x8C4D;
+    internal const uint GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT = 0x8C4E;
     internal const uint GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT = 0x8C4F;
     internal const uint GL_COMPRESSED_RED_RGTC1 = 0x8DBB;
     internal const uint GL_COMPRESSED_RG_RGTC2 = 0x8DBD;

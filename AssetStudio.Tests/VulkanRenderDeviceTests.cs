@@ -224,7 +224,8 @@ public sealed class VulkanRenderDeviceTests(ITestOutputHelper output)
         {
             ["_MainTex"] = new(32, 32, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, texels, 1, 1, 1, 0)
         };
-        using var renderer = ShaderPreviewRendererFactory.Default.Create(scene with { Values = values, Textures = textures });
+        var factory = new ShaderPreviewRendererFactory(getOverrideSetting: static () => "vulkan");
+        using var renderer = factory.Create(scene with { Values = values, Textures = textures });
         Assert.Equal(ShaderPreviewBackendKind.Vulkan, renderer.BackendKind);
         var frame = renderer.Render(ShaderPreviewCamera.Default, default);
         // A normal mistaken for UV clamps three quadrants to the texture border.
