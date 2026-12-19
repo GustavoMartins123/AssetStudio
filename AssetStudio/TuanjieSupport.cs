@@ -31,7 +31,8 @@ namespace AssetStudio
         Unity7000Alpha = 5,
         Tuanjie1x = 6,
         Tuanjie6000 = 7,
-        UnsupportedFuture = 8
+        UnsupportedFuture = 8,
+        Unity6000_7 = 9
     }
 
     public sealed record TuanjieVersionInfo(
@@ -248,7 +249,7 @@ namespace AssetStudio
                 bool supportedUnity = (major == 3 && minor >= 4)
                     || major is 4 or 5
                     || major is >= 2017 and <= 2023
-                    || (major == 6000 && minor <= 5)
+                    || (major == 6000 && (minor <= 5 || minor == 7))
                     || (major == 7000 && minor == 0 && patch == 0 && string.Equals(stage, "a", StringComparison.Ordinal));
                 return supportedUnity ? EngineVariant.Unity : EngineVariant.Unknown;
             }
@@ -388,7 +389,7 @@ namespace AssetStudio
             {
                 generation = EngineGeneration.UnsupportedFuture;
                 overall = FeatureSupportStatus.Unsupported;
-                capabilities.Add(new FeatureCapabilityEntry("SerializedFileFormat", FeatureSupportStatus.Unsupported, $"Format version {rawFormatVersion} is outside supported set (2-3, 5-23, 28)."));
+                capabilities.Add(new FeatureCapabilityEntry("SerializedFileFormat", FeatureSupportStatus.Unsupported, $"Format version {rawFormatVersion} is outside supported set (2-3, 5-23, 26, 28)."));
             }
             else if (variant == EngineVariant.Tuanjie)
             {
@@ -463,6 +464,19 @@ namespace AssetStudio
                     {
                         diagnostics.Add("Unity 7000.0 alpha file without embedded TypeTrees: unverified 7000.0 class layouts outside core fixtures may degrade.");
                     }
+                }
+                else if ((major == 6000 && minor == 7) || parsedFormat == SerializedFileFormatVersion.SharedTypeTreesFormat26)
+                {
+                    generation = EngineGeneration.Unity6000_7;
+                    overall = unresolvedExternalTypeTreeCount > 0 ? FeatureSupportStatus.Partial : FeatureSupportStatus.Supported;
+                    capabilities.Add(new FeatureCapabilityEntry(
+                        "SharedTypeTreesFormat26",
+                        unresolvedExternalTypeTreeCount > 0 ? FeatureSupportStatus.Partial : FeatureSupportStatus.Supported,
+                        "Format 26 shared TypeTree table (tthm data version 33) and 8-byte shader/compute bindings verified against Unity 6000.7.1f1 fixture."));
+                    capabilities.Add(new FeatureCapabilityEntry(
+                        "CoreAssetSerialization6000_7",
+                        FeatureSupportStatus.Supported,
+                        "Verified exact binary consumption for Mesh, Texture2D, AudioClip, Shader, ComputeShader (8-byte Binding), AnimationClip, TextAsset, Font, and MonoBehaviour."));
                 }
                 else if ((major == 6000 && minor == 5) || parsedFormat == SerializedFileFormatVersion.ExtractableTypeTree)
                 {
@@ -572,7 +586,7 @@ namespace AssetStudio
                 return false;
             }
 
-            return (major == 6000 && minor > 5)
+            return (major == 6000 && minor > 5 && minor != 7)
                 || major >= 7000
                 || major is > 2023 and < 6000;
         }

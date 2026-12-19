@@ -561,12 +561,12 @@ namespace AssetStudio.Tests
                 }
             }
 
-            // Carve a 4x4 hole region at (0..3, 0..3) so m_HolesLOD propagates 0 cleanly through the first 2 mip levels!
+            // Carve a full 16x16 patch hole region at (0..15, 0..15) so Unity patch-level m_HolesLOD marks patch 0 as 00!
             var holes = new byte[holesSide * holesSide];
             Array.Fill(holes, (byte)1);
-            for (int y = 0; y < 4; y++)
+            for (int y = 0; y < 16; y++)
             {
-                for (int x = 0; x < 4; x++)
+                for (int x = 0; x < 16; x++)
                 {
                     holes[y * holesSide + x] = 0;
                 }
@@ -662,7 +662,7 @@ namespace AssetStudio.Tests
                 Assert.True(File.Exists(tdPath));
                 string yaml = File.ReadAllText(tdPath);
 
-                // Full heightmap hex (65*65*4 = 16900 chars), holes (64*64*2 = 8192 chars), holesLOD (1365*2 = 2730 chars, starting with "00" for 4x4 hole!)
+                // Full heightmap hex (65*65*4 = 16900 chars), holes (64*64*2 = 8192 chars), holesLOD patch quadtree (4*4 + 2*2 + 1*1 = 21 bytes = 42 chars, starting with "00" for carved patch 0!)
                 string heightsLine = yaml.Split('\n').First(l => l.TrimStart().StartsWith("m_Heights:", StringComparison.Ordinal));
                 Assert.Equal(res * res * 4, heightsLine.Split(':')[1].Trim().Length);
 
@@ -671,9 +671,9 @@ namespace AssetStudio.Tests
 
                 string holesLodLine = yaml.Split('\n').First(l => l.TrimStart().StartsWith("m_HolesLOD:", StringComparison.Ordinal));
                 string lodHex = holesLodLine.Split(':')[1].Trim();
-                int expectedLodBytes = 32 * 32 + 16 * 16 + 8 * 8 + 4 * 4 + 2 * 2 + 1 * 1; // 1365
+                int expectedLodBytes = 4 * 4 + 2 * 2 + 1 * 1; // 21 bytes for res=65 (m_Levels=2)
                 Assert.Equal(expectedLodBytes * 2, lodHex.Length);
-                Assert.StartsWith("0000", lodHex, StringComparison.Ordinal); // top-left 2x2 texels in 32x32 mip are holes!
+                Assert.StartsWith("00", lodHex, StringComparison.Ordinal); // patch (0,0) is entirely carved hole!
 
                 Assert.Contains("m_Thickness: 2.5", yaml, StringComparison.Ordinal);
                 Assert.Contains("m_DetailResolution: 64", yaml, StringComparison.Ordinal);

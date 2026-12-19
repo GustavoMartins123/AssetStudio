@@ -133,6 +133,7 @@ namespace AssetStudio.Tests
         }
 
         [Theory]
+        [InlineData("6000.7/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null)]
         [InlineData("6000.5/fixture/StandaloneWindows64/lzma/fixture", null)]
         [InlineData("6000.5/fixture/Android/lz4/fixture", null)]

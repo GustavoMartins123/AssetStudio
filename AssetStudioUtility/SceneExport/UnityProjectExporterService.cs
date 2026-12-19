@@ -99,6 +99,8 @@ public sealed class UnityProjectExportOptions
     public bool ExportNavigationComponents { get; init; } = true;
     public bool ExportVfxGraphComponents { get; init; } = true;
     public bool ExportUiToolkitComponents { get; init; } = true;
+    public bool ExportPlayableDirectors { get; init; } = true;
+    public IReadOnlyList<UnityTimelineDescriptor>? Timelines { get; init; }
     public bool ExportPrefabInstances { get; init; } = true;
     public IReadOnlyList<UnityPrefabInstanceDescriptor>? PrefabInstances { get; init; }
     public UnityPrefabVariantSource? PrefabVariantSource { get; init; }
@@ -277,11 +279,17 @@ public sealed class UnityProjectExportStatistics
     public int CanvasRenderers { get; init; }
     public int ParticleSystems { get; init; }
     public int ParticleSystemRenderers { get; init; }
+    public int PlayableDirectors { get; init; }
+    public int TimelineAssets { get; init; }
+    public int TimelineTracks { get; init; }
+    public int TimelineClips { get; init; }
     public int UniqueMeshes { get; init; }
     public int UniqueMaterials { get; init; }
     public int UniqueTextures { get; init; }
     public int UniqueSprites { get; init; }
     public int UniqueFonts { get; init; }
+    public int UniqueAnimationClips { get; init; }
+    public int UniqueAudioClips { get; init; }
     public int UniqueComputeShaders { get; init; }
     public int ColliderMeshesExported { get; init; }
     public int LodGroupsFiltered { get; init; }
@@ -308,6 +316,8 @@ public sealed class UnityProjectExportManifest
     public List<UnityAdditiveSceneManifestEntry> AdditiveScenes { get; init; } = new();
     public SortedDictionary<string, List<string>> SharedCrossSceneDependencies { get; init; } = new(StringComparer.Ordinal);
     public List<UnityProjectTerrainExportEntry> TerrainExports { get; init; } = new();
+    public List<UnityProjectTimelineExportEntry> TimelineExports { get; init; } = new();
+    public List<string> PrefabLineageNotes { get; init; } = new();
     public UnityProjectExportStatistics Statistics { get; init; } = new();
     public SortedDictionary<int, string> LayersUsed { get; init; } = new();
     public string DetectedRenderPipeline { get; init; } = "BuiltIn";
@@ -634,6 +644,8 @@ public sealed partial class UnityProjectExporterService
             progressCallback?.Invoke(8, 100, $"Indexing {(isPrefabExport ? "prefab" : "scene")} '{safePrimaryName}' hierarchy...");
             CollectSceneGraph(rootGameObjects, state, cancellationToken);
             DiscoverSceneLevelExtendedAssets(rootGameObjects, state, cancellationToken);
+            RegisterExplicitTimelineDescriptors(state);
+            AttachOnDemandTimelineBindingComponents(state);
             if ((!options.ExportMaterials && options.SelectedMaterials.Count > 0)
                 || (!options.ExportTextures && options.SelectedTextures.Count > 0)
                 || (!options.ExportComputeShaders && options.SelectedComputeShaders.Count > 0))
@@ -670,6 +682,19 @@ public sealed partial class UnityProjectExporterService
                     $"No GameObjects remained after filtering '{safePrimaryName}'.",
                     sw.ElapsedMilliseconds,
                     state);
+            }
+
+            if (options.ExportPrefabInstances && state.PrefabInstanceCount == 0 && state.PrefabVariantCount == 0)
+            {
+                state.RecordDiagnostic(new ExportDiagnostic
+                {
+                    Severity = ExportDiagnosticSeverity.Info,
+                    Outcome = ExportItemOutcome.Exported,
+                    Code = "StrippedPrefabLineage",
+                    AssetName = safePrimaryName,
+                    AssetType = isPrefabExport ? "Prefab" : "Scene",
+                    Message = "Source serialized data contained no PrefabInstance (ClassID 1001) lineage; compiled player builds discard editor prefab links, so objects were reconstructed as standalone hierarchy nodes."
+                });
             }
 
             // Pass 1b: Resolve target render pipeline (BuiltIn / Auto / URP / HDRP) from collected materials & terrains.
@@ -741,6 +766,7 @@ public sealed partial class UnityProjectExporterService
 
             // Pass 2e1: Export extended assets (nested base Prefabs, NavMeshData, VFX Graph .vfx, UI Toolkit .asset/.uxml/.uss).
             ExportExtendedUnityAssets(state, assetsDir, texturesDir, meshesDir, materialsDir, cancellationToken);
+            ExportTimelineAndMediaAssets(state, assetsDir, cancellationToken);
 
             // Pass 2e1b: Export ComputeShaders (.compute + .compute.meta + optional .disasm.txt).
             if (options.ExportComputeShaders && state.ComputeShadersToExport.Count > 0)
@@ -934,7 +960,7 @@ public sealed partial class UnityProjectExporterService
                 InputPath = options.ScenePath ?? string.Empty,
                 OutputDirectory = rootDirFull,
                 Options = BuildExportOptionsDictionary(options),
-                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.UniqueComputeShaders + stats.Terrains + stats.ColliderMeshesExported + 1,
+                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.UniqueAnimationClips + stats.UniqueAudioClips + stats.TimelineAssets + stats.UniqueComputeShaders + stats.Terrains + stats.ColliderMeshesExported + 1,
                 SkippedCount = skippedCount,
                 PartialCount = partialCount,
                 FailedCount = failedCount,
@@ -1080,7 +1106,7 @@ public sealed partial class UnityProjectExporterService
         var stats = state != null ? BuildStatistics(state) : new UnityProjectExportStatistics();
         var (skippedCount, partialCount, failedCount) = ComputeDiagnosticOutcomeCounts(state, stats, diagnostics);
         var identity = ExportBuildIdentity.Resolve(typeof(UnityProjectExporterService).Assembly);
-        var exportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.UniqueComputeShaders + stats.Terrains + stats.ColliderMeshesExported;
+        var exportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueSprites + stats.UniqueFonts + stats.UniqueAnimationClips + stats.UniqueAudioClips + stats.TimelineAssets + stats.UniqueComputeShaders + stats.Terrains + stats.ColliderMeshesExported;
         var report = new ExportReport
         {
             Operation = isPrefabExport ? "UnityPrefabExport" : "UnityProjectExport",
@@ -1205,7 +1231,10 @@ public sealed partial class UnityProjectExporterService
         NavMeshAgent,
         NavMeshObstacle,
         OffMeshLink,
-        VisualEffect
+        VisualEffect,
+        PlayableDirector,
+        Animator,
+        AudioSource
     }
 
     private sealed class ExportedComponentRecord
@@ -1222,6 +1251,7 @@ public sealed partial class UnityProjectExporterService
         public ExportedTerrainAsset? ResolvedTerrain { get; init; }
         public ExportedNativeTerrainAsset? ResolvedNativeTerrain { get; set; }
         public ExportedVfxAsset? ResolvedVfxAsset { get; init; }
+        public ExportedPlayableDirectorData? PlayableDirectorData { get; init; }
         public string? MonoScriptGuid { get; init; }
         public bool IsBuiltInUiDocument { get; init; }
     }
@@ -1359,7 +1389,24 @@ public sealed partial class UnityProjectExporterService
 
         public List<ExportedPrefabInstanceRecord> PrefabInstances { get; } = new();
         public Dictionary<(string FileName, long PathId), string> PrefabAssetGuidsByKey { get; } = new();
-        public List<(GameObject Root, string Guid, string SafeName)> NestedBasePrefabsToExport { get; } = new();
+        public List<(GameObject Root, string Guid, string SafeName, UnityPrefabVariantSource? VariantSource)> NestedBasePrefabsToExport { get; } = new();
+        public List<(string SafeName, string Guid)> SynthesizedTreePrefabsToExport { get; } = new();
+        public Dictionary<string, Dictionary<AssetStudio.Object, long>> BasePrefabObjectFileIds { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<UnityPrefabPropertyModification, AssetStudio.Object> ModificationTargetObjects { get; } = new(ReferenceEqualityComparer.Instance);
+
+        public Dictionary<(string FileName, long PathId), ExportedAnimationClipAsset> AnimationClipsByKey { get; } = new();
+        public Dictionary<AnimationClip, ExportedAnimationClipAsset> AnimationClipsByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedAnimationClipAsset> AnimationClipsToExport { get; } = new();
+
+        public Dictionary<(string FileName, long PathId), ExportedAudioClipAsset> AudioClipsByKey { get; } = new();
+        public Dictionary<AudioClip, ExportedAudioClipAsset> AudioClipsByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedAudioClipAsset> AudioClipsToExport { get; } = new();
+
+        public Dictionary<(string FileName, long PathId), ExportedTimelineAsset> TimelinesByKey { get; } = new();
+        public Dictionary<AssetStudio.Object, ExportedTimelineAsset> TimelinesByRef { get; } = new(ReferenceEqualityComparer.Instance);
+        public Dictionary<UnityTimelineDescriptor, ExportedTimelineAsset> TimelinesByDescriptor { get; } = new(ReferenceEqualityComparer.Instance);
+        public List<ExportedTimelineAsset> TimelinesToExport { get; } = new();
+        public List<ExportedComponentRecord> PlayableDirectorRecords { get; } = new();
 
         public Dictionary<(string FileName, long PathId), ExportedNavMeshDataAsset> NavMeshDataByKey { get; } = new();
         public Dictionary<AssetStudio.Object, ExportedNavMeshDataAsset> NavMeshDataByRef { get; } = new(ReferenceEqualityComparer.Instance);
@@ -1396,6 +1443,10 @@ public sealed partial class UnityProjectExporterService
         public HashSet<string> UsedVfxFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedUiToolkitFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> UsedComputeShaderFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedSynthesizedPrefabFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedAnimationClipFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedAudioClipFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<string> UsedTimelineFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public SortedSet<int> UsedLayers { get; } = new();
         public SortedSet<string> UsedCustomTags { get; } = new(StringComparer.Ordinal);
@@ -1436,6 +1487,7 @@ public sealed partial class UnityProjectExporterService
         public int CanvasRendererCount;
         public int ParticleSystemCount;
         public int ParticleSystemRendererCount;
+        public int PlayableDirectorCount;
         public bool RequiresUguiPackage;
         public bool RequiresTextMeshProPackage;
         public bool RequiresParticleSystemModule;
@@ -1444,6 +1496,7 @@ public sealed partial class UnityProjectExporterService
         public bool RequiresVfxGraphPackage;
         public bool RequiresUiToolkitPackage;
         public bool RequiresAiNavigationPackage;
+        public bool RequiresTimelinePackage;
         public UnityProjectRenderPipelineMode DetectedRenderPipeline = UnityProjectRenderPipelineMode.BuiltIn;
         public UnityProjectRenderPipelineMode EffectiveRenderPipeline = UnityProjectRenderPipelineMode.BuiltIn;
         public string UnityVersion = DefaultFallbackUnityVersion;
@@ -1505,6 +1558,7 @@ public sealed partial class UnityProjectExporterService
             SceneNodeByGameObjectPathId.Clear();
             SceneNodeByTransformPathId.Clear();
             PrefabInstances.Clear();
+            PlayableDirectorRecords.Clear();
             PrimaryNavMeshData = null;
         }
 
@@ -1536,6 +1590,7 @@ public sealed partial class UnityProjectExporterService
             CanvasRendererCount = 0;
             ParticleSystemCount = 0;
             ParticleSystemRendererCount = 0;
+            PlayableDirectorCount = 0;
             RenderersSkippedByLodFilter = 0;
             ScriptUsage.Clear();
             MissingAssetKeys.Clear();
@@ -2054,6 +2109,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.MeshFilter,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerNode = node,
                     SourceObject = mf,
                     ResolvedMesh = exportedMesh
                 });
@@ -2084,6 +2140,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.MeshRenderer,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerNode = node,
                     SourceObject = mr,
                     ResolvedMaterials = mats
                 });
@@ -2126,6 +2183,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.SkinnedMeshRenderer,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerNode = node,
                     SourceObject = smr,
                     ResolvedMesh = exportedMesh,
                     ResolvedMaterials = mats
@@ -2143,6 +2201,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.Camera,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerNode = node,
                     SourceObject = cam
                 });
                 break;
@@ -2158,6 +2217,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.Light,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerNode = node,
                     SourceObject = light
                 });
                 break;
@@ -2173,6 +2233,7 @@ public sealed partial class UnityProjectExporterService
                     Kind = ExportedComponentKind.LODGroup,
                     FileId = compId,
                     OwnerGameObjectFileId = node.GameObjectFileId,
+                    OwnerNode = node,
                     SourceObject = lod
                 });
                 break;
@@ -4196,6 +4257,10 @@ public sealed partial class UnityProjectExporterService
             CanvasRenderers = state.CanvasRendererCount,
             ParticleSystems = state.ParticleSystemCount,
             ParticleSystemRenderers = state.ParticleSystemRendererCount,
+            PlayableDirectors = state.PlayableDirectorCount,
+            TimelineAssets = state.TimelinesToExport.Count(static t => t.Exported),
+            TimelineTracks = state.TimelinesToExport.Where(static t => t.Exported).Sum(static t => t.Tracks.Count),
+            TimelineClips = state.TimelinesToExport.Where(static t => t.Exported).Sum(static t => t.Tracks.Sum(static tr => tr.Clips.Count)),
             UniqueMeshes = state.MeshesToExport.Count(static m => m.Exported) + state.TerrainAssets.Count(static t => t.HasExportedMesh),
             UniqueMaterials = state.MaterialsToExport.Count(static m => m.Exported) + (state.Options.ExportMaterials ? state.TerrainAssets.Count(static t => t.HasExportedMesh) : 0),
             UniqueTextures = state.TexturesToExport.Count(static t => t.Exported)
@@ -4205,6 +4270,8 @@ public sealed partial class UnityProjectExporterService
                 + state.TerrainHolesMasksExported,
             UniqueSprites = state.SpritesToExport.Count(static s => s.Exported),
             UniqueFonts = state.FontsToExport.Count(static f => f.Exported),
+            UniqueAnimationClips = state.AnimationClipsToExport.Count(static a => a.Exported),
+            UniqueAudioClips = state.AudioClipsToExport.Count(static a => a.Exported),
             UniqueComputeShaders = state.ComputeShadersToExport.Count(static c => c.Exported),
             ColliderMeshesExported = state.ColliderMeshesExported,
             LodGroupsFiltered = state.LodGroupsFiltered,
@@ -4334,6 +4401,8 @@ public sealed partial class UnityProjectExporterService
             AdditiveScenes = new List<UnityAdditiveSceneManifestEntry>(state.AdditiveSceneEntries),
             SharedCrossSceneDependencies = new SortedDictionary<string, List<string>>(state.SharedCrossSceneDependencies, StringComparer.Ordinal),
             TerrainExports = BuildTerrainExportManifestEntries(state),
+            TimelineExports = BuildTimelineExportManifestEntries(state),
+            PrefabLineageNotes = BuildPrefabLineageNotes(state),
             Statistics = stats,
             LayersUsed = layersUsed,
             DetectedRenderPipeline = FormatRenderPipelineLabel(state.DetectedRenderPipeline),
@@ -4687,6 +4756,7 @@ public sealed partial class UnityProjectExporterService
             ["exportNavigationComponents"] = options.ExportNavigationComponents.ToString(CultureInfo.InvariantCulture),
             ["exportVfxGraphComponents"] = options.ExportVfxGraphComponents.ToString(CultureInfo.InvariantCulture),
             ["exportUiToolkitComponents"] = options.ExportUiToolkitComponents.ToString(CultureInfo.InvariantCulture),
+            ["exportPlayableDirectors"] = options.ExportPlayableDirectors.ToString(CultureInfo.InvariantCulture),
             ["exportPrefabInstances"] = options.ExportPrefabInstances.ToString(CultureInfo.InvariantCulture),
             ["exportColliderAuxiliaryMeshes"] = options.ExportColliderAuxiliaryMeshes.ToString(CultureInfo.InvariantCulture),
             ["alsoBuildUnityPackage"] = options.AlsoBuildUnityPackage.ToString(CultureInfo.InvariantCulture),
@@ -4848,6 +4918,7 @@ public sealed partial class UnityProjectExporterService
             or ClassIDType.NavMeshObstacle
             or ClassIDType.OffMeshLink => options?.ExportNavigationComponents ?? true,
             ClassIDType.VisualEffect => options?.ExportVfxGraphComponents ?? true,
+            ClassIDType.PlayableDirector => options?.ExportPlayableDirectors ?? true,
             _ => false
         };
     }

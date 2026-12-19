@@ -86,9 +86,14 @@ namespace AssetStudio
         /// <summary>
         /// 6000.5 and up: each type also stores the content hash of its TypeTree, and the TypeTree is a
         /// self-describing "tthm" block that the build can move out of the file (ContentBuildFlags.ExtractTypeTree).
-        /// Formats 24..27 are unrecognized transitional versions and are rejected with a version-incompatible diagnostic.
+        /// Formats 24, 25, and 27 are unrecognized transitional versions and are rejected with a version-incompatible diagnostic.
         /// </summary>
         ExtractableTypeTree = 23,
+        /// <summary>
+        /// Unity 6000.7 stores shared TypeTree subtrees in a file-local table (format 26, tthm data version 33)
+        /// with 8-byte shader/compute resource bindings.
+        /// </summary>
+        SharedTypeTreesFormat26 = 26,
         /// <summary>
         /// Unity 7000.0.0a22 stores shared subtrees in a file-local table (format 28, tthm data version 35).
         /// Versions above 28 are rejected as unsupported future formats.

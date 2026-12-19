@@ -67,6 +67,7 @@ public sealed class UnityPrefabVariantSource
     public string ParentPrefabGuid { get; init; } = string.Empty;
     public long ParentPrefabFileId { get; init; }
     public GameObject? BasePrefabRoot { get; init; }
+    public UnityPrefabVariantSource? ParentVariantSource { get; init; }
     public List<UnityPrefabPropertyModification> Modifications { get; init; } = new();
     public List<UnityPrefabObjectRef> RemovedComponents { get; init; } = new();
     public List<UnityPrefabObjectRef> RemovedGameObjects { get; init; } = new();
@@ -84,6 +85,7 @@ public sealed class UnityAdditiveSceneDescriptor
     public string? ChunkId { get; init; }
     public Vector3? ChunkOrigin { get; init; }
     public IReadOnlyList<UnityPrefabInstanceDescriptor>? PrefabInstances { get; init; }
+    public IReadOnlyList<UnityTimelineDescriptor>? Timelines { get; init; }
 }
 
 public sealed class UnityAdditiveSceneManifestEntry
@@ -117,12 +119,15 @@ public sealed partial class UnityProjectExporterService
         public required long FileId { get; init; }
         public required string SourcePrefabGuid { get; init; }
         public long SourcePrefabRootFileId { get; init; } = 100100000L;
+        public long SourcePrefabRootTransformFileId { get; set; }
         public string ParentPrefabGuid { get; set; } = string.Empty;
         public long ParentPrefabFileId { get; set; }
         public long TransformParentFileId { get; set; }
         public Transform? ParentTransform { get; init; }
         public long RootGameObjectFileId { get; set; }
         public GameObject? RootGameObject { get; init; }
+        public GameObject? SourcePrefabRootObject { get; init; }
+        public string? OriginBasePrefabGuid { get; init; }
         public AssetStudio.Object? SourceObject { get; init; }
         public List<UnityPrefabPropertyModification> Modifications { get; } = new();
         public List<UnityPrefabObjectRef> RemovedComponents { get; } = new();
@@ -386,6 +391,9 @@ public sealed partial class UnityProjectExporterService
                 });
                 return true;
             }
+
+            case ClassIDType.PlayableDirector when state.Options.ExportPlayableDirectors:
+                return TryRegisterPlayableDirectorComponent(go, node, compObj, state);
 
             default:
                 return false;
@@ -1152,7 +1160,7 @@ public sealed partial class UnityProjectExporterService
                 state.PrefabAssetGuidsByKey[(sfName, desc.SourcePrefabRoot.m_PathID)] = sourceGuid;
                 if (!state.NestedBasePrefabsToExport.Any(p => ReferenceEquals(p.Root, desc.SourcePrefabRoot)))
                 {
-                    state.NestedBasePrefabsToExport.Add((desc.SourcePrefabRoot, sourceGuid, SanitizeFileName(desc.SourcePrefabRoot.m_Name, "Prefab")));
+                    state.NestedBasePrefabsToExport.Add((desc.SourcePrefabRoot, sourceGuid, SanitizeFileName(desc.SourcePrefabRoot.m_Name, "Prefab"), null));
                 }
             }
         }
@@ -1180,7 +1188,9 @@ public sealed partial class UnityProjectExporterService
             TransformParentFileId = parentTrId,
             ParentTransform = desc.ParentTransform,
             RootGameObjectFileId = rootGoFileId,
-            RootGameObject = desc.InstanceRootGameObject
+            RootGameObject = desc.InstanceRootGameObject,
+            SourcePrefabRootObject = desc.SourcePrefabRoot,
+            OriginBasePrefabGuid = sourceGuid
         };
 
         foreach (var mod in desc.Modifications)
@@ -1270,6 +1280,23 @@ public sealed partial class UnityProjectExporterService
             ? variantSource.BasePrefabGuid
             : ComputeUnityAssetGuid("prefab", variantSource.BasePrefabRoot?.assetsFile?.fileName, variantSource.BasePrefabRoot?.m_PathID ?? 0, baseName);
 
+        // Walk any multi-level ParentVariantSource chain to find the root originating base prefab.
+        var originSource = variantSource;
+        var visitedChain = new HashSet<UnityPrefabVariantSource>(ReferenceEqualityComparer.Instance) { variantSource };
+        int chainDepth = 0;
+        while (originSource.ParentVariantSource != null && chainDepth < 16 && visitedChain.Add(originSource.ParentVariantSource))
+        {
+            originSource = originSource.ParentVariantSource;
+            chainDepth++;
+        }
+
+        var originBaseName = SanitizeFileName(originSource.BasePrefabName, "BasePrefab");
+        var originBaseGuid = ReferenceEquals(originSource, variantSource)
+            ? baseGuid
+            : (!string.IsNullOrWhiteSpace(originSource.BasePrefabGuid)
+                ? originSource.BasePrefabGuid
+                : ComputeUnityAssetGuid("prefab", originSource.BasePrefabRoot?.assetsFile?.fileName, originSource.BasePrefabRoot?.m_PathID ?? 0, originBaseName));
+
         if (variantSource.BasePrefabRoot != null)
         {
             if (ReferenceEquals(variantSource.BasePrefabRoot, variantRoot))
@@ -1289,12 +1316,13 @@ public sealed partial class UnityProjectExporterService
                 state.PrefabAssetGuidsByKey[(sfName, variantSource.BasePrefabRoot.m_PathID)] = baseGuid;
                 if (!state.NestedBasePrefabsToExport.Any(p => ReferenceEquals(p.Root, variantSource.BasePrefabRoot)))
                 {
-                    state.NestedBasePrefabsToExport.Add((variantSource.BasePrefabRoot, baseGuid, baseName));
+                    state.NestedBasePrefabsToExport.Add((variantSource.BasePrefabRoot, baseGuid, baseName, variantSource.ParentVariantSource));
                 }
             }
         }
 
-        long fileId = state.AllocateFileId();
+        // Unity reserves fileID 100100000 for the Prefab asset itself; the root PrefabInstance inside a Variant .prefab MUST use a distinct non-reserved fileID.
+        long fileId = ComputePrefabVariantInstanceFileId(variantRoot, baseGuid, state.Options.SceneName);
         state.LocalFileIdByObject.TryGetValue(variantRoot, out long rootGoFileId);
 
         var record = new ExportedPrefabInstanceRecord
@@ -1306,7 +1334,9 @@ public sealed partial class UnityProjectExporterService
             ParentPrefabFileId = variantSource.ParentPrefabFileId,
             TransformParentFileId = 0,
             RootGameObjectFileId = rootGoFileId,
-            RootGameObject = variantRoot
+            RootGameObject = variantRoot,
+            SourcePrefabRootObject = originSource.BasePrefabRoot ?? variantSource.BasePrefabRoot,
+            OriginBasePrefabGuid = originBaseGuid
         };
 
         foreach (var mod in variantSource.Modifications)
@@ -1326,7 +1356,13 @@ public sealed partial class UnityProjectExporterService
 
         if (variantSource.BasePrefabRoot != null && !ReferenceEquals(variantSource.BasePrefabRoot, variantRoot) && record.Modifications.Count == 0)
         {
-            ComputePrefabPropertyDeltas(variantSource.BasePrefabRoot, variantRoot, baseGuid, state, record.Modifications);
+            ComputePrefabPropertyDeltas(
+                variantSource.BasePrefabRoot,
+                variantRoot,
+                baseGuid,
+                state,
+                record.Modifications,
+                originGo: originSource.BasePrefabRoot ?? variantSource.BasePrefabRoot);
         }
 
         foreach (var rc in variantSource.RemovedComponents)
@@ -1384,21 +1420,33 @@ public sealed partial class UnityProjectExporterService
         state.PrefabVariantCount++;
     }
 
+    private static void AddTrackedPrefabModification(
+        ExportState state,
+        List<UnityPrefabPropertyModification> output,
+        AssetStudio.Object targetObject,
+        UnityPrefabPropertyModification modification)
+    {
+        output.Add(modification);
+        state.ModificationTargetObjects[modification] = targetObject;
+    }
+
     private static void ComputePrefabPropertyDeltas(
         GameObject sourceGo,
         GameObject instanceGo,
         string sourceGuid,
         ExportState state,
-        List<UnityPrefabPropertyModification> output)
+        List<UnityPrefabPropertyModification> output,
+        GameObject? originGo = null)
     {
         var visitedSource = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
         var visitedInstance = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
-        ComputePrefabPropertyDeltasRecursive(sourceGo, instanceGo, sourceGuid, state, output, visitedSource, visitedInstance);
+        ComputePrefabPropertyDeltasRecursive(sourceGo, instanceGo, originGo ?? sourceGo, sourceGuid, state, output, visitedSource, visitedInstance);
     }
 
     private static void ComputePrefabPropertyDeltasRecursive(
         GameObject sourceGo,
         GameObject instanceGo,
+        GameObject originGo,
         string sourceGuid,
         ExportState state,
         List<UnityPrefabPropertyModification> output,
@@ -1410,12 +1458,13 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        long goTargetId = sourceGo.m_PathID != 0 ? Math.Abs(sourceGo.m_PathID) : 1000L;
-        long trTargetId = sourceGo.m_Transform != null && sourceGo.m_Transform.m_PathID != 0 ? Math.Abs(sourceGo.m_Transform.m_PathID) : 1001L;
+        long goTargetId = originGo.m_PathID != 0 ? Math.Abs(originGo.m_PathID) : 1000L;
+        var originTr = originGo.m_Transform;
+        long trTargetId = originTr != null && originTr.m_PathID != 0 ? Math.Abs(originTr.m_PathID) : 1001L;
 
         if (!string.Equals(sourceGo.m_Name, instanceGo.m_Name, StringComparison.Ordinal))
         {
-            output.Add(new UnityPrefabPropertyModification
+            AddTrackedPrefabModification(state, output, originGo, new UnityPrefabPropertyModification
             {
                 TargetFileId = goTargetId,
                 TargetGuid = sourceGuid,
@@ -1426,7 +1475,7 @@ public sealed partial class UnityProjectExporterService
 
         if (sourceGo.m_IsActive != instanceGo.m_IsActive)
         {
-            output.Add(new UnityPrefabPropertyModification
+            AddTrackedPrefabModification(state, output, originGo, new UnityPrefabPropertyModification
             {
                 TargetFileId = goTargetId,
                 TargetGuid = sourceGuid,
@@ -1437,7 +1486,7 @@ public sealed partial class UnityProjectExporterService
 
         if (sourceGo.m_Layer != instanceGo.m_Layer)
         {
-            output.Add(new UnityPrefabPropertyModification
+            AddTrackedPrefabModification(state, output, originGo, new UnityPrefabPropertyModification
             {
                 TargetFileId = goTargetId,
                 TargetGuid = sourceGuid,
@@ -1448,7 +1497,7 @@ public sealed partial class UnityProjectExporterService
 
         if (sourceGo.m_Tag != instanceGo.m_Tag)
         {
-            output.Add(new UnityPrefabPropertyModification
+            AddTrackedPrefabModification(state, output, originGo, new UnityPrefabPropertyModification
             {
                 TargetFileId = goTargetId,
                 TargetGuid = sourceGuid,
@@ -1461,13 +1510,14 @@ public sealed partial class UnityProjectExporterService
         var dstTr = instanceGo.m_Transform;
         if (srcTr != null && dstTr != null)
         {
-            void AddFloatDelta(long targetId, string prop, float a, float b)
+            AssetStudio.Object trTargetObj = (AssetStudio.Object?)originTr ?? srcTr;
+            void AddFloatDelta(string prop, float a, float b)
             {
                 if (MathF.Abs(a - b) > 1e-5f)
                 {
-                    output.Add(new UnityPrefabPropertyModification
+                    AddTrackedPrefabModification(state, output, trTargetObj, new UnityPrefabPropertyModification
                     {
-                        TargetFileId = targetId,
+                        TargetFileId = trTargetId,
                         TargetGuid = sourceGuid,
                         PropertyPath = prop,
                         Value = b.ToString(CultureInfo.InvariantCulture)
@@ -1475,24 +1525,27 @@ public sealed partial class UnityProjectExporterService
                 }
             }
 
-            AddFloatDelta(trTargetId, "m_LocalPosition.x", srcTr.m_LocalPosition.X, dstTr.m_LocalPosition.X);
-            AddFloatDelta(trTargetId, "m_LocalPosition.y", srcTr.m_LocalPosition.Y, dstTr.m_LocalPosition.Y);
-            AddFloatDelta(trTargetId, "m_LocalPosition.z", srcTr.m_LocalPosition.Z, dstTr.m_LocalPosition.Z);
-            AddFloatDelta(trTargetId, "m_LocalRotation.x", srcTr.m_LocalRotation.X, dstTr.m_LocalRotation.X);
-            AddFloatDelta(trTargetId, "m_LocalRotation.y", srcTr.m_LocalRotation.Y, dstTr.m_LocalRotation.Y);
-            AddFloatDelta(trTargetId, "m_LocalRotation.z", srcTr.m_LocalRotation.Z, dstTr.m_LocalRotation.Z);
-            AddFloatDelta(trTargetId, "m_LocalRotation.w", srcTr.m_LocalRotation.W, dstTr.m_LocalRotation.W);
-            AddFloatDelta(trTargetId, "m_LocalScale.x", srcTr.m_LocalScale.X, dstTr.m_LocalScale.X);
-            AddFloatDelta(trTargetId, "m_LocalScale.y", srcTr.m_LocalScale.Y, dstTr.m_LocalScale.Y);
-            AddFloatDelta(trTargetId, "m_LocalScale.z", srcTr.m_LocalScale.Z, dstTr.m_LocalScale.Z);
+            AddFloatDelta("m_LocalPosition.x", srcTr.m_LocalPosition.X, dstTr.m_LocalPosition.X);
+            AddFloatDelta("m_LocalPosition.y", srcTr.m_LocalPosition.Y, dstTr.m_LocalPosition.Y);
+            AddFloatDelta("m_LocalPosition.z", srcTr.m_LocalPosition.Z, dstTr.m_LocalPosition.Z);
+            AddFloatDelta("m_LocalRotation.x", srcTr.m_LocalRotation.X, dstTr.m_LocalRotation.X);
+            AddFloatDelta("m_LocalRotation.y", srcTr.m_LocalRotation.Y, dstTr.m_LocalRotation.Y);
+            AddFloatDelta("m_LocalRotation.z", srcTr.m_LocalRotation.Z, dstTr.m_LocalRotation.Z);
+            AddFloatDelta("m_LocalRotation.w", srcTr.m_LocalRotation.W, dstTr.m_LocalRotation.W);
+            AddFloatDelta("m_LocalScale.x", srcTr.m_LocalScale.X, dstTr.m_LocalScale.X);
+            AddFloatDelta("m_LocalScale.y", srcTr.m_LocalScale.Y, dstTr.m_LocalScale.Y);
+            AddFloatDelta("m_LocalScale.z", srcTr.m_LocalScale.Z, dstTr.m_LocalScale.Z);
         }
 
-        // Material slot overrides on MeshRenderer and SkinnedMeshRenderer
-        DiffRendererMaterialOverrides(sourceGo.m_MeshRenderer, instanceGo.m_MeshRenderer, sourceGuid, state, output);
-        DiffRendererMaterialOverrides(sourceGo.m_SkinnedMeshRenderer, instanceGo.m_SkinnedMeshRenderer, sourceGuid, state, output);
+        // MeshFilter m_Mesh override
+        DiffMeshFilterOverride(sourceGo.m_MeshFilter, instanceGo.m_MeshFilter, originGo.m_MeshFilter, sourceGuid, state, output);
 
-        // Component deltas for Light and Camera when present on both source and instance
-        DiffComponentScalarOverrides(sourceGo, instanceGo, sourceGuid, output);
+        // Material slot & Renderer property overrides on MeshRenderer and SkinnedMeshRenderer
+        DiffRendererOverrides(sourceGo.m_MeshRenderer, instanceGo.m_MeshRenderer, originGo.m_MeshRenderer, sourceGuid, state, output);
+        DiffRendererOverrides(sourceGo.m_SkinnedMeshRenderer, instanceGo.m_SkinnedMeshRenderer, originGo.m_SkinnedMeshRenderer, sourceGuid, state, output);
+
+        // Component deltas for Light, Camera, and MonoBehaviour when present on both source and instance
+        DiffComponentScalarOverrides(sourceGo, instanceGo, originGo, sourceGuid, state, output);
 
         // Recurse into matched child subtrees (by child name + occurrence index)
         if (srcTr?.m_Children != null && dstTr?.m_Children != null && srcTr.m_Children.Length > 0 && dstTr.m_Children.Length > 0)
@@ -1523,6 +1576,25 @@ public sealed partial class UnityProjectExporterService
                 }
             }
 
+            var originChildrenByName = new Dictionary<string, Queue<GameObject>>(StringComparer.Ordinal);
+            if (!ReferenceEquals(originGo, sourceGo) && originTr?.m_Children != null)
+            {
+                for (int i = 0; i < originTr.m_Children.Length; i++)
+                {
+                    if (originTr.m_Children[i] != null && originTr.m_Children[i].TryGet(out var childTr) && childTr != null
+                        && childTr.m_GameObject != null && childTr.m_GameObject.TryGet(out var childGo) && childGo != null)
+                    {
+                        var key = childGo.m_Name ?? string.Empty;
+                        if (!originChildrenByName.TryGetValue(key, out var queue))
+                        {
+                            queue = new Queue<GameObject>();
+                            originChildrenByName[key] = queue;
+                        }
+                        queue.Enqueue(childGo);
+                    }
+                }
+            }
+
             for (int i = 0; i < srcChildren.Count; i++)
             {
                 var sc = srcChildren[i];
@@ -1530,25 +1602,135 @@ public sealed partial class UnityProjectExporterService
                 if (dstChildrenByName.TryGetValue(key, out var queue) && queue.Count > 0)
                 {
                     var dc = queue.Dequeue();
-                    ComputePrefabPropertyDeltasRecursive(sc, dc, sourceGuid, state, output, visitedSource, visitedInstance);
+                    var oc = ReferenceEquals(originGo, sourceGo)
+                        ? sc
+                        : (originChildrenByName.TryGetValue(key, out var oq) && oq.Count > 0 ? oq.Dequeue() : sc);
+                    ComputePrefabPropertyDeltasRecursive(sc, dc, oc, sourceGuid, state, output, visitedSource, visitedInstance);
                 }
             }
         }
     }
 
-    private static void DiffRendererMaterialOverrides(
-        Renderer? srcRenderer,
-        Renderer? dstRenderer,
+    private static void DiffMeshFilterOverride(
+        MeshFilter? srcMf,
+        MeshFilter? dstMf,
+        MeshFilter? originMf,
         string sourceGuid,
         ExportState state,
         List<UnityPrefabPropertyModification> output)
     {
-        if (srcRenderer?.m_Materials == null || dstRenderer?.m_Materials == null)
+        if (srcMf?.m_Mesh == null || dstMf?.m_Mesh == null)
         {
             return;
         }
 
-        long rendTargetId = srcRenderer.m_PathID != 0 ? Math.Abs(srcRenderer.m_PathID) : 1002L;
+        if (srcMf.m_Mesh.m_PathID == dstMf.m_Mesh.m_PathID && srcMf.m_Mesh.m_FileID == dstMf.m_Mesh.m_FileID)
+        {
+            return;
+        }
+
+        var targetObj = (AssetStudio.Object)(originMf ?? srcMf);
+        long targetId = targetObj.m_PathID != 0 ? Math.Abs(targetObj.m_PathID) : 1002L;
+
+        if (!ResolveExternalAssetFileIdAndGuid(dstMf.assetsFile, dstMf.m_Mesh.m_FileID, dstMf.m_Mesh.m_PathID, state, out long meshFileId, out string meshGuid, out int meshType))
+        {
+            if (dstMf.m_Mesh.TryGet<Mesh>(out var overrideMesh) && overrideMesh != null)
+            {
+                RegisterMeshAsset(overrideMesh, state);
+                ResolveExternalAssetFileIdAndGuid(dstMf.assetsFile, dstMf.m_Mesh.m_FileID, dstMf.m_Mesh.m_PathID, state, out meshFileId, out meshGuid, out meshType);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(meshGuid) && meshFileId > 0)
+        {
+            AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+            {
+                TargetFileId = targetId,
+                TargetGuid = sourceGuid,
+                PropertyPath = "m_Mesh",
+                ObjectReferenceFileId = meshFileId,
+                ObjectReferenceGuid = meshGuid,
+                ObjectReferenceType = meshType
+            });
+        }
+    }
+
+    private static void DiffRendererOverrides(
+        Renderer? srcRenderer,
+        Renderer? dstRenderer,
+        Renderer? originRenderer,
+        string sourceGuid,
+        ExportState state,
+        List<UnityPrefabPropertyModification> output)
+    {
+        if (srcRenderer == null || dstRenderer == null)
+        {
+            return;
+        }
+
+        var targetObj = (AssetStudio.Object)(originRenderer ?? srcRenderer);
+        long rendTargetId = targetObj.m_PathID != 0 ? Math.Abs(targetObj.m_PathID) : 1002L;
+
+        if (srcRenderer.m_Enabled != dstRenderer.m_Enabled)
+        {
+            AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+            {
+                TargetFileId = rendTargetId,
+                TargetGuid = sourceGuid,
+                PropertyPath = "m_Enabled",
+                Value = dstRenderer.m_Enabled ? "1" : "0"
+            });
+        }
+
+        if (srcRenderer.m_CastShadows != dstRenderer.m_CastShadows)
+        {
+            AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+            {
+                TargetFileId = rendTargetId,
+                TargetGuid = sourceGuid,
+                PropertyPath = "m_CastShadows",
+                Value = dstRenderer.m_CastShadows.ToString(CultureInfo.InvariantCulture)
+            });
+        }
+
+        if (srcRenderer.m_ReceiveShadows != dstRenderer.m_ReceiveShadows)
+        {
+            AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+            {
+                TargetFileId = rendTargetId,
+                TargetGuid = sourceGuid,
+                PropertyPath = "m_ReceiveShadows",
+                Value = dstRenderer.m_ReceiveShadows.ToString(CultureInfo.InvariantCulture)
+            });
+        }
+
+        if (srcRenderer.m_SortingLayer != dstRenderer.m_SortingLayer)
+        {
+            AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+            {
+                TargetFileId = rendTargetId,
+                TargetGuid = sourceGuid,
+                PropertyPath = "m_SortingLayer",
+                Value = dstRenderer.m_SortingLayer.ToString(CultureInfo.InvariantCulture)
+            });
+        }
+
+        if (srcRenderer.m_SortingOrder != dstRenderer.m_SortingOrder)
+        {
+            AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+            {
+                TargetFileId = rendTargetId,
+                TargetGuid = sourceGuid,
+                PropertyPath = "m_SortingOrder",
+                Value = dstRenderer.m_SortingOrder.ToString(CultureInfo.InvariantCulture)
+            });
+        }
+
+        if (srcRenderer.m_Materials == null || dstRenderer.m_Materials == null)
+        {
+            return;
+        }
+
         int len = Math.Min(srcRenderer.m_Materials.Length, dstRenderer.m_Materials.Length);
         for (int i = 0; i < len; i++)
         {
@@ -1567,7 +1749,7 @@ public sealed partial class UnityProjectExporterService
 
                 if (!string.IsNullOrEmpty(matGuid) && matFileId > 0)
                 {
-                    output.Add(new UnityPrefabPropertyModification
+                    AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
                     {
                         TargetFileId = rendTargetId,
                         TargetGuid = sourceGuid,
@@ -1584,7 +1766,9 @@ public sealed partial class UnityProjectExporterService
     private static void DiffComponentScalarOverrides(
         GameObject sourceGo,
         GameObject instanceGo,
+        GameObject originGo,
         string sourceGuid,
+        ExportState state,
         List<UnityPrefabPropertyModification> output)
     {
         if (sourceGo.m_Components == null || instanceGo.m_Components == null)
@@ -1592,8 +1776,11 @@ public sealed partial class UnityProjectExporterService
             return;
         }
 
-        Light? srcLight = null, dstLight = null;
-        Camera? srcCam = null, dstCam = null;
+        Light? srcLight = null, dstLight = null, originLight = null;
+        Camera? srcCam = null, dstCam = null, originCam = null;
+        var srcMbs = new List<MonoBehaviour>();
+        var dstMbs = new List<MonoBehaviour>();
+        var originMbs = new List<MonoBehaviour>();
 
         for (int i = 0; i < sourceGo.m_Components.Length; i++)
         {
@@ -1601,6 +1788,7 @@ public sealed partial class UnityProjectExporterService
             {
                 if (srcLight == null && c is Light l) srcLight = l;
                 else if (srcCam == null && c is Camera cam) srcCam = cam;
+                else if (c is MonoBehaviour mb) srcMbs.Add(mb);
             }
         }
         for (int i = 0; i < instanceGo.m_Components.Length; i++)
@@ -1609,14 +1797,27 @@ public sealed partial class UnityProjectExporterService
             {
                 if (dstLight == null && c is Light l) dstLight = l;
                 else if (dstCam == null && c is Camera cam) dstCam = cam;
+                else if (c is MonoBehaviour mb) dstMbs.Add(mb);
+            }
+        }
+        if (originGo.m_Components != null)
+        {
+            for (int i = 0; i < originGo.m_Components.Length; i++)
+            {
+                if (originGo.m_Components[i] != null && originGo.m_Components[i].TryGet(out var c))
+                {
+                    if (originLight == null && c is Light l) originLight = l;
+                    else if (originCam == null && c is Camera cam) originCam = cam;
+                    else if (c is MonoBehaviour mb) originMbs.Add(mb);
+                }
             }
         }
 
-        void EmitFloat(long targetId, string prop, float a, float b)
+        void EmitFloat(AssetStudio.Object targetObj, long targetId, string prop, float a, float b)
         {
             if (MathF.Abs(a - b) > 1e-5f)
             {
-                output.Add(new UnityPrefabPropertyModification
+                AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
                 {
                     TargetFileId = targetId,
                     TargetGuid = sourceGuid,
@@ -1628,29 +1829,293 @@ public sealed partial class UnityProjectExporterService
 
         if (srcLight != null && dstLight != null)
         {
-            long lightId = srcLight.m_PathID != 0 ? Math.Abs(srcLight.m_PathID) : 1003L;
-            EmitFloat(lightId, "m_Intensity", srcLight.m_Intensity, dstLight.m_Intensity);
-            EmitFloat(lightId, "m_Range", srcLight.m_Range, dstLight.m_Range);
-            EmitFloat(lightId, "m_Color.r", srcLight.m_Color.R, dstLight.m_Color.R);
-            EmitFloat(lightId, "m_Color.g", srcLight.m_Color.G, dstLight.m_Color.G);
-            EmitFloat(lightId, "m_Color.b", srcLight.m_Color.B, dstLight.m_Color.B);
-            EmitFloat(lightId, "m_Color.a", srcLight.m_Color.A, dstLight.m_Color.A);
+            var lightTargetObj = (AssetStudio.Object)(originLight ?? srcLight);
+            long lightId = lightTargetObj.m_PathID != 0 ? Math.Abs(lightTargetObj.m_PathID) : 1003L;
+            if (srcLight.Enabled != dstLight.Enabled)
+            {
+                AddTrackedPrefabModification(state, output, lightTargetObj, new UnityPrefabPropertyModification
+                {
+                    TargetFileId = lightId,
+                    TargetGuid = sourceGuid,
+                    PropertyPath = "m_Enabled",
+                    Value = dstLight.Enabled ? "1" : "0"
+                });
+            }
+            EmitFloat(lightTargetObj, lightId, "m_Intensity", srcLight.m_Intensity, dstLight.m_Intensity);
+            EmitFloat(lightTargetObj, lightId, "m_Range", srcLight.m_Range, dstLight.m_Range);
+            EmitFloat(lightTargetObj, lightId, "m_Color.r", srcLight.m_Color.R, dstLight.m_Color.R);
+            EmitFloat(lightTargetObj, lightId, "m_Color.g", srcLight.m_Color.G, dstLight.m_Color.G);
+            EmitFloat(lightTargetObj, lightId, "m_Color.b", srcLight.m_Color.B, dstLight.m_Color.B);
+            EmitFloat(lightTargetObj, lightId, "m_Color.a", srcLight.m_Color.A, dstLight.m_Color.A);
         }
 
         if (srcCam != null && dstCam != null)
         {
-            long camId = srcCam.m_PathID != 0 ? Math.Abs(srcCam.m_PathID) : 1004L;
-            EmitFloat(camId, "field of view", srcCam.m_FieldOfView, dstCam.m_FieldOfView);
-            EmitFloat(camId, "orthographic size", srcCam.m_OrthographicSize, dstCam.m_OrthographicSize);
+            var camTargetObj = (AssetStudio.Object)(originCam ?? srcCam);
+            long camId = camTargetObj.m_PathID != 0 ? Math.Abs(camTargetObj.m_PathID) : 1004L;
+            if (srcCam.Enabled != dstCam.Enabled)
+            {
+                AddTrackedPrefabModification(state, output, camTargetObj, new UnityPrefabPropertyModification
+                {
+                    TargetFileId = camId,
+                    TargetGuid = sourceGuid,
+                    PropertyPath = "m_Enabled",
+                    Value = dstCam.Enabled ? "1" : "0"
+                });
+            }
+            EmitFloat(camTargetObj, camId, "field of view", srcCam.m_FieldOfView, dstCam.m_FieldOfView);
+            EmitFloat(camTargetObj, camId, "orthographic size", srcCam.m_OrthographicSize, dstCam.m_OrthographicSize);
             if (srcCam.m_Orthographic != dstCam.m_Orthographic)
             {
-                output.Add(new UnityPrefabPropertyModification
+                AddTrackedPrefabModification(state, output, camTargetObj, new UnityPrefabPropertyModification
                 {
                     TargetFileId = camId,
                     TargetGuid = sourceGuid,
                     PropertyPath = "orthographic",
                     Value = dstCam.m_Orthographic ? "1" : "0"
                 });
+            }
+        }
+
+        if (srcMbs.Count > 0 && dstMbs.Count > 0)
+        {
+            static string ScriptKey(MonoBehaviour mb, ExportState st)
+            {
+                var ms = ResolveMonoScript(mb, st);
+                if (ms != null && !string.IsNullOrWhiteSpace(ms.m_ClassName))
+                {
+                    return $"{ms.m_AssemblyName}|{ms.m_Namespace}|{ms.m_ClassName}";
+                }
+                return $"pptr:{mb.m_Script?.m_FileID ?? 0}:{mb.m_Script?.m_PathID ?? 0}";
+            }
+
+            var dstByScript = new Dictionary<string, Queue<MonoBehaviour>>(StringComparer.Ordinal);
+            for (int i = 0; i < dstMbs.Count; i++)
+            {
+                var k = ScriptKey(dstMbs[i], state);
+                if (!dstByScript.TryGetValue(k, out var q)) { q = new Queue<MonoBehaviour>(); dstByScript[k] = q; }
+                q.Enqueue(dstMbs[i]);
+            }
+
+            var originByScript = new Dictionary<string, Queue<MonoBehaviour>>(StringComparer.Ordinal);
+            for (int i = 0; i < originMbs.Count; i++)
+            {
+                var k = ScriptKey(originMbs[i], state);
+                if (!originByScript.TryGetValue(k, out var q)) { q = new Queue<MonoBehaviour>(); originByScript[k] = q; }
+                q.Enqueue(originMbs[i]);
+            }
+
+            for (int i = 0; i < srcMbs.Count; i++)
+            {
+                var srcMb = srcMbs[i];
+                var key = ScriptKey(srcMb, state);
+                if (!dstByScript.TryGetValue(key, out var dq) || dq.Count == 0) continue;
+                var dstMb = dq.Dequeue();
+                var origMb = originByScript.TryGetValue(key, out var oq) && oq.Count > 0 ? oq.Dequeue() : srcMb;
+                long mbTargetId = origMb.m_PathID != 0 ? Math.Abs(origMb.m_PathID) : 1005L;
+
+                if (srcMb.m_Enabled != dstMb.m_Enabled)
+                {
+                    AddTrackedPrefabModification(state, output, origMb, new UnityPrefabPropertyModification
+                    {
+                        TargetFileId = mbTargetId,
+                        TargetGuid = sourceGuid,
+                        PropertyPath = "m_Enabled",
+                        Value = dstMb.m_Enabled != 0 ? "1" : "0"
+                    });
+                }
+
+                var srcFields = ReadMonoBehaviourFields(srcMb, state, recordDiagnostics: false);
+                var dstFields = ReadMonoBehaviourFields(dstMb, state, recordDiagnostics: false);
+                if (srcFields == null || dstFields == null) continue;
+
+                foreach (DictionaryEntry entry in dstFields)
+                {
+                    var fieldName = entry.Key?.ToString();
+                    if (string.IsNullOrWhiteSpace(fieldName) || MonoBehaviourHeaderFields.Contains(fieldName)) continue;
+                    if (!srcFields.Contains(fieldName)) continue;
+                    DiffScalarFieldValues(origMb, mbTargetId, sourceGuid, fieldName, srcFields[fieldName], entry.Value, state, output);
+                }
+            }
+        }
+    }
+
+    private static void DiffScalarFieldValues(
+        AssetStudio.Object targetObj,
+        long targetId,
+        string sourceGuid,
+        string fieldPath,
+        object? srcVal,
+        object? dstVal,
+        ExportState state,
+        List<UnityPrefabPropertyModification> output)
+    {
+        if (srcVal == null || dstVal == null)
+        {
+            return;
+        }
+
+        switch (dstVal)
+        {
+            case bool db when srcVal is bool sb:
+                if (sb != db)
+                {
+                    AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+                    {
+                        TargetFileId = targetId,
+                        TargetGuid = sourceGuid,
+                        PropertyPath = fieldPath,
+                        Value = db ? "1" : "0"
+                    });
+                }
+                break;
+
+            case string ds when srcVal is string ss:
+                if (!string.Equals(ss, ds, StringComparison.Ordinal))
+                {
+                    AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+                    {
+                        TargetFileId = targetId,
+                        TargetGuid = sourceGuid,
+                        PropertyPath = fieldPath,
+                        Value = ds
+                    });
+                }
+                break;
+
+            case float or double:
+                if (TryConvertFloat(srcVal, out float sf) && TryConvertFloat(dstVal, out float df) && MathF.Abs(sf - df) > 1e-5f)
+                {
+                    AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+                    {
+                        TargetFileId = targetId,
+                        TargetGuid = sourceGuid,
+                        PropertyPath = fieldPath,
+                        Value = df.ToString(CultureInfo.InvariantCulture)
+                    });
+                }
+                break;
+
+            case sbyte or byte or short or ushort or int or uint or long or ulong:
+                try
+                {
+                    long sl = Convert.ToInt64(srcVal, CultureInfo.InvariantCulture);
+                    long dl = Convert.ToInt64(dstVal, CultureInfo.InvariantCulture);
+                    if (sl != dl)
+                    {
+                        AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+                        {
+                            TargetFileId = targetId,
+                            TargetGuid = sourceGuid,
+                            PropertyPath = fieldPath,
+                            Value = dl.ToString(CultureInfo.InvariantCulture)
+                        });
+                    }
+                }
+                catch
+                {
+                }
+                break;
+
+            case Vector3 dv when srcVal is Vector3 sv:
+                EmitSubFloatDelta(targetObj, targetId, sourceGuid, fieldPath + ".x", sv.X, dv.X, state, output);
+                EmitSubFloatDelta(targetObj, targetId, sourceGuid, fieldPath + ".y", sv.Y, dv.Y, state, output);
+                EmitSubFloatDelta(targetObj, targetId, sourceGuid, fieldPath + ".z", sv.Z, dv.Z, state, output);
+                break;
+
+            case Color dc when srcVal is Color sc:
+                EmitSubFloatDelta(targetObj, targetId, sourceGuid, fieldPath + ".r", sc.R, dc.R, state, output);
+                EmitSubFloatDelta(targetObj, targetId, sourceGuid, fieldPath + ".g", sc.G, dc.G, state, output);
+                EmitSubFloatDelta(targetObj, targetId, sourceGuid, fieldPath + ".b", sc.B, dc.B, state, output);
+                EmitSubFloatDelta(targetObj, targetId, sourceGuid, fieldPath + ".a", sc.A, dc.A, state, output);
+                break;
+        }
+    }
+
+    private static void EmitSubFloatDelta(
+        AssetStudio.Object targetObj,
+        long targetId,
+        string sourceGuid,
+        string propPath,
+        float a,
+        float b,
+        ExportState state,
+        List<UnityPrefabPropertyModification> output)
+    {
+        if (MathF.Abs(a - b) > 1e-5f)
+        {
+            AddTrackedPrefabModification(state, output, targetObj, new UnityPrefabPropertyModification
+            {
+                TargetFileId = targetId,
+                TargetGuid = sourceGuid,
+                PropertyPath = propPath,
+                Value = b.ToString(CultureInfo.InvariantCulture)
+            });
+        }
+    }
+
+    private static long ComputePrefabVariantInstanceFileId(GameObject variantRoot, string parentPrefabGuid, string? variantName)
+    {
+        var key = $"prefab-variant-instance|{variantRoot.assetsFile?.fileName ?? string.Empty}|{variantRoot.m_PathID}|{variantName ?? variantRoot.m_Name ?? string.Empty}|{parentPrefabGuid}";
+        Span<byte> hash = stackalloc byte[32];
+        System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key), hash);
+        ulong raw = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash) & 0x7FFF_FFFF_FFFF_FFFFUL;
+        long id = unchecked((long)raw);
+        if (id < 200_000_000L || id == 100_100_000L)
+        {
+            id = (id & 0x0FFF_FFFFL) + 200_000_000L;
+        }
+        return id;
+    }
+
+    private static void RemapPrefabModificationTargetFileIds(ExportState state)
+    {
+        if (state.PrefabInstances.Count == 0 || state.BasePrefabObjectFileIds.Count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < state.PrefabInstances.Count; i++)
+        {
+            var pi = state.PrefabInstances[i];
+
+            if (pi.SourcePrefabRootObject?.m_Transform != null)
+            {
+                string lookupGuid = state.BasePrefabObjectFileIds.ContainsKey(pi.SourcePrefabGuid)
+                    ? pi.SourcePrefabGuid
+                    : (!string.IsNullOrEmpty(pi.OriginBasePrefabGuid) ? pi.OriginBasePrefabGuid : pi.SourcePrefabGuid);
+                if (state.BasePrefabObjectFileIds.TryGetValue(lookupGuid, out var rootMap)
+                    && rootMap.TryGetValue(pi.SourcePrefabRootObject.m_Transform, out long exactRootTrId)
+                    && exactRootTrId > 0)
+                {
+                    pi.SourcePrefabRootTransformFileId = exactRootTrId;
+                }
+            }
+
+            for (int m = 0; m < pi.Modifications.Count; m++)
+            {
+                var mod = pi.Modifications[m];
+                if (!string.IsNullOrEmpty(mod.TargetGuid)
+                    && state.ModificationTargetObjects.TryGetValue(mod, out var srcObj)
+                    && state.BasePrefabObjectFileIds.TryGetValue(mod.TargetGuid, out var objMap)
+                    && objMap.TryGetValue(srcObj, out long exactFileId)
+                    && exactFileId > 0
+                    && exactFileId != mod.TargetFileId)
+                {
+                    var remapped = new UnityPrefabPropertyModification
+                    {
+                        TargetFileId = exactFileId,
+                        TargetGuid = mod.TargetGuid,
+                        TargetType = mod.TargetType,
+                        PropertyPath = mod.PropertyPath,
+                        Value = mod.Value,
+                        ObjectReferenceFileId = mod.ObjectReferenceFileId,
+                        ObjectReferenceGuid = mod.ObjectReferenceGuid,
+                        ObjectReferenceType = mod.ObjectReferenceType
+                    };
+                    pi.Modifications[m] = remapped;
+                    state.ModificationTargetObjects[remapped] = srcObj;
+                }
             }
         }
     }
@@ -1841,7 +2306,7 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < state.NestedBasePrefabsToExport.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var (baseRoot, baseGuid, baseSafeName) = state.NestedBasePrefabsToExport[i];
+                var (baseRoot, baseGuid, baseSafeName, parentVariantSource) = state.NestedBasePrefabsToExport[i];
                 if (!exportedBaseRoots.Add(baseRoot) || !exportedBaseGuids.Add(baseGuid))
                 {
                     continue;
@@ -1872,7 +2337,9 @@ public sealed partial class UnityProjectExporterService
                     ExportNavigationComponents = state.Options.ExportNavigationComponents,
                     ExportVfxGraphComponents = state.Options.ExportVfxGraphComponents,
                     ExportUiToolkitComponents = state.Options.ExportUiToolkitComponents,
-                    ExportPrefabInstances = false,
+                    ExportPlayableDirectors = state.Options.ExportPlayableDirectors,
+                    ExportPrefabInstances = parentVariantSource != null,
+                    PrefabVariantSource = parentVariantSource,
                     TargetRenderPipeline = state.EffectiveRenderPipeline,
                     WriteManifest = false,
                     MeshResolver = state.Options.MeshResolver,
@@ -1917,6 +2384,10 @@ public sealed partial class UnityProjectExporterService
                 foreach (var kv in state.ComputeShadersByRef) subState.ComputeShadersByRef[kv.Key] = kv.Value;
 
                 CollectSceneGraph(new[] { baseRoot }, subState, cancellationToken);
+                if (parentVariantSource != null)
+                {
+                    DiscoverSceneLevelExtendedAssets(new[] { baseRoot }, subState, cancellationToken);
+                }
 
                 // Export any base-prefab-only dependencies (e.g., base materials/textures/meshes overridden in scene).
                 if (subState.Options.ExportTextures && subState.TexturesToExport.Count > 0)
@@ -1986,9 +2457,55 @@ public sealed partial class UnityProjectExporterService
                     }
                 }
 
+                if (parentVariantSource != null)
+                {
+                    ExportExtendedUnityAssets(subState, assetsDir, texturesDir, meshesDir, materialsDir, cancellationToken);
+                }
+
                 WriteUnityPrefabFile(basePrefabPath, subState, cancellationToken);
                 WritePrefabMetaFile(EnsureConfinedPath(state.RootDirWithSep, basePrefabPath + ".meta"), baseGuid);
+
+                foreach (var kv in subState.BasePrefabObjectFileIds)
+                {
+                    state.BasePrefabObjectFileIds[kv.Key] = kv.Value;
+                }
+
+                // For a nested Prefab Variant, Unity derives each inherited object's fileID inside this variant as
+                // (variantPrefabInstanceFileId ^ parentObjectFileId), allowing chained variants to target this variant cleanly.
+                if (parentVariantSource != null && subState.PrefabInstances.Count > 0)
+                {
+                    var varInstance = subState.PrefabInstances[0];
+                    var varMap = new Dictionary<AssetStudio.Object, long>(ReferenceEqualityComparer.Instance);
+                    if (subState.BasePrefabObjectFileIds.TryGetValue(varInstance.SourcePrefabGuid, out var parentObjMap))
+                    {
+                        foreach (var kv in parentObjMap)
+                        {
+                            varMap[kv.Key] = varInstance.FileId ^ kv.Value;
+                        }
+                    }
+                    foreach (var kv in subState.LocalFileIdByObject)
+                    {
+                        if (!varMap.ContainsKey(kv.Key))
+                        {
+                            varMap[kv.Key] = kv.Value;
+                        }
+                    }
+                    state.BasePrefabObjectFileIds[baseGuid] = varMap;
+                }
+                else
+                {
+                    state.BasePrefabObjectFileIds[baseGuid] = new Dictionary<AssetStudio.Object, long>(subState.LocalFileIdByObject, ReferenceEqualityComparer.Instance);
+                }
+                foreach (var kv in subState.ScriptUsage)
+                {
+                    if (!state.ScriptUsage.ContainsKey(kv.Key))
+                    {
+                        state.ScriptUsage[kv.Key] = kv.Value;
+                    }
+                }
             }
+
+            RemapPrefabModificationTargetFileIds(state);
         }
 
         // 2) NavMeshData (.asset + .asset.meta)
@@ -4035,13 +4552,15 @@ public sealed partial class UnityProjectExporterService
             }
             else
             {
+                long addedTargetFileId = pi.SourcePrefabRootTransformFileId > 0 ? pi.SourcePrefabRootTransformFileId : pi.SourcePrefabRootFileId;
+                string addedTargetGuid = !string.IsNullOrEmpty(pi.OriginBasePrefabGuid) ? pi.OriginBasePrefabGuid : pi.SourcePrefabGuid;
                 sw.WriteLine("    m_AddedGameObjects:");
                 for (int a = 0; a < pi.AddedGameObjectFileIds.Count; a++)
                 {
                     sw.Write("    - targetCorrespondingSourceObject: {fileID: ");
-                    WriteInvariant(sw, pi.SourcePrefabRootFileId);
+                    WriteInvariant(sw, addedTargetFileId);
                     sw.Write(", guid: ");
-                    sw.Write(pi.SourcePrefabGuid);
+                    sw.Write(addedTargetGuid);
                     sw.WriteLine(", type: 3}");
                     sw.WriteLine("      insertIndex: -1");
                     sw.Write("      addedObject: {fileID: ");
@@ -4620,6 +5139,9 @@ public sealed partial class UnityProjectExporterService
                 state.ResetForNextAdditiveScene();
                 CollectSceneGraph(desc.RootGameObjects, state, cancellationToken);
                 DiscoverSceneLevelExtendedAssets(desc.RootGameObjects, state, cancellationToken);
+                RegisterExplicitTimelineDescriptors(state);
+                RegisterTimelineDescriptorList(desc.Timelines, state);
+                AttachOnDemandTimelineBindingComponents(state);
                 DiscoverSceneLevelComputeShaders(desc.RootGameObjects, state, cancellationToken);
                 if (desc.PrefabInstances is { Count: > 0 })
                 {
@@ -4696,6 +5218,7 @@ public sealed partial class UnityProjectExporterService
                 ExportMaterials(state, materialsDir, cancellationToken);
             }
             ExportExtendedUnityAssets(state, assetsDir, texturesDir, meshesDir, materialsDir, cancellationToken);
+            ExportTimelineAndMediaAssets(state, assetsDir, cancellationToken);
             if (options.ExportComputeShaders)
             {
                 foreach (var computeShader in options.SelectedComputeShaders)
@@ -4731,6 +5254,9 @@ public sealed partial class UnityProjectExporterService
                 state.ResetForNextAdditiveScene();
                 CollectSceneGraph(snap.Desc.RootGameObjects, state, cancellationToken);
                 DiscoverSceneLevelExtendedAssets(snap.Desc.RootGameObjects, state, cancellationToken);
+                RegisterExplicitTimelineDescriptors(state);
+                RegisterTimelineDescriptorList(snap.Desc.Timelines, state);
+                AttachOnDemandTimelineBindingComponents(state);
                 if (snap.Desc.PrefabInstances is { Count: > 0 })
                 {
                     for (int p = 0; p < snap.Desc.PrefabInstances.Count; p++)
@@ -4738,6 +5264,7 @@ public sealed partial class UnityProjectExporterService
                         RegisterDescriptorPrefabInstance(snap.Desc.PrefabInstances[p], state);
                     }
                 }
+                RemapPrefabModificationTargetFileIds(state);
 
                 WriteUnitySceneFile(snap.FullPath, state, cancellationToken);
                 WriteSceneMetaFile(EnsureConfinedPath(rootDirWithSep, snap.FullPath + ".meta"), snap.Guid);
@@ -4815,6 +5342,19 @@ public sealed partial class UnityProjectExporterService
             }
             state.TotalAdditiveGameObjectsOverride = totalSceneGameObjects;
 
+            if (options.ExportPrefabInstances && state.PrefabInstanceCount == 0 && state.PrefabVariantCount == 0)
+            {
+                state.RecordDiagnostic(new ExportDiagnostic
+                {
+                    Severity = ExportDiagnosticSeverity.Info,
+                    Outcome = ExportItemOutcome.Exported,
+                    Code = "StrippedPrefabLineage",
+                    AssetName = primarySceneName,
+                    AssetType = "Scene",
+                    Message = "Source serialized data contained no PrefabInstance (ClassID 1001) lineage; compiled player builds discard editor prefab links, so objects were reconstructed as standalone hierarchy nodes."
+                });
+            }
+
             string? unityPackagePath = null;
             if (options.AlsoBuildUnityPackage)
             {
@@ -4867,7 +5407,7 @@ public sealed partial class UnityProjectExporterService
                 InputPath = options.ScenePath ?? string.Empty,
                 OutputDirectory = rootDirFull,
                 Options = BuildExportOptionsDictionary(options),
-                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueComputeShaders + sceneSnapshots.Count,
+                ExportedCount = stats.UniqueMeshes + stats.UniqueMaterials + stats.UniqueTextures + stats.UniqueAnimationClips + stats.UniqueAudioClips + stats.TimelineAssets + stats.UniqueComputeShaders + sceneSnapshots.Count,
                 SkippedCount = skippedCount,
                 PartialCount = partialCount,
                 FailedCount = failedCount,
@@ -4940,6 +5480,27 @@ public sealed partial class UnityProjectExporterService
                     }
                 }
                 if (comp.ResolvedVfxAsset != null) guids.Add(comp.ResolvedVfxAsset.Guid);
+                if (comp.PlayableDirectorData?.Timeline != null)
+                {
+                    var tl = comp.PlayableDirectorData.Timeline;
+                    guids.Add(tl.Guid);
+                    for (int t = 0; t < tl.Tracks.Count; t++)
+                    {
+                        var clips = tl.Tracks[t].Clips;
+                        for (int cl = 0; cl < clips.Count; cl++)
+                        {
+                            if (clips[cl].AnimationClip != null) guids.Add(clips[cl].AnimationClip!.Guid);
+                            if (clips[cl].AudioClip != null) guids.Add(clips[cl].AudioClip!.Guid);
+                        }
+                    }
+                }
+            }
+        }
+        for (int p = 0; p < state.PrefabInstances.Count; p++)
+        {
+            if (!string.IsNullOrEmpty(state.PrefabInstances[p].SourcePrefabGuid))
+            {
+                guids.Add(state.PrefabInstances[p].SourcePrefabGuid);
             }
         }
         return guids.ToList();
@@ -4956,7 +5517,7 @@ public sealed partial class UnityProjectExporterService
 
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
-        sw.WriteLine("--- !u!159 &1");
+        sw.WriteLine("--- !u!1045 &1");
         sw.WriteLine("EditorBuildSettings:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
         sw.WriteLine("  serializedVersion: 2");
@@ -4991,12 +5552,13 @@ public sealed partial class UnityProjectExporterService
             || state.RequiresHdrpPackage
             || state.RequiresVfxGraphPackage
             || state.RequiresUiToolkitPackage
-            || state.RequiresAiNavigationPackage;
+            || state.RequiresAiNavigationPackage
+            || state.RequiresTimelinePackage;
     }
 
     private static void WriteExtendedPackagesManifestEntries(string rootDirWithSep, string packagesDir, ExportState state)
     {
-        if (!state.RequiresVfxGraphPackage && !state.RequiresAiNavigationPackage && !state.RequiresUiToolkitPackage)
+        if (!state.RequiresVfxGraphPackage && !state.RequiresAiNavigationPackage && !state.RequiresUiToolkitPackage && !state.RequiresTimelinePackage)
         {
             return;
         }
@@ -5035,6 +5597,13 @@ public sealed partial class UnityProjectExporterService
         if (state.RequiresUiToolkitPackage)
         {
             deps["com.unity.modules.uielements"] = "1.0.0";
+        }
+        if (state.RequiresTimelinePackage)
+        {
+            deps["com.unity.timeline"] = ResolveTimelinePackageVersion(state.UnityVersion);
+            deps["com.unity.modules.director"] = "1.0.0";
+            deps["com.unity.modules.animation"] = "1.0.0";
+            deps["com.unity.modules.audio"] = "1.0.0";
         }
 
         using var fs = new FileStream(manifestPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
@@ -5084,7 +5653,14 @@ public sealed partial class UnityProjectExporterService
                 HeightmapResolution = td.m_Heightmap?.m_Resolution ?? 0,
                 SizeX = size.X,
                 SizeY = size.Y,
-                SizeZ = size.Z
+                SizeZ = size.Z,
+                GroupingId = nt.Terrain.m_GroupingID,
+                AllowAutoConnect = nt.Terrain.m_AllowAutoConnect,
+                LeftNeighborTerrain = nt.LeftNeighborName,
+                TopNeighborTerrain = nt.TopNeighborName,
+                RightNeighborTerrain = nt.RightNeighborName,
+                BottomNeighborTerrain = nt.BottomNeighborName,
+                PlaceholderTreePrototypeCount = nt.PlaceholderTreePrototypeCount
             });
         }
 
@@ -5112,7 +5688,9 @@ public sealed partial class UnityProjectExporterService
                 HeightmapResolution = td.m_Heightmap?.m_Resolution ?? 0,
                 SizeX = size.X,
                 SizeY = size.Y,
-                SizeZ = size.Z
+                SizeZ = size.Z,
+                GroupingId = mt.Terrain.m_GroupingID,
+                AllowAutoConnect = mt.Terrain.m_AllowAutoConnect
             });
         }
 

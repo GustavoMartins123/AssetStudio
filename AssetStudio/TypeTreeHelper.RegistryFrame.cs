@@ -8,9 +8,9 @@ namespace AssetStudio
 {
     public static partial class TypeTreeHelper
     {
-        // In format 28 the marked field is preceded by a separate SerializeReference frame.
+        // In formats 26 and 28 the marked field is preceded by a separate SerializeReference frame.
         private static bool HasRegistryFrame(ObjectReader reader, TypeTreeNode node) =>
-            reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees && (node.m_TypeFlags & 0x10) != 0;
+            reader.HasSharedTypeTrees && (node.m_TypeFlags & 0x10) != 0;
 
         private static long ReadRegistryFrameEnd(ObjectReader reader)
         {

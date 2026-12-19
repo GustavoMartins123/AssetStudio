@@ -171,8 +171,8 @@ public sealed class UnityNativeTerrainPrefabAndComponentsTests : IDisposable
         var tdYaml = File.ReadAllText(tdAssetPath);
         Assert.StartsWith("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!156 &15600000\nTerrainData:\n", tdYaml);
         Assert.Contains("  m_SplatDatabase:\n    serializedVersion: 2\n", tdYaml);
-        Assert.Contains("  m_DetailDatabase:\n    serializedVersion: 4\n", tdYaml);
-        Assert.Contains("    m_Patches:\n    - serializedVersion: 2\n      layerIndices: 0001\n      numberOfObjects: 03070105\n", tdYaml);
+        Assert.Contains("  m_DetailDatabase:\n    serializedVersion: 5\n", tdYaml);
+        Assert.Contains("    m_Patches:\n    - serializedVersion: 2\n      layerIndices: 0001\n      coverage: 03070105\n", tdYaml);
         Assert.Contains("    m_DetailPrototypes:\n    - serializedVersion: 2\n      prototype: {fileID: 0}\n", tdYaml);
         Assert.Contains("m_Resolution: 9", tdYaml);
         Assert.Contains("m_HeightmapResolution: 9", tdYaml);
@@ -180,7 +180,7 @@ public sealed class UnityNativeTerrainPrefabAndComponentsTests : IDisposable
         Assert.Contains("m_AlphamapResolution: 32", tdYaml);
         Assert.Contains("m_BaseMapResolution: 256", tdYaml);
         Assert.Contains("layerIndices: 0001", tdYaml);
-        Assert.Contains("numberOfObjects: 03070105", tdYaml);
+        Assert.Contains("coverage: 03070105", tdYaml);
         Assert.Contains("bendFactor: 0.35", tdYaml);
         Assert.Contains("position: {x: 0.25, y: 0.5, z: 0.75}", tdYaml);
         Assert.Contains("heightScale: 1.35", tdYaml);
@@ -723,7 +723,7 @@ public sealed class UnityNativeTerrainPrefabAndComponentsTests : IDisposable
         var buildSettingsPath = Path.Combine(outDir, "ProjectSettings", "EditorBuildSettings.asset");
         Assert.True(File.Exists(buildSettingsPath));
         var buildSettingsYaml = File.ReadAllText(buildSettingsPath);
-        Assert.Contains("--- !u!159 &1", buildSettingsYaml);
+        Assert.Contains("--- !u!1045 &1", buildSettingsYaml);
         Assert.Contains("EditorBuildSettings:", buildSettingsYaml);
         foreach (var entry in res.Manifest.AdditiveScenes)
         {

@@ -228,6 +228,7 @@ namespace AssetStudio.Tests
         [InlineData("6000.5/player-mono/sharedassets0.assets", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/StandaloneWindows64/sprites", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64)]
         [InlineData("6000.5/Android/sprites", null, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.Android)]
+        [InlineData("6000.7/fixture/StandaloneWindows64/lz4/fixture", null, "6000.7.1f1", SerializedFileFormatVersion.SharedTypeTreesFormat26, BuildTarget.StandaloneWindows64)]
         public void RealUnity6000_3And6000_5Fixtures_ReadVerification(
             string fixtureRelativePath,
             string? typeTreeArchiveRelativePath,
@@ -325,6 +326,7 @@ namespace AssetStudio.Tests
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.7/fixture/StandaloneWindows64/lz4/fixture")]
         public void RealUnityWindowsFixtures_StrippedTypeTreeBinaryReaders_ConsumeExactBytesWithoutFallback(string fixtureRelativePath)
         {
             using var manager = new AssetsManager();
@@ -432,6 +434,7 @@ namespace AssetStudio.Tests
         [InlineData("6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", null, false, false, false)]
         [InlineData("6000.5/fixture/StandaloneWindows64/extracted/fixture", "6000.5/fixture/StandaloneWindows64/extracted/typetrees.bin", false, true, true)]
         [InlineData("6000.5/fixture/Android/lz4/fixture", null, true, true, true)]
+        [InlineData("6000.7/fixture/StandaloneWindows64/lz4/fixture", null, false, true, true)]
         public void RealUnity6000_3And6000_5Fixtures_ExportContentVerification(
             string fixtureRelativePath,
             string? typeTreeArchiveRelativePath,
@@ -631,6 +634,7 @@ namespace AssetStudio.Tests
         [InlineData("6000.0/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.3/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture")]
+        [InlineData("6000.7/fixture/StandaloneWindows64/lz4/fixture")]
         public void RealUnityWindowsFixtures_CliExportAll_MatchesTruthAndStructuralValidators(string fixtureRelativePath)
         {
             var bundlePath = UnityFixtureCorpus.File(fixtureRelativePath);

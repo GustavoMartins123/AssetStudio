@@ -550,7 +550,7 @@ namespace AssetStudio
             var readed = reader.Position - reader.byteStart;
             if (readed != reader.byteSize)
             {
-                if (reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
+                if (reader.HasSharedTypeTrees)
                     throw new InvalidDataException($"TypeTree consumed {readed} of {reader.byteSize} bytes for PathID {reader.m_PathID}.");
                 Logger.Info($"Error while read type, read {readed} bytes but expected {reader.byteSize} bytes");
             }

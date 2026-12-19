@@ -98,6 +98,9 @@ namespace AssetStudio.Tests
             new("Unity", "6000.5/StandaloneWindows64/sprites", null, "6000.5.10f1", EngineVariant.Unity, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Supported, FixtureCategory.Sprites),
             new("Unity", "6000.5/Android/sprites", null, "6000.5.10f1", EngineVariant.Unity, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.Android, FeatureSupportStatus.Supported, FixtureCategory.Sprites),
 
+            // Unity 6000.7 (format 26 SharedTypeTrees)
+            new("Unity", "6000.7/fixture/StandaloneWindows64/lz4/fixture", null, "6000.7.1f1", EngineVariant.Unity, EngineGeneration.Unity6000_7, SerializedFileFormatVersion.SharedTypeTreesFormat26, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Supported, FixtureCategory.PrimaryBundle),
+
             // Unity 7000.0 (format 28 SharedTypeTrees)
             new("Unity", "7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture", null, "7000.0.0a22", EngineVariant.Unity, EngineGeneration.Unity7000Alpha, SerializedFileFormatVersion.SharedTypeTrees, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Partial, FixtureCategory.PrimaryBundle),
 
@@ -125,6 +128,7 @@ namespace AssetStudio.Tests
                 "6000.3/fixture/StandaloneWindows64/lz4/fixture",
                 "6000.5/fixture/StandaloneWindows64/lz4/fixture",
                 "6000.5/fixture/StandaloneWindows64/extracted/fixture",
+                "6000.7/fixture/StandaloneWindows64/lz4/fixture",
                 "7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture",
                 "2022.3.62t19/lz4/fixture",
                 "2022.3.62t19/raw-notypetree/fixture"

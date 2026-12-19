@@ -36,6 +36,7 @@ namespace AssetStudio.Tests
         [InlineData("6000.0.85f2", 22u, EngineVariant.Unity, EngineGeneration.Unity6000, AssetReadClassification.Supported, FeatureSupportStatus.Supported)]
         [InlineData("6000.3.18f1", 22u, EngineVariant.Unity, EngineGeneration.Unity6000, AssetReadClassification.Supported, FeatureSupportStatus.Supported)]
         [InlineData("6000.5.10f1", 23u, EngineVariant.Unity, EngineGeneration.Unity6000_5, AssetReadClassification.Supported, FeatureSupportStatus.Supported)]
+        [InlineData("6000.7.1f1", 26u, EngineVariant.Unity, EngineGeneration.Unity6000_7, AssetReadClassification.Supported, FeatureSupportStatus.Supported)]
         [InlineData("7000.0.0a22", 28u, EngineVariant.Unity, EngineGeneration.Unity7000Alpha, AssetReadClassification.Supported, FeatureSupportStatus.Partial)]
         [InlineData("2022.3.62t19", 22u, EngineVariant.Tuanjie, EngineGeneration.Tuanjie1x, AssetReadClassification.Supported, FeatureSupportStatus.Supported)]
         [InlineData("Tuanjie 1.11.2", 22u, EngineVariant.Tuanjie, EngineGeneration.Tuanjie1x, AssetReadClassification.Supported, FeatureSupportStatus.Supported)]
@@ -670,6 +671,7 @@ namespace AssetStudio.Tests
         [InlineData("6000.5/fixture/StandaloneWindows64/lz4/fixture", null, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, FeatureSupportStatus.Supported)]
         [InlineData("6000.5/fixture/StandaloneWindows64/extracted/fixture", "6000.5/fixture/StandaloneWindows64/extracted/typetrees.bin", EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, FeatureSupportStatus.Supported)]
         [InlineData("6000.5/fixture/StandaloneWindows64/raw-notypetree/fixture", null, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, FeatureSupportStatus.Supported)]
+        [InlineData("6000.7/fixture/StandaloneWindows64/lz4/fixture", null, EngineGeneration.Unity6000_7, SerializedFileFormatVersion.SharedTypeTreesFormat26, FeatureSupportStatus.Supported)]
         [InlineData("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture", null, EngineGeneration.Unity7000Alpha, SerializedFileFormatVersion.SharedTypeTrees, FeatureSupportStatus.Partial)]
         public void RealUnityNextFixtures_ExactBytesCapabilitiesAndAssetExtraction_MatchExpectedContract(
             string bundleRelativePath,
@@ -696,7 +698,7 @@ namespace AssetStudio.Tests
             Assert.Equal(expectedGeneration, report.Generation);
             Assert.Equal(expectedOverallStatus, report.OverallStatus);
 
-            if (expectedFormat == SerializedFileFormatVersion.SharedTypeTrees)
+            if (expectedFormat is SerializedFileFormatVersion.SharedTypeTrees or SerializedFileFormatVersion.SharedTypeTreesFormat26)
             {
                 Assert.True(sf.SharedTypeTreeDefinitionCount > 0);
             }

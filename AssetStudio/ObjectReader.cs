@@ -23,7 +23,7 @@ namespace AssetStudio
         public EngineVariant EngineVariant => assetsFile.EngineVariant;
         public bool IsTuanjie => assetsFile.IsTuanjie;
         public bool IsUnity7 => version is [>= 7000, ..];
-        public bool HasSharedTypeTrees => m_Version == SerializedFileFormatVersion.SharedTypeTrees;
+        public bool HasSharedTypeTrees => m_Version is SerializedFileFormatVersion.SharedTypeTreesFormat26 or SerializedFileFormatVersion.SharedTypeTrees;
         public long RemainingBytes => byteStart < 0 || Position < byteStart ? 0L : Math.Max(0L, (long)byteSize - (Position - byteStart));
 
         public bool TryGetTuanjieVersion(out TuanjieVersionInfo? info)

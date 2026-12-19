@@ -35,6 +35,13 @@ public sealed class UnityProjectTerrainExportEntry
     public float SizeX { get; init; }
     public float SizeY { get; init; }
     public float SizeZ { get; init; }
+    public int GroupingId { get; init; }
+    public bool AllowAutoConnect { get; init; }
+    public string? LeftNeighborTerrain { get; init; }
+    public string? TopNeighborTerrain { get; init; }
+    public string? RightNeighborTerrain { get; init; }
+    public string? BottomNeighborTerrain { get; init; }
+    public int PlaceholderTreePrototypeCount { get; init; }
 }
 
 public sealed partial class UnityProjectExporterService
@@ -62,11 +69,19 @@ public sealed partial class UnityProjectExporterService
         public required TerrainData TerrainData { get; init; }
         public required string SafeName { get; init; }
         public required string TerrainDataGuid { get; init; }
+        public string OwnerGameObjectName { get; set; } = string.Empty;
+        public Vector3 WorldPosition { get; set; }
+        public string? LeftNeighborName { get; set; }
+        public string? TopNeighborName { get; set; }
+        public string? RightNeighborName { get; set; }
+        public string? BottomNeighborName { get; set; }
         public string TerrainDataRelativeAssetPath { get; set; } = string.Empty;
         public ExportedMaterialAsset? MaterialTemplate { get; set; }
         public List<ExportedTerrainLayerAsset> Layers { get; } = new();
         public List<ExportedTextureAsset?> AlphamapTextures { get; } = new();
         public List<ExportedTextureAsset?> DetailPrototypeTextures { get; } = new();
+        public List<string?> SynthesizedTreePrototypeGuids { get; } = new();
+        public int PlaceholderTreePrototypeCount { get; set; }
         public string? HolesMaskTextureGuid { get; set; }
         public bool Exported { get; set; }
         public bool FellBackToMesh { get; set; }
@@ -295,6 +310,8 @@ public sealed partial class UnityProjectExporterService
             TerrainData = terrainData,
             SafeName = safeName,
             TerrainDataGuid = tdGuid,
+            OwnerGameObjectName = !string.IsNullOrWhiteSpace(ownerGoName) ? ownerGoName : safeName,
+            WorldPosition = ComputeTerrainWorldPosition(terrain),
             TerrainDataRelativeAssetPath = $"Assets/Terrains/{safeName}.asset"
         };
 
@@ -406,9 +423,43 @@ public sealed partial class UnityProjectExporterService
             for (int i = 0; i < detailDb.m_TreePrototypes.Count; i++)
             {
                 var treeProto = detailDb.m_TreePrototypes[i];
+                bool resolvedRealPrefab = false;
                 if (treeProto?.prefab != null && !treeProto.prefab.IsNull)
                 {
-                    RegisterTerrainPrototypePrefab(terrainData.assetsFile, treeProto.prefab, $"TreePrototype_{i}", terrainData, safeName, state);
+                    resolvedRealPrefab = RegisterTerrainPrototypePrefab(terrainData.assetsFile, treeProto.prefab, $"TreePrototype_{i}", terrainData, safeName, state);
+                }
+
+                if (resolvedRealPrefab)
+                {
+                    asset.SynthesizedTreePrototypeGuids.Add(null);
+                }
+                else
+                {
+                    var placeholderName = state.AllocateUniqueAssetName(
+                        state.UsedSynthesizedPrefabFileNames,
+                        $"{safeName}_TreePrototype_{i}",
+                        "TreePrototype",
+                        terrainData.m_PathID * 31 + i);
+                    var placeholderGuid = ComputeUnityAssetGuid("terrain-tree-placeholder", sfName, terrainData.m_PathID, $"{placeholderName}_{i}");
+                    asset.SynthesizedTreePrototypeGuids.Add(placeholderGuid);
+                    asset.PlaceholderTreePrototypeCount++;
+                    state.SynthesizedTreePrefabsToExport.Add((placeholderName, placeholderGuid));
+
+                    if (treeProto?.prefab == null || treeProto.prefab.IsNull)
+                    {
+                        state.RecordDiagnostic(new ExportDiagnostic
+                        {
+                            Severity = ExportDiagnosticSeverity.Info,
+                            Outcome = ExportItemOutcome.Exported,
+                            Code = "TerrainTreePrototypePlaceholder",
+                            AssetName = tdNameForDiag(terrainData, safeName),
+                            AssetType = "TerrainData",
+                            SourceFile = sfName,
+                            PathId = terrainData.m_PathID,
+                            FieldOrResource = $"m_DetailDatabase.m_TreePrototypes[{i}]",
+                            Message = $"TerrainData '{safeName}' tree prototype {i} had no serialized prefab reference; synthesized valid placeholder prefab 'Assets/Prefabs/{placeholderName}.prefab' so Unity preserves tree instances."
+                        });
+                    }
                 }
             }
         }
@@ -451,6 +502,36 @@ public sealed partial class UnityProjectExporterService
         {
             return;
         }
+
+        if (state.SynthesizedTreePrefabsToExport.Count > 0)
+        {
+            var prefabsDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(assetsDir, "Prefabs"));
+            var prefabsMeta = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(assetsDir, "Prefabs.meta"));
+            if (!File.Exists(prefabsMeta))
+            {
+                WriteFolderMeta(state.RootDirWithSep, prefabsMeta, "Prefabs");
+            }
+
+            var writtenPlaceholders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int p = 0; p < state.SynthesizedTreePrefabsToExport.Count; p++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var (prefabName, prefabGuid) = state.SynthesizedTreePrefabsToExport[p];
+                if (!writtenPlaceholders.Add(prefabGuid))
+                {
+                    continue;
+                }
+
+                var prefabPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(prefabsDir, prefabName + ".prefab"));
+                if (!File.Exists(prefabPath))
+                {
+                    WritePlaceholderTreePrefabFile(prefabPath, prefabName);
+                    WritePrefabMetaFile(EnsureConfinedPath(state.RootDirWithSep, prefabPath + ".meta"), prefabGuid);
+                }
+            }
+        }
+
+        ComputeNativeTerrainNeighbors(state);
 
         var terrainsDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(assetsDir, "Terrains"));
         WriteFolderMeta(state.RootDirWithSep, Path.Combine(assetsDir, "Terrains.meta"), "Terrains");
@@ -521,6 +602,8 @@ public sealed partial class UnityProjectExporterService
                     $"Failed to write native TerrainData '{asset.SafeName}': {ex.Message}");
             }
         }
+
+        TryWriteTerrainNeighborLinkerScript(state, assetsDir);
     }
 
     private static bool TryWriteTerrainHolesMaskPng(string pngPath, byte[] holes, int side)
@@ -719,7 +802,7 @@ public sealed partial class UnityProjectExporterService
 
         // 2) m_DetailDatabase (patches, detail prototypes, tree instances streamed O(1) memory, tree prototypes)
         sw.WriteLine("  m_DetailDatabase:");
-        sw.WriteLine("    serializedVersion: 4");
+        sw.WriteLine("    serializedVersion: 5");
         if (detailDb.m_Patches == null || detailDb.m_Patches.Count == 0)
         {
             sw.WriteLine("    m_Patches: []");
@@ -734,7 +817,7 @@ public sealed partial class UnityProjectExporterService
                 sw.WriteLine("    - serializedVersion: 2");
                 sw.Write("      layerIndices:");
                 WriteRawBytesHexStreaming(sw, patch.layerIndices);
-                sw.Write("      numberOfObjects:");
+                sw.Write("      coverage:");
                 WriteRawBytesHexStreaming(sw, patch.numberOfObjects);
             }
         }
@@ -759,9 +842,10 @@ public sealed partial class UnityProjectExporterService
                 sw.Write("      maxWidth: "); WriteFloat(sw, dp.maxWidth, 2f); sw.WriteLine();
                 sw.Write("      minHeight: "); WriteFloat(sw, dp.minHeight, 1f); sw.WriteLine();
                 sw.Write("      maxHeight: "); WriteFloat(sw, dp.maxHeight, 2f); sw.WriteLine();
-                sw.Write("      noiseSeed: "); WriteFloat(sw, dp.noiseSeed); sw.WriteLine();
+                sw.Write("      noiseSeed: "); WriteInvariant(sw, (int)MathF.Round(float.IsFinite(dp.noiseSeed) ? dp.noiseSeed : 0f)); sw.WriteLine();
                 sw.Write("      noiseSpread: "); WriteFloat(sw, dp.noiseSpread, 0.1f); sw.WriteLine();
-                sw.Write("      holeEdgePadding: "); WriteFloat(sw, dp.holeEdgePadding); sw.WriteLine();
+                sw.Write("      holeTestRadius: "); WriteFloat(sw, dp.holeEdgePadding); sw.WriteLine();
+                sw.Write("      density: "); WriteFloat(sw, dp.density, 1f); sw.WriteLine();
                 sw.Write("      healthyColor: {r: "); WriteFloat(sw, dp.healthyColor.R);
                 sw.Write(", g: "); WriteFloat(sw, dp.healthyColor.G);
                 sw.Write(", b: "); WriteFloat(sw, dp.healthyColor.B);
@@ -777,7 +861,7 @@ public sealed partial class UnityProjectExporterService
                 sw.Write("      useDensityScaling: "); WriteInvariant(sw, dp.useDensityScaling); sw.WriteLine();
                 sw.Write("      alignToGround: "); WriteFloat(sw, dp.alignToGround); sw.WriteLine();
                 sw.Write("      positionJitter: "); WriteFloat(sw, dp.positionJitter); sw.WriteLine();
-                sw.Write("      density: "); WriteFloat(sw, dp.density, 1f); sw.WriteLine();
+                sw.Write("      targetCoverage: "); WriteFloat(sw, dp.density > 0f ? dp.density : 1f, 1f); sw.WriteLine();
             }
         }
 
@@ -838,8 +922,9 @@ public sealed partial class UnityProjectExporterService
             for (int t = 0; t < detailDb.m_TreePrototypes.Count; t++)
             {
                 var tp = detailDb.m_TreePrototypes[t];
+                string? fallbackGuid = t < asset.SynthesizedTreePrototypeGuids.Count ? asset.SynthesizedTreePrototypeGuids[t] : null;
                 sw.Write("    - prefab: ");
-                WriteTreePrototypePrefabRef(sw, td.assetsFile, tp.prefab, state);
+                WriteTreePrototypePrefabRef(sw, td.assetsFile, tp.prefab, state, fallbackGuid);
                 sw.WriteLine();
                 sw.Write("      bendFactor: "); WriteFloat(sw, tp.bendFactor); sw.WriteLine();
                 sw.Write("      navMeshLod: "); WriteInvariant(sw, tp.navMeshLod); sw.WriteLine();
@@ -852,7 +937,9 @@ public sealed partial class UnityProjectExporterService
         int width = hm.EffectiveWidth;
         int height = hm.EffectiveHeight;
         int resolution = hm.m_Resolution > 0 ? hm.m_Resolution : Math.Max(width, height);
-        int levels = hm.m_Levels > 0 ? hm.m_Levels : ComputeHeightmapLevels(resolution);
+        int levels = (hm.m_Levels >= 0 && hm.m_Levels <= 12 && (16 << hm.m_Levels) + 1 == resolution)
+            ? hm.m_Levels
+            : ComputeHeightmapLevels(resolution);
 
         sw.WriteLine("  m_Heightmap:");
         sw.WriteLine("    serializedVersion: 5");
@@ -862,7 +949,7 @@ public sealed partial class UnityProjectExporterService
         sw.Write("    m_Holes:");
         WriteRawBytesHexStreaming(sw, hm.m_Holes, cancellationToken);
         sw.Write("    m_HolesLOD:");
-        WriteTerrainHolesLodHexStreaming(sw, hm.m_Holes, Math.Max(0, width - 1), cancellationToken);
+        WriteTerrainHolesLodHexStreaming(sw, hm.m_Holes, Math.Max(0, width - 1), levels, cancellationToken);
         sw.Write("    m_EnableHolesTextureCompression: ");
         sw.WriteLine(hm.m_EnableHolesTextureCompression ? "1" : "0");
         sw.WriteLine("    m_PrecomputedError: []");
@@ -960,7 +1047,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
     }
 
-    private static void RegisterTerrainPrototypePrefab(
+    private static bool RegisterTerrainPrototypePrefab(
         SerializedFile? ownerFile,
         PPtr<GameObject> prefabPtr,
         string fieldLabel,
@@ -970,14 +1057,14 @@ public sealed partial class UnityProjectExporterService
     {
         if (TryLookupLocalFileId(ownerFile, prefabPtr.m_FileID, prefabPtr.m_PathID, state, out _))
         {
-            return;
+            return true;
         }
 
         var sfName = ResolvePPtrFileName(ownerFile, prefabPtr.m_FileID);
         var key = (sfName, prefabPtr.m_PathID);
         if (state.PrefabAssetGuidsByKey.ContainsKey(key))
         {
-            return;
+            return true;
         }
 
         GameObject? resolvedGo = null;
@@ -1004,9 +1091,9 @@ public sealed partial class UnityProjectExporterService
             }
             if (!alreadyQueued)
             {
-                state.NestedBasePrefabsToExport.Add((resolvedGo, guid, prefabSafeName));
+                state.NestedBasePrefabsToExport.Add((resolvedGo, guid, prefabSafeName, null));
             }
-            return;
+            return true;
         }
 
         state.RecordAssetPartial(
@@ -1016,17 +1103,20 @@ public sealed partial class UnityProjectExporterService
             terrainData.m_PathID,
             "TerrainPrototypePrefabUnresolved",
             fieldLabel,
-            $"TerrainData '{safeTerrainName}' references stripped or missing prefab on '{fieldLabel}' (fileID={prefabPtr.m_FileID}, pathID={prefabPtr.m_PathID}); emitted {{fileID: 0}}.");
+            $"TerrainData '{safeTerrainName}' references stripped or missing prefab on '{fieldLabel}' (fileID={prefabPtr.m_FileID}, pathID={prefabPtr.m_PathID}).");
+        return false;
     }
 
     private static void WriteTerrainHolesLodHexStreaming(
         StreamWriter sw,
         byte[]? holes,
         int holesSide,
+        int levels,
         CancellationToken cancellationToken)
     {
-        // Stream Unity m_HolesLOD downsampled mip chain (holesSide/2 down to 1x1) using pooled ping-pong rows.
-        if (holes == null || holes.Length == 0 || holesSide < 2 || (long)holesSide * holesSide > holes.Length)
+        // Stream Unity Heightmap v5 patch-quadtree m_HolesLOD:
+        // finest level has (1 << levels)^2 patches (each covering 16x16 cells), downsampled to 1x1 root -> (4^(levels+1) - 1) / 3 bytes.
+        if (holes == null || holes.Length == 0 || holesSide < 1 || (long)holesSide * holesSide > holes.Length)
         {
             sw.WriteLine(" ");
             return;
@@ -1034,7 +1124,8 @@ public sealed partial class UnityProjectExporterService
 
         sw.Write(' ');
         var pool = System.Buffers.ArrayPool<byte>.Shared;
-        int firstLodSide = holesSide / 2;
+        int firstLodSide = 1 << Math.Clamp(levels, 0, 10);
+        int patchCells = Math.Max(1, holesSide / firstLodSide);
         int curLen = checked(firstLodSide * firstLodSide);
         byte[] curBuf = pool.Rent(curLen);
         byte[]? nextBuf = null;
@@ -1043,19 +1134,31 @@ public sealed partial class UnityProjectExporterService
 
         try
         {
-            // First LOD mip directly from source m_Holes
-            for (int y = 0; y < firstLodSide; y++)
+            // Finest patch level directly from source m_Holes (0 if entire patch is hole, 1 if any cell is solid).
+            for (int py = 0; py < firstLodSide; py++)
             {
-                if ((y & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
-                int r0 = (y * 2) * holesSide;
-                int r1 = r0 + holesSide;
-                int dstRow = y * firstLodSide;
-                for (int x = 0; x < firstLodSide; x++)
+                if ((py & 31) == 0) cancellationToken.ThrowIfCancellationRequested();
+                int yStart = py * patchCells;
+                int yEnd = Math.Min(holesSide, yStart + patchCells);
+                int dstRow = py * firstLodSide;
+                for (int px = 0; px < firstLodSide; px++)
                 {
-                    int sx = x * 2;
-                    curBuf[dstRow + x] = (holes[r0 + sx] | holes[r0 + sx + 1] | holes[r1 + sx] | holes[r1 + sx + 1]) != 0
-                        ? (byte)1
-                        : (byte)0;
+                    int xStart = px * patchCells;
+                    int xEnd = Math.Min(holesSide, xStart + patchCells);
+                    byte anySolid = 0;
+                    for (int y = yStart; y < yEnd && anySolid == 0; y++)
+                    {
+                        int rowOffset = y * holesSide;
+                        for (int x = xStart; x < xEnd; x++)
+                        {
+                            if (holes[rowOffset + x] != 0)
+                            {
+                                anySolid = 1;
+                                break;
+                            }
+                        }
+                    }
+                    curBuf[dstRow + px] = anySolid;
                 }
             }
 
@@ -1118,27 +1221,38 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
     }
 
-    private static void WriteTreePrototypePrefabRef(StreamWriter sw, SerializedFile? ownerFile, PPtr<GameObject>? prefabPtr, ExportState state)
+    private static void WriteTreePrototypePrefabRef(
+        StreamWriter sw,
+        SerializedFile? ownerFile,
+        PPtr<GameObject>? prefabPtr,
+        ExportState state,
+        string? fallbackPlaceholderGuid = null)
     {
-        if (prefabPtr == null || prefabPtr.IsNull)
+        if (prefabPtr != null && !prefabPtr.IsNull)
         {
-            sw.Write("{fileID: 0}");
-            return;
+            if (TryLookupLocalFileId(ownerFile, prefabPtr.m_FileID, prefabPtr.m_PathID, state, out long localId))
+            {
+                sw.Write("{fileID: ");
+                WriteInvariant(sw, localId);
+                sw.Write('}');
+                return;
+            }
+
+            var sfName = ResolvePPtrFileName(ownerFile, prefabPtr.m_FileID);
+            if (state.PrefabAssetGuidsByKey.TryGetValue((sfName, prefabPtr.m_PathID), out var prefabGuid))
+            {
+                // TreePrototype.prefab and DetailPrototype.prototype are PPtr<GameObject>, targeting the prefab root GameObject (fileID 1000).
+                sw.Write("{fileID: 1000, guid: ");
+                sw.Write(prefabGuid);
+                sw.Write(", type: 3}");
+                return;
+            }
         }
 
-        if (TryLookupLocalFileId(ownerFile, prefabPtr.m_FileID, prefabPtr.m_PathID, state, out long localId))
+        if (!string.IsNullOrEmpty(fallbackPlaceholderGuid))
         {
-            sw.Write("{fileID: ");
-            WriteInvariant(sw, localId);
-            sw.Write('}');
-            return;
-        }
-
-        var sfName = ResolvePPtrFileName(ownerFile, prefabPtr.m_FileID);
-        if (state.PrefabAssetGuidsByKey.TryGetValue((sfName, prefabPtr.m_PathID), out var prefabGuid))
-        {
-            sw.Write("{fileID: 100100000, guid: ");
-            sw.Write(prefabGuid);
+            sw.Write("{fileID: 1000, guid: ");
+            sw.Write(fallbackPlaceholderGuid);
             sw.Write(", type: 3}");
             return;
         }
@@ -1146,11 +1260,309 @@ public sealed partial class UnityProjectExporterService
         sw.Write("{fileID: 0}");
     }
 
+    private static Vector3 ComputeTerrainWorldPosition(Terrain terrain)
+    {
+        if (terrain.m_GameObject == null || !terrain.m_GameObject.TryGet(out var go) || go == null)
+        {
+            return Vector3.Zero;
+        }
+
+        var tr = go.m_Transform;
+        if (tr == null)
+        {
+            return Vector3.Zero;
+        }
+
+        var total = tr.m_LocalPosition;
+        var visited = new HashSet<Transform>(ReferenceEqualityComparer.Instance) { tr };
+        var current = tr;
+        int depth = 0;
+        while (depth++ < 64 && current.m_Father != null && !current.m_Father.IsNull
+            && current.m_Father.TryGet(out var parent) && parent != null && visited.Add(parent))
+        {
+            total = new Vector3(
+                total.X + parent.m_LocalPosition.X,
+                total.Y + parent.m_LocalPosition.Y,
+                total.Z + parent.m_LocalPosition.Z);
+            current = parent;
+        }
+
+        return total;
+    }
+
+    private static void ComputeNativeTerrainNeighbors(ExportState state)
+    {
+        var terrains = state.NativeTerrainAssets;
+        if (terrains.Count < 2)
+        {
+            return;
+        }
+
+        for (int i = 0; i < terrains.Count; i++)
+        {
+            var a = terrains[i];
+            if (!a.TerrainData.HasValidHeightmap) continue;
+            var aSize = a.TerrainData.m_Heightmap.TerrainSize;
+            float tolX = MathF.Max(0.5f, aSize.X * 0.02f);
+            float tolZ = MathF.Max(0.5f, aSize.Z * 0.02f);
+
+            for (int j = 0; j < terrains.Count; j++)
+            {
+                if (i == j) continue;
+                var b = terrains[j];
+                if (!b.TerrainData.HasValidHeightmap) continue;
+
+                bool compatibleGroup = a.Terrain.m_GroupingID == b.Terrain.m_GroupingID
+                    || (a.Terrain.m_AllowAutoConnect && b.Terrain.m_AllowAutoConnect);
+                if (!compatibleGroup) continue;
+
+                var bSize = b.TerrainData.m_Heightmap.TerrainSize;
+                float dx = b.WorldPosition.X - a.WorldPosition.X;
+                float dz = b.WorldPosition.Z - a.WorldPosition.Z;
+
+                if (a.RightNeighborName == null && MathF.Abs(dx - aSize.X) <= tolX && MathF.Abs(dz) <= tolZ)
+                {
+                    a.RightNeighborName = b.OwnerGameObjectName;
+                }
+                else if (a.LeftNeighborName == null && MathF.Abs(dx + bSize.X) <= MathF.Max(tolX, bSize.X * 0.02f) && MathF.Abs(dz) <= tolZ)
+                {
+                    a.LeftNeighborName = b.OwnerGameObjectName;
+                }
+                else if (a.TopNeighborName == null && MathF.Abs(dz - aSize.Z) <= tolZ && MathF.Abs(dx) <= tolX)
+                {
+                    a.TopNeighborName = b.OwnerGameObjectName;
+                }
+                else if (a.BottomNeighborName == null && MathF.Abs(dz + bSize.Z) <= MathF.Max(tolZ, bSize.Z * 0.02f) && MathF.Abs(dx) <= tolX)
+                {
+                    a.BottomNeighborName = b.OwnerGameObjectName;
+                }
+            }
+        }
+    }
+
+    private static void WritePlaceholderTreePrefabFile(string prefabPath, string prefabName)
+    {
+        using var fs = new FileStream(prefabPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
+        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
+
+        sw.WriteLine("%YAML 1.1");
+        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
+        sw.WriteLine("--- !u!1 &1000");
+        sw.WriteLine("GameObject:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  serializedVersion: 6");
+        sw.WriteLine("  m_Component:");
+        sw.WriteLine("  - component: {fileID: 1001}");
+        sw.WriteLine("  - component: {fileID: 1002}");
+        sw.WriteLine("  - component: {fileID: 1003}");
+        sw.WriteLine("  m_Layer: 0");
+        sw.Write("  m_Name: ");
+        WriteYamlScalarString(sw, prefabName);
+        sw.WriteLine();
+        sw.WriteLine("  m_TagString: Untagged");
+        sw.WriteLine("  m_Icon: {fileID: 0}");
+        sw.WriteLine("  m_NavMeshLayer: 0");
+        sw.WriteLine("  m_StaticEditorFlags: 0");
+        sw.WriteLine("  m_IsActive: 1");
+        sw.WriteLine("--- !u!4 &1001");
+        sw.WriteLine("Transform:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 1000}");
+        sw.WriteLine("  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}");
+        sw.WriteLine("  m_LocalPosition: {x: 0, y: 0, z: 0}");
+        sw.WriteLine("  m_LocalScale: {x: 1, y: 1, z: 1}");
+        sw.WriteLine("  m_Children: []");
+        sw.WriteLine("  m_Father: {fileID: 0}");
+        sw.WriteLine("  m_RootOrder: 0");
+        sw.WriteLine("--- !u!33 &1002");
+        sw.WriteLine("MeshFilter:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 1000}");
+        sw.WriteLine("  m_Mesh: {fileID: 10202, guid: 0000000000000000e000000000000000, type: 0}");
+        sw.WriteLine("--- !u!23 &1003");
+        sw.WriteLine("MeshRenderer:");
+        sw.WriteLine("  m_ObjectHideFlags: 0");
+        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
+        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
+        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        sw.WriteLine("  m_GameObject: {fileID: 1000}");
+        sw.WriteLine("  m_Enabled: 1");
+        sw.WriteLine("  m_CastShadows: 1");
+        sw.WriteLine("  m_ReceiveShadows: 1");
+        sw.WriteLine("  m_DynamicOccludee: 1");
+        sw.WriteLine("  m_MotionVectors: 1");
+        sw.WriteLine("  m_LightProbeUsage: 1");
+        sw.WriteLine("  m_ReflectionProbeUsage: 1");
+        sw.WriteLine("  m_RenderingLayerMask: 1");
+        sw.WriteLine("  m_RendererPriority: 0");
+        sw.WriteLine("  m_Materials:");
+        sw.WriteLine("  - {fileID: 10303, guid: 0000000000000000f000000000000000, type: 0}");
+        sw.WriteLine("  m_SortingLayerID: 0");
+        sw.WriteLine("  m_SortingLayer: 0");
+        sw.WriteLine("  m_SortingOrder: 0");
+    }
+
+    private static void TryWriteTerrainNeighborLinkerScript(ExportState state, string assetsDir)
+    {
+        var linked = new List<ExportedNativeTerrainAsset>();
+        for (int i = 0; i < state.NativeTerrainAssets.Count; i++)
+        {
+            var t = state.NativeTerrainAssets[i];
+            if (t.Exported && (t.LeftNeighborName != null || t.TopNeighborName != null || t.RightNeighborName != null || t.BottomNeighborName != null))
+            {
+                linked.Add(t);
+            }
+        }
+
+        if (linked.Count == 0)
+        {
+            return;
+        }
+
+        var editorDir = EnsureConfinedDirectory(state.RootDirWithSep, Path.Combine(assetsDir, "Editor"));
+        var editorMeta = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(assetsDir, "Editor.meta"));
+        if (!File.Exists(editorMeta))
+        {
+            WriteFolderMeta(state.RootDirWithSep, editorMeta, "Editor");
+        }
+
+        var scriptPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(editorDir, "TerrainNeighborLinker.cs"));
+        var scriptMeta = EnsureConfinedPath(state.RootDirWithSep, scriptPath + ".meta");
+        var scriptGuid = ComputeUnityAssetGuid("editor-script", "TerrainNeighborLinker", 1, "TerrainNeighborLinker");
+
+        using (var fs = new FileStream(scriptPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize))
+        using (var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" })
+        {
+            sw.WriteLine("using System.Collections.Generic;");
+            sw.WriteLine("using UnityEditor;");
+            sw.WriteLine("using UnityEngine;");
+            sw.WriteLine();
+            sw.WriteLine("public static class TerrainNeighborLinker");
+            sw.WriteLine("{");
+            sw.WriteLine("    private readonly struct NeighborSpec");
+            sw.WriteLine("    {");
+            sw.WriteLine("        public readonly string Tile;");
+            sw.WriteLine("        public readonly string Left;");
+            sw.WriteLine("        public readonly string Top;");
+            sw.WriteLine("        public readonly string Right;");
+            sw.WriteLine("        public readonly string Bottom;");
+            sw.WriteLine("        public NeighborSpec(string tile, string left, string top, string right, string bottom)");
+            sw.WriteLine("        {");
+            sw.WriteLine("            Tile = tile;");
+            sw.WriteLine("            Left = left;");
+            sw.WriteLine("            Top = top;");
+            sw.WriteLine("            Right = right;");
+            sw.WriteLine("            Bottom = bottom;");
+            sw.WriteLine("        }");
+            sw.WriteLine("    }");
+            sw.WriteLine();
+            sw.WriteLine("    [MenuItem(\"AssetStudio/Link Terrain Neighbors\")]");
+            sw.WriteLine("    private static void LinkAllTerrainNeighborsMenu()");
+            sw.WriteLine("    {");
+            sw.WriteLine("        LinkAllTerrainNeighbors();");
+            sw.WriteLine("    }");
+            sw.WriteLine();
+            sw.WriteLine("    public static int LinkAllTerrainNeighbors()");
+            sw.WriteLine("    {");
+            sw.WriteLine("        var specs = new NeighborSpec[]");
+            sw.WriteLine("        {");
+            for (int i = 0; i < linked.Count; i++)
+            {
+                var t = linked[i];
+                sw.Write("            new NeighborSpec(");
+                WriteCSharpStringLiteral(sw, t.OwnerGameObjectName);
+                sw.Write(", ");
+                WriteCSharpStringLiteral(sw, t.LeftNeighborName ?? string.Empty);
+                sw.Write(", ");
+                WriteCSharpStringLiteral(sw, t.TopNeighborName ?? string.Empty);
+                sw.Write(", ");
+                WriteCSharpStringLiteral(sw, t.RightNeighborName ?? string.Empty);
+                sw.Write(", ");
+                WriteCSharpStringLiteral(sw, t.BottomNeighborName ?? string.Empty);
+                sw.WriteLine(i + 1 < linked.Count ? ")," : ")");
+            }
+            sw.WriteLine("        };");
+            sw.WriteLine();
+            sw.WriteLine("        var terrains = Terrain.activeTerrains;");
+            sw.WriteLine("        var byName = new Dictionary<string, Terrain>(terrains.Length);");
+            sw.WriteLine("        for (int i = 0; i < terrains.Length; i++)");
+            sw.WriteLine("        {");
+            sw.WriteLine("            if (terrains[i] != null && !byName.ContainsKey(terrains[i].gameObject.name))");
+            sw.WriteLine("                byName[terrains[i].gameObject.name] = terrains[i];");
+            sw.WriteLine("        }");
+            sw.WriteLine();
+            sw.WriteLine("        int linkedCount = 0;");
+            sw.WriteLine("        for (int i = 0; i < specs.Length; i++)");
+            sw.WriteLine("        {");
+            sw.WriteLine("            var s = specs[i];");
+            sw.WriteLine("            if (!byName.TryGetValue(s.Tile, out var tile) || tile == null) continue;");
+            sw.WriteLine("            byName.TryGetValue(s.Left, out var left);");
+            sw.WriteLine("            byName.TryGetValue(s.Top, out var top);");
+            sw.WriteLine("            byName.TryGetValue(s.Right, out var right);");
+            sw.WriteLine("            byName.TryGetValue(s.Bottom, out var bottom);");
+            sw.WriteLine("            tile.SetNeighbors(left, top, right, bottom);");
+            sw.WriteLine("            linkedCount++;");
+            sw.WriteLine("        }");
+            sw.WriteLine("        return linkedCount;");
+            sw.WriteLine("    }");
+            sw.WriteLine("}");
+        }
+
+        using (var fs = new FileStream(scriptMeta, FileMode.Create, FileAccess.Write, FileShare.None, 4096))
+        using (var sw = new StreamWriter(fs, Utf8NoBom, 4096) { NewLine = "\n" })
+        {
+            sw.WriteLine("fileFormatVersion: 2");
+            sw.Write("guid: ");
+            sw.WriteLine(scriptGuid);
+            sw.WriteLine("MonoImporter:");
+            sw.WriteLine("  externalObjects: {}");
+            sw.WriteLine("  serializedVersion: 2");
+            sw.WriteLine("  defaultReferences: []");
+            sw.WriteLine("  executionOrder: 0");
+            sw.WriteLine("  icon: {instanceID: 0}");
+            sw.WriteLine("  userData: ");
+            sw.WriteLine("  assetBundleName: ");
+            sw.WriteLine("  assetBundleVariant: ");
+        }
+    }
+
+    private static void WriteCSharpStringLiteral(StreamWriter sw, string value)
+    {
+        sw.Write('"');
+        for (int i = 0; i < value.Length; i++)
+        {
+            char c = value[i];
+            switch (c)
+            {
+                case '\\': sw.Write("\\\\"); break;
+                case '"': sw.Write("\\\""); break;
+                case '\r': sw.Write("\\r"); break;
+                case '\n': sw.Write("\\n"); break;
+                case '\t': sw.Write("\\t"); break;
+                default: sw.Write(c); break;
+            }
+        }
+        sw.Write('"');
+    }
+
     private static int ComputeHeightmapLevels(int resolution)
     {
-        int n = Math.Max(1, resolution - 1);
-        int levels = 1;
-        while ((n >>= 1) > 0) levels++;
+        // Unity Heightmap v5 stores quadtree patch levels where (16 << m_Levels) + 1 == resolution (e.g. 33 -> 1, 65 -> 2, 513 -> 5).
+        int patches = Math.Max(1, (resolution - 1) / 16);
+        int levels = 0;
+        while ((1 << levels) < patches && levels < 12)
+        {
+            levels++;
+        }
         return levels;
     }
 
@@ -1258,6 +1670,18 @@ public sealed partial class UnityProjectExporterService
         sw.Write("  m_LightmapIndexDynamic: "); WriteInvariant(sw, terrain.m_LightmapIndexDynamic); sw.WriteLine();
         WriteVector4Line(sw, "  m_LightmapTilingOffset: ", terrain.m_LightmapTilingOffset);
         WriteVector4Line(sw, "  m_LightmapTilingOffsetDynamic: ", terrain.m_LightmapTilingOffsetDynamic);
+        sw.WriteLine("  m_ExplicitProbeSetHash:");
+        sw.WriteLine("    serializedVersion: 2");
+        sw.WriteLine("    Hash: 00000000000000000000000000000000");
+        sw.WriteLine("  m_BakeLightProbesForTrees: 1");
+        sw.WriteLine("  m_PreserveTreePrototypeLayers: 0");
+        sw.WriteLine("  m_DeringLightProbesForTrees: 1");
+        sw.WriteLine("  m_ReceiveGI: 1");
+        sw.WriteLine("  m_ScaleInLightmap: 0.0256");
+        sw.WriteLine("  m_LightmapParameters: {fileID: 0}");
+        sw.Write("  m_GroupingID: "); WriteInvariant(sw, terrain.m_GroupingID); sw.WriteLine();
+        sw.Write("  m_RenderingLayerMask: "); WriteInvariant(sw, terrain.m_RenderingLayerMask == 0 ? 1u : terrain.m_RenderingLayerMask); sw.WriteLine();
+        sw.Write("  m_AllowAutoConnect: "); sw.WriteLine(terrain.m_AllowAutoConnect ? "1" : "0");
     }
 
     private static void WriteTerrainColliderYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)

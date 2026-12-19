@@ -56,6 +56,87 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine("%YAML 1.1");
         sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
 
+        // Authentic Unity Prefab Variant .prefab files emit the ClassID 1001 PrefabInstance root plus only added objects/components.
+        if (state.PrefabRootObject != null && state.Options.PrefabVariantSource != null && state.PrefabInstances.Count > 0)
+        {
+            WritePrefabInstancesYaml(sw, state, cancellationToken);
+
+            var addedGoIds = new HashSet<long>();
+            var addedCompIds = new HashSet<long>();
+            for (int p = 0; p < state.PrefabInstances.Count; p++)
+            {
+                var pi = state.PrefabInstances[p];
+                for (int a = 0; a < pi.AddedGameObjectFileIds.Count; a++)
+                {
+                    addedGoIds.Add(pi.AddedGameObjectFileIds[a]);
+                }
+                for (int a = 0; a < pi.AddedComponents.Count; a++)
+                {
+                    addedCompIds.Add(pi.AddedComponents[a].AddedObjectFileId);
+                }
+            }
+
+            if (addedGoIds.Count > 0 || addedCompIds.Count > 0)
+            {
+                // Include descendants of added GameObjects as well.
+                var expandedAddedGoIds = new HashSet<long>(addedGoIds);
+                if (addedGoIds.Count > 0)
+                {
+                    var nodeByTrId = new Dictionary<long, SceneNodeRecord>(state.SceneNodes.Count);
+                    var stack = new Stack<SceneNodeRecord>();
+                    for (int i = 0; i < state.SceneNodes.Count; i++)
+                    {
+                        var n = state.SceneNodes[i];
+                        if (n.TransformFileId > 0) nodeByTrId[n.TransformFileId] = n;
+                        if (addedGoIds.Contains(n.GameObjectFileId)) stack.Push(n);
+                    }
+                    while (stack.Count > 0)
+                    {
+                        var cur = stack.Pop();
+                        var tr = cur.Transform;
+                        if (tr?.m_Children == null) continue;
+                        for (int c = 0; c < tr.m_Children.Length; c++)
+                        {
+                            var cp = tr.m_Children[c];
+                            if (cp != null && !cp.IsNull
+                                && TryLookupLocalFileId(tr.assetsFile, cp.m_FileID, cp.m_PathID, state, out long childTrId)
+                                && nodeByTrId.TryGetValue(childTrId, out var childNode)
+                                && expandedAddedGoIds.Add(childNode.GameObjectFileId))
+                            {
+                                stack.Push(childNode);
+                            }
+                        }
+                    }
+                }
+
+                for (int i = 0; i < state.SceneNodes.Count; i++)
+                {
+                    if ((i & 63) == 0) cancellationToken.ThrowIfCancellationRequested();
+                    var node = state.SceneNodes[i];
+                    if (expandedAddedGoIds.Contains(node.GameObjectFileId))
+                    {
+                        WriteGameObjectYaml(sw, node);
+                        for (int c = 0; c < node.Components.Count; c++)
+                        {
+                            WriteComponentYaml(sw, node, node.Components[c], state);
+                        }
+                    }
+                    else if (addedCompIds.Count > 0)
+                    {
+                        for (int c = 0; c < node.Components.Count; c++)
+                        {
+                            if (addedCompIds.Contains(node.Components[c].FileId))
+                            {
+                                WriteComponentYaml(sw, node, node.Components[c], state);
+                            }
+                        }
+                    }
+                }
+            }
+
+            return;
+        }
+
         for (int i = 0; i < state.SceneNodes.Count; i++)
         {
             if ((i & 63) == 0)
@@ -297,6 +378,15 @@ public sealed partial class UnityProjectExporterService
             case ExportedComponentKind.VisualEffect:
                 WriteVisualEffectYaml(sw, comp, state);
                 break;
+            case ExportedComponentKind.PlayableDirector:
+                WritePlayableDirectorYaml(sw, comp, state);
+                break;
+            case ExportedComponentKind.Animator:
+                WriteAnimatorComponentYaml(sw, comp);
+                break;
+            case ExportedComponentKind.AudioSource:
+                WriteAudioSourceComponentYaml(sw, comp, state);
+                break;
         }
     }
 
@@ -445,9 +535,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine("MeshFilter:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        WritePrefabHeaderFields(sw, comp.OwnerNode, comp.SourceObject);
         sw.Write("  m_GameObject: {fileID: ");
         WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
@@ -471,7 +559,7 @@ public sealed partial class UnityProjectExporterService
         WriteInvariant(sw, comp.FileId);
         sw.WriteLine();
         sw.WriteLine("MeshRenderer:");
-        WriteCommonRendererProperties(sw, comp.OwnerGameObjectFileId, mr, comp.ResolvedMaterials);
+        WriteCommonRendererProperties(sw, comp, mr, comp.ResolvedMaterials);
     }
 
     private static void WriteSkinnedMeshRendererYaml(StreamWriter sw, ExportedComponentRecord comp, ExportState state)
@@ -481,7 +569,7 @@ public sealed partial class UnityProjectExporterService
         WriteInvariant(sw, comp.FileId);
         sw.WriteLine();
         sw.WriteLine("SkinnedMeshRenderer:");
-        WriteCommonRendererProperties(sw, comp.OwnerGameObjectFileId, smr, comp.ResolvedMaterials);
+        WriteCommonRendererProperties(sw, comp, smr, comp.ResolvedMaterials);
 
         sw.Write("  m_Mesh: ");
         if (comp.ResolvedMesh != null && comp.ResolvedMesh.Exported)
@@ -572,16 +660,14 @@ public sealed partial class UnityProjectExporterService
 
     private static void WriteCommonRendererProperties(
         StreamWriter sw,
-        long ownerGoId,
+        ExportedComponentRecord comp,
         Renderer renderer,
         List<ExportedMaterialAsset?>? materials)
     {
         sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        WritePrefabHeaderFields(sw, comp.OwnerNode, comp.SourceObject);
         sw.Write("  m_GameObject: {fileID: ");
-        WriteInvariant(sw, ownerGoId);
+        WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
         sw.Write("  m_Enabled: ");
         sw.WriteLine(renderer.m_Enabled ? "1" : "0");
@@ -711,9 +797,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine("Camera:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        WritePrefabHeaderFields(sw, comp.OwnerNode, comp.SourceObject);
         sw.Write("  m_GameObject: {fileID: ");
         WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
@@ -802,9 +886,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine("Light:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        WritePrefabHeaderFields(sw, comp.OwnerNode, comp.SourceObject);
         sw.Write("  m_GameObject: {fileID: ");
         WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
@@ -873,9 +955,7 @@ public sealed partial class UnityProjectExporterService
         sw.WriteLine();
         sw.WriteLine("LODGroup:");
         sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
+        WritePrefabHeaderFields(sw, comp.OwnerNode, comp.SourceObject);
         sw.Write("  m_GameObject: {fileID: ");
         WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");

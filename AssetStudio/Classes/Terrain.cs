@@ -27,6 +27,9 @@ namespace AssetStudio
         public ushort m_LightmapIndexDynamic = ushort.MaxValue;
         public Vector4 m_LightmapTilingOffset = new(1, 1, 0, 0);
         public Vector4 m_LightmapTilingOffsetDynamic = new(1, 1, 0, 0);
+        public int m_GroupingID;
+        public uint m_RenderingLayerMask = 1;
+        public bool m_AllowAutoConnect = true;
         public bool IsTruncated { get; private set; }
 
         public bool Enabled => m_Enabled != 0;
@@ -181,6 +184,38 @@ namespace AssetStudio
                     m_LightmapTilingOffset = reader.ReadVector4();
                     m_LightmapTilingOffsetDynamic = reader.ReadVector4();
                 }
+
+                if (is2018_3OrUp && RemainingObjectBytes(reader) >= 17)
+                {
+                    // m_ExplicitProbeSetHash (Hash128)
+                    reader.Position += 16;
+                    if (RemainingObjectBytes(reader) >= 1)
+                    {
+                        _ = reader.ReadBoolean(); // m_BakeLightProbesForTrees
+                    }
+                    if (IsVersionAtLeast(2018, 2) && RemainingObjectBytes(reader) >= 1)
+                    {
+                        _ = reader.ReadBoolean(); // m_PreserveTreePrototypeLayers
+                    }
+                    reader.AlignStream();
+                    if (RemainingObjectBytes(reader) >= 32)
+                    {
+                        _ = reader.ReadVector4(); // m_DynamicUVST
+                        _ = reader.ReadVector4(); // m_ChunkDynamicUVST
+                    }
+                    if (RemainingObjectBytes(reader) >= 4)
+                    {
+                        m_GroupingID = reader.ReadInt32();
+                    }
+                    if (IsVersionAtLeast(2019, 3) && RemainingObjectBytes(reader) >= 4)
+                    {
+                        m_RenderingLayerMask = reader.ReadUInt32();
+                    }
+                    if (RemainingObjectBytes(reader) >= 1)
+                    {
+                        m_AllowAutoConnect = reader.ReadBoolean();
+                    }
+                }
             }
             catch (Exception ex) when (ex is EndOfStreamException or OverflowException or InvalidDataException or ArgumentOutOfRangeException)
             {
@@ -331,6 +366,9 @@ namespace AssetStudio
                 if (TryReadInt(dict, "m_LightmapIndexDynamic", out int dynamicMap)) m_LightmapIndexDynamic = (ushort)dynamicMap;
                 if (dict["m_LightmapTilingOffset"] is IDictionary st) m_LightmapTilingOffset = ReadScaleOffset(st);
                 if (dict["m_LightmapTilingOffsetDynamic"] is IDictionary dst) m_LightmapTilingOffsetDynamic = ReadScaleOffset(dst);
+                if (TryReadInt(dict, "m_GroupingID", out int groupingId)) m_GroupingID = groupingId;
+                if (TryReadUInt(dict, "m_RenderingLayerMask", out uint renderingLayerMask)) m_RenderingLayerMask = renderingLayerMask;
+                if (TryReadBool(dict, "m_AllowAutoConnect", out bool allowAutoConnect)) m_AllowAutoConnect = allowAutoConnect;
 
                 return true;
             }
@@ -410,6 +448,21 @@ namespace AssetStudio
             try
             {
                 value = Convert.ToInt32(dict[key]);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryReadUInt(IDictionary dict, string key, out uint value)
+        {
+            value = 0;
+            if (!dict.Contains(key) || dict[key] == null) return false;
+            try
+            {
+                value = Convert.ToUInt32(dict[key]);
                 return true;
             }
             catch
