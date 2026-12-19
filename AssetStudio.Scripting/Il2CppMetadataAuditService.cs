@@ -262,9 +262,17 @@ public sealed class Il2CppMetadataAuditService
 
     private static readonly byte[] ExpectedMagicBytes = { 0xAF, 0x1B, 0xB1, 0xFA };
     private static readonly int[] CandidateClassicVersions = { 29, 31, 24, 27, 28, 30, 25, 26 };
-    private static readonly int[] CandidateCompactVersions = { 39, 107 };
-    private static readonly int[] AllCandidateVersions = { 29, 31, 24, 27, 28, 30, 25, 26, 39, 107 };
+    private static readonly int[] CandidateCompactVersions = { 39, 107, 112 };
+    private static readonly int[] AllCandidateVersions = { 29, 31, 24, 27, 28, 30, 25, 26, 39, 107, 112 };
     private static readonly int[] CommonClassicHeaderSizes = { 256, 264, 272 };
+
+    private static int GetCompactExpectedHeaderSize(int version) => version switch
+    {
+        Il2CppMetadataReader.Unity6000_3Version => 380,
+        Il2CppMetadataReader.Unity6000_5Version => 392,
+        Il2CppMetadataReader.Unity6000_7Version => 548,
+        _ => 0
+    };
 
     private static readonly HashSet<string> BenignShortIdentifiers = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -468,7 +476,9 @@ public sealed class Il2CppMetadataAuditService
                 else if (directOutcome.IsCompactLayout)
                 {
                     protectionKind = Il2CppMetadataProtectionKind.CompactUnity6;
-                    diagnosticDetail = $"Unity 6 compact metadata (v{directOutcome.MetadataVersion}) parsed directly.";
+                    diagnosticDetail = directOutcome.MetadataVersion >= Il2CppMetadataReader.Unity6000_7Version
+                        ? $"Unity 6000.7 / 7000.0 compact metadata (v{directOutcome.MetadataVersion}) parsed directly."
+                        : $"Unity 6 compact metadata (v{directOutcome.MetadataVersion}) parsed directly.";
                 }
                 else
                 {
@@ -1074,10 +1084,10 @@ public sealed class Il2CppMetadataAuditService
                 foreach (var version in AllCandidateVersions)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var isCompact = version is 39 or 107;
-                    if (isCompact)
+                    var compactHeaderSize = GetCompactExpectedHeaderSize(version);
+                    if (compactHeaderSize > 0)
                     {
-                        if (decodedHeaderSize != (version == 39 ? 380 : 392))
+                        if (decodedHeaderSize != compactHeaderSize)
                         {
                             continue;
                         }
@@ -1296,13 +1306,13 @@ public sealed class Il2CppMetadataAuditService
             }
         }
 
-        // 5b. Compact Unity 6 (v39 / v107) probing:
+        // 5b. Compact Unity 6 / 7000.0 (v39 / v107 / v112) probing:
         // CompactTable.Strings is section 2 at bytes 32..43 -> lanes 0..11, which are ALL known algebraically!
         foreach (var version in CandidateCompactVersions)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var expectedHeaderSize = version == 39 ? 380 : 392;
-            if (fileSize < expectedHeaderSize || headerSample.Length < expectedHeaderSize)
+            var expectedHeaderSize = GetCompactExpectedHeaderSize(version);
+            if (expectedHeaderSize <= 0 || fileSize < expectedHeaderSize || headerSample.Length < expectedHeaderSize)
             {
                 continue;
             }
@@ -1501,7 +1511,9 @@ public sealed class Il2CppMetadataAuditService
     {
         outcome = new Il2CppMetadataLoadOutcome();
         var version = ReadXorInt32(headerSample, 4, candidateKey);
-        if (version < Il2CppMetadataReader.MinLegacyVersion || version > 107)
+        var isSupportedVersion = (version >= Il2CppMetadataReader.MinLegacyVersion && version <= Il2CppMetadataReader.MaxLegacyVersion)
+            || Il2CppMetadataReader.IsSupportedCompactVersion(version);
+        if (!isSupportedVersion)
         {
             return false;
         }

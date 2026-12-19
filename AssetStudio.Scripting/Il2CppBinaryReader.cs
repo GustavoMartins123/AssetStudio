@@ -1646,9 +1646,70 @@ public sealed class Il2CppBinaryReader
         view.RelocFallback[targetVa] = value;
     }
 
+    private readonly record struct MetadataRegistrationLayout(
+        int WordCount,
+        int TypesCountWord,
+        int TypesVaWord,
+        int FieldOffsetsCountWord,
+        int FieldOffsetsVaWord,
+        int TypeDefSizesCountWord,
+        int TypeDefSizesVaWord);
+
+    private static readonly MetadataRegistrationLayout LegacyMetadataRegistrationLayout = new(
+        WordCount: 16,
+        TypesCountWord: 6,
+        TypesVaWord: 7,
+        FieldOffsetsCountWord: 10,
+        FieldOffsetsVaWord: 11,
+        TypeDefSizesCountWord: 12,
+        TypeDefSizesVaWord: 13);
+
+    private static readonly MetadataRegistrationLayout Unity6000_7MetadataRegistrationLayout = new(
+        WordCount: 14,
+        TypesCountWord: 4,
+        TypesVaWord: 5,
+        FieldOffsetsCountWord: 6,
+        FieldOffsetsVaWord: 7,
+        TypeDefSizesCountWord: 8,
+        TypeDefSizesVaWord: 9);
+
     private static bool TryFindMetadataRegistration(
         BinaryImageView view,
         Il2CppBinaryMetadataContext context,
+        CancellationToken cancellationToken,
+        out int typesCount,
+        out ulong typesTableVa,
+        out ulong fieldOffsetsTableVa)
+    {
+        var layouts = context.MetadataVersion >= Il2CppMetadataReader.Unity6000_7Version
+            ? new[] { Unity6000_7MetadataRegistrationLayout, LegacyMetadataRegistrationLayout }
+            : new[] { LegacyMetadataRegistrationLayout };
+
+        foreach (var layout in layouts)
+        {
+            if (TryFindMetadataRegistrationWithLayout(
+                    view,
+                    context,
+                    layout,
+                    cancellationToken,
+                    out typesCount,
+                    out typesTableVa,
+                    out fieldOffsetsTableVa))
+            {
+                return true;
+            }
+        }
+
+        typesCount = 0;
+        typesTableVa = 0;
+        fieldOffsetsTableVa = 0;
+        return false;
+    }
+
+    private static bool TryFindMetadataRegistrationWithLayout(
+        BinaryImageView view,
+        Il2CppBinaryMetadataContext context,
+        MetadataRegistrationLayout layout,
         CancellationToken cancellationToken,
         out int typesCount,
         out ulong typesTableVa,
@@ -1659,7 +1720,7 @@ public sealed class Il2CppBinaryReader
         fieldOffsetsTableVa = 0;
 
         var ptrSize = view.PointerSize;
-        var structBytes = 16 * ptrSize;
+        var structBytes = layout.WordCount * ptrSize;
         var totalTypes = context.TotalTypes;
 
         // First scan buffered non-executable data segments, then fall back to any remaining buffered segments
@@ -1691,18 +1752,18 @@ public sealed class Il2CppBinaryReader
                         cancellationToken.ThrowIfCancellationRequested();
                     }
 
-                    // Fast filter: word 10 == fieldOffsetsCount == totalTypes, word 12 == typeDefinitionsSizesCount == totalTypes
-                    if (ReadCountWord(data, off + 10 * ptrSize, ptrSize) != totalTypes)
+                    // Fast filter: fieldOffsetsCount == totalTypes and typeDefinitionsSizesCount == totalTypes
+                    if (ReadCountWord(data, off + layout.FieldOffsetsCountWord * ptrSize, ptrSize) != totalTypes)
                     {
                         continue;
                     }
 
-                    if (ReadCountWord(data, off + 12 * ptrSize, ptrSize) != totalTypes)
+                    if (ReadCountWord(data, off + layout.TypeDefSizesCountWord * ptrSize, ptrSize) != totalTypes)
                     {
                         continue;
                     }
 
-                    var candTypesCount = ReadCountWord(data, off + 6 * ptrSize, ptrSize);
+                    var candTypesCount = ReadCountWord(data, off + layout.TypesCountWord * ptrSize, ptrSize);
                     if (candTypesCount < totalTypes || candTypesCount > 20_000_000)
                     {
                         continue;
@@ -1713,9 +1774,9 @@ public sealed class Il2CppBinaryReader
                         continue;
                     }
 
-                    var candTypesVa = ReadPtrWord(data, off + 7 * ptrSize, ptrSize);
-                    var candFieldOffsetsVa = ReadPtrWord(data, off + 11 * ptrSize, ptrSize);
-                    var candTypeDefSizesVa = ReadPtrWord(data, off + 13 * ptrSize, ptrSize);
+                    var candTypesVa = ReadPtrWord(data, off + layout.TypesVaWord * ptrSize, ptrSize);
+                    var candFieldOffsetsVa = ReadPtrWord(data, off + layout.FieldOffsetsVaWord * ptrSize, ptrSize);
+                    var candTypeDefSizesVa = ReadPtrWord(data, off + layout.TypeDefSizesVaWord * ptrSize, ptrSize);
 
                     if (!view.IsValidMappedVa(candTypesVa, (ulong)candTypesCount * (ulong)ptrSize)
                         || !view.IsValidMappedVa(candFieldOffsetsVa, (ulong)totalTypes * (ulong)ptrSize)

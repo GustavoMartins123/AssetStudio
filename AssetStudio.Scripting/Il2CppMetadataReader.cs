@@ -111,7 +111,7 @@ public sealed class Il2CppTypeLookupDiagnosis
 
 /// <summary>
 /// Pure-C# reader for Unity IL2CPP <c>global-metadata.dat</c>: the classic layout (versions 24 through 31)
-/// and the compact layout of Unity 6000.3 (v39) and Unity 6000.5 (v107).
+/// and the compact layout of Unity 6000.3 (v39), Unity 6000.5 (v107), and Unity 6000.7 / 7000.0 (v112).
 /// Reconstructs readable C# type declarations, fields, properties, events, methods,
 /// parameters, generic parameters, base classes, interfaces, and enum constants without
 /// requiring any external tool.
@@ -127,13 +127,33 @@ public sealed class Il2CppMetadataReader
     public const uint MetadataSanity = 0xFAB11BAF;
     public const int MinLegacyVersion = 24;
     public const int MaxLegacyVersion = 31;
+    public const int Unity6000_3Version = 39;
+    public const int Unity6000_5Version = 107;
+    public const int Unity6000_7Version = 112;
     private const int MaxCachedFiles = 2;
     private const int MaxHeaderBytes = 1024;
     private const int MaxStringReadBytes = 2048;
+    private const int MaxMethodSigParams = 1024;
     private const int MinCompactSectionCount = 31;
     private const int MaxCompactSectionCount = 64;
     private const int Unity6000_3SectionCount = 31;
     private const int Unity6000_5SectionCount = 32;
+    private const int Unity6000_7SectionCount = 45;
+    private const uint TypeDefHasGeneratedMethodsBit = 1u << 19;
+    private const uint EncodedUsageMethodDefV107 = 3;
+    private const uint EncodedUsageMethodDefV112 = 2;
+
+    internal static bool IsSupportedCompactVersion(int version)
+    {
+        return version is Unity6000_3Version or Unity6000_5Version or Unity6000_7Version;
+    }
+
+    private enum CompactLayoutKind
+    {
+        Unity6000_3,
+        Unity6000_5,
+        Unity6000_7
+    }
 
     private readonly record struct TableSlice(int Offset, int Size)
     {
@@ -175,16 +195,18 @@ public sealed class Il2CppMetadataReader
         int EventStartOffset,
         int PropertyStartOffset,
         int NestedTypesStartOffset,
-        int InterfacesStartOffset)
+        int InterfacesStartOffset,
+        bool HasToken = true)
     {
-        public int MethodCountOffset => StructSize - 24;
-        public int PropertyCountOffset => StructSize - 22;
-        public int FieldCountOffset => StructSize - 20;
-        public int EventCountOffset => StructSize - 18;
-        public int NestedTypeCountOffset => StructSize - 16;
-        public int InterfacesCountOffset => StructSize - 12;
-        public int BitfieldOffset => StructSize - 8;
-        public int TokenOffset => StructSize - 4;
+        private int TailShift => HasToken ? 0 : 4;
+        public int MethodCountOffset => StructSize - 24 + TailShift;
+        public int PropertyCountOffset => StructSize - 22 + TailShift;
+        public int FieldCountOffset => StructSize - 20 + TailShift;
+        public int EventCountOffset => StructSize - 18 + TailShift;
+        public int NestedTypeCountOffset => StructSize - 16 + TailShift;
+        public int InterfacesCountOffset => StructSize - 12 + TailShift;
+        public int BitfieldOffset => StructSize - 8 + TailShift;
+        public int TokenOffset => HasToken ? StructSize - 4 : -1;
     }
 
     private readonly record struct MethodLayout(
@@ -193,11 +215,13 @@ public sealed class Il2CppMetadataReader
         int GenericContainerIndexOffset,
         int MethodIndexOffset = -1,
         int DeclaringTypeOffset = 4,
-        int ReturnTypeOffset = 8)
+        int ReturnTypeOffset = 8,
+        bool UsesMethodSigs = false)
     {
-        public int TokenOffset => StructSize - 12;
-        public int FlagsOffset => StructSize - 8;
-        public int ParameterCountOffset => StructSize - 2;
+        public int TokenOffset => UsesMethodSigs ? -1 : StructSize - 12;
+        public int FlagsOffset => UsesMethodSigs ? StructSize - 10 : StructSize - 8;
+        public int ParameterCountOffset => UsesMethodSigs ? -1 : StructSize - 2;
+        public int MethodSigOffsetField => UsesMethodSigs ? StructSize - 4 : -1;
     }
 
     private readonly record struct ImageEntry(
@@ -205,7 +229,11 @@ public sealed class Il2CppMetadataReader
         int TypeStart,
         int TypeCount,
         int CustomAttributeStart = -1,
-        int CustomAttributeCount = 0);
+        int CustomAttributeCount = 0,
+        int FieldStart = -1,
+        int PropertyStart = -1,
+        int EventStart = -1,
+        int MethodStart = -1);
 
     private readonly record struct TypeSummary(
         string Name,
@@ -225,6 +253,7 @@ public sealed class Il2CppMetadataReader
         public required TableSlice Strings { get; init; }
         public required TableSlice Events { get; init; }
         public required TableSlice Properties { get; init; }
+        public TableSlice MethodSigs { get; init; }
         public required TableSlice Methods { get; init; }
         public required TableSlice FieldDefaultValues { get; init; }
         public required TableSlice DefaultValueData { get; init; }
@@ -237,6 +266,8 @@ public sealed class Il2CppMetadataReader
         public required TableSlice TypeDefinitions { get; init; }
         public TableSlice AttributeDataOrInfo { get; init; }
         public TableSlice AttributeDataRangeOrTypes { get; init; }
+        public TableSlice GeneratedMethodTypeInfos { get; init; }
+        public TableSlice GeneratedMethodTokens { get; init; }
         public bool UsesV29CustomAttributeFormat { get; init; }
         public required TypeDefLayout TypeDefLayout { get; init; }
         public required MethodLayout MethodLayout { get; init; }
@@ -251,6 +282,8 @@ public sealed class Il2CppMetadataReader
         public int GenericContainerArgCountWidth { get; init; } = 4;
         public int GenericContainerParameterStartOffset { get; init; } = 12;
         public bool EncodedAttributeConstructors { get; init; }
+        public uint EncodedAttributeMethodDefUsage { get; init; } = EncodedUsageMethodDefV107;
+        public bool UsesTokenlessMembers { get; init; }
         public required int TotalMethods { get; init; }
         public int Int32ByvalTypeIndex { get; init; } = -1;
         public int Int32TypeDefIndex { get; init; } = -1;
@@ -928,8 +961,15 @@ public sealed class Il2CppMetadataReader
             var version = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(4, 4));
             if (version < MinLegacyVersion || version > MaxLegacyVersion)
             {
-                if (TryReadCompactSections(headerBuf, fileLength, out var compactSections))
+                if (IsSupportedCompactVersion(version))
                 {
+                    if (!TryReadCompactSections(headerBuf, fileLength, out var compactSections))
+                    {
+                        return Fail(
+                            $"global-metadata.dat (v{version}) has an invalid, truncated, or out-of-bounds compact header.",
+                            isObfuscated: true);
+                    }
+
                     return BuildCompactIndex(
                         stream,
                         fullPath,
@@ -943,7 +983,7 @@ public sealed class Il2CppMetadataReader
                 }
 
                 return Fail(
-                    $"IL2CPP global-metadata.dat version v{version} is not supported by the built-in reader (supported: v{MinLegacyVersion}-v{MaxLegacyVersion}, v39 from Unity 6000.3 and v107 from Unity 6000.5).",
+                    $"IL2CPP global-metadata.dat version v{version} is not supported by the built-in reader (supported: v{MinLegacyVersion}-v{MaxLegacyVersion}, v{Unity6000_3Version} from Unity 6000.3, v{Unity6000_5Version} from Unity 6000.5, and v{Unity6000_7Version} from Unity 6000.7 / 7000.0).",
                     isObfuscated: version < 16 || version > 1000);
             }
 
@@ -1327,6 +1367,8 @@ public sealed class Il2CppMetadataReader
 
     private enum CompactTable
     {
+        StringLiterals = 0,
+        StringLiteralData = 1,
         Strings = 2,
         Events = 3,
         Properties = 4,
@@ -1342,12 +1384,44 @@ public sealed class Il2CppMetadataReader
         GenericContainers = 14,
         NestedTypes = 15,
         Interfaces = 16,
+        VTableMethods = 17,
         InterfaceOffsets = 18,
         TypeDefinitions = 19,
         Images = 20,
+        Assemblies = 21,
         FieldRefs = 22,
         AttributeData = 24,
-        AttributeDataRanges = 25
+        AttributeDataRanges = 25,
+        MethodSigs = 100,
+        TypeInlineArrays = 101,
+        TypeExplicitSizes = 102,
+        GeneratedMethodTypeInfos = 103,
+        GeneratedMethodTokens = 104
+    }
+
+    private static int ResolveCompactSectionIndex(CompactTable table, CompactLayoutKind layout)
+    {
+        return layout switch
+        {
+            CompactLayoutKind.Unity6000_3 => (int)table,
+            CompactLayoutKind.Unity6000_5 => table switch
+            {
+                CompactTable.TypeInlineArrays => 20,
+                _ => (int)table >= (int)CompactTable.Images ? (int)table + 1 : (int)table
+            },
+            CompactLayoutKind.Unity6000_7 => table switch
+            {
+                CompactTable.MethodSigs => 5,
+                CompactTable.TypeInlineArrays => 21,
+                CompactTable.TypeExplicitSizes => 22,
+                CompactTable.GeneratedMethodTypeInfos => 43,
+                CompactTable.GeneratedMethodTokens => 44,
+                _ when (int)table <= (int)CompactTable.Properties => (int)table,
+                _ when (int)table <= (int)CompactTable.TypeDefinitions => (int)table + 1,
+                _ => (int)table + 3
+            },
+            _ => -1
+        };
     }
 
     /// <summary>
@@ -1380,7 +1454,11 @@ public sealed class Il2CppMetadataReader
             var offset = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(0, 4));
             var size = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(4, 4));
             var rows = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(8, 4));
-            if (offset < headerSize || size < 0 || rows < 0 || (long)offset + size > fileLength)
+            if (offset < headerSize
+                || size < 0
+                || rows < 0
+                || (rows > 0 && size == 0)
+                || (long)offset + size > fileLength)
             {
                 return false;
             }
@@ -1393,9 +1471,14 @@ public sealed class Il2CppMetadataReader
     }
 
     /// <summary>
-    /// Indexes Unity 6000.3+ compact metadata. Unity 6000.5 (v107) inserts <c>typeInlineArrays</c> after
-    /// <c>typeDefinitions</c>, sizes almost every index column from its table count, packs
-    /// <c>Il2CppGenericContainer</c> and stores custom attribute constructors as encoded method indexes.
+    /// Indexes Unity 6000.3+ / 7000.0 compact metadata.
+    /// Unity 6000.5 (v107, 32 sections) inserts <c>typeInlineArrays</c> after <c>typeDefinitions</c>,
+    /// sizes almost every index column from its table count, packs <c>Il2CppGenericContainer</c> and stores
+    /// custom attribute constructors as encoded method indexes.
+    /// Unity 6000.7 and 7000.0 (v112, 45 sections) insert <c>methodSigs</c> before <c>methods</c> and
+    /// <c>typeExplicitSizes</c> after <c>typeInlineArrays</c>, remove per-row metadata tokens in favor of
+    /// image-relative RIDs and generated method side-tables, move method return/parameter types into
+    /// <c>methodSigs</c>, and encode custom attribute constructors with usage kind 2.
     /// The TypeIndex width comes from the native binary's type count, which the metadata does not record,
     /// so it is inferred from row sizes and accepted only when every table size agrees with it.
     /// </summary>
@@ -1410,71 +1493,95 @@ public sealed class Il2CppMetadataReader
         byte[]? bodyXorKey,
         CancellationToken cancellationToken)
     {
-        bool isUnity6000_5;
-        if (sections.Length == Unity6000_3SectionCount)
+        var (layout, expectedSectionCount) = version switch
         {
-            isUnity6000_5 = false;
-        }
-        else if (sections.Length == Unity6000_5SectionCount)
-        {
-            isUnity6000_5 = true;
-        }
-        else
+            Unity6000_3Version => (CompactLayoutKind.Unity6000_3, Unity6000_3SectionCount),
+            Unity6000_5Version => (CompactLayoutKind.Unity6000_5, Unity6000_5SectionCount),
+            Unity6000_7Version => (CompactLayoutKind.Unity6000_7, Unity6000_7SectionCount),
+            _ => (default(CompactLayoutKind), 0)
+        };
+
+        if (expectedSectionCount == 0 || sections.Length != expectedSectionCount)
         {
             return Fail(
-                $"global-metadata.dat (v{version}) uses a compact header with {sections.Length} sections; only the Unity 6000.3 (v39, 31 sections) and Unity 6000.5 (v107, 32 sections) layouts are supported.",
+                $"global-metadata.dat (v{version}) uses a compact header with {sections.Length} sections; expected {expectedSectionCount} sections for Unity 6000.3 (v39, 31), 6000.5 (v107, 32), or 6000.7 / 7000.0 (v112, 45).",
                 isObfuscated: true);
         }
 
         CompactSection Table(CompactTable table)
         {
-            var position = (int)table;
-            if (isUnity6000_5 && position >= (int)CompactTable.Images)
-            {
-                position++;
-            }
-            return sections[position];
+            var position = ResolveCompactSectionIndex(table, layout);
+            return position >= 0 && position < sections.Length
+                ? sections[position]
+                : new CompactSection(0, 0, 0);
         }
 
-        int PerTableWidth(CompactTable table) => isUnity6000_5 ? CompactIndexWidth(Table(table).Count) : 4;
+        var isUnity6000_5Plus = layout != CompactLayoutKind.Unity6000_3;
+        var isUnity6000_7 = layout == CompactLayoutKind.Unity6000_7;
+        int PerTableWidth(CompactTable table) => isUnity6000_5Plus ? CompactIndexWidth(Table(table).Count) : 4;
 
         var fields = Table(CompactTable.Fields);
-        var impliedTypeWidth = fields.Count > 0 && fields.Size % fields.Count == 0 ? fields.Size / fields.Count - 8 : 0;
-        var typeWidthCandidates = new[] { impliedTypeWidth, 4, 2, 1 }.Where(static w => w is 1 or 2 or 4).Distinct();
+        var fieldFixedBytes = isUnity6000_7 ? 4 : 8;
+        var impliedTypeWidth = fields.Count > 0 && fields.Size % fields.Count == 0
+            ? fields.Size / fields.Count - fieldFixedBytes
+            : 0;
+        var typeWidthCandidates = new[] { impliedTypeWidth, 4, 2, 1 }
+            .Where(static w => w is 1 or 2 or 4)
+            .Distinct()
+            .ToArray();
+
+        // Unity 6000.7 sizes ParameterIndex from parameters.count; Unity 7000.0 uses parameters.count + 1
+        // so parameterStart can point one past the end. Both emit v112, so probe both boundary widths.
+        var parameterCount = Table(CompactTable.Parameters).Count;
+        var parameterWidthCandidates = isUnity6000_7
+            ? new[]
+            {
+                CompactIndexWidth(parameterCount),
+                CompactIndexWidth(parameterCount < int.MaxValue ? parameterCount + 1 : parameterCount)
+            }.Distinct().ToArray()
+            : new[] { CompactIndexWidth(parameterCount) };
 
         IndexWidths? widths = null;
         string? mismatch = null;
         foreach (var typeWidth in typeWidthCandidates)
         {
-            var candidate = new IndexWidths
+            foreach (var paramWidth in parameterWidthCandidates)
             {
-                Type = typeWidth,
-                TypeDefinition = CompactIndexWidth(Table(CompactTable.TypeDefinitions).Count),
-                GenericContainer = CompactIndexWidth(Table(CompactTable.GenericContainers).Count),
-                Parameter = CompactIndexWidth(Table(CompactTable.Parameters).Count),
-                GenericParameter = PerTableWidth(CompactTable.GenericParameters),
-                Interfaces = PerTableWidth(CompactTable.InterfaceOffsets),
-                Event = PerTableWidth(CompactTable.Events),
-                Property = PerTableWidth(CompactTable.Properties),
-                NestedType = PerTableWidth(CompactTable.NestedTypes),
-                Field = PerTableWidth(CompactTable.Fields),
-                DefaultValueData = PerTableWidth(CompactTable.FieldAndParameterDefaultValueData),
-                Method = PerTableWidth(CompactTable.Methods)
-            };
+                var candidate = new IndexWidths
+                {
+                    Type = typeWidth,
+                    TypeDefinition = CompactIndexWidth(Table(CompactTable.TypeDefinitions).Count),
+                    GenericContainer = CompactIndexWidth(Table(CompactTable.GenericContainers).Count),
+                    Parameter = paramWidth,
+                    GenericParameter = PerTableWidth(CompactTable.GenericParameters),
+                    Interfaces = PerTableWidth(CompactTable.InterfaceOffsets),
+                    Event = PerTableWidth(CompactTable.Events),
+                    Property = PerTableWidth(CompactTable.Properties),
+                    NestedType = PerTableWidth(CompactTable.NestedTypes),
+                    Field = PerTableWidth(CompactTable.Fields),
+                    DefaultValueData = PerTableWidth(CompactTable.FieldAndParameterDefaultValueData),
+                    Method = PerTableWidth(CompactTable.Methods)
+                };
 
-            var currentMismatch = FindCompactRowSizeMismatch(Table, candidate, isUnity6000_5);
-            if (currentMismatch == null)
+                var currentMismatch = FindCompactRowSizeMismatch(Table, candidate, layout);
+                if (currentMismatch == null)
+                {
+                    widths = candidate;
+                    break;
+                }
+                mismatch ??= currentMismatch;
+            }
+
+            if (widths != null)
             {
-                widths = candidate;
                 break;
             }
-            mismatch ??= currentMismatch;
         }
 
         if (widths == null)
         {
             return Fail(
-                $"global-metadata.dat (v{version}) has a compact header, but its tables do not match the Unity 6000.3/6000.5 row layouts ({mismatch}); metadata may be obfuscated or use an unknown layout.",
+                $"global-metadata.dat (v{version}) has a compact header, but its tables do not match the Unity 6000.3/6000.5/6000.7/7000.0 row layouts ({mismatch}); metadata may be obfuscated or use an unknown layout.",
                 isObfuscated: true);
         }
 
@@ -1482,6 +1589,13 @@ public sealed class Il2CppMetadataReader
         var stringsSlice = Table(CompactTable.Strings).Slice;
         var typeDefsSection = Table(CompactTable.TypeDefinitions);
         var imagesSection = Table(CompactTable.Images);
+        var methodsSection = Table(CompactTable.Methods);
+        var propertiesSection = Table(CompactTable.Properties);
+        var eventsSection = Table(CompactTable.Events);
+        var methodSigsSection = isUnity6000_7 ? Table(CompactTable.MethodSigs) : default;
+        var genMethodTypeInfosSection = isUnity6000_7 ? Table(CompactTable.GeneratedMethodTypeInfos) : default;
+        var genMethodTokensSection = isUnity6000_7 ? Table(CompactTable.GeneratedMethodTokens) : default;
+
         if (stringsSlice.Size <= 0 || typeDefsSection.Count <= 0 || imagesSection.Count <= 0)
         {
             return Fail(
@@ -1489,13 +1603,75 @@ public sealed class Il2CppMetadataReader
                 isObfuscated: true);
         }
 
+        if (isUnity6000_7)
+        {
+            if (methodsSection.Count > 0 && methodSigsSection.Size <= 0)
+            {
+                return Fail(
+                    $"global-metadata.dat (v{version}) has methods but an empty methodSigs section.",
+                    isObfuscated: true);
+            }
+
+            if (genMethodTokensSection.Count > methodsSection.Count
+                || genMethodTypeInfosSection.Count > typeDefsSection.Count)
+            {
+                return Fail(
+                    $"global-metadata.dat (v{version}) generated method side-tables exceed method or type bounds.",
+                    isObfuscated: true);
+            }
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
 
-        var stringBytes = ReadTableBytes(stream, stringsSlice, 0, bodyXorKey);
+        // Il2CppTypeDefinition: nameIndex, namespaceIndex, byvalTypeIndex, declaringTypeIndex, parentIndex,
+        // genericContainerIndex, flags, fieldStart, methodStart, eventStart, propertyStart, nestedTypesStart,
+        // interfacesStart, vtableStart, interfaceOffsetsStart, eight uint16 counts, bitfield[, token].
+        // elementTypeIndex no longer exists; enum underlying types come from value__ or parentIndex.
         var totalTypes = typeDefsSection.Count;
         var typeDefStructSize = typeDefsSection.Size / totalTypes;
+        var genericContainerOffset = 8 + 3 * w.Type;
+        var fieldStartOffset = genericContainerOffset + w.GenericContainer + 4;
+        var methodStartOffset = fieldStartOffset + w.Field;
+        var eventStartOffset = methodStartOffset + w.Method;
+        var propertyStartOffset = eventStartOffset + w.Event;
+        var nestedTypesStartOffset = propertyStartOffset + w.Property;
+        var interfacesStartOffset = nestedTypesStartOffset + w.NestedType;
+        var typeDefLayout = new TypeDefLayout(
+            StructSize: typeDefStructSize,
+            ByvalTypeIndexOffset: 8,
+            DeclaringTypeIndexOffset: 8 + w.Type,
+            ParentIndexOffset: 8 + 2 * w.Type,
+            ElementTypeIndexOffset: -1,
+            GenericContainerIndexOffset: genericContainerOffset,
+            FlagsOffset: genericContainerOffset + w.GenericContainer,
+            FieldStartOffset: fieldStartOffset,
+            MethodStartOffset: methodStartOffset,
+            EventStartOffset: eventStartOffset,
+            PropertyStartOffset: propertyStartOffset,
+            NestedTypesStartOffset: nestedTypesStartOffset,
+            InterfacesStartOffset: interfacesStartOffset,
+            HasToken: !isUnity6000_7);
+
+        var stringBytes = ReadTableBytes(stream, stringsSlice, 0, bodyXorKey);
         var typeDefBytes = ReadTableBytes(stream, typeDefsSection.Slice, 0, bodyXorKey);
-        if (!ValidateTypeDefTokens(typeDefBytes, totalTypes, typeDefStructSize))
+        if (isUnity6000_7)
+        {
+            if (!ValidateTokenlessTypeDefs(
+                    typeDefBytes,
+                    totalTypes,
+                    typeDefStructSize,
+                    typeDefLayout,
+                    w,
+                    stringBytes,
+                    fields.Count,
+                    methodsSection.Count))
+            {
+                return Fail(
+                    $"global-metadata.dat (v{version}) type definitions failed structural validation; metadata appears encrypted or corrupted.",
+                    isObfuscated: true);
+            }
+        }
+        else if (!ValidateTypeDefTokens(typeDefBytes, totalTypes, typeDefStructSize))
         {
             return Fail(
                 $"global-metadata.dat (v{version}) type definition tokens are invalid; metadata appears encrypted or obfuscated.",
@@ -1504,9 +1680,15 @@ public sealed class Il2CppMetadataReader
 
         // Il2CppImageDefinition: nameIndex, assemblyIndex, typeStart, typeCount, exportedTypeStart,
         // exportedTypeCount, entryPointIndex, token, customAttributeStart, customAttributeCount
+        // (+ invokerIndicesStart, rgctxRangesStart, rgctxRangesCount, staticConstructorStart,
+        //    staticConstructorCount, fieldStart, propertyStart, eventStart, methodStart in v112).
         var imageRowSize = imagesSection.Size / imagesSection.Count;
         var imageTypeCountOffset = 8 + w.TypeDefinition;
         var imageCustomAttributeOffset = 16 + 2 * w.TypeDefinition + w.Method + 4;
+        var imageFieldStartOffset = 44 + 3 * w.TypeDefinition + w.Method;
+        var imagePropertyStartOffset = imageFieldStartOffset + 4;
+        var imageEventStartOffset = imagePropertyStartOffset + 4;
+        var imageMethodStartOffset = imageEventStartOffset + 4;
         var imageBytes = ReadTableBytes(stream, imagesSection.Slice, 0, bodyXorKey);
         var images = new ImageEntry[imagesSection.Count];
         for (var i = 0; i < images.Length; i++)
@@ -1534,45 +1716,61 @@ public sealed class Il2CppMetadataReader
                 caCount = 0;
             }
 
-            images[i] = new ImageEntry(name, typeStart, typeCount, caStart, caCount);
+            var imgFieldStart = -1;
+            var imgPropStart = -1;
+            var imgEventStart = -1;
+            var imgMethodStart = -1;
+            if (isUnity6000_7)
+            {
+                imgFieldStart = BinaryPrimitives.ReadInt32LittleEndian(row.Slice(imageFieldStartOffset, 4));
+                imgPropStart = BinaryPrimitives.ReadInt32LittleEndian(row.Slice(imagePropertyStartOffset, 4));
+                imgEventStart = BinaryPrimitives.ReadInt32LittleEndian(row.Slice(imageEventStartOffset, 4));
+                imgMethodStart = ReadIndex(row, imageMethodStartOffset, w.Method);
+
+                if (imgFieldStart < -1 || imgFieldStart > fields.Count
+                    || imgPropStart < -1 || imgPropStart > propertiesSection.Count
+                    || imgEventStart < -1 || imgEventStart > eventsSection.Count
+                    || imgMethodStart < -1 || imgMethodStart > methodsSection.Count)
+                {
+                    return Fail(
+                        $"global-metadata.dat (v{version}) image table #{i} member start offsets exceed table bounds.",
+                        isObfuscated: true);
+                }
+            }
+
+            images[i] = new ImageEntry(
+                name,
+                typeStart,
+                typeCount,
+                caStart,
+                caCount,
+                imgFieldStart,
+                imgPropStart,
+                imgEventStart,
+                imgMethodStart);
         }
 
-        // Il2CppTypeDefinition: nameIndex, namespaceIndex, byvalTypeIndex, declaringTypeIndex, parentIndex,
-        // genericContainerIndex, flags, fieldStart, methodStart, eventStart, propertyStart, nestedTypesStart,
-        // interfacesStart, vtableStart, interfaceOffsetsStart, eight uint16 counts, bitfield, token.
-        // elementTypeIndex no longer exists; enum underlying types come from the value__ field.
-        var genericContainerOffset = 8 + 3 * w.Type;
-        var fieldStartOffset = genericContainerOffset + w.GenericContainer + 4;
-        var methodStartOffset = fieldStartOffset + w.Field;
-        var eventStartOffset = methodStartOffset + w.Method;
-        var propertyStartOffset = eventStartOffset + w.Event;
-        var nestedTypesStartOffset = propertyStartOffset + w.Property;
-        var interfacesStartOffset = nestedTypesStartOffset + w.NestedType;
-        var typeDefLayout = new TypeDefLayout(
-            StructSize: typeDefStructSize,
-            ByvalTypeIndexOffset: 8,
-            DeclaringTypeIndexOffset: 8 + w.Type,
-            ParentIndexOffset: 8 + 2 * w.Type,
-            ElementTypeIndexOffset: -1,
-            GenericContainerIndexOffset: genericContainerOffset,
-            FlagsOffset: genericContainerOffset + w.GenericContainer,
-            FieldStartOffset: fieldStartOffset,
-            MethodStartOffset: methodStartOffset,
-            EventStartOffset: eventStartOffset,
-            PropertyStartOffset: propertyStartOffset,
-            NestedTypesStartOffset: nestedTypesStartOffset,
-            InterfacesStartOffset: interfacesStartOffset);
-
-        // Il2CppMethodDefinition: nameIndex, declaringType, returnType, returnParameterToken, parameterStart,
-        // genericContainerIndex, token, flags, iflags, slot, parameterCount
-        var methodsSection = Table(CompactTable.Methods);
-        var methodLayout = new MethodLayout(
-            StructSize: CompactMethodRowSize(w),
-            ParameterStartOffset: 8 + w.TypeDefinition + w.Type,
-            GenericContainerIndexOffset: 8 + w.TypeDefinition + w.Type + w.Parameter,
-            MethodIndexOffset: -1,
-            DeclaringTypeOffset: 4,
-            ReturnTypeOffset: 4 + w.TypeDefinition);
+        // Il2CppMethodDefinition:
+        // v39/v107: nameIndex, declaringType, returnType, returnParameterToken, parameterStart,
+        //           genericContainerIndex, token, flags, iflags, slot, parameterCount
+        // v112:     nameIndex, declaringType, parameterStart, genericContainerIndex,
+        //           flags, iflags, slot, methodSigOffset
+        var methodLayout = isUnity6000_7
+            ? new MethodLayout(
+                StructSize: CompactMethodRowSizeV112(w),
+                ParameterStartOffset: 4 + w.TypeDefinition,
+                GenericContainerIndexOffset: 4 + w.TypeDefinition + w.Parameter,
+                MethodIndexOffset: -1,
+                DeclaringTypeOffset: 4,
+                ReturnTypeOffset: -1,
+                UsesMethodSigs: true)
+            : new MethodLayout(
+                StructSize: CompactMethodRowSize(w),
+                ParameterStartOffset: 8 + w.TypeDefinition + w.Type,
+                GenericContainerIndexOffset: 8 + w.TypeDefinition + w.Type + w.Parameter,
+                MethodIndexOffset: -1,
+                DeclaringTypeOffset: 4,
+                ReturnTypeOffset: 4 + w.TypeDefinition);
 
         var lookup = BuildTypeLookup(
             typeDefBytes,
@@ -1584,7 +1782,7 @@ public sealed class Il2CppMetadataReader
             images,
             cancellationToken);
 
-        var genericContainerRowSize = isUnity6000_5 ? 7 + w.GenericParameter : 16;
+        var genericContainerRowSize = isUnity6000_5Plus ? 7 + w.GenericParameter : 16;
         var index = new MetadataIndex
         {
             FilePath = fullPath,
@@ -1594,8 +1792,9 @@ public sealed class Il2CppMetadataReader
             IsCompactLayout = true,
             BodyXorKey = bodyXorKey,
             Strings = stringsSlice,
-            Events = Table(CompactTable.Events).Slice,
-            Properties = Table(CompactTable.Properties).Slice,
+            Events = eventsSection.Slice,
+            Properties = propertiesSection.Slice,
+            MethodSigs = isUnity6000_7 ? methodSigsSection.Slice : default,
             Methods = methodsSection.Slice,
             FieldDefaultValues = Table(CompactTable.FieldDefaultValues).Slice,
             DefaultValueData = Table(CompactTable.FieldAndParameterDefaultValueData).Slice,
@@ -1608,20 +1807,24 @@ public sealed class Il2CppMetadataReader
             TypeDefinitions = typeDefsSection.Slice,
             AttributeDataOrInfo = Table(CompactTable.AttributeData).Slice,
             AttributeDataRangeOrTypes = Table(CompactTable.AttributeDataRanges).Slice,
+            GeneratedMethodTypeInfos = isUnity6000_7 ? genMethodTypeInfosSection.Slice : default,
+            GeneratedMethodTokens = isUnity6000_7 ? genMethodTokensSection.Slice : default,
             UsesV29CustomAttributeFormat = true,
-            EncodedAttributeConstructors = isUnity6000_5,
+            EncodedAttributeConstructors = isUnity6000_5Plus,
+            EncodedAttributeMethodDefUsage = isUnity6000_7 ? EncodedUsageMethodDefV112 : EncodedUsageMethodDefV107,
+            UsesTokenlessMembers = isUnity6000_7,
             TypeDefLayout = typeDefLayout,
             MethodLayout = methodLayout,
             Widths = w,
-            FieldStructSize = 8 + w.Type,
-            ParameterStructSize = 8 + w.Type,
-            PropertyStructSize = 12 + 2 * w.Method,
-            EventStructSize = 8 + w.Type + 3 * w.Method,
+            FieldStructSize = (isUnity6000_7 ? 4 : 8) + w.Type,
+            ParameterStructSize = isUnity6000_7 ? 4 : 8 + w.Type,
+            PropertyStructSize = (isUnity6000_7 ? 8 : 12) + 2 * w.Method,
+            EventStructSize = (isUnity6000_7 ? 4 : 8) + w.Type + 3 * w.Method,
             FieldDefaultValueStructSize = w.Field + w.Type + w.DefaultValueData,
             GenericParameterStructSize = w.GenericContainer + 12,
             GenericContainerStructSize = genericContainerRowSize,
-            GenericContainerArgCountWidth = isUnity6000_5 ? 2 : 4,
-            GenericContainerParameterStartOffset = isUnity6000_5 ? 7 : 12,
+            GenericContainerArgCountWidth = isUnity6000_5Plus ? 2 : 4,
+            GenericContainerParameterStartOffset = isUnity6000_5Plus ? 7 : 12,
             TotalMethods = methodsSection.Count,
             Int32ByvalTypeIndex = lookup.Int32ByvalTypeIndex,
             Int32TypeDefIndex = lookup.Int32TypeDefIndex,
@@ -1653,29 +1856,68 @@ public sealed class Il2CppMetadataReader
         return 20 + w.TypeDefinition + w.Type + w.Parameter + w.GenericContainer;
     }
 
-    private static string? FindCompactRowSizeMismatch(Func<CompactTable, CompactSection> table, IndexWidths w, bool isUnity6000_5)
+    private static int CompactMethodRowSizeV112(IndexWidths w)
     {
-        var expected = new (CompactTable Table, int RowSize)[]
-        {
-            (CompactTable.Events, 8 + w.Type + 3 * w.Method),
-            (CompactTable.Properties, 12 + 2 * w.Method),
-            (CompactTable.Methods, CompactMethodRowSize(w)),
-            (CompactTable.ParameterDefaultValues, w.Parameter + w.Type + w.DefaultValueData),
-            (CompactTable.FieldDefaultValues, w.Field + w.Type + w.DefaultValueData),
-            (CompactTable.FieldMarshaledSizes, w.Field + w.Type + 4),
-            (CompactTable.Parameters, 8 + w.Type),
-            (CompactTable.Fields, 8 + w.Type),
-            (CompactTable.GenericParameters, w.GenericContainer + 12),
-            (CompactTable.GenericParameterConstraints, w.Type),
-            (CompactTable.GenericContainers, isUnity6000_5 ? 7 + w.GenericParameter : 16),
-            (CompactTable.NestedTypes, 4),
-            (CompactTable.Interfaces, w.Type),
-            (CompactTable.InterfaceOffsets, w.Type + 4),
-            (CompactTable.TypeDefinitions, 40 + 3 * w.Type + w.GenericContainer + w.Field + w.Method + w.Event + w.Property + w.NestedType + 2 * w.Interfaces),
-            (CompactTable.Images, 28 + 2 * w.TypeDefinition + w.Method),
-            (CompactTable.FieldRefs, w.Type + w.Field),
-            (CompactTable.AttributeDataRanges, 8)
-        };
+        return 14 + w.TypeDefinition + w.Parameter + w.GenericContainer;
+    }
+
+    private static string? FindCompactRowSizeMismatch(
+        Func<CompactTable, CompactSection> table,
+        IndexWidths w,
+        CompactLayoutKind layout)
+    {
+        var isUnity6000_5Plus = layout != CompactLayoutKind.Unity6000_3;
+        var isUnity6000_7 = layout == CompactLayoutKind.Unity6000_7;
+
+        var expected = isUnity6000_7
+            ? new (CompactTable Table, int RowSize)[]
+            {
+                (CompactTable.StringLiterals, 4),
+                (CompactTable.Events, 4 + w.Type + 3 * w.Method),
+                (CompactTable.Properties, 8 + 2 * w.Method),
+                (CompactTable.Methods, CompactMethodRowSizeV112(w)),
+                (CompactTable.ParameterDefaultValues, w.Parameter + w.Type + w.DefaultValueData),
+                (CompactTable.FieldDefaultValues, w.Field + w.Type + w.DefaultValueData),
+                (CompactTable.FieldMarshaledSizes, w.Field + w.Type + 4),
+                (CompactTable.Parameters, 4),
+                (CompactTable.Fields, 4 + w.Type),
+                (CompactTable.GenericParameters, w.GenericContainer + 12),
+                (CompactTable.GenericParameterConstraints, w.Type),
+                (CompactTable.GenericContainers, 7 + w.GenericParameter),
+                (CompactTable.NestedTypes, 4),
+                (CompactTable.Interfaces, w.Type),
+                (CompactTable.VTableMethods, 4),
+                (CompactTable.InterfaceOffsets, w.Type + 4),
+                (CompactTable.TypeDefinitions, 36 + 3 * w.Type + w.GenericContainer + w.Field + w.Method + w.Event + w.Property + w.NestedType + 2 * w.Interfaces),
+                (CompactTable.TypeInlineArrays, w.Type + 4),
+                (CompactTable.TypeExplicitSizes, w.Type + 4),
+                (CompactTable.Images, 56 + 3 * w.TypeDefinition + 2 * w.Method),
+                (CompactTable.FieldRefs, w.Type + w.Field),
+                (CompactTable.AttributeDataRanges, 8),
+                (CompactTable.GeneratedMethodTypeInfos, 12),
+                (CompactTable.GeneratedMethodTokens, 4)
+            }
+            : new (CompactTable Table, int RowSize)[]
+            {
+                (CompactTable.Events, 8 + w.Type + 3 * w.Method),
+                (CompactTable.Properties, 12 + 2 * w.Method),
+                (CompactTable.Methods, CompactMethodRowSize(w)),
+                (CompactTable.ParameterDefaultValues, w.Parameter + w.Type + w.DefaultValueData),
+                (CompactTable.FieldDefaultValues, w.Field + w.Type + w.DefaultValueData),
+                (CompactTable.FieldMarshaledSizes, w.Field + w.Type + 4),
+                (CompactTable.Parameters, 8 + w.Type),
+                (CompactTable.Fields, 8 + w.Type),
+                (CompactTable.GenericParameters, w.GenericContainer + 12),
+                (CompactTable.GenericParameterConstraints, w.Type),
+                (CompactTable.GenericContainers, isUnity6000_5Plus ? 7 + w.GenericParameter : 16),
+                (CompactTable.NestedTypes, 4),
+                (CompactTable.Interfaces, w.Type),
+                (CompactTable.InterfaceOffsets, w.Type + 4),
+                (CompactTable.TypeDefinitions, 40 + 3 * w.Type + w.GenericContainer + w.Field + w.Method + w.Event + w.Property + w.NestedType + 2 * w.Interfaces),
+                (CompactTable.Images, 28 + 2 * w.TypeDefinition + w.Method),
+                (CompactTable.FieldRefs, w.Type + w.Field),
+                (CompactTable.AttributeDataRanges, 8)
+            };
 
         foreach (var (name, rowSize) in expected)
         {
@@ -1690,6 +1932,62 @@ public sealed class Il2CppMetadataReader
         }
 
         return null;
+    }
+
+    private static bool ValidateTokenlessTypeDefs(
+        byte[] typeDefBytes,
+        int totalTypes,
+        int structSize,
+        TypeDefLayout layout,
+        IndexWidths widths,
+        byte[] stringBytes,
+        int totalFields,
+        int totalMethods)
+    {
+        var checkCount = Math.Min(totalTypes, 16);
+        if (checkCount <= 0 || structSize <= 0 || (long)totalTypes * structSize > typeDefBytes.Length)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < checkCount; i++)
+        {
+            var entry = typeDefBytes.AsSpan(i * structSize, structSize);
+            var nameIdx = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(0, 4));
+            var nsIdx = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(4, 4));
+            if (!IsReadableMetadataString(stringBytes, nameIdx)
+                || ReadNullTerminatedUtf8(stringBytes, nsIdx) == null)
+            {
+                return false;
+            }
+
+            var fieldCount = BinaryPrimitives.ReadUInt16LittleEndian(entry.Slice(layout.FieldCountOffset, 2));
+            var fieldStart = ReadIndex(entry, layout.FieldStartOffset, widths.Field);
+            if (fieldCount > 0 && (fieldStart < 0 || (long)fieldStart + fieldCount > totalFields))
+            {
+                return false;
+            }
+
+            var methodCount = BinaryPrimitives.ReadUInt16LittleEndian(entry.Slice(layout.MethodCountOffset, 2));
+            var methodStart = ReadIndex(entry, layout.MethodStartOffset, widths.Method);
+            var bitfield = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(layout.BitfieldOffset, 4));
+            if (methodCount > 0)
+            {
+                if ((bitfield & TypeDefHasGeneratedMethodsBit) == 0)
+                {
+                    if (methodStart < 0 || (long)methodStart + methodCount > totalMethods)
+                    {
+                        return false;
+                    }
+                }
+                else if (methodStart < -1 || methodStart > totalMethods)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     private static (MetadataIndex? Index, Il2CppMetadataLoadOutcome Outcome) Fail(string message, bool isObfuscated)
@@ -2955,7 +3253,11 @@ public sealed class Il2CppMetadataReader
         var nestedCount = BinaryPrimitives.ReadUInt16LittleEndian(tdBytes.AsSpan(tdLayout.NestedTypeCountOffset, 2));
         var interfacesCount = BinaryPrimitives.ReadUInt16LittleEndian(tdBytes.AsSpan(tdLayout.InterfacesCountOffset, 2));
         var bitfield = BinaryPrimitives.ReadUInt32LittleEndian(tdBytes.AsSpan(tdLayout.BitfieldOffset, 4));
-        var typeToken = BinaryPrimitives.ReadUInt32LittleEndian(tdBytes.AsSpan(tdLayout.TokenOffset, 4));
+        var typeToken = tdLayout.HasToken
+            ? BinaryPrimitives.ReadUInt32LittleEndian(tdBytes.AsSpan(tdLayout.TokenOffset, 4))
+            : (hasImage && typeDefIndex >= imageEntry.TypeStart
+                ? 0x02000000u | (uint)(typeDefIndex - imageEntry.TypeStart + 1)
+                : 0u);
 
         var isInterface = (flags & 0x00000020) != 0;
         var isValueType = (bitfield & 0x1) != 0;
@@ -2969,14 +3271,16 @@ public sealed class Il2CppMetadataReader
             typeResolver,
             imageEntry,
             assemblyName,
+            typeDefIndex,
+            bitfield,
             methodStart,
             methodCount,
             isInterface,
             cancellationToken);
         AssignSharedRvaAliases(parsedMethods);
 
-        var parsedProperties = ReadProperties(stream, index, propertyStart, propertyCount, parsedMethods);
-        var parsedEvents = ReadEvents(stream, index, typeResolver, eventStart, eventCount, parsedMethods);
+        var parsedProperties = ReadProperties(stream, index, imageEntry, propertyStart, propertyCount, parsedMethods);
+        var parsedEvents = ReadEvents(stream, index, typeResolver, imageEntry, eventStart, eventCount, parsedMethods);
         var parsedFields = ReadFields(
             stream,
             index,
@@ -3003,6 +3307,13 @@ public sealed class Il2CppMetadataReader
             underlyingEnumTypeName = tdLayout.ElementTypeIndexOffset >= 0
                 ? typeResolver.ResolveTypeName(elementTypeIndex, includeNamespace: true)
                 : parsedFields.FirstOrDefault(static f => string.Equals(f.Name, "value__", StringComparison.Ordinal))?.ResolvedTypeName;
+
+            if (string.IsNullOrWhiteSpace(underlyingEnumTypeName)
+                && !string.IsNullOrWhiteSpace(parentTypeName)
+                && !string.Equals(parentTypeName, "System.Enum", StringComparison.Ordinal))
+            {
+                underlyingEnumTypeName = parentTypeName;
+            }
         }
         if (!string.IsNullOrWhiteSpace(underlyingEnumTypeName))
         {
@@ -3422,20 +3733,47 @@ public sealed class Il2CppMetadataReader
         TypeResolutionContext typeResolver,
         ImageEntry imageEntry,
         string assemblyName,
+        int typeDefIndex,
+        uint typeBitfield,
         int methodStart,
         int methodCount,
         bool declaringIsInterface,
         CancellationToken cancellationToken)
     {
-        var results = new List<ParsedMethod>(methodCount);
+        var results = new List<ParsedMethod>(Math.Max(0, methodCount));
         var ml = index.MethodLayout;
-        if (methodCount <= 0 || methodStart < 0 || ml.StructSize <= 0)
+        if (methodCount <= 0 || ml.StructSize <= 0)
         {
             return results;
         }
 
         var totalMethods = index.Methods.Size / ml.StructSize;
-        if (methodStart >= totalMethods)
+        if (totalMethods <= 0)
+        {
+            return results;
+        }
+
+        if (ml.UsesMethodSigs)
+        {
+            ReadMethodsWithMethodSigs(
+                stream,
+                index,
+                binaryIndex,
+                typeResolver,
+                imageEntry,
+                assemblyName,
+                typeDefIndex,
+                typeBitfield,
+                methodStart,
+                methodCount,
+                totalMethods,
+                declaringIsInterface,
+                results,
+                cancellationToken);
+            return results;
+        }
+
+        if (methodStart < 0 || methodStart >= totalMethods)
         {
             return results;
         }
@@ -3541,6 +3879,383 @@ public sealed class Il2CppMetadataReader
         }
 
         return results;
+    }
+
+    private static void ReadMethodsWithMethodSigs(
+        FileStream stream,
+        MetadataIndex index,
+        Il2CppBinaryIndex? binaryIndex,
+        TypeResolutionContext typeResolver,
+        ImageEntry imageEntry,
+        string assemblyName,
+        int typeDefIndex,
+        uint typeBitfield,
+        int methodStart,
+        int methodCount,
+        int totalMethods,
+        bool declaringIsInterface,
+        List<ParsedMethod> results,
+        CancellationToken cancellationToken)
+    {
+        var nonGeneratedCount = methodCount;
+        var generatedStart = -1;
+        var generatedCount = 0;
+        if ((typeBitfield & TypeDefHasGeneratedMethodsBit) != 0
+            && TryFindGeneratedMethodTypeInfo(stream, index, typeDefIndex, out var foundGenStart, out var foundGenCount))
+        {
+            generatedCount = (int)Math.Min(foundGenCount, (uint)methodCount);
+            nonGeneratedCount = methodCount - generatedCount;
+            generatedStart = foundGenStart;
+        }
+
+        if (nonGeneratedCount > 0 && methodStart >= 0 && methodStart < totalMethods)
+        {
+            var safeNonGenCount = Math.Min(nonGeneratedCount, totalMethods - methodStart);
+            ReadMethodSigSlice(
+                stream,
+                index,
+                binaryIndex,
+                typeResolver,
+                imageEntry,
+                assemblyName,
+                methodStart,
+                safeNonGenCount,
+                localIndexBase: 0,
+                isGenerated: false,
+                declaringIsInterface,
+                results,
+                cancellationToken);
+        }
+
+        if (generatedCount > 0 && generatedStart >= 0 && generatedStart < totalMethods)
+        {
+            var safeGenCount = Math.Min(generatedCount, totalMethods - generatedStart);
+            ReadMethodSigSlice(
+                stream,
+                index,
+                binaryIndex,
+                typeResolver,
+                imageEntry,
+                assemblyName,
+                generatedStart,
+                safeGenCount,
+                localIndexBase: nonGeneratedCount,
+                isGenerated: true,
+                declaringIsInterface,
+                results,
+                cancellationToken);
+        }
+    }
+
+    private static void ReadMethodSigSlice(
+        FileStream stream,
+        MetadataIndex index,
+        Il2CppBinaryIndex? binaryIndex,
+        TypeResolutionContext typeResolver,
+        ImageEntry imageEntry,
+        string assemblyName,
+        int globalStart,
+        int count,
+        int localIndexBase,
+        bool isGenerated,
+        bool declaringIsInterface,
+        List<ParsedMethod> results,
+        CancellationToken cancellationToken)
+    {
+        var ml = index.MethodLayout;
+        var w = index.Widths;
+        var buf = ReadBytesAt(
+            stream,
+            index.Methods.Offset + index.BodyOffsetDelta + (long)globalStart * ml.StructSize,
+            count * ml.StructSize,
+            index.BodyXorKey);
+        if (buf.Length < count * ml.StructSize)
+        {
+            count = buf.Length / ml.StructSize;
+        }
+
+        var totalParams = index.ParameterStructSize > 0 ? index.Parameters.Size / index.ParameterStructSize : 0;
+
+        for (var i = 0; i < count; i++)
+        {
+            if ((i & 0xFF) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var globalMethodIndex = globalStart + i;
+            var row = buf.AsSpan(i * ml.StructSize, ml.StructSize);
+            var nameIdx = BinaryPrimitives.ReadInt32LittleEndian(row.Slice(0, 4));
+            var paramStart = ReadIndex(row, ml.ParameterStartOffset, w.Parameter);
+            var genContainerIdx = ReadIndex(row, ml.GenericContainerIndexOffset, w.GenericContainer);
+            var flags = BinaryPrimitives.ReadUInt16LittleEndian(row.Slice(ml.FlagsOffset, 2));
+            var methodSigOffset = BinaryPrimitives.ReadInt32LittleEndian(row.Slice(ml.MethodSigOffsetField, 4));
+
+            var token = isGenerated
+                ? ReadGeneratedMethodToken(stream, index, globalMethodIndex)
+                : (imageEntry.MethodStart >= 0 && globalMethodIndex >= imageEntry.MethodStart
+                    ? 0x06000000u | (uint)(globalMethodIndex - imageEntry.MethodStart + 1)
+                    : 0u);
+
+            var hasSig = TryReadMethodSig(stream, index, methodSigOffset, out var returnTypeIdx, out var paramTypeIndices);
+            var methodName = ReadStringAt(stream, index, nameIdx) ?? $"Method_{localIndexBase + i}";
+            Il2CppResolvedType resolvedRet = default;
+            var hasRet = hasSig && typeResolver.TryResolveType(returnTypeIdx, out resolvedRet);
+            var returnType = hasRet ? resolvedRet.TypeName : null;
+            var returnIsByRef = hasRet && resolvedRet.IsByRef;
+            var genParams = ReadGenericParameterNames(stream, index, genContainerIdx);
+
+            ulong rva = 0;
+            ulong fileOffset = 0;
+            ulong va = 0;
+            if (binaryIndex != null && token != 0)
+            {
+                binaryIndex.TryGetMethodRva(assemblyName, token, -1, out rva, out fileOffset, out va);
+            }
+
+            var paramCount = paramTypeIndices.Length;
+            var parameters = new List<ParsedParam>(paramCount);
+            if (paramCount > 0)
+            {
+                byte[]? pBuf = null;
+                var availableParamNames = 0;
+                if (paramStart >= 0 && paramStart < totalParams && index.ParameterStructSize > 0)
+                {
+                    availableParamNames = Math.Min(paramCount, totalParams - paramStart);
+                    pBuf = ReadBytesAt(
+                        stream,
+                        index.Parameters.Offset + index.BodyOffsetDelta + (long)paramStart * index.ParameterStructSize,
+                        availableParamNames * index.ParameterStructSize,
+                        index.BodyXorKey);
+                    availableParamNames = Math.Min(availableParamNames, pBuf.Length / index.ParameterStructSize);
+                }
+
+                for (var p = 0; p < paramCount; p++)
+                {
+                    var pName = $"arg{p}";
+                    uint pToken = 0;
+                    if (pBuf != null && p < availableParamNames)
+                    {
+                        var pNameIdx = BinaryPrimitives.ReadInt32LittleEndian(pBuf.AsSpan(p * index.ParameterStructSize, 4));
+                        if (pNameIdx >= 0)
+                        {
+                            var readName = ReadStringAt(stream, index, pNameIdx);
+                            if (!string.IsNullOrWhiteSpace(readName))
+                            {
+                                pName = readName;
+                            }
+                        }
+
+                        pToken = 0x08000000u | (uint)(paramStart + p + 1);
+                    }
+
+                    var hasParamType = typeResolver.TryResolveType(paramTypeIndices[p], out var resolvedParam);
+                    var isByRef = hasParamType && resolvedParam.IsByRef;
+                    var isReadOnly = false;
+                    if (isByRef && pToken != 0)
+                    {
+                        var pAttrs = ReadCustomAttributesForToken(stream, index, typeResolver, imageEntry, pToken);
+                        for (var a = 0; a < pAttrs.Count; a++)
+                        {
+                            if (string.Equals(pAttrs[a], "IsReadOnlyAttribute", StringComparison.Ordinal))
+                            {
+                                isReadOnly = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    parameters.Add(new ParsedParam(
+                        p,
+                        pName,
+                        hasParamType ? resolvedParam.TypeName : null,
+                        hasParamType ? resolvedParam.Attributes : (ushort)0,
+                        isByRef,
+                        isReadOnly));
+                }
+            }
+
+            var mods = FormatMethodModifiers(flags, declaringIsInterface);
+            results.Add(new ParsedMethod
+            {
+                Name = methodName,
+                Modifiers = mods,
+                ReturnTypeName = returnType,
+                ReturnIsByRef = returnIsByRef,
+                Flags = flags,
+                Token = token,
+                MethodIndex = -1,
+                Rva = rva,
+                FileOffset = fileOffset,
+                Va = va,
+                GenericParameters = genParams,
+                Parameters = parameters
+            });
+        }
+    }
+
+    private static bool TryReadMethodSig(
+        FileStream stream,
+        MetadataIndex index,
+        int methodSigOffset,
+        out int returnTypeIndex,
+        out int[] parameterTypeIndices)
+    {
+        returnTypeIndex = -1;
+        parameterTypeIndices = Array.Empty<int>();
+        var typeWidth = index.Widths.Type;
+        if (methodSigOffset < 0
+            || index.MethodSigs.Size <= 0
+            || (long)methodSigOffset + typeWidth + 1 > index.MethodSigs.Size)
+        {
+            return false;
+        }
+
+        var available = index.MethodSigs.Size - methodSigOffset;
+        var baseFileOffset = index.MethodSigs.Offset + index.BodyOffsetDelta + methodSigOffset;
+        if (baseFileOffset < 0 || baseFileOffset + typeWidth + 1 > stream.Length)
+        {
+            return false;
+        }
+
+        var initialLen = (int)Math.Min(available, typeWidth + 5 + 16 * typeWidth);
+        var headerBytes = ReadBytesAt(stream, baseFileOffset, initialLen, index.BodyXorKey);
+        if (headerBytes.Length < typeWidth + 1)
+        {
+            return false;
+        }
+
+        returnTypeIndex = ReadIndex(headerBytes, 0, typeWidth);
+        var pos = typeWidth;
+        if (!TryReadCompressedUInt32(headerBytes, ref pos, out var rawParamCount)
+            || rawParamCount > MaxMethodSigParams)
+        {
+            return false;
+        }
+
+        var paramCount = (int)rawParamCount;
+        if (paramCount == 0)
+        {
+            return true;
+        }
+
+        var neededParamBytes = (long)paramCount * typeWidth;
+        if (pos + neededParamBytes > available || baseFileOffset + pos + neededParamBytes > stream.Length)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> paramBytes;
+        if (pos + neededParamBytes <= headerBytes.Length)
+        {
+            paramBytes = headerBytes.AsSpan(pos, (int)neededParamBytes);
+        }
+        else
+        {
+            var fullParamBytes = ReadBytesAt(stream, baseFileOffset + pos, (int)neededParamBytes, index.BodyXorKey);
+            if (fullParamBytes.Length < neededParamBytes)
+            {
+                return false;
+            }
+            paramBytes = fullParamBytes;
+        }
+
+        var paramTypes = new int[paramCount];
+        for (var i = 0; i < paramCount; i++)
+        {
+            paramTypes[i] = ReadIndex(paramBytes, i * typeWidth, typeWidth);
+        }
+
+        parameterTypeIndices = paramTypes;
+        return true;
+    }
+
+    private static bool TryFindGeneratedMethodTypeInfo(
+        FileStream stream,
+        MetadataIndex index,
+        int targetTypeDefIndex,
+        out int generatedMethodStart,
+        out uint generatedMethodCount)
+    {
+        generatedMethodStart = -1;
+        generatedMethodCount = 0;
+        const int entrySize = 12;
+        var slice = index.GeneratedMethodTypeInfos;
+        var count = slice.Size / entrySize;
+        if (count <= 0)
+        {
+            return false;
+        }
+
+        var lo = 0;
+        var hi = count - 1;
+        Span<byte> entry = stackalloc byte[entrySize];
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            var fileOff = slice.Offset + index.BodyOffsetDelta + (long)mid * entrySize;
+            if (fileOff < 0 || fileOff + entrySize > stream.Length)
+            {
+                return false;
+            }
+
+            stream.Position = fileOff;
+            if (stream.Read(entry) != entrySize)
+            {
+                return false;
+            }
+            ApplyXorInPlace(entry, fileOff, index.BodyXorKey);
+
+            var typeIdx = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(0, 4));
+            if (typeIdx == targetTypeDefIndex)
+            {
+                generatedMethodStart = BinaryPrimitives.ReadInt32LittleEndian(entry.Slice(4, 4));
+                generatedMethodCount = BinaryPrimitives.ReadUInt32LittleEndian(entry.Slice(8, 4));
+                return generatedMethodStart >= 0 && generatedMethodCount > 0;
+            }
+
+            if (typeIdx < targetTypeDefIndex)
+            {
+                lo = mid + 1;
+            }
+            else
+            {
+                hi = mid - 1;
+            }
+        }
+
+        return false;
+    }
+
+    private static uint ReadGeneratedMethodToken(FileStream stream, MetadataIndex index, int globalMethodIndex)
+    {
+        var tokenCount = index.GeneratedMethodTokens.Size / 4;
+        if (tokenCount <= 0 || tokenCount > index.TotalMethods)
+        {
+            return 0;
+        }
+
+        var generatedMethodsStart = index.TotalMethods - tokenCount;
+        var tokenIdx = globalMethodIndex - generatedMethodsStart;
+        if (tokenIdx < 0 || tokenIdx >= tokenCount)
+        {
+            return 0;
+        }
+
+        var fileOff = index.GeneratedMethodTokens.Offset + index.BodyOffsetDelta + (long)tokenIdx * 4;
+        if (fileOff < 0 || fileOff + 4 > stream.Length)
+        {
+            return 0;
+        }
+
+        Span<byte> buf = stackalloc byte[4];
+        stream.Position = fileOff;
+        if (stream.Read(buf) != 4)
+        {
+            return 0;
+        }
+        ApplyXorInPlace(buf, fileOff, index.BodyXorKey);
+        return BinaryPrimitives.ReadUInt32LittleEndian(buf);
     }
 
     private static void AssignSharedRvaAliases(List<ParsedMethod> methods)
@@ -3714,6 +4429,7 @@ public sealed class Il2CppMetadataReader
     private static List<ParsedProperty> ReadProperties(
         FileStream stream,
         MetadataIndex index,
+        ImageEntry imageEntry,
         int propertyStart,
         int propertyCount,
         List<ParsedMethod> declaringMethods)
@@ -3733,15 +4449,21 @@ public sealed class Il2CppMetadataReader
 
         var safeCount = Math.Min(propertyCount, totalProps - propertyStart);
         var buf = ReadBytesAt(stream, index.Properties.Offset + index.BodyOffsetDelta + (long)propertyStart * psz, safeCount * psz, index.BodyXorKey);
+        safeCount = Math.Min(safeCount, buf.Length / psz);
         var methodWidth = index.Widths.Method;
 
         for (var i = 0; i < safeCount; i++)
         {
+            var globalPropertyIndex = propertyStart + i;
             var off = i * psz;
             var nameIdx = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(off, 4));
             var getIdx = ReadIndex(buf, off + 4, methodWidth);
             var setIdx = ReadIndex(buf, off + 4 + methodWidth, methodWidth);
-            var token = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(off + psz - 4, 4));
+            var token = index.UsesTokenlessMembers
+                ? (imageEntry.PropertyStart >= 0 && globalPropertyIndex >= imageEntry.PropertyStart
+                    ? 0x17000000u | (uint)(globalPropertyIndex - imageEntry.PropertyStart + 1)
+                    : 0u)
+                : BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(off + psz - 4, 4));
 
             var name = ReadStringAt(stream, index, nameIdx) ?? $"Property_{i}";
             var getter = getIdx >= 0 && getIdx < declaringMethods.Count ? declaringMethods[getIdx] : null;
@@ -3814,6 +4536,7 @@ public sealed class Il2CppMetadataReader
         FileStream stream,
         MetadataIndex index,
         TypeResolutionContext typeResolver,
+        ImageEntry imageEntry,
         int eventStart,
         int eventCount,
         List<ParsedMethod> declaringMethods)
@@ -3833,16 +4556,22 @@ public sealed class Il2CppMetadataReader
 
         var safeCount = Math.Min(eventCount, totalEvents - eventStart);
         var buf = ReadBytesAt(stream, index.Events.Offset + index.BodyOffsetDelta + (long)eventStart * esz, safeCount * esz, index.BodyXorKey);
+        safeCount = Math.Min(safeCount, buf.Length / esz);
         var w = index.Widths;
 
         for (var i = 0; i < safeCount; i++)
         {
+            var globalEventIndex = eventStart + i;
             var off = i * esz;
             var nameIdx = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(off, 4));
             var typeIdx = ReadIndex(buf, off + 4, w.Type);
             var addIdx = ReadIndex(buf, off + 4 + w.Type, w.Method);
             var removeIdx = ReadIndex(buf, off + 4 + w.Type + w.Method, w.Method);
-            var token = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(off + esz - 4, 4));
+            var token = index.UsesTokenlessMembers
+                ? (imageEntry.EventStart >= 0 && globalEventIndex >= imageEntry.EventStart
+                    ? 0x14000000u | (uint)(globalEventIndex - imageEntry.EventStart + 1)
+                    : 0u)
+                : BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(off + esz - 4, 4));
 
             var name = ReadStringAt(stream, index, nameIdx) ?? $"Event_{i}";
             var addMethod = addIdx >= 0 && addIdx < declaringMethods.Count ? declaringMethods[addIdx] : null;
@@ -3890,6 +4619,7 @@ public sealed class Il2CppMetadataReader
 
         var safeCount = Math.Min(fieldCount, totalFields - fieldStart);
         var buf = ReadBytesAt(stream, index.Fields.Offset + index.BodyOffsetDelta + (long)fieldStart * fsz, safeCount * fsz, index.BodyXorKey);
+        safeCount = Math.Min(safeCount, buf.Length / fsz);
         var fieldOffsets = !isEnum ? binaryIndex?.TryGetFieldOffsets(typeDefIndex, safeCount) : null;
 
         Dictionary<string, string>? propTypes = null;
@@ -3915,7 +4645,11 @@ public sealed class Il2CppMetadataReader
             var off = i * fsz;
             var nameIdx = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(off, 4));
             var typeIdx = ReadIndex(buf, off + 4, index.Widths.Type);
-            var token = BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(off + fsz - 4, 4));
+            var token = index.UsesTokenlessMembers
+                ? (imageEntry.FieldStart >= 0 && globalFieldIndex >= imageEntry.FieldStart
+                    ? 0x04000000u | (uint)(globalFieldIndex - imageEntry.FieldStart + 1)
+                    : 0u)
+                : BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(off + fsz - 4, 4));
 
             var name = ReadStringAt(stream, index, nameIdx) ?? $"field_{i}";
             var hasResolved = typeResolver.TryResolveType(typeIdx, out var resolved);
@@ -4276,7 +5010,7 @@ public sealed class Il2CppMetadataReader
         {
             var rawCtor = BinaryPrimitives.ReadUInt32LittleEndian(blob.AsSpan(pos + i * 4, 4));
             var ctorMethodIdx = index.EncodedAttributeConstructors
-                ? DecodeMethodDefinitionIndex(rawCtor)
+                ? DecodeMethodDefinitionIndex(rawCtor, index.EncodedAttributeMethodDefUsage)
                 : unchecked((int)rawCtor);
             if (ctorMethodIdx < 0 || ctorMethodIdx >= index.TotalMethods)
             {
@@ -4310,12 +5044,11 @@ public sealed class Il2CppMetadataReader
 
     /// <summary>
     /// Decodes an <c>EncodedMethodIndex</c> (Unity 6000.5+ attribute constructors): the top three bits hold the
-    /// metadata usage kind and bits 1..28 the index. Only method definitions map to a declaring type;
-    /// generic method specs live in the native binary and yield -1.
+    /// metadata usage kind (3 in v107, 2 in v112) and bits 1..28 the index. Only method definitions map to a
+    /// declaring type; generic method specs live in the native binary and yield -1.
     /// </summary>
-    private static int DecodeMethodDefinitionIndex(uint encoded)
+    private static int DecodeMethodDefinitionIndex(uint encoded, uint methodDefinitionUsage)
     {
-        const uint methodDefinitionUsage = 3;
         return encoded >> 29 == methodDefinitionUsage
             ? (int)((encoded & 0x1FFFFFFEu) >> 1)
             : -1;
@@ -4698,24 +5431,24 @@ public sealed class Il2CppMetadataReader
         int nestedStart,
         int nestedCount)
     {
+        const int elementWidth = 4;
         var results = new List<int>(Math.Max(0, nestedCount));
-        var width = index.Widths.NestedType;
-        if (nestedCount <= 0 || nestedStart < 0 || width <= 0)
+        if (nestedCount <= 0 || nestedStart < 0 || index.NestedTypes.Size < elementWidth)
         {
             return results;
         }
 
-        var totalEntries = index.NestedTypes.Size / width;
+        var totalEntries = index.NestedTypes.Size / elementWidth;
         if (nestedStart >= totalEntries)
         {
             return results;
         }
 
         var safeCount = Math.Min(nestedCount, totalEntries - nestedStart);
-        var buf = ReadBytesAt(stream, index.NestedTypes.Offset + index.BodyOffsetDelta + (long)nestedStart * width, safeCount * width, index.BodyXorKey);
+        var buf = ReadBytesAt(stream, index.NestedTypes.Offset + index.BodyOffsetDelta + (long)nestedStart * elementWidth, safeCount * elementWidth, index.BodyXorKey);
         for (var i = 0; i < safeCount; i++)
         {
-            var nestedTdIdx = ReadIndex(buf, i * width, width);
+            var nestedTdIdx = BinaryPrimitives.ReadInt32LittleEndian(buf.AsSpan(i * elementWidth, elementWidth));
             if (nestedTdIdx >= 0 && nestedTdIdx < index.Types.Length)
             {
                 results.Add(nestedTdIdx);
