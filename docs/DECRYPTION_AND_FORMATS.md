@@ -1,6 +1,6 @@
 # Decryption Scope & Special Formats
 
-AssetStudio focuses on standard Unity containers (`UnityFS`, `UnityArchive`, `UnityRaw`, `UnityWeb`, plain `SerializedFile`, and stored `APK`/`OBB`/`ZIP` archives). This document clarifies what is supported for encrypted/obfuscated files, how user-supplied profiles work, and which third-party container formats remain outside scope.
+AssetStudio focuses on standard Unity containers (`UnityFS`, `UnityArchive`, `UnityRaw`, `UnityWeb`, plain `SerializedFile`, and stored `APK`/`OBB`/`AAB`/`ZIP` archives) plus pure-C# external middleware containers (`FMOD`, `Wwise`, `CRIWARE`). This document clarifies what is supported for encrypted/obfuscated files, how user-supplied profiles work, and how third-party containers and platform layouts are handled.
 
 ## 1. Capability Levels
 
@@ -92,15 +92,44 @@ Advanced users can place managed `.dll` plugins implementing `AssetStudio.IStrea
 
 > Keep personal keys and custom profiles local — never commit proprietary keys or game data into public repositories or attach them to public bug reports.
 
-## 3. Out-of-Scope Third-Party Containers & Platform Layouts
+## 3. Third-Party Middleware Containers, Key Profiles & Platform Layouts
 
 | Format / Platform | Status | Notes |
 | --- | --- | --- |
-| **FMOD Studio `.bank`** | Not supported | External middleware container outside Unity `AudioClip` assets. |
-| **Wwise `.bnk` / `.wem`** | Not supported | External middleware sound banks; use dedicated Wwise tools. |
-| **CRIWARE `.acb` / `.awb` / `.usm` / `.cpk`** | Not supported | External middleware audio/video/archive containers. |
-| **Nintendo Switch swizzled textures** | Supported (Tegra X1 block-linear) | Standard block-linear formats (RGBA32, BGRA32, RGBA64/Half/Float, BC1–BC7, ASTC 4x4–12x12) and mip chains are deswizzled (`v0.21.0+`); unknown platform blobs fail cleanly with diagnostics. |
-| **Tuanjie (`2022.3.*t*`) & Unity `7000.0.0a22`** | Supported (validated fixtures) | Standard Tuanjie 1.0–1.11.2+ (incl. ACL & Virtual Geometry) and Unity `7000.0.0a22` (SharedTypeTrees, UnityFS v9) are validated in CI; encrypted UnityCN bundles still require a user-supplied key/adapter. |
+| **FMOD Studio (`.bank`, `.fsb`)** | Supported (pure-C# streaming + user key profiles) | Inspects events/streams and decodes PCM, IMA-ADPCM, FADPCM, GCADPCM (`.wav`) and Vorbis (`.ogg`). Encrypted `.bank`/`.fsb` banks accept user-supplied XOR keys via `--key-profile`, `--fmod-key`, and `--fmod-xor-mode` (`auto`, `plain`, `bitreverse`, `bitreversedata`), failing closed on wrong keys. |
+| **Wwise (`.bnk`, `.wem`)** | Supported (pure-C# streaming) | Inspects banks/events and decodes PCM, IEEE-Float, IMA-ADPCM, Vorbis, Wwise Opus (`0x3039`/`0x3040`/`0x3041`), and Wwise XMA/XMA2 (`0x0165`/`0x0166`) directly to PCM16 `.wav` (`--decode-audio`) or exports raw `.opus`/`.xma` payloads, failing closed on corrupt packets. |
+| **CRIWARE (`.acb`, `.awb`, `.hca`, `.cpk`, `.usm`)** | Supported (pure-C# streaming + user key profiles) | Decodes ADX v3/v4 and HCA (`.wav`) with user-supplied Type 1 / Type 56 + 16-bit subKey profiles (`--key-profile`, `--key`, `--hca-subkey`, CRC-16 verified); inspects/extracts `.cpk` archives with CRI LCG XOR `@UTF` decryption, streaming CRILAYLA decompression, optional content XOR key, and strict path-traversal/symlink guards; demuxes `.usm` Sofdec tracks and decodes `@SFA` audio (including encrypted HCA). |
+| **Nintendo Switch swizzled textures** | Supported (Tegra X1 block-linear) | Standard block-linear formats (RGBA32, BGRA32, RGBA64/Half/Float, BC1–BC7, ASTC 4x4–12x12) and mip chains are deswizzled; unknown platform blobs fail cleanly with diagnostics. |
+| **Tuanjie (`2022.3.*t*`), Unity `6000.7` & `7000.0.0a22`** | Supported (validated fixtures) | Standard Tuanjie 1.0–1.11.2+ (incl. ACL & Virtual Geometry), Unity `6000.7.1f1` (format 26, `tthm` v33, UnityFS v9, IL2CPP v112), and Unity `7000.0.0a22` (format 28, SharedTypeTrees, UnityFS v9, IL2CPP v112) are validated; encrypted UnityCN bundles still require a user-supplied key/adapter. |
+
+### External middleware key profile JSON (`--key-profile`)
+
+Pass `--key-profile <path.json>` to `middleware-scan`, `middleware-inspect`, `middleware-export`, or `middleware-demux` (or configure profiles in the GUI) to supply scoped or global keys for CRIWARE HCA and FMOD FSB5/`.bank`:
+
+```json
+{
+  "schemaVersion": 1,
+  "criwareHcaKeys": [
+    {
+      "name": "sample-hca-bank",
+      "pattern": "*bgm*.acb",
+      "keyCode": "0x0123456789ABCDEF",
+      "subKey": "0x1234",
+      "cipherType": 56
+    }
+  ],
+  "fmodFsbKeys": [
+    {
+      "name": "sample-fmod-bank",
+      "pattern": "*.bank",
+      "fsbKey": "example-key-or-hex:00112233",
+      "cipherMode": "Auto"
+    }
+  ]
+}
+```
+
+Valid `cipherMode` values are `Auto`, `BitReversedKeyXor`, `PlainXor`, and `BitReversedDataXor`. AssetStudio does not crack unknown middleware keys automatically; a wrong or missing key fails closed with an explicit diagnostic.
 
 ## 4. Interpreting Load & Parsing Diagnostics
 
@@ -108,5 +137,5 @@ When a file fails to open or export, check the diagnostic category before assumi
 
 1. **Encrypted / profile mismatch:** `scan` classifies the file as `Encrypted`, or a profile with `validateUnityHeader: true` rejects the decrypted header because the key, IV, padding, or `skipBytes` offset does not match.
 2. **Missing external data:** objects load, but export/preview logs `MissingStreamedResource` or `MissingAssembly` — this means companion `.resS`/`.resource`, external `.assets`, or `Managed` assemblies are missing (not a decryption error).
-3. **Unknown or unsupported format:** `scan` classifies the file as `Other` (for example, FMOD `.bank`, Wwise `.wem`, or non-Unity data files).
+3. **Unknown or unsupported format:** `scan` classifies non-Unity files as `Other` (use `middleware-scan` / `middleware-inspect` for FMOD `.bank`/`.fsb`, Wwise `.bnk`/`.wem`, or CRIWARE `.acb`/`.awb`/`.hca`/`.cpk`/`.usm` containers).
 4. **Parsing / truncated file failure:** header validates as Unity, but reading an object throws `EndOfStreamException` or `InvalidDataException`, indicating a truncated file, unsupported Unity format version, or modified TypeTree/class layout.

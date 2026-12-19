@@ -1,6 +1,6 @@
 # Export formats: what is kept and what is lost
 
-No export format holds everything a Unity asset had. This page lists, per format, what comes out, what is approximated and what is dropped, so you can pick the right one. All formats and options below are included in release `v0.20.1`.
+No export format holds everything a Unity asset had. This page lists, per format, what comes out, what is approximated and what is dropped, so you can pick the right one.
 
 ## Images
 
@@ -21,7 +21,9 @@ Mipmaps: only the top level is exported, except with the mipmap export of the te
 | ADPCM clips | `.wav` | Decoded. FMOD pads the clip to whole 64-sample blocks, so a few silent samples can appear at the end. Unity does the same. |
 | Vorbis clips (FSB5) | `.wav` when the GUI's audio conversion is on (decoded with FFmpeg), otherwise `.ogg` | The `.ogg` holds the original Vorbis stream without re-encoding. |
 | MP3 / AAC clips | original data (`.mp3`, `.m4a`) | Not re-encoded. |
-| FMOD `.bank`, Wwise, CRIWARE files outside Unity assets | – | Not supported. |
+| FMOD Studio (`.bank`, `.fsb`) | `.wav` (PCM/IMA-ADPCM/FADPCM/GCADPCM), `.ogg` (Vorbis), or raw payload | Extracted via pure-C# middleware modules (GUI & CLI `middleware-export`). Encrypted banks accept user-supplied XOR key profiles (`--key-profile` / `--fmod-key`). |
+| Wwise (`.bnk`, `.wem`) | `.wav` (PCM/IEEE-Float/IMA-ADPCM/Vorbis, plus Opus `0x3039`/`0x3040`/`0x3041` & XMA/XMA2 `0x0165`/`0x0166` via `--decode-audio`), `.ogg`, or raw `.opus`/`.xma` | Extracted via pure-C# middleware modules (GUI & CLI `middleware-export`). Corrupt or truncated packets fail closed. |
+| CRIWARE (`.acb`, `.awb`, `.hca`, `.cpk`, `.usm`) | `.wav` (ADX v3/v4, HCA incl. encrypted Type 1/56 + subKey), `.cpk` extracted entries (CRILAYLA/XOR), `.usm` demuxed elementary tracks & `@SFA` `.wav` | Extracted via pure-C# middleware modules (GUI & CLI `middleware-export` / `middleware-demux`) with strict path-traversal and CRC-16 checks. |
 
 ## 3D models
 
@@ -47,13 +49,15 @@ Unity shaders are not converted. A custom or URP/HDRP shader becomes the closest
 | `MonoBehaviour`, `ScriptableObject` | `.json` with the serialized fields | Needs TypeTrees or the game's assemblies. `[SerializeReference]` objects are written with their class name. |
 | `TextAsset`, `Font`, `VideoClip`, `MovieTexture` | original bytes | Not converted. |
 | `Shader` | ShaderLab text (`.shader`) | Rebuilt from the compiled shader. Compiled programs stay compiled (disassembly where available). This is not the original source. |
+| `ComputeShader` | Unity `.compute` (plus optional `.compute.meta` and `.disasm.txt`) | Reconstructs kernel `#pragma` directives, `[numthreads(...)]`, constant buffer/resource declarations, and optional managed DXBC/SPIR-V/WGSL disassembly across Unity `2017.4–7000.0` (incl. `6000.7` format 26, `7000.0` format 28, and WebGPU). |
 
 ## Unity project, prefab and `.unitypackage`
 
 Rebuilds scenes and prefabs as Unity YAML 1.1 files with deterministic `.meta` GUIDs (compatible with both Unity 2019–2022 and Unity 6 `internalIDToNameTable`):
 
 - textures become `.png` (normal maps receive `textureType: 1`, `sRGBTexture: 0`) via bounded parallel encoding;
-- **all scene meshes, rigged meshes, and converted terrains become binary `.fbx`** through the shared `ModelConverter` + `ModelExporter.ExportFbx` pipeline (preserving multi-submeshes, UV0–UV7, blend shapes, and exact 1:1 `SkinnedMeshRenderer` active bone/bindpose alignment);
+- **all scene meshes, rigged meshes, and mesh-mode terrains become binary `.fbx`** through the shared `ModelConverter` + `ModelExporter.ExportFbx` pipeline (preserving multi-submeshes, UV0–UV7, blend shapes, and exact 1:1 `SkinnedMeshRenderer` active bone/bindpose alignment);
+- **additive multi-scenes, Prefab Variants, native `TerrainData`, and Timelines:** supports multiple additive/chunk scenes (`--additive-scene` with `EditorBuildSettings.asset`), multi-level Prefab Variants with property/component overrides (disable with `--no-prefab-variants`), streaming native `TerrainData` reconstruction (`--terrain-mode native` / `--native-terrain`: heightmaps, `m_Holes`/`m_HolesLOD`, tree prototypes/instances, v5 `m_DetailDatabase`, `.terrainlayer` assets, and neighbor tile linking via `TerrainNeighborLinker.cs`), and `PlayableDirector` / `.playable` `TimelineAsset` Animation, Activation, and Audio tracks with scene bindings (disable with `--no-timelines`);
 - colliders (`BoxCollider`, `SphereCollider`, `CapsuleCollider`, `MeshCollider`) and `LODGroup` components are serialized natively, with options to filter by target LOD level and emit auxiliary `Assets/Colliders/*.obj` meshes;
 - materials keep their original serialized properties while aliasing URP/ShaderGraph base color and normal textures (`_BaseMap`/`_BaseColorMap` → `_MainTex`, `_BaseColor` → `_Color`, normal → `_BumpMap`) when falling back to Built-in `Standard`;
 - `MonoBehaviour` YAML fields stream collections, dictionaries, and `byte[]` arrays incrementally **with no arbitrary element cutoff by default**; if optional safety guardrails (`MaxYamlSerializationDepth`, `MaxYamlCollectionElements`, `MaxYamlByteArrayLength`) are configured and hit, `ExportManifest.json` sets `status: "Partial"`, `isPartial: true`, and records every affected asset, field path, limit, and omitted count in `truncationDiagnostics` and `diagnostics`;
@@ -63,9 +67,9 @@ Rebuilds scenes and prefabs as Unity YAML 1.1 files with deterministic `.meta` G
 
 Exact vs. approximate conversions:
 
-- **Exact / preserved:** Transform hierarchy, active/inactive flags, layers/tags (`TagManager.asset`), deterministic GUIDs, multi-submesh topology, active skinning bones & bindposes, collider dimensions, `LODGroup` transitions, and `MonoBehaviour` serialized values.
-- **Approximate / not reconstructed 1:1:** Custom/URP/HDRP shaders fall back to Built-in `Standard` (custom HLSL/ShaderGraph math is not converted); `Terrain` exports as a converted `.fbx` mesh + baked splatmap texture rather than a native `.asset` terrain; IL2CPP scripts export as stubs without native method bodies.
-- **Validation:** Verified via the automated Unity Editor roundtrip test suite (`UnityEditorRoundtripTests`) on Unity `6000.3.18f1` and manual batch imports of populated multi-submesh/rigged scenes.
+- **Exact / preserved:** Transform hierarchy, additive multi-scene structure, Prefab Variant overrides, active/inactive flags, layers/tags (`TagManager.asset`), deterministic GUIDs, multi-submesh topology, active skinning bones & bindposes, collider dimensions, `LODGroup` transitions, native `TerrainData` heightmaps/holes/trees/details/neighbors (in native terrain mode), `PlayableDirector`/`TimelineAsset` tracks & bindings, and `MonoBehaviour` serialized values.
+- **Approximate / not reconstructed 1:1:** Custom/URP/HDRP shaders fall back to Built-in `Standard` unless `--render-pipeline auto|urp|hdrp` maps official SRP shaders/GUIDs (custom HLSL/ShaderGraph math is not converted); mesh-mode `Terrain` exports as a converted `.fbx` mesh + baked splatmap texture; IL2CPP scripts export as compilable structural stubs without native method bodies.
+- **Validation:** Verified via automated Unity Editor roundtrip checks (`UnityEditorRoundtripTests`, `Unity60007FixtureAndAdvancedReconstructionTests`, CLI `unity-roundtrip`) across Unity `2022.3.62f3`, `6000.0.85f2`, `6000.3.18f1`, and `6000.7.1f1`.
 
 ## C# scripts
 

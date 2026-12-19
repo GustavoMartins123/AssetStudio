@@ -35,9 +35,28 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `list <path> [--type <ClassID>] [--filter <text>] [--format text\|json\|jsonl\|csv]` | Lists the assets inside the files. `--type` takes a class name or number (`Texture2D`, `28`). `--filter` matches part of the asset name, container path or serialized file name, ignoring case. |
 | `inspect <path> --path-id <id> [--file <serialized file name>] [--format text\|json]` | Shows one asset: source file, container path, byte range, Unity version and its TypeTree dump. |
 | `export <path> --output <dir> [options]` | Converts and writes assets (see below). |
-| `export-object <path> <mode> --file <sf> --path-id <id> --output <dir>` | GUI-parity single/hierarchy object export: `mipmaps`, `exr`, `tiff`, `atlas`, `raw`, `dump`, `scene-glb`, `merge-glb`, `split-glb`, `prefab`, `unitypackage` (from `v0.21.1`). |
-| `extract-bundle <bundle> --output <dir>` | Decompresses and extracts raw bundle entries to disk (from `v0.21.1`). |
-| `export-live2d <path> --output <dir> [--report <json>]` | Discovers and exports complete Live2D Cubism 3/4/5 models (`.moc3`, `.model3.json`, textures, motions, expressions, physics) with diagnostics (from `v0.21.0`). |
+| `export-scene <input> --output <dir-or-file> [options]` | Unified headless scene, prefab, additive multi-scene, Prefab Variant, UI Canvas, ParticleSystem, `PlayableDirector`/`TimelineAsset`, native/mesh `Terrain`, `.glb`/`.gltf`/`.fbx`/`.unity`/`.prefab`/`.unitypackage` exporter (`--mode`, `--additive-scene`, `--terrain-mode mesh\|native`, `--render-pipeline builtin\|auto\|urp\|hdrp`, `--script-recovery-mode`, `--no-timelines`, `--no-prefab-variants`, `--verify-unity-editor`, `--format text\|json`). |
+| `unity-roundtrip <unity-project-dir> [options]` | Verifies an exported Unity project via Unity Editor batchmode or offline integrity audit (`--unity-editor-exe`, `--report`, `--require-editor`, `--format text\|json`). |
+| `batch-export <path> --output <dir> [options]` | Deterministic, checksum-resumable batch exporter with shared GUI/CLI v2 presets, path templates, `SpriteAtlas` metadata, GLB/glTF/FBX validation, and USDA/USDZ capability assessment (`--preset`, `--layout`, `--resume`, `--assess-usd`, `--format text\|json`). |
+| `export-object <path> <mode> --file <sf> --path-id <id> --output <dir>` | GUI-parity single/hierarchy object export: `mipmaps`, `exr`, `tiff`, `atlas`, `raw`, `dump`, `scene-glb`, `merge-glb`, `split-glb`, `prefab`, `unitypackage`. |
+| `extract-bundle <bundle> --output <dir>` | Decompresses and extracts raw bundle entries to disk. |
+| `export-live2d <path> --output <dir> [--report <json>]` | Discovers and exports complete Live2D Cubism 3/4/5 models (`.moc3`, `.model3.json`, textures, motions, expressions, physics) with diagnostics. |
+| `compute inspect <input> [--name <filter>] [--platform <renderer>] [--kernel <name>] [--disasm] [--format text\|json\|ndjson]` | Inspects compiled Unity `ComputeShader` (ClassID 72) assets across Unity `2017.4–7000.0` (incl. `6000.7` format 26, `7000.0` format 28, and WebGPU): variants, kernels, thread groups, keywords, resource bindings, and optional managed DXBC/SPIR-V/WGSL disassembly. |
+| `compute export <input> --output <dir> [--name <filter>] [--platform <renderer>] [--disasm] [--meta] [--format text\|json\|ndjson]` | Reconstructs `.compute` source files (with optional `.compute.meta` and `.disasm.txt` disassembly). |
+| `addressables-inspect <catalog.json\|catalog.bin> [--format text\|json]` | Inspects Addressables v1 (`catalog.json`) or v2 binary (`catalog.bin`) catalogs, listing entries, bundle locations, keys, and dependencies. |
+| `addressables-verify <catalog.json\|catalog.bin> [--hash <file.hash>] [--format text\|json]` | Verifies Addressables v1/v2 catalog structure and sidecar or explicit `.hash` digest integrity. |
+| `addressables-update <catalog.json\|catalog.bin> <modified-bundle> -o <out-catalog> [options]` | Atomically updates bundle CRC32, size, optional MD5 hash (`--update-bundle-hash`), and sidecar `.hash` (`--create-hash`, `--no-sidecar-hash`, `--no-backup`, `--overwrite`) in v1 or v2 catalogs with read-back verification. |
+| `middleware-modules [--format text\|json]` | Lists registered pure-C# external middleware modules (`criware-audio`, `external-auxiliary`, `external-video`, `fmod-audio`, `wwise-audio`), supported extensions, and capabilities. |
+| `middleware-scan <dir> [--no-recursive] [--probe-unknown] [key options] [--format text\|json\|jsonl\|ndjson]` | Scans a folder for FMOD (`.bank`/`.fsb`), Wwise (`.bnk`/`.wem`), CRIWARE (`.acb`/`.awb`/`.hca`/`.cpk`/`.usm`), and external auxiliary/video files. |
+| `middleware-inspect <file> [key options] [--format text\|json]` | Inspects a middleware bank, `.cpk` archive, or `.usm` video container, printing streams, cues/events, Unity project associations, metadata, and diagnostics. |
+| `middleware-export <file-or-dir> -o <dir> [--stream <id>] [--raw] [--decode-audio] [key options] [--no-metadata] [--no-recursive] [--format text\|json]` | Exports decoded WAV/OGG audio, raw payloads, CRIWARE `.cpk` archive entries (with CRILAYLA/XOR support and path confinement), or elementary streams. `--decode-audio` decodes Wwise Opus (`0x3039`/`0x3040`/`0x3041`), Wwise XMA/XMA2 (`0x0165`/`0x0166`), and USM `@SFA` audio directly to PCM16 WAV. |
+| `middleware-demux <file> -o <dir> [--track <id>] [--decode-audio] [key options] [--no-metadata] [--format text\|json\|ndjson]` | Demuxes elementary video, audio, subtitle, and alpha tracks from CRIWARE Sofdec (`.usm`) containers (with optional encrypted HCA `@SFA` audio decoding to PCM16 WAV). |
+| `deps \| impact \| snapshot \| compare\|diff` | Structured dependency graph analysis, change impact analysis, build snapshots, and baseline-vs-target build comparison (`--format summary\|json\|jsonl\|ndjson\|csv`). |
+| `plugins <list\|inspect\|verify\|conformance\|enable\|disable\|run\|invoke>` | Manages, verifies, and runs `AssetStudio.Sdk` extensions (in-process or isolated out-of-process worker). |
+| `profiles <list\|inspect\|validate\|test>` | Lists, inspects, validates, and tests declarative `DecryptionProfile` JSON files against target files. |
+| `recipe <validate\|run> <recipe.json> [options]` | Validates and runs multi-step headless automation recipes with dry-run and resume manifests. |
+| `tx-probe \| tx-repack \| tx-edit-field \| tx-edit-transform \| tx-verify \| tx-recover` | Journaled transactional editing, verification, and crash-recovery commands. |
+| `diagnostics-report [--input <logFile>] --output <outFile> [--format json\|text]` | Generates redacted diagnostic reports for troubleshooting and bug triage. |
 | `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates a verified edited standalone file or UnityFS bundle (uncompressed, LZ4, or LZ4HC; re-encrypted automatically when matched by a reversible `DecryptionProfile`) and an exact `.bak` of its source (`v0.21.0`–`v0.22.0`). |
 | `edit-texture <input> <path-id> <image-file> <new-output-directory> [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with optional UnityFS LZ4/LZ4HC repacking and Addressables catalog update (`v0.21.1`). |
 | `edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields (supports embedded or external `--type-tree` schemas; `v0.21.1`–`v0.22.0`). |
@@ -204,9 +223,35 @@ Files go to `<output>/<Type>/<name>.<ext>`. Both the CLI and GUI append the Path
 }
 ```
 
+### Scene reconstruction, ComputeShader, Addressables & Middleware examples
+
+```text
+# Export a Unity scene with additive chunks, native Terrain, Prefab Variants, and Timelines
+AssetStudio.CLI export-scene level0 --mode unity-project --native-terrain \
+    --additive-scene level1 --render-pipeline auto --output out/unity-project --json
+
+# Inspect Unity 6000.7/7000.0 ComputeShader kernels and resource bindings as JSON
+AssetStudio.CLI compute inspect fixture --format json
+
+# Verify and atomically update an Addressables v1/v2 catalog and its sidecar .hash
+AssetStudio.CLI addressables-verify catalog.bin --format json
+AssetStudio.CLI addressables-update catalog.bin edited.bundle -o out/catalog.bin --update-bundle-hash --json
+
+# Inspect and export encrypted CRIWARE (.acb/.awb/.hca/.cpk/.usm), FMOD (.bank/.fsb), or Wwise (.bnk/.wem)
+AssetStudio.CLI middleware-inspect sound.acb --key-profile keys.json --format json
+AssetStudio.CLI middleware-export sound.bnk -o out/audio --decode-audio --format json
+AssetStudio.CLI middleware-demux movie.usm -o out/video --decode-audio --key 0x0123456789ABCDEF --hca-subkey 0x1234
+```
+
+Key options shared by `middleware-scan`, `middleware-inspect`, `middleware-export`, and `middleware-demux`:
+
+- `--key-profile <path.json>`: JSON profile file declaring scoped or global `criwareHcaKeys` and `fmodFsbKeys` (see [`docs/DECRYPTION_AND_FORMATS.md`](DECRYPTION_AND_FORMATS.md)).
+- `--key <u64-or-hex>` and `--hca-subkey <u16-or-hex>`: inline 64-bit CRIWARE HCA/CPK key code and optional 16-bit HCA subKey.
+- `--fmod-key <string-or-hex>` and `--fmod-xor-mode <auto|plain|bitreverse>`: inline FMOD FSB5/`.bank` XOR key and cipher mode.
+
 ### Interface-specific workflows
 
-Use the GUI for full Unity scene project export, C# project export, global search and interactive previews. The CLI provides build comparison through `compare`. Opening an individual file with `list`, `inspect`, `export` or `export-object` follows its external asset and Addressables catalog dependencies. Passing a folder selects that folder's contents.
+Use the GUI for interactive 3D/shader/UI/media previews, visual gallery browsing, live visual material/transform editing, C# project export, and global cross-project search. Both the GUI and CLI share the same `AssetStudioUtility` exporters — including full Unity scene/project reconstruction (`export-scene --mode unity-project`), `ComputeShader` inspection/export, Addressables v1/v2 catalog management, and external middleware inspection/extraction. The CLI additionally exposes build comparison (`compare`/`diff`), dependency/impact analysis (`deps`/`impact`), snapshot verification, transactional recipes, and automated `unity-roundtrip` checks. Opening an individual file with `list`, `inspect`, `export`, or `export-object` follows its external asset and Addressables catalog dependencies. Passing a folder selects that folder's contents.
 
 ## Self-update
 

@@ -27,7 +27,7 @@ This fork is an independent community maintenance effort. It is not an official 
 ## Features
 
 * Supported Unity versions:
-  * 3.4 – 6000.5, Unity `7000.0.0a22` (shared type trees, UnityFS v9, DXBC disassembly on Windows, dynamic font material previews, scripting API), and Tuanjie 1.0–1.11.2+ (`2022.3.*t*`, including ACL clips and Virtual Geometry decoding), plus external TypeTree schema loading (`.tpk` and per-version JSON) for stripped builds in release `v0.22.0`. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for what is verified per version.
+  * 3.4 – 6000.7 (`6000.7.1f1`, format 26, `tthm` v33, UnityFS v9), Unity `7000.0.0a22` (format 28, SharedTypeTrees, UnityFS v9), and Tuanjie 1.0–1.11.2+ (`2022.3.*t*`, including ACL clips and Virtual Geometry decoding), plus built-in IL2CPP metadata reading (`v24–v112`, including `6000.7` and `7000.0`) and external TypeTree schema loading (`.tpk` and per-version JSON) for stripped builds. See [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) for what is verified per version.
 * Supported asset types:
   * **Texture2D & Texture2DArray / Cubemap**: convert to `png`, `tga`, `jpeg`, `bmp`, `webp`, and HDR EXR/TIFF, with preview, mipmap selector, color channel toggles, Nintendo Switch block-linear deswizzling, and verified copy editing + UnityFS LZ4/LZ4HC repacking.
   * **Sprite & SpriteAtlas**: crop `Texture2D` / `SpriteAtlas` to `png`, `tga`, `jpeg`, `bmp`, `webp`, with atlas JSON metadata export.
@@ -36,7 +36,9 @@ This fork is an independent community maintenance effort. It is not an official 
   * **Font**: export `ttf`, `otf`; preview embedded fonts, dynamic font materials, bitmap font atlases, and TextMeshPro font atlases.
   * **Mesh, Avatar, Animator, Prefab & AnimationClip**: export to `glb`, `gltf`, `fbx`, `obj`, and Unity `.anim` / `.meta`; unified 3D OpenGL PBR preview across single meshes, multi-part model groups, `PrefabInstance`/`GameObject` hierarchies, skinned `Avatar`/`AnimationClip` models, and full scenes (memory-less GPU-instanced PBR with normal/mask/emission/double-sided/toon shading, real scene lights, diagnostic display modes including cross-platform GLES/Desktop wireframe, Hi-Z occlusion culling, click-to-select picking, direct `Export Selected`, live Transform/visibility editing, and persistent 3D state across right-panel tab switches); skeleton overlay, synchronized animation playback with frame scrubber, batch animation export, verified `.glb` / `.gltf` reimport into `Mesh` copies with live preview, and verified Unity `.anim` YAML replacement into `AnimationClip` copies.
   * **TextAsset**: text viewer plus detection, preview, export for common embedded video/audio/image/font/binary formats, and verified copy editing with UnityFS LZ4/LZ4HC repacking & Addressables catalog updates (GUI & CLI).
-  * **Shader & Material** previews support compiled Built-in and URP passes on Direct3D 11, DXBC-to-GLSL preview on OpenGL and native SPIR-V on Vulkan. Cross-platform OpenGL PBR preview covers URP, HDRP, toon, Shader Graph and custom materials with shading-mode indicators. ShaderLab export includes DXBC disassembly on Windows. The docked **Live Material Editor** provides before/after previews, external texture thumbnails, PNG/JPG replacement and editing of colors, floats, integers, shader state and keywords. Edits can be written to verified copies or staged in the Batch Queue.
+  * **Shader, ComputeShader & Material**: previews support compiled Built-in, URP (including Deferred GBuffer/ForwardOnly routing and Volume post-FX), and HDRP passes on Direct3D 11, DXBC-to-GLSL on OpenGL, and native SPIR-V/DXIL SM 6.x translation on Vulkan. `ComputeShader` (ClassID 72) inspection, managed DXBC/SPIR-V/WGSL disassembly, and `.compute` reconstruction cover Unity `2017.4–7000.0` (including `6000.7` format 26, `7000.0` format 28, and WebGPU). The docked **Live Material Editor** provides before/after previews, external texture thumbnails, PNG/JPG replacement and editing of colors, floats, integers, shader state and keywords. Edits can be written to verified copies or staged in the Batch Queue.
+  * **External Audio/Video/Archive Middleware**: pure-C# streaming discovery, inspection, preview, and extraction for **FMOD Studio** (`.bank`/`.fsb`, with user-supplied XOR key profiles), **Wwise** (`.bnk`/`.wem`, including direct PCM16 WAV decoding for Opus and XMA/XMA2), and **CRIWARE** (`.acb`/`.awb`/`.hca` with user-supplied Type 1/56 + subKey profiles, `.cpk` CRILAYLA/XOR archives, and `.usm` Sofdec video/audio demux), linked to Unity `MonoBehaviour`/scene references across GUI and CLI.
+  * **Unity Scene & Project Reconstruction**: GUI and CLI (`export-scene`) export single and additive multi-scenes (`EditorBuildSettings.asset`), Prefab Variants with overrides, converted-mesh or native `TerrainData` (heightmaps, holes, trees, details, neighbor tile linking), `PlayableDirector`/`TimelineAsset` tracks, UI Canvas/TMP, ParticleSystems, and `.unitypackage` archives, verified with Unity Editor roundtrip checks (`2022.3`–`6000.7`).
   * **MovieTexture & VideoClip**: video playback preview and export.
   * **MonoBehaviour, Transform & GameObject**: searchable tree and JSON viewer with clickable asset links, Scene Hierarchy GameObject component inspector, docked **MonoBehaviour Field Editor** and **Scene 3D Transform & Visibility Editor** (Position/Rotation/Scale/Active/Layer with live 3D feedback and interactive X/Y/Z viewport gizmos for Move, Rotate, and Scale), and export to `json` or Unity YAML/prefabs/packages.
 * Safe Modding Workflow (`v0.22.0`–`v0.25.1`):
@@ -150,7 +152,7 @@ When you select an asset of the `MonoBehaviour` type for the first time, AssetSt
 
 #### For IL2CPP
 
-Generate dummy DLLs with [Il2CppDumper by Perfare](https://github.com/Perfare/Il2CppDumper), then select the generated dummy DLL folder when prompted for the assembly directory.
+AssetStudio includes a built-in IL2CPP metadata reader and C# stub exporter supporting metadata `v24–v112` (including Unity `6000.3`, `6000.5`, `6000.7`, and `7000.0`) directly from `global-metadata.dat` + `GameAssembly.dll` / `libil2cpp.so`. You can also supply pre-generated dummy DLLs (for example from [Il2CppDumper by Perfare](https://github.com/Perfare/Il2CppDumper)) when prompted for the assembly directory.
 
 ### Command line
 
@@ -165,8 +167,8 @@ See [`docs/CLI.md`](docs/CLI.md) for every command, export type, option and exit
 
 ### Limitations
 
-* Games using encrypted `.assets` headers, proprietary encrypted container formats, or modified engine formats without TypeTrees are not supported out of the box.
-* Audio and video stored in third-party middleware banks (such as FMOD `.bank`, Wwise `.bnk`/`.wem`, or CRIWARE `.acb`/`.awb`/`.usm`) outside Unity assets are not extracted.
+* Games using undocumented encrypted `.assets` headers, proprietary anti-tamper containers, or modified engine formats without TypeTrees require a matching user-supplied decryption profile, plugin, or external TypeTree schema.
+* Encrypted third-party middleware banks/archives (CRIWARE HCA/CPK/USM and FMOD `.bank`/`.fsb`) require user-supplied key profiles (`--key-profile` / `--key` / `--hca-subkey` / `--fmod-key`); proprietary or unrecognized keys/codecs fail closed cleanly without guessing.
 * What each export format keeps and loses is listed in [`docs/EXPORT_FORMATS.md`](docs/EXPORT_FORMATS.md).
 
 ## Build
