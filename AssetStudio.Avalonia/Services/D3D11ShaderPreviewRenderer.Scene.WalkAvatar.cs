@@ -327,40 +327,64 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return (texHandle, true);
         }
 
-        private void SyncWalkAvatarSkinCbBeforePass(Scene3DWalkAvatarGpuPayload payload, out bool hasSkinning)
+        private void SyncWalkAvatarSkinCbBeforePass(
+            Scene3DWalkAvatarGpuPayload payload,
+            out bool hasSkinning)
         {
             var skin = payload.SkinMatrices;
             hasSkinning = skin is { Length: > 0 };
+
             if (!hasSkinning)
             {
                 if (!_walkAvatarSkinIdentityUploaded)
                 {
                     Array.Fill(_walkAvatarSkinScratch, NumericsMatrix4x4.Identity);
-                    _device.UpdateBuffer<NumericsMatrix4x4>(_walkAvatarSkinCb, _walkAvatarSkinScratch);
+                    if (!_deviceSupportsCbRing)
+                    {
+                        _device.UpdateBuffer<NumericsMatrix4x4>(_walkAvatarSkinCb, _walkAvatarSkinScratch);
+                    }
                     _walkAvatarSkinIdentityUploaded = true;
                     _walkAvatarHasUploadedSkin = false;
                 }
                 return;
             }
 
-            if (_walkAvatarHasUploadedSkin
-                && _walkAvatarUploadedSkinVersion == payload.GeometryVersion
-                && _walkAvatarUploadedSkinPoseHash == payload.SkinPoseHash)
+            if (!_walkAvatarHasUploadedSkin
+                || _walkAvatarUploadedSkinVersion != payload.GeometryVersion
+                || _walkAvatarUploadedSkinPoseHash != payload.SkinPoseHash)
             {
-                return;
+                int count = Math.Min(skin!.Length, WalkAvatarBuiltinShaders.MaxSkinJoints);
+                Array.Copy(skin, 0, _walkAvatarSkinScratch, 0, count);
+                for (int i = count; i < WalkAvatarBuiltinShaders.MaxSkinJoints; i++)
+                {
+                    _walkAvatarSkinScratch[i] = NumericsMatrix4x4.Identity;
+                }
+                if (!_deviceSupportsCbRing)
+                {
+                    _device.UpdateBuffer<NumericsMatrix4x4>(_walkAvatarSkinCb, _walkAvatarSkinScratch.AsSpan(0, WalkAvatarBuiltinShaders.MaxSkinJoints));
+                }
+                _walkAvatarSkinIdentityUploaded = false;
+                _walkAvatarHasUploadedSkin = true;
+                _walkAvatarUploadedSkinVersion = payload.GeometryVersion;
+                _walkAvatarUploadedSkinPoseHash = payload.SkinPoseHash;
             }
+        }
 
-            int count = Math.Min(skin!.Length, WalkAvatarBuiltinShaders.MaxSkinJoints);
-            Array.Copy(skin, 0, _walkAvatarSkinScratch, 0, count);
-            for (int i = count; i < WalkAvatarBuiltinShaders.MaxSkinJoints; i++)
+        private unsafe CbRingSlice PackWalkAvatarSkinToRing(nint mappedBase, ref int ringWriteOffset)
+        {
+            int rawLen = WalkAvatarBuiltinShaders.MaxSkinJoints * Unsafe.SizeOf<NumericsMatrix4x4>();
+            int alignedLen = AlignCbRingSize(rawLen);
+            int offset = ringWriteOffset;
+            ringWriteOffset += alignedLen;
+            var dst = new Span<NumericsMatrix4x4>((void*)(mappedBase + offset), WalkAvatarBuiltinShaders.MaxSkinJoints);
+            _walkAvatarSkinScratch.AsSpan(0, WalkAvatarBuiltinShaders.MaxSkinJoints).CopyTo(dst);
+            if (alignedLen > rawLen)
             {
-                _walkAvatarSkinScratch[i] = NumericsMatrix4x4.Identity;
+                new Span<byte>((byte*)(mappedBase + offset + rawLen), alignedLen - rawLen).Clear();
             }
-            _device.UpdateBuffer<NumericsMatrix4x4>(_walkAvatarSkinCb, _walkAvatarSkinScratch.AsSpan(0, count));
-            _walkAvatarSkinIdentityUploaded = false;
-            _walkAvatarHasUploadedSkin = true;
-            _walkAvatarUploadedSkinVersion = payload.GeometryVersion;
-            _walkAvatarUploadedSkinPoseHash = payload.SkinPoseHash;
+            _gpuProfiler?.RecordUpload(rawLen);
+            LastFrameCbRingSliceCount++;
+            return new CbRingSlice(offset, alignedLen);
         }
 
         private GpuGraphicsPipelineHandle GetWalkAvatarMainPipeline(bool doubleSided, bool alphaBlend, bool frontCcw)
@@ -509,7 +533,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return pipe;
         }
 
-        private void DrawWalkAvatarShadowPass(SceneFrameContext frameCtx, NumericsVector4 urpBiasVec)
+        private unsafe void DrawWalkAvatarShadowPass(SceneFrameContext frameCtx, NumericsVector4 urpBiasVec)
         {
             var payload = _activeWalkAvatar;
             if (payload == null || !_shadowMap.IsValid)
@@ -526,28 +550,71 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             // Pre-upload skin matrix buffer and all per-material shadow CBs BEFORE starting the render pass
-            // so Vulkan never breaks the active render pass mid-draw.
+            // using the shared dynamic CB ring when available (zero render-pass breaks on Vulkan, zero WRITE_DISCARD on DX11).
             SyncWalkAvatarSkinCbBeforePass(payload, out bool hasSkinning);
 
             var lightDir = frameCtx.MainLightDirLH;
             float lLenSq = lightDir.LengthSquared();
             lightDir = lLenSq > 1e-8f ? lightDir / MathF.Sqrt(lLenSq) : NumericsVector3.UnitY;
-            for (int i = 0; i < materials.Length; i++)
+
+            bool useRing = EnsureCbRingBuffer();
+            CbRingSlice skinSlice = default;
+            int shadowCbBaseSlice = 0;
+            if (useRing)
             {
-                var mat = materials[i];
-                var shadowCb = new WalkAvatarShadowCb
+                int skinAligned = AlignCbRingSize(WalkAvatarBuiltinShaders.MaxSkinJoints * Unsafe.SizeOf<NumericsMatrix4x4>());
+                int shadowCbAligned = AlignCbRingSize(Unsafe.SizeOf<WalkAvatarShadowCb>());
+                int totalBytes = checked(skinAligned + materials.Length * shadowCbAligned);
+                _chunkSliceCount = 0;
+                nint mapped = BeginCbRingChunkMap(totalBytes, out int startOffset);
+                int writeOffset = startOffset;
+                try
                 {
-                    LightViewProj = frameCtx.LightViewProj,
-                    ObjectToWorld = payload.WorldUnity,
-                    ShadowBias = new NumericsVector4(urpBiasVec.X, urpBiasVec.Y, hasSkinning ? 1f : 0f, 0f),
-                    LightDir = new NumericsVector4(lightDir, 0f),
-                    Cutoff = new NumericsVector4(
-                        Math.Clamp(mat.Data.AlphaCutoff, 0f, 1f),
-                        Math.Clamp(mat.Data.BaseColorFactor.W, 0f, 1f),
-                        mat.Data.BaseColorMap != null ? 1f : 0f,
-                        0f)
-                };
-                _device.UpdateBuffer<WalkAvatarShadowCb>(mat.ShadowCb, [shadowCb]);
+                    skinSlice = PackWalkAvatarSkinToRing(mapped, ref writeOffset);
+                    shadowCbBaseSlice = _chunkSliceCount;
+                    for (int i = 0; i < materials.Length; i++)
+                    {
+                        var mat = materials[i];
+                        var shadowCb = new WalkAvatarShadowCb
+                        {
+                            LightViewProj = frameCtx.LightViewProj,
+                            ObjectToWorld = payload.WorldUnity,
+                            ShadowBias = new NumericsVector4(urpBiasVec.X, urpBiasVec.Y, hasSkinning ? 1f : 0f, 0f),
+                            LightDir = new NumericsVector4(lightDir, 0f),
+                            Cutoff = new NumericsVector4(
+                                Math.Clamp(mat.Data.AlphaCutoff, 0f, 1f),
+                                Math.Clamp(mat.Data.BaseColorFactor.W, 0f, 1f),
+                                mat.Data.BaseColorMap != null ? 1f : 0f,
+                                0f)
+                        };
+                        AppendChunkSlice(PackStructToRing(mapped, ref writeOffset, in shadowCb));
+                    }
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_cbRingBuffer);
+                    _cbRingOffset = writeOffset;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < materials.Length; i++)
+                {
+                    var mat = materials[i];
+                    var shadowCb = new WalkAvatarShadowCb
+                    {
+                        LightViewProj = frameCtx.LightViewProj,
+                        ObjectToWorld = payload.WorldUnity,
+                        ShadowBias = new NumericsVector4(urpBiasVec.X, urpBiasVec.Y, hasSkinning ? 1f : 0f, 0f),
+                        LightDir = new NumericsVector4(lightDir, 0f),
+                        Cutoff = new NumericsVector4(
+                            Math.Clamp(mat.Data.AlphaCutoff, 0f, 1f),
+                            Math.Clamp(mat.Data.BaseColorFactor.W, 0f, 1f),
+                            mat.Data.BaseColorMap != null ? 1f : 0f,
+                            0f)
+                    };
+                    _device.UpdateBuffer(mat.ShadowCb, MemoryMarshal.CreateReadOnlySpan(ref shadowCb, 1));
+                }
             }
 
             bool isMirrored = IsMirroredTransform(payload.WorldUnity);
@@ -555,7 +622,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuGraphicsPipelineHandle lastPipe = default;
             GpuTextureHandle lastAlphaTex = default;
 
-            _device.ClearBindings();
             for (int i = 0; i < batches.Length; i++)
             {
                 var batch = batches[i];
@@ -582,22 +648,41 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ViewportY: 0,
                         ViewportWidth: ShadowMapSize,
                         ViewportHeight: ShadowMapSize));
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _walkAvatarSkinCb);
+                    if (useRing)
+                    {
+                        _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _cbRingBuffer, skinSlice.ByteOffset, skinSlice.ByteSize);
+                    }
+                    else
+                    {
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _walkAvatarSkinCb);
+                    }
                     lastPipe = pipe;
                     lastAlphaTex = default;
                 }
 
                 _device.SetGeometry(_walkAvatarVertexBuffer, batch.IndexBuffer, WalkAvatarBuiltinShaders.VertexStride, PreviewPrimitiveTopology.TriangleList);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarShadowCb.Slot, mat.ShadowCb);
-                if (alphaClip)
+                if (useRing)
                 {
-                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarShadowCb.Slot, mat.ShadowCb);
-                    if (mat.BaseColorMap != lastAlphaTex)
+                    var slice = _chunkSlices[shadowCbBaseSlice + batch.MaterialIndex];
+                    _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarShadowCb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
+                    if (alphaClip)
                     {
-                        _device.SetTexture(ShaderPreviewProgramKind.Pixel, WalkAvatarBuiltinShaders.BaseColorMapSlot, mat.BaseColorMap);
-                        _device.SetSampler(ShaderPreviewProgramKind.Pixel, WalkAvatarBuiltinShaders.LinearWrapSamplerSlot, _walkAvatarLinearWrapSampler);
-                        lastAlphaTex = mat.BaseColorMap;
+                        _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, WalkAvatarShadowCb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
                     }
+                }
+                else
+                {
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarShadowCb.Slot, mat.ShadowCb);
+                    if (alphaClip)
+                    {
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarShadowCb.Slot, mat.ShadowCb);
+                    }
+                }
+                if (alphaClip && mat.BaseColorMap != lastAlphaTex)
+                {
+                    _device.SetTexture(ShaderPreviewProgramKind.Pixel, WalkAvatarBuiltinShaders.BaseColorMapSlot, mat.BaseColorMap);
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, WalkAvatarBuiltinShaders.LinearWrapSamplerSlot, _walkAvatarLinearWrapSampler);
+                    lastAlphaTex = mat.BaseColorMap;
                 }
 
                 _device.DrawIndexed(batch.IndexCount, 0);
@@ -607,7 +692,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.ClearBindings();
         }
 
-        private void RenderWalkAvatarOverlayIfActive(
+        private unsafe void RenderWalkAvatarOverlayIfActive(
             GpuTextureHandle presentTarget,
             int width,
             int height,
@@ -627,7 +712,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return;
             }
 
-            // Upload ALL mutable constant buffers BEFORE starting any render pass (Vulkan safety).
+            // Upload ALL mutable constant buffers BEFORE starting any render pass using the shared CB ring
+            // when available (zero Vulkan render-pass breaks / ALL_COMMANDS barriers, zero DX11 WRITE_DISCARD).
             SyncWalkAvatarSkinCbBeforePass(payload, out bool hasSkinning);
             ResolveEffectiveWalkAvatarLighting(payload, frameCtx, out var lightDir, out var lightColor, out var ambSky, out var ambGround);
 
@@ -646,7 +732,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 FogColor = frameCtx.FogColorLinear
             };
             PopulateWalkAvatarLocalLights(payload, safeLocalCount, ref frameCb);
-            _device.UpdateBuffer<WalkAvatarFrameCb>(_walkAvatarFrameCb, [frameCb]);
 
             if (!NumericsMatrix4x4.Invert(payload.WorldUnity, out var invWorld))
             {
@@ -662,15 +747,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 WorldToObject = invWorld,
                 ObjectFlags = new NumericsVector4(hasSkinning ? 1f : 0f, outlineWidth, isMirrored ? -1f : 1f, 0f)
             };
-            _device.UpdateBuffer<WalkAvatarObjectCb>(_walkAvatarObjectCb, [objCb]);
 
             bool drawContactShadow = payload.ContactShadow is { Opacity: > 0.001f } cs
                 && _walkAvatarContactShadowVb.IsValid
                 && _walkAvatarContactShadowIb.IsValid;
+            WalkAvatarContactShadowCb csCb = default;
             if (drawContactShadow)
             {
                 var shadow = payload.ContactShadow!;
-                var csCb = new WalkAvatarContactShadowCb
+                csCb = new WalkAvatarContactShadowCb
                 {
                     ModelViewProj = shadow.WorldUnity * frameCtx.ViewProj,
                     ShadowParams = new NumericsVector4(shadow.Opacity, 0f, 0f, 0f),
@@ -681,11 +766,48 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         shadow.RightFootLocalXZ.Y),
                     FootStrengths = new NumericsVector4(shadow.LeftFootStrength, shadow.RightFootStrength, 0f, 0f)
                 };
-                _device.UpdateBuffer<WalkAvatarContactShadowCb>(_walkAvatarContactShadowCb, [csCb]);
+            }
+
+            bool useRing = EnsureCbRingBuffer();
+            CbRingSlice skinSlice = default;
+            CbRingSlice frameSlice = default;
+            CbRingSlice objSlice = default;
+            CbRingSlice csSlice = default;
+            if (useRing)
+            {
+                int totalBytes = AlignCbRingSize(WalkAvatarBuiltinShaders.MaxSkinJoints * Unsafe.SizeOf<NumericsMatrix4x4>())
+                    + AlignCbRingSize(Unsafe.SizeOf<WalkAvatarFrameCb>())
+                    + AlignCbRingSize(Unsafe.SizeOf<WalkAvatarObjectCb>())
+                    + (drawContactShadow ? AlignCbRingSize(Unsafe.SizeOf<WalkAvatarContactShadowCb>()) : 0);
+                nint mapped = BeginCbRingChunkMap(totalBytes, out int startOffset);
+                int writeOffset = startOffset;
+                try
+                {
+                    skinSlice = PackWalkAvatarSkinToRing(mapped, ref writeOffset);
+                    frameSlice = PackStructToRing(mapped, ref writeOffset, in frameCb);
+                    objSlice = PackStructToRing(mapped, ref writeOffset, in objCb);
+                    if (drawContactShadow)
+                    {
+                        csSlice = PackStructToRing(mapped, ref writeOffset, in csCb);
+                    }
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_cbRingBuffer);
+                    _cbRingOffset = writeOffset;
+                }
+            }
+            else
+            {
+                _device.UpdateBuffer(_walkAvatarFrameCb, MemoryMarshal.CreateReadOnlySpan(ref frameCb, 1));
+                _device.UpdateBuffer(_walkAvatarObjectCb, MemoryMarshal.CreateReadOnlySpan(ref objCb, 1));
+                if (drawContactShadow)
+                {
+                    _device.UpdateBuffer(_walkAvatarContactShadowCb, MemoryMarshal.CreateReadOnlySpan(ref csCb, 1));
+                }
             }
 
             bool frontCcw = !isMirrored;
-            _device.ClearBindings();
 
             // 1. Ground contact shadow (alpha-blended, depth-tested against Reversed-Z scene depth, ZWrite off)
             if (drawContactShadow)
@@ -700,8 +822,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     ViewportWidth: width,
                     ViewportHeight: height));
                 _device.SetGeometry(_walkAvatarContactShadowVb, _walkAvatarContactShadowIb, WalkAvatarBuiltinShaders.ContactShadowVertexStride, PreviewPrimitiveTopology.TriangleList);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarContactShadowCb.Slot, _walkAvatarContactShadowCb);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarContactShadowCb.Slot, _walkAvatarContactShadowCb);
+                if (useRing)
+                {
+                    _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarContactShadowCb.Slot, _cbRingBuffer, csSlice.ByteOffset, csSlice.ByteSize);
+                    _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, WalkAvatarContactShadowCb.Slot, _cbRingBuffer, csSlice.ByteOffset, csSlice.ByteSize);
+                }
+                else
+                {
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarContactShadowCb.Slot, _walkAvatarContactShadowCb);
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarContactShadowCb.Slot, _walkAvatarContactShadowCb);
+                }
                 _device.DrawIndexed(6, 0);
                 LastFrameDrawCallCount++;
             }
@@ -734,10 +864,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             ViewportY: 0,
                             ViewportWidth: width,
                             ViewportHeight: height));
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarObjectCb.Slot, _walkAvatarObjectCb);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _walkAvatarSkinCb);
+                        if (useRing)
+                        {
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _cbRingBuffer, frameSlice.ByteOffset, frameSlice.ByteSize);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, WalkAvatarFrameCb.Slot, _cbRingBuffer, frameSlice.ByteOffset, frameSlice.ByteSize);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarObjectCb.Slot, _cbRingBuffer, objSlice.ByteOffset, objSlice.ByteSize);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _cbRingBuffer, skinSlice.ByteOffset, skinSlice.ByteSize);
+                        }
+                        else
+                        {
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarObjectCb.Slot, _walkAvatarObjectCb);
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _walkAvatarSkinCb);
+                        }
                         _device.SetSampler(ShaderPreviewProgramKind.Pixel, WalkAvatarBuiltinShaders.LinearWrapSamplerSlot, _walkAvatarLinearWrapSampler);
                         outlinePassBound = true;
                     }
@@ -781,10 +921,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                             ViewportY: 0,
                             ViewportWidth: width,
                             ViewportHeight: height));
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarObjectCb.Slot, _walkAvatarObjectCb);
-                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _walkAvatarSkinCb);
+                        if (useRing)
+                        {
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _cbRingBuffer, frameSlice.ByteOffset, frameSlice.ByteSize);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, WalkAvatarFrameCb.Slot, _cbRingBuffer, frameSlice.ByteOffset, frameSlice.ByteSize);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarObjectCb.Slot, _cbRingBuffer, objSlice.ByteOffset, objSlice.ByteSize);
+                            _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _cbRingBuffer, skinSlice.ByteOffset, skinSlice.ByteSize);
+                        }
+                        else
+                        {
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, WalkAvatarFrameCb.Slot, _walkAvatarFrameCb);
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarObjectCb.Slot, _walkAvatarObjectCb);
+                            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, WalkAvatarBuiltinShaders.SkinCbSlot, _walkAvatarSkinCb);
+                        }
                         _device.SetSampler(ShaderPreviewProgramKind.Pixel, WalkAvatarBuiltinShaders.LinearWrapSamplerSlot, _walkAvatarLinearWrapSampler);
                         lastPipe = pipe;
                     }

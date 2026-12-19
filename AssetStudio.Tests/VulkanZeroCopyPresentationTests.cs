@@ -368,8 +368,11 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
 
         var first = await Render(128);
         var second = await Render(128);
+        var third = await Render(128);
         Assert.Equal(0, first.SlotIndex);
         Assert.NotEqual(first.SlotIndex, second.SlotIndex);
+        Assert.NotEqual(first.SlotIndex, third.SlotIndex);
+        Assert.NotEqual(second.SlotIndex, third.SlotIndex);
         Assert.Equal(worker.CapturePresentationStats().UsesExternalSemaphores, first.UsesExternalSemaphores);
         await Assert.ThrowsAsync<VulkanPresentBusyException>(() => Render(128));
         await Assert.ThrowsAsync<VulkanPresentBusyException>(() => Render(192));
@@ -381,6 +384,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
         Assert.False(await worker.NotifyVulkanPresentConsumerCompletedAsync(first, false));
         Assert.True(await worker.DiscardVulkanPresentFrameAsync(next));
         Assert.True(await worker.DiscardVulkanPresentFrameAsync(second));
+        Assert.True(await worker.DiscardVulkanPresentFrameAsync(third));
 
         var resized = await Render(192);
         Assert.Equal(first.SlotIndex, resized.SlotIndex);
@@ -452,8 +456,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             new VulkanContextOptions(DisableZeroCopyPresentation: true),
             enableZeroCopyPresent: false))
         {
-            byte[]? slot0Ref = null;
-            byte[]? slot1Ref = null;
+            var slotRefs = new byte[]?[VulkanZeroCopyPresentRing.DefaultSlotCount];
             for (int i = 0; i < 12; i++)
             {
                 var packet = await fallbackWorker.ScheduleVulkanPresentRenderAsync(
@@ -466,23 +469,15 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
                 Assert.False(string.IsNullOrWhiteSpace(packet.FallbackReason));
 
                 // Verify exact ring buffer reuse (zero per-frame array allocations after warmup!).
-                if (packet.SlotIndex == 0)
-                {
-                    if (slot0Ref == null) slot0Ref = packet.FallbackRgbaPixels;
-                    else Assert.Same(slot0Ref, packet.FallbackRgbaPixels);
-                }
-                else
-                {
-                    if (slot1Ref == null) slot1Ref = packet.FallbackRgbaPixels;
-                    else Assert.Same(slot1Ref, packet.FallbackRgbaPixels);
-                }
+                if (slotRefs[packet.SlotIndex] == null) slotRefs[packet.SlotIndex] = packet.FallbackRgbaPixels;
+                else Assert.Same(slotRefs[packet.SlotIndex], packet.FallbackRgbaPixels);
             }
 
             var fbStats = fallbackWorker.CapturePresentationStats();
             Assert.Equal(Scene3DShaderPresentationPath.CpuReadbackRingFallback, fbStats.Path);
             Assert.Equal(0L, fbStats.ZeroCopyFrames);
             Assert.Equal(12L, fbStats.FallbackFrames);
-            Assert.Equal(2L, fbStats.RingBufferAllocations);
+            Assert.Equal(VulkanZeroCopyPresentRing.DefaultSlotCount, fbStats.RingBufferAllocations);
             Assert.Equal(12L * 96 * 64 * 4, fbStats.GpuToCpuBytesCopied);
             Assert.False(string.IsNullOrWhiteSpace(fbStats.FallbackReason));
         }

@@ -495,23 +495,94 @@ public sealed class Scene3DWalkController
     private Vector3 _steepSlideVelXZ;
     private Vector3 _lastSteepSlopeNormal = Vector3.UnitY;
 
+    // Version-stamped O(1) ComputeCameraPose cache (eliminates 3-4x redundant spring-arm raycasts per frame).
+    private long _cameraPoseStateVersion = 1;
+    private bool _cameraPoseCacheValid;
+    private long _cachedCameraPoseVersion;
+    private Scene3DColliderIndex? _cachedCameraPoseIndex;
+    private int _cachedCameraPoseBubbleVersion;
+    private bool _cachedCameraPoseHasColliders;
+    private ColliderQueryFilter _cachedCameraPoseFilter;
+    private bool _cachedCameraPoseIsThirdPerson;
+    private float _cachedCameraPoseThirdPersonDist;
+    private float _cachedCameraPoseThirdPersonHeightOffset;
+    private float _cachedCameraPoseThirdPersonCameraRadius;
+    private float _cachedCameraPoseHeight;
+    private float _cachedCameraPoseEyeHeightRatio;
+    private Vector3 _cachedCameraPoseEye;
+    private Vector3 _cachedCameraPoseTarget;
+    private Vector3 _cachedCameraPoseForward;
+    private long _cameraPoseCacheHits;
+    private long _cameraPoseCacheMisses;
+
+    private float _yawRadians = MathF.PI;
+    private float _pitchRadians = -0.15f;
+    private bool _isThirdPerson = true;
+
+    internal long CameraPoseCacheHits => _cameraPoseCacheHits;
+    internal long CameraPoseCacheMisses => _cameraPoseCacheMisses;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void InvalidateCameraPoseCache()
+    {
+        _cameraPoseStateVersion++;
+        _cameraPoseCacheValid = false;
+    }
+
     public Vector3 FeetPosition
     {
         get => _feetPosition;
         set
         {
-            _feetPosition = value;
-            if (!_insidePhysicsStep)
+            if (_feetPosition != value || !_insidePhysicsStep)
             {
-                _cameraPivotYInitialized = false;
+                _feetPosition = value;
+                if (!_insidePhysicsStep)
+                {
+                    _cameraPivotYInitialized = false;
+                }
+                InvalidateCameraPoseCache();
             }
         }
     }
     public Vector3 Velocity { get; set; }
-    public float YawRadians { get; set; } = MathF.PI;
-    public float PitchRadians { get; set; } = -0.15f;
+    public float YawRadians
+    {
+        get => _yawRadians;
+        set
+        {
+            if (_yawRadians != value)
+            {
+                _yawRadians = value;
+                InvalidateCameraPoseCache();
+            }
+        }
+    }
+    public float PitchRadians
+    {
+        get => _pitchRadians;
+        set
+        {
+            if (_pitchRadians != value)
+            {
+                _pitchRadians = value;
+                InvalidateCameraPoseCache();
+            }
+        }
+    }
     public float AvatarHeadingYawRadians { get; set; } = MathF.PI;
-    public bool IsThirdPerson { get; set; } = true;
+    public bool IsThirdPerson
+    {
+        get => _isThirdPerson;
+        set
+        {
+            if (_isThirdPerson != value)
+            {
+                _isThirdPerson = value;
+                InvalidateCameraPoseCache();
+            }
+        }
+    }
     public bool IsGrounded { get; private set; }
     public bool IsSteppingUp { get; private set; }
     public bool IsOnTooSteepSlope { get; private set; }
@@ -602,6 +673,7 @@ public sealed class Scene3DWalkController
         IsGrounded = false;
         LastGroundColliderIndex = -1;
         _needsPhysicsSettle = true;
+        InvalidateCameraPoseCache();
     }
 
     /// <summary>
@@ -757,6 +829,7 @@ public sealed class Scene3DWalkController
         {
             _currentSpringArmDistance = _config.ThirdPersonDistance;
         }
+        InvalidateCameraPoseCache();
     }
 
     public void Teleport(Vector3 feetPosition, float? yawRadians = null, float? pitchRadians = null)
@@ -797,6 +870,7 @@ public sealed class Scene3DWalkController
         _currentSpringArmDistance = _config.SafeThirdPersonDistance();
         _lastTargetSpringArmDistance = _currentSpringArmDistance;
         _springArmInitialized = true;
+        InvalidateCameraPoseCache();
     }
 
     /// <summary>
@@ -1125,6 +1199,7 @@ public sealed class Scene3DWalkController
         }
 
         UpdateGroundHeightProbe(index, filter);
+        InvalidateCameraPoseCache();
     }
 
     /// <summary>
@@ -1154,43 +1229,92 @@ public sealed class Scene3DWalkController
         out Vector3 lookTarget,
         out Vector3 forward)
     {
+        int bubbleVersion = index?.VisualMeshBubbleVersion ?? 0;
+        bool hasColliders = index is { HasAnyColliders: true };
+        float desiredDist = _config.SafeThirdPersonDistance();
+        if (_cameraPoseCacheValid
+            && _cachedCameraPoseVersion == _cameraPoseStateVersion
+            && ReferenceEquals(_cachedCameraPoseIndex, index)
+            && _cachedCameraPoseBubbleVersion == bubbleVersion
+            && _cachedCameraPoseHasColliders == hasColliders
+            && _cachedCameraPoseIsThirdPerson == _isThirdPerson
+            && _cachedCameraPoseThirdPersonDist == desiredDist
+            && _cachedCameraPoseThirdPersonHeightOffset == _config.ThirdPersonHeightOffset
+            && _cachedCameraPoseThirdPersonCameraRadius == _config.ThirdPersonCameraRadius
+            && _cachedCameraPoseHeight == _config.Height
+            && _cachedCameraPoseEyeHeightRatio == _config.EyeHeightRatio
+            && FiltersEqual(_cachedCameraPoseFilter, filter))
+        {
+            _cameraPoseCacheHits++;
+            eyePosition = _cachedCameraPoseEye;
+            lookTarget = _cachedCameraPoseTarget;
+            forward = _cachedCameraPoseForward;
+            return;
+        }
+
+        _cameraPoseCacheMisses++;
         forward = CameraForward;
         float visualFeetY = FeetPosition.Y - _smoothedStepOffsetY;
 
-        if (!IsThirdPerson)
+        if (!_isThirdPerson)
         {
             float eyeH = _config.SafeEyeHeight();
             eyePosition = new Vector3(_feetPosition.X, visualFeetY + eyeH, _feetPosition.Z);
             lookTarget = eyePosition + forward;
-            return;
         }
-
-        if (!_cameraPivotYInitialized)
+        else
         {
-            _smoothedCameraPivotY = ComputeRawThirdPersonPivotY();
-            _cameraPivotYInitialized = true;
+            if (!_cameraPivotYInitialized)
+            {
+                _smoothedCameraPivotY = ComputeRawThirdPersonPivotY();
+                _cameraPivotYInitialized = true;
+            }
+
+            var pivot = new Vector3(_feetPosition.X, _smoothedCameraPivotY, _feetPosition.Z);
+            float actualDist = EvaluateSpringArmCollisionDistance(pivot, -forward, desiredDist, index, filter);
+            _lastTargetSpringArmDistance = actualDist;
+
+            if (!_springArmInitialized)
+            {
+                _currentSpringArmDistance = actualDist;
+                _springArmInitialized = true;
+            }
+            else if (actualDist < _currentSpringArmDistance)
+            {
+                // Immediate pull-in on obstruction (never clip behind walls even for a single frame!);
+                // recovery back out toward desiredDist is smoothed exponentially inside Step().
+                _currentSpringArmDistance = actualDist;
+            }
+
+            eyePosition = pivot - forward * _currentSpringArmDistance;
+            lookTarget = pivot;
         }
 
-        var pivot = new Vector3(_feetPosition.X, _smoothedCameraPivotY, _feetPosition.Z);
-        float desiredDist = _config.SafeThirdPersonDistance();
-        float actualDist = EvaluateSpringArmCollisionDistance(pivot, -forward, desiredDist, index, filter);
-        _lastTargetSpringArmDistance = actualDist;
-
-        if (!_springArmInitialized)
-        {
-            _currentSpringArmDistance = actualDist;
-            _springArmInitialized = true;
-        }
-        else if (actualDist < _currentSpringArmDistance)
-        {
-            // Immediate pull-in on obstruction (never clip behind walls even for a single frame!);
-            // recovery back out toward desiredDist is smoothed exponentially inside Step().
-            _currentSpringArmDistance = actualDist;
-        }
-
-        eyePosition = pivot - forward * _currentSpringArmDistance;
-        lookTarget = pivot;
+        _cachedCameraPoseVersion = _cameraPoseStateVersion;
+        _cachedCameraPoseIndex = index;
+        _cachedCameraPoseBubbleVersion = bubbleVersion;
+        _cachedCameraPoseHasColliders = hasColliders;
+        _cachedCameraPoseFilter = filter;
+        _cachedCameraPoseIsThirdPerson = _isThirdPerson;
+        _cachedCameraPoseThirdPersonDist = desiredDist;
+        _cachedCameraPoseThirdPersonHeightOffset = _config.ThirdPersonHeightOffset;
+        _cachedCameraPoseThirdPersonCameraRadius = _config.ThirdPersonCameraRadius;
+        _cachedCameraPoseHeight = _config.Height;
+        _cachedCameraPoseEyeHeightRatio = _config.EyeHeightRatio;
+        _cachedCameraPoseEye = eyePosition;
+        _cachedCameraPoseTarget = lookTarget;
+        _cachedCameraPoseForward = forward;
+        _cameraPoseCacheValid = true;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool FiltersEqual(in ColliderQueryFilter a, in ColliderQueryFilter b) =>
+        a.LayerMask == b.LayerMask
+        && a.IncludeTriggers == b.IncludeTriggers
+        && a.IncludeInactive == b.IncludeInactive
+        && a.IncludeVisualFallback == b.IncludeVisualFallback
+        && a.OnlyVisualFallback == b.OnlyVisualFallback
+        && a.RejectAllLayers == b.RejectAllLayers;
 
     /// <summary>
     /// Converts orbit-camera parameters (target, yaw, pitch, distance) into exact matching
@@ -1275,6 +1399,8 @@ public sealed class Scene3DWalkController
         {
             return;
         }
+
+        InvalidateCameraPoseCache();
 
         float dt = Math.Clamp(dtSeconds, 1e-5f, 0.05f);
         float radius = _config.SafeRadius();

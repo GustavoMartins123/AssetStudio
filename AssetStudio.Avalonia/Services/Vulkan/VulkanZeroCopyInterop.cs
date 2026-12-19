@@ -977,7 +977,7 @@ internal static unsafe class VulkanZeroCopyInterop
 
 internal sealed class VulkanZeroCopyPresentRing : IDisposable
 {
-    private const int DefaultSlotCount = 2;
+    internal const int DefaultSlotCount = 3;
 
     private readonly VulkanPreviewDevice _device;
     private readonly int _slotCount;

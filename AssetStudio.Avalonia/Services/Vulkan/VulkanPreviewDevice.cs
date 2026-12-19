@@ -56,6 +56,18 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             long bytes = checked((long)buffer.AllocatedSize);
             buffers += bytes;
             if (buffer.MappedPtr != null) mapped += bytes;
+            if (buffer.BackingRing != null)
+            {
+                for (int i = 0; i < buffer.BackingRing.Count; i++)
+                {
+                    var slice = buffer.BackingRing[i];
+                    if (slice.Buffer != buffer.Buffer)
+                    {
+                        buffers += checked((long)slice.AllocatedSize);
+                        if (slice.MappedPtr != null) mapped += checked((long)slice.AllocatedSize);
+                    }
+                }
+            }
         }
         foreach (var buffer in _computeBuffers.Values)
         {
@@ -111,15 +123,65 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private int _nextHandleId = 1;
     private const int IndirectStride = 5 * sizeof(uint);
     private readonly Dictionary<int, IndirectBuffer> _indirectBuffers = new();
-    private sealed class IndirectBuffer(ulong buffer, ulong memory, void* mappedPtr, int capacity)
+    private sealed class IndirectBuffer(ulong buffer, VulkanMemoryAllocation allocation, int capacity)
     {
         public ulong Buffer { get; } = buffer;
-        public ulong Memory { get; } = memory;
-        public void* MappedPtr { get; set; } = mappedPtr;
+        public VulkanMemoryAllocation Allocation { get; } = allocation;
+        public void* MappedPtr { get; set; } = allocation.MappedPtr;
         public int Capacity { get; } = capacity;
         public int Written { get; set; }
         public ulong LastUsedInBatchSeq { get; set; }
     }
+
+    // Per-command-slot host-coherent bump-allocated upload/CB ring (lazy, dynamically growing with zero artificial caps)
+    private sealed class UploadRingChunk(ulong buffer, VulkanMemoryAllocation allocation, ulong size)
+    {
+        public ulong Buffer { get; } = buffer;
+        public VulkanMemoryAllocation Allocation { get; } = allocation;
+        public ulong Size { get; } = size;
+        public void* MappedPtr => Allocation.MappedPtr;
+        public ulong Cursor;
+    }
+
+    private sealed class SlotUploadRing
+    {
+        public List<UploadRingChunk> Chunks { get; } = new();
+        public int ActiveChunkIndex;
+    }
+
+    private const ulong DefaultUploadRingChunkBytes = 4UL * 1024UL * 1024UL;
+    private readonly SlotUploadRing[] _uploadRingsBySlot;
+    private readonly ulong _uboOffsetAlignment;
+
+    // Deferred resource retirement queue (drains automatically when command slot fences complete, zero vkDeviceWaitIdle)
+    private enum DeferredDestroyKind : byte
+    {
+        Buffer,
+        Texture,
+        Sampler,
+        GraphicsPipeline,
+        Framebuffer
+    }
+
+    private readonly struct DeferredDestroyEntry
+    {
+        public DeferredDestroyKind Kind { get; init; }
+        public ulong LastUsedBatchSeq { get; init; }
+        public ulong Handle { get; init; }
+        public VulkanMemoryAllocation Allocation { get; init; }
+        public VkTextureResource? Texture { get; init; }
+        public VkGraphicsPipelineResource? GraphicsPipeline { get; init; }
+    }
+
+    private readonly List<DeferredDestroyEntry> _deferredDestroys = new();
+    private readonly List<VkTextureResource> _texturesWithPendingClear = new();
+    private readonly uint[] _shadowDynamicOffsets = new uint[32];
+    private int _shadowDynamicOffsetCount;
+    private uint[] _scratchDynamicOffsets = new uint[32];
+    private VkImageMemoryBarrier[] _scratchImageBarriers = new VkImageMemoryBarrier[32];
+    private int _deferredDestroyEnqueuedCount;
+    private int _deferredDestroyReclaimedCount;
+    private long _coalescedBarrierCalls;
 
     private readonly Dictionary<int, VkBufferResource> _buffers = new();
     private readonly Dictionary<int, VkComputeBufferResource> _computeBuffers = new();
@@ -193,7 +255,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     // Dummy fallback resources for optional/unbound shader descriptors
     private ulong _defaultSampler;
     private ulong _dummyBuffer;
-    private ulong _dummyBufferMemory;
+    private VulkanMemoryAllocation _dummyBufferAlloc;
     private readonly Dictionary<ShaderPreviewTextureDimension, VkTextureResource> _dummyTextures = new();
     private VkTextureResource? _dummyStorageTexture;
 
@@ -273,6 +335,12 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _context = VulkanContext.Create(options);
         _dev = _context.Api;
         _caps = _context.Capabilities;
+        _uploadRingsBySlot = new SlotUploadRing[VulkanContext.CommandRingSlots];
+        for (int i = 0; i < VulkanContext.CommandRingSlots; i++)
+        {
+            _uploadRingsBySlot[i] = new SlotUploadRing();
+        }
+        _context.OnSlotCompleted = OnContextSlotCompleted;
 
         VkPhysicalDeviceProperties physProps = default;
         _context.InstanceApi.GetPhysicalDeviceProperties(_context.PhysicalDevice, &physProps);
@@ -280,6 +348,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         VkPhysicalDeviceFeatures supportedFeatures = default;
         _context.InstanceApi.GetPhysicalDeviceFeatures(_context.PhysicalDevice, &supportedFeatures);
         int uboAlignment = (int)Math.Clamp(physProps.Limits.MinUniformBufferOffsetAlignment, 16UL, 4096UL);
+        _uboOffsetAlignment = Math.Max(16UL, physProps.Limits.MinUniformBufferOffsetAlignment);
 
         _shaderTargetProfile = VulkanShaderTargetProfile.FromCapabilities(_caps, supportedFeatures.ImageCubeArray != 0);
         _translator = new VulkanShaderTranslator(_shaderTargetProfile);
@@ -288,7 +357,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         Capabilities = new PreviewDeviceCapabilities(
             SupportsCompute: _caps.SupportsCompute,
             SupportsAppendBuffer: _caps.SupportsFragmentStoresAndAtomics,
-            SupportsVertexRenderTargetArrayIndex: true,
+            SupportsVertexRenderTargetArrayIndex: _caps.SupportsShaderOutputLayer,
             SupportsClipControlZeroToOne: true,
             SupportsS3tc: _caps.SupportsTextureCompressionBc,
             SupportsRgtc: _caps.SupportsTextureCompressionBc,
@@ -359,13 +428,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         CheckResult(_dev.CreateSampler(_context.Device, &samplerInfo, null, &sampler), "vkCreateSampler(Default)");
         _defaultSampler = sampler;
 
-        _context.CreateBuffer(
+        _context.CreateBufferSuballocated(
             DummyBufferBytes,
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             out _dummyBuffer,
-            out _dummyBufferMemory);
-        _context.WriteHostMemory(_dummyBufferMemory, new byte[DummyBufferBytes]);
+            out _dummyBufferAlloc);
+        new Span<byte>(_dummyBufferAlloc.MappedPtr, DummyBufferBytes).Clear();
 
         byte[] whitePixel = [255, 255, 255, 255];
         byte[] cubeWhite = new byte[6 * 4];
@@ -455,6 +524,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _shadowVertexCount = 0;
         _shadowDescriptorPipelineLayout = 0;
         _shadowDescriptorSetCount = 0;
+        _shadowDynamicOffsetCount = 0;
         _shadowDescriptorPipeline = 0;
         _shadowDescriptorGen = 0;
     }
@@ -463,8 +533,255 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
     internal void SubmitOffscreenFrame() => SubmitPendingCommands(waitForCompletion: false);
 
+    internal int DeferredDestroyPendingCount => _deferredDestroys.Count;
+    internal int DeferredDestroyEnqueuedCount => _deferredDestroyEnqueuedCount;
+    internal int DeferredDestroyReclaimedCount => _deferredDestroyReclaimedCount;
+    internal long CoalescedBarrierCalls => _coalescedBarrierCalls;
+    internal VulkanMemoryAllocator MemoryAllocator => _context.MemoryAllocator;
+    internal bool TrySavePipelineCache(string? pathOverride = null) => _context.TrySavePipelineCache(pathOverride);
+
+    private void OnContextSlotCompleted(int completedSlot, ulong completedBatchSeq)
+    {
+        // Reset the completed slot's upload ring cursors after persisting any mutable CB still pointing into it.
+        var ring = _uploadRingsBySlot[completedSlot];
+        if (ring.Chunks.Count > 0)
+        {
+            PersistRingBackedBuffersForSlot(completedSlot);
+            for (int i = 0; i < ring.Chunks.Count; i++)
+            {
+                ring.Chunks[i].Cursor = 0;
+            }
+            ring.ActiveChunkIndex = 0;
+        }
+        DrainDeferredDestroys(forceAll: false);
+    }
+
+    private void PersistRingBackedBuffersForSlot(int completedSlot)
+    {
+        foreach (var buf in _buffers.Values)
+        {
+            if (buf.RingActiveSlot == completedSlot && buf.RingActiveBuffer != 0)
+            {
+                if (buf.MappedPtr != null && buf.RingMappedPtr != null && buf.RingDataBytes > 0)
+                {
+                    int copyLen = Math.Min(buf.RingDataBytes, checked((int)buf.AllocatedSize));
+                    new ReadOnlySpan<byte>(buf.RingMappedPtr, copyLen).CopyTo(new Span<byte>(buf.MappedPtr, copyLen));
+                }
+                buf.RingActiveSlot = -1;
+                buf.RingActiveBuffer = 0;
+                buf.RingActiveOffset = 0;
+                buf.RingMappedPtr = null;
+                buf.RingDataBytes = 0;
+                _bindingGeneration++;
+            }
+        }
+    }
+
+    private readonly struct UploadRingSlice(ulong buffer, ulong offset, nint mappedAddress, int slot)
+    {
+        public ulong Buffer { get; } = buffer;
+        public ulong Offset { get; } = offset;
+        public nint MappedAddress { get; } = mappedAddress;
+        public void* MappedPtr => (void*)MappedAddress;
+        public int Slot { get; } = slot;
+    }
+
+    private UploadRingSlice AllocateUploadRingSlice(ulong byteCount, ulong alignment)
+    {
+        int slot = _context.PrepareCommandSlot();
+        var ring = _uploadRingsBySlot[slot];
+        ulong reqSize = Math.Max(4UL, byteCount);
+        ulong reqAlign = Math.Max(16UL, alignment);
+
+        for (int i = ring.ActiveChunkIndex; i < ring.Chunks.Count; i++)
+        {
+            var chunk = ring.Chunks[i];
+            ulong aligned = AlignUp(chunk.Cursor, reqAlign);
+            if (aligned + reqSize <= chunk.Size)
+            {
+                chunk.Cursor = aligned + reqSize;
+                ring.ActiveChunkIndex = i;
+                return new UploadRingSlice(chunk.Buffer, aligned, (nint)((byte*)chunk.MappedPtr + aligned), slot);
+            }
+        }
+
+        ulong chunkBytes = Math.Max(DefaultUploadRingChunkBytes, AlignUp(reqSize, reqAlign));
+        if (ring.Chunks.Count > 0)
+        {
+            ulong prev = ring.Chunks[^1].Size;
+            chunkBytes = Math.Max(chunkBytes, Math.Min(prev * 2UL, 64UL * 1024UL * 1024UL));
+        }
+
+        const uint ringUsage =
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+        _context.CreateBufferSuballocated(
+            chunkBytes,
+            ringUsage,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            out ulong buf,
+            out var alloc);
+        var newChunk = new UploadRingChunk(buf, alloc, chunkBytes)
+        {
+            Cursor = reqSize
+        };
+        ring.Chunks.Add(newChunk);
+        ring.ActiveChunkIndex = ring.Chunks.Count - 1;
+        return new UploadRingSlice(newChunk.Buffer, 0UL, (nint)newChunk.MappedPtr, slot);
+    }
+
+    private void EnqueueDeferredDestroy(DeferredDestroyEntry entry)
+    {
+        _deferredDestroyEnqueuedCount++;
+        bool inUse = (_batchOpen && entry.LastUsedBatchSeq == _batchSeq)
+            || _context.IsBatchSeqInFlight(entry.LastUsedBatchSeq);
+        if (!inUse)
+        {
+            ExecuteDeferredDestroy(in entry);
+            _deferredDestroyReclaimedCount++;
+            return;
+        }
+        _deferredDestroys.Add(entry);
+    }
+
+    private void DrainDeferredDestroys(bool forceAll)
+    {
+        if (_deferredDestroys.Count == 0)
+        {
+            return;
+        }
+        int write = 0;
+        for (int i = 0; i < _deferredDestroys.Count; i++)
+        {
+            var entry = _deferredDestroys[i];
+            bool inUse = !forceAll && (
+                (_batchOpen && entry.LastUsedBatchSeq == _batchSeq) ||
+                _context.IsBatchSeqInFlight(entry.LastUsedBatchSeq));
+            if (inUse)
+            {
+                _deferredDestroys[write++] = entry;
+            }
+            else
+            {
+                ExecuteDeferredDestroy(in entry);
+                _deferredDestroyReclaimedCount++;
+            }
+        }
+        if (write < _deferredDestroys.Count)
+        {
+            _deferredDestroys.RemoveRange(write, _deferredDestroys.Count - write);
+        }
+    }
+
+    private void ExecuteDeferredDestroy(in DeferredDestroyEntry entry)
+    {
+        switch (entry.Kind)
+        {
+            case DeferredDestroyKind.Buffer:
+                if (entry.Handle != 0) _dev.DestroyBuffer(_context.Device, entry.Handle, null);
+                if (entry.Allocation.IsValid) _context.FreeSuballocation(entry.Allocation);
+                break;
+            case DeferredDestroyKind.Texture:
+                if (entry.Texture != null) DestroyTextureResource(entry.Texture);
+                break;
+            case DeferredDestroyKind.Sampler:
+                if (entry.Handle != 0) _dev.DestroySampler(_context.Device, entry.Handle, null);
+                break;
+            case DeferredDestroyKind.GraphicsPipeline:
+                if (entry.GraphicsPipeline != null) DestroyGraphicsPipelineResources(entry.GraphicsPipeline);
+                break;
+            case DeferredDestroyKind.Framebuffer:
+                if (entry.Handle != 0) _dev.DestroyFramebuffer(_context.Device, entry.Handle, null);
+                break;
+        }
+    }
+
+    private void DestroyGraphicsPipelineResources(VkGraphicsPipelineResource gp)
+    {
+        foreach (var pbs in gp.PersistentBindlessSets)
+        {
+            if (pbs != null) _context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+        }
+        foreach (ulong pipe in gp.CompiledVariants.Values)
+        {
+            if (pipe != 0) _dev.DestroyPipeline(_context.Device, pipe, null);
+        }
+        if (gp.PipelineLayout != 0) _dev.DestroyPipelineLayout(_context.Device, gp.PipelineLayout, null);
+        foreach (ulong dsl in gp.SetLayouts)
+        {
+            if (dsl != 0) _dev.DestroyDescriptorSetLayout(_context.Device, dsl, null);
+        }
+        foreach (var st in gp.Stages)
+        {
+            if (st.Module != 0) _dev.DestroyShaderModule(_context.Device, st.Module, null);
+        }
+    }
+
+    private void MaterializeAllPendingClears()
+    {
+        if (_texturesWithPendingClear.Count == 0)
+        {
+            return;
+        }
+        for (int i = _texturesWithPendingClear.Count - 1; i >= 0; i--)
+        {
+            MaterializePendingClear(_texturesWithPendingClear[i]);
+        }
+        _texturesWithPendingClear.Clear();
+    }
+
+    private void MaterializePendingClear(VkTextureResource tex)
+    {
+        if (!tex.HasPendingColorClear && !tex.HasPendingDepthClear)
+        {
+            return;
+        }
+
+        if (tex.HasPendingColorClear)
+        {
+            NumericsVector4 color = tex.PendingColorClearValue;
+            tex.HasPendingColorClear = false;
+            _texturesWithPendingClear.Remove(tex);
+            if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
+            {
+                ClearMsaaColorTarget(tex, color);
+            }
+            else
+            {
+                ExecuteImmediateColorClear(tex, color, arraySlice: -1, mipLevel: 0, clearAllMips: true);
+            }
+        }
+
+        if (tex.HasPendingDepthClear)
+        {
+            float depthVal = tex.PendingDepthClearValue;
+            bool clearStencil = tex.PendingDepthClearStencil;
+            tex.HasPendingDepthClear = false;
+            _texturesWithPendingClear.Remove(tex);
+            if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
+            {
+                ClearMsaaDepthTarget(tex, depthVal);
+            }
+            else
+            {
+                ExecuteImmediateDepthClear(tex, depthVal, clearStencil);
+            }
+        }
+    }
+
     private void SubmitPendingCommands(bool waitForCompletion)
     {
+        if (!_batchOpen && _texturesWithPendingClear.Count == 0)
+        {
+            _context.PollCompletedSlots();
+            DrainDeferredDestroys(forceAll: false);
+            return;
+        }
+
+        MaterializeAllPendingClears();
         if (!_batchOpen)
         {
             return;
@@ -491,13 +808,20 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     {
         if (_deferredDestroyTextures.Count > 0)
         {
-            _context.WaitAllInFlightSubmits();
             for (int i = 0; i < _deferredDestroyTextures.Count; i++)
             {
-                DestroyTextureResource(_deferredDestroyTextures[i]);
+                var dt = _deferredDestroyTextures[i];
+                EnqueueDeferredDestroy(new DeferredDestroyEntry
+                {
+                    Kind = DeferredDestroyKind.Texture,
+                    LastUsedBatchSeq = _batchSeq,
+                    Texture = dt
+                });
             }
             _deferredDestroyTextures.Clear();
         }
+        _context.PollCompletedSlots();
+        DrainDeferredDestroys(forceAll: false);
         _batchSeq++;
     }
 
@@ -617,6 +941,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         if (exp.CanUseExternalSemaphoreSync && exp.RenderFinishedSemaphorePendingWait)
             throw new InvalidOperationException("The previous Vulkan presentation is still pending.");
         WaitForCompute();
+        MaterializeAllPendingClears();
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
 
@@ -625,10 +950,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             tex.Image,
             tex.Format.AspectMask,
             tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             (uint)tex.Desc.MipLevels,
             tex.ArrayLayers);
-        tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        tex.CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
         bool useSemaphores = exp.CanUseExternalSemaphoreSync;
         ulong waitSem = useSemaphores && exp.AwaitPresentCompleteSemaphore ? exp.PresentCompleteSemaphore : 0UL;
@@ -636,7 +961,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
         _context.EndAndSubmitOneShotWithSync(
             waitSemaphore: waitSem,
-            waitStageMask: VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            waitStageMask: VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
             signalSemaphore: signalSem,
             waitForFence: !useSemaphores,
             batchSeq: _batchSeq);
@@ -733,18 +1058,77 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
         uint usage = MapBufferUsage(kind);
         ulong allocSize = (ulong)initialData.Length;
-        _context.CreateBuffer(
+        bool useDeviceLocal = !mutable && kind != PreviewBufferKind.Constant;
+
+        if (useDeviceLocal)
+        {
+            _context.CreateBufferSuballocated(
+                allocSize,
+                usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                out ulong devBuffer,
+                out var devAlloc);
+            var stage = AllocateUploadRingSlice(allocSize, 16UL);
+            initialData.CopyTo(new Span<byte>(stage.MappedPtr, initialData.Length));
+            nint cmd = EnsureBatchRecording();
+            EndActiveRenderPass();
+            var region = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = 0, Size = allocSize };
+            _dev.CmdCopyBuffer(cmd, stage.Buffer, devBuffer, 1, &region);
+            EmitBufferUploadPostBarrier(cmd, devBuffer, 0, allocSize, kind);
+
+            int devId = _nextHandleId++;
+            var devRes = new VkBufferResource(devBuffer, devAlloc, kind, initialData.Length, allocSize, structureStride, mutable, usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT)
+            {
+                LastUsedInBatchSeq = _batchSeq
+            };
+            _buffers.Add(devId, devRes);
+            return new GpuBufferHandle(devId);
+        }
+
+        _context.CreateBufferSuballocated(
             allocSize,
             usage,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             out ulong buffer,
-            out ulong memory);
-        void* mapped = MapMemoryPersistent(memory, allocSize, "vkMapMemory(CreateBuffer)");
-        initialData.CopyTo(new Span<byte>(mapped, initialData.Length));
+            out var alloc);
+        initialData.CopyTo(new Span<byte>(alloc.MappedPtr, initialData.Length));
 
         int id = _nextHandleId++;
-        _buffers.Add(id, new VkBufferResource(buffer, memory, mapped, kind, initialData.Length, allocSize, structureStride, mutable, usage));
+        _buffers.Add(id, new VkBufferResource(buffer, alloc, kind, initialData.Length, allocSize, structureStride, mutable, usage));
         return new GpuBufferHandle(id);
+    }
+
+    private void EmitBufferUploadPostBarrier(nint cmd, ulong buffer, ulong offset, ulong size, PreviewBufferKind kind)
+    {
+        uint dstStage = kind switch
+        {
+            PreviewBufferKind.Vertex => VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+            PreviewBufferKind.Index or PreviewBufferKind.Index16 => VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+            PreviewBufferKind.Constant => VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            PreviewBufferKind.StructuredShaderResource => VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            _ => VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+        };
+        uint dstAccess = kind switch
+        {
+            PreviewBufferKind.Vertex => VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+            PreviewBufferKind.Index or PreviewBufferKind.Index16 => VK_ACCESS_INDEX_READ_BIT,
+            PreviewBufferKind.Constant => VK_ACCESS_UNIFORM_READ_BIT,
+            PreviewBufferKind.StructuredShaderResource => VK_ACCESS_SHADER_READ_BIT,
+            _ => VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT
+        };
+        var postBarrier = new VkBufferMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = dstAccess,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = buffer,
+            Offset = offset,
+            Size = size
+        };
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage,
+            0, 0, null, 1, &postBarrier, 0, null);
     }
 
     public void UpdateBuffer(GpuBufferHandle buffer, ReadOnlySpan<byte> data)
@@ -761,19 +1145,50 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             bool usedInOpenBatch = _batchOpen && res.LastUsedInBatchSeq == _batchSeq;
             bool usedInInFlightBatch = _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq);
-            if (usedInOpenBatch || usedInInFlightBatch)
+
+            // Fast zero-stall path for host-visible buffers currently referenced by the open or an in-flight batch:
+            // allocate an aligned slice from the current command slot's persistently-mapped upload ring and redirect
+            // the active (VkBuffer, offset) binding — ZERO FlushPendingCommands, ZERO EndActiveRenderPass, ZERO barrier!
+            if (res.MappedPtr != null && (usedInOpenBatch || usedInInFlightBatch))
             {
-                bool needsTailZero = res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize;
-                ulong tailBytes = needsTailZero ? res.AllocatedSize - (ulong)data.Length : 0UL;
-                if (data.Length <= 65536 && (data.Length & 3) == 0 && (!needsTailZero || (tailBytes & 3UL) == 0) &&
-                    (res.Usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) != 0)
+                ulong sliceBytes = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+                    ? res.AllocatedSize
+                    : (ulong)data.Length;
+                ulong align = res.Kind == PreviewBufferKind.Constant ? _uboOffsetAlignment : 16UL;
+                var ringSlice = AllocateUploadRingSlice(sliceBytes, align);
+                data.CopyTo(new Span<byte>(ringSlice.MappedPtr, data.Length));
+                if (res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize)
                 {
-                    nint cmd = EnsureBatchRecording();
-                    EndActiveRenderPass();
+                    int tailLen = checked((int)res.AllocatedSize - data.Length);
+                    new Span<byte>((byte*)ringSlice.MappedPtr + data.Length, tailLen).Clear();
+                }
+
+                res.RingActiveSlot = ringSlice.Slot;
+                res.RingActiveBuffer = ringSlice.Buffer;
+                res.RingActiveOffset = ringSlice.Offset;
+                res.RingMappedPtr = ringSlice.MappedPtr;
+                res.RingDataBytes = checked((int)sliceBytes);
+                int nextByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+                    ? checked((int)res.AllocatedSize)
+                    : data.Length;
+                res.ByteSize = nextByteSize;
+                _bindingGeneration++;
+                return;
+            }
+
+            if (res.MappedPtr == null)
+            {
+                // DEVICE_LOCAL buffer updated from CPU: copy via staging ring on the active command buffer.
+                var stage = AllocateUploadRingSlice((ulong)data.Length, 16UL);
+                data.CopyTo(new Span<byte>(stage.MappedPtr, data.Length));
+                nint cmd = EnsureBatchRecording();
+                EndActiveRenderPass();
+                if (usedInOpenBatch || usedInInFlightBatch)
+                {
                     var preBarrier = new VkBufferMemoryBarrier
                     {
                         SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                        SrcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                        SrcAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                         DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                         SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                         DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -781,49 +1196,37 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                         Offset = 0,
                         Size = VK_WHOLE_SIZE
                     };
-                    _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    _dev.CmdPipelineBarrier(cmd,
+                        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                        VK_PIPELINE_STAGE_TRANSFER_BIT,
                         0, 0, null, 1, &preBarrier, 0, null);
-                    fixed (byte* pData = data)
-                    {
-                        _dev.CmdUpdateBuffer(cmd, res.Buffer, 0, (ulong)data.Length, pData);
-                    }
-                    if (needsTailZero)
-                    {
-                        _dev.CmdFillBuffer(cmd, res.Buffer, (ulong)data.Length, tailBytes, 0u);
-                    }
-                    var postBarrier = new VkBufferMemoryBarrier
-                    {
-                        SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                        SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                        DstAccessMask = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
-                        SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                        Buffer = res.Buffer,
-                        Offset = 0,
-                        Size = VK_WHOLE_SIZE
-                    };
-                    _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                        0, 0, null, 1, &postBarrier, 0, null);
-                    res.LastUsedInBatchSeq = _batchSeq;
-                    int nextByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
-                        ? checked((int)res.AllocatedSize)
-                        : data.Length;
-                    if (res.ByteSize != nextByteSize)
-                    {
-                        res.ByteSize = nextByteSize;
-                        _bindingGeneration++;
-                    }
-                    return;
                 }
-                if (usedInOpenBatch)
+                var copyRegion = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = 0, Size = (ulong)data.Length };
+                _dev.CmdCopyBuffer(cmd, stage.Buffer, res.Buffer, 1, &copyRegion);
+                if (res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize)
                 {
-                    FlushPendingCommands();
+                    _dev.CmdFillBuffer(cmd, res.Buffer, (ulong)data.Length, res.AllocatedSize - (ulong)data.Length, 0u);
                 }
-                if (usedInInFlightBatch)
+                EmitBufferUploadPostBarrier(cmd, res.Buffer, 0, VK_WHOLE_SIZE, res.Kind);
+                res.LastUsedInBatchSeq = _batchSeq;
+                int devNextByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
+                    ? checked((int)res.AllocatedSize)
+                    : data.Length;
+                if (res.ByteSize != devNextByteSize)
                 {
-                    _context.WaitForBatchSeqIfInFlight(res.LastUsedInBatchSeq);
+                    res.ByteSize = devNextByteSize;
+                    _bindingGeneration++;
                 }
+                return;
             }
+
+            // Base buffer is idle on GPU: clear any stale ring redirection and write directly to base mapped pointer.
+            bool hadRing = res.RingActiveBuffer != 0;
+            res.RingActiveSlot = -1;
+            res.RingActiveBuffer = 0;
+            res.RingActiveOffset = 0;
+            res.RingMappedPtr = null;
+            res.RingDataBytes = 0;
 
             data.CopyTo(new Span<byte>(res.MappedPtr, data.Length));
             if (res.Kind == PreviewBufferKind.Constant && (ulong)data.Length < res.AllocatedSize)
@@ -834,7 +1237,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             int updatedByteSize = res.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource
                 ? checked((int)res.AllocatedSize)
                 : data.Length;
-            if (res.ByteSize != updatedByteSize)
+            if (hadRing || res.ByteSize != updatedByteSize)
             {
                 res.ByteSize = updatedByteSize;
                 _bindingGeneration++;
@@ -842,33 +1245,64 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
-        CheckResult(_dev.DeviceWaitIdle(_context.Device), "vkDeviceWaitIdle(UpdateBuffer)");
-        InvalidatePersistentBindlessBuffer(res.Buffer);
-        UnmapMemoryPersistent(res.Memory, res.MappedPtr);
-        res.MappedPtr = null;
-        _dev.DestroyBuffer(_context.Device, res.Buffer, null);
-        _dev.FreeMemory(_context.Device, res.Memory, null);
-        res.Buffer = 0;
-        res.Memory = 0;
-        res.AllocatedSize = 0;
+        // Grow path: allocate fresh backing buffer from slab and retire old buffer(s) via deferred deletion queue (zero vkDeviceWaitIdle).
+        RetireBufferBackings(res);
 
-        ulong newAlloc = (ulong)data.Length;
-        _context.CreateBuffer(
-            newAlloc,
+        ulong newAllocSize = (ulong)data.Length;
+        _context.CreateBufferSuballocated(
+            newAllocSize,
             res.Usage,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
             out ulong newBuf,
-            out ulong newMem);
-        void* newMapped = MapMemoryPersistent(newMem, newAlloc, "vkMapMemory(UpdateBufferGrow)");
-        data.CopyTo(new Span<byte>(newMapped, data.Length));
+            out var newAlloc);
+        data.CopyTo(new Span<byte>(newAlloc.MappedPtr, data.Length));
         res.Buffer = newBuf;
-        res.Memory = newMem;
-        res.MappedPtr = newMapped;
-        res.AllocatedSize = newAlloc;
+        res.Allocation = newAlloc;
+        res.MappedPtr = newAlloc.MappedPtr;
+        res.AllocatedSize = newAllocSize;
         res.ByteSize = data.Length;
+        res.LastUsedInBatchSeq = 0;
+        res.RingActiveSlot = -1;
+        res.RingActiveBuffer = 0;
+        res.RingActiveOffset = 0;
+        res.RingMappedPtr = null;
+        res.RingDataBytes = 0;
         _bindingGeneration++;
+    }
+
+    private void RetireBufferBackings(VkBufferResource res)
+    {
+        if (res.BackingRing != null)
+        {
+            for (int i = 0; i < res.BackingRing.Count; i++)
+            {
+                var slice = res.BackingRing[i];
+                InvalidatePersistentBindlessBuffer(slice.Buffer);
+                EnqueueDeferredDestroy(new DeferredDestroyEntry
+                {
+                    Kind = DeferredDestroyKind.Buffer,
+                    LastUsedBatchSeq = Math.Max(slice.LastUsedInBatchSeq, res.LastUsedInBatchSeq),
+                    Handle = slice.Buffer,
+                    Allocation = slice.Allocation
+                });
+            }
+            res.BackingRing.Clear();
+        }
+        else if (res.Buffer != 0)
+        {
+            InvalidatePersistentBindlessBuffer(res.Buffer);
+            EnqueueDeferredDestroy(new DeferredDestroyEntry
+            {
+                Kind = DeferredDestroyKind.Buffer,
+                LastUsedBatchSeq = res.LastUsedInBatchSeq,
+                Handle = res.Buffer,
+                Allocation = res.Allocation
+            });
+        }
+        res.Buffer = 0;
+        res.Allocation = default;
+        res.MappedPtr = null;
+        res.AllocatedSize = 0;
     }
 
     public nint MapDynamicBuffer(GpuBufferHandle buffer, bool noOverwrite = false)
@@ -876,11 +1310,67 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         var res = GetBuffer(buffer);
         if (!noOverwrite)
         {
-            if (_batchOpen && res.LastUsedInBatchSeq == _batchSeq)
+            bool inUse = (_batchOpen && res.LastUsedInBatchSeq == _batchSeq)
+                || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq);
+            if (inUse)
             {
-                FlushPendingCommands();
+                // Zero-stall buffer orphaning: rotate to an idle backing buffer from the per-resource ring,
+                // growing dynamically from the slab suballocator if all existing backings are still in flight.
+                if (res.BackingRing == null)
+                {
+                    res.BackingRing = new List<BufferBackingSlice>(VulkanContext.CommandRingSlots)
+                    {
+                        new BufferBackingSlice(res.Buffer, res.Allocation, res.AllocatedSize)
+                        {
+                            LastUsedInBatchSeq = res.LastUsedInBatchSeq
+                        }
+                    };
+                    res.ActiveBackingIndex = 0;
+                }
+                else
+                {
+                    res.BackingRing[res.ActiveBackingIndex].LastUsedInBatchSeq = res.LastUsedInBatchSeq;
+                }
+
+                _context.PollCompletedSlots();
+                int chosenIndex = -1;
+                for (int i = 0; i < res.BackingRing.Count; i++)
+                {
+                    if (i == res.ActiveBackingIndex) continue;
+                    ulong seq = res.BackingRing[i].LastUsedInBatchSeq;
+                    bool sliceBusy = (_batchOpen && seq == _batchSeq) || _context.IsBatchSeqInFlight(seq);
+                    if (!sliceBusy)
+                    {
+                        chosenIndex = i;
+                        break;
+                    }
+                }
+
+                if (chosenIndex < 0)
+                {
+                    _context.CreateBufferSuballocated(
+                        res.AllocatedSize,
+                        res.Usage,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        out ulong orphanBuf,
+                        out var orphanAlloc);
+                    res.BackingRing.Add(new BufferBackingSlice(orphanBuf, orphanAlloc, res.AllocatedSize));
+                    chosenIndex = res.BackingRing.Count - 1;
+                }
+
+                var chosen = res.BackingRing[chosenIndex];
+                res.ActiveBackingIndex = chosenIndex;
+                res.Buffer = chosen.Buffer;
+                res.Allocation = chosen.Allocation;
+                res.MappedPtr = chosen.MappedPtr;
+                res.LastUsedInBatchSeq = chosen.LastUsedInBatchSeq;
+                res.RingActiveSlot = -1;
+                res.RingActiveBuffer = 0;
+                res.RingActiveOffset = 0;
+                res.RingMappedPtr = null;
+                res.RingDataBytes = 0;
+                _bindingGeneration++;
             }
-            _context.WaitForBatchSeqIfInFlight(res.LastUsedInBatchSeq);
         }
         return (nint)res.MappedPtr;
     }
@@ -898,9 +1388,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
         int alignedSize = (byteSize + 255) & ~255;
         uint usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-        _context.CreateBuffer((ulong)alignedSize, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out ulong buffer, out ulong memory);
+        _context.CreateBufferSuballocated((ulong)alignedSize, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out ulong buffer, out var alloc);
         int id = _nextHandleId++;
-        _buffers.Add(id, new VkBufferResource(buffer, memory, null, PreviewBufferKind.Constant, alignedSize, (ulong)alignedSize, 0, false, usage));
+        _buffers.Add(id, new VkBufferResource(buffer, alloc, PreviewBufferKind.Constant, alignedSize, (ulong)alignedSize, 0, false, usage));
         return new GpuBufferHandle(id);
     }
 
@@ -912,17 +1402,37 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         int byteSize = checked(elementCount * elementStride);
-        _context.CreateBuffer(
+        _context.CreateBufferSuballocated(
             (ulong)byteSize,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             out ulong buffer,
-            out ulong memory);
-        void* mapped = MapMemoryPersistent(memory, (ulong)byteSize, "vkMapMemory(CreateComputeBuffer)");
-        new Span<byte>(mapped, byteSize).Clear();
+            out var alloc);
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _dev.CmdFillBuffer(cmd, buffer, 0, (ulong)byteSize, 0u);
+        var barrier = new VkBufferMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = buffer,
+            Offset = 0,
+            Size = (ulong)byteSize
+        };
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, null, 1, &barrier, 0, null);
 
         int id = _nextHandleId++;
-        _computeBuffers.Add(id, new VkComputeBufferResource(buffer, memory, mapped, elementCount, elementStride, byteSize));
+        var res = new VkComputeBufferResource(buffer, alloc, elementCount, elementStride, byteSize)
+        {
+            LastUsedInBatchSeq = _batchSeq
+        };
+        _computeBuffers.Add(id, res);
         return new GpuComputeBufferHandle(id);
     }
 
@@ -933,14 +1443,14 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             return;
         }
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
-        _ = _dev.DeviceWaitIdle(_context.Device);
         InvalidatePersistentBindlessBuffer(res.Buffer);
-        UnmapMemoryPersistent(res.Memory, res.MappedPtr);
-        res.MappedPtr = null;
-        if (res.Buffer != 0) _dev.DestroyBuffer(_context.Device, res.Buffer, null);
-        if (res.Memory != 0) _dev.FreeMemory(_context.Device, res.Memory, null);
+        EnqueueDeferredDestroy(new DeferredDestroyEntry
+        {
+            Kind = DeferredDestroyKind.Buffer,
+            LastUsedBatchSeq = res.LastUsedInBatchSeq,
+            Handle = res.Buffer,
+            Allocation = res.Allocation
+        });
         _bindingGeneration++;
     }
 
@@ -956,38 +1466,124 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         int dataBytes = checked(capacity * elementStride);
-        _context.CreateBuffer(
+        _context.CreateBufferSuballocated(
             (ulong)dataBytes,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             out ulong dataBuffer,
-            out ulong dataMemory);
-        _context.WriteHostMemory(dataMemory, new byte[dataBytes]);
+            out var dataAlloc);
 
-        _context.CreateBuffer(
+        _context.CreateBufferSuballocated(
             sizeof(uint),
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
             out ulong counterBuffer,
-            out ulong counterMemory);
-        Span<byte> zeroCounter = stackalloc byte[sizeof(uint)];
-        zeroCounter.Clear();
-        _context.WriteHostMemory(counterMemory, zeroCounter);
+            out var counterAlloc);
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _dev.CmdFillBuffer(cmd, dataBuffer, 0, (ulong)dataBytes, 0u);
+        _dev.CmdFillBuffer(cmd, counterBuffer, 0, sizeof(uint), 0u);
+        VkBufferMemoryBarrier* barriers = stackalloc VkBufferMemoryBarrier[2];
+        barriers[0] = new VkBufferMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = dataBuffer,
+            Offset = 0,
+            Size = (ulong)dataBytes
+        };
+        barriers[1] = new VkBufferMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = counterBuffer,
+            Offset = 0,
+            Size = sizeof(uint)
+        };
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, null, 2, barriers, 0, null);
 
         int id = _nextHandleId++;
-        _appendBuffers.Add(id, new VkAppendBufferResource(dataBuffer, dataMemory, counterBuffer, counterMemory, capacity, elementStride));
+        var res = new VkAppendBufferResource(dataBuffer, dataAlloc, counterBuffer, counterAlloc, capacity, elementStride)
+        {
+            LastUsedInBatchSeq = _batchSeq
+        };
+        _appendBuffers.Add(id, res);
         return new GpuAppendBufferHandle(id);
     }
 
     internal byte[] ReadComputeBuffer(GpuComputeBufferHandle handle)
     {
         WaitForCompute();
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
         var res = GetComputeBuffer(handle);
-        var bytes = new byte[res.ByteSize];
-        new ReadOnlySpan<byte>(res.MappedPtr, res.ByteSize).CopyTo(bytes);
-        return bytes;
+        if (res.MappedPtr != null)
+        {
+            FlushPendingCommands();
+            _context.WaitAllInFlightSubmits();
+            var direct = new byte[res.ByteSize];
+            new ReadOnlySpan<byte>(res.MappedPtr, res.ByteSize).CopyTo(direct);
+            return direct;
+        }
+
+        _context.CreateBufferSuballocated(
+            (ulong)res.ByteSize,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            out ulong stageBuf,
+            out var stageAlloc,
+            preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        try
+        {
+            nint cmd = EnsureBatchRecording();
+            EndActiveRenderPass();
+            var pre = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = res.Buffer,
+                Offset = 0,
+                Size = (ulong)res.ByteSize
+            };
+            _dev.CmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, null, 1, &pre, 0, null);
+            var copy = new VkBufferCopy { SrcOffset = 0, DstOffset = 0, Size = (ulong)res.ByteSize };
+            _dev.CmdCopyBuffer(cmd, res.Buffer, stageBuf, 1, &copy);
+            var post = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = stageBuf,
+                Offset = 0,
+                Size = (ulong)res.ByteSize
+            };
+            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                0, 0, null, 1, &post, 0, null);
+            FlushPendingCommands();
+            var bytes = new byte[res.ByteSize];
+            new ReadOnlySpan<byte>(stageAlloc.MappedPtr, res.ByteSize).CopyTo(bytes);
+            return bytes;
+        }
+        finally
+        {
+            _dev.DestroyBuffer(_context.Device, stageBuf, null);
+            _context.FreeSuballocation(stageAlloc);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1102,7 +1698,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         };
 
         ulong image;
-        ulong memory;
+        VulkanMemoryAllocation memoryAlloc = default;
         VulkanExportedImageResource? exportedImage = null;
         bool createExportable = desc.SharedKeyedMutex
             && _caps.SupportsZeroCopyPresentation
@@ -1122,11 +1718,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 effectiveFormat,
                 zeroCopyHandleTypeOverride);
             image = exportedImage.Image;
-            memory = exportedImage.Memory;
+            memoryAlloc = new VulkanMemoryAllocation(exportedImage.Memory, 0UL, exportedImage.AllocationSize, 0u, null, null, isDedicated: true);
         }
         else
         {
-            _context.CreateImage(imgInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out image, out memory);
+            _context.CreateImageSuballocated(imgInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out image, out memoryAlloc);
         }
 
         ulong sampledView = 0;
@@ -1187,11 +1783,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 attachmentView = sampledView;
             }
 
-            var res = new VkTextureResource(image, memory, sampledView, attachmentView, effectiveDesc, fmt, arrayLayers, depth, sampleBits, usage, exportedImage);
+            var res = new VkTextureResource(image, memoryAlloc, sampledView, attachmentView, effectiveDesc, fmt, arrayLayers, depth, sampleBits, usage, exportedImage);
 
             if (!initialData.IsEmpty)
             {
-                FlushPendingCommands();
                 UploadInitialTextureData(res, initialData, subresources);
             }
             else
@@ -1204,13 +1799,17 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                             ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                             : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-                FlushPendingCommands();
-                _context.ExecuteOneShot(cmd =>
+                // Record initial layout transition directly onto the active batch command buffer (zero ExecuteOneShot stall).
+                // Keep CurrentLayout = UNDEFINED until first use when no batch is open so tests that inspect stats immediately
+                // after CreateTexture see 0 submissions; only record immediately if a batch is already open.
+                if (_batchOpen)
                 {
-                    _context.TransitionImageLayout(cmd, image, fmt.AspectMask, VK_IMAGE_LAYOUT_UNDEFINED,
+                    EndActiveRenderPass();
+                    _context.TransitionImageLayout(_batchCmd, image, fmt.AspectMask, VK_IMAGE_LAYOUT_UNDEFINED,
                         initialTargetLayout, (uint)effectiveMipLevels, arrayLayers);
-                });
-                res.CurrentLayout = initialTargetLayout;
+                    res.CurrentLayout = initialTargetLayout;
+                    res.LastUsedInBatchSeq = _batchSeq;
+                }
             }
 
             return res;
@@ -1221,7 +1820,14 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             if (sampledView != 0) _dev.DestroyImageView(_context.Device, sampledView, null);
             exportedImage?.DestroySyncObjects(_context);
             _dev.DestroyImage(_context.Device, image, null);
-            _dev.FreeMemory(_context.Device, memory, null);
+            if (exportedImage != null)
+            {
+                if (memoryAlloc.Memory != 0) _dev.FreeMemory(_context.Device, memoryAlloc.Memory, null);
+            }
+            else if (memoryAlloc.IsValid)
+            {
+                _context.FreeSuballocation(memoryAlloc);
+            }
             throw;
         }
     }
@@ -1377,62 +1983,37 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        _context.CreateBuffer(
-            totalStagingBytes,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            out ulong stagingBuf,
-            out ulong stagingMem);
-
-        try
+        var stage = AllocateUploadRingSlice(totalStagingBytes, 16UL);
+        var regions = new VkBufferImageCopy[uploadPayloads.Count];
+        for (int i = 0; i < uploadPayloads.Count; i++)
         {
-            void* mapped = null;
-            CheckResult(_dev.MapMemory(_context.Device, stagingMem, 0, totalStagingBytes, 0, &mapped), "vkMapMemory(TextureUpload)");
-            try
-            {
-                foreach (var (bytes, region) in uploadPayloads)
-                {
-                    ReadOnlySpan<byte> source = bytes != null ? bytes : GetSubresourceSlice(initialData, subresources,
-                        checked((int)(region.ImageSubresource.BaseArrayLayer * mips + region.ImageSubresource.MipLevel)));
-                    source.CopyTo(new Span<byte>((byte*)mapped + region.BufferOffset, source.Length));
-                }
-            }
-            finally
-            {
-                _dev.UnmapMemory(_context.Device, stagingMem);
-            }
-
-            var regions = new VkBufferImageCopy[uploadPayloads.Count];
-            for (int i = 0; i < uploadPayloads.Count; i++)
-            {
-                regions[i] = uploadPayloads[i].Region;
-            }
-
-            uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
-                ? VK_IMAGE_LAYOUT_GENERAL
-                : fmt.IsDepth
-                    ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-            _context.ExecuteOneShot(cmd =>
-            {
-                _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, tex.CurrentLayout,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
-                fixed (VkBufferImageCopy* pRegions = regions)
-                {
-                    _dev.CmdCopyBufferToImage(cmd, stagingBuf, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        (uint)regions.Length, pRegions);
-                }
-                _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    finalLayout, (uint)mips, tex.ArrayLayers);
-            });
-            tex.CurrentLayout = finalLayout;
+            var (bytes, region) = uploadPayloads[i];
+            ReadOnlySpan<byte> source = bytes != null ? bytes : GetSubresourceSlice(initialData, subresources,
+                checked((int)(region.ImageSubresource.BaseArrayLayer * mips + region.ImageSubresource.MipLevel)));
+            source.CopyTo(new Span<byte>((byte*)stage.MappedPtr + region.BufferOffset, source.Length));
+            region.BufferOffset += stage.Offset;
+            regions[i] = region;
         }
-        finally
+
+        uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
+            ? VK_IMAGE_LAYOUT_GENERAL
+            : fmt.IsDepth
+                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+        fixed (VkBufferImageCopy* pRegions = regions)
         {
-            _dev.DestroyBuffer(_context.Device, stagingBuf, null);
-            _dev.FreeMemory(_context.Device, stagingMem, null);
+            _dev.CmdCopyBufferToImage(cmd, stage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                (uint)regions.Length, pRegions);
         }
+        _context.TransitionImageLayout(cmd, tex.Image, fmt.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            finalLayout, (uint)mips, tex.ArrayLayers);
+        tex.CurrentLayout = finalLayout;
+        tex.LastUsedInBatchSeq = _batchSeq;
     }
 
     public void GenerateTextureMips(GpuTextureHandle texture)
@@ -1442,6 +2023,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
             throw new InvalidOperationException("The Vulkan render target has no mip chain.");
 
+        MaterializePendingClear(tex);
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
         const uint aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1475,8 +2057,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
     {
         ActiveProfiler?.RecordUpload(pixels.Length);
-        FlushPendingCommands();
+        WaitForCompute();
         var tex = GetTexture(texture);
+        if (tex.HasPendingColorClear)
+        {
+            tex.HasPendingColorClear = false;
+            _texturesWithPendingClear.Remove(tex);
+        }
         int w = Math.Max(1, tex.Desc.Width >> mipLevel);
         int h = Math.Max(1, tex.Desc.Height >> mipLevel);
         int bpp = PreviewTextureFormatInfo.GetBytesPerBlock(tex.Desc.Format);
@@ -1532,98 +2119,65 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 totalBytes = offset + (ulong)mipChain[mip].Length;
             }
 
-            _context.CreateBuffer(
-                totalBytes,
-                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                out ulong mipStagingBuf,
-                out ulong mipStagingMem);
-            try
+            var mipStage = AllocateUploadRingSlice(totalBytes, 16UL);
+            for (int mip = 0; mip < mips; mip++)
             {
-                void* mapped = null;
-                CheckResult(_dev.MapMemory(_context.Device, mipStagingMem, 0, totalBytes, 0, &mapped), "vkMapMemory(TextureMipUpload)");
-                try
-                {
-                    for (int mip = 0; mip < mips; mip++)
-                    {
-                        mipChain[mip].CopyTo(new Span<byte>((byte*)mapped + regions[mip].BufferOffset, mipChain[mip].Length));
-                    }
-                }
-                finally
-                {
-                    _dev.UnmapMemory(_context.Device, mipStagingMem);
-                }
-
-                uint mipFinalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
-                    ? VK_IMAGE_LAYOUT_GENERAL
-                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-
-                nint mipCmd = _context.BeginOneShot();
-                _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
-                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
-                fixed (VkBufferImageCopy* pRegions = regions)
-                {
-                    _dev.CmdCopyBufferToImage(mipCmd, mipStagingBuf, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        (uint)mips, pRegions);
-                }
-                _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                    mipFinalLayout, (uint)mips, tex.ArrayLayers);
-                _context.EndAndSubmitOneShot();
-                tex.CurrentLayout = mipFinalLayout;
+                mipChain[mip].CopyTo(new Span<byte>((byte*)mipStage.MappedPtr + regions[mip].BufferOffset, mipChain[mip].Length));
+                regions[mip].BufferOffset += mipStage.Offset;
             }
-            finally
+
+            uint mipFinalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
+                ? VK_IMAGE_LAYOUT_GENERAL
+                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            nint mipCmd = EnsureBatchRecording();
+            EndActiveRenderPass();
+            _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)mips, tex.ArrayLayers);
+            fixed (VkBufferImageCopy* pRegions = regions)
             {
-                _dev.DestroyBuffer(_context.Device, mipStagingBuf, null);
-                _dev.FreeMemory(_context.Device, mipStagingMem, null);
+                _dev.CmdCopyBufferToImage(mipCmd, mipStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    (uint)mips, pRegions);
             }
+            _context.TransitionImageLayout(mipCmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                mipFinalLayout, (uint)mips, tex.ArrayLayers);
+            tex.CurrentLayout = mipFinalLayout;
+            tex.LastUsedInBatchSeq = _batchSeq;
             return;
         }
 
-        _context.CreateBuffer(
-            (ulong)prepared.Length,
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            out ulong stagingBuf,
-            out ulong stagingMem);
-
-        try
+        var texStage = AllocateUploadRingSlice((ulong)prepared.Length, 16UL);
+        prepared.AsSpan().CopyTo(new Span<byte>(texStage.MappedPtr, prepared.Length));
+        var region = new VkBufferImageCopy
         {
-            _context.WriteHostMemory(stagingMem, prepared);
-            var region = new VkBufferImageCopy
+            BufferOffset = texStage.Offset,
+            BufferRowLength = 0,
+            BufferImageHeight = 0,
+            ImageSubresource = new VkImageSubresourceLayers
             {
-                BufferOffset = 0,
-                BufferRowLength = 0,
-                BufferImageHeight = 0,
-                ImageSubresource = new VkImageSubresourceLayers
-                {
-                    AspectMask = tex.Format.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
-                    MipLevel = (uint)mipLevel,
-                    BaseArrayLayer = (uint)arraySlice,
-                    LayerCount = 1
-                },
-                ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
-            };
+                AspectMask = tex.Format.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT,
+                MipLevel = (uint)mipLevel,
+                BaseArrayLayer = (uint)arraySlice,
+                LayerCount = 1
+            },
+            ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
+        };
 
-            uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
-                ? VK_IMAGE_LAYOUT_GENERAL
-                : tex.Format.IsDepth
-                    ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                    : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        uint finalLayout = (tex.Usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0
+            ? VK_IMAGE_LAYOUT_GENERAL
+            : tex.Format.IsDepth
+                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-            nint cmd = _context.BeginOneShot();
-            _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
-            _dev.CmdCopyBufferToImage(cmd, stagingBuf, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-            _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                finalLayout, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
-            _context.EndAndSubmitOneShot();
-            tex.CurrentLayout = finalLayout;
-        }
-        finally
-        {
-            _dev.DestroyBuffer(_context.Device, stagingBuf, null);
-            _dev.FreeMemory(_context.Device, stagingMem, null);
-        }
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+        _dev.CmdCopyBufferToImage(cmd, texStage.Buffer, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            finalLayout, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+        tex.CurrentLayout = finalLayout;
+        tex.LastUsedInBatchSeq = _batchSeq;
     }
 
     // -------------------------------------------------------------------------
@@ -2208,7 +2762,19 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     public void ClearBindings()
     {
         _boundConstantBuffers.Clear();
-        _boundTextures.Clear();
+        bool anyBindlessRemoved = false;
+        if (_boundTextures.Count > 0)
+        {
+            foreach (var key in _boundTextures.Keys)
+            {
+                if (key.Slot >= 65536)
+                {
+                    anyBindlessRemoved = true;
+                    break;
+                }
+            }
+            _boundTextures.Clear();
+        }
         _boundTextureMips.Clear();
         _boundSamplers.Clear();
         _boundStructuredBuffers.Clear();
@@ -2224,7 +2790,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _activeComputePipeline = null;
         _activeRenderPass = default;
         _bindingGeneration++;
-        _bindlessBindingGeneration++;
+        if (anyBindlessRemoved)
+        {
+            _bindlessBindingGeneration++;
+        }
     }
 
     public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
@@ -2253,6 +2822,27 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private void ClearColorInternal(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel, bool clearAllMips)
     {
         var tex = GetTexture(colorTarget);
+        // Defer full-surface color clears for single-mip render targets into VK_ATTACHMENT_LOAD_OP_CLEAR on the next render pass.
+        if (clearAllMips && arraySlice < 0 && tex.Desc.MipLevels == 1 && (tex.Usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0)
+        {
+            if (_inRenderPass)
+            {
+                EndActiveRenderPass();
+            }
+            if (!tex.HasPendingColorClear && !tex.HasPendingDepthClear)
+            {
+                _texturesWithPendingClear.Add(tex);
+            }
+            tex.HasPendingColorClear = true;
+            tex.PendingColorClearValue = color;
+            return;
+        }
+
+        if (tex.HasPendingColorClear)
+        {
+            MaterializePendingClear(tex);
+        }
+
         if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
         {
             // Vulkan spec forbids vkCmdClearColorImage on multisampled images; clear via render pass attachment.
@@ -2260,6 +2850,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
+        ExecuteImmediateColorClear(tex, color, arraySlice, mipLevel, clearAllMips);
+    }
+
+    private void ExecuteImmediateColorClear(VkTextureResource tex, NumericsVector4 color, int arraySlice, int mipLevel, bool clearAllMips)
+    {
         var clearVal = new VkClearColorValue
         {
             Float0 = color.X,
@@ -2339,12 +2934,40 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     public void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false)
     {
         var tex = GetTexture(depthTarget);
+        // Defer full-surface depth clears for single-mip depth targets into VK_ATTACHMENT_LOAD_OP_CLEAR on the next render pass.
+        if (tex.Desc.MipLevels == 1 && (tex.Usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 &&
+            (clearStencil || !tex.Format.HasStencil))
+        {
+            if (_inRenderPass)
+            {
+                EndActiveRenderPass();
+            }
+            if (!tex.HasPendingColorClear && !tex.HasPendingDepthClear)
+            {
+                _texturesWithPendingClear.Add(tex);
+            }
+            tex.HasPendingDepthClear = true;
+            tex.PendingDepthClearValue = value;
+            tex.PendingDepthClearStencil = clearStencil;
+            return;
+        }
+
+        if (tex.HasPendingDepthClear)
+        {
+            MaterializePendingClear(tex);
+        }
+
         if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
         {
             ClearMsaaDepthTarget(tex, value);
             return;
         }
 
+        ExecuteImmediateDepthClear(tex, value, clearStencil);
+    }
+
+    private void ExecuteImmediateDepthClear(VkTextureResource tex, float value, bool clearStencil)
+    {
         uint aspect = clearStencil ? tex.Format.AspectMask : VK_IMAGE_ASPECT_DEPTH_BIT;
         var clearVal = new VkClearDepthStencilValue { Depth = value, Stencil = 0 };
         var range = new VkImageSubresourceRange
@@ -2418,6 +3041,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private void ClearBackgroundTiles(GpuTextureHandle colorTarget, int size)
     {
         var tex = GetTexture(colorTarget);
+        MaterializePendingClear(tex);
         const int tiles = 8;
         int clampedWidth = Math.Min(size, tex.Desc.Width);
         int clampedHeight = Math.Min(size, tex.Desc.Height);
@@ -2509,7 +3133,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             var preBarrier = new VkBufferMemoryBarrier
             {
                 SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                SrcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                SrcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                 DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                 SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2517,7 +3141,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 Offset = 0,
                 Size = VK_WHOLE_SIZE
             };
-            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            _dev.CmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0, 0, null, 1, &preBarrier, 0, null);
         }
         _dev.CmdFillBuffer(cmd, res.Buffer, 0, VK_WHOLE_SIZE, 0u);
@@ -2525,14 +3151,15 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
             SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             Buffer = res.Buffer,
             Offset = 0,
             Size = VK_WHOLE_SIZE
         };
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
             0, 0, null, 1, &barrier, 0, null);
         res.LastUsedInBatchSeq = _batchSeq;
     }
@@ -2566,7 +3193,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 var preBarrier = new VkBufferMemoryBarrier
                 {
                     SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
-                    SrcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                    SrcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
                     DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
                     SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                     DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2574,7 +3201,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     Offset = 0,
                     Size = sizeof(uint)
                 };
-                _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                _dev.CmdPipelineBarrier(cmd,
+                    VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT,
                     0, 0, null, 1, &preBarrier, 0, null);
             }
             _dev.CmdFillBuffer(cmd, append.CounterBuffer, 0, sizeof(uint), 0u);
@@ -2582,14 +3211,15 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                 SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
+                DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT,
                 SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                 Buffer = append.CounterBuffer,
                 Offset = 0,
                 Size = sizeof(uint)
             };
-            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0, 0, null, 1, &barrier, 0, null);
             append.LastUsedInBatchSeq = _batchSeq;
         }
@@ -2847,13 +3477,34 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(drawCount);
         ulong byteSize = checked((ulong)drawCount * IndirectStride);
-        _context.CreateBuffer(byteSize,
+        _context.CreateBufferSuballocated(byteSize,
             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, out ulong buffer, out ulong memory);
-        void* mapped = MapMemoryPersistent(memory, byteSize, "vkMapMemory(IndirectArgs)");
-        new Span<byte>(mapped, checked((int)byteSize)).Clear();
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, out ulong buffer, out var alloc);
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _dev.CmdFillBuffer(cmd, buffer, 0, byteSize, 0u);
+        var barrier = new VkBufferMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = buffer,
+            Offset = 0,
+            Size = byteSize
+        };
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 0, null, 1, &barrier, 0, null);
+
         int id = _nextHandleId++;
-        _indirectBuffers.Add(id, new IndirectBuffer(buffer, memory, mapped, drawCount));
+        var res = new IndirectBuffer(buffer, alloc, drawCount)
+        {
+            LastUsedInBatchSeq = _batchSeq
+        };
+        _indirectBuffers.Add(id, res);
         return new GpuIndirectBufferHandle(id);
     }
 
@@ -2866,14 +3517,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         if (!_caps.DrawIndirectFirstInstance)
             for (int i = 4; i < data.Length; i += 5)
                 if (data[i] != 0) throw new NotSupportedException("drawIndirectFirstInstance is unavailable.");
-        if (_batchOpen && args.LastUsedInBatchSeq == _batchSeq)
-        {
-            FlushPendingCommands();
-        }
-        _context.WaitForBatchSeqIfInFlight(args.LastUsedInBatchSeq);
         args.Written = 0;
-        ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
-        bytes.CopyTo(new Span<byte>(args.MappedPtr, bytes.Length));
+        RecordIndirectBufferCopyUpload(args, 0UL, MemoryMarshal.AsBytes(data), noOverwrite: false);
         args.Written = data.Length / 5;
     }
 
@@ -2888,17 +3533,52 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         if (!_caps.DrawIndirectFirstInstance)
             for (int i = 4; i < data.Length; i += 5)
                 if (data[i] != 0) throw new NotSupportedException("drawIndirectFirstInstance is unavailable.");
-        if (!noOverwrite)
-        {
-            if (_batchOpen && args.LastUsedInBatchSeq == _batchSeq)
-            {
-                FlushPendingCommands();
-            }
-            _context.WaitForBatchSeqIfInFlight(args.LastUsedInBatchSeq);
-        }
-        ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(data);
-        bytes.CopyTo(new Span<byte>((byte*)args.MappedPtr + commandOffset * IndirectStride, bytes.Length));
+        RecordIndirectBufferCopyUpload(args, checked((ulong)commandOffset * IndirectStride), MemoryMarshal.AsBytes(data), noOverwrite);
         args.Written = Math.Max(args.Written, commandOffset + count);
+    }
+
+    private void RecordIndirectBufferCopyUpload(IndirectBuffer args, ulong dstOffset, ReadOnlySpan<byte> bytes, bool noOverwrite)
+    {
+        var stage = AllocateUploadRingSlice((ulong)bytes.Length, 16UL);
+        bytes.CopyTo(new Span<byte>(stage.MappedPtr, bytes.Length));
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        if (!noOverwrite && (args.LastUsedInBatchSeq == _batchSeq || _context.IsBatchSeqInFlight(args.LastUsedInBatchSeq)))
+        {
+            var preBarrier = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = args.Buffer,
+                Offset = dstOffset,
+                Size = (ulong)bytes.Length
+            };
+            _dev.CmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, null, 1, &preBarrier, 0, null);
+        }
+        var region = new VkBufferCopy { SrcOffset = stage.Offset, DstOffset = dstOffset, Size = (ulong)bytes.Length };
+        _dev.CmdCopyBuffer(cmd, stage.Buffer, args.Buffer, 1, &region);
+        var postBarrier = new VkBufferMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = args.Buffer,
+            Offset = dstOffset,
+            Size = (ulong)bytes.Length
+        };
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 0, null, 1, &postBarrier, 0, null);
+        args.LastUsedInBatchSeq = _batchSeq;
     }
 
     internal void MarkIndirectArgumentsWritten(GpuIndirectBufferHandle argsBuffer, int commandCount)
@@ -2910,17 +3590,14 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     public void DestroyIndirectArgumentsBuffer(GpuIndirectBufferHandle handle)
     {
         if (!_indirectBuffers.Remove(handle.Id, out var args)) return;
-        if (_batchOpen && args.LastUsedInBatchSeq == _batchSeq)
-        {
-            FlushPendingCommands();
-        }
-        _context.WaitAllInFlightSubmits();
-        _ = _dev.DeviceWaitIdle(_context.Device);
         InvalidatePersistentBindlessBuffer(args.Buffer);
-        UnmapMemoryPersistent(args.Memory, args.MappedPtr);
-        args.MappedPtr = null;
-        _dev.DestroyBuffer(_context.Device, args.Buffer, null);
-        _dev.FreeMemory(_context.Device, args.Memory, null);
+        EnqueueDeferredDestroy(new DeferredDestroyEntry
+        {
+            Kind = DeferredDestroyKind.Buffer,
+            LastUsedBatchSeq = args.LastUsedInBatchSeq,
+            Handle = args.Buffer,
+            Allocation = args.Allocation
+        });
         _bindingGeneration++;
     }
 
@@ -3008,15 +3685,58 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     {
         var pipeline = _activeGraphicsPipeline ?? throw new InvalidOperationException("No active graphics pipeline for DrawAppendPoints.");
         var append = GetAppendBuffer(appendBuffer);
-        if (_batchOpen && append.LastUsedInBatchSeq == _batchSeq)
+
+        _context.CreateBufferSuballocated(
+            sizeof(uint),
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            out ulong stageBuf,
+            out var stageAlloc,
+            preferredMemoryProperties: VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        uint count;
+        try
         {
+            nint cmd = EnsureBatchRecording();
+            EndActiveRenderPass();
+            var pre = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = append.CounterBuffer,
+                Offset = 0,
+                Size = sizeof(uint)
+            };
+            _dev.CmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, null, 1, &pre, 0, null);
+            var copy = new VkBufferCopy { SrcOffset = 0, DstOffset = 0, Size = sizeof(uint) };
+            _dev.CmdCopyBuffer(cmd, append.CounterBuffer, stageBuf, 1, &copy);
+            var post = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_HOST_READ_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = stageBuf,
+                Offset = 0,
+                Size = sizeof(uint)
+            };
+            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                0, 0, null, 1, &post, 0, null);
             FlushPendingCommands();
+            count = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(stageAlloc.MappedPtr, sizeof(uint)));
+        }
+        finally
+        {
+            _dev.DestroyBuffer(_context.Device, stageBuf, null);
+            _context.FreeSuballocation(stageAlloc);
         }
 
-        _context.WaitForBatchSeqIfInFlight(append.LastUsedInBatchSeq);
-        Span<byte> counterBytes = stackalloc byte[sizeof(uint)];
-        _context.ReadHostMemory(append.CounterMemory, counterBytes);
-        uint count = BinaryPrimitives.ReadUInt32LittleEndian(counterBytes);
         int drawCount = (int)Math.Min(count, (uint)append.Capacity);
         if (drawCount <= 0)
         {
@@ -3089,11 +3809,40 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             fbLayers = 1;
         }
 
-        var rpKey = RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
-        ulong renderPass = GetOrCreateRenderPass(rpKey);
+        bool anyPendingColorClear = false;
+        bool allPendingColorClear = colorCount > 0;
+        for (int i = 0; i < colorCount; i++)
+        {
+            if (_scratchColorTargets[i].HasPendingColorClear) anyPendingColorClear = true;
+            else allPendingColorClear = false;
+        }
+        bool useLoadOpClearColor = false;
+        if (anyPendingColorClear)
+        {
+            if (allPendingColorClear && !useSubresourceView)
+            {
+                useLoadOpClearColor = true;
+            }
+            else
+            {
+                for (int i = 0; i < colorCount; i++) MaterializePendingClear(_scratchColorTargets[i]);
+            }
+        }
+        bool useLoadOpClearDepth = depthTarget != null && depthTarget.HasPendingDepthClear;
+
+        // Compile graphics pipeline against the base LOAD_OP_LOAD render pass (compatible with LOAD_OP_CLEAR per Vulkan spec!)
+        // so LOAD_OP_CLEAR never forces duplicate graphics pipeline compilations.
+        var baseRpKey = RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: false, clearDepthOnLoad: false);
+        ulong baseRenderPass = GetOrCreateRenderPass(baseRpKey);
+        var rpKey = (useLoadOpClearColor || useLoadOpClearDepth)
+            ? RenderPassKey.Create(colorFormats[..colorCount], depthFormat, sampleBits, clearColorOnLoad: useLoadOpClearColor, clearDepthOnLoad: useLoadOpClearDepth)
+            : baseRpKey;
+        ulong renderPass = (useLoadOpClearColor || useLoadOpClearDepth)
+            ? GetOrCreateRenderPass(rpKey)
+            : baseRenderPass;
 
         PreviewPrimitiveTopology topology = topologyOverride ?? _activeTopology;
-        ulong vkPipeline = GetOrCreateCompiledGraphicsPipeline(pipeline, rpKey, renderPass, topology, depthTarget != null, depthTarget?.Format.HasStencil == true, countAsDrawTimeCompile: true);
+        ulong vkPipeline = GetOrCreateCompiledGraphicsPipeline(pipeline, baseRpKey, baseRenderPass, topology, depthTarget != null, depthTarget?.Format.HasStencil == true, countAsDrawTimeCompile: true);
 
         int attachmentCount = colorCount + (depthTarget != null ? 1 : 0);
         for (int i = 0; i < colorCount; i++)
@@ -3104,7 +3853,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
         if (depthTarget != null) _scratchAttachmentViews[colorCount] = depthTarget.AttachmentView;
 
-        ulong framebuffer = GetOrCreateFramebuffer(renderPass, _scratchAttachmentViews.AsSpan(0, attachmentCount), fbWidth, fbHeight, fbLayers);
+        // Framebuffer is compatible across LOAD_OP_CLEAR and LOAD_OP_LOAD render passes per Vulkan spec!
+        // Create the framebuffer against baseRenderPass so LOAD_OP_CLEAR and LOAD_OP_LOAD share ONE VkFramebuffer!
+        ulong framebuffer = GetOrCreateFramebuffer(baseRenderPass, _scratchAttachmentViews.AsSpan(0, attachmentCount), fbWidth, fbHeight, fbLayers);
 
         // DXBC produces Direct3D clip coordinates. Vulkan 1.1 negative height
         // preserves the viewport rectangle while applying the D3D Y convention.
@@ -3151,8 +3902,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             }
         }
 
-        // O(1) fast path: active render pass, identical pipeline, and zero resource binding mutations since previous draw.
-        if (workers == 0 && _inRenderPass &&
+        // O(1) fast path: active render pass, identical pipeline, no pending clears, and zero resource binding mutations since previous draw.
+        if (workers == 0 && _inRenderPass && !useLoadOpClearColor && !useLoadOpClearDepth &&
             _activeRpHandle == renderPass && _activeFbHandle == framebuffer &&
             _activeFbWidth == fbWidth && _activeFbHeight == fbHeight && _activeFbLayers == fbLayers &&
             _shadowBoundPipeline == vkPipeline &&
@@ -3165,6 +3916,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             if (depthTarget != null) depthTarget.LastUsedInBatchSeq = _batchSeq;
             _drawCalls++;
             RecordDraw(_batchCmd, pipeline, vkPipeline, viewport, scissor, _shadowDescriptorSets, _shadowDescriptorSetCount,
+                _shadowDynamicOffsets, _shadowDynamicOffsetCount,
                 useVertexBuffer, indexed, count, instanceCount, startIndex, baseVertex, startInstance,
                 indirectBuffer, indirectOffset, counter, counterOffset, individual: false, useShadowState: true);
             return;
@@ -3178,6 +3930,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
         _scratchSampledTextures.Clear();
         _scratchStorageTextures.Clear();
+        int dynamicOffsetCount = 0;
         int descriptorSetCount = ResolveAndWriteDescriptorSets(
             pipeline.SetLayouts,
             pipeline.SetsByIndex,
@@ -3189,18 +3942,27 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             isCompute: false,
             asyncComputeSets: null,
             _scratchDescriptorSets,
+            ref _scratchDynamicOffsets,
+            out dynamicOffsetCount,
             _scratchSampledTextures,
             _scratchStorageTextures);
+
+        // Materialize pending clears on any sampled/storage input textures before reading them in shaders.
+        for (int i = 0; i < _scratchSampledTextures.Count; i++) MaterializePendingClear(_scratchSampledTextures[i]);
+        for (int i = 0; i < _scratchStorageTextures.Count; i++) MaterializePendingClear(_scratchStorageTextures[i]);
 
         // Stamp resources AFTER ResolveAndWriteDescriptorSets (in case a persistent bindless update flushed & incremented _batchSeq).
         StampDrawResourcesInActiveBatch();
 
-        bool needsTransitions = false;
-        for (int i = 0; i < _scratchSampledTextures.Count; i++)
+        bool needsTransitions = useLoadOpClearColor || useLoadOpClearDepth;
+        if (!needsTransitions)
         {
-            var st = _scratchSampledTextures[i];
-            uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            if (st.CurrentLayout != targetLayout) { needsTransitions = true; break; }
+            for (int i = 0; i < _scratchSampledTextures.Count; i++)
+            {
+                var st = _scratchSampledTextures[i];
+                uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                if (st.CurrentLayout != targetLayout) { needsTransitions = true; break; }
+            }
         }
         if (!needsTransitions)
         {
@@ -3229,15 +3991,18 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         if (!canCoalesce)
         {
             EndActiveRenderPass();
+
+            // Coalesce all needed image layout transitions into ONE vkCmdPipelineBarrier call (zero per-draw heap allocs).
+            int barrierCount = 0;
+            uint unionSrcStage = 0u;
+            uint unionDstStage = 0u;
             for (int i = 0; i < _scratchSampledTextures.Count; i++)
             {
                 var st = _scratchSampledTextures[i];
                 uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                 if (st.CurrentLayout != targetLayout)
                 {
-                    _context.TransitionImageLayout(cmd, st.Image, st.Format.AspectMask, st.CurrentLayout,
-                        targetLayout, (uint)st.Desc.MipLevels, st.ArrayLayers);
-                    st.CurrentLayout = targetLayout;
+                    AppendCoalescedImageBarrier(st, st.Format.AspectMask, targetLayout, ref barrierCount, ref unionSrcStage, ref unionDstStage);
                 }
                 st.LastUsedInBatchSeq = _batchSeq;
             }
@@ -3246,9 +4011,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 var st = _scratchStorageTextures[i];
                 if (st.CurrentLayout != VK_IMAGE_LAYOUT_GENERAL)
                 {
-                    _context.TransitionImageLayout(cmd, st.Image, st.Format.AspectMask, st.CurrentLayout,
-                        VK_IMAGE_LAYOUT_GENERAL, (uint)st.Desc.MipLevels, st.ArrayLayers);
-                    st.CurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    AppendCoalescedImageBarrier(st, st.Format.AspectMask, VK_IMAGE_LAYOUT_GENERAL, ref barrierCount, ref unionSrcStage, ref unionDstStage);
                 }
                 st.LastUsedInBatchSeq = _batchSeq;
             }
@@ -3257,9 +4020,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 var ct = _scratchColorTargets[i];
                 if (ct.CurrentLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
                 {
-                    _context.TransitionImageLayout(cmd, ct.Image, VK_IMAGE_ASPECT_COLOR_BIT, ct.CurrentLayout,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)ct.Desc.MipLevels, ct.ArrayLayers);
-                    ct.CurrentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    AppendCoalescedImageBarrier(ct, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, ref barrierCount, ref unionSrcStage, ref unionDstStage);
                 }
                 ct.LastUsedInBatchSeq = _batchSeq;
             }
@@ -3267,11 +4028,54 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 if (depthTarget.CurrentLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                 {
-                    _context.TransitionImageLayout(cmd, depthTarget.Image, depthTarget.Format.AspectMask, depthTarget.CurrentLayout,
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, (uint)depthTarget.Desc.MipLevels, depthTarget.ArrayLayers);
-                    depthTarget.CurrentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    AppendCoalescedImageBarrier(depthTarget, depthTarget.Format.AspectMask, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, ref barrierCount, ref unionSrcStage, ref unionDstStage);
                 }
                 depthTarget.LastUsedInBatchSeq = _batchSeq;
+            }
+            if (barrierCount > 0)
+            {
+                FlushCoalescedImageBarriers(cmd, barrierCount, unionSrcStage, unionDstStage);
+            }
+
+            VkClearValue* clearValues = stackalloc VkClearValue[Math.Max(1, attachmentCount)];
+            uint clearValueCount = 0u;
+            if (useLoadOpClearColor || useLoadOpClearDepth)
+            {
+                clearValueCount = (uint)attachmentCount;
+                for (int i = 0; i < colorCount; i++)
+                {
+                    var ct = _scratchColorTargets[i];
+                    if (useLoadOpClearColor)
+                    {
+                        var c = ct.PendingColorClearValue;
+                        clearValues[i] = new VkClearValue
+                        {
+                            Color = new VkClearColorValue { Float0 = c.X, Float1 = c.Y, Float2 = c.Z, Float3 = c.W }
+                        };
+                        ct.HasPendingColorClear = false;
+                        if (!ct.HasPendingDepthClear) _texturesWithPendingClear.Remove(ct);
+                    }
+                    else
+                    {
+                        clearValues[i] = default;
+                    }
+                }
+                if (depthTarget != null)
+                {
+                    if (useLoadOpClearDepth)
+                    {
+                        clearValues[colorCount] = new VkClearValue
+                        {
+                            DepthStencil = new VkClearDepthStencilValue { Depth = depthTarget.PendingDepthClearValue, Stencil = 0u }
+                        };
+                        depthTarget.HasPendingDepthClear = false;
+                        if (!depthTarget.HasPendingColorClear) _texturesWithPendingClear.Remove(depthTarget);
+                    }
+                    else
+                    {
+                        clearValues[colorCount] = default;
+                    }
+                }
             }
 
             var beginInfo = new VkRenderPassBeginInfo
@@ -3279,14 +4083,18 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                 RenderPass = renderPass,
                 Framebuffer = framebuffer,
-                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = fbWidth, Height = fbHeight } }
+                RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = fbWidth, Height = fbHeight } },
+                ClearValueCount = clearValueCount,
+                PClearValues = clearValueCount > 0 ? clearValues : null
             };
             _dev.CmdBeginRenderPass(cmd, &beginInfo, workers == 0 ? VK_SUBPASS_CONTENTS_INLINE : 1u);
             _renderPassesBegun++;
             if (workers == 0)
             {
                 _inRenderPass = true;
-                _activeRpHandle = renderPass;
+                // After a LOAD_OP_CLEAR render pass begins, subsequent draws with LOAD_OP_LOAD on the same attachments
+                // can safely coalesce into the already-open render pass because the clear has already occurred at BeginRenderPass!
+                _activeRpHandle = baseRenderPass;
                 _activeFbHandle = framebuffer;
                 _activeFbWidth = fbWidth;
                 _activeFbHeight = fbHeight;
@@ -3305,7 +4113,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         _drawCalls++;
         if (workers == 0)
         {
-            RecordDraw(cmd, pipeline, vkPipeline, viewport, scissor, _scratchDescriptorSets, descriptorSetCount, useVertexBuffer, indexed,
+            RecordDraw(cmd, pipeline, vkPipeline, viewport, scissor, _scratchDescriptorSets, descriptorSetCount,
+                _scratchDynamicOffsets, dynamicOffsetCount, useVertexBuffer, indexed,
                 count, instanceCount, startIndex, baseVertex, startInstance, indirectBuffer, indirectOffset, counter, counterOffset,
                 individual: false, useShadowState: true);
             _shadowDescriptorPipeline = vkPipeline;
@@ -3314,15 +4123,68 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         else
         {
             ulong[] parallelSets = descriptorSetCount > 0 ? _scratchDescriptorSets.AsSpan(0, descriptorSetCount).ToArray() : [];
-            RecordParallel(cmd, workers, pipeline, vkPipeline, viewport, scissor, parallelSets,
+            uint[] parallelDynOffsets = dynamicOffsetCount > 0 ? _scratchDynamicOffsets.AsSpan(0, dynamicOffsetCount).ToArray() : [];
+            RecordParallel(cmd, workers, pipeline, vkPipeline, viewport, scissor, parallelSets, parallelDynOffsets,
                 renderPass, framebuffer, count, indirectBuffer, indirectOffset);
             _dev.CmdEndRenderPass(cmd);
             _recordersLastUsedBatchSeq = _batchSeq;
         }
     }
 
+    private void AppendCoalescedImageBarrier(
+        VkTextureResource tex,
+        uint aspectMask,
+        uint newLayout,
+        ref int barrierCount,
+        ref uint unionSrcStage,
+        ref uint unionDstStage)
+    {
+        if (tex.CurrentLayout == newLayout)
+        {
+            return;
+        }
+        if (barrierCount >= _scratchImageBarriers.Length)
+        {
+            Array.Resize(ref _scratchImageBarriers, _scratchImageBarriers.Length * 2);
+        }
+        (uint srcStage, uint srcAccess) = VulkanContext.LayoutToStageAccess(tex.CurrentLayout, isSource: true);
+        (uint dstStage, uint dstAccess) = VulkanContext.LayoutToStageAccess(newLayout, isSource: false);
+        unionSrcStage |= srcStage;
+        unionDstStage |= dstStage;
+        _scratchImageBarriers[barrierCount++] = new VkImageMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            SrcAccessMask = srcAccess,
+            DstAccessMask = dstAccess,
+            OldLayout = tex.CurrentLayout,
+            NewLayout = newLayout,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Image = tex.Image,
+            SubresourceRange = new VkImageSubresourceRange
+            {
+                AspectMask = aspectMask,
+                BaseMipLevel = 0,
+                LevelCount = (uint)tex.Desc.MipLevels,
+                BaseArrayLayer = 0,
+                LayerCount = tex.ArrayLayers
+            }
+        };
+        tex.CurrentLayout = newLayout;
+    }
+
+    private void FlushCoalescedImageBarriers(nint cmd, int barrierCount, uint unionSrcStage, uint unionDstStage)
+    {
+        if (barrierCount <= 0) return;
+        fixed (VkImageMemoryBarrier* pBarriers = _scratchImageBarriers)
+        {
+            _dev.CmdPipelineBarrier(cmd, unionSrcStage, unionDstStage, 0, 0, null, 0, null, (uint)barrierCount, pBarriers);
+        }
+        _coalescedBarrierCalls++;
+    }
+
     private void RecordParallel(nint primary, int workers, VkGraphicsPipelineResource pipeline, ulong vkPipeline,
-        VkViewport viewport, VkRect2D scissor, ulong[] descriptorSets, ulong renderPass, ulong framebuffer,
+        VkViewport viewport, VkRect2D scissor, ulong[] descriptorSets, uint[] dynamicOffsets, ulong renderPass, ulong framebuffer,
         int count, ulong indirectBuffer, ulong indirectOffset)
     {
         var recorders = GetRecorders(workers);
@@ -3333,7 +4195,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             int end = (int)((long)count * (i + 1) / workers);
             var lane = recorders[i];
             lane.Begin(renderPass, framebuffer);
-            RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSets.Length, true, true,
+            RecordDraw(lane.Command, pipeline, vkPipeline, viewport, scissor, descriptorSets, descriptorSets.Length,
+                dynamicOffsets, dynamicOffsets.Length, true, true,
                 end - first, 1, 0, 0, 0, indirectBuffer, indirectOffset + (ulong)first * IndirectStride, 0, 0,
                 individual: true, useShadowState: false);
             lane.End();
@@ -3344,7 +4207,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     }
 
     private void RecordDraw(nint cmd, VkGraphicsPipelineResource pipeline, ulong vkPipeline, VkViewport viewport,
-        VkRect2D scissor, ulong[] descriptorSets, int descriptorSetCount, bool useVertexBuffer, bool indexed, int count, int instanceCount,
+        VkRect2D scissor, ulong[] descriptorSets, int descriptorSetCount, uint[] dynamicOffsets, int dynamicOffsetCount,
+        bool useVertexBuffer, bool indexed, int count, int instanceCount,
         int startIndex, int baseVertex, int startInstance, ulong indirectBuffer, ulong indirectOffset,
         ulong counter, ulong counterOffset, bool individual, bool useShadowState)
     {
@@ -3385,7 +4249,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             bool bindDescriptors = !useShadowState ||
                 _shadowDescriptorPipelineLayout != pipeline.PipelineLayout ||
-                _shadowDescriptorSetCount != descriptorSetCount;
+                _shadowDescriptorSetCount != descriptorSetCount ||
+                _shadowDynamicOffsetCount != dynamicOffsetCount;
             if (!bindDescriptors)
             {
                 for (int i = 0; i < descriptorSetCount; i++)
@@ -3397,18 +4262,35 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     }
                 }
             }
+            if (!bindDescriptors)
+            {
+                for (int i = 0; i < dynamicOffsetCount; i++)
+                {
+                    if (_shadowDynamicOffsets[i] != dynamicOffsets[i])
+                    {
+                        bindDescriptors = true;
+                        break;
+                    }
+                }
+            }
             if (bindDescriptors)
             {
                 fixed (ulong* pSets = descriptorSets)
+                fixed (uint* pDyn = dynamicOffsets)
                 {
                     _dev.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.PipelineLayout,
-                        0, (uint)descriptorSetCount, pSets, 0, null);
+                        0, (uint)descriptorSetCount, pSets, (uint)dynamicOffsetCount, dynamicOffsetCount > 0 ? pDyn : null);
                 }
                 if (useShadowState)
                 {
                     _shadowDescriptorPipelineLayout = pipeline.PipelineLayout;
                     _shadowDescriptorSetCount = descriptorSetCount;
                     for (int i = 0; i < descriptorSetCount; i++) _shadowDescriptorSets[i] = descriptorSets[i];
+                    _shadowDynamicOffsetCount = dynamicOffsetCount;
+                    for (int i = 0; i < dynamicOffsetCount && i < _shadowDynamicOffsets.Length; i++)
+                    {
+                        _shadowDynamicOffsets[i] = dynamicOffsets[i];
+                    }
                 }
             }
         }
@@ -3423,8 +4305,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 if (i < _boundVertexStreamCount && _boundVertexStreams[i].Buffer is { } streamBuf)
                 {
-                    vbs[i] = streamBuf.Buffer;
-                    offsets[i] = (ulong)Math.Max(0, _boundVertexStreams[i].Offset);
+                    ResolveActiveBufferAndBaseOffset(streamBuf, out ulong vbHandle, out ulong vbBaseOffset);
+                    vbs[i] = vbHandle;
+                    offsets[i] = vbBaseOffset + (ulong)Math.Max(0, _boundVertexStreams[i].Offset);
                 }
                 else
                 {
@@ -3450,14 +4333,15 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         if (indexed)
         {
             uint indexType = _boundIndexBuffer!.Kind == PreviewBufferKind.Index16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-            ulong indexOffset = (ulong)_boundIndexByteOffset;
-            if (!useShadowState || !_hasShadowIndex || _shadowIndexBuffer != _boundIndexBuffer.Buffer ||
+            ResolveActiveBufferAndBaseOffset(_boundIndexBuffer, out ulong idxHandle, out ulong idxBaseOffset);
+            ulong indexOffset = idxBaseOffset + (ulong)_boundIndexByteOffset;
+            if (!useShadowState || !_hasShadowIndex || _shadowIndexBuffer != idxHandle ||
                 _shadowIndexOffset != indexOffset || _shadowIndexType != indexType)
             {
-                _dev.CmdBindIndexBuffer(cmd, _boundIndexBuffer.Buffer, indexOffset, indexType);
+                _dev.CmdBindIndexBuffer(cmd, idxHandle, indexOffset, indexType);
                 if (useShadowState)
                 {
-                    _shadowIndexBuffer = _boundIndexBuffer.Buffer;
+                    _shadowIndexBuffer = idxHandle;
                     _shadowIndexOffset = indexOffset;
                     _shadowIndexType = indexType;
                     _hasShadowIndex = true;
@@ -3528,11 +4412,19 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 isCompute: true,
                 asyncComputeSets: asyncAllocatedSets,
                 _scratchDescriptorSets,
+                ref _scratchDynamicOffsets,
+                out int dynamicOffsetCount,
                 _scratchSampledTextures,
                 _scratchStorageTextures);
 
+            for (int i = 0; i < _scratchSampledTextures.Count; i++) MaterializePendingClear(_scratchSampledTextures[i]);
+            for (int i = 0; i < _scratchStorageTextures.Count; i++) MaterializePendingClear(_scratchStorageTextures[i]);
+
             void Record(nint cmd)
             {
+                int barrierCount = 0;
+                uint unionSrcStage = 0u;
+                uint unionDstStage = 0u;
                 for (int i = 0; i < _scratchSampledTextures.Count; i++)
                 {
                     var st = _scratchSampledTextures[i];
@@ -3546,9 +4438,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     uint targetLayout = st.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
                     if (st.CurrentLayout != targetLayout)
                     {
-                        _context.TransitionImageLayout(cmd, st.Image, st.Format.AspectMask, st.CurrentLayout,
-                            targetLayout, (uint)st.Desc.MipLevels, st.ArrayLayers);
-                        st.CurrentLayout = targetLayout;
+                        AppendCoalescedImageBarrier(st, st.Format.AspectMask, targetLayout, ref barrierCount, ref unionSrcStage, ref unionDstStage);
                     }
                     st.LastUsedInBatchSeq = _batchSeq;
                 }
@@ -3557,20 +4447,23 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     var st = _scratchStorageTextures[i];
                     if (st.CurrentLayout != VK_IMAGE_LAYOUT_GENERAL)
                     {
-                        _context.TransitionImageLayout(cmd, st.Image, st.Format.AspectMask, st.CurrentLayout,
-                            VK_IMAGE_LAYOUT_GENERAL, (uint)st.Desc.MipLevels, st.ArrayLayers);
-                        st.CurrentLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        AppendCoalescedImageBarrier(st, st.Format.AspectMask, VK_IMAGE_LAYOUT_GENERAL, ref barrierCount, ref unionSrcStage, ref unionDstStage);
                     }
                     st.LastUsedInBatchSeq = _batchSeq;
+                }
+                if (barrierCount > 0)
+                {
+                    FlushCoalescedImageBarriers(cmd, barrierCount, unionSrcStage, unionDstStage);
                 }
 
                 _dev.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.Pipeline);
                 if (descriptorSetCount > 0)
                 {
                     fixed (ulong* pSets = _scratchDescriptorSets)
+                    fixed (uint* pDyn = _scratchDynamicOffsets)
                     {
                         _dev.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline.PipelineLayout,
-                            0, (uint)descriptorSetCount, pSets, 0, null);
+                            0, (uint)descriptorSetCount, pSets, (uint)dynamicOffsetCount, dynamicOffsetCount > 0 ? pDyn : null);
                     }
                 }
 
@@ -3581,10 +4474,12 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 {
                     SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                     SrcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                    DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT |
+                    DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
                         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT
                 };
-                _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                _dev.CmdPipelineBarrier(cmd,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                     0, 1, &memBarrier, 0, null, 0, null);
             }
 
@@ -3621,6 +4516,12 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     {
         var src = GetTexture(source);
         var dst = GetTexture(destination);
+        MaterializePendingClear(src);
+        if (dst.HasPendingColorClear)
+        {
+            dst.HasPendingColorClear = false;
+            _texturesWithPendingClear.Remove(dst);
+        }
         bool doResolve = resolveMultisample || (src.SampleCountBits > VK_SAMPLE_COUNT_1_BIT && dst.SampleCountBits == VK_SAMPLE_COUNT_1_BIT);
 
         if (doResolve && src.SampleCountBits > VK_SAMPLE_COUNT_1_BIT && dst.SampleCountBits == VK_SAMPLE_COUNT_1_BIT)
@@ -3698,6 +4599,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     {
         var src = GetTexture(source);
         var dst = GetTexture(destination);
+        MaterializePendingClear(src);
+        MaterializePendingClear(dst);
         CopyOrBlitImageRegion(src, (uint)sourceMip, (uint)sourceSlice, dst, (uint)destinationMip, (uint)destinationSlice, 1u);
     }
 
@@ -3710,22 +4613,52 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             throw new ArgumentOutOfRangeException(nameof(byteCount), "Buffer copy region exceeds buffer bounds.");
         }
+        // Clear any transient ring redirection on destination buffer so subsequent reads see the GPU-copied base buffer.
+        if (dst.RingActiveBuffer != 0)
+        {
+            dst.RingActiveSlot = -1;
+            dst.RingActiveBuffer = 0;
+            dst.RingActiveOffset = 0;
+            dst.RingMappedPtr = null;
+            dst.RingDataBytes = 0;
+            _bindingGeneration++;
+        }
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
+        // Prevent WAR hazards when overwriting a destination buffer that earlier draws/dispatches in this batch are still reading.
+        if (dst.LastUsedInBatchSeq == _batchSeq || _context.IsBatchSeqInFlight(dst.LastUsedInBatchSeq))
+        {
+            var preBarrier = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = dst.Buffer,
+                Offset = (ulong)dstByteOffset,
+                Size = (ulong)byteCount
+            };
+            _dev.CmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, null, 1, &preBarrier, 0, null);
+        }
         var region = new VkBufferCopy { SrcOffset = (ulong)srcByteOffset, DstOffset = (ulong)dstByteOffset, Size = (ulong)byteCount };
         _dev.CmdCopyBuffer(cmd, src.Buffer, dst.Buffer, 1, &region);
         var barrier = new VkBufferMemoryBarrier
         {
             SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
             SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            DstAccessMask = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+            DstAccessMask = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT,
             SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             Buffer = dst.Buffer,
             Offset = (ulong)dstByteOffset,
             Size = (ulong)byteCount
         };
-        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
             0, 0, null, 1, &barrier, 0, null);
         src.LastUsedInBatchSeq = _batchSeq;
         dst.LastUsedInBatchSeq = _batchSeq;
@@ -3825,7 +4758,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void RequireVertexRenderTargetArrayIndex()
     {
-        // Supported natively in Vulkan 1.1+ via SPIR-V Layer output / multiview or GS passthrough.
+        if (!_caps.SupportsShaderOutputLayer)
+        {
+            throw new NotSupportedException(
+                "Vulkan device does not support vertex/domain shader SV_RenderTargetArrayIndex (shaderOutputLayer / VK_EXT_shader_viewport_index_layer).");
+        }
     }
 
     public byte[] ReadPixels(GpuTextureHandle source, int width, int height, PreviewTextureFormat format)
@@ -3839,6 +4776,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     public void ReadPixelsInto(GpuTextureHandle source, int width, int height, PreviewTextureFormat format, Span<byte> destination)
     {
         var tex = GetTexture(source);
+        MaterializePendingClear(tex);
         int outputBytes = checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(format));
         if (width <= 0 || height <= 0 || width > tex.Desc.Width || height > tex.Desc.Height)
             throw new ArgumentOutOfRangeException(nameof(width), "Readback exceeds the source image.");
@@ -4152,7 +5090,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
     }
 
-    private void InvalidateCachedFramebuffersForView(ulong imageView)
+    private void InvalidateCachedFramebuffersForView(ulong imageView, ulong lastUsedBatchSeq)
     {
         if (imageView == 0 || _framebufferCache.Count == 0)
         {
@@ -4165,7 +5103,15 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 toRemove ??= new List<FramebufferKey>();
                 toRemove.Add(k);
-                if (fb != 0) _dev.DestroyFramebuffer(_context.Device, fb, null);
+                if (fb != 0)
+                {
+                    EnqueueDeferredDestroy(new DeferredDestroyEntry
+                    {
+                        Kind = DeferredDestroyKind.Framebuffer,
+                        LastUsedBatchSeq = lastUsedBatchSeq,
+                        Handle = fb
+                    });
+                }
             }
         }
         if (toRemove != null)
@@ -4453,16 +5399,60 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     bool hasRuntime = false;
                     bool useUpdateAfterBind = false;
                     int totalEntries = 0;
-                    uint uboCount = 0, sampledCount = 0, samplerCount = 0, combinedCount = 0, ssboCount = 0, storageImgCount = 0;
+                    uint uboCount = 0, dynUboCount = 0, sampledCount = 0, samplerCount = 0, combinedCount = 0, ssboCount = 0, storageImgCount = 0;
+
+                    for (int i = 0; i < mergedSet.Bindings.Length; i++)
+                    {
+                        if (mergedSet.Bindings[i].IsRuntimeArray)
+                        {
+                            hasRuntime = true;
+                            break;
+                        }
+                    }
+
+                    // Promote Set 0 uniform buffer bindings to VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC when
+                    // within the real physical device maxDescriptorSetUniformBuffersDynamic limit (fallback cleanly to static UBO if exceeded).
+                    bool promoteDynamicUbos = setIdx == 0 && !hasRuntime && _limits.MaxDescriptorSetUniformBuffersDynamic > 0;
+                    if (promoteDynamicUbos)
+                    {
+                        uint candidateDynamicUbos = 0u;
+                        for (int i = 0; i < mergedSet.Bindings.Length; i++)
+                        {
+                            var b = mergedSet.Bindings[i];
+                            if (b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                            {
+                                candidateDynamicUbos += (uint)Math.Max(1, b.DescriptorCount);
+                            }
+                        }
+                        if (candidateDynamicUbos == 0u || candidateDynamicUbos > _limits.MaxDescriptorSetUniformBuffersDynamic)
+                        {
+                            promoteDynamicUbos = false;
+                        }
+                    }
+
+                    MergedDescriptorBinding[]? promotedBindings = promoteDynamicUbos
+                        ? new MergedDescriptorBinding[mergedSet.Bindings.Length]
+                        : null;
 
                     for (int i = 0; i < mergedSet.Bindings.Length; i++)
                     {
                         var b = mergedSet.Bindings[i];
+                        uint effectiveType = (promoteDynamicUbos && b.DescriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+                            ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+                            : b.DescriptorType;
+                        if (promotedBindings != null)
+                        {
+                            promotedBindings[i] = effectiveType != b.DescriptorType
+                                ? b with { DescriptorType = effectiveType }
+                                : b;
+                        }
+
                         int descCount = Math.Max(1, b.DescriptorCount);
                         totalEntries += descCount;
-                        switch (b.DescriptorType)
+                        switch (effectiveType)
                         {
                             case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: uboCount += (uint)descCount; break;
+                            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: dynUboCount += (uint)descCount; break;
                             case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: sampledCount += (uint)descCount; break;
                             case VK_DESCRIPTOR_TYPE_SAMPLER: samplerCount += (uint)descCount; break;
                             case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: combinedCount += (uint)descCount; break;
@@ -4472,7 +5462,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                         vkBindings[i] = new VkDescriptorSetLayoutBinding
                         {
                             Binding = (uint)b.Binding,
-                            DescriptorType = b.DescriptorType,
+                            DescriptorType = effectiveType,
                             DescriptorCount = (uint)descCount,
                             StageFlags = b.StageFlags
                         };
@@ -4497,8 +5487,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                         }
                     }
 
+                    if (promotedBindings != null)
+                    {
+                        setsByIndex[setIdx] = new MergedDescriptorSet(mergedSet.SetIndex, promotedBindings);
+                    }
+
                     entriesPerSet[setIdx] = totalEntries;
-                    requiredCountsPerSet[setIdx] = new VulkanDescriptorCounts(uboCount, sampledCount, samplerCount, combinedCount, ssboCount, storageImgCount);
+                    requiredCountsPerSet[setIdx] = new VulkanDescriptorCounts(uboCount, sampledCount, samplerCount, combinedCount, ssboCount, storageImgCount, dynUboCount);
                     setHasRuntimeArray[setIdx] = hasRuntime;
                     setUsesUpdateAfterBind[setIdx] = useUpdateAfterBind;
 
@@ -4578,9 +5573,12 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         bool isCompute,
         List<(ulong Pool, ulong Set)>? asyncComputeSets,
         ulong[] outSets,
+        ref uint[] outDynamicOffsets,
+        out int dynamicOffsetCount,
         List<VkTextureResource> sampledTextures,
         List<VkTextureResource> storageTextures)
     {
+        dynamicOffsetCount = 0;
         int setCount = setLayouts.Length;
         if (setCount == 0)
         {
@@ -4714,14 +5712,43 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                             write.PBufferInfo = pBufInfos + start;
                             break;
                         }
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                        {
+                            int start = bufCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range);
+                                if (dynamicOffsetCount >= outDynamicOffsets.Length)
+                                {
+                                    Array.Resize(ref outDynamicOffsets, outDynamicOffsets.Length * 2);
+                                }
+                                ulong descriptorOffset = 0UL;
+                                uint dynOffset = 0u;
+                                if (offset <= uint.MaxValue && (offset % _uboOffsetAlignment) == 0UL)
+                                {
+                                    dynOffset = (uint)offset;
+                                }
+                                else
+                                {
+                                    // Unaligned or >4GB offset fallback: bake into static descriptor offset.
+                                    descriptorOffset = offset;
+                                }
+                                outDynamicOffsets[dynamicOffsetCount++] = dynOffset;
+                                _scratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = descriptorOffset, Range = range };
+                                // Key cache on (buffer, descriptorOffset, range) WITHOUT dynamic offset so every CB ring slice reuses ONE descriptor set!
+                                _batchDescriptorKeyScratch.Add(buf); _batchDescriptorKeyScratch.Add(descriptorOffset); _batchDescriptorKeyScratch.Add(range);
+                            }
+                            write.PBufferInfo = pBufInfos + start;
+                            break;
+                        }
                         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
                         {
                             int start = bufCursor;
                             for (int arr = 0; arr < count; arr++)
                             {
-                                ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong range);
-                                _scratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = 0, Range = range };
-                                _batchDescriptorKeyScratch.Add(buf); _batchDescriptorKeyScratch.Add(range);
+                                ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range);
+                                _scratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
+                                _batchDescriptorKeyScratch.Add(buf); _batchDescriptorKeyScratch.Add(offset); _batchDescriptorKeyScratch.Add(range);
                             }
                             write.PBufferInfo = pBufInfos + start;
                             break;
@@ -4972,13 +5999,13 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                         }
                         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
                         {
-                            ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong range);
-                            if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.Extra != range)
+                            ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range);
+                            if (!cur.Valid || !cur.IsBuffer || cur.HandleA != buf || cur.HandleB != offset || cur.Extra != range)
                             {
                                 if (cur.Valid) overwrittenPreviouslyBound = true;
-                                cur = new PersistentDescriptorSlot(true, true, buf, 0, range);
+                                cur = new PersistentDescriptorSlot(true, true, buf, offset, range);
                                 int bIdx = bufCursor++;
-                                _scratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = 0, Range = range };
+                                _scratchBufInfos[bIdx] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
                                 _scratchWrites[writeCount++] = new VkWriteDescriptorSet
                                 {
                                     SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -5233,6 +6260,52 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         return false;
     }
 
+    private void ResolveActiveBufferAndBaseOffset(VkBufferResource res, out ulong buffer, out ulong baseOffset)
+    {
+        if (res.RingActiveBuffer != 0)
+        {
+            int curSlot = _context.ActiveCommandSlot;
+            if (res.RingActiveSlot == curSlot)
+            {
+                buffer = res.RingActiveBuffer;
+                baseOffset = res.RingActiveOffset;
+                return;
+            }
+
+            // Cross-frame persistence: a previous command slot still holds the latest ring slice.
+            // If the base buffer is no longer in flight, persist directly back into base; otherwise copy into the current slot's ring.
+            bool baseBusy = (_batchOpen && res.LastUsedInBatchSeq == _batchSeq) || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq);
+            if (!baseBusy && res.MappedPtr != null && res.RingMappedPtr != null && res.RingDataBytes > 0)
+            {
+                int copyLen = Math.Min(res.RingDataBytes, checked((int)res.AllocatedSize));
+                new ReadOnlySpan<byte>(res.RingMappedPtr, copyLen).CopyTo(new Span<byte>(res.MappedPtr, copyLen));
+                res.RingActiveSlot = -1;
+                res.RingActiveBuffer = 0;
+                res.RingActiveOffset = 0;
+                res.RingMappedPtr = null;
+                res.RingDataBytes = 0;
+                buffer = res.Buffer;
+                baseOffset = 0UL;
+                return;
+            }
+            if (res.RingMappedPtr != null && res.RingDataBytes > 0)
+            {
+                ulong align = res.Kind == PreviewBufferKind.Constant ? _uboOffsetAlignment : 16UL;
+                var copied = AllocateUploadRingSlice((ulong)res.RingDataBytes, align);
+                new ReadOnlySpan<byte>(res.RingMappedPtr, res.RingDataBytes).CopyTo(new Span<byte>(copied.MappedPtr, res.RingDataBytes));
+                res.RingActiveSlot = copied.Slot;
+                res.RingActiveBuffer = copied.Buffer;
+                res.RingActiveOffset = copied.Offset;
+                res.RingMappedPtr = copied.MappedPtr;
+                buffer = copied.Buffer;
+                baseOffset = copied.Offset;
+                return;
+            }
+        }
+        buffer = res.Buffer;
+        baseOffset = 0UL;
+    }
+
     private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range)
     {
         int slot = binding.SourceSlot + arrayIndex;
@@ -5241,9 +6314,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         if (binding.Strict || TryFindStageBinding(_boundConstantBuffers, binding.Stages, binding.Set, slot, static b => b.Handle.IsValid, out bound, allowCrossStageFallback: !binding.FromDxbc))
         {
             var res = GetBuffer(bound.Handle);
+            ResolveActiveBufferAndBaseOffset(res, out ulong activeBuf, out ulong baseOffset);
             res.LastUsedInBatchSeq = _batchSeq;
-            buffer = res.Buffer;
-            offset = (ulong)Math.Max(0, bound.ByteOffset);
+            buffer = activeBuf;
+            offset = baseOffset + (ulong)Math.Max(0, bound.ByteOffset);
             int remaining = Math.Max(0, res.ByteSize - bound.ByteOffset);
             range = bound.ByteSize > 0
                 ? (ulong)Math.Min(bound.ByteSize, remaining)
@@ -5255,8 +6329,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         range = DummyBufferBytes;
     }
 
-    private void ResolveStorageBuffer(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong buffer, out ulong range)
+    private void ResolveStorageBuffer(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong buffer, out ulong offset, out ulong range)
     {
+        offset = 0UL;
         int slot = binding.SourceSlot + arrayIndex;
         int packed = PackDescriptorSlot(binding.Set, slot);
 
@@ -5304,7 +6379,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             if (TryFindStageBinding(_boundStructuredBuffers, binding.Stages, binding.Set, slot,
                     static s => s.Buffer.IsValid || s.ComputeBuffer.IsValid || s.AppendBuffer.IsValid || s.IndirectBuffer.IsValid, out var srvSrc, allowCrossStageFallback: false))
             {
-                ResolveStructuredVkBuffer(srvSrc, out buffer, out range);
+                ResolveStructuredVkBuffer(srvSrc, out buffer, out offset, out range);
                 return;
             }
             buffer = _dummyBuffer;
@@ -5327,7 +6402,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 buffer = ind.Buffer;
                 range = checked((ulong)ind.Capacity * IndirectStride);
             }
-            else ResolveStructuredVkBuffer(RequireBinding(_boundStructuredBuffers, binding, slot), out buffer, out range);
+            else ResolveStructuredVkBuffer(RequireBinding(_boundStructuredBuffers, binding, slot), out buffer, out offset, out range);
             return;
         }
         if (isCompute &&
@@ -5354,7 +6429,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         if (TryFindStageBinding(_boundStructuredBuffers, binding.Stages, binding.Set, slot,
                 static s => s.Buffer.IsValid || s.ComputeBuffer.IsValid || s.AppendBuffer.IsValid || s.IndirectBuffer.IsValid, out var src))
         {
-            ResolveStructuredVkBuffer(src, out buffer, out range);
+            ResolveStructuredVkBuffer(src, out buffer, out offset, out range);
             return;
         }
 
@@ -5381,13 +6456,14 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         range = DummyBufferBytes;
     }
 
-    private void ResolveStructuredVkBuffer(BoundStructuredSource src, out ulong buffer, out ulong range)
+    private void ResolveStructuredVkBuffer(BoundStructuredSource src, out ulong buffer, out ulong offset, out ulong range)
     {
+        offset = 0UL;
         if (src.Buffer.IsValid)
         {
             var b = GetBuffer(src.Buffer);
+            ResolveActiveBufferAndBaseOffset(b, out buffer, out offset);
             b.LastUsedInBatchSeq = _batchSeq;
-            buffer = b.Buffer;
             range = (ulong)b.ByteSize;
             return;
         }
@@ -6546,8 +7622,6 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
         for (int i = 0; i < _boundVertexStreamCount; i++)
         {
             if (ReferenceEquals(_boundVertexStreams[i].Buffer, resource))
@@ -6561,18 +7635,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             _boundIndexByteOffset = 0;
         }
 
-        _ = _dev.DeviceWaitIdle(_context.Device);
-        InvalidatePersistentBindlessBuffer(resource.Buffer);
-        UnmapMemoryPersistent(resource.Memory, resource.MappedPtr);
-        resource.MappedPtr = null;
-        if (resource.Buffer != 0)
-        {
-            _dev.DestroyBuffer(_context.Device, resource.Buffer, null);
-        }
-        if (resource.Memory != 0)
-        {
-            _dev.FreeMemory(_context.Device, resource.Memory, null);
-        }
+        RetireBufferBackings(resource);
         _bindingGeneration++;
     }
 
@@ -6583,30 +7646,16 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
         if (ReferenceEquals(_activeGraphicsPipeline, gp))
         {
             _activeGraphicsPipeline = null;
         }
-        _ = _dev.DeviceWaitIdle(_context.Device);
-        foreach (var pbs in gp.PersistentBindlessSets)
+        EnqueueDeferredDestroy(new DeferredDestroyEntry
         {
-            if (pbs != null) _context.FreeDescriptorSet(pbs.Pool, pbs.Set);
-        }
-        foreach (ulong pipe in gp.CompiledVariants.Values)
-        {
-            if (pipe != 0) _dev.DestroyPipeline(_context.Device, pipe, null);
-        }
-        if (gp.PipelineLayout != 0) _dev.DestroyPipelineLayout(_context.Device, gp.PipelineLayout, null);
-        foreach (ulong dsl in gp.SetLayouts)
-        {
-            if (dsl != 0) _dev.DestroyDescriptorSetLayout(_context.Device, dsl, null);
-        }
-        foreach (var st in gp.Stages)
-        {
-            if (st.Module != 0) _dev.DestroyShaderModule(_context.Device, st.Module, null);
-        }
+            Kind = DeferredDestroyKind.GraphicsPipeline,
+            LastUsedBatchSeq = _batchOpen ? _batchSeq : (_batchSeq > 0 ? _batchSeq - 1 : 0),
+            GraphicsPipeline = gp
+        });
     }
 
     public void DestroyTexture(GpuTextureHandle handle)
@@ -6617,19 +7666,30 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
-        _ = _dev.DeviceWaitIdle(_context.Device);
-        InvalidateCachedFramebuffersForView(resource.AttachmentView);
+        if (resource.HasPendingColorClear || resource.HasPendingDepthClear)
+        {
+            resource.HasPendingColorClear = false;
+            resource.HasPendingDepthClear = false;
+            _texturesWithPendingClear.Remove(resource);
+        }
+
+        // If this texture is attached to the currently open render pass, close it before retiring its framebuffers.
+        if (_inRenderPass && resource.LastUsedInBatchSeq == _batchSeq)
+        {
+            EndActiveRenderPass();
+        }
+
+        ulong retireSeq = resource.LastUsedInBatchSeq;
+        InvalidateCachedFramebuffersForView(resource.AttachmentView, retireSeq);
         if (resource.SampledView != resource.AttachmentView)
         {
-            InvalidateCachedFramebuffersForView(resource.SampledView);
+            InvalidateCachedFramebuffersForView(resource.SampledView, retireSeq);
         }
         if (resource.SubresourceAttachmentViews != null)
         {
             foreach (ulong subView in resource.SubresourceAttachmentViews.Values)
             {
-                InvalidateCachedFramebuffersForView(subView);
+                InvalidateCachedFramebuffersForView(subView, retireSeq);
             }
         }
         InvalidatePersistentBindlessView(resource.SampledView);
@@ -6637,7 +7697,23 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             InvalidatePersistentBindlessView(resource.AttachmentView);
         }
-        DestroyTextureResource(resource);
+
+        // For exported zero-copy images, wait for GPU completion before destroying external sync/memory objects.
+        if (resource.ExportedImage != null)
+        {
+            FlushPendingCommands();
+            _context.WaitAllInFlightSubmits();
+            DestroyTextureResource(resource);
+        }
+        else
+        {
+            EnqueueDeferredDestroy(new DeferredDestroyEntry
+            {
+                Kind = DeferredDestroyKind.Texture,
+                LastUsedBatchSeq = retireSeq,
+                Texture = resource
+            });
+        }
         _bindingGeneration++;
         _bindlessBindingGeneration++;
     }
@@ -6676,9 +7752,6 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             return;
         }
 
-        FlushPendingCommands();
-        _context.WaitAllInFlightSubmits();
-        _ = _dev.DeviceWaitIdle(_context.Device);
         foreach (var gp in _graphicsPipelines.Values)
         {
             foreach (var pbs in gp.PersistentBindlessSets) pbs?.InvalidateSampler(resource.Sampler);
@@ -6689,7 +7762,12 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
         if (resource.Sampler != 0)
         {
-            _dev.DestroySampler(_context.Device, resource.Sampler, null);
+            EnqueueDeferredDestroy(new DeferredDestroyEntry
+            {
+                Kind = DeferredDestroyKind.Sampler,
+                LastUsedBatchSeq = _batchOpen ? _batchSeq : (_batchSeq > 0 ? _batchSeq - 1 : 0),
+                Handle = resource.Sampler
+            });
         }
         _bindingGeneration++;
     }
@@ -6771,9 +7849,16 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             _dev.DestroyImage(_context.Device, tex.Image, null);
         }
-        if (tex.Memory != 0)
+        if (tex.ExportedImage != null)
         {
-            _dev.FreeMemory(_context.Device, tex.Memory, null);
+            if (tex.Allocation.Memory != 0)
+            {
+                _dev.FreeMemory(_context.Device, tex.Allocation.Memory, null);
+            }
+        }
+        else if (tex.Allocation.IsValid)
+        {
+            _context.FreeSuballocation(tex.Allocation);
         }
     }
 
@@ -6806,6 +7891,21 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     if (recorders != null)
                         foreach (var recorder in recorders) recorder.Dispose();
 
+                DrainDeferredDestroys(forceAll: true);
+                _texturesWithPendingClear.Clear();
+
+                for (int s = 0; s < _uploadRingsBySlot.Length; s++)
+                {
+                    var ring = _uploadRingsBySlot[s];
+                    for (int c = 0; c < ring.Chunks.Count; c++)
+                    {
+                        var chunk = ring.Chunks[c];
+                        if (chunk.Buffer != 0) _dev.DestroyBuffer(_context.Device, chunk.Buffer, null);
+                        if (chunk.Allocation.IsValid) _context.FreeSuballocation(chunk.Allocation);
+                    }
+                    ring.Chunks.Clear();
+                }
+
                 foreach (ulong fb in _framebufferCache.Values)
                 {
                     if (fb != 0) _dev.DestroyFramebuffer(_context.Device, fb, null);
@@ -6817,23 +7917,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
                 foreach (var gp in _graphicsPipelines.Values)
                 {
-                    foreach (var pbs in gp.PersistentBindlessSets)
-                    {
-                        if (pbs != null) _context.FreeDescriptorSet(pbs.Pool, pbs.Set);
-                    }
-                    foreach (ulong pipe in gp.CompiledVariants.Values)
-                    {
-                        if (pipe != 0) _dev.DestroyPipeline(_context.Device, pipe, null);
-                    }
-                    if (gp.PipelineLayout != 0) _dev.DestroyPipelineLayout(_context.Device, gp.PipelineLayout, null);
-                    foreach (ulong dsl in gp.SetLayouts)
-                    {
-                        if (dsl != 0) _dev.DestroyDescriptorSetLayout(_context.Device, dsl, null);
-                    }
-                    foreach (var st in gp.Stages)
-                    {
-                        if (st.Module != 0) _dev.DestroyShaderModule(_context.Device, st.Module, null);
-                    }
+                    DestroyGraphicsPipelineResources(gp);
                 }
 
                 foreach (var cp in _computePipelines.Values)
@@ -6868,35 +7952,45 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
                 foreach (var args in _indirectBuffers.Values)
                 {
-                    UnmapMemoryPersistent(args.Memory, args.MappedPtr);
                     args.MappedPtr = null;
-                    _dev.DestroyBuffer(_context.Device, args.Buffer, null);
-                    _dev.FreeMemory(_context.Device, args.Memory, null);
+                    if (args.Buffer != 0) _dev.DestroyBuffer(_context.Device, args.Buffer, null);
+                    if (args.Allocation.IsValid) _context.FreeSuballocation(args.Allocation);
                 }
                 _indirectBuffers.Clear();
                 foreach (var b in _buffers.Values)
                 {
-                    UnmapMemoryPersistent(b.Memory, b.MappedPtr);
+                    if (b.BackingRing != null)
+                    {
+                        for (int i = 0; i < b.BackingRing.Count; i++)
+                        {
+                            var slice = b.BackingRing[i];
+                            if (slice.Buffer != 0) _dev.DestroyBuffer(_context.Device, slice.Buffer, null);
+                            if (slice.Allocation.IsValid) _context.FreeSuballocation(slice.Allocation);
+                        }
+                        b.BackingRing.Clear();
+                    }
+                    else
+                    {
+                        if (b.Buffer != 0) _dev.DestroyBuffer(_context.Device, b.Buffer, null);
+                        if (b.Allocation.IsValid) _context.FreeSuballocation(b.Allocation);
+                    }
                     b.MappedPtr = null;
-                    if (b.Buffer != 0) _dev.DestroyBuffer(_context.Device, b.Buffer, null);
-                    if (b.Memory != 0) _dev.FreeMemory(_context.Device, b.Memory, null);
                 }
                 foreach (var cb in _computeBuffers.Values)
                 {
-                    UnmapMemoryPersistent(cb.Memory, cb.MappedPtr);
                     cb.MappedPtr = null;
                     if (cb.Buffer != 0) _dev.DestroyBuffer(_context.Device, cb.Buffer, null);
-                    if (cb.Memory != 0) _dev.FreeMemory(_context.Device, cb.Memory, null);
+                    if (cb.Allocation.IsValid) _context.FreeSuballocation(cb.Allocation);
                 }
                 foreach (var ab in _appendBuffers.Values)
                 {
                     if (ab.CounterBuffer != 0) _dev.DestroyBuffer(_context.Device, ab.CounterBuffer, null);
-                    if (ab.CounterMemory != 0) _dev.FreeMemory(_context.Device, ab.CounterMemory, null);
+                    if (ab.CounterAllocation.IsValid) _context.FreeSuballocation(ab.CounterAllocation);
                     if (ab.DataBuffer != 0) _dev.DestroyBuffer(_context.Device, ab.DataBuffer, null);
-                    if (ab.DataMemory != 0) _dev.FreeMemory(_context.Device, ab.DataMemory, null);
+                    if (ab.DataAllocation.IsValid) _context.FreeSuballocation(ab.DataAllocation);
                 }
                 if (_dummyBuffer != 0) _dev.DestroyBuffer(_context.Device, _dummyBuffer, null);
-                if (_dummyBufferMemory != 0) _dev.FreeMemory(_context.Device, _dummyBufferMemory, null);
+                if (_dummyBufferAlloc.IsValid) _context.FreeSuballocation(_dummyBufferAlloc);
             }
         }
         finally
@@ -7191,11 +8285,20 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         ulong SpecializationHash,
         string SpecializationKey);
 
-    private sealed class VkBufferResource(ulong buffer, ulong memory, void* mappedPtr, PreviewBufferKind kind, int byteSize, ulong allocatedSize, int structureStride, bool mutable, uint usage)
+    private sealed class BufferBackingSlice(ulong buffer, VulkanMemoryAllocation allocation, ulong allocatedSize)
+    {
+        public ulong Buffer { get; } = buffer;
+        public VulkanMemoryAllocation Allocation { get; } = allocation;
+        public ulong AllocatedSize { get; } = allocatedSize;
+        public void* MappedPtr => Allocation.MappedPtr;
+        public ulong LastUsedInBatchSeq { get; set; }
+    }
+
+    private sealed class VkBufferResource(ulong buffer, VulkanMemoryAllocation allocation, PreviewBufferKind kind, int byteSize, ulong allocatedSize, int structureStride, bool mutable, uint usage)
     {
         public ulong Buffer { get; set; } = buffer;
-        public ulong Memory { get; set; } = memory;
-        public void* MappedPtr { get; set; } = mappedPtr;
+        public VulkanMemoryAllocation Allocation { get; set; } = allocation;
+        public void* MappedPtr { get; set; } = allocation.MappedPtr;
         public PreviewBufferKind Kind { get; } = kind;
         public int ByteSize { get; set; } = byteSize;
         public ulong AllocatedSize { get; set; } = allocatedSize;
@@ -7203,25 +8306,32 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         public bool Mutable { get; } = mutable;
         public uint Usage { get; } = usage;
         public ulong LastUsedInBatchSeq { get; set; }
+        public List<BufferBackingSlice>? BackingRing { get; set; }
+        public int ActiveBackingIndex { get; set; }
+        public int RingActiveSlot { get; set; } = -1;
+        public ulong RingActiveBuffer { get; set; }
+        public ulong RingActiveOffset { get; set; }
+        public void* RingMappedPtr { get; set; }
+        public int RingDataBytes { get; set; }
     }
 
-    private sealed class VkComputeBufferResource(ulong buffer, ulong memory, void* mappedPtr, int elementCount, int elementStride, int byteSize)
+    private sealed class VkComputeBufferResource(ulong buffer, VulkanMemoryAllocation allocation, int elementCount, int elementStride, int byteSize)
     {
         public ulong Buffer { get; } = buffer;
-        public ulong Memory { get; } = memory;
-        public void* MappedPtr { get; set; } = mappedPtr;
+        public VulkanMemoryAllocation Allocation { get; } = allocation;
+        public void* MappedPtr { get; set; } = allocation.MappedPtr;
         public int ElementCount { get; } = elementCount;
         public int ElementStride { get; } = elementStride;
         public int ByteSize { get; } = byteSize;
         public ulong LastUsedInBatchSeq { get; set; }
     }
 
-    private sealed class VkAppendBufferResource(ulong dataBuffer, ulong dataMemory, ulong counterBuffer, ulong counterMemory, int capacity, int elementStride)
+    private sealed class VkAppendBufferResource(ulong dataBuffer, VulkanMemoryAllocation dataAllocation, ulong counterBuffer, VulkanMemoryAllocation counterAllocation, int capacity, int elementStride)
     {
         public ulong DataBuffer { get; } = dataBuffer;
-        public ulong DataMemory { get; } = dataMemory;
+        public VulkanMemoryAllocation DataAllocation { get; } = dataAllocation;
         public ulong CounterBuffer { get; } = counterBuffer;
-        public ulong CounterMemory { get; } = counterMemory;
+        public VulkanMemoryAllocation CounterAllocation { get; } = counterAllocation;
         public int Capacity { get; } = capacity;
         public int ElementStride { get; } = elementStride;
         public ulong LastUsedInBatchSeq { get; set; }
@@ -7229,7 +8339,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
     private sealed class VkTextureResource(
         ulong image,
-        ulong memory,
+        VulkanMemoryAllocation allocation,
         ulong sampledView,
         ulong attachmentView,
         PreviewTextureDesc desc,
@@ -7241,7 +8351,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         VulkanExportedImageResource? exportedImage = null)
     {
         public ulong Image { get; } = image;
-        public ulong Memory { get; } = memory;
+        public VulkanMemoryAllocation Allocation { get; } = allocation;
         public ulong SampledView { get; } = sampledView;
         public ulong AttachmentView { get; } = attachmentView;
         public PreviewTextureDesc Desc { get; } = desc;
@@ -7253,6 +8363,11 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         public VulkanExportedImageResource? ExportedImage { get; } = exportedImage;
         public uint CurrentLayout { get; set; } = VK_IMAGE_LAYOUT_UNDEFINED;
         public ulong LastUsedInBatchSeq { get; set; }
+        public bool HasPendingColorClear { get; set; }
+        public NumericsVector4 PendingColorClearValue { get; set; }
+        public bool HasPendingDepthClear { get; set; }
+        public float PendingDepthClearValue { get; set; }
+        public bool PendingDepthClearStencil { get; set; }
         public Dictionary<(int ArraySlice, int MipSlice), ulong>? SubresourceAttachmentViews { get; set; }
         public Dictionary<int, ulong>? SingleMipViews { get; set; }
     }

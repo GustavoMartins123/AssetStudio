@@ -327,6 +327,8 @@ internal static unsafe class VulkanApi
     internal const uint VK_DESCRIPTOR_TYPE_STORAGE_IMAGE = 3;
     internal const uint VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER = 6;
     internal const uint VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7;
+    internal const uint VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC = 8;
+    internal const uint VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC = 9;
 
     // VkDescriptorPoolCreateFlagBits / VkDescriptorSetLayoutCreateFlagBits / VkDescriptorBindingFlagBits
     internal const uint VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT = 0x00000001;
@@ -445,6 +447,7 @@ internal static unsafe class VulkanApi
 
     // VkPipelineStageFlagBits
     internal const uint VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 0x00000001;
+    internal const uint VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT = 0x00000002;
     internal const uint VK_PIPELINE_STAGE_VERTEX_INPUT_BIT = 0x00000004;
     internal const uint VK_PIPELINE_STAGE_VERTEX_SHADER_BIT = 0x00000008;
     internal const uint VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT = 0x00000080;
@@ -698,6 +701,7 @@ internal static unsafe class VulkanApi
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyPipeline;
         internal readonly delegate* unmanaged<nint, VkPipelineCacheCreateInfo*, void*, ulong*, int> CreatePipelineCache;
         internal readonly delegate* unmanaged<nint, ulong, void*, void> DestroyPipelineCache;
+        internal readonly delegate* unmanaged<nint, ulong, nuint*, void*, int> GetPipelineCacheData;
 
         // Command Pools, Command Buffers & Fences
         internal readonly delegate* unmanaged<nint, VkCommandPoolCreateInfo*, void*, ulong*, int> CreateCommandPool;
@@ -818,6 +822,7 @@ internal static unsafe class VulkanApi
             DestroyPipeline = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyPipeline");
             CreatePipelineCache = (delegate* unmanaged<nint, VkPipelineCacheCreateInfo*, void*, ulong*, int>)Load("vkCreatePipelineCache");
             DestroyPipelineCache = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyPipelineCache");
+            GetPipelineCacheData = (delegate* unmanaged<nint, ulong, nuint*, void*, int>)Load("vkGetPipelineCacheData");
 
             CreateCommandPool = (delegate* unmanaged<nint, VkCommandPoolCreateInfo*, void*, ulong*, int>)Load("vkCreateCommandPool");
             DestroyCommandPool = (delegate* unmanaged<nint, ulong, void*, void>)Load("vkDestroyCommandPool");

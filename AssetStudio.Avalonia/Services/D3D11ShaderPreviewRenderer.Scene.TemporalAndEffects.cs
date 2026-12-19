@@ -1235,23 +1235,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         smoothnessSamples++;
                     }
                 }
-                else if (TryGetMaterial(d.MaterialKey, out var sceneMat) && sceneMat.Scene.Values != null)
+                else if (TryGetMaterial(d.MaterialKey, out var sceneMat) && !float.IsNaN(sceneMat.SmoothnessEstimate))
                 {
-                    if (sceneMat.Scene.Values.TryGetValue("_Smoothness", out var smVal) && float.IsFinite(smVal.X))
-                    {
-                        smoothnessAccum += Math.Clamp(smVal.X, 0f, 1f);
-                        smoothnessSamples++;
-                    }
-                    else if (sceneMat.Scene.Values.TryGetValue("_Glossiness", out var glVal) && float.IsFinite(glVal.X))
-                    {
-                        smoothnessAccum += Math.Clamp(glVal.X, 0f, 1f);
-                        smoothnessSamples++;
-                    }
-                    else if (sceneMat.Scene.Values.TryGetValue("_Roughness", out var rgVal) && float.IsFinite(rgVal.X))
-                    {
-                        smoothnessAccum += Math.Clamp(1f - rgVal.X, 0f, 1f);
-                        smoothnessSamples++;
-                    }
+                    smoothnessAccum += sceneMat.SmoothnessEstimate;
+                    smoothnessSamples++;
                 }
             }
             float? materialSmoothness = smoothnessSamples > 0 ? smoothnessAccum / smoothnessSamples : null;

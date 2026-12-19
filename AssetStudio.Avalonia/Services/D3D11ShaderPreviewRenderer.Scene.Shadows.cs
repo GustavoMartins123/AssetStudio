@@ -852,7 +852,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CancellationToken token)
         {
             var bindState = default(PassBindState);
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
             GpuTextureHandle lastFallbackAlphaTex = default;
             var castersSpan = CollectionsMarshal.AsSpan(_shadowCastersScratch);
@@ -1104,7 +1104,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CancellationToken token)
         {
             var bindState = default(PassBindState);
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
             GpuTextureHandle lastFallbackAlphaTex = default;
             int shadowCbAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<ShadowCasterCb>());
@@ -1553,7 +1553,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     UvScaleOffset = uvSt,
                     Cutoff = new NumericsVector4(cutoff, alphaScale, 0f, 0f)
                 };
-                _device.UpdateBuffer<ShadowCasterCb>(_fallbackShadowCasterCb, [cb]);
+                _device.UpdateBuffer(_fallbackShadowCasterCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
                 if (alphaClip)
                 {
@@ -1632,7 +1632,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     UvScaleOffset = uvSt,
                     Cutoff = new NumericsVector4(cutoff, alphaScale, 0f, 0f)
                 };
-                _device.UpdateBuffer<ShadowCasterCb>(_fallbackShadowCasterCb, [cb]);
+                _device.UpdateBuffer(_fallbackShadowCasterCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _fallbackShadowCasterCb);
                 if (alphaClip)
                 {
@@ -1690,7 +1690,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 MainLightShadowParams = frameCtx.PackedShadows.ShadowParams,
                 MainLightShadowmapSize = frameCtx.PackedShadows.ShadowmapSize
             };
-            _device.UpdateBuffer<ScreenSpaceShadowCb>(_screenSpaceShadowCb, [cb]);
+            _device.UpdateBuffer(_screenSpaceShadowCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
 
             _device.SetRenderPass(new PreviewRenderPassDesc(
                 ColorTarget: _screenSpaceShadowTarget,

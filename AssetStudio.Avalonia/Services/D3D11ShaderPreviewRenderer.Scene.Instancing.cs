@@ -451,7 +451,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     var slice = _chunkSlices[sliceCursor++];
                     _device.SetConstantBufferRange(kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
-                    if (trackBindState && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11)
+                    if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
                     {
                         if (kind == ShaderPreviewProgramKind.Vertex && (uint)cb.Slot < 16u)
                         {

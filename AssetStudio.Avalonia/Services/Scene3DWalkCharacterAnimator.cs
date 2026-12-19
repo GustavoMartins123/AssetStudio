@@ -160,6 +160,9 @@ public sealed class Scene3DWalkCharacterAnimator
     private readonly Matrix4x4[] _worldMats;
     private readonly Matrix4x4[] _skinMats;
     private readonly float[] _glUniformFloats;
+    private readonly int[] _pelvisShiftSubtreeJoints;
+    private readonly int _pelvisShiftJoint;
+    private bool _glUniformsDirty = true;
 
     // State machine runtime fields
     private WalkCharacterAnimationClip? _activeClip;
@@ -200,7 +203,19 @@ public sealed class Scene3DWalkCharacterAnimator
 
     public ReadOnlySpan<Matrix4x4> WorldMatrices => _worldMats;
     public ReadOnlySpan<Matrix4x4> SkinMatrices => _skinMats;
-    public ReadOnlySpan<float> GlSkinMatrixFloats => _glUniformFloats;
+    public ReadOnlySpan<float> GlSkinMatrixFloats
+    {
+        get
+        {
+            if (_glUniformsDirty)
+            {
+                PackGlUniformFloats();
+            }
+            return _glUniformFloats;
+        }
+    }
+
+    internal bool AreGlUniformsDirty => _glUniformsDirty;
 
     public Scene3DWalkCharacterAnimator(Scene3DWalkCharacterAsset asset)
     {
@@ -220,6 +235,12 @@ public sealed class Scene3DWalkCharacterAnimator
         _worldMats = new Matrix4x4[_jointCount];
         _skinMats = new Matrix4x4[_jointCount];
         _glUniformFloats = new float[_jointCount * 16];
+
+        // Precompute the exact pelvis/root subtree in evaluation order so Foot IK vertical pelvis shift
+        // updates _worldMats in O(subtree) without running a redundant second BuildHierarchyFromLocalTrs().
+        var rig = asset.HumanoidRig;
+        _pelvisShiftJoint = rig.RootJoint >= 0 ? rig.RootJoint : rig.PelvisJoint;
+        _pelvisShiftSubtreeJoints = BuildSubtreeJointIndices(asset.JointParents, asset.JointEvaluationOrder, _pelvisShiftJoint);
 
         asset.Animations.TryGetValue("Idle", out _clipIdle);
         asset.Animations.TryGetValue("Walk", out _clipWalk);
@@ -986,23 +1007,9 @@ public sealed class Scene3DWalkCharacterAnimator
         desiredPelvisY = Math.Clamp(desiredPelvisY, MaxPelvisDropY, MaxPelvisLiftY) * _groundedIkBlend;
         _smoothedPelvisOffsetY += (desiredPelvisY - _smoothedPelvisOffsetY) * smoothT;
 
-        if (MathF.Abs(_smoothedPelvisOffsetY) > 1e-4f)
+        if (MathF.Abs(_smoothedPelvisOffsetY) > 1e-4f && _pelvisShiftJoint >= 0)
         {
-            int shiftJoint = rig.RootJoint >= 0 ? rig.RootJoint : rig.PelvisJoint;
-            int shiftParent = _asset.JointParents[shiftJoint];
-            if (shiftParent >= 0 && Matrix4x4.Invert(_worldMats[shiftParent], out var invShiftParent))
-            {
-                Vector3 localShift = Vector3.TransformNormal(new Vector3(0f, _smoothedPelvisOffsetY, 0f), invShiftParent);
-                _curPos[shiftJoint] += localShift;
-            }
-            else
-            {
-                _curPos[shiftJoint] = new Vector3(
-                    _curPos[shiftJoint].X,
-                    _curPos[shiftJoint].Y + _smoothedPelvisOffsetY,
-                    _curPos[shiftJoint].Z);
-            }
-            BuildHierarchyFromLocalTrs(_smoothedTurnLeanRadians);
+            ApplyPelvisVerticalShiftToWorldHierarchy(_smoothedPelvisOffsetY);
         }
 
         // Solve analytical two-bone IK for each leg independently
@@ -1182,14 +1189,91 @@ public sealed class Scene3DWalkCharacterAnimator
         }
     }
 
+    private void ApplyPelvisVerticalShiftToWorldHierarchy(float offsetY)
+    {
+        int shiftJoint = _pelvisShiftJoint;
+        int shiftParent = _asset.JointParents[shiftJoint];
+        if (shiftParent >= 0 && Matrix4x4.Invert(_worldMats[shiftParent], out var invShiftParent))
+        {
+            Vector3 localShift = Vector3.TransformNormal(new Vector3(0f, offsetY, 0f), invShiftParent);
+            _curPos[shiftJoint] += localShift;
+            _localMats[shiftJoint].M41 += localShift.X;
+            _localMats[shiftJoint].M42 += localShift.Y;
+            _localMats[shiftJoint].M43 += localShift.Z;
+        }
+        else
+        {
+            _curPos[shiftJoint] = new Vector3(
+                _curPos[shiftJoint].X,
+                _curPos[shiftJoint].Y + offsetY,
+                _curPos[shiftJoint].Z);
+            _localMats[shiftJoint].M42 += offsetY;
+        }
+
+        // Translating shiftJoint by (0, offsetY, 0) in world space translates every descendant's world matrix
+        // by (0, offsetY, 0) identically (including around-pivot turn lean on pelvis/spine, because
+        // RotateMatrixAroundPivot rotates around each joint's own world translation).
+        var subtree = _pelvisShiftSubtreeJoints;
+        for (int i = 0; i < subtree.Length; i++)
+        {
+            _worldMats[subtree[i]].M42 += offsetY;
+        }
+    }
+
+    private static int[] BuildSubtreeJointIndices(ReadOnlySpan<int> parents, ReadOnlySpan<int> evaluationOrder, int rootJoint)
+    {
+        if (rootJoint < 0 || rootJoint >= parents.Length)
+        {
+            return Array.Empty<int>();
+        }
+
+        var inSubtree = new bool[parents.Length];
+        inSubtree[rootJoint] = true;
+        int count = 1;
+        for (int i = 0; i < evaluationOrder.Length; i++)
+        {
+            int j = evaluationOrder[i];
+            if (j == rootJoint)
+            {
+                continue;
+            }
+
+            int p = parents[j];
+            if (p >= 0 && inSubtree[p])
+            {
+                inSubtree[j] = true;
+                count++;
+            }
+        }
+
+        var result = new int[count];
+        int dst = 0;
+        for (int i = 0; i < evaluationOrder.Length; i++)
+        {
+            int j = evaluationOrder[i];
+            if (inSubtree[j])
+            {
+                result[dst++] = j;
+            }
+        }
+        return result;
+    }
+
     private void ComputeSkinMatricesAndUniforms()
     {
         var ibms = _asset.InverseBindMatrices;
         for (int j = 0; j < _jointCount; j++)
         {
-            var m = ibms[j] * _worldMats[j];
-            _skinMats[j] = m;
+            _skinMats[j] = ibms[j] * _worldMats[j];
+        }
+        _glUniformsDirty = true;
+    }
 
+    private void PackGlUniformFloats()
+    {
+        for (int j = 0; j < _jointCount; j++)
+        {
+            var m = _skinMats[j];
             int o = j * 16;
             _glUniformFloats[o + 0] = m.M11;
             _glUniformFloats[o + 1] = m.M12;
@@ -1208,6 +1292,7 @@ public sealed class Scene3DWalkCharacterAnimator
             _glUniformFloats[o + 14] = m.M43;
             _glUniformFloats[o + 15] = m.M44;
         }
+        _glUniformsDirty = false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

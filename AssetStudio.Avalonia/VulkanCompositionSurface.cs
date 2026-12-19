@@ -13,37 +13,201 @@ using Avalonia.VisualTree;
 
 namespace AssetStudio.Avalonia;
 
-internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
+internal interface IImportedGpuResource : IAsyncDisposable
 {
-    private ICompositionGpuInterop? _interop;
-    private CompositionDrawingSurface? _surface;
-    private CompositionSurfaceVisual? _visual;
-    private ICompositionImportedGpuImage? _image;
-    private ICompositionImportedGpuSemaphore? _ready;
-    private ICompositionImportedGpuSemaphore? _complete;
+    Task ImportCompleted { get; }
+}
+
+internal interface IVulkanCompositionBackend
+{
+    bool IsReady { get; }
+    IImportedGpuResource ImportImage(IPlatformHandle handle, PlatformGraphicsExternalImageProperties properties);
+    IImportedGpuResource ImportSemaphore(IPlatformHandle handle);
+    Task UpdateWithSemaphoresAsync(
+        IImportedGpuResource image,
+        IImportedGpuResource waitForImageSubmittedSemaphore,
+        IImportedGpuResource signalImagePresentedSemaphore);
+    void SetVisualSize(double width, double height);
+    void SetVisualOpacity(float opacity);
+    void DisposeSurface();
+}
+
+internal sealed class VulkanCompositionSurface : IAsyncDisposable
+{
+    private const int InitialSlotCapacity = 3;
+
+    private struct SlotImportCache
+    {
+        public long GenerationId;
+        public int Width;
+        public int Height;
+        public IImportedGpuResource? Image;
+        public IImportedGpuResource? Ready;
+        public IImportedGpuResource? Complete;
+
+        public readonly bool Matches(long generationId, int width, int height) =>
+            Image != null
+            && Ready != null
+            && Complete != null
+            && GenerationId == generationId
+            && Width == width
+            && Height == height;
+
+        public readonly bool HasAny => Image != null || Ready != null || Complete != null;
+    }
+
+    private sealed class AvaloniaImportedImage(ICompositionImportedGpuImage inner) : IImportedGpuResource
+    {
+        public ICompositionImportedGpuImage Inner { get; } = inner;
+        public Task ImportCompleted => Inner.ImportCompleted;
+        public ValueTask DisposeAsync() => Inner.DisposeAsync();
+    }
+
+    private sealed class AvaloniaImportedSemaphore(ICompositionImportedGpuSemaphore inner) : IImportedGpuResource
+    {
+        public ICompositionImportedGpuSemaphore Inner { get; } = inner;
+        public Task ImportCompleted => Inner.ImportCompleted;
+        public ValueTask DisposeAsync() => Inner.DisposeAsync();
+    }
+
+    private sealed class AvaloniaVulkanCompositionBackend(
+        Control owner,
+        ICompositionGpuInterop interop,
+        CompositionDrawingSurface surface,
+        CompositionSurfaceVisual visual) : IVulkanCompositionBackend
+    {
+        private ICompositionGpuInterop? _interop = interop;
+        private CompositionDrawingSurface? _surface = surface;
+        private CompositionSurfaceVisual? _visual = visual;
+
+        public bool IsReady => _interop is { IsLost: false } && _surface != null;
+
+        public IImportedGpuResource ImportImage(
+            IPlatformHandle handle,
+            PlatformGraphicsExternalImageProperties properties) =>
+            new AvaloniaImportedImage(
+                (_interop ?? throw new ObjectDisposedException(nameof(VulkanCompositionSurface)))
+                    .ImportImage(handle, properties));
+
+        public IImportedGpuResource ImportSemaphore(IPlatformHandle handle) =>
+            new AvaloniaImportedSemaphore(
+                (_interop ?? throw new ObjectDisposedException(nameof(VulkanCompositionSurface)))
+                    .ImportSemaphore(handle));
+
+        public Task UpdateWithSemaphoresAsync(
+            IImportedGpuResource image,
+            IImportedGpuResource waitForImageSubmittedSemaphore,
+            IImportedGpuResource signalImagePresentedSemaphore) =>
+            (_surface ?? throw new ObjectDisposedException(nameof(VulkanCompositionSurface)))
+                .UpdateWithSemaphoresAsync(
+                    ((AvaloniaImportedImage)image).Inner,
+                    ((AvaloniaImportedSemaphore)waitForImageSubmittedSemaphore).Inner,
+                    ((AvaloniaImportedSemaphore)signalImagePresentedSemaphore).Inner);
+
+        public void SetVisualSize(double width, double height)
+        {
+            if (_visual != null)
+                _visual.Size = new Vector(width, height);
+        }
+
+        public void SetVisualOpacity(float opacity)
+        {
+            if (_visual != null)
+                _visual.Opacity = opacity;
+        }
+
+        public void DisposeSurface()
+        {
+            if (_visual != null && ElementComposition.GetElementChildVisual(owner) == _visual)
+                ElementComposition.SetElementChildVisual(owner, null);
+            if (_visual != null)
+                _visual.Surface = null;
+            _surface?.Dispose();
+            _visual = null;
+            _surface = null;
+            _interop = null;
+        }
+    }
+
+    private readonly Control? _owner;
+    private readonly Func<(double Width, double Height)>? _boundsProvider;
+    private IVulkanCompositionBackend? _backend;
+    private SlotImportCache[] _slots = new SlotImportCache[InitialSlotCapacity];
+    private SlotImportCache _singleTextureSlot;
     private Task _update = Task.CompletedTask;
     private readonly SemaphoreSlim _presentGate = new(1, 1);
     private bool _disposed;
-    private int _slotIndex = -1;
-    private long _generation;
-    private int _imageWidth;
-    private int _imageHeight;
     private bool _sizeHandlerAttached;
+    private double _lastVisualWidth = -1;
+    private double _lastVisualHeight = -1;
+    private bool? _lastVisible;
 
-    internal bool IsReady => !_disposed && _interop is { IsLost: false } && _surface != null;
+    internal VulkanCompositionSurface(Control owner)
+    {
+        _owner = owner ?? throw new ArgumentNullException(nameof(owner));
+    }
+
+    internal VulkanCompositionSurface(
+        IVulkanCompositionBackend backend,
+        Func<(double Width, double Height)>? boundsProvider = null)
+    {
+        _backend = backend ?? throw new ArgumentNullException(nameof(backend));
+        _boundsProvider = boundsProvider;
+    }
+
+    internal bool IsReady => !_disposed && _backend is { IsReady: true };
     internal long? AdapterLuid { get; private set; }
+
+    internal int CachedSlotCount
+    {
+        get
+        {
+            int count = _singleTextureSlot.HasAny ? 1 : 0;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                if (_slots[i].HasAny)
+                    count++;
+            }
+            return count;
+        }
+    }
 
     internal void Resize()
     {
-        if (_visual != null)
-            _visual.Size = new Vector(Math.Max(1, owner.Bounds.Width), Math.Max(1, owner.Bounds.Height));
+        if (_backend == null)
+            return;
+
+        double rawWidth;
+        double rawHeight;
+        if (_owner != null)
+        {
+            rawWidth = _owner.Bounds.Width;
+            rawHeight = _owner.Bounds.Height;
+        }
+        else if (_boundsProvider != null)
+        {
+            (rawWidth, rawHeight) = _boundsProvider();
+        }
+        else
+        {
+            return;
+        }
+
+        double width = Math.Max(1, rawWidth);
+        double height = Math.Max(1, rawHeight);
+        if (width == _lastVisualWidth && height == _lastVisualHeight)
+            return;
+
+        _lastVisualWidth = width;
+        _lastVisualHeight = height;
+        _backend.SetVisualSize(width, height);
     }
 
     internal async Task InitializeAsync()
     {
-        if (_disposed || !owner.IsAttachedToVisualTree())
+        if (_disposed || _owner == null || !_owner.IsAttachedToVisualTree())
             throw new InvalidOperationException("The Vulkan composition surface is detached.");
-        var visual = ElementComposition.GetElementVisual(owner)
+        var visual = ElementComposition.GetElementVisual(_owner)
             ?? throw new InvalidOperationException("The Vulkan composition surface has no compositor.");
         var compositor = visual.Compositor;
         var interop = await compositor.TryGetCompositionGpuInterop();
@@ -58,22 +222,27 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
         if (!interop.SupportedSemaphoreTypes.Contains(KnownPlatformGraphicsExternalSemaphoreHandleTypes.VulkanOpaqueNtHandle)
             && !interop.SupportedSemaphoreTypes.Contains(KnownPlatformGraphicsExternalSemaphoreHandleTypes.VulkanOpaquePosixFileDescriptor))
             throw new PlatformNotSupportedException("The compositor cannot import Vulkan external semaphores.");
-        _interop = interop;
-        _surface = compositor.CreateDrawingSurface();
-        _visual = compositor.CreateSurfaceVisual();
-        _visual.Surface = _surface;
-        owner.SizeChanged += Owner_SizeChanged;
+        var surface = compositor.CreateDrawingSurface();
+        var surfaceVisual = compositor.CreateSurfaceVisual();
+        surfaceVisual.Surface = surface;
+        _backend = new AvaloniaVulkanCompositionBackend(_owner, interop, surface, surfaceVisual);
+        _lastVisualWidth = -1;
+        _lastVisualHeight = -1;
+        _lastVisible = null;
+        _owner.SizeChanged += Owner_SizeChanged;
         _sizeHandlerAttached = true;
         Resize();
-        ElementComposition.SetElementChildVisual(owner, _visual);
+        ElementComposition.SetElementChildVisual(_owner, surfaceVisual);
     }
 
     private void Owner_SizeChanged(object? sender, SizeChangedEventArgs e) => Resize();
 
     internal void SetVisible(bool visible)
     {
-        if (_visual != null)
-            _visual.Opacity = visible ? 1 : 0;
+        if (_backend == null || _lastVisible == visible)
+            return;
+        _lastVisible = visible;
+        _backend.SetVisualOpacity(visible ? 1f : 0f);
     }
 
     internal async Task PresentAsync(
@@ -94,39 +263,69 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
                 }
                 catch
                 {
-                    await ReleaseImportedObjectsAsync(releaseImage: true).ConfigureAwait(true);
+                    await ReleaseAllImportedSlotsAsync().ConfigureAwait(true);
                     throw;
                 }
             }
             ObjectDisposedException.ThrowIf(_disposed, this);
-            bool reuseImage = _image != null && _slotIndex == packet.SlotIndex &&
-                _generation == packet.GenerationId && _imageWidth == packet.Width &&
-                _imageHeight == packet.Height;
-            await ReleaseImportedObjectsAsync(releaseImage: !reuseImage).ConfigureAwait(true);
-            var result = await export(packet).ConfigureAwait(true);
-            var info = result.ExportInfo;
-            if (!result.Success || !info.IsValid)
+
+            var backend = _backend ?? throw new InvalidOperationException("The Vulkan composition surface is unavailable.");
+            int slotIndex = packet.SlotIndex;
+            if (slotIndex >= _slots.Length)
             {
-                VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref info);
-                throw new InvalidOperationException("Vulkan did not export a valid presentation image.");
+                Array.Resize(ref _slots, slotIndex + 1);
             }
-            if (!info.HasReadySemaphore || !info.HasCompleteSemaphore ||
-                !VulkanZeroCopyHandleTracker.IsValidHandle(info.HandleType, info.ReadySemaphoreHandle) ||
-                !VulkanZeroCopyHandleTracker.IsValidHandle(info.HandleType, info.CompleteSemaphoreHandle))
+
+            SlotImportCache cached = slotIndex >= 0 ? _slots[slotIndex] : _singleTextureSlot;
+            IImportedGpuResource image;
+            IImportedGpuResource ready;
+            IImportedGpuResource completeSem;
+
+            if (cached.Matches(packet.GenerationId, packet.Width, packet.Height))
             {
-                VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref info);
-                throw new InvalidOperationException("Vulkan did not export the presentation semaphores.");
+                image = cached.Image!;
+                ready = cached.Ready!;
+                completeSem = cached.Complete!;
             }
-            bool memoryTransferred = false;
-            bool readyTransferred = false;
-            bool completeTransferred = false;
-            try
+            else
             {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                string semaphoreType = GetSemaphoreHandleType(info.HandleType);
-                if (!reuseImage)
+                // Evict stale slots with mismatched dimensions (resize) and the replaced target slot.
+                if (slotIndex >= 0)
                 {
+                    await ReleaseMismatchedOrTargetSlotsAsync(slotIndex, packet.Width, packet.Height).ConfigureAwait(true);
+                }
+                else
+                {
+                    await ReleaseSingleTextureSlotAsync().ConfigureAwait(true);
+                }
+
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                var result = await export(packet).ConfigureAwait(true);
+                var info = result.ExportInfo;
+                if (!result.Success || !info.IsValid)
+                {
+                    VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref info);
+                    throw new InvalidOperationException("Vulkan did not export a valid presentation image.");
+                }
+                if (!info.HasReadySemaphore || !info.HasCompleteSemaphore ||
+                    !VulkanZeroCopyHandleTracker.IsValidHandle(info.HandleType, info.ReadySemaphoreHandle) ||
+                    !VulkanZeroCopyHandleTracker.IsValidHandle(info.HandleType, info.CompleteSemaphoreHandle))
+                {
+                    VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref info);
+                    throw new InvalidOperationException("Vulkan did not export the presentation semaphores.");
+                }
+
+                bool memoryTransferred = false;
+                bool readyTransferred = false;
+                bool completeTransferred = false;
+                IImportedGpuResource? importedImage = null;
+                IImportedGpuResource? importedReady = null;
+                IImportedGpuResource? importedComplete = null;
+                try
+                {
+                    ObjectDisposedException.ThrowIf(_disposed, this);
                     string imageType = GetImageHandleType(info.HandleType);
+                    string semaphoreType = GetSemaphoreHandleType(info.HandleType);
                     var properties = new PlatformGraphicsExternalImageProperties
                     {
                         Width = info.Width,
@@ -138,44 +337,55 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
                         MemoryOffset = info.MemoryOffset,
                         TopLeftOrigin = true
                     };
-                    _image = _interop!.ImportImage(new PlatformHandle(info.MemoryHandle, imageType), properties);
-                    await _image.ImportCompleted.ConfigureAwait(true);
+                    importedImage = backend.ImportImage(new PlatformHandle(info.MemoryHandle, imageType), properties);
+                    await importedImage.ImportCompleted.ConfigureAwait(true);
                     memoryTransferred = true;
-                }
-                else
-                {
-                    VulkanZeroCopyHandleTracker.CloseNativeHandle(info.HandleType, info.MemoryHandle);
-                    info = info with
+
+                    importedReady = backend.ImportSemaphore(new PlatformHandle(info.ReadySemaphoreHandle, semaphoreType));
+                    await importedReady.ImportCompleted.ConfigureAwait(true);
+                    readyTransferred = true;
+
+                    importedComplete = backend.ImportSemaphore(new PlatformHandle(info.CompleteSemaphoreHandle, semaphoreType));
+                    await importedComplete.ImportCompleted.ConfigureAwait(true);
+                    completeTransferred = true;
+
+                    VulkanZeroCopyHandleTracker.CloseExportInfoHandles(
+                        ref info, memoryTransferred, readyTransferred, completeTransferred);
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+
+                    var entry = new SlotImportCache
                     {
-                        MemoryHandle = info.HandleType is PreviewZeroCopyHandleType.VulkanOpaqueFd
-                            or PreviewZeroCopyHandleType.VulkanDmaBufFd ? -1 : 0
+                        GenerationId = packet.GenerationId,
+                        Width = info.Width,
+                        Height = info.Height,
+                        Image = importedImage,
+                        Ready = importedReady,
+                        Complete = importedComplete
                     };
+                    if (slotIndex >= 0)
+                    {
+                        _slots[slotIndex] = entry;
+                    }
+                    else
+                    {
+                        _singleTextureSlot = entry;
+                    }
+
+                    image = importedImage;
+                    ready = importedReady;
+                    completeSem = importedComplete;
                 }
-                _ready = _interop!.ImportSemaphore(new PlatformHandle(info.ReadySemaphoreHandle, semaphoreType));
-                await _ready!.ImportCompleted.ConfigureAwait(true);
-                readyTransferred = true;
-                _complete = _interop!.ImportSemaphore(new PlatformHandle(info.CompleteSemaphoreHandle, semaphoreType));
-                await _complete!.ImportCompleted.ConfigureAwait(true);
-                completeTransferred = true;
-                VulkanZeroCopyHandleTracker.CloseExportInfoHandles(
-                    ref info, memoryTransferred, readyTransferred, completeTransferred);
-                ObjectDisposedException.ThrowIf(_disposed, this);
+                catch
+                {
+                    VulkanZeroCopyHandleTracker.CloseExportInfoHandles(
+                        ref info, memoryTransferred, readyTransferred, completeTransferred);
+                    await DisposeImportedTupleAsync(importedImage, importedReady, importedComplete).ConfigureAwait(true);
+                    throw;
+                }
             }
-            catch
-            {
-                VulkanZeroCopyHandleTracker.CloseExportInfoHandles(
-                    ref info, memoryTransferred, readyTransferred, completeTransferred);
-                await ReleaseImportedObjectsAsync(releaseImage: true).ConfigureAwait(true);
-                throw;
-            }
-            _slotIndex = packet.SlotIndex;
-            _generation = packet.GenerationId;
-            _imageWidth = info.Width;
-            _imageHeight = info.Height;
+
             Resize();
-            if (_surface == null || _image == null || _ready == null || _complete == null)
-                throw new InvalidOperationException("Vulkan presentation semaphores were not imported.");
-            _update = _surface.UpdateWithSemaphoresAsync(_image, _ready, _complete);
+            _update = backend.UpdateWithSemaphoresAsync(image, ready, completeSem);
             try
             {
                 await _update.ConfigureAwait(true);
@@ -184,6 +394,10 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
             }
             catch
             {
+                // If presentation failed or faulted, reset _update so subsequent frames can recover
+                // cleanly, and dispose this slot so fresh handles are re-imported next time.
+                _update = Task.CompletedTask;
+                await ReleaseSlotAsync(slotIndex).ConfigureAwait(true);
                 await complete(packet, false).ConfigureAwait(true);
                 throw;
             }
@@ -199,14 +413,13 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
     {
         if (!IsReady || !texture.IsValid || width < 1 || height < 1)
             throw new InvalidOperationException("The Vulkan texture surface is unavailable.");
-        PreviewZeroCopyExportInfo info;
         bool submitted;
         long generation;
         using (device.EnterContextScope())
         {
             submitted = device.SubmitSharedTextureForPresent(texture);
             generation = device.GetZeroCopyGenerationId(texture);
-            if (!submitted || generation == 0 || !device.TryExportTextureZeroCopy(texture, out info))
+            if (!submitted || generation == 0)
             {
                 device.DiscardSharedTexturePresentation(texture);
                 throw new InvalidOperationException("Vulkan texture export requires external semaphores.");
@@ -229,7 +442,12 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
         {
             await PresentAsync(
                 packet,
-                _ => Task.FromResult((true, info)),
+                _ =>
+                {
+                    using var scope = device.EnterContextScope();
+                    bool ok = device.TryExportTextureZeroCopy(texture, out var exported);
+                    return Task.FromResult((ok, exported));
+                },
                 (_, signaled) =>
                 {
                     using var scope = device.EnterContextScope();
@@ -253,18 +471,23 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
         {
             SetVisible(false);
             if (!_update.IsCompletedSuccessfully)
-                await _update.ConfigureAwait(true);
+            {
+                try
+                {
+                    await _update.ConfigureAwait(true);
+                }
+                catch
+                {
+                }
+                _update = Task.CompletedTask;
+            }
         }
         finally
         {
             SetVisible(false);
-            _slotIndex = -1;
-            _generation = 0;
-            _imageWidth = 0;
-            _imageHeight = 0;
             try
             {
-                await ReleaseImportedObjectsAsync(releaseImage: true).ConfigureAwait(true);
+                await ReleaseAllImportedSlotsAsync().ConfigureAwait(true);
             }
             finally
             {
@@ -273,18 +496,67 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
         }
     }
 
-    private async Task ReleaseImportedObjectsAsync(bool releaseImage)
+    private async Task ReleaseMismatchedOrTargetSlotsAsync(int targetSlotIndex, int width, int height)
     {
-        var image = _image;
-        var ready = _ready;
-        var complete = _complete;
-        if (releaseImage)
-            _image = null;
-        _ready = null;
-        _complete = null;
-        if (releaseImage && image != null) await image.DisposeAsync();
-        if (ready != null) await ready.DisposeAsync();
-        if (complete != null) await complete.DisposeAsync();
+        for (int i = 0; i < _slots.Length; i++)
+        {
+            if (!_slots[i].HasAny)
+                continue;
+            if (i == targetSlotIndex || _slots[i].Width != width || _slots[i].Height != height)
+            {
+                var old = _slots[i];
+                _slots[i] = default;
+                await DisposeImportedTupleAsync(old.Image, old.Ready, old.Complete).ConfigureAwait(true);
+            }
+        }
+    }
+
+    private async Task ReleaseSingleTextureSlotAsync()
+    {
+        if (!_singleTextureSlot.HasAny)
+            return;
+        var old = _singleTextureSlot;
+        _singleTextureSlot = default;
+        await DisposeImportedTupleAsync(old.Image, old.Ready, old.Complete).ConfigureAwait(true);
+    }
+
+    private async Task ReleaseSlotAsync(int slotIndex)
+    {
+        if (slotIndex < 0)
+        {
+            await ReleaseSingleTextureSlotAsync().ConfigureAwait(true);
+            return;
+        }
+
+        if ((uint)slotIndex < (uint)_slots.Length && _slots[slotIndex].HasAny)
+        {
+            var old = _slots[slotIndex];
+            _slots[slotIndex] = default;
+            await DisposeImportedTupleAsync(old.Image, old.Ready, old.Complete).ConfigureAwait(true);
+        }
+    }
+
+    private async Task ReleaseAllImportedSlotsAsync()
+    {
+        await ReleaseSingleTextureSlotAsync().ConfigureAwait(true);
+        for (int i = 0; i < _slots.Length; i++)
+        {
+            if (!_slots[i].HasAny)
+                continue;
+            var old = _slots[i];
+            _slots[i] = default;
+            await DisposeImportedTupleAsync(old.Image, old.Ready, old.Complete).ConfigureAwait(true);
+        }
+    }
+
+    private static async Task DisposeImportedTupleAsync(
+        IImportedGpuResource? image,
+        IImportedGpuResource? ready,
+        IImportedGpuResource? complete)
+    {
+        if (image != null) await image.DisposeAsync().ConfigureAwait(true);
+        if (ready != null) await ready.DisposeAsync().ConfigureAwait(true);
+        if (complete != null) await complete.DisposeAsync().ConfigureAwait(true);
     }
 
     private static string GetImageHandleType(PreviewZeroCopyHandleType type) => type switch
@@ -305,21 +577,19 @@ internal sealed class VulkanCompositionSurface(Control owner) : IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        try { await ResetAsync(); }
+        try { await ResetAsync().ConfigureAwait(true); }
         finally
         {
-            if (_sizeHandlerAttached)
+            if (_sizeHandlerAttached && _owner != null)
             {
-                owner.SizeChanged -= Owner_SizeChanged;
+                _owner.SizeChanged -= Owner_SizeChanged;
                 _sizeHandlerAttached = false;
             }
-            if (_visual != null && ElementComposition.GetElementChildVisual(owner) == _visual)
-                ElementComposition.SetElementChildVisual(owner, null);
-            if (_visual != null) _visual.Surface = null;
-            _surface?.Dispose();
-            _visual = null;
-            _surface = null;
-            _interop = null;
+            _backend?.DisposeSurface();
+            _backend = null;
+            _lastVisualWidth = -1;
+            _lastVisualHeight = -1;
+            _lastVisible = null;
         }
     }
 }

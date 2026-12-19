@@ -1353,6 +1353,11 @@ internal sealed class VulkanDxbcToSpirVTranslator
                     {
                         if (isVertexOrDomain)
                         {
+                            if (!_profile.SupportsShaderOutputLayer)
+                            {
+                                throw new NotSupportedException(
+                                    "Vulkan device does not support vertex/domain shader SV_RenderTargetArrayIndex (shaderOutputLayer / VK_EXT_shader_viewport_index_layer).");
+                            }
                             if (_profile.MaxSpirVVersion >= SpirVVersion15)
                             {
                                 RequireSpirVVersion(SpirVVersion15);
@@ -1380,6 +1385,11 @@ internal sealed class VulkanDxbcToSpirVTranslator
                     {
                         if (isVertexOrDomain)
                         {
+                            if (!_profile.SupportsShaderOutputLayer)
+                            {
+                                throw new NotSupportedException(
+                                    "Vulkan device does not support vertex/domain shader SV_ViewportArrayIndex (shaderOutputViewportIndex / VK_EXT_shader_viewport_index_layer).");
+                            }
                             if (_profile.MaxSpirVVersion >= SpirVVersion15)
                             {
                                 RequireSpirVVersion(SpirVVersion15);
@@ -4095,8 +4105,19 @@ internal sealed class VulkanDxbcToSpirVTranslator
             uint coordI = LoadInt4(inst.Operands[1]);
             if (srv.IsBufferSsbo)
             {
-                // Buffer load by element index (4 x 32-bit values per element)
                 uint idx = AllocId(); Emit(_funcBody, 81u, _tUint, idx, Bitcast(_tUvec4, coordI), 0u);
+                if (srv.Dimension == DxbcResourceDimension.Buffer &&
+                    srv.ReturnType is DxbcReturnType.UInt or DxbcReturnType.SInt)
+                {
+                    // Scalar typed Buffer<uint> / Buffer<int> (e.g. DXGI_FORMAT_R32_UINT indirect args):
+                    // 1 32-bit word per element, matching EmitLdUavTyped for RWBuffer<uint>.
+                    uint ptr = AllocId(); Emit(_funcBody, 65u, _tPtrUnifUint, ptr, srv.VarId, _cInt0, idx);
+                    uint word = AllocId(); Emit(_funcBody, 61u, _tUint, word, ptr);
+                    uint uv4 = AllocId(); Emit(_funcBody, 80u, _tUvec4, uv4, word, word, word, word);
+                    StoreFloat4(inst.Operands[0], ApplySwizzle(Bitcast(_tVec4, uv4), inst.Operands[2]), inst.Saturate);
+                    return;
+                }
+                // Vector buffer load by element index (4 x 32-bit values per element)
                 uint wordBase = AllocId(); Emit(_funcBody, 196u, _tUint, wordBase, idx, ConstU32(2u));
                 uint loaded = LoadSsboVec4(srv.VarId, wordBase);
                 StoreFloat4(inst.Operands[0], ApplySwizzle(loaded, inst.Operands[2]), inst.Saturate);

@@ -55,7 +55,7 @@ namespace AssetStudio.Avalonia
         private int _lastRequestedSceneShaderWidth;
         private int _lastRequestedSceneShaderHeight;
         private Scene3DPreviewSnapshot? _shaderViewPooledSnapshot;
-        private readonly List<Scene3DShaderViewItem>?[] _shaderViewItemsRing = new List<Scene3DShaderViewItem>?[4];
+        private readonly List<Scene3DShaderViewItem>?[] _shaderViewItemsRing = new List<Scene3DShaderViewItem>?[8];
         private int _shaderViewRingCursor;
         private Scene3DEffectiveLighting? _lastShaderViewBaseLighting;
         private Scene3DCameraInfo? _lastShaderViewLightingCamera;
@@ -69,10 +69,18 @@ namespace AssetStudio.Avalonia
             new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
             new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
             new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
+            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
+            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
+            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
+            new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints],
             new System.Numerics.Matrix4x4[Scene3DWalkCharacterAsset.MaxGpuUniformJoints]
         ];
         private readonly Scene3DWalkAvatarLocalLight[][] _nativeWalkAvatarLightRing =
         [
+            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
+            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
+            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
+            new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
             new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
             new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
             new Scene3DWalkAvatarLocalLight[MaxWalkCharacterLocalLights],
@@ -427,7 +435,6 @@ void main()
         private bool lastObservedShaderEnableLodGroups = true;
         private bool lastObservedShaderEnableOcclusionCulling = true;
         private long lastSceneCameraMoveTimestamp;
-        private long lastSceneCameraLiveNotifyTimestamp;
         private volatile bool isSceneCameraPointerDragging;
 
         internal event Action? SceneShaderLiveUpdateRequested;
@@ -515,12 +522,20 @@ void main()
             pendingReleaseSceneShaderTextures = true;
         }
 
+        internal void RequestOpenGlFrameIfNeeded()
+        {
+            if (!NativeScenePresentationActive)
+            {
+                RequestNextFrameRendering();
+            }
+        }
+
         public void NotifySceneShaderOptionsChanged()
         {
             MarkSceneShaderDirty();
             if (isScene3DMode && !scene3DSuspendedByHiddenTab)
             {
-                RequestNextFrameRendering();
+                RequestOpenGlFrameIfNeeded();
                 SceneShaderLiveUpdateRequested?.Invoke();
             }
         }
@@ -558,7 +573,7 @@ void main()
             }
         }
 
-        private void NotifySceneCameraMoved(bool pointerDrag = false)
+        private void NotifySceneCameraMoved(bool pointerDrag = false, bool deferLiveUpdateToHost = false)
         {
             if (!isScene3DMode)
             {
@@ -575,10 +590,8 @@ void main()
             RefreshScene3DShaderCameraNow();
             MarkSceneShaderDirty();
 
-            long prevNotify = Volatile.Read(ref lastSceneCameraLiveNotifyTimestamp);
-            if (prevNotify == 0 || (now - prevNotify) * 1000.0 / Stopwatch.Frequency >= 12.0)
+            if (!deferLiveUpdateToHost)
             {
-                Volatile.Write(ref lastSceneCameraLiveNotifyTimestamp, now);
                 SceneShaderLiveUpdateRequested?.Invoke();
             }
         }
@@ -894,7 +907,7 @@ void main()
                 pendingScene3DShaderViewProj = frame != null ? renderedViewProj : null;
             }
 
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
         }
 
         private static bool CanReuseSceneShaderTextures(Scene3DShaderFrame previous, Scene3DShaderFrame next) =>
@@ -1565,7 +1578,7 @@ void main()
                     walkLocalLightPosRangeFloats,
                     walkLocalLightColorFloats)
                 : 0;
-            int ringIdx = (_nativeWalkAvatarRingCursor++) & 3;
+            int ringIdx = (_nativeWalkAvatarRingCursor++) & (_nativeWalkAvatarSkinRing.Length - 1);
             var localLightsBuf = _nativeWalkAvatarLightRing[ringIdx];
             for (int li = 0; li < localLightCount; li++)
             {

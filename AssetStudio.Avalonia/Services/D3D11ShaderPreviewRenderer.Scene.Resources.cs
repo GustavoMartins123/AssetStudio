@@ -263,8 +263,32 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 PrimaryPipelineSortId = passes.Length > 0 ? passes[0].Gpu.PipelineSortId : 0;
                 PrimaryCull = passes.Length > 0 ? passes[0].Operation.Pass.State.Cull : ShaderPreviewCull.Back;
                 PrimaryTwoSided = PrimaryCull == ShaderPreviewCull.Off;
+                UsesStencil = passes.Any(static p => p.Operation.Pass.State.Stencil != null)
+                    || (forwardAddPass?.Operation.Pass.State.Stencil != null);
+                SmoothnessEstimate = ResolveMaterialSmoothnessEstimate(scene);
                 RequiresHeightFogController = DetectRequiresHeightFogController(scene, passes);
                 IsUnconfiguredVolumetricFogProxy = DetectUnconfiguredVolumetricFogProxy(scene, passes, transparent, PrimaryCull);
+            }
+
+            private static float ResolveMaterialSmoothnessEstimate(ShaderPreviewScene scene)
+            {
+                if (scene.Values == null)
+                {
+                    return float.NaN;
+                }
+                if (scene.Values.TryGetValue("_Smoothness", out var smVal) && float.IsFinite(smVal.X))
+                {
+                    return Math.Clamp(smVal.X, 0f, 1f);
+                }
+                if (scene.Values.TryGetValue("_Glossiness", out var glVal) && float.IsFinite(glVal.X))
+                {
+                    return Math.Clamp(glVal.X, 0f, 1f);
+                }
+                if (scene.Values.TryGetValue("_Roughness", out var rgVal) && float.IsFinite(rgVal.X))
+                {
+                    return Math.Clamp(1f - rgVal.X, 0f, 1f);
+                }
+                return float.NaN;
             }
 
             private static bool DetectRequiresHeightFogController(ShaderPreviewScene scene, CompiledPass[] passes)
@@ -327,6 +351,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             public int PrimaryPipelineSortId { get; }
             public ShaderPreviewCull PrimaryCull { get; }
             public bool PrimaryTwoSided { get; }
+            public bool UsesStencil { get; }
+            public float SmoothnessEstimate { get; }
             public CompiledPass[] Passes { get; }
             public CompiledPass? ShadowCasterPass { get; }
             public Dictionary<string, NumericsVector4>? ShadowCasterFrameValues { get; }
@@ -427,6 +453,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             material.ShadowRevision = ++_shadowResourceRevision;
             if (TryGetMaterialSlot(key, out int existingSlot))
             {
+                if (_denseMaterials[existingSlot] is { UsesStencil: true })
+                {
+                    _stencilMaterialCount = Math.Max(0, _stencilMaterialCount - 1);
+                }
+                if (material.UsesStencil)
+                {
+                    _stencilMaterialCount++;
+                }
                 material.DenseSlot = existingSlot;
                 _denseMaterials[existingSlot] = material;
                 return;
@@ -439,6 +473,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
             material.DenseSlot = slot;
             _denseMaterials[slot] = material;
+            if (material.UsesStencil)
+            {
+                _stencilMaterialCount++;
+            }
             if ((uint)key < DirectTableLimit)
             {
                 _materialDirectSlots[key] = slot;
@@ -470,6 +508,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             previous = _denseMaterials[slot]!;
+            if (previous.UsesStencil)
+            {
+                _stencilMaterialCount = Math.Max(0, _stencilMaterialCount - 1);
+            }
             _denseMaterials[slot] = null;
             _freeMaterialSlots.Push(slot);
             _materialCount--;
@@ -2463,11 +2505,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
                 VertexStride: 0));
 
+        private bool NeedsD3D11DepthStencil() =>
+            _device.BackendKind == ShaderPreviewBackendKind.Direct3D11 && _stencilMaterialCount > 0;
+
         private void EnsureTargets(int width, int height, bool unifiedMode)
         {
             bool effectiveLinear = unifiedMode || _linearMaterials;
+            bool needStencil = NeedsD3D11DepthStencil();
             if (width == _targetWidth && height == _targetHeight && _linearTargets == effectiveLinear
-                && _targetsUnified == unifiedMode && _target.IsValid)
+                && _targetsUnified == unifiedMode && _depthTargetHasStencil == needStencil && _target.IsValid)
             {
                 EnsureDecalTargets();
                 return;
@@ -2491,6 +2537,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _targetHeight = height;
             _linearTargets = effectiveLinear;
             _targetsUnified = unifiedMode;
+            _depthTargetHasStencil = needStencil;
 
             bool isD3D11 = _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
             bool useHdrTarget = unifiedMode || (_linearTargets && isD3D11);
@@ -2511,7 +2558,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Height: height,
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.CopySource | PreviewTextureUsage.ShaderResource,
-                IncludeStencil: isD3D11)));
+                IncludeStencil: needStencil)));
 
             if (!unifiedMode)
             {
@@ -2539,7 +2586,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 Height: height,
                 Format: PreviewTextureFormat.Depth32Float,
                 Usage: PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
-                IncludeStencil: isD3D11)));
+                IncludeStencil: needStencil)));
             _depthCopy = new ShaderPreviewRenderer.GpuTexture(depthCopy, TrackSampler(_device.CreateSampler(new PreviewSamplerDesc(0, 1, 1, 0))));
             EnsureDecalTargets();
 
@@ -2980,6 +3027,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 _freeMaterialSlots.Clear();
                 _materialSlotHighWater = 0;
                 _materialCount = 0;
+                _stencilMaterialCount = 0;
+                _depthTargetHasStencil = false;
                 Array.Clear(_denseMeshes, 0, _meshSlotHighWater);
                 Array.Clear(_denseMeshOccupied, 0, _meshSlotHighWater);
                 Array.Fill(_meshDirectSlots, -1);

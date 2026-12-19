@@ -836,8 +836,9 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
 
         nint seedHandle0 = 0;
         nint seedHandle1 = 0;
+        nint seedHandle2 = 0;
         nint latestHandle = 0;
-        // Phase: 0 = waiting for seeds, 1 = continuous 60Hz present loop, 2 = lock both slots, 3 = release both & exit
+        // Phase: 0 = waiting for seeds, 1 = continuous 60Hz present loop, 2 = lock all 3 slots, 3 = release all & exit
         int phase = 0;
 
         // Run ANGLE EGL strictly on a dedicated thread to preserve EGL thread affinity.
@@ -852,7 +853,7 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
             }
 
             nint context = 0, pbuffer = 0;
-            uint glTex0 = 0, glTex1 = 0;
+            uint glTex0 = 0, glTex1 = 0, glTex2 = 0;
             try
             {
                 nint[] cfgs = new nint[1];
@@ -883,10 +884,11 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
                     return;
                 }
 
-                uint[] texIds = new uint[2];
-                glGenTextures(2, texIds);
+                uint[] texIds = new uint[3];
+                glGenTextures(3, texIds);
                 glTex0 = texIds[0];
                 glTex1 = texIds[1];
+                glTex2 = texIds[2];
 
                 eglReadyTcs.TrySetResult(angleLuid);
 
@@ -935,22 +937,27 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
                     if (after > maxAcquiredAfterDraw) maxAcquiredAfterDraw = after;
                 }
 
-                // Phase 2: deliberately acquire BOTH shared slots to verify fail-closed D3D11SharedPresentBusyException
+                // Phase 2: deliberately acquire ALL 3 shared slots to verify fail-closed D3D11SharedPresentBusyException
                 if (Volatile.Read(ref phase) == 2)
                 {
                     nint s0 = GetSurface(Volatile.Read(ref seedHandle0));
                     nint s1 = GetSurface(Volatile.Read(ref seedHandle1));
+                    nint s2 = GetSurface(Volatile.Read(ref seedHandle2));
                     glBindTexture(GlTexture2D, glTex0);
                     bool ok0 = interop.BindTexImage(s0, timeoutMs: 50u, out _);
                     glBindTexture(GlTexture2D, glTex1);
                     bool ok1 = interop.BindTexImage(s1, timeoutMs: 50u, out _);
-                    eglBothLockedTcs.TrySetResult(ok0 && ok1 ? interop.ActiveAcquiredSurfaceCount : -1);
+                    glBindTexture(GlTexture2D, glTex2);
+                    bool ok2 = interop.BindTexImage(s2, timeoutMs: 50u, out _);
+                    eglBothLockedTcs.TrySetResult(ok0 && ok1 && ok2 ? interop.ActiveAcquiredSurfaceCount : -1);
 
                     while (Volatile.Read(ref phase) == 2)
                     {
                         Thread.Sleep(1);
                     }
 
+                    glBindTexture(GlTexture2D, glTex2);
+                    interop.ReleaseTexImage(s2);
                     glBindTexture(GlTexture2D, glTex1);
                     interop.ReleaseTexImage(s1);
                     glBindTexture(GlTexture2D, glTex0);
@@ -976,6 +983,7 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
             {
                 if (glTex0 != 0) glDeleteTextures(1, [glTex0]);
                 if (glTex1 != 0) glDeleteTextures(1, [glTex1]);
+                if (glTex2 != 0) glDeleteTextures(1, [glTex2]);
                 _ = makeCurrent(display, 0, 0, 0);
                 if (context != 0) _ = destroyContext(display, context);
                 if (pbuffer != 0) _ = destroySurface(display, pbuffer);
@@ -1004,18 +1012,24 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
                 EnableShadows: false, EnableSkybox: false, EnableFog: false,
                 UseSharedPresent: true, RequireCpuReadback: false, UnifiedMode: true);
 
-            // Seed two ping-pong handles
+            // Seed all three triple-buffered handles
             var seed0 = await worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 0f, ct, sharedOpts));
             var seed1 = await worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 0.016f, ct, sharedOpts));
+            var seed2 = await worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 0.032f, ct, sharedOpts));
             Assert.NotEqual(0, seed0.SharedPresentHandle);
             Assert.NotEqual(0, seed1.SharedPresentHandle);
+            Assert.NotEqual(0, seed2.SharedPresentHandle);
             Assert.NotEqual(seed0.SharedPresentHandle, seed1.SharedPresentHandle);
+            Assert.NotEqual(seed1.SharedPresentHandle, seed2.SharedPresentHandle);
+            Assert.NotEqual(seed0.SharedPresentHandle, seed2.SharedPresentHandle);
             Assert.Empty(seed0.RgbaPixels);
             Assert.Empty(seed1.RgbaPixels);
+            Assert.Empty(seed2.RgbaPixels);
 
             Volatile.Write(ref seedHandle0, seed0.SharedPresentHandle);
             Volatile.Write(ref seedHandle1, seed1.SharedPresentHandle);
-            Volatile.Write(ref latestHandle, seed1.SharedPresentHandle);
+            Volatile.Write(ref seedHandle2, seed2.SharedPresentHandle);
+            Volatile.Write(ref latestHandle, seed2.SharedPresentHandle);
             Volatile.Write(ref phase, 1);
 
             // 1. Concurrent 60Hz+ Walk-Mode stress: producer renders 120 continuous frames while ANGLE
@@ -1046,12 +1060,12 @@ public sealed class RhiShadowAndAngleInteropTests(ITestOutputHelper output)
                 await Task.Delay(4);
             }
 
-            // 2. Fail-closed verification: lock BOTH shared slots simultaneously on ANGLE thread,
+            // 2. Fail-closed verification: lock ALL 3 shared slots simultaneously on ANGLE thread,
             //    assert D3D11 shared present throws D3D11SharedPresentBusyException (never CPU readback),
-            //    then release both and confirm immediate zero-copy recovery.
+            //    then release all and confirm immediate zero-copy recovery.
             Volatile.Write(ref phase, 2);
             int lockedCount = await eglBothLockedTcs.Task;
-            Assert.Equal(2, lockedCount);
+            Assert.Equal(3, lockedCount);
 
             var busyEx = await Assert.ThrowsAsync<D3D11SharedPresentBusyException>(() =>
                 worker.ScheduleRender((r, ct) => r.Render([], view, proj, new NumericsVector3(0f, 2f, -5f), width, height, 2.0f, ct, sharedOpts)));

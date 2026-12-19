@@ -67,7 +67,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         return new ShaderPreviewRenderer(scene, CreateDevice());
     }
 
-    internal IShaderPreviewDevice CreateDevice(long? preferredAdapterLuid = null)
+    internal IShaderPreviewDevice CreateDevice(long? preferredAdapterLuid = null, bool singleThreaded = false)
     {
         if (!TrySelectBackend(out var selected, out string? failureReason))
         {
@@ -75,13 +75,13 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
                 "No supported native shader preview backend is available on this host.");
         }
 
-        return CreateSelectedDevice(selected, preferredAdapterLuid);
+        return CreateSelectedDevice(selected, preferredAdapterLuid, singleThreaded);
     }
 
-    internal IShaderPreviewDevice? TryCreateDevice(long? preferredAdapterLuid = null) =>
-        TryCreateDevice(out var device, out _, preferredAdapterLuid) ? device : null;
+    internal IShaderPreviewDevice? TryCreateDevice(long? preferredAdapterLuid = null, bool singleThreaded = false) =>
+        TryCreateDevice(out var device, out _, preferredAdapterLuid, singleThreaded) ? device : null;
 
-    internal bool TryCreateDevice(out IShaderPreviewDevice? device, out string? failureReason, long? preferredAdapterLuid = null)
+    internal bool TryCreateDevice(out IShaderPreviewDevice? device, out string? failureReason, long? preferredAdapterLuid = null, bool singleThreaded = false)
     {
         if (!TrySelectBackend(out var selected, out failureReason))
         {
@@ -91,7 +91,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
 
         try
         {
-            device = CreateSelectedDevice(selected, preferredAdapterLuid);
+            device = CreateSelectedDevice(selected, preferredAdapterLuid, singleThreaded);
             failureReason = null;
             return true;
         }
@@ -103,13 +103,13 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         }
     }
 
-    private static IShaderPreviewDevice CreateSelectedDevice(ShaderPreviewBackendRegistration selected, long? preferredAdapterLuid)
+    private static IShaderPreviewDevice CreateSelectedDevice(ShaderPreviewBackendRegistration selected, long? preferredAdapterLuid, bool singleThreaded)
     {
-        if (preferredAdapterLuid.HasValue
+        if ((preferredAdapterLuid.HasValue || singleThreaded)
             && selected.Kind == ShaderPreviewBackendKind.Direct3D11
             && ReferenceEquals(selected, Direct3D11Registration))
         {
-            return new D3D11PreviewDevice(preferredAdapterLuid);
+            return new D3D11PreviewDevice(preferredAdapterLuid, singleThreaded);
         }
 
         return selected.CreateDevice();

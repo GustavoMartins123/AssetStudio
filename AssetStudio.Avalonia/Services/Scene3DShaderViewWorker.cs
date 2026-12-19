@@ -39,6 +39,8 @@ internal sealed record Scene3DShaderWorkerPresentationStats(
 internal sealed class Scene3DShaderViewWorker : IDisposable
 {
     internal const double DefaultUploadBudgetMs = 10.0;
+    internal const double InteractiveUploadBudgetMs = 1.0;
+    internal const double InteractiveUploadYieldWindowMs = 100.0;
 
     private readonly object _sync = new();
     private readonly Queue<UploadWorkItem> _interactiveQueue = new();
@@ -57,15 +59,16 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private RenderWorkItem? _pendingRender;
     private CancellationTokenSource? _activeRenderCts;
     private long _workEpoch;
+    private long _lastInteractiveInputTimestamp;
     private volatile bool _disposed;
 
     public Scene3DShaderViewWorker()
-        : this(static () => new D3D11ShaderPreviewRenderer.SceneRenderer(), DefaultUploadBudgetMs)
+        : this(static () => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid: null, enableSharedPresent: false, singleThreaded: true), DefaultUploadBudgetMs)
     {
     }
 
     public Scene3DShaderViewWorker(long? preferredAdapterLuid, bool enableSharedPresent)
-        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent), DefaultUploadBudgetMs)
+        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true), DefaultUploadBudgetMs)
     {
         _d3d11SharedPresentRequested = enableSharedPresent;
         _activePresentationPath = enableSharedPresent
@@ -172,6 +175,17 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
         }
     }
+
+    internal void NotifyInteractiveMotion()
+    {
+        Volatile.Write(ref _lastInteractiveInputTimestamp, Stopwatch.GetTimestamp());
+    }
+
+    internal bool IsInteractiveMotionActive =>
+        IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp));
+
+    private static bool IsWithinInteractiveWindow(long lastTimestamp) =>
+        lastTimestamp > 0 && ElapsedMilliseconds(lastTimestamp) < InteractiveUploadYieldWindowMs;
 
     internal Task Completion => _exitCompletion.Task;
 
@@ -622,8 +636,9 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 {
                     ExecuteRender(renderItem);
 
-                    // Drain one bounded burst of queued uploads between frames so streaming
-                    // materials and meshes make steady progress without stalling interactive renders.
+                    // Drain one bounded burst of queued uploads between frames unless a newer
+                    // render or interactive task is already queued, so streaming makes steady
+                    // progress without stalling interactive walk/camera frame pacing.
                     DrainUploadBurst(firstItem: null);
                 }
                 else if (uploadItem != null)
@@ -678,6 +693,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     {
         long burstStart = Stopwatch.GetTimestamp();
         UploadWorkItem? current = firstItem;
+        bool startedIdle = firstItem != null;
 
         while (true)
         {
@@ -690,7 +706,18 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                         return;
                     }
 
-                    if (_pendingRender != null && ElapsedMilliseconds(burstStart) >= _uploadBudgetMs)
+                    if (_pendingRender != null)
+                    {
+                        // Yield immediately to pending interactive renders when called after a render
+                        // or during active interactive walk/camera motion; otherwise honor the upload budget.
+                        if (!startedIdle || IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp))
+                            || ElapsedMilliseconds(burstStart) >= _uploadBudgetMs)
+                        {
+                            return;
+                        }
+                    }
+                    else if (IsWithinInteractiveWindow(Volatile.Read(ref _lastInteractiveInputTimestamp))
+                        && ElapsedMilliseconds(burstStart) >= Math.Min(_uploadBudgetMs, InteractiveUploadBudgetMs))
                     {
                         return;
                     }

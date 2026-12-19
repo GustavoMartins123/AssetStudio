@@ -634,6 +634,10 @@ public partial class MainWindow
     private Scene3DShaderViewWorker? _scene3DShaderWorker;
     private Scene3DShaderAssetSession? _scene3DShaderAssetSession;
     private DispatcherTimer? _scene3DShaderTimer;
+    private bool _scene3DShaderRafActive;
+    private bool _scene3DShaderRafScheduled;
+    private long _scene3DShaderRafGeneration;
+    private bool _scene3DShaderDeferredPresentRetry;
     private CancellationTokenSource? _scene3DShaderPrepCts;
     private Scene3DPreviewSnapshot? _scene3DShaderSnapshot;
 
@@ -1016,6 +1020,8 @@ public partial class MainWindow
             return;
         }
 
+        _scene3DShaderWorker?.NotifyInteractiveMotion();
+        EnsureScene3DShaderFrameLoopRunning();
         TickScene3DShaderView();
     }
 
@@ -1058,10 +1064,10 @@ public partial class MainWindow
         _scene3DShaderLastAnimatedRenderTimestamp = 0;
         _scene3DShaderLastStatusUpdateTimestamp = 0;
         _scene3DShaderNeedsFrameRefresh = true;
+        _scene3DShaderDeferredPresentRetry = false;
         _scene3DShaderHasAnimatedVisibleDraws = false;
         _scene3DShaderLastDisplayMode = GetActiveScene3DDisplayMode();
-        _scene3DShaderTimer ??= CreateScene3DShaderTimer();
-        _scene3DShaderTimer.Start();
+        StartScene3DShaderFrameLoop();
         GLPreviewControl?.SetSceneShaderGpuHiZActive(true);
         ViewModel.Scene3DPreview.ShaderViewStatusText = "Preparing unified shaders...";
         TickScene3DShaderView();
@@ -1069,6 +1075,90 @@ public partial class MainWindow
         if (_scene3DShaderSnapshot == null)
         {
             Dispatcher.UIThread.Post(TickScene3DShaderView, DispatcherPriority.Render);
+        }
+    }
+
+    private void StartScene3DShaderFrameLoop()
+    {
+        _scene3DShaderRafActive = true;
+        _scene3DShaderRafGeneration++;
+        ScheduleNextScene3DShaderFrame();
+    }
+
+    private void EnsureScene3DShaderFrameLoopRunning()
+    {
+        if (!_scene3DShaderRafActive)
+        {
+            StartScene3DShaderFrameLoop();
+            return;
+        }
+
+        ScheduleNextScene3DShaderFrame();
+    }
+
+    private void StopScene3DShaderFrameLoop()
+    {
+        _scene3DShaderRafActive = false;
+        _scene3DShaderRafScheduled = false;
+        _scene3DShaderRafGeneration++;
+        _scene3DShaderTimer?.Stop();
+    }
+
+    private void ScheduleNextScene3DShaderFrame()
+    {
+        if (!_scene3DShaderRafActive || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        var topLevel = TopLevel.GetTopLevel(this);
+        if (topLevel != null)
+        {
+            if (_scene3DShaderTimer != null && _scene3DShaderTimer.IsEnabled)
+            {
+                _scene3DShaderTimer.Stop();
+            }
+
+            if (!_scene3DShaderRafScheduled)
+            {
+                _scene3DShaderRafScheduled = true;
+                long generation = _scene3DShaderRafGeneration;
+                topLevel.RequestAnimationFrame(_ => OnScene3DShaderAnimationFrame(generation));
+            }
+            return;
+        }
+
+        // Detached/headless fallback when no TopLevel compositor is attached.
+        _scene3DShaderTimer ??= CreateScene3DShaderTimer();
+        if (!_scene3DShaderTimer.IsEnabled)
+        {
+            _scene3DShaderTimer.Start();
+        }
+    }
+
+    private void OnScene3DShaderAnimationFrame(long generation)
+    {
+        _scene3DShaderRafScheduled = false;
+        if (!_scene3DShaderRafActive || generation != _scene3DShaderRafGeneration || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        if (GLPreviewControl is { IsScene3DRenderingPaused: true })
+        {
+            StopScene3DShaderFrameLoop();
+            return;
+        }
+
+        // Deterministic single-VSync order:
+        // 1) Step walk physics / fly camera / avatar animation + Foot IK
+        // 2) Capture cached camera pose + latest avatar snapshot & submit to GPU worker
+        GLPreviewControl?.StepActiveNavigationFrameFromHost();
+        TickScene3DShaderView();
+
+        if (_scene3DShaderRafActive && generation == _scene3DShaderRafGeneration)
+        {
+            ScheduleNextScene3DShaderFrame();
         }
     }
 
@@ -1094,7 +1184,8 @@ public partial class MainWindow
         _scene3DShaderGeneration++;
         _scene3DShaderPendingTransitionSnapshot = null;
         _scene3DShaderPendingTransitionGeneration = 0;
-        _scene3DShaderTimer?.Stop();
+        _scene3DShaderDeferredPresentRetry = false;
+        StopScene3DShaderFrameLoop();
 
         var previousCts = Interlocked.Exchange(ref _scene3DShaderPrepCts, null);
         if (previousCts != null)
@@ -1282,8 +1373,62 @@ public partial class MainWindow
     private DispatcherTimer CreateScene3DShaderTimer()
     {
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Scene3DShaderViewIntervalMs) };
-        timer.Tick += (_, _) => TickScene3DShaderView();
+        timer.Tick += (_, _) =>
+        {
+            // When MainWindow.PreviewRouting restarts _scene3DShaderTimer on tab return,
+            // promote cleanly onto VSync-aligned RequestAnimationFrame when attached.
+            if (TopLevel.GetTopLevel(this) != null)
+            {
+                timer.Stop();
+                EnsureScene3DShaderFrameLoopRunning();
+                GLPreviewControl?.StepActiveNavigationFrameFromHost();
+                TickScene3DShaderView();
+                return;
+            }
+
+            GLPreviewControl?.StepActiveNavigationFrameFromHost();
+            TickScene3DShaderView();
+        };
         return timer;
+    }
+
+    private void SyncSceneOverlayHostVisibility(bool allowOverlay, bool invalidate = true)
+    {
+        if (SceneOverlayHost == null)
+        {
+            return;
+        }
+
+        bool hasOverlay = allowOverlay && GLPreviewControl?.HasActiveSceneOverlayContent() == true;
+        bool visibilityChanged = SceneOverlayHost.IsVisible != hasOverlay;
+        if (visibilityChanged)
+        {
+            SceneOverlayHost.IsVisible = hasOverlay;
+        }
+        if (hasOverlay && (invalidate || visibilityChanged))
+        {
+            GLPreviewControl?.InvalidateSceneOverlay();
+        }
+    }
+
+    private void WakeDeferredPresentRetryIfNeeded(int generation)
+    {
+        if (!IsScenePresentGenerationCurrent(generation))
+        {
+            return;
+        }
+
+        bool needsWake = _scene3DShaderDeferredPresentRetry
+            || _scene3DShaderNeedsFrameRefresh
+            || _scene3DShaderConsecutiveSharedBusyCount > 0
+            || (GLPreviewControl != null && GLPreviewControl.SceneShaderDirtyVersion != _scene3DShaderLastCapturedDirtyVersion);
+        if (!needsWake)
+        {
+            return;
+        }
+
+        _scene3DShaderDeferredPresentRetry = false;
+        TickScene3DShaderView();
     }
 
     private static D3D11ShaderPreviewRenderer.SceneRenderer CreateScene3DShaderRenderer(
@@ -1292,7 +1437,7 @@ public partial class MainWindow
     {
         try
         {
-            return new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent);
+            return new D3D11ShaderPreviewRenderer.SceneRenderer(preferredAdapterLuid, enableSharedPresent, singleThreaded: true);
         }
         catch (Exception ex)
         {
@@ -2077,22 +2222,17 @@ public partial class MainWindow
             && !(needsAnimatedRefresh && streamingRedrawReady)
             && !needsMorePrep)
         {
+            if (_scene3DShaderHasRenderedUnifiedFrame)
+            {
+                SyncSceneOverlayHostVisibility(allowOverlay: true, invalidate: false);
+            }
             return;
         }
 
-        if (_scene3DShaderSnapshot != null
-            && _scene3DShaderWorker is { IsRenderBusy: true }
-            && _scene3DShaderHasRenderedUnifiedFrame
-            && !displayModeChanged
-            && !needsMorePrep
-            && ReferenceEquals(_scene3DShaderSnapshot, ViewModel.Scene3DPreview.CurrentSnapshot))
-        {
-            // Keep dirtyVersion unconsumed and re-arm refresh so the worker continuation
-            // captures and renders the latest pose/camera immediately when the active frame finishes.
-            _scene3DShaderNeedsFrameRefresh = true;
-            return;
-        }
-
+        // Mailbox coalescing: do NOT stall on worker.IsRenderBusy!
+        // Capture the latest camera + Walk Avatar pose immediately and supersede _pendingRender
+        // so the worker starts the newest frame with zero idle bubble as soon as the active frame finishes.
+        // (_shaderViewItemsRing and _nativeWalkAvatarSkinRing have 8 slots for safe concurrent access.)
         var request = GLPreviewControl.CaptureScene3DShaderViewRequest();
         if (request == null || !ReferenceEquals(request.Snapshot, ViewModel.Scene3DPreview.CurrentSnapshot))
         {
@@ -2157,6 +2297,11 @@ public partial class MainWindow
             || gpuOcclusionChanged
             || overrideVersionChanged
             || (dirtyChanged && !occluderDirtyFromWave);
+
+        if (cameraOrViewportChanged || (dirtyChanged && !occluderDirtyFromWave && GLPreviewControl.IsWalkModeActive))
+        {
+            worker.NotifyInteractiveMotion();
+        }
 
         _scene3DShaderLastCapturedDirtyVersion = dirtyVersion;
         _scene3DShaderLastCapturedOverrideVersion = request.OverrideVersion;
@@ -2352,9 +2497,11 @@ public partial class MainWindow
                         {
                             GLPreviewControl?.NativeScenePresentationActive = true;
                             GLPreviewControl?.SetScene3DShaderFrame(null);
-                            SceneGpuPreviewHost.IsVisible = true;
-                            SceneOverlayHost.IsVisible = true;
-                            GLPreviewControl?.InvalidateSceneOverlay();
+                            if (!SceneGpuPreviewHost.IsVisible)
+                            {
+                                SceneGpuPreviewHost.IsVisible = true;
+                            }
+                            SyncSceneOverlayHostVisibility(allowOverlay: true);
                             _ = PresentSceneD3D11FrameAsync(
                                 outcome.Frame!,
                                 worker.DeviceAdapterLuid,
@@ -2369,9 +2516,11 @@ public partial class MainWindow
                         {
                             GLPreviewControl?.NativeScenePresentationActive = true;
                             GLPreviewControl?.SetScene3DShaderFrame(null);
-                            SceneGpuPreviewHost.IsVisible = true;
-                            SceneOverlayHost.IsVisible = true;
-                            GLPreviewControl?.InvalidateSceneOverlay();
+                            if (!SceneGpuPreviewHost.IsVisible)
+                            {
+                                SceneGpuPreviewHost.IsVisible = true;
+                            }
+                            SyncSceneOverlayHostVisibility(allowOverlay: true);
                             _ = PresentSceneVulkanFrameAsync(vulkanPacket, worker, generation).ContinueWith(
                                 static task => _ = task.Exception,
                                 TaskContinuationOptions.OnlyOnFaulted);
@@ -2380,9 +2529,11 @@ public partial class MainWindow
                         {
                             GLPreviewControl?.NativeScenePresentationActive = false;
                             GLPreviewControl?.SetScene3DShaderFrame(outcome.Frame, renderedViewProj);
-                            SceneGpuPreviewHost.IsVisible = false;
-                            SceneOverlayHost.IsVisible = true;
-                            GLPreviewControl?.InvalidateSceneOverlay();
+                            if (SceneGpuPreviewHost.IsVisible)
+                            {
+                                SceneGpuPreviewHost.IsVisible = false;
+                            }
+                            SyncSceneOverlayHostVisibility(allowOverlay: true);
                         }
                         UpdateScene3DShaderStatus(outcome.Frame?.RenderedItemIndices.Count ?? 0, force: false);
                         if (ReferenceEquals(worker, _scene3DShaderWorker)
@@ -2404,6 +2555,7 @@ public partial class MainWindow
                         if (baseEx is OpenGlPreviewDevice.OpenGlPresentBusyException or VulkanPresentBusyException)
                         {
                             _scene3DShaderNeedsFrameRefresh = true;
+                            _scene3DShaderDeferredPresentRetry = true;
                             return;
                         }
 
@@ -2413,6 +2565,7 @@ public partial class MainWindow
                             // keep the previously presented frame visible, and re-arm the next render tick without
                             // emitting transient warning toasts unless contention persists across many consecutive frames.
                             _scene3DShaderNeedsFrameRefresh = true;
+                            _scene3DShaderDeferredPresentRetry = true;
                             _scene3DShaderConsecutiveSharedBusyCount++;
                             if (_scene3DShaderConsecutiveSharedBusyCount >= Scene3DShaderMaxSilentSharedBusyFrames)
                             {
@@ -3183,7 +3336,11 @@ public partial class MainWindow
                 frame.PresentSlotIndex >= 0 ? frame.PresentSlotIndex : 0).ConfigureAwait(true);
             if (IsScenePresentGenerationCurrent(generation))
             {
-                host.IsVisible = true;
+                if (!host.IsVisible)
+                {
+                    host.IsVisible = true;
+                }
+                WakeDeferredPresentRetryIfNeeded(generation);
             }
         }
         catch (Exception ex)
@@ -3274,15 +3431,19 @@ public partial class MainWindow
             await surface.Vulkan.PresentAsync(
                 packet,
                 frame => Task.Run(() => TryExportVulkanPresentSlotSafe(worker, frame)),
-                async (frame, signaled) =>
+                (frame, signaled) =>
                 {
                     NotifyVulkanPresentConsumerCompletedSafe(worker, frame, signaled);
-                    await Task.CompletedTask;
+                    return Task.CompletedTask;
                 })
                 .ConfigureAwait(true);
             if (IsScenePresentGenerationCurrent(generation))
             {
-                host.IsVisible = true;
+                if (!host.IsVisible)
+                {
+                    host.IsVisible = true;
+                }
+                WakeDeferredPresentRetryIfNeeded(generation);
             }
         }
         catch (Exception ex)

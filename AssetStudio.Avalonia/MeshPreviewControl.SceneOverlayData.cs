@@ -63,7 +63,47 @@ public partial class MeshPreviewControl
     internal Control CreateSceneOverlayControl()
         => sceneNativeOverlayControl ??= new Scene3DOverlayControl(this);
 
+    internal bool HasActiveSceneOverlayContent()
+    {
+        var snapshot = activeSceneSnapshot;
+        var vm = activeSceneViewModel;
+        if (snapshot == null || vm == null || !isScene3DMode)
+        {
+            return false;
+        }
+
+        if (ResolveEffectiveSpatialOverlayFlags(vm) != Scene3DSpatialOverlayFlags.None)
+        {
+            return true;
+        }
+
+        if ((uint)scene3DSelectedItemIndex < (uint)snapshot.Items.Count)
+        {
+            return true;
+        }
+
+        if (IsTransformGizmoActive)
+        {
+            return true;
+        }
+
+        if (IsWalkModeActive && sceneWalkController.IsThirdPerson && !UsesNativeWalkAvatar)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
     internal void InvalidateSceneOverlay()
+    {
+        if (sceneNativeOverlayControl != null && HasActiveSceneOverlayContent())
+        {
+            sceneNativeOverlayControl.InvalidateVisual();
+        }
+    }
+
+    internal void ForceInvalidateSceneOverlay()
         => sceneNativeOverlayControl?.InvalidateVisual();
 
     internal Scene3DOverlaySnapshot CaptureScene3DOverlaySnapshot(

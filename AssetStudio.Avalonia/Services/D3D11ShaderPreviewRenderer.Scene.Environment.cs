@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
@@ -922,7 +923,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     token.ThrowIfCancellationRequested();
                     var cb = CubemapPrefilterCb.CreateDefault((uint)face, roughness, SkyboxCubemapSize, sampleCount);
-                    _device.UpdateBuffer<CubemapPrefilterCb>(_cubemapPrefilterCb, [cb]);
+                    _device.UpdateBuffer(_cubemapPrefilterCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
 
                     _device.SetRenderPass(new PreviewRenderPassDesc(
                         ColorTarget: _bakedSkyboxCubemap,

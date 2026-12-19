@@ -803,7 +803,7 @@ void main()
             }
 
             MarkSceneShaderDirty();
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
             SceneShaderLiveUpdateRequested?.Invoke();
         }
 

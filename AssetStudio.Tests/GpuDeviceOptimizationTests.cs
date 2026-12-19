@@ -212,7 +212,7 @@ public sealed class GpuDeviceOptimizationTests
         Assert.Equal(2, stats.SetShaderCalls); // VS + PS
 
         // 2) Switch to pipeB on the SAME 4-RT MRT target -> OMSetRenderTargets must NOT rebind,
-        //    and D3D11 deduplicated Blend/Depth/Rasterizer COM objects must also be skipped!
+        //    and deduplicated Blend/Depth/Rasterizer/InputLayout/VS COM objects must also be skipped!
         device.SetRenderPass(mrtPassB);
         stats = device.ShadowStats;
         Assert.Equal(1, stats.OmSetRenderTargetsCalls);
@@ -220,7 +220,8 @@ public sealed class GpuDeviceOptimizationTests
         Assert.Equal(1, stats.OmSetDepthStencilStateCalls);
         Assert.Equal(1, stats.RsSetStateCalls);
         Assert.Equal(1, stats.RsSetViewportsCalls);
-        Assert.True(stats.SetShaderCalls >= 3); // PS changed (and fresh VS COM instance)
+        Assert.Equal(1, stats.IaSetInputLayoutCalls);
+        Assert.Equal(3, stats.SetShaderCalls); // Only PS changed; deduplicated VS stayed cached
 
         // 3) Resource binding shadowing (VB/IB/Topology/CB/SRV/Sampler + batch SetTextures).
         device.SetGeometry(vb, ib, ShaderPreviewRenderer.VertexStride, PreviewPrimitiveTopology.TriangleList);
@@ -248,11 +249,22 @@ public sealed class GpuDeviceOptimizationTests
         device.SetTextures(ShaderPreviewProgramKind.Pixel, 1, batch);
         Assert.Equal(srvCallsAfterBatch, device.ShadowStats.SetShaderResourceCalls);
 
-        // 4) Strict RTV/SRV hazard safety: changing OM targets MUST invalidate SRV shadow cache.
+        // 4) Targeted RTV/SRV hazard safety: changing OM target to altRt MUST invalidate an SRV
+        //    slot bound to altRt, while keeping unrelated SRV texA cached.
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, altRt);
+        int srvCallsAfterAltBind = device.ShadowStats.SetShaderResourceCalls;
+        Assert.Equal(srvCallsAfterBatch + 1, srvCallsAfterAltBind);
+
         device.SetRenderPass(new PreviewRenderPassDesc(altRt, depth, pipeA, 0, 0, 16, 16));
         Assert.Equal(2, device.ShadowStats.OmSetRenderTargetsCalls);
+
+        // Unrelated texA at slot 0 remains cached (0 extra COM calls).
         device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, texA);
-        Assert.Equal(srvCallsAfterBatch + 1, device.ShadowStats.SetShaderResourceCalls);
+        Assert.Equal(srvCallsAfterAltBind, device.ShadowStats.SetShaderResourceCalls);
+
+        // Conflicting altRt at slot 3 was invalidated by OM bind, so rebinding it issues a real call.
+        device.SetTexture(ShaderPreviewProgramKind.Pixel, 3, altRt);
+        Assert.Equal(srvCallsAfterAltBind + 1, device.ShadowStats.SetShaderResourceCalls);
 
         // 5) Destroy invalidation + ABA generation safety on dense slot reuse.
         var oldCb = cb;

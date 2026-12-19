@@ -1,11 +1,325 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
+
+internal readonly unsafe struct VulkanMemoryAllocation(
+    ulong memory,
+    ulong offset,
+    ulong size,
+    uint memoryTypeIndex,
+    void* mappedPtr,
+    object? block,
+    bool isDedicated)
+{
+    public ulong Memory { get; } = memory;
+    public ulong Offset { get; } = offset;
+    public ulong Size { get; } = size;
+    public uint MemoryTypeIndex { get; } = memoryTypeIndex;
+    public void* MappedPtr { get; } = mappedPtr;
+    public object? Block { get; } = block;
+    public bool IsDedicated { get; } = isDedicated;
+    internal bool IsValid => Memory != 0;
+}
+
+/// <summary>
+/// Lightweight, lock-safe block/slab suballocator for Vulkan device memory.
+/// Groups allocations by memory type into 64 MB slabs with aligned free-list coalescing
+/// and transparently falls back to direct <c>vkAllocateMemory</c> for oversized allocations.
+/// Zero artificial limits on total memory or slab count.
+/// </summary>
+internal sealed unsafe class VulkanMemoryAllocator : IDisposable
+{
+    internal const ulong DefaultSlabSize = 64UL * 1024UL * 1024UL;
+    internal const ulong OversizedThreshold = DefaultSlabSize / 2UL;
+
+    private readonly struct FreeSpan(ulong offset, ulong size)
+    {
+        public ulong Offset { get; } = offset;
+        public ulong Size { get; } = size;
+    }
+
+    private sealed class MemorySlab(uint memoryTypeIndex, ulong memory, ulong size, void* mappedPtr)
+    {
+        public uint MemoryTypeIndex { get; } = memoryTypeIndex;
+        public ulong Memory { get; } = memory;
+        public ulong Size { get; } = size;
+        public void* MappedPtr { get; } = mappedPtr;
+        public List<FreeSpan> FreeSpans { get; } = [new FreeSpan(0, size)];
+        public int ActiveAllocations;
+    }
+
+    private readonly object _lock = new();
+    private readonly nint _device;
+    private readonly DeviceDispatch _dev;
+    private readonly ulong _slabSize;
+    private readonly ulong _oversizedThreshold;
+    private readonly Dictionary<uint, List<MemorySlab>> _slabsByType = new();
+    private bool _disposed;
+
+    internal int SlabCount
+    {
+        get
+        {
+            lock (_lock)
+            {
+                int count = 0;
+                foreach (var list in _slabsByType.Values) count += list.Count;
+                return count;
+            }
+        }
+    }
+
+    internal VulkanMemoryAllocator(nint device, DeviceDispatch dev, ulong slabSize = DefaultSlabSize)
+    {
+        _device = device;
+        _dev = dev;
+        _slabSize = Math.Max(4096UL, slabSize);
+        _oversizedThreshold = Math.Max(4096UL, _slabSize / 2UL);
+    }
+
+    internal VulkanMemoryAllocation Allocate(ulong size, ulong alignment, uint memoryTypeIndex, bool hostVisible)
+    {
+        ulong reqSize = Math.Max(1UL, size);
+        ulong reqAlign = Math.Max(1UL, alignment);
+        if (hostVisible)
+        {
+            // Keep suballocations on host-visible slabs at least 256-byte aligned for UBO/bufferAtom compatibility.
+            reqAlign = Math.Max(reqAlign, 256UL);
+        }
+
+        if (reqSize > _oversizedThreshold || reqAlign > _slabSize)
+        {
+            return AllocateDedicated(reqSize, memoryTypeIndex, hostVisible);
+        }
+
+        lock (_lock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_slabsByType.TryGetValue(memoryTypeIndex, out var slabs))
+            {
+                slabs = new List<MemorySlab>(2);
+                _slabsByType[memoryTypeIndex] = slabs;
+            }
+
+            for (int s = 0; s < slabs.Count; s++)
+            {
+                if (TryAllocateFromSlab(slabs[s], reqSize, reqAlign, out var alloc))
+                {
+                    return alloc;
+                }
+            }
+
+            ulong newSlabSize = Math.Max(_slabSize, AlignUp(reqSize, reqAlign));
+            var allocInfo = new VkMemoryAllocateInfo
+            {
+                SType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                AllocationSize = newSlabSize,
+                MemoryTypeIndex = memoryTypeIndex
+            };
+            ulong mem = 0;
+            CheckResult(_dev.AllocateMemory(_device, &allocInfo, null, &mem), "vkAllocateMemory(Slab)");
+            void* mapped = null;
+            if (hostVisible)
+            {
+                int mapRes = _dev.MapMemory(_device, mem, 0, newSlabSize, 0, &mapped);
+                if (mapRes != VK_SUCCESS || mapped == null)
+                {
+                    _dev.FreeMemory(_device, mem, null);
+                    CheckResult(mapRes == VK_SUCCESS ? -1 : mapRes, "vkMapMemory(Slab)");
+                }
+            }
+
+            var slab = new MemorySlab(memoryTypeIndex, mem, newSlabSize, mapped);
+            slabs.Add(slab);
+            if (!TryAllocateFromSlab(slab, reqSize, reqAlign, out var freshAlloc))
+            {
+                throw new InvalidOperationException("Failed to suballocate from newly created Vulkan memory slab.");
+            }
+            return freshAlloc;
+        }
+    }
+
+    private VulkanMemoryAllocation AllocateDedicated(ulong size, uint memoryTypeIndex, bool hostVisible)
+    {
+        var allocInfo = new VkMemoryAllocateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            AllocationSize = size,
+            MemoryTypeIndex = memoryTypeIndex
+        };
+        ulong mem = 0;
+        CheckResult(_dev.AllocateMemory(_device, &allocInfo, null, &mem), "vkAllocateMemory(Dedicated)");
+        void* mapped = null;
+        if (hostVisible)
+        {
+            int mapRes = _dev.MapMemory(_device, mem, 0, size, 0, &mapped);
+            if (mapRes != VK_SUCCESS || mapped == null)
+            {
+                _dev.FreeMemory(_device, mem, null);
+                CheckResult(mapRes == VK_SUCCESS ? -1 : mapRes, "vkMapMemory(Dedicated)");
+            }
+        }
+        return new VulkanMemoryAllocation(mem, 0UL, size, memoryTypeIndex, mapped, null, isDedicated: true);
+    }
+
+    private static bool TryAllocateFromSlab(MemorySlab slab, ulong size, ulong alignment, out VulkanMemoryAllocation allocation)
+    {
+        var spans = slab.FreeSpans;
+        for (int i = 0; i < spans.Count; i++)
+        {
+            var span = spans[i];
+            ulong alignedStart = AlignUp(span.Offset, alignment);
+            ulong padding = alignedStart - span.Offset;
+            if (alignedStart < span.Offset || span.Size < padding || span.Size - padding < size)
+            {
+                continue;
+            }
+
+            ulong end = alignedStart + size;
+            ulong spanEnd = span.Offset + span.Size;
+            spans.RemoveAt(i);
+            if (padding > 0)
+            {
+                spans.Insert(i, new FreeSpan(span.Offset, padding));
+                i++;
+            }
+            if (spanEnd > end)
+            {
+                spans.Insert(i, new FreeSpan(end, spanEnd - end));
+            }
+
+            slab.ActiveAllocations++;
+            void* ptr = slab.MappedPtr != null ? (byte*)slab.MappedPtr + alignedStart : null;
+            allocation = new VulkanMemoryAllocation(slab.Memory, alignedStart, size, slab.MemoryTypeIndex, ptr, slab, isDedicated: false);
+            return true;
+        }
+
+        allocation = default;
+        return false;
+    }
+
+    internal void Free(VulkanMemoryAllocation allocation)
+    {
+        if (!allocation.IsValid)
+        {
+            return;
+        }
+
+        if (allocation.IsDedicated || allocation.Block is not MemorySlab slab)
+        {
+            if (_device != 0)
+            {
+                if (allocation.MappedPtr != null)
+                {
+                    _dev.UnmapMemory(_device, allocation.Memory);
+                }
+                _dev.FreeMemory(_device, allocation.Memory, null);
+            }
+            return;
+        }
+
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            InsertAndCoalesce(slab.FreeSpans, new FreeSpan(allocation.Offset, allocation.Size));
+            if (slab.ActiveAllocations > 0)
+            {
+                slab.ActiveAllocations--;
+            }
+
+            // Reclaim completely empty overflow slabs if this memory type holds more than one slab.
+            if (slab.ActiveAllocations == 0 &&
+                _slabsByType.TryGetValue(slab.MemoryTypeIndex, out var list) &&
+                list.Count > 1)
+            {
+                list.Remove(slab);
+                DestroySlab(slab);
+            }
+        }
+    }
+
+    private static void InsertAndCoalesce(List<FreeSpan> spans, FreeSpan freed)
+    {
+        int insertIdx = 0;
+        while (insertIdx < spans.Count && spans[insertIdx].Offset < freed.Offset)
+        {
+            insertIdx++;
+        }
+        spans.Insert(insertIdx, freed);
+
+        if (insertIdx + 1 < spans.Count)
+        {
+            var cur = spans[insertIdx];
+            var next = spans[insertIdx + 1];
+            if (cur.Offset + cur.Size == next.Offset)
+            {
+                spans[insertIdx] = new FreeSpan(cur.Offset, cur.Size + next.Size);
+                spans.RemoveAt(insertIdx + 1);
+            }
+        }
+
+        if (insertIdx > 0)
+        {
+            var prev = spans[insertIdx - 1];
+            var cur = spans[insertIdx];
+            if (prev.Offset + prev.Size == cur.Offset)
+            {
+                spans[insertIdx - 1] = new FreeSpan(prev.Offset, prev.Size + cur.Size);
+                spans.RemoveAt(insertIdx);
+            }
+        }
+    }
+
+    private void DestroySlab(MemorySlab slab)
+    {
+        if (_device != 0 && slab.Memory != 0)
+        {
+            if (slab.MappedPtr != null)
+            {
+                _dev.UnmapMemory(_device, slab.Memory);
+            }
+            _dev.FreeMemory(_device, slab.Memory, null);
+        }
+    }
+
+    private static ulong AlignUp(ulong value, ulong alignment)
+    {
+        if (alignment <= 1UL) return value;
+        ulong rem = value % alignment;
+        return rem == 0UL ? value : value + (alignment - rem);
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+            foreach (var list in _slabsByType.Values)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    DestroySlab(list[i]);
+                }
+                list.Clear();
+            }
+            _slabsByType.Clear();
+        }
+    }
+}
 
 internal readonly record struct VulkanContextOptions(
     bool? ForceSoftware = null,
@@ -25,7 +339,8 @@ internal readonly record struct VulkanDescriptorCounts(
     uint Samplers,
     uint CombinedImageSamplers,
     uint StorageBuffers,
-    uint StorageImages);
+    uint StorageImages,
+    uint DynamicUniformBuffers = 0u);
 
 internal readonly record struct VulkanContextCapabilities(
     int ApiMajor,
@@ -81,11 +396,11 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal const string ForceSoftwareEnvVar = "ASSETSTUDIO_VULKAN_SOFTWARE";
     private const int VK_ERROR_FRAGMENTED_POOL = -12;
 
-    internal const int CommandRingSlots = 2;
+    internal const int CommandRingSlots = 3;
 
     private readonly object _sync = new();
     private readonly List<ulong> _descriptorPools = new();
-    private readonly List<ulong>[] _transientDescriptorPoolsBySlot = [new List<ulong>(), new List<ulong>()];
+    private readonly List<ulong>[] _transientDescriptorPoolsBySlot;
     private readonly List<ulong> _updateAfterBindPools = new();
     private readonly int[] _activeTransientPoolIndexBySlot = new int[CommandRingSlots];
     private readonly int[] _usedTransientPoolCountBySlot = new int[CommandRingSlots];
@@ -102,13 +417,18 @@ internal sealed unsafe class VulkanContext : IDisposable
     private int _activeCommandSlot;
     private bool _submissionFailed;
     private readonly ulong _pipelineCache;
+    private readonly uint _vendorId;
+    private readonly uint _deviceId;
+    private readonly byte[] _pipelineCacheUuid;
     private readonly VkPhysicalDeviceMemoryProperties _memoryProperties;
+    private readonly VulkanMemoryAllocator _memoryAllocator;
     private readonly InstanceDispatch _inst;
     private readonly DeviceDispatch _dev;
     private int _scopeDepth;
     private bool _disposed;
     private long _submissionCount;
     private long _gpuWaitCount;
+    internal Action<int, ulong>? OnSlotCompleted;
 
     internal nint Instance => _instance;
     internal nint PhysicalDevice => _physicalDevice;
@@ -118,6 +438,8 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal uint TimestampValidBits { get; private init; }
     internal GpuFrameProfiler? ActiveProfiler { get; set; }
     internal ulong PipelineCache => _pipelineCache;
+    internal int ActiveCommandSlot => _activeCommandSlot;
+    internal VulkanMemoryAllocator MemoryAllocator => _memoryAllocator;
     internal InstanceDispatch InstanceApi => _inst;
     internal DeviceDispatch Api => _dev;
     internal VulkanContextCapabilities Capabilities { get; }
@@ -138,10 +460,18 @@ internal sealed unsafe class VulkanContext : IDisposable
         nint[] commandBuffers,
         ulong[] submitFences,
         ulong pipelineCache,
+        uint vendorId,
+        uint deviceId,
+        byte[] pipelineCacheUuid,
         VkPhysicalDeviceMemoryProperties memoryProperties,
         VulkanContextCapabilities capabilities,
         VulkanZeroCopyCapabilities zeroCopyCapabilities)
     {
+        _transientDescriptorPoolsBySlot = new List<ulong>[CommandRingSlots];
+        for (int i = 0; i < CommandRingSlots; i++)
+        {
+            _transientDescriptorPoolsBySlot[i] = new List<ulong>();
+        }
         _instance = instance;
         _inst = inst;
         _physicalDevice = physicalDevice;
@@ -153,7 +483,11 @@ internal sealed unsafe class VulkanContext : IDisposable
         _commandBuffers = commandBuffers;
         _submitFences = submitFences;
         _pipelineCache = pipelineCache;
+        _vendorId = vendorId;
+        _deviceId = deviceId;
+        _pipelineCacheUuid = pipelineCacheUuid;
         _memoryProperties = memoryProperties;
+        _memoryAllocator = new VulkanMemoryAllocator(device, dev);
         Capabilities = capabilities;
         ZeroCopyCapabilities = zeroCopyCapabilities;
     }
@@ -595,11 +929,46 @@ internal sealed unsafe class VulkanContext : IDisposable
                 submitFences[i] = f;
             }
 
-            var cacheInfo = new VkPipelineCacheCreateInfo
+            var pipelineCacheUuid = new byte[16];
+            for (int i = 0; i < 16; i++)
             {
-                SType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
-            };
-            CheckResult(dev.CreatePipelineCache(device, &cacheInfo, null, &pipelineCache), "vkCreatePipelineCache");
+                pipelineCacheUuid[i] = selectedProps.PipelineCacheUUID[i];
+            }
+
+            byte[]? initialCacheData = TryLoadValidatedPipelineCacheData(
+                GetDefaultPipelineCachePath(),
+                selectedProps.VendorID,
+                selectedProps.DeviceID,
+                pipelineCacheUuid);
+
+            if (initialCacheData != null && initialCacheData.Length > 0)
+            {
+                fixed (byte* pCacheData = initialCacheData)
+                {
+                    var cacheInfo = new VkPipelineCacheCreateInfo
+                    {
+                        SType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                        InitialDataSize = (nuint)initialCacheData.Length,
+                        PInitialData = pCacheData
+                    };
+                    if (dev.CreatePipelineCache(device, &cacheInfo, null, &pipelineCache) != VK_SUCCESS || pipelineCache == 0)
+                    {
+                        var emptyInfo = new VkPipelineCacheCreateInfo
+                        {
+                            SType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+                        };
+                        CheckResult(dev.CreatePipelineCache(device, &emptyInfo, null, &pipelineCache), "vkCreatePipelineCache(Fallback)");
+                    }
+                }
+            }
+            else
+            {
+                var cacheInfo = new VkPipelineCacheCreateInfo
+                {
+                    SType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+                };
+                CheckResult(dev.CreatePipelineCache(device, &cacheInfo, null, &pipelineCache), "vkCreatePipelineCache");
+            }
 
             VkPhysicalDeviceMemoryProperties memProps = default;
             inst.GetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
@@ -629,6 +998,9 @@ internal sealed unsafe class VulkanContext : IDisposable
                 commandBuffers,
                 submitFences,
                 pipelineCache,
+                selectedProps.VendorID,
+                selectedProps.DeviceID,
+                pipelineCacheUuid,
                 memProps,
                 caps,
                 zeroCopyCaps)
@@ -1067,6 +1439,79 @@ internal sealed unsafe class VulkanContext : IDisposable
         memory = mem;
     }
 
+    internal void CreateBufferSuballocated(
+        ulong size,
+        uint usage,
+        uint requiredMemoryProperties,
+        out ulong buffer,
+        out VulkanMemoryAllocation allocation,
+        uint preferredMemoryProperties = 0)
+    {
+        var createInfo = new VkBufferCreateInfo
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            Size = Math.Max(4UL, size),
+            Usage = usage,
+            SharingMode = VK_SHARING_MODE_EXCLUSIVE
+        };
+
+        ulong buf = 0;
+        CheckResult(_dev.CreateBuffer(_device, &createInfo, null, &buf), "vkCreateBuffer(Suballoc)");
+
+        VulkanMemoryAllocation alloc = default;
+        try
+        {
+            VkMemoryRequirements req = default;
+            _dev.GetBufferMemoryRequirements(_device, buf, &req);
+            uint memType = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties, preferredMemoryProperties);
+            bool hostVisible = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+            alloc = _memoryAllocator.Allocate(req.Size, req.Alignment, memType, hostVisible);
+            CheckResult(_dev.BindBufferMemory(_device, buf, alloc.Memory, alloc.Offset), "vkBindBufferMemory(Suballoc)");
+        }
+        catch
+        {
+            if (alloc.IsValid) _memoryAllocator.Free(alloc);
+            _dev.DestroyBuffer(_device, buf, null);
+            throw;
+        }
+
+        buffer = buf;
+        allocation = alloc;
+    }
+
+    internal void CreateImageSuballocated(
+        in VkImageCreateInfo createInfo,
+        uint requiredMemoryProperties,
+        out ulong image,
+        out VulkanMemoryAllocation allocation)
+    {
+        VkImageCreateInfo copy = createInfo;
+        ulong img = 0;
+        CheckResult(_dev.CreateImage(_device, &copy, null, &img), "vkCreateImage(Suballoc)");
+
+        VulkanMemoryAllocation alloc = default;
+        try
+        {
+            VkMemoryRequirements req = default;
+            _dev.GetImageMemoryRequirements(_device, img, &req);
+            uint memType = FindMemoryType(req.MemoryTypeBits, requiredMemoryProperties);
+            bool hostVisible = (requiredMemoryProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+            alloc = _memoryAllocator.Allocate(req.Size, req.Alignment, memType, hostVisible);
+            CheckResult(_dev.BindImageMemory(_device, img, alloc.Memory, alloc.Offset), "vkBindImageMemory(Suballoc)");
+        }
+        catch
+        {
+            if (alloc.IsValid) _memoryAllocator.Free(alloc);
+            _dev.DestroyImage(_device, img, null);
+            throw;
+        }
+
+        image = img;
+        allocation = alloc;
+    }
+
+    internal void FreeSuballocation(VulkanMemoryAllocation allocation) => _memoryAllocator.Free(allocation);
+
     internal void CreateImage(in VkImageCreateInfo createInfo, uint requiredMemoryProperties, out ulong image, out ulong memory)
     {
         VkImageCreateInfo copy = createInfo;
@@ -1280,20 +1725,21 @@ internal sealed unsafe class VulkanContext : IDisposable
 
     private ulong CreateDescriptorPoolWithFlags(uint flags, uint maxSets, VulkanDescriptorCounts required)
     {
-        VkDescriptorPoolSize* sizes = stackalloc VkDescriptorPoolSize[6];
+        VkDescriptorPoolSize* sizes = stackalloc VkDescriptorPoolSize[7];
         sizes[0] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, DescriptorCount = Math.Max(2048u, required.UniformBuffers) };
-        sizes[1] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorCount = Math.Max(2048u, required.SampledImages) };
-        sizes[2] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLER, DescriptorCount = Math.Max(2048u, required.Samplers) };
-        sizes[3] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DescriptorCount = Math.Max(2048u, required.CombinedImageSamplers) };
-        sizes[4] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorCount = Math.Max(1024u, required.StorageBuffers) };
-        sizes[5] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorCount = Math.Max(1024u, required.StorageImages) };
+        sizes[1] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, DescriptorCount = Math.Max(2048u, required.DynamicUniformBuffers) };
+        sizes[2] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, DescriptorCount = Math.Max(2048u, required.SampledImages) };
+        sizes[3] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_SAMPLER, DescriptorCount = Math.Max(2048u, required.Samplers) };
+        sizes[4] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, DescriptorCount = Math.Max(2048u, required.CombinedImageSamplers) };
+        sizes[5] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, DescriptorCount = Math.Max(1024u, required.StorageBuffers) };
+        sizes[6] = new VkDescriptorPoolSize { Type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, DescriptorCount = Math.Max(1024u, required.StorageImages) };
 
         var poolInfo = new VkDescriptorPoolCreateInfo
         {
             SType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             Flags = flags,
             MaxSets = maxSets,
-            PoolSizeCount = 6,
+            PoolSizeCount = 7,
             PPoolSizes = sizes
         };
 
@@ -1374,9 +1820,11 @@ internal sealed unsafe class VulkanContext : IDisposable
         }
         CheckResult(result, "vkWaitForFences");
         _gpuWaitCount++;
+        ulong completedSeq = _slotBatchSeq[slot];
         _slotInFlight[slot] = false;
         _slotBatchSeq[slot] = 0;
         ResetTransientDescriptorPoolsForSlot(slot);
+        OnSlotCompleted?.Invoke(slot, completedSeq);
     }
 
     internal int PrepareCommandSlot()
@@ -1443,10 +1891,23 @@ internal sealed unsafe class VulkanContext : IDisposable
             return false;
         }
         CheckResult(result, "vkWaitForFences(async readback)");
+        ulong completedSeq = _slotBatchSeq[slot];
         _slotInFlight[slot] = false;
         _slotBatchSeq[slot] = 0;
         ResetTransientDescriptorPoolsForSlot(slot);
+        OnSlotCompleted?.Invoke(slot, completedSeq);
         return true;
+    }
+
+    internal void PollCompletedSlots()
+    {
+        for (int i = 0; i < CommandRingSlots; i++)
+        {
+            if (_slotInFlight[i])
+            {
+                _ = TryCompleteSubmit(i, _slotBatchSeq[i]);
+            }
+        }
     }
 
     // Consume a binary semaphore without recording a new frame or waiting on the host.
@@ -1552,7 +2013,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         _dev.CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, null, 0, null, 1, &barrier);
     }
 
-    private static (uint Stage, uint Access) LayoutToStageAccess(uint layout, bool isSource) => layout switch
+    internal static (uint Stage, uint Access) LayoutToStageAccess(uint layout, bool isSource) => layout switch
     {
         VK_IMAGE_LAYOUT_UNDEFINED => (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u),
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL => (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
@@ -1570,12 +2031,119 @@ internal sealed unsafe class VulkanContext : IDisposable
             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_ACCESS_SHADER_READ_BIT),
         VK_IMAGE_LAYOUT_GENERAL => (
-            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
             isSource
                 ? VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
                 : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT),
         _ => (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)
     };
+
+    // -------------------------------------------------------------------------
+    // Persistent VkPipelineCache Helpers
+    // -------------------------------------------------------------------------
+
+    internal static string GetDefaultPipelineCachePath() =>
+        Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "AssetStudio",
+            "VulkanPipelineCache.bin");
+
+    internal static bool IsValidPipelineCacheHeader(
+        ReadOnlySpan<byte> data,
+        uint expectedVendorId,
+        uint expectedDeviceId,
+        ReadOnlySpan<byte> expectedUuid)
+    {
+        if (data.Length < 32 || expectedUuid.Length < 16)
+        {
+            return false;
+        }
+        uint headerLength = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(0, 4));
+        uint headerVersion = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(4, 4));
+        uint vendorId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(8, 4));
+        uint deviceId = BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(12, 4));
+        if (headerLength < 32 || headerLength > (uint)data.Length || headerVersion != 1u)
+        {
+            return false;
+        }
+        if (vendorId != expectedVendorId || deviceId != expectedDeviceId)
+        {
+            return false;
+        }
+        return data.Slice(16, 16).SequenceEqual(expectedUuid.Slice(0, 16));
+    }
+
+    internal static byte[]? TryLoadValidatedPipelineCacheData(
+        string cachePath,
+        uint expectedVendorId,
+        uint expectedDeviceId,
+        ReadOnlySpan<byte> expectedUuid)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(cachePath) || !File.Exists(cachePath))
+            {
+                return null;
+            }
+            byte[] bytes = File.ReadAllBytes(cachePath);
+            return IsValidPipelineCacheHeader(bytes, expectedVendorId, expectedDeviceId, expectedUuid)
+                ? bytes
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal bool TrySavePipelineCache(string? cachePathOverride = null)
+    {
+        if (_device == 0 || _pipelineCache == 0 || _dev.GetPipelineCacheData == null)
+        {
+            return false;
+        }
+        try
+        {
+            nuint dataSize = 0;
+            if (_dev.GetPipelineCacheData(_device, _pipelineCache, &dataSize, null) != VK_SUCCESS || dataSize < 32)
+            {
+                return false;
+            }
+            byte[] data = new byte[checked((int)dataSize)];
+            fixed (byte* pData = data)
+            {
+                nuint written = dataSize;
+                if (_dev.GetPipelineCacheData(_device, _pipelineCache, &written, pData) != VK_SUCCESS || written < 32)
+                {
+                    return false;
+                }
+                if ((int)written < data.Length)
+                {
+                    Array.Resize(ref data, (int)written);
+                }
+            }
+
+            if (!IsValidPipelineCacheHeader(data, _vendorId, _deviceId, _pipelineCacheUuid))
+            {
+                return false;
+            }
+
+            string targetPath = string.IsNullOrWhiteSpace(cachePathOverride) ? GetDefaultPipelineCachePath() : cachePathOverride;
+            string? dir = Path.GetDirectoryName(targetPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+            string tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+            File.WriteAllBytes(tempPath, data);
+            File.Move(tempPath, targetPath, overwrite: true);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     // -------------------------------------------------------------------------
     // Disposal
@@ -1594,6 +2162,8 @@ internal sealed unsafe class VulkanContext : IDisposable
             if (_device != 0)
             {
                 _ = _dev.DeviceWaitIdle(_device);
+                _ = TrySavePipelineCache();
+                _memoryAllocator.Dispose();
 
                 foreach (ulong pool in _descriptorPools)
                 {

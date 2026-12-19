@@ -49,6 +49,7 @@ internal sealed unsafe partial class VulkanPreviewDevice
 
         nint cmd = EnsureBatchRecording();
         EndActiveRenderPass();
+        MaterializePendingClear(src);
         _context.TransitionImageLayout(cmd, src.Image, src.Format.AspectMask, src.CurrentLayout,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, (uint)src.Desc.MipLevels, src.ArrayLayers);
         var region = new VkBufferImageCopy

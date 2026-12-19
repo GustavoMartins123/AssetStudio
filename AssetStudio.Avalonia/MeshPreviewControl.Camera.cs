@@ -187,7 +187,7 @@ namespace AssetStudio.Avalonia
                 EnsureSceneFlyTimerRunning();
             }
             NotifySceneCameraMoved(pointerDrag: pointerDrag);
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
         }
 
         public MeshPreviewViewPreset ViewPreset
@@ -693,7 +693,7 @@ namespace AssetStudio.Avalonia
                         NotifySceneCameraMoved();
                     }
                 }
-                RequestNextFrameRendering();
+                RequestOpenGlFrameIfNeeded();
                 e.Handled = true;
                 return;
             }
@@ -707,10 +707,50 @@ namespace AssetStudio.Avalonia
         private bool flyAltHeld;
         private bool walkJumpPending;
         private global::Avalonia.Threading.DispatcherTimer? sceneFlyTimer;
+        private bool sceneFlyLoopActive;
+        private bool sceneFlyRafScheduled;
+        private long sceneFlyLoopGeneration;
         private long sceneFlyLastTickTimestamp;
+
+        internal bool IsSceneNavigationLoopActive => sceneFlyLoopActive;
 
         private void EnsureSceneFlyTimerRunning()
         {
+            if (sceneFlyLoopActive)
+            {
+                return;
+            }
+
+            sceneFlyLoopActive = true;
+            sceneFlyLastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+            ScheduleNextSceneFlyFrame();
+        }
+
+        private void ScheduleNextSceneFlyFrame()
+        {
+            if (!sceneFlyLoopActive)
+            {
+                return;
+            }
+
+            var topLevel = global::Avalonia.Controls.TopLevel.GetTopLevel(this);
+            if (topLevel != null)
+            {
+                if (sceneFlyTimer != null && sceneFlyTimer.IsEnabled)
+                {
+                    sceneFlyTimer.Stop();
+                }
+
+                if (!sceneFlyRafScheduled)
+                {
+                    sceneFlyRafScheduled = true;
+                    long generation = sceneFlyLoopGeneration;
+                    topLevel.RequestAnimationFrame(_ => OnSceneFlyAnimationFrame(generation));
+                }
+                return;
+            }
+
+            // Detached/headless fallback when TopLevel is unavailable.
             if (sceneFlyTimer == null)
             {
                 sceneFlyTimer = new global::Avalonia.Threading.DispatcherTimer
@@ -722,13 +762,40 @@ namespace AssetStudio.Avalonia
 
             if (!sceneFlyTimer.IsEnabled)
             {
-                sceneFlyLastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 sceneFlyTimer.Start();
             }
         }
 
+        private void OnSceneFlyAnimationFrame(long generation)
+        {
+            sceneFlyRafScheduled = false;
+            if (!sceneFlyLoopActive || generation != sceneFlyLoopGeneration)
+            {
+                return;
+            }
+
+            StepSceneFlyFrame(invokedFromHost: false);
+            if (sceneFlyLoopActive && generation == sceneFlyLoopGeneration)
+            {
+                ScheduleNextSceneFlyFrame();
+            }
+        }
+
+        internal void StepActiveNavigationFrameFromHost()
+        {
+            if (!sceneFlyLoopActive)
+            {
+                return;
+            }
+
+            StepSceneFlyFrame(invokedFromHost: true);
+        }
+
         private void StopSceneFlyTimer()
         {
+            sceneFlyLoopActive = false;
+            sceneFlyRafScheduled = false;
+            sceneFlyLoopGeneration++;
             pressedFlyKeys.Clear();
             flyShiftHeld = false;
             flyAltHeld = false;
@@ -742,10 +809,38 @@ namespace AssetStudio.Avalonia
 
         private void OnSceneFlyTimerTick(object? sender, EventArgs e)
         {
+            if (!sceneFlyLoopActive)
+            {
+                sceneFlyTimer?.Stop();
+                return;
+            }
+
+            // Upgrade seamlessly to VSync-aligned RequestAnimationFrame once attached to a TopLevel.
+            if (global::Avalonia.Controls.TopLevel.GetTopLevel(this) != null)
+            {
+                sceneFlyTimer?.Stop();
+                StepSceneFlyFrame(invokedFromHost: false);
+                if (sceneFlyLoopActive)
+                {
+                    ScheduleNextSceneFlyFrame();
+                }
+                return;
+            }
+
+            StepSceneFlyFrame(invokedFromHost: false);
+        }
+
+        private void StepSceneFlyFrame(bool invokedFromHost)
+        {
             if (IsWalkModeActive)
             {
                 long nowWalk = System.Diagnostics.Stopwatch.GetTimestamp();
-                float walkDt = (float)Math.Clamp((nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency, 0.001, 0.05);
+                double rawWalkDt = (nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+                if (invokedFromHost && rawWalkDt < 0.002)
+                {
+                    return;
+                }
+                float walkDt = (float)Math.Clamp(rawWalkDt, 0.001, 0.05);
                 sceneFlyLastTickTimestamp = nowWalk;
 
                 float walkFwd = 0f, walkRight = 0f;
@@ -768,7 +863,12 @@ namespace AssetStudio.Avalonia
                     if (needsIdleAnimLoop && !scene3DSuspendedByHiddenTab)
                     {
                         // Keep Idle breathing, transition bridges, and Foot IK settle fluid without forcing double renders.
-                        UpdateWalkCharacterAnimationAndFootIk(walkDt);
+                        UpdateWalkCharacterAnimationAndFootIk(walkDt, notify: !invokedFromHost);
+                        if (invokedFromHost)
+                        {
+                            MarkSceneShaderDirty();
+                            RequestOpenGlFrameIfNeeded();
+                        }
                         return;
                     }
 
@@ -777,12 +877,15 @@ namespace AssetStudio.Avalonia
                     {
                         RefreshScene3DShaderCameraNow();
                         MarkSceneShaderDirty();
-                        SceneShaderLiveUpdateRequested?.Invoke();
+                        if (!invokedFromHost)
+                        {
+                            SceneShaderLiveUpdateRequested?.Invoke();
+                        }
                     }
                     return;
                 }
 
-                StepWalkControllerFromTimer(walkDt, walkFwd, walkRight, jumpPressed, jumpHeld, flyShiftHeld, flyAltHeld);
+                StepWalkControllerFromTimer(walkDt, walkFwd, walkRight, jumpPressed, jumpHeld, flyShiftHeld, flyAltHeld, deferLiveUpdateToHost: invokedFromHost);
                 return;
             }
 
@@ -793,7 +896,12 @@ namespace AssetStudio.Avalonia
             }
 
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            float dt = (float)Math.Clamp((now - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency, 0.004, 0.08);
+            double rawDt = (now - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
+            if (invokedFromHost && rawDt < 0.002)
+            {
+                return;
+            }
+            float dt = (float)Math.Clamp(rawDt, 0.004, 0.08);
             sceneFlyLastTickTimestamp = now;
 
             float fwd = 0f, right = 0f, up = 0f;
@@ -812,8 +920,8 @@ namespace AssetStudio.Avalonia
             float mult = flyShiftHeld ? 3.5f : (flyAltHeld ? 0.25f : 1.0f);
             NavigationCamera.Move(fwd, right, up, dt, mult);
             activeSceneViewModel?.UpdateCameraReadout(NavigationCamera.Position);
-            NotifySceneCameraMoved();
-            RequestNextFrameRendering();
+            NotifySceneCameraMoved(deferLiveUpdateToHost: invokedFromHost);
+            RequestOpenGlFrameIfNeeded();
         }
 
         protected override void OnKeyUp(KeyEventArgs e)
@@ -953,7 +1061,7 @@ namespace AssetStudio.Avalonia
                             NavigationCamera.Move(fwd, right, up, 0.025f, mult);
                             activeSceneViewModel?.UpdateCameraReadout(NavigationCamera.Position);
                             NotifySceneCameraMoved();
-                            RequestNextFrameRendering();
+                            RequestOpenGlFrameIfNeeded();
                         }
                         EnsureSceneFlyTimerRunning();
                         e.Handled = true;

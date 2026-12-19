@@ -5182,7 +5182,7 @@ void main()
             if (TryApplyPendingVisualMeshBubbleOnUiThread(vm) && vm != null && IsWalkModeActive)
             {
                 EnsureSceneFlyTimerRunning();
-                RequestNextFrameRendering();
+                RequestOpenGlFrameIfNeeded();
             }
         }
 
@@ -5613,7 +5613,8 @@ void main()
             bool jumpPressed,
             bool jumpHeld,
             bool sprintHeld,
-            bool slowHeld)
+            bool slowHeld,
+            bool deferLiveUpdateToHost = false)
         {
             var vm = activeSceneViewModel;
             if (!IsWalkModeActive || vm == null)
@@ -5630,8 +5631,8 @@ void main()
             sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
             vm.UpdateCameraReadout(eye);
             UpdateWalkStatusReadout(vm);
-            NotifySceneCameraMoved();
-            RequestNextFrameRendering();
+            NotifySceneCameraMoved(deferLiveUpdateToHost: deferLiveUpdateToHost);
+            RequestOpenGlFrameIfNeeded();
         }
 
         internal void ToggleWalkPerspectiveFromShortcut()

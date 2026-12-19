@@ -3938,7 +3938,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
             if (!HdrpCameraColorCbEquals(in cb, in _hdrpCameraColorLast))
             {
-                _device.UpdateBuffer<HdrpCameraColorCb>(_hdrpCameraColorBuffer, [cb]);
+                _device.UpdateBuffer(_hdrpCameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(in cb, 1));
                 _hdrpCameraColorLast = cb;
             }
 
@@ -3973,7 +3973,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (slot >= 0)
                     {
                         _device.ReleaseSharedTexture(targetSlot);
-                        _device.Flush();
                     }
                 }
             }
@@ -5479,7 +5478,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             var bindState = default(PassBindState);
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
             var castersSpan = CollectionsMarshal.AsSpan(_hdrpShadowCastersScratch);
             var indicesSpan = CollectionsMarshal.AsSpan(casterIndices);
@@ -5713,7 +5712,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             CancellationToken token)
         {
             var bindState = default(PassBindState);
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
             var castersSpan = CollectionsMarshal.AsSpan(_hdrpShadowCastersScratch);
             var indicesSpan = CollectionsMarshal.AsSpan(casterIndices);
@@ -6319,7 +6318,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
 
             for (int ci = 0; ci < idxSpan.Length; ci++)
@@ -6432,7 +6431,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
 
             for (int i = 0; i < count; i++)
             {
@@ -6497,7 +6496,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
 
             for (int i = 0; i < _visibleHdrpProjectorsScratch.Count; i++)
             {
@@ -6888,7 +6887,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
 
             for (int ci = 0; ci < idxSpan.Length; ci++)
@@ -7005,7 +7004,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
 
             GpuTextureHandle secondary = mrtCount >= 2 ? _urpDBuffer[1] : default;
             IReadOnlyList<GpuTextureHandle>? additional = mrtCount >= 3 ? _urpDBufferExtra : null;
@@ -7080,7 +7079,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
 
             if (_anyVisibleUrpScreenSpaceProjector)
             {

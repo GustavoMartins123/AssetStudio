@@ -52,10 +52,19 @@ public sealed class PreviewMemoryMetricsTests(ITestOutputHelper output)
         Assert.Equal(pixelBytes, live.TextureBytes - baseline.TextureBytes);
         Assert.Equal(pixelBytes, live.StagingBytes - baseline.StagingBytes);
         Assert.Equal(256 + pixelBytes * 2, live.DeviceResourceBytes - baseline.DeviceResourceBytes);
-        Assert.Equal(device is VulkanPreviewDevice ? 256 + pixelBytes : 0,
+        // Immutable static vertex buffers on Vulkan live in DEVICE_LOCAL VRAM (not persistently mapped);
+        // only host-visible mutable/constant buffers and the retained readback staging buffer stay mapped.
+        Assert.Equal(device is VulkanPreviewDevice ? pixelBytes : 0,
             live.PersistentlyMappedBytes - baseline.PersistentlyMappedBytes);
         Assert.Equal(live, PreviewMemoryMetrics.Capture(device));
 
+        var mutableCb = device.CreateBuffer(new byte[256], PreviewBufferKind.Constant, mutable: true);
+        var withMutable = PreviewMemoryMetrics.Capture(device);
+        Assert.Equal(512, withMutable.BufferBytes - baseline.BufferBytes);
+        Assert.Equal(device is VulkanPreviewDevice ? 256 + pixelBytes : 0,
+            withMutable.PersistentlyMappedBytes - baseline.PersistentlyMappedBytes);
+
+        device.DestroyBuffer(mutableCb);
         device.DestroyBuffer(vertices);
         device.DestroyTexture(color);
         var retained = PreviewMemoryMetrics.Capture(device);

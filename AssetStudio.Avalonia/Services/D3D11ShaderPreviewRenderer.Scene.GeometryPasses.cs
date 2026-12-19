@@ -100,13 +100,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _lastFrameMdiCountActive |= indirectCountActive;
         }
 
+        private const int VulkanMdiArenaRingMultiplier = 3;
+
         private void BeginVulkanMdiArenaFrame()
         {
             if (_vkMdiArenaFrameSeq != _renderCallSeq)
             {
                 _vkMdiArenaFrameSeq = _renderCallSeq;
-                _vkMdiDrawCursor = 0;
-                _vkMdiCmdCursor = 0;
+                // Keep _vkMdiDrawCursor and _vkMdiCmdCursor advancing monotonically across frames
+                // so in-flight Vulkan frames never collide at offset 0 (noOverwrite stays true until wrap).
             }
         }
 
@@ -351,10 +353,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return 0;
             }
 
-            bool needNewBuffer = !_vkMdiDrawDataBuffer.IsValid || count > _vkMdiDrawCapacity;
+            int desiredMinCap = checked(count * VulkanMdiArenaRingMultiplier);
+            bool needNewBuffer = !_vkMdiDrawDataBuffer.IsValid || desiredMinCap > _vkMdiDrawCapacity;
             if (needNewBuffer)
             {
-                int newCap = GrowCapacity(_vkMdiDrawCapacity, count, 1024);
+                int newCap = GrowCapacity(_vkMdiDrawCapacity, desiredMinCap, 1024 * VulkanMdiArenaRingMultiplier);
                 ReleaseBuffer(_vkMdiDrawDataBuffer);
                 _vkMdiDrawDataBuffer = _device.CreateBuffer(
                     new byte[checked(newCap * FallbackMdiDrawData.SizeInBytes)],
@@ -395,9 +398,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return 0;
             }
 
-            if (!_vkMdiIndirectBuffer.IsValid || cmdCount > _vkMdiCmdCapacity)
+            int desiredMinCap = checked(cmdCount * VulkanMdiArenaRingMultiplier);
+            if (!_vkMdiIndirectBuffer.IsValid || desiredMinCap > _vkMdiCmdCapacity)
             {
-                int newCap = GrowCapacity(_vkMdiCmdCapacity, cmdCount, 1024);
+                int newCap = GrowCapacity(_vkMdiCmdCapacity, desiredMinCap, 1024 * VulkanMdiArenaRingMultiplier);
                 if (_vkMdiIndirectBuffer.IsValid)
                 {
                     vkDevice.DestroyIndirectArgumentsBuffer(_vkMdiIndirectBuffer);
@@ -563,17 +567,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BindMeshGeometryZeroIndexOffset(in firstMesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
             var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(firstDrawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
-            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
-            {
-                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
-                _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
-            }
+            UpdateFallbackSpecCubeHdrIfChanged(scaledSpecCubeHdr, ref bindState);
 
             var matSampler = firstMat.MaterialSampler.IsValid ? firstMat.MaterialSampler : _fallbackLinearWrapSampler;
             if (!bindState.IsFallbackBound || pipelineChanged)
             {
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+                BindCurrentFallbackFrameCb(ref bindState);
                 var shadowTex = frameCtx.ShadowActive && _shadowMap.IsValid ? _shadowMap : _fallbackEmptyShadowMap;
                 var shadowCmp = frameCtx.ShadowActive && _shadowComparisonSampler.IsValid ? _shadowComparisonSampler : _fallbackShadowCmpSampler;
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackShadowMapSlot, shadowTex);
@@ -781,7 +780,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing && !unifiedTransparentPass;
 
             for (int i = 0; i < span.Length; i++)
@@ -1049,7 +1048,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing && !unifiedTransparentPass;
             var vkDevice = _device as VulkanPreviewDevice;
             bool useVulkanMdi = !unifiedTransparentPass && vkDevice != null && UsesVulkanMdi;
@@ -1739,7 +1738,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool skipUrpDepthNormals = false)
         {
             var bindState = default(PassBindState);
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
             var span = CollectionsMarshal.AsSpan(builtInOpaques);
 
@@ -2432,7 +2431,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 _device.ClearBindings();
-                _device.ClearDepth(_depthTexture, 0f, clearStencil: true);
+                _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
 
                 bool drawSkyBackdrop = (anyTransparentSamplesCamera || anyOpaqueSamplesCamera)
                     && sceneLighting?.Environment?.ActiveRenderPipeline != PlayerRenderPipelineSettings.HighDefinition;
@@ -2640,7 +2639,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     var bindState = default(PassBindState);
                     bindState.LastLightmapIndex = int.MinValue;
-                    bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+                    bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
 
                     for (int i = 0; i < list.Count; i++)
                     {
@@ -2703,7 +2702,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 void DrawTransparentDepthOnly(List<(Scene3DShaderDraw Item, SceneMaterial Material, CompiledPass Pass)> drawnOperations)
                 {
                     var bindState = default(PassBindState);
-                    bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+                    bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
 
                     for (int i = 0; i < drawnOperations.Count; i++)
                     {
@@ -3145,7 +3144,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
             var span = CollectionsMarshal.AsSpan(items);
 
@@ -3331,7 +3330,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var bindState = default(PassBindState);
             bindState.LastLightmapIndex = int.MinValue;
             bindState.LastFallbackMaterialKey = int.MinValue;
-            bool rebindPerDrawCbSlot = _device.BackendKind != ShaderPreviewBackendKind.Direct3D11;
+            bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
             var span = CollectionsMarshal.AsSpan(items);
             int totalCount = span.Length;
@@ -4064,7 +4063,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 _depthArrayCopy = _device.CreateTexture(new PreviewTextureDesc(_targetWidth, _targetHeight,
                     PreviewTextureFormat.Depth32Float, PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopyDestination,
-                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, IncludeStencil: _device.BackendKind == ShaderPreviewBackendKind.Direct3D11));
+                    Dimension: ShaderPreviewTextureDimension.Texture2DArray, IncludeStencil: _depthTargetHasStencil));
                 _targetTextures.Add(_depthArrayCopy);
             }
             _device.CopyColor(_depthTexture, _depthArrayCopy, resolveMultisample: false);

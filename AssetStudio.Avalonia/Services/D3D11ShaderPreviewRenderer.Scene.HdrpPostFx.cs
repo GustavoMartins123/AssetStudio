@@ -1238,9 +1238,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         // --- 5A. Planar Reflection Probe Pass + Composite ---
 
+        private bool _planarReflHasStencil;
+
         private void EnsurePlanarReflectionResources(int resolution, bool rough)
         {
             int size = Math.Clamp(resolution, 64, 1024);
+            bool needStencil = NeedsD3D11DepthStencil();
             if (!_planarReflColor.IsValid || _planarReflSize != size || (rough && !_planarHasMips))
             {
                 ReleaseTexture(_planarReflColor);
@@ -1252,7 +1255,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     GenerateMips: rough));
                 _planarHasMips = rough;
             }
-            if (!_planarReflDepth.IsValid || _planarReflSize != size)
+            if (!_planarReflDepth.IsValid || _planarReflSize != size || _planarReflHasStencil != needStencil)
             {
                 ReleaseTexture(_planarReflDepth);
                 _planarReflDepth = _device.CreateTexture(new PreviewTextureDesc(
@@ -1260,8 +1263,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     Height: size,
                     Format: PreviewTextureFormat.Depth32Float,
                     Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
-                    IncludeStencil: _device.BackendKind == ShaderPreviewBackendKind.Direct3D11));
+                    IncludeStencil: needStencil));
                 _planarReflSize = size;
+                _planarReflHasStencil = needStencil;
             }
         }
 
@@ -1358,7 +1362,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 frameCtx.Eye = eyeRefl;
 
                 _device.ClearBindings();
-                _device.ClearDepth(_planarReflDepth, 0f, clearStencil: true);
+                _device.ClearDepth(_planarReflDepth, 0f, clearStencil: _planarReflHasStencil);
                 _device.ClearColor(_planarReflColor, new Vec4(0f, 0f, 0f, 1f));
 
                 if (anyFallbackInPlanar)
@@ -2268,15 +2272,15 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 var parameters = urpEvaluatedColor?.ShaderParameters ?? default;
                 if (parameters != _cameraColorParameters)
                 {
-                    _device.UpdateBuffer<Vec4>(_cameraColorBuffer, [parameters]);
+                    _device.UpdateBuffer(_cameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(ref parameters, 1));
                     _cameraColorParameters = parameters;
                 }
                 RunAcesTonemapPass(hdrTarget, ldrScratch, width, height);
             }
 
             // Step 2: Run Lens Distortion + Chromatic Aberration + Film Grain directly into present target
-        bool externalPresent = HasExternalPresentTarget;
-        bool requestShared = !externalPresent && options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            bool externalPresent = HasExternalPresentTarget;
+            bool requestShared = !externalPresent && options.UseSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
             EnsureUnifiedPresentTargets(width, height, requestShared, frameId);
 
             sharedHandle = 0;
@@ -2288,11 +2292,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     RunAdvancedFinalPostFxPass(ldrScratch, targetSlot, width, height, frameCtx);
                     RenderWalkAvatarOverlayIfActive(targetSlot, width, height, frameCtx);
-                if (slot >= 0)
-                {
-                    sharedHandle = _presentSlotHandles[slot];
-                    presentSlotIndex = slot;
-                }
+                    if (slot >= 0)
+                    {
+                        sharedHandle = _presentSlotHandles[slot];
+                        presentSlotIndex = slot;
+                    }
 
                     if (options.RequireCpuReadback)
                     {
@@ -2301,13 +2305,12 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
                     return Array.Empty<byte>();
                 }
-            finally
+                finally
                 {
-                if (slot >= 0)
-                {
-                    _device.ReleaseSharedTexture(targetSlot);
-                    _device.Flush();
-                }
+                    if (slot >= 0)
+                    {
+                        _device.ReleaseSharedTexture(targetSlot);
+                    }
                 }
             }
 

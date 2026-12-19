@@ -388,7 +388,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             GpuBufferHandle handle,
             bool forceRebind = false)
         {
-            if (trackBindState && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11)
+            if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
             {
                 int id = handle.Id;
                 if (kind == ShaderPreviewProgramKind.Vertex && (uint)slot < 16u)

@@ -1484,7 +1484,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private readonly SceneFrameContext _frameContext = new();
         private Half[]? _hdrReadbackScratch;
         private int _targetWidth, _targetHeight;
-        private bool _linearTargets, _linearMaterials, _targetsUnified;
+        private bool _linearTargets, _linearMaterials, _targetsUnified, _depthTargetHasStencil;
+        private int _stencilMaterialCount;
+        internal bool LastDepthTargetHasStencil => _depthTargetHasStencil;
         private volatile bool _disposed;
         private long _frameId;
         private float _lastFrameTime;
@@ -1748,8 +1750,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         {
         }
 
-        public SceneRenderer(long? preferredAdapterLuid, bool enableSharedPresent = false)
-            : this(ShaderPreviewRendererFactory.Default.CreateDevice(preferredAdapterLuid), enableSharedPresent)
+        public SceneRenderer(long? preferredAdapterLuid, bool enableSharedPresent = false, bool singleThreaded = false)
+            : this(ShaderPreviewRendererFactory.Default.CreateDevice(preferredAdapterLuid, singleThreaded), enableSharedPresent)
         {
         }
 
@@ -2375,24 +2377,45 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 long grown = currentByteLen > 0 ? Math.Max((long)targetLen, (long)currentByteLen * 2L) : targetLen;
                 int capacityLen = checked((int)(((grown + safeStride - 1) / safeStride) * safeStride));
-                ReadOnlySpan<byte> initial = data;
-                if (capacityLen != data.Length)
+                byte[]? rented = null;
+                try
                 {
-                    var padded = new byte[capacityLen];
-                    data.CopyTo(padded);
-                    initial = padded;
+                    ReadOnlySpan<byte> initial = data;
+                    if (capacityLen != data.Length)
+                    {
+                        rented = ArrayPool<byte>.Shared.Rent(capacityLen);
+                        data.CopyTo(rented);
+                        rented.AsSpan(data.Length, capacityLen - data.Length).Clear();
+                        initial = rented.AsSpan(0, capacityLen);
+                    }
+                    var replacement = _device.CreateBuffer(initial, PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: safeStride);
+                    ReleaseBuffer(handle);
+                    handle = replacement;
+                    currentByteLen = capacityLen;
                 }
-                var replacement = _device.CreateBuffer(initial, PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: safeStride);
-                ReleaseBuffer(handle);
-                handle = replacement;
-                currentByteLen = capacityLen;
+                finally
+                {
+                    if (rented != null)
+                    {
+                        ArrayPool<byte>.Shared.Return(rented);
+                    }
+                }
                 return;
             }
             if (targetLen != data.Length)
             {
-                var padded = new byte[targetLen];
-                data.CopyTo(padded);
-                data = padded;
+                byte[] rented = ArrayPool<byte>.Shared.Rent(targetLen);
+                try
+                {
+                    data.CopyTo(rented);
+                    rented.AsSpan(data.Length, targetLen - data.Length).Clear();
+                    _device.UpdateBuffer(handle, rented.AsSpan(0, targetLen));
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+                return;
             }
             _device.UpdateBuffer(handle, data);
         }
@@ -2678,8 +2701,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
 
                 // 2. Clear Depth (& Color, or draw skybox early only if an opaque material samples _CameraOpaqueTexture)
-                _device.ClearBindings();
-                _device.ClearDepth(_depthTexture, 0f, clearStencil: true);
+                _device.ClearDepth(_depthTexture, 0f, clearStencil: _depthTargetHasStencil);
 
                 bool drawSkyboxEarly = anyOpaqueSamplesCamera;
                 if (drawSkyboxEarly)

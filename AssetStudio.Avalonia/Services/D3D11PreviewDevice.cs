@@ -1,7 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -28,8 +31,9 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     private const int DxgiErrorNotFound = unchecked((int)0x887A0002);
     private const long MemoryPressureSyncThresholdBytes = 64L * 1024L;
 
+    private const uint CreateDeviceSingleThreaded = 0x1u, CreateDeviceBgraSupport = 0x20u;
     private const uint TopologyPointList = 1, TopologyTriangleList = 4, TopologyTrianglePatchList = 35;
-    private const int StageCount = 6, ConstantBufferSlots = 14, ShaderResourceSlots = 32, SamplerSlots = 16, MaxShadowVertexStreams = 8;
+    private const int StageCount = 6, ConstantBufferSlots = 14, ShaderResourceSlots = 32, SamplerSlots = 16, MaxShadowVertexStreams = 8, CsUavSlots = 64;
 
     private static readonly Guid IidDxgiFactory1 = new("770aae78-f26f-4dba-a829-253c83d1b387");
     private static readonly Guid IidDxgiDevice = new("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
@@ -53,6 +57,14 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     private readonly DenseSlotTable<GraphicsPipelineResource> _graphicsPipelines = new(64);
     private readonly DenseSlotTable<nint> _computePipelines = new(16);
     private readonly Dictionary<(int Width, int Height, int Format), nint> _stagingTextures = new();
+    private readonly Dictionary<ShaderCacheKey, CachedComEntry> _shaderCache = new();
+    private readonly Dictionary<nint, ShaderCacheKey> _shaderKeyByPtr = new();
+    private readonly Dictionary<InputLayoutCacheKey, CachedComEntry> _inputLayoutCache = new();
+    private readonly Dictionary<nint, InputLayoutCacheKey> _inputLayoutKeyByPtr = new();
+    private nint _indirectUploadBuffer;
+    private int _indirectUploadCapacity;
+    private int _indirectUploadOffset;
+    private int _liveIndirectBufferCount;
     private long _trackedGpuBytes;
     private long _textureBytes;
     private long _stagingBytes;
@@ -61,9 +73,14 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
 
     // Shadowed OM / RS / IA / Shader / Resource binding state
     private readonly nint[] _boundRtvs = new nint[8];
+    private readonly nint[] _boundRtvResources = new nint[8];
+    private readonly int[] _boundRtvMips = new int[8];
     private int _boundRtvCount;
     private nint _boundDepth;
-    private bool _hasBoundTargets, _hasBoundViewport;
+    private nint _boundDepthResource;
+    private int _boundDepthMip = -1;
+    private bool _hasBoundTargets, _hasBoundOmAppendUav, _hasBoundViewport;
+    private nint _boundOmAppendResource;
     private int _boundVpX, _boundVpY, _boundVpW, _boundVpH;
     private int _boundGraphicsPipelineId;
     private nint _boundBlend, _boundDepthState, _boundRasterizer, _boundInputLayout;
@@ -78,21 +95,31 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     private uint _boundIbOffset;
     private uint _boundIbFormat;
     private readonly BoundCbSlot[] _boundCbs = new BoundCbSlot[StageCount * ConstantBufferSlots];
-    private readonly nint[] _boundSrvs = new nint[StageCount * ShaderResourceSlots];
+    private readonly BoundSrvSlot[] _boundSrvs = new BoundSrvSlot[StageCount * ShaderResourceSlots];
+    private readonly uint[] _boundSrvStageMask = new uint[StageCount];
+    private readonly nint[] _boundCsUavs = new nint[CsUavSlots];
+    private readonly nint[] _boundCsUavResources = new nint[CsUavSlots];
+    private readonly int[] _boundCsUavMips = new int[CsUavSlots];
+    private ulong _boundCsUavMask;
     private readonly nint[] _boundSamplers = new nint[StageCount * SamplerSlots];
     private D3D11ShadowStats _shadowStats;
 
-    public D3D11PreviewDevice() : this(preferredAdapterLuid: null)
+    public D3D11PreviewDevice() : this(preferredAdapterLuid: null, singleThreaded: false)
     {
     }
 
-    public D3D11PreviewDevice(long? preferredAdapterLuid)
+    public D3D11PreviewDevice(long? preferredAdapterLuid) : this(preferredAdapterLuid, singleThreaded: false)
+    {
+    }
+
+    public D3D11PreviewDevice(long? preferredAdapterLuid, bool singleThreaded)
     {
         if (!OperatingSystem.IsWindows())
         {
             throw new PlatformNotSupportedException("Direct3D 11 shader preview requires Windows.");
         }
 
+        uint createFlags = CreateDeviceBgraSupport | (singleThreaded ? CreateDeviceSingleThreaded : 0u);
         nint device = 0;
         nint context = 0;
         if (preferredAdapterLuid.HasValue && TryFindAdapterByLuid(preferredAdapterLuid.Value, out nint matchedAdapter))
@@ -100,7 +127,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             try
             {
                 int adapterResult = D3D11CreateDevice(matchedAdapter, 0 /* D3D_DRIVER_TYPE_UNKNOWN */, 0,
-                    0x20 /* BGRA support */, null, 0, 7 /* SDK version */, &device, null, &context);
+                    createFlags, null, 0, 7 /* SDK version */, &device, null, &context);
                 if (adapterResult < 0 || device == 0 || context == 0)
                 {
                     Release(context);
@@ -117,7 +144,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
 
         if (device == 0 || context == 0)
         {
-            int result = D3D11CreateDevice(0, 1 /* Hardware */, 0, 0x20 /* BGRA support */,
+            int result = D3D11CreateDevice(0, 1 /* Hardware */, 0, createFlags,
                 null, 0, 7 /* SDK version */, &device, null, &context);
             if (result < 0 || device == 0 || context == 0)
             {
@@ -127,6 +154,10 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
                 throw new InvalidOperationException("Direct3D 11 did not return a hardware device and context.");
             }
         }
+
+        IsSingleThreaded = singleThreaded;
+        Array.Fill(_boundRtvMips, -1);
+        Array.Fill(_boundCsUavMips, -1);
 
         _device = device;
         _context = context;
@@ -168,6 +199,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     public ShaderPreviewBackendKind BackendKind => ShaderPreviewBackendKind.Direct3D11;
     public PreviewDeviceCapabilities Capabilities { get; }
     internal long AdapterLuid { get; }
+    internal bool IsSingleThreaded { get; }
     internal long TrackedGpuMemoryBytes => _trackedGpuBytes;
 
     internal PreviewMemoryMetrics CaptureMemoryMetrics()
@@ -438,7 +470,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, resource.Buffer, 0);
             throw new InvalidOperationException("Direct3D 11 returned a null pointer while mapping a dynamic buffer.");
         }
-        if (mapType == 4u)
+        if (mapType == 4u && resource.Kind == PreviewBufferKind.Constant)
         {
             for (int i = 0; i < _boundCbs.Length; i++)
             {
@@ -490,7 +522,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
                 }
                 if (resource.Kind == PreviewBufferKind.Constant && data.Length < resource.ByteWidth)
                 {
-                    new Span<byte>((byte*)mapped.Data + data.Length, resource.ByteWidth - data.Length).Clear();
+                    Unsafe.InitBlockUnaligned((byte*)mapped.Data + data.Length, 0, (uint)(resource.ByteWidth - data.Length));
                 }
             }
             finally
@@ -499,9 +531,34 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             }
             return;
         }
+        if (data.IsEmpty)
+        {
+            return;
+        }
+        if (data.Length > resource.ByteWidth)
+        {
+            throw new ArgumentException($"Update data ({data.Length} bytes) exceeds the buffer size ({resource.ByteWidth} bytes).", nameof(data));
+        }
         fixed (byte* bytes = data)
         {
-            UpdateResource(resource.Buffer, bytes, 0);
+            if (data.Length == resource.ByteWidth || resource.Kind == PreviewBufferKind.Constant)
+            {
+                UpdateResource(resource.Buffer, bytes, 0);
+            }
+            else
+            {
+                var box = new D3D11Box
+                {
+                    Left = 0u,
+                    Top = 0u,
+                    Front = 0u,
+                    Right = checked((uint)data.Length),
+                    Bottom = 1u,
+                    Back = 1u
+                };
+                ((delegate* unmanaged[Stdcall]<nint, nint, uint, D3D11Box*, void*, uint, uint, void>)Slot(_context, 48))(
+                    _context, resource.Buffer, 0u, &box, bytes, 0u, 0u);
+            }
         }
     }
 
@@ -524,13 +581,11 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         {
             if (resource.ShaderView != 0)
             {
-                for (int i = 0; i < _boundSrvs.Length; i++)
-                {
-                    if (_boundSrvs[i] == resource.ShaderView)
-                    {
-                        _boundSrvs[i] = 0;
-                    }
-                }
+                ClearBoundSrvByView(resource.ShaderView);
+            }
+            if (resource.UnorderedView != 0)
+            {
+                ClearBoundCsUavByView(resource.UnorderedView);
             }
             ReleaseTracked(resource.UnorderedView);
             ReleaseTracked(resource.ShaderView);
@@ -577,43 +632,110 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         var uavDesc = new BufferUavDesc { Format = DxgiR32Uint, Dimension = 1, First = 0, Count = uintCount, Flags = 0 };
         nint uav = CreateView(8, buffer, "create an indirect arguments unordered access view", &uavDesc);
         int id = _indirectBuffers.Add(new IndirectBufferResource(buffer, srv, uav, checked((int)byteWidth)));
+        _liveIndirectBufferCount++;
         TrackGpuMemory(byteWidth);
         return new GpuIndirectBufferHandle(id);
     }
 
-    public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data)
+    public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data) =>
+        UpdateIndirectArgumentsBufferCore(argsBuffer, dstByteOffset: 0, data);
+
+    internal void UpdateIndirectArgumentsBufferRange(GpuIndirectBufferHandle argsBuffer, int commandOffset, ReadOnlySpan<uint> data)
     {
-        ActiveProfiler?.RecordUpload(checked(data.Length * sizeof(uint)));
+        if (commandOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(commandOffset), "Indirect command offset must be non-negative.");
+        }
+        UpdateIndirectArgumentsBufferCore(argsBuffer, checked(commandOffset * 5 * sizeof(uint)), data);
+    }
+
+    private void UpdateIndirectArgumentsBufferCore(GpuIndirectBufferHandle argsBuffer, int dstByteOffset, ReadOnlySpan<uint> data)
+    {
+        int byteCount = checked(data.Length * sizeof(uint));
+        ActiveProfiler?.RecordUpload(byteCount);
         if (data.IsEmpty)
         {
             return;
         }
         var resource = GetIndirectBuffer(argsBuffer);
-        int byteCount = checked(data.Length * sizeof(uint));
-        if (byteCount > resource.ByteWidth)
+        if (dstByteOffset < 0 || dstByteOffset + byteCount > resource.ByteWidth)
         {
-            throw new ArgumentException($"Indirect argument update ({byteCount} bytes) exceeds buffer size ({resource.ByteWidth} bytes).", nameof(data));
+            throw new ArgumentException($"Indirect argument update ([{dstByteOffset}, {dstByteOffset + byteCount})) exceeds buffer size ({resource.ByteWidth} bytes).", nameof(data));
         }
-        fixed (uint* ptr = data)
+
+        EnsureIndirectUploadBuffer(byteCount);
+        int alignedOffset = (_indirectUploadOffset + 15) & ~15;
+        bool noOverwrite = alignedOffset > 0 && alignedOffset + byteCount <= _indirectUploadCapacity;
+        int srcOffset = noOverwrite ? alignedOffset : 0;
+        uint mapType = noOverwrite ? 5u /* D3D11_MAP_WRITE_NO_OVERWRITE */ : 4u /* D3D11_MAP_WRITE_DISCARD */;
+
+        MappedResource mapped = default;
+        int hr = ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, MappedResource*, int>)Slot(_context, 14))(
+            _context, _indirectUploadBuffer, 0, mapType, 0, &mapped);
+        Check(hr, "map the indirect arguments upload buffer");
+        try
         {
-            if (byteCount == resource.ByteWidth)
+            if (mapped.Data == null)
             {
-                UpdateResource(resource.Buffer, ptr, 0);
+                throw new InvalidOperationException("Direct3D 11 returned a null pointer while mapping the indirect arguments upload buffer.");
             }
-            else
+            fixed (uint* srcPtr = data)
             {
-                var box = new D3D11Box
-                {
-                    Left = 0u,
-                    Top = 0u,
-                    Front = 0u,
-                    Right = checked((uint)byteCount),
-                    Bottom = 1u,
-                    Back = 1u
-                };
-                ((delegate* unmanaged[Stdcall]<nint, nint, uint, D3D11Box*, void*, uint, uint, void>)Slot(_context, 48))(
-                    _context, resource.Buffer, 0u, &box, ptr, 0u, 0u);
+                Buffer.MemoryCopy(srcPtr, (byte*)mapped.Data + srcOffset, byteCount, byteCount);
             }
+        }
+        finally
+        {
+            ((delegate* unmanaged[Stdcall]<nint, nint, uint, void>)Slot(_context, 15))(_context, _indirectUploadBuffer, 0);
+        }
+
+        var srcBox = new D3D11Box
+        {
+            Left = checked((uint)srcOffset),
+            Top = 0u,
+            Front = 0u,
+            Right = checked((uint)(srcOffset + byteCount)),
+            Bottom = 1u,
+            Back = 1u
+        };
+        ((delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46))(
+            _context, resource.Buffer, 0u, checked((uint)dstByteOffset), 0u, 0u, _indirectUploadBuffer, 0u, &srcBox);
+        _indirectUploadOffset = srcOffset + byteCount;
+        _shadowStats.IndirectStagingCopies++;
+    }
+
+    private void EnsureIndirectUploadBuffer(int minByteCount)
+    {
+        if (_indirectUploadBuffer != 0 && minByteCount <= _indirectUploadCapacity)
+        {
+            return;
+        }
+        long desired = Math.Max(64L * 1024L, Math.Max((long)minByteCount * 4L, (long)_indirectUploadCapacity * 2L));
+        int newCapacity = checked((int)((desired + 4095L) & ~4095L));
+        ReleaseIndirectUploadBuffer();
+        _indirectUploadBuffer = CreateRawBuffer(new BufferDesc
+        {
+            ByteWidth = checked((uint)newCapacity),
+            Usage = 2u, // D3D11_USAGE_DYNAMIC (supports MAP_WRITE_NO_OVERWRITE + CopySubresourceRegion source)
+            BindFlags = BindVertexBuffer,
+            CpuAccess = 0x10000u, // D3D11_CPU_ACCESS_WRITE
+            MiscFlags = 0u,
+            StructureStride = 0u
+        });
+        _indirectUploadCapacity = newCapacity;
+        _indirectUploadOffset = 0;
+        TrackGpuMemory(newCapacity);
+    }
+
+    private void ReleaseIndirectUploadBuffer()
+    {
+        if (_indirectUploadBuffer != 0)
+        {
+            ReleaseTracked(_indirectUploadBuffer);
+            UntrackGpuMemory(_indirectUploadCapacity);
+            _indirectUploadBuffer = 0;
+            _indirectUploadCapacity = 0;
+            _indirectUploadOffset = 0;
         }
     }
 
@@ -623,18 +745,21 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         {
             if (resource.ShaderView != 0)
             {
-                for (int i = 0; i < _boundSrvs.Length; i++)
-                {
-                    if (_boundSrvs[i] == resource.ShaderView)
-                    {
-                        _boundSrvs[i] = 0;
-                    }
-                }
+                ClearBoundSrvByView(resource.ShaderView);
+            }
+            if (resource.UnorderedView != 0)
+            {
+                ClearBoundCsUavByView(resource.UnorderedView);
             }
             ReleaseTracked(resource.UnorderedView);
             ReleaseTracked(resource.ShaderView);
             ReleaseTracked(resource.Buffer);
             UntrackGpuMemory(resource.ByteWidth);
+            if (--_liveIndirectBufferCount <= 0)
+            {
+                _liveIndirectBufferCount = 0;
+                ReleaseIndirectUploadBuffer();
+            }
         }
     }
 
@@ -872,12 +997,12 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
     public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc)
     {
         var attributes = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
-        nint layout = CreateInputLayout(desc.Vertex.Bytecode, attributes);
-        nint vertex = CreateShader(desc.Vertex.Bytecode, ShaderPreviewProgramKind.Vertex);
-        nint pixel = desc.Fragment != null ? CreateShader(desc.Fragment.Bytecode, ShaderPreviewProgramKind.Pixel) : 0;
-        nint geometry = desc.Geometry != null ? CreateShader(desc.Geometry.Bytecode, ShaderPreviewProgramKind.Geometry) : 0;
-        nint hull = desc.Hull != null ? CreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
-        nint domain = desc.Domain != null ? CreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
+        nint layout = GetOrCreateInputLayout(desc.Vertex.Bytecode, attributes);
+        nint vertex = GetOrCreateShader(desc.Vertex.Bytecode, ShaderPreviewProgramKind.Vertex);
+        nint pixel = desc.Fragment != null ? GetOrCreateShader(desc.Fragment.Bytecode, ShaderPreviewProgramKind.Pixel) : 0;
+        nint geometry = desc.Geometry != null ? GetOrCreateShader(desc.Geometry.Bytecode, ShaderPreviewProgramKind.Geometry) : 0;
+        nint hull = desc.Hull != null ? GetOrCreateShader(desc.Hull.Bytecode, ShaderPreviewProgramKind.Hull) : 0;
+        nint domain = desc.Domain != null ? GetOrCreateShader(desc.Domain.Bytecode, ShaderPreviewProgramKind.Domain) : 0;
         nint blend = desc.DepthOnly ? 0 : CreateBlend(desc.State, desc.ColorTargetBlends);
         nint depth = CreateDepth(desc.State);
         nint rasterizer = CreateRasterizerState(new RasterizerDesc
@@ -897,23 +1022,95 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
 
     public GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc)
     {
-        nint shader = CreateShader(desc.Kernel.Stage.Bytecode, ShaderPreviewProgramKind.Compute);
+        nint shader = GetOrCreateShader(desc.Kernel.Stage.Bytecode, ShaderPreviewProgramKind.Compute);
         int id = _computePipelines.Add(shader);
         return new GpuComputePipelineHandle(id);
     }
 
+    public void DestroyComputePipeline(GpuComputePipelineHandle handle)
+    {
+        if (handle.IsValid && _computePipelines.Remove(handle.Id, out nint shader))
+        {
+            if (shader != 0 && _boundCompute == shader && IsLastCachedShaderReference(shader))
+            {
+                _boundCompute = 0;
+            }
+            ReleaseCachedShader(shader);
+        }
+    }
+
     public void ClearBindings()
+    {
+        // Targeted hazard unbinding instead of ID3D11DeviceContext::ClearState():
+        // unbind active OM render targets/depth/append-UAV and active CS UAVs ONLY,
+        // preserving bound shaders, input layout, blend/depth/rasterizer states, samplers,
+        // CBs, VBs/IB, and unrelated SRVs in both the runtime and our shadow cache.
+        if (_hasBoundOmAppendUav)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
+                _context, 0, null, 0, 0, 0, null, null);
+            _shadowStats.OmSetRenderTargetsCalls++;
+            ClearBoundOmTargetShadow();
+        }
+        else if (!_hasBoundTargets || _boundRtvCount > 0 || _boundDepth != 0)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
+                _context, 0, null, 0);
+            _shadowStats.OmSetRenderTargetsCalls++;
+            ClearBoundOmTargetShadow();
+        }
+
+        if (_boundCsUavMask != 0)
+        {
+            int minSlot = BitOperations.TrailingZeroCount(_boundCsUavMask);
+            int maxSlot = 63 - BitOperations.LeadingZeroCount(_boundCsUavMask);
+            int count = maxSlot - minSlot + 1;
+            nint* nulls = stackalloc nint[count];
+            new Span<nint>(nulls, count).Clear();
+            ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
+                _context, (uint)minSlot, (uint)count, nulls, null);
+            for (int i = minSlot; i <= maxSlot; i++)
+            {
+                _boundCsUavs[i] = 0;
+                _boundCsUavResources[i] = 0;
+                _boundCsUavMips[i] = -1;
+            }
+            _boundCsUavMask = 0;
+        }
+    }
+
+    internal void ResetDeviceBindingsFull()
     {
         ((delegate* unmanaged[Stdcall]<nint, void>)Slot(_context, 110))(_context);
         ResetShadowState();
     }
 
+    private void ClearBoundOmTargetShadow()
+    {
+        _hasBoundTargets = true;
+        _hasBoundOmAppendUav = false;
+        _boundOmAppendResource = 0;
+        _boundRtvCount = 0;
+        Array.Clear(_boundRtvs);
+        Array.Clear(_boundRtvResources);
+        Array.Fill(_boundRtvMips, -1);
+        _boundDepth = 0;
+        _boundDepthResource = 0;
+        _boundDepthMip = -1;
+    }
+
     private void ResetShadowState()
     {
         _hasBoundTargets = false;
+        _hasBoundOmAppendUav = false;
+        _boundOmAppendResource = 0;
         _boundRtvCount = 0;
         Array.Clear(_boundRtvs);
+        Array.Clear(_boundRtvResources);
+        Array.Fill(_boundRtvMips, -1);
         _boundDepth = 0;
+        _boundDepthResource = 0;
+        _boundDepthMip = -1;
         _hasBoundViewport = false;
         _boundGraphicsPipelineId = 0;
         _boundBlend = 0;
@@ -938,10 +1135,156 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         _boundIbFormat = 0;
         Array.Clear(_boundCbs);
         Array.Clear(_boundSrvs);
+        Array.Clear(_boundSrvStageMask);
+        Array.Clear(_boundCsUavs);
+        Array.Clear(_boundCsUavResources);
+        Array.Fill(_boundCsUavMips, -1);
+        _boundCsUavMask = 0;
         Array.Clear(_boundSamplers);
     }
 
-    private void InvalidateAllSrvs() => Array.Clear(_boundSrvs);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SubresourcesConflict(int mipA, int mipB) =>
+        mipA < 0 || mipB < 0 || mipA == mipB;
+
+    private void ClearConflictingSrvs(nint resource, int targetMip, bool alsoUnbindRuntime)
+    {
+        if (resource == 0)
+        {
+            return;
+        }
+        for (int stage = 0; stage < StageCount; stage++)
+        {
+            uint mask = _boundSrvStageMask[stage];
+            if (mask == 0)
+            {
+                continue;
+            }
+            int stageBase = stage * ShaderResourceSlots;
+            while (mask != 0)
+            {
+                int slot = BitOperations.TrailingZeroCount(mask);
+                mask &= mask - 1;
+                int idx = stageBase + slot;
+                ref var bound = ref _boundSrvs[idx];
+                if (bound.Resource == resource && SubresourcesConflict(bound.MipLevel, targetMip))
+                {
+                    bound = default;
+                    _boundSrvStageMask[stage] &= ~(1u << slot);
+                    if (alsoUnbindRuntime)
+                    {
+                        Bind(0, slot, GetShaderResourceMethodSlot((ShaderPreviewProgramKind)stage));
+                    }
+                }
+            }
+        }
+    }
+
+    private void UnbindConflictingWriteOutputsForSrv(nint resource, int srvMip)
+    {
+        if (resource == 0)
+        {
+            return;
+        }
+        if (_boundCsUavMask != 0)
+        {
+            ulong uavMask = _boundCsUavMask;
+            while (uavMask != 0)
+            {
+                int slot = BitOperations.TrailingZeroCount(uavMask);
+                uavMask &= uavMask - 1;
+                if (_boundCsUavResources[slot] == resource && SubresourcesConflict(_boundCsUavMips[slot], srvMip))
+                {
+                    nint nullUav = 0;
+                    ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
+                        _context, (uint)slot, 1, &nullUav, null);
+                    _boundCsUavs[slot] = 0;
+                    _boundCsUavResources[slot] = 0;
+                    _boundCsUavMips[slot] = -1;
+                    _boundCsUavMask &= ~(1UL << slot);
+                }
+            }
+        }
+        if (_hasBoundOmAppendUav && _boundOmAppendResource == resource)
+        {
+            ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
+                _context, 0, null, 0, 0, 0, null, null);
+            _shadowStats.OmSetRenderTargetsCalls++;
+            ClearBoundOmTargetShadow();
+            return;
+        }
+        if (_hasBoundTargets)
+        {
+            bool conflict = _boundDepthResource == resource && SubresourcesConflict(_boundDepthMip, srvMip);
+            if (!conflict)
+            {
+                for (int i = 0; i < _boundRtvCount; i++)
+                {
+                    if (_boundRtvResources[i] == resource && SubresourcesConflict(_boundRtvMips[i], srvMip))
+                    {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+            if (conflict)
+            {
+                ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, void>)Slot(_context, 33))(
+                    _context, 0, null, 0);
+                _shadowStats.OmSetRenderTargetsCalls++;
+                ClearBoundOmTargetShadow();
+            }
+        }
+    }
+
+    private void ClearBoundSrvByView(nint view)
+    {
+        if (view == 0)
+        {
+            return;
+        }
+        for (int stage = 0; stage < StageCount; stage++)
+        {
+            uint mask = _boundSrvStageMask[stage];
+            if (mask == 0)
+            {
+                continue;
+            }
+            int stageBase = stage * ShaderResourceSlots;
+            while (mask != 0)
+            {
+                int slot = BitOperations.TrailingZeroCount(mask);
+                mask &= mask - 1;
+                int idx = stageBase + slot;
+                if (_boundSrvs[idx].View == view)
+                {
+                    _boundSrvs[idx] = default;
+                    _boundSrvStageMask[stage] &= ~(1u << slot);
+                }
+            }
+        }
+    }
+
+    private void ClearBoundCsUavByView(nint view)
+    {
+        if (view == 0 || _boundCsUavMask == 0)
+        {
+            return;
+        }
+        ulong mask = _boundCsUavMask;
+        while (mask != 0)
+        {
+            int slot = BitOperations.TrailingZeroCount(mask);
+            mask &= mask - 1;
+            if (_boundCsUavs[slot] == view)
+            {
+                _boundCsUavs[slot] = 0;
+                _boundCsUavResources[slot] = 0;
+                _boundCsUavMips[slot] = -1;
+                _boundCsUavMask &= ~(1UL << slot);
+            }
+        }
+    }
 
     public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
         float background = 0.18f, float depthValue = 1f)
@@ -1032,32 +1375,58 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         Span<GpuTextureHandle> colorTargets = stackalloc GpuTextureHandle[8];
         int colorCount = pass.CopyColorTargets(colorTargets);
         nint* outputs = stackalloc nint[8];
+        nint* outputResources = stackalloc nint[8];
+        int* outputMips = stackalloc int[8];
         for (int i = 0; i < colorCount; i++)
         {
             var tex = GetTexture(colorTargets[i]);
-            outputs[i] = i == 0 && (pass.RenderTargetArraySlice >= 0 || pass.RenderTargetMipSlice > 0)
+            bool useSubView = i == 0 && (pass.RenderTargetArraySlice >= 0 || pass.RenderTargetMipSlice > 0);
+            outputs[i] = useSubView
                 ? GetRenderTargetView(tex, pass.RenderTargetArraySlice, pass.RenderTargetMipSlice)
                 : tex.RenderView;
+            outputResources[i] = tex.Image;
+            outputMips[i] = useSubView ? pass.RenderTargetMipSlice : (tex.Desc.MipLevels <= 1 ? 0 : -1);
         }
         nint surface = colorCount > 0 ? outputs[0] : 0;
-        nint depth = pass.DepthTarget.IsValid ? GetTexture(pass.DepthTarget).DepthView : 0;
+        TextureResource? depthTex = pass.DepthTarget.IsValid ? GetTexture(pass.DepthTarget) : null;
+        nint depth = depthTex != null ? depthTex.DepthView : 0;
+        nint depthResource = depthTex != null ? depthTex.Image : 0;
+        int depthMip = depthTex != null && depthTex.Desc.MipLevels <= 1 ? 0 : -1;
 
         if (pass.AppendTarget.IsValid)
         {
-            nint appendView = GetAppendBuffer(pass.AppendTarget).AppendView;
+            var append = GetAppendBuffer(pass.AppendTarget);
+            nint appendView = append.AppendView;
             uint resetCount = 0;
             ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
                 _context, 1, &surface, depth, 1, 1, &appendView, &resetCount);
             _shadowStats.OmSetRenderTargetsCalls++;
             _hasBoundTargets = false;
-            _boundRtvCount = 0;
+            _hasBoundOmAppendUav = true;
+            _boundOmAppendResource = append.Buffer;
+            _boundRtvCount = colorCount > 0 ? 1 : 0;
             Array.Clear(_boundRtvs);
-            _boundDepth = 0;
-            InvalidateAllSrvs();
+            Array.Clear(_boundRtvResources);
+            Array.Fill(_boundRtvMips, -1);
+            if (colorCount > 0)
+            {
+                _boundRtvs[0] = outputs[0];
+                _boundRtvResources[0] = outputResources[0];
+                _boundRtvMips[0] = outputMips[0];
+                ClearConflictingSrvs(outputResources[0], outputMips[0], alsoUnbindRuntime: false);
+            }
+            _boundDepth = depth;
+            _boundDepthResource = depthResource;
+            _boundDepthMip = depthMip;
+            if (depthResource != 0)
+            {
+                ClearConflictingSrvs(depthResource, depthMip, alsoUnbindRuntime: false);
+            }
+            ClearConflictingSrvs(append.Buffer, -1, alsoUnbindRuntime: false);
         }
         else
         {
-            bool targetsMatch = _hasBoundTargets && _boundRtvCount == colorCount && _boundDepth == depth;
+            bool targetsMatch = _hasBoundTargets && !_hasBoundOmAppendUav && _boundRtvCount == colorCount && _boundDepth == depth;
             if (targetsMatch)
             {
                 for (int i = 0; i < colorCount; i++)
@@ -1076,18 +1445,30 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
                     _context, outputCount, outputCount == 0 ? null : outputs, depth);
                 _shadowStats.OmSetRenderTargetsCalls++;
                 _hasBoundTargets = true;
+                _hasBoundOmAppendUav = false;
+                _boundOmAppendResource = 0;
                 _boundRtvCount = colorCount;
                 for (int i = 0; i < colorCount; i++)
                 {
                     _boundRtvs[i] = outputs[i];
+                    _boundRtvResources[i] = outputResources[i];
+                    _boundRtvMips[i] = outputMips[i];
+                    // D3D11 runtime silently unbinds only SRVs overlapping the newly bound RTVs/DSV.
+                    ClearConflictingSrvs(outputResources[i], outputMips[i], alsoUnbindRuntime: false);
                 }
                 for (int i = colorCount; i < 8; i++)
                 {
                     _boundRtvs[i] = 0;
+                    _boundRtvResources[i] = 0;
+                    _boundRtvMips[i] = -1;
                 }
                 _boundDepth = depth;
-                // D3D11 runtime silently unbinds SRVs that overlap newly bound RTVs/DSV; invalidate SRV shadow cache.
-                InvalidateAllSrvs();
+                _boundDepthResource = depthResource;
+                _boundDepthMip = depthMip;
+                if (depthResource != 0)
+                {
+                    ClearConflictingSrvs(depthResource, depthMip, alsoUnbindRuntime: false);
+                }
             }
         }
 
@@ -1378,17 +1759,26 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         _shadowStats.SetConstantBufferRangeCalls++;
     }
 
-    public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture) =>
-        SetShaderResourceRaw(stage, slot, texture.IsValid ? GetTexture(texture).ShaderView : 0);
+    public void SetTexture(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture)
+    {
+        if (!texture.IsValid)
+        {
+            SetShaderResourceRaw(stage, slot, view: 0, resource: 0, mipLevel: -1);
+            return;
+        }
+        var tex = GetTexture(texture);
+        SetShaderResourceRaw(stage, slot, tex.ShaderView, tex.Image, tex.Desc.MipLevels <= 1 ? 0 : -1);
+    }
 
     public void SetTextureMip(ShaderPreviewProgramKind stage, int slot, GpuTextureHandle texture, int mipLevel)
     {
         if (!texture.IsValid)
         {
-            SetShaderResourceRaw(stage, slot, 0);
+            SetShaderResourceRaw(stage, slot, view: 0, resource: 0, mipLevel: -1);
             return;
         }
-        SetShaderResourceRaw(stage, slot, GetPerMipShaderView(GetTexture(texture), mipLevel));
+        var tex = GetTexture(texture);
+        SetShaderResourceRaw(stage, slot, GetPerMipShaderView(tex, mipLevel), tex.Image, mipLevel);
     }
 
     public void SetTextures(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuTextureHandle> textures)
@@ -1414,13 +1804,30 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         int stageIndex = (int)stage;
         bool canCache = (uint)stageIndex < StageCount && startSlot + textures.Length <= ShaderResourceSlots;
         nint* views = stackalloc nint[textures.Length];
+        nint* resources = stackalloc nint[textures.Length];
+        int* mips = stackalloc int[textures.Length];
         bool changed = !canCache;
         int baseCacheIdx = stageIndex * ShaderResourceSlots + startSlot;
         for (int i = 0; i < textures.Length; i++)
         {
-            nint view = textures[i].IsValid ? GetTexture(textures[i]).ShaderView : 0;
+            nint view = 0;
+            nint res = 0;
+            int mip = -1;
+            if (textures[i].IsValid)
+            {
+                var tex = GetTexture(textures[i]);
+                view = tex.ShaderView;
+                res = tex.Image;
+                mip = tex.Desc.MipLevels <= 1 ? 0 : -1;
+                if (view != 0)
+                {
+                    UnbindConflictingWriteOutputsForSrv(res, mip);
+                }
+            }
             views[i] = view;
-            if (canCache && _boundSrvs[baseCacheIdx + i] != view)
+            resources[i] = res;
+            mips[i] = mip;
+            if (canCache && _boundSrvs[baseCacheIdx + i].View != view)
             {
                 changed = true;
             }
@@ -1431,16 +1838,39 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
         if (canCache)
         {
+            uint stageMask = _boundSrvStageMask[stageIndex];
             for (int i = 0; i < textures.Length; i++)
             {
-                _boundSrvs[baseCacheIdx + i] = views[i];
+                nint view = views[i];
+                _boundSrvs[baseCacheIdx + i] = view != 0 ? new BoundSrvSlot(view, resources[i], mips[i]) : default;
+                uint bit = 1u << (startSlot + i);
+                if (view != 0)
+                {
+                    stageMask |= bit;
+                }
+                else
+                {
+                    stageMask &= ~bit;
+                }
             }
+            _boundSrvStageMask[stageIndex] = stageMask;
         }
         int method = GetShaderResourceMethodSlot(stage);
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, void>)Slot(_context, method))(
             _context, checked((uint)startSlot), checked((uint)textures.Length), views);
         _shadowStats.SetShaderResourceCalls++;
     }
+
+    private static int GetSamplerMethodSlot(ShaderPreviewProgramKind stage) => stage switch
+    {
+        ShaderPreviewProgramKind.Vertex => 26,
+        ShaderPreviewProgramKind.Geometry => 32,
+        ShaderPreviewProgramKind.Pixel => 10,
+        ShaderPreviewProgramKind.Compute => 70,
+        ShaderPreviewProgramKind.Hull => 61,
+        ShaderPreviewProgramKind.Domain => 65,
+        _ => throw new ArgumentOutOfRangeException(nameof(stage))
+    };
 
     public void SetSampler(ShaderPreviewProgramKind stage, int slot, GpuSamplerHandle sampler)
     {
@@ -1458,42 +1888,161 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             }
             _boundSamplers[cacheIndex] = handle;
         }
-        Bind(handle, slot, stage switch
-        {
-            ShaderPreviewProgramKind.Vertex => 26,
-            ShaderPreviewProgramKind.Geometry => 32,
-            ShaderPreviewProgramKind.Pixel => 10,
-            ShaderPreviewProgramKind.Compute => 70,
-            ShaderPreviewProgramKind.Hull => 61,
-            ShaderPreviewProgramKind.Domain => 65,
-            _ => throw new ArgumentOutOfRangeException(nameof(stage))
-        });
+        Bind(handle, slot, GetSamplerMethodSlot(stage));
         _shadowStats.SetSamplerCalls++;
     }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer) =>
-        SetShaderResourceRaw(stage, slot, buffer.IsValid ? GetBuffer(buffer).ShaderView : 0);
+    public void SetSamplers(ShaderPreviewProgramKind stage, int startSlot, ReadOnlySpan<GpuSamplerHandle> samplers)
+    {
+        if (samplers.IsEmpty)
+        {
+            return;
+        }
+        if (samplers.Length == 1)
+        {
+            SetSampler(stage, startSlot, samplers[0]);
+            return;
+        }
+        if (startSlot < 0 || samplers.Length > SamplerSlots)
+        {
+            for (int i = 0; i < samplers.Length; i++)
+            {
+                SetSampler(stage, startSlot + i, samplers[i]);
+            }
+            return;
+        }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer) =>
-        SetShaderResourceRaw(stage, slot, buffer.IsValid ? GetComputeBuffer(buffer).ShaderView : 0);
+        int stageIndex = (int)stage;
+        bool canCache = (uint)stageIndex < StageCount && startSlot + samplers.Length <= SamplerSlots;
+        nint* handles = stackalloc nint[samplers.Length];
+        int firstChanged = samplers.Length;
+        int lastChanged = -1;
+        int baseCacheIdx = stageIndex * SamplerSlots + startSlot;
+        for (int i = 0; i < samplers.Length; i++)
+        {
+            nint handle = 0;
+            if (samplers[i].IsValid)
+            {
+                if (!_samplers.TryGet(samplers[i].Id, out handle))
+                {
+                    throw new InvalidOperationException("Invalid sampler handle.");
+                }
+            }
+            handles[i] = handle;
+            if (!canCache || _boundSamplers[baseCacheIdx + i] != handle)
+            {
+                if (firstChanged == samplers.Length)
+                {
+                    firstChanged = i;
+                }
+                lastChanged = i;
+            }
+        }
+        if (lastChanged < 0)
+        {
+            return;
+        }
+        if (canCache)
+        {
+            for (int i = firstChanged; i <= lastChanged; i++)
+            {
+                _boundSamplers[baseCacheIdx + i] = handles[i];
+            }
+        }
+        int bindStart = startSlot + firstChanged;
+        int bindCount = lastChanged - firstChanged + 1;
+        ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, void>)Slot(_context, GetSamplerMethodSlot(stage)))(
+            _context, checked((uint)bindStart), checked((uint)bindCount), handles + firstChanged);
+        _shadowStats.SetSamplerCalls++;
+    }
 
-    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer) =>
-        SetShaderResourceRaw(stage, slot, buffer.IsValid ? GetAppendBuffer(buffer).ShaderView : 0);
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            return;
+        }
+        var res = GetBuffer(buffer);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+    }
 
-    public void SetIndirectArgumentsBuffer(ShaderPreviewProgramKind stage, int slot, GpuIndirectBufferHandle argsBuffer) =>
-        SetShaderResourceRaw(stage, slot, argsBuffer.IsValid ? GetIndirectBuffer(argsBuffer).ShaderView : 0);
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuComputeBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            return;
+        }
+        var res = GetComputeBuffer(buffer);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+    }
 
-    public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer) =>
-        SetComputeOutputRaw(buffer.IsValid ? GetComputeBuffer(buffer).UnorderedView : 0, slot);
+    public void SetStructuredBuffer(ShaderPreviewProgramKind stage, int slot, GpuAppendBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            return;
+        }
+        var res = GetAppendBuffer(buffer);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+    }
 
-    public void SetComputeOutput(int slot, GpuTextureHandle texture) =>
-        SetComputeOutputRaw(texture.IsValid ? GetTexture(texture).UnorderedView : 0, slot);
+    public void SetIndirectArgumentsBuffer(ShaderPreviewProgramKind stage, int slot, GpuIndirectBufferHandle argsBuffer)
+    {
+        if (!argsBuffer.IsValid)
+        {
+            SetShaderResourceRaw(stage, slot, 0, 0, -1);
+            return;
+        }
+        var res = GetIndirectBuffer(argsBuffer);
+        SetShaderResourceRaw(stage, slot, res.ShaderView, res.Buffer, -1);
+    }
 
-    public void SetComputeOutputMip(int slot, GpuTextureHandle texture, int mipLevel) =>
-        SetComputeOutputRaw(texture.IsValid ? GetPerMipUnorderedView(GetTexture(texture), mipLevel) : 0, slot);
+    public void SetComputeOutput(int slot, GpuComputeBufferHandle buffer)
+    {
+        if (!buffer.IsValid)
+        {
+            SetComputeOutputRaw(0, 0, -1, slot);
+            return;
+        }
+        var res = GetComputeBuffer(buffer);
+        SetComputeOutputRaw(res.UnorderedView, res.Buffer, -1, slot);
+    }
 
-    public void SetComputeOutputIndirect(int slot, GpuIndirectBufferHandle argsBuffer) =>
-        SetComputeOutputRaw(argsBuffer.IsValid ? GetIndirectBuffer(argsBuffer).UnorderedView : 0, slot);
+    public void SetComputeOutput(int slot, GpuTextureHandle texture)
+    {
+        if (!texture.IsValid)
+        {
+            SetComputeOutputRaw(0, 0, -1, slot);
+            return;
+        }
+        var tex = GetTexture(texture);
+        SetComputeOutputRaw(tex.UnorderedView, tex.Image, tex.Desc.MipLevels <= 1 ? 0 : -1, slot);
+    }
+
+    public void SetComputeOutputMip(int slot, GpuTextureHandle texture, int mipLevel)
+    {
+        if (!texture.IsValid)
+        {
+            SetComputeOutputRaw(0, 0, -1, slot);
+            return;
+        }
+        var tex = GetTexture(texture);
+        SetComputeOutputRaw(GetPerMipUnorderedView(tex, mipLevel), tex.Image, mipLevel, slot);
+    }
+
+    public void SetComputeOutputIndirect(int slot, GpuIndirectBufferHandle argsBuffer)
+    {
+        if (!argsBuffer.IsValid)
+        {
+            SetComputeOutputRaw(0, 0, -1, slot);
+            return;
+        }
+        var res = GetIndirectBuffer(argsBuffer);
+        SetComputeOutputRaw(res.UnorderedView, res.Buffer, -1, slot);
+    }
 
     public void DrawIndexed(int indexCount, int startIndex = 0) =>
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, int, void>)Slot(_context, 12))(_context, (uint)indexCount, (uint)startIndex, 0);
@@ -1681,7 +2230,6 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             var copy = (delegate* unmanaged[Stdcall]<nint, nint, uint, uint, uint, uint, nint, uint, D3D11Box*, void>)Slot(_context, 46);
             D3D11Box box = new() { Right = (uint)width, Bottom = (uint)firstRows, Back = 1 };
             copy(_context, staging, 0, 0, 0, 0, src.Image, 0, &box);
-            Flush();
             box.Top = box.Bottom;
             box.Bottom = (uint)height;
             copy(_context, second, 0, 0, 0, 0, src.Image, 0, &box);
@@ -1697,8 +2245,9 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         }
 
         profiler?.EndTransfer();
-        // Let the GPU work while the CPU allocates the result or reads the first region.
-        if (split || (allocate && fullRgba))
+        // Issue a single flush only when allocating a large managed buffer so the GPU copy overlaps CPU allocation;
+        // Map(READ) on staging flushes implicitly when needed, avoiding redundant double-Flush stalls.
+        if (allocate && fullRgba)
         {
             Flush();
         }
@@ -2289,6 +2838,159 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         return Keep(create(_device, texture, desc, &view), view, operation);
     }
 
+    private static (ulong HashA, ulong HashB) ComputeBytecodeHash(ReadOnlySpan<byte> data)
+    {
+        // 128-bit FNV-1a / Murmur-style dual-lane hash over 8-byte words for fast collision-resistant keying
+        // (paired with exact byte length in cache keys).
+        ulong h1 = 0xCBF29CE484222325UL ^ (ulong)data.Length;
+        ulong h2 = 0x9E3779B97F4A7C15UL ^ ((ulong)data.Length * 0xBF58476D1CE4E5B9UL);
+        int i = 0;
+        int len = data.Length;
+        while (i + 8 <= len)
+        {
+            ulong word = BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(i, 8));
+            h1 ^= word;
+            h1 *= 0x100000001B3UL;
+            h2 ^= BitOperations.RotateLeft(word, 27);
+            h2 *= 0x94D049BB133111EBUL;
+            i += 8;
+        }
+        while (i < len)
+        {
+            byte b = data[i++];
+            h1 ^= b;
+            h1 *= 0x100000001B3UL;
+            h2 ^= ((ulong)b << ((i & 7) * 8));
+            h2 *= 0x94D049BB133111EBUL;
+        }
+        h1 ^= h1 >> 33;
+        h1 *= 0xFF51AFD7ED558CCDUL;
+        h1 ^= h1 >> 33;
+        h2 ^= h2 >> 30;
+        h2 *= 0xBF58476D1CE4E5B9UL;
+        h2 ^= h2 >> 27;
+        return (h1, h2);
+    }
+
+    private static (ulong HashA, ulong HashB) ComputeAttributesHash(IReadOnlyList<PreviewVertexAttribute> attributes)
+    {
+        ulong h1 = 0xCBF29CE484222325UL ^ (ulong)attributes.Count;
+        ulong h2 = 0x9E3779B97F4A7C15UL ^ (ulong)attributes.Count;
+        for (int i = 0; i < attributes.Count; i++)
+        {
+            var a = attributes[i];
+            ulong packed = ((ulong)(uint)a.SemanticIndex << 48)
+                | ((ulong)(uint)a.InputSlot << 36)
+                | ((ulong)(uint)a.ByteOffset << 16)
+                | ((ulong)(uint)a.ComponentCount << 8)
+                | (uint)a.Format;
+            h1 ^= packed;
+            h1 *= 0x100000001B3UL;
+            h2 ^= BitOperations.RotateLeft(packed, 19);
+            h2 *= 0x94D049BB133111EBUL;
+
+            string name = a.SemanticName;
+            for (int c = 0; c < name.Length; c++)
+            {
+                ulong ch = name[c];
+                h1 ^= ch;
+                h1 *= 0x100000001B3UL;
+                h2 ^= ch * 0xBF58476D1CE4E5B9UL;
+            }
+            h1 ^= 0xFFUL;
+            h1 *= 0x100000001B3UL;
+        }
+        return (h1, h2);
+    }
+
+    private nint GetOrCreateShader(byte[] bytecode, ShaderPreviewProgramKind kind)
+    {
+        var (hashA, hashB) = ComputeBytecodeHash(bytecode);
+        var key = new ShaderCacheKey(kind, bytecode.Length, hashA, hashB);
+        if (_shaderCache.TryGetValue(key, out var entry))
+        {
+            _shaderCache[key] = new CachedComEntry(entry.Pointer, entry.RefCount + 1);
+            return entry.Pointer;
+        }
+        nint created = CreateShader(bytecode, kind);
+        _shaderCache.Add(key, new CachedComEntry(created, 1));
+        _shaderKeyByPtr[created] = key;
+        return created;
+    }
+
+    private bool IsLastCachedShaderReference(nint shader) =>
+        shader != 0
+        && _shaderKeyByPtr.TryGetValue(shader, out var key)
+        && _shaderCache.TryGetValue(key, out var entry)
+        && entry.RefCount <= 1;
+
+    private void ReleaseCachedShader(nint shader)
+    {
+        if (shader == 0)
+        {
+            return;
+        }
+        if (_shaderKeyByPtr.TryGetValue(shader, out var key) && _shaderCache.TryGetValue(key, out var entry))
+        {
+            if (entry.RefCount > 1)
+            {
+                _shaderCache[key] = new CachedComEntry(entry.Pointer, entry.RefCount - 1);
+                return;
+            }
+            _shaderCache.Remove(key);
+            _shaderKeyByPtr.Remove(shader);
+        }
+        ReleaseTracked(shader);
+    }
+
+    private nint GetOrCreateInputLayout(byte[] vertexBytecode, IReadOnlyList<PreviewVertexAttribute> attributes)
+    {
+        if (attributes.Count == 0)
+        {
+            return 0;
+        }
+        var (vsA, vsB) = ComputeBytecodeHash(vertexBytecode);
+        var (attrA, attrB) = ComputeAttributesHash(attributes);
+        var key = new InputLayoutCacheKey(vertexBytecode.Length, vsA, vsB, attributes.Count, attrA, attrB);
+        if (_inputLayoutCache.TryGetValue(key, out var entry))
+        {
+            _inputLayoutCache[key] = new CachedComEntry(entry.Pointer, entry.RefCount + 1);
+            return entry.Pointer;
+        }
+        nint created = CreateInputLayout(vertexBytecode, attributes);
+        if (created != 0)
+        {
+            _inputLayoutCache.Add(key, new CachedComEntry(created, 1));
+            _inputLayoutKeyByPtr[created] = key;
+        }
+        return created;
+    }
+
+    private bool IsLastCachedInputLayoutReference(nint layout) =>
+        layout != 0
+        && _inputLayoutKeyByPtr.TryGetValue(layout, out var key)
+        && _inputLayoutCache.TryGetValue(key, out var entry)
+        && entry.RefCount <= 1;
+
+    private void ReleaseCachedInputLayout(nint layout)
+    {
+        if (layout == 0)
+        {
+            return;
+        }
+        if (_inputLayoutKeyByPtr.TryGetValue(layout, out var key) && _inputLayoutCache.TryGetValue(key, out var entry))
+        {
+            if (entry.RefCount > 1)
+            {
+                _inputLayoutCache[key] = new CachedComEntry(entry.Pointer, entry.RefCount - 1);
+                return;
+            }
+            _inputLayoutCache.Remove(key);
+            _inputLayoutKeyByPtr.Remove(layout);
+        }
+        ReleaseTracked(layout);
+    }
+
     private nint CreateShader(byte[] bytecode, ShaderPreviewProgramKind kind)
     {
         nint shader = 0;
@@ -2409,28 +3111,61 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         _ => throw new ArgumentOutOfRangeException(nameof(stage))
     };
 
-    private void SetShaderResourceRaw(ShaderPreviewProgramKind stage, int slot, nint view)
+    private void SetShaderResourceRaw(ShaderPreviewProgramKind stage, int slot, nint view, nint resource, int mipLevel)
     {
+        if (view != 0)
+        {
+            UnbindConflictingWriteOutputsForSrv(resource, mipLevel);
+        }
         int stageIndex = (int)stage;
         if ((uint)stageIndex < StageCount && (uint)slot < ShaderResourceSlots)
         {
             int cacheIndex = stageIndex * ShaderResourceSlots + slot;
-            if (_boundSrvs[cacheIndex] == view)
+            if (_boundSrvs[cacheIndex].View == view)
             {
                 return;
             }
-            _boundSrvs[cacheIndex] = view;
+            _boundSrvs[cacheIndex] = view != 0 ? new BoundSrvSlot(view, resource, mipLevel) : default;
+            if (view != 0)
+            {
+                _boundSrvStageMask[stageIndex] |= 1u << slot;
+            }
+            else
+            {
+                _boundSrvStageMask[stageIndex] &= ~(1u << slot);
+            }
         }
         Bind(view, slot, GetShaderResourceMethodSlot(stage));
         _shadowStats.SetShaderResourceCalls++;
     }
 
-    private void SetComputeOutputRaw(nint view, int slot)
+    private void SetComputeOutputRaw(nint view, nint resource, int mipLevel, int slot)
     {
+        if ((uint)slot < CsUavSlots)
+        {
+            if (_boundCsUavs[slot] == view)
+            {
+                return;
+            }
+            _boundCsUavs[slot] = view;
+            _boundCsUavResources[slot] = view != 0 ? resource : 0;
+            _boundCsUavMips[slot] = view != 0 ? mipLevel : -1;
+            if (view != 0)
+            {
+                _boundCsUavMask |= 1UL << slot;
+            }
+            else
+            {
+                _boundCsUavMask &= ~(1UL << slot);
+            }
+        }
+        if (view != 0)
+        {
+            // Binding a UAV causes D3D11 to unbind only SRVs overlapping the same resource/subresource.
+            ClearConflictingSrvs(resource, mipLevel, alsoUnbindRuntime: false);
+        }
         ((delegate* unmanaged[Stdcall]<nint, uint, uint, nint*, uint*, void>)Slot(_context, 68))(
             _context, (uint)slot, 1, &view, null);
-        // Binding a UAV can implicitly unbind overlapping SRVs in D3D11.
-        InvalidateAllSrvs();
     }
 
     private void Bind(nint resource, int slot, int method) =>
@@ -2482,13 +3217,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             }
             if (resource.ShaderView != 0)
             {
-                for (int i = 0; i < _boundSrvs.Length; i++)
-                {
-                    if (_boundSrvs[i] == resource.ShaderView)
-                    {
-                        _boundSrvs[i] = 0;
-                    }
-                }
+                ClearBoundSrvByView(resource.ShaderView);
             }
             ReleaseTracked(resource.ShaderView);
             ReleaseTracked(resource.Buffer);
@@ -2535,19 +3264,23 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             if (invalidateTargets)
             {
                 _hasBoundTargets = false;
+                _hasBoundOmAppendUav = false;
+                _boundOmAppendResource = 0;
                 _boundRtvCount = 0;
                 Array.Clear(_boundRtvs);
+                Array.Clear(_boundRtvResources);
+                Array.Fill(_boundRtvMips, -1);
                 _boundDepth = 0;
+                _boundDepthResource = 0;
+                _boundDepthMip = -1;
             }
             if (resource.ShaderView != 0)
             {
-                for (int i = 0; i < _boundSrvs.Length; i++)
-                {
-                    if (_boundSrvs[i] == resource.ShaderView)
-                    {
-                        _boundSrvs[i] = 0;
-                    }
-                }
+                ClearBoundSrvByView(resource.ShaderView);
+            }
+            if (resource.UnorderedView != 0)
+            {
+                ClearBoundCsUavByView(resource.UnorderedView);
             }
             if (resource.PerMipShaderViews != null)
             {
@@ -2555,13 +3288,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
                 {
                     if (mipSrv != 0)
                     {
-                        for (int i = 0; i < _boundSrvs.Length; i++)
-                        {
-                            if (_boundSrvs[i] == mipSrv)
-                            {
-                                _boundSrvs[i] = 0;
-                            }
-                        }
+                        ClearBoundSrvByView(mipSrv);
                         ReleaseTracked(mipSrv);
                     }
                 }
@@ -2571,7 +3298,11 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             {
                 foreach (nint mipUav in resource.PerMipUnorderedViews.Values)
                 {
-                    ReleaseTracked(mipUav);
+                    if (mipUav != 0)
+                    {
+                        ClearBoundCsUavByView(mipUav);
+                        ReleaseTracked(mipUav);
+                    }
                 }
                 resource.PerMipUnorderedViews.Clear();
             }
@@ -2631,25 +3362,25 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             {
                 _boundRasterizer = 0;
             }
-            if (pipeline.Layout != 0 && _boundInputLayout == pipeline.Layout)
+            if (pipeline.Layout != 0 && _boundInputLayout == pipeline.Layout && IsLastCachedInputLayoutReference(pipeline.Layout))
             {
                 _boundInputLayout = 0;
             }
-            if (pipeline.Vertex != 0 && _boundVs == pipeline.Vertex) _boundVs = 0;
-            if (pipeline.Pixel != 0 && _boundPs == pipeline.Pixel) _boundPs = 0;
-            if (pipeline.Hull != 0 && _boundHull == pipeline.Hull) _boundHull = 0;
-            if (pipeline.Domain != 0 && _boundDomain == pipeline.Domain) _boundDomain = 0;
-            if (pipeline.Geometry != 0 && _boundGeometry == pipeline.Geometry) _boundGeometry = 0;
+            if (pipeline.Vertex != 0 && _boundVs == pipeline.Vertex && IsLastCachedShaderReference(pipeline.Vertex)) _boundVs = 0;
+            if (pipeline.Pixel != 0 && _boundPs == pipeline.Pixel && IsLastCachedShaderReference(pipeline.Pixel)) _boundPs = 0;
+            if (pipeline.Hull != 0 && _boundHull == pipeline.Hull && IsLastCachedShaderReference(pipeline.Hull)) _boundHull = 0;
+            if (pipeline.Domain != 0 && _boundDomain == pipeline.Domain && IsLastCachedShaderReference(pipeline.Domain)) _boundDomain = 0;
+            if (pipeline.Geometry != 0 && _boundGeometry == pipeline.Geometry && IsLastCachedShaderReference(pipeline.Geometry)) _boundGeometry = 0;
 
             ReleaseTracked(pipeline.Rasterizer);
             ReleaseTracked(pipeline.Depth);
             ReleaseTracked(pipeline.Blend);
-            ReleaseTracked(pipeline.Domain);
-            ReleaseTracked(pipeline.Hull);
-            ReleaseTracked(pipeline.Geometry);
-            ReleaseTracked(pipeline.Pixel);
-            ReleaseTracked(pipeline.Vertex);
-            ReleaseTracked(pipeline.Layout);
+            ReleaseCachedShader(pipeline.Domain);
+            ReleaseCachedShader(pipeline.Hull);
+            ReleaseCachedShader(pipeline.Geometry);
+            ReleaseCachedShader(pipeline.Pixel);
+            ReleaseCachedShader(pipeline.Vertex);
+            ReleaseCachedInputLayout(pipeline.Layout);
         }
     }
 
@@ -2804,6 +3535,14 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         _graphicsPipelines.Clear();
         _computePipelines.Clear();
         _stagingTextures.Clear();
+        _shaderCache.Clear();
+        _shaderKeyByPtr.Clear();
+        _inputLayoutCache.Clear();
+        _inputLayoutKeyByPtr.Clear();
+        _indirectUploadBuffer = 0;
+        _indirectUploadCapacity = 0;
+        _indirectUploadOffset = 0;
+        _liveIndirectBufferCount = 0;
         ResetShadowState();
         if (_context != 0)
         {
@@ -2842,9 +3581,17 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         public int SetSamplerCalls;
         public int DrawIndexedInstancedCalls;
         public int DrawIndexedInstancedIndirectCalls;
+        public int IndirectStagingCopies;
     }
 
+    internal int CachedShaderCount => _shaderCache.Count;
+    internal int CachedInputLayoutCount => _inputLayoutCache.Count;
+
     private readonly record struct BoundCbSlot(nint Buffer, uint FirstConstant, uint NumConstants);
+    private readonly record struct BoundSrvSlot(nint View, nint Resource, int MipLevel);
+    private readonly record struct CachedComEntry(nint Pointer, int RefCount);
+    private readonly record struct ShaderCacheKey(ShaderPreviewProgramKind Kind, int ByteLength, ulong HashA, ulong HashB);
+    private readonly record struct InputLayoutCacheKey(int BytecodeLength, ulong VsHashA, ulong VsHashB, int AttributeCount, ulong AttrHashA, ulong AttrHashB);
 
     private sealed class DenseSlotTable<T>
     {

@@ -81,6 +81,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private GpuTextureHandle _fallbackEmptyShadowMap;
         private bool _fallbackResourcesInitialized;
         private SceneFrameCb _cachedFallbackFrameCb;
+        private CbRingSlice _fallbackFrameRingSlice;
+        private long _fallbackFrameRingValidSeq = -1;
 
         // Camera color resolve and built-in gamma opaque and transparent merge.
         private GpuGraphicsPipelineHandle _acesTonemapResolvePipeline;
@@ -95,8 +97,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private int _builtinGammaWidth;
         private int _builtinGammaHeight;
 
-        private readonly GpuTextureHandle[] _presentSlots = new GpuTextureHandle[2];
-        private readonly nint[] _presentSlotHandles = new nint[2];
+        private const int SharedPresentSlotCount = 3;
+        private readonly GpuTextureHandle[] _presentSlots = new GpuTextureHandle[SharedPresentSlotCount];
+        private readonly nint[] _presentSlotHandles = new nint[SharedPresentSlotCount];
         private readonly Queue<(long RetireFrameId, GpuTextureHandle Texture)> _retiredPresentSlots = new();
         private GpuTextureHandle _presentReadbackTarget;
         private int _presentWidth;
@@ -459,8 +462,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReclaimRetiredPresentSlots(frameId, forceAll: false);
 
             bool effectiveShared = useSharedPresent && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11;
+            bool allSharedSlotsValid = effectiveShared;
+            if (allSharedSlotsValid)
+            {
+                for (int i = 0; i < _presentSlots.Length; i++)
+                {
+                    if (!_presentSlots[i].IsValid)
+                    {
+                        allSharedSlotsValid = false;
+                        break;
+                    }
+                }
+            }
             if (_presentWidth == width && _presentHeight == height && _presentIsShared == effectiveShared
-                && (effectiveShared ? (_presentSlots[0].IsValid && _presentSlots[1].IsValid) : _presentReadbackTarget.IsValid))
+                && (effectiveShared ? allSharedSlotsValid : _presentReadbackTarget.IsValid))
             {
                 return;
             }
@@ -477,7 +492,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             if (effectiveShared)
             {
-                for (int i = 0; i < 2; i++)
+                for (int i = 0; i < _presentSlots.Length; i++)
                 {
                     var slotTex = _device.CreateTexture(new PreviewTextureDesc(
                         Width: width,
@@ -501,7 +516,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void RetireActiveSharedPresentSlots(long frameId)
         {
-            for (int i = 0; i < 2; i++)
+            for (int i = 0; i < _presentSlots.Length; i++)
             {
                 if (_presentSlots[i].IsValid)
                 {
@@ -515,8 +530,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void ReclaimRetiredPresentSlots(long currentFrameId, bool forceAll)
         {
-            const long GraceFrames = 2;
-            const int MaxRetiredSlots = 6;
+            const long GraceFrames = 3;
+            const int MaxRetiredSlots = 9;
             while (_retiredPresentSlots.Count > 0)
             {
                 var head = _retiredPresentSlots.Peek();
@@ -532,7 +547,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private void ReleasePresentTargets()
         {
-            for (int i = 0; i < 2; i++)
+            for (int i = 0; i < _presentSlots.Length; i++)
             {
                 ReleaseTexture(_presentSlots[i]);
                 _presentSlots[i] = default;
@@ -922,7 +937,79 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
-        private void BindPbrReflection(SceneFrameContext frameCtx, FallbackSceneMaterial material,
+        private void BeginCbRingFrameWrapGuard()
+        {
+            if (_fallbackFrameRingValidSeq == _renderCallSeq && _fallbackFrameRingSlice.ByteSize > 0)
+            {
+                // Ring wrapped inside the current render call; repopulate the active SceneFrameCb slice
+                // so subsequent Fallback PBR draws don't read overwritten ring bytes.
+                _fallbackFrameRingSlice = default;
+                _fallbackFrameRingValidSeq = -1;
+            }
+        }
+
+        private unsafe void BindCurrentFallbackFrameCb(ref PassBindState bindState)
+        {
+            if (EnsureCbRingBuffer())
+            {
+                if (_fallbackFrameRingSlice.ByteSize == 0 || _fallbackFrameRingValidSeq != _renderCallSeq)
+                {
+                    int alignedLen = AlignCbRingSize(Unsafe.SizeOf<SceneFrameCb>());
+                    nint mapped = BeginCbRingChunkMap(alignedLen, out int startOffset);
+                    int writeOffset = startOffset;
+                    try
+                    {
+                        _fallbackFrameRingSlice = PackStructToRing(mapped, ref writeOffset, in _cachedFallbackFrameCb);
+                    }
+                    finally
+                    {
+                        _device.UnmapDynamicBuffer(_cbRingBuffer);
+                        _cbRingOffset = writeOffset;
+                    }
+                    _fallbackFrameRingValidSeq = _renderCallSeq;
+                }
+                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
+                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
+                bindState.LastVsCbIds[SceneFrameCb.Slot] = -1;
+                bindState.LastPsCbIds[SceneFrameCb.Slot] = -1;
+                return;
+            }
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+        }
+
+        private unsafe void UpdateFallbackSpecCubeHdrIfChanged(NumericsVector4 scaledSpecCubeHdr, ref PassBindState bindState)
+        {
+            if (_cachedFallbackFrameCb.SpecCubeHdr == scaledSpecCubeHdr)
+            {
+                return;
+            }
+            _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
+            if (EnsureCbRingBuffer())
+            {
+                int alignedLen = AlignCbRingSize(Unsafe.SizeOf<SceneFrameCb>());
+                nint mapped = BeginCbRingChunkMap(alignedLen, out int startOffset);
+                int writeOffset = startOffset;
+                try
+                {
+                    _fallbackFrameRingSlice = PackStructToRing(mapped, ref writeOffset, in _cachedFallbackFrameCb);
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_cbRingBuffer);
+                    _cbRingOffset = writeOffset;
+                }
+                _fallbackFrameRingValidSeq = _renderCallSeq;
+                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
+                _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _cbRingBuffer, _fallbackFrameRingSlice.ByteOffset, _fallbackFrameRingSlice.ByteSize);
+                bindState.LastVsCbIds[SceneFrameCb.Slot] = -1;
+                bindState.LastPsCbIds[SceneFrameCb.Slot] = -1;
+                return;
+            }
+            _device.UpdateBuffer(_fallbackFrameCb, MemoryMarshal.CreateReadOnlySpan(ref _cachedFallbackFrameCb, 1));
+        }
+
+        private unsafe void BindPbrReflection(SceneFrameContext frameCtx, FallbackSceneMaterial material,
             in DrawContext drawCtx, GpuTextureHandle image, ref PassBindState bindState)
         {
             if (!image.IsValid || (image == bindState.LastSpecCubeImage
@@ -941,11 +1028,48 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             {
                 _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.HdrpSecondReflectionSlot,
                     drawCtx.HdrpSecondProbe?.HdrpProjection ?? EnsureHdrpBlack2D());
-                if (!_hdrpProbeBlendCb.IsValid)
-                    _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
                 if (drawCtx.HdrpFirstProbe is { } first)
-                    _device.UpdateBuffer<HdrpProbeVolume>(_hdrpProbeBlendCb, [first.Volume, drawCtx.HdrpSecondProbe?.Volume ?? default]);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
+                {
+                    var secondVol = drawCtx.HdrpSecondProbe?.Volume ?? default;
+                    if (EnsureCbRingBuffer())
+                    {
+                        int rawLen = Unsafe.SizeOf<HdrpProbeVolume>() * 2;
+                        int alignedLen = AlignCbRingSize(rawLen);
+                        nint mapped = BeginCbRingChunkMap(alignedLen, out int startOffset);
+                        try
+                        {
+                            var dst = (HdrpProbeVolume*)(mapped + startOffset);
+                            dst[0] = first.Volume;
+                            dst[1] = secondVol;
+                            if (alignedLen > rawLen)
+                            {
+                                new Span<byte>((byte*)(mapped + startOffset + rawLen), alignedLen - rawLen).Clear();
+                            }
+                        }
+                        finally
+                        {
+                            _device.UnmapDynamicBuffer(_cbRingBuffer);
+                            _cbRingOffset = startOffset + alignedLen;
+                        }
+                        LastFrameCbRingSliceCount++;
+                        _device.SetConstantBufferRange(ShaderPreviewProgramKind.Pixel, 4, _cbRingBuffer, startOffset, alignedLen);
+                        bindState.LastPsCbIds[4] = -1;
+                    }
+                    else
+                    {
+                        if (!_hdrpProbeBlendCb.IsValid)
+                            _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
+                        Span<HdrpProbeVolume> volumes = [first.Volume, secondVol];
+                        _device.UpdateBuffer<HdrpProbeVolume>(_hdrpProbeBlendCb, volumes);
+                        _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
+                    }
+                }
+                else
+                {
+                    if (!_hdrpProbeBlendCb.IsValid)
+                        _hdrpProbeBlendCb = _device.CreateBuffer<HdrpProbeVolume>([default, default], PreviewBufferKind.Constant, mutable: true);
+                    _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 4, _hdrpProbeBlendCb);
+                }
             }
             bindState.LastSpecCubeImage = image;
             bindState.HdrpFirstProbe = drawCtx.HdrpFirstProbe;
@@ -1011,7 +1135,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             _cachedFallbackFrameCb = cb;
-            _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [cb]);
+            _fallbackFrameRingSlice = default;
+            _fallbackFrameRingValidSeq = -1;
+            if (EnsureCbRingBuffer())
+            {
+                int alignedLen = AlignCbRingSize(Unsafe.SizeOf<SceneFrameCb>());
+                nint mapped = BeginCbRingChunkMap(alignedLen, out int startOffset);
+                int writeOffset = startOffset;
+                try
+                {
+                    _fallbackFrameRingSlice = PackStructToRing(mapped, ref writeOffset, in cb);
+                }
+                finally
+                {
+                    _device.UnmapDynamicBuffer(_cbRingBuffer);
+                    _cbRingOffset = writeOffset;
+                }
+                _fallbackFrameRingValidSeq = _renderCallSeq;
+            }
+            else
+            {
+                _device.UpdateBuffer(_fallbackFrameCb, MemoryMarshal.CreateReadOnlySpan(ref cb, 1));
+            }
         }
 
         private static FallbackObjectCb BuildFallbackObjectCb(
@@ -1126,18 +1271,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             // Refresh SceneFrameCb SpecCubeHdr only if a local reflection probe overrides it.
             var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(drawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
-            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
-            {
-                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
-                _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
-            }
+            UpdateFallbackSpecCubeHdrIfChanged(scaledSpecCubeHdr, ref bindState);
 
             bool useRing = ringSlice.ByteSize > 0;
             var matSampler = material.MaterialSampler.IsValid ? material.MaterialSampler : _fallbackLinearWrapSampler;
             if (!bindState.IsFallbackBound || pipelineChanged)
             {
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+                BindCurrentFallbackFrameCb(ref bindState);
                 if (!useRing)
                 {
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
@@ -1205,8 +1345,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             else
             {
                 var objCb = BuildFallbackObjectCb(in draw, material, frameCtx, in drawCtx, isMirrored);
-                _device.UpdateBuffer<FallbackObjectCb>(_fallbackObjectCb, [objCb]);
-                if (_device.BackendKind != ShaderPreviewBackendKind.Direct3D11)
+                _device.UpdateBuffer(_fallbackObjectCb, MemoryMarshal.CreateReadOnlySpan(ref objCb, 1));
+                if (_device.BackendKind == ShaderPreviewBackendKind.OpenGL)
                 {
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, _fallbackObjectCb);
@@ -1252,18 +1392,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
             var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(firstDrawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
-            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
-            {
-                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
-                _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
-            }
+            UpdateFallbackSpecCubeHdrIfChanged(scaledSpecCubeHdr, ref bindState);
 
             bool useRing = objectSlice.ByteSize > 0 && instanceSlice.ByteSize > 0;
             var matSampler = material.MaterialSampler.IsValid ? material.MaterialSampler : _fallbackLinearWrapSampler;
             if (!bindState.IsFallbackBound || pipelineChanged)
             {
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+                BindCurrentFallbackFrameCb(ref bindState);
                 if (!useRing)
                 {
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
@@ -1329,7 +1464,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             else
             {
                 var objCb = BuildFallbackObjectCb(in first, material, frameCtx, in firstDrawCtx, isMirrored);
-                _device.UpdateBuffer<FallbackObjectCb>(_fallbackObjectCb, [objCb]);
+                _device.UpdateBuffer(_fallbackObjectCb, MemoryMarshal.CreateReadOnlySpan(ref objCb, 1));
                 if (!_fallbackInstanceCb.IsValid)
                 {
                     _fallbackInstancePackScratch = new FallbackInstanceData[FallbackInstanceData.MaxInstances];
@@ -1355,7 +1490,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 }
                 _device.UpdateBuffer<FallbackInstanceData>(_fallbackInstanceCb, scratch.AsSpan(0, instanceCount));
                 _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackInstanceData.Slot, _fallbackInstanceCb);
-                if (_device.BackendKind != ShaderPreviewBackendKind.Direct3D11)
+                if (_device.BackendKind == ShaderPreviewBackendKind.OpenGL)
                 {
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, FallbackObjectCb.Slot, _fallbackObjectCb);
                     _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, FallbackObjectCb.Slot, _fallbackObjectCb);
@@ -1401,11 +1536,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
             var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(drawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
-            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
-            {
-                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
-                _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
-            }
+            UpdateFallbackSpecCubeHdrIfChanged(scaledSpecCubeHdr, ref bindState);
 
             BindFallbackPbrCommonResources(draw.MaterialKey, material, frameCtx, in drawCtx, pipelineChanged, ref bindState);
 
@@ -1453,11 +1584,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             BindMeshGeometry(in mesh, layout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
             var scaledSpecCubeHdr = ScaleFallbackSpecCubeHdr(firstDrawCtx.SpecCubeHdrFallback, ResolveFallbackHdrpExposureScale(frameCtx));
-            if (_cachedFallbackFrameCb.SpecCubeHdr != scaledSpecCubeHdr)
-            {
-                _cachedFallbackFrameCb.SpecCubeHdr = scaledSpecCubeHdr;
-                _device.UpdateBuffer<SceneFrameCb>(_fallbackFrameCb, [_cachedFallbackFrameCb]);
-            }
+            UpdateFallbackSpecCubeHdrIfChanged(scaledSpecCubeHdr, ref bindState);
 
             BindFallbackPbrCommonResources(first.MaterialKey, material, frameCtx, in firstDrawCtx, pipelineChanged, ref bindState);
 
@@ -1488,8 +1615,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var matSampler = material.MaterialSampler.IsValid ? material.MaterialSampler : _fallbackLinearWrapSampler;
             if (!bindState.IsFallbackBound || pipelineChanged)
             {
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Vertex, SceneFrameCb.Slot, _fallbackFrameCb);
-                _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, SceneFrameCb.Slot, _fallbackFrameCb);
+                BindCurrentFallbackFrameCb(ref bindState);
 
                 var shadowTex = frameCtx.ShadowActive && _shadowMap.IsValid ? _shadowMap : _fallbackEmptyShadowMap;
                 var shadowCmp = frameCtx.ShadowActive && _shadowComparisonSampler.IsValid ? _shadowComparisonSampler : _fallbackShadowCmpSampler;
@@ -1558,7 +1684,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, _builtinGammaTarget);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
             _device.DrawVertices(3);
-            _device.ClearBindings();
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, default);
         }
 
         private void ExecuteBuiltinGammaTransparentMergePass(GpuTextureHandle hdrTarget, int width, int height)
@@ -1577,11 +1703,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, _builtinGammaTarget);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
             _device.DrawVertices(3);
-            _device.ClearBindings();
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, default);
         }
 
-        private const int SharedPresentAcquireAlternatingRounds = 8;
-        private const uint SharedPresentAcquireProbeTimeoutMs = 2u;
+        private const uint SharedPresentAcquireBriefRetryTimeoutMs = 1u;
 
         private bool TryAcquireSharedPresentSlot(out int slot, out GpuTextureHandle targetSlot)
         {
@@ -1599,39 +1724,31 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 return false;
             }
 
-            int primary = _nextPresentSlot;
-            int secondary = primary ^ 1;
+            int slotCount = _presentSlots.Length;
+            int start = _nextPresentSlot % slotCount;
 
-            // Fast non-blocking probe of both ping-pong slots.
-            if (_presentSlots[primary].IsValid && _device.AcquireSharedTexture(_presentSlots[primary], timeoutMs: 0))
+            // Fast non-blocking probe across all triple-buffered shared present slots.
+            for (int i = 0; i < slotCount; i++)
             {
-                slot = primary;
-                targetSlot = _presentSlots[primary];
-                _nextPresentSlot = secondary;
-                return true;
-            }
-
-            if (_presentSlots[secondary].IsValid && _device.AcquireSharedTexture(_presentSlots[secondary], timeoutMs: 0))
-            {
-                slot = secondary;
-                targetSlot = _presentSlots[secondary];
-                _nextPresentSlot = primary;
-                return true;
-            }
-
-            // Contention path: alternate short waits across BOTH slots (~16 ms total) so the producer
-            // claims whichever slot the presentation thread finishes blitting first.
-            for (int round = 0; round < SharedPresentAcquireAlternatingRounds; round++)
-            {
-                int candidate = (round & 1) == 0 ? primary : secondary;
-                if (_presentSlots[candidate].IsValid
-                    && _device.AcquireSharedTexture(_presentSlots[candidate], timeoutMs: SharedPresentAcquireProbeTimeoutMs))
+                int candidate = (start + i) % slotCount;
+                if (_presentSlots[candidate].IsValid && _device.AcquireSharedTexture(_presentSlots[candidate], timeoutMs: 0u))
                 {
                     slot = candidate;
                     targetSlot = _presentSlots[candidate];
-                    _nextPresentSlot = candidate ^ 1;
+                    _nextPresentSlot = (candidate + 1) % slotCount;
                     return true;
                 }
+            }
+
+            // Single brief 1ms retry on the oldest slot to ride out transient compositor handoff
+            // without ever stalling the render worker for a full VSync interval.
+            if (_presentSlots[start].IsValid
+                && _device.AcquireSharedTexture(_presentSlots[start], timeoutMs: SharedPresentAcquireBriefRetryTimeoutMs))
+            {
+                slot = start;
+                targetSlot = _presentSlots[start];
+                _nextPresentSlot = (start + 1) % slotCount;
+                return true;
             }
 
             return false;
@@ -1647,7 +1764,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (_presentIsShared)
             {
                 return new D3D11SharedPresentBusyException(
-                    "D3D11 shared present could not acquire either keyed-mutex slot while both slots were transiently busy. " +
+                    "D3D11 shared present could not acquire any keyed-mutex slot while all shared slots were transiently busy. " +
                     "Zero-copy presentation is fail-closed and will not read pixels back to CPU.");
             }
 
@@ -1671,7 +1788,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var parameters = cameraColor?.ShaderParameters ?? default;
             if (parameters != _cameraColorParameters)
             {
-                _device.UpdateBuffer<NumericsVector4>(_cameraColorBuffer, [parameters]);
+                _device.UpdateBuffer(_cameraColorBuffer, MemoryMarshal.CreateReadOnlySpan(ref parameters, 1));
                 _cameraColorParameters = parameters;
             }
             bool externalPresent = HasExternalPresentTarget;
@@ -1705,7 +1822,6 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                     if (slot >= 0)
                     {
                         _device.ReleaseSharedTexture(targetSlot);
-                        _device.Flush();
                     }
                 }
             }
@@ -1749,7 +1865,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, 0, _cameraColorBuffer);
             _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveLinearSamplerSlot, _fallbackLinearClampSampler);
             _device.DrawVertices(3);
-            _device.ClearBindings();
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.ResolveSourceTexSlot, default);
         }
 
         private ShaderPreviewRenderer.GpuTexture CreateSolidInternalTexture2D(byte r, byte g, byte b, byte a, int wrapMode)

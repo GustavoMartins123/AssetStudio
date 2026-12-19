@@ -318,13 +318,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int align = Math.Max(256, _device.Capabilities.ConstantBufferOffsetAlignment);
             align = (int)BitOperations.RoundUpToPowerOf2((uint)align);
             int capacity = ((CbRingCapacityBytes + align - 1) / align) * align;
-            if (_device is D3D11PreviewDevice)
-            {
-                _cbRingAlignment = align;
-                _cbRingCapacity = capacity;
-                return true;
-            }
-            var buffer = _device.CreateBuffer<byte>(new byte[capacity], PreviewBufferKind.Constant, mutable: true);
+            GpuBufferHandle buffer = _device is D3D11PreviewDevice dx
+                ? dx.CreateConstantBuffer(capacity, dynamicWrite: true)
+                : _device.CreateBuffer<byte>(new byte[capacity], PreviewBufferKind.Constant, mutable: true);
             if (!buffer.IsValid)
                 throw new InvalidOperationException("Could not allocate the scene constant buffer.");
             _cbRingAlignment = align;
@@ -640,16 +636,19 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         private nint BeginCbRingChunkMap(int maxNeededBytes, out int startOffset)
         {
-            if (maxNeededBytes > _cbRingAllocatedBytes && _device is D3D11PreviewDevice dx)
+            if (maxNeededBytes > _cbRingAllocatedBytes)
             {
-                // Leave room for a second write without discarding the first.
                 int chunk = checked((maxNeededBytes + CbRingMaxSliceBytes - 1) & -CbRingMaxSliceBytes);
                 int bytes = chunk <= _cbRingCapacity / 2 ? chunk * 2 : Math.Max(chunk, _cbRingCapacity);
-                var buffer = dx.CreateConstantBuffer(bytes, dynamicWrite: true);
+                GpuBufferHandle buffer = _device is D3D11PreviewDevice dx
+                    ? dx.CreateConstantBuffer(bytes, dynamicWrite: true)
+                    : _device.CreateBuffer<byte>(new byte[bytes], PreviewBufferKind.Constant, mutable: true);
                 ReleaseBuffer(_cbRingBuffer);
                 _cbRingBuffer = buffer;
                 _cbRingAllocatedBytes = bytes;
+                _cbRingCapacity = Math.Max(_cbRingCapacity, bytes);
                 _cbRingOffset = 0;
+                BeginCbRingFrameWrapGuard();
             }
             bool noOverwrite = _cbRingOffset > 0
                 && _cbRingOffset + maxNeededBytes <= _cbRingAllocatedBytes
@@ -657,6 +656,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (!noOverwrite)
             {
                 _cbRingOffset = 0;
+                BeginCbRingFrameWrapGuard();
             }
             startOffset = _cbRingOffset;
             LastFrameCbRingMapCount++;
@@ -973,7 +973,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     var slice = _chunkSlices[sliceCursor++];
                     _device.SetConstantBufferRange(kind, cb.Slot, _cbRingBuffer, slice.ByteOffset, slice.ByteSize);
-                    if (trackBindState && _device.BackendKind == ShaderPreviewBackendKind.Direct3D11)
+                    if (trackBindState && _device.BackendKind is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
                     {
                         if (kind == ShaderPreviewProgramKind.Vertex && (uint)cb.Slot < 16u)
                         {
