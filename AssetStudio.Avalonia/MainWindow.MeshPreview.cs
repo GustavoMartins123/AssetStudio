@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using System;
 using System.Collections.Generic;
@@ -76,6 +77,40 @@ public partial class MainWindow
 
     private void OnMeshPreviewGeometryLoaded(bool fromCache)
     {
+        if (ShaderPreviewRendererFactory.Default.PreferredBackend is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
+        {
+            Dispatcher.UIThread.Post(async () =>
+            {
+                try
+                {
+                    if (IsWindowClosingOrClosed
+                        || GLPreviewControl == null
+                        || GLPreviewControl.IsScene3DMode
+                        || RightTabControl?.SelectedIndex != 0)
+                    {
+                        return;
+                    }
+                    await GLPreviewControl.RenderNativeMeshAsync().ConfigureAwait(true);
+                    if (!IsWindowClosingOrClosed
+                        && !GLPreviewControl.IsScene3DMode
+                        && GLPreviewControl.NativeMeshPresentationActive
+                        && SceneGpuPreviewHost != null
+                        && RightTabControl?.SelectedIndex == 0)
+                    {
+                        SceneGpuPreviewHost.IsVisible = true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Native mesh preview failed: {ex.Message}");
+                    GLPreviewControl?.ClearNativeMeshPresentation();
+                    if (SceneGpuPreviewHost != null && GLPreviewControl?.NativeScenePresentationActive != true)
+                    {
+                        SceneGpuPreviewHost.IsVisible = false;
+                    }
+                }
+            }, DispatcherPriority.Render);
+        }
         if (texturePreviewIdCounter != _activeMeshBadgePreviewId)
         {
             return;

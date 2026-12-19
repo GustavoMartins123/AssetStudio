@@ -1104,10 +1104,9 @@ public sealed class AssetEditCapabilityRegistry
                 break;
 
             case ContainerStorageKind.SplitArchive:
-                return Refused(
-                    query,
-                    "Split-archive containers (.splitN) cannot be rewritten in-place without an explicit split-archive rewriter; marked ReadOnly.",
-                    UnityFsBundleInvariants);
+                if (query.ContainerByteLength <= 0)
+                    return Refused(query, "Split editing requires the complete, reassembled SerializedFile.", CoreSerializedFileInvariants);
+                break;
 
             case ContainerStorageKind.StreamingOnly:
                 return Refused(
@@ -1245,16 +1244,18 @@ public sealed class AssetEditCapabilityRegistry
         }
 
         string fileName = Path.GetFileName(fullPath);
-        if (IsSplitArchiveFileName(fileName))
+        if (UnitySplitArchive.IsFragment(fileName))
         {
-            return new ContainerCapabilityProbeResult(
-                fullPath,
-                ContainerStorageKind.SplitArchive,
-                ContainerCompressionKind.Unknown,
-                null,
-                null,
-                null,
-                $"File '{fileName}' is a Unity split-archive fragment.");
+            try
+            {
+                using var split = UnitySplitArchive.Open(fullPath);
+                return split.Probe();
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or NotSupportedException)
+            {
+                return new ContainerCapabilityProbeResult(fullPath, ContainerStorageKind.SplitArchive,
+                    ContainerCompressionKind.Unknown, null, null, null, e.Message);
+            }
         }
 
         if (!File.Exists(fullPath))
@@ -1859,24 +1860,6 @@ public sealed class AssetEditCapabilityRegistry
         return false;
     }
 
-    private static bool IsSplitArchiveFileName(string fileName)
-    {
-        int idx = fileName.LastIndexOf(".split", StringComparison.OrdinalIgnoreCase);
-        if (idx < 0 || idx + 6 >= fileName.Length)
-        {
-            return false;
-        }
-
-        for (int i = idx + 6; i < fileName.Length; i++)
-        {
-            if (!char.IsAsciiDigit(fileName[i]))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
 }
 
 public sealed class AssetEditValidationResult
@@ -3787,6 +3770,17 @@ public sealed class AssetEditCommandHistory
 /// </summary>
 internal static class TypeTreeFieldPatcher
 {
+    private static TypeTree BindManagedReferences(TypeTree tree, ObjectReader reader, SerializedFile file,
+        Dictionary<string, GenericSerializedFieldPatch> patches)
+    {
+        if (!tree.m_Nodes.Any(n => n.m_Type == "ManagedReferencesRegistry" && n.m_Level == 1)) return tree;
+        var parsed = TypeTreeHelper.ReadType(tree, reader);
+        var layout = ManagedReferenceEditLayout.Resolve(file, tree, parsed)
+            ?? throw new InvalidDataException("Missing managed reference registry.");
+        reader.Reset();
+        return layout.Bind(tree, patches);
+    }
+
     public static bool TryReadFieldText(
         SerializedFile sourceFile,
         ObjectInfo info,
@@ -3807,6 +3801,13 @@ internal static class TypeTreeFieldPatcher
             var objReader = new ObjectReader(clonedReader, sourceFile, info);
             objReader.Reset();
             var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
+            var layout = ManagedReferenceEditLayout.Resolve(sourceFile, typeTree, parsed);
+            if (layout != null && layout.TryGetPayload(normalizedPath, out var entry, out string member))
+            {
+                typeTree = entry!.Schema;
+                parsed = entry.Data;
+                normalizedPath = member;
+            }
             if (TryResolveParsedValue(parsed, normalizedPath, out object? val))
             {
                 if (TryFindContractForPath(typeTree, normalizedPath, out var contract)
@@ -3889,6 +3890,17 @@ internal static class TypeTreeFieldPatcher
             using var clonedReader = sourceFile.reader.Clone();
             var reader = new ObjectReader(clonedReader, sourceFile, info);
             reader.Reset();
+
+            try
+            {
+                nodes = BindManagedReferences(typeTree, reader, sourceFile, patchByPath).m_Nodes;
+                nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+            }
+            catch (InvalidDataException ex)
+            {
+                issues.Add(new AssetEditValidationIssue("MANAGED_REFERENCE_UNSUPPORTED", AssetEditValidationSeverity.Error, ex.Message));
+                return;
+            }
 
             for (int i = 1; i < nodes.Count; i++)
             {
@@ -3987,9 +3999,13 @@ internal static class TypeTreeFieldPatcher
                         $"Edited object TypeTree consumed {objReader.Position - verifiedCtx.TargetInfo.byteStart} of {verifiedCtx.TargetInfo.byteSize} bytes.");
                 }
 
+                var layout = ManagedReferenceEditLayout.Resolve(verifiedCtx.SerializedFile, typeTree, parsed);
                 foreach (var kv in patchMap)
                 {
-                    VerifyPatchedValue(typeTree, parsed, kv.Key, kv.Value.ValueText);
+                    if (layout != null && layout.TryGetPayload(kv.Key, out var entry, out string member))
+                        VerifyPatchedValue(entry!.Schema, entry.Data, member, kv.Value.ValueText);
+                    else
+                        VerifyPatchedValue(typeTree, parsed, kv.Key, kv.Value.ValueText);
                 }
             });
     }
@@ -4078,7 +4094,7 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
-        if (IsManagedReferenceType(node.m_Type))
+        if (IsManagedReferenceType(node.m_Type) && !IsBoundLink(nodes, i, nextSibling, currentPath, patchMap))
         {
             ReportUnsupportedManagedReferenceTargets(
                 currentPath,
@@ -4325,6 +4341,8 @@ internal static class TypeTreeFieldPatcher
         inFr.Endian = EndianType.LittleEndian;
         var reader = new ObjectReader(inFr, ctx.SerializedFile, ctx.TargetInfo);
         reader.Reset();
+        nodes = BindManagedReferences(typeTree, reader, ctx.SerializedFile, patchMap).m_Nodes;
+        nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
         using var outMs = new MemoryStream(checked((int)ctx.TargetInfo.byteSize) + 128);
         long objStart = ctx.TargetInfo.byteStart;
@@ -4471,7 +4489,7 @@ internal static class TypeTreeFieldPatcher
             return;
         }
 
-        if (IsManagedReferenceType(node.m_Type))
+        if (IsManagedReferenceType(node.m_Type) && !IsBoundLink(nodes, i, nextSibling, currentPath, patchMap))
         {
             if (patchMap.Keys.Any(k => k == currentPath
                 || k.StartsWith(currentPath + ".", StringComparison.Ordinal)
@@ -4830,6 +4848,12 @@ internal static class TypeTreeFieldPatcher
 
     private static bool IsManagedReferenceType(string? typeName) =>
         StructuredTypeContractBuilder.IsManagedReferenceType(typeName);
+
+    private static bool IsBoundLink(List<TypeTreeNode> nodes, int index, int[] ends, string path,
+        Dictionary<string, GenericSerializedFieldPatch> patches) =>
+        ManagedReferenceEditLayout.IsLink(nodes[index].m_Type)
+        && ends[index] == index + 2 && nodes[index + 1].m_Name == "rid"
+        && patches.ContainsKey(path + ".rid") && nodes.Any(n => n.m_Type == "BoundRegistry");
 
     private static bool TryGetPPtrLayout(
         List<TypeTreeNode> nodes,

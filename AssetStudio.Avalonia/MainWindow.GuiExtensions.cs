@@ -63,6 +63,14 @@ public partial class MainWindow
             CancelPendingScene3DPreview();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;
+            if (SceneGpuPreviewHost != null)
+            {
+                SceneGpuPreviewHost.IsVisible = false;
+            }
+            if (SceneOverlayHost != null)
+            {
+                SceneOverlayHost.IsVisible = false;
+            }
             PreviewLabel.IsVisible = true;
             if (!IsSuppressingWorkspaceTabFeedback && ViewModel.WorkspaceTabs.ActiveTab?.HasScene3D == true)
             {
@@ -264,7 +272,16 @@ public partial class MainWindow
         ViewModel.Live2DPreview.IsActive = false;
         _live2DPreviewTimer?.Stop();
         ClearUiAndParticlePreviewState();
+        GLPreviewControl.ClearNativeMeshPresentation();
         GLPreviewControl.StopAnimation();
+        if (SceneGpuPreviewHost != null)
+        {
+            SceneGpuPreviewHost.IsVisible = false;
+        }
+        if (SceneOverlayHost != null)
+        {
+            SceneOverlayHost.IsVisible = false;
+        }
         TextPreviewBox.Text = string.Empty;
         TextPreviewBox.IsVisible = false;
         PreviewLabel.IsVisible = false;
@@ -1119,6 +1136,10 @@ public partial class MainWindow
                 ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
                 if (restoreSceneState != null)
                 {
+                    if (ViewModel.Scene3DPreview.IsWalkModeEnabled && !restoreSceneState.IsWalkModeEnabled)
+                    {
+                        ViewModel.Scene3DPreview.IsWalkModeEnabled = false;
+                    }
                     ViewModel.ApplyScene3DViewSettingsFromState(restoreSceneState, includeWalkMode: false);
                 }
                 useStreamingGpuUpload |= ViewModel.Scene3DPreview.IsShaderViewEnabled;
@@ -2132,6 +2153,14 @@ public partial class MainWindow
             TextPreviewBox.Text = string.Empty;
             TextPreviewBox.IsVisible = false;
             GLPreviewControl.IsVisible = false;
+            if (SceneGpuPreviewHost != null)
+            {
+                SceneGpuPreviewHost.IsVisible = false;
+            }
+            if (SceneOverlayHost != null)
+            {
+                SceneOverlayHost.IsVisible = false;
+            }
             TextureGLPreview.IsVisible = false;
             if (ImagePreviewBox != null)
             {

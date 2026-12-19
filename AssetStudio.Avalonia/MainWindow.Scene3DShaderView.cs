@@ -15,6 +15,7 @@ using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
 using Avalonia.Controls;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 
 namespace AssetStudio.Avalonia;
 
@@ -36,6 +37,9 @@ public partial class MainWindow
     private const int Scene3DShaderMaxSilentSharedBusyFrames = 8;
     private const long Scene3DShaderMaxPendingFastMeshBytes = 64L * 1024 * 1024;
     private const long Scene3DShaderWaveLohTrimAllocationIntervalBytes = 512L * 1024 * 1024;
+    private PreviewGpuSurface? _sceneGpuSurface;
+    private Task? _sceneGpuSurfaceInitialization;
+    private ShaderPreviewBackendKind? _sceneGpuSurfaceBackend;
 
     internal enum Scene3DShaderAssetState { Pending, Ready, Unsupported, InvalidTexture }
     internal enum Scene3DShaderMeshTier { None, FastUploaded, FullReady, Unsupported, CompactOnly }
@@ -1111,6 +1115,23 @@ public partial class MainWindow
         // Clear the GL control's pending frame synchronously BEFORE disposing the worker
         // so the GL render thread never dereferences a shared present handle from a torn-down device.
         GLPreviewControl?.SetScene3DShaderFrame(null);
+        GLPreviewControl?.NativeScenePresentationActive = false;
+        if (SceneGpuPreviewHost != null)
+        {
+            SceneGpuPreviewHost.IsVisible = false;
+        }
+        if (SceneOverlayHost != null)
+        {
+            SceneOverlayHost.IsVisible = false;
+        }
+        if (synchronousDispose)
+        {
+            _ = ResetSceneGpuSurfaceAsync();
+        }
+        else
+        {
+            _ = ResetSceneGpuSurfaceImportsAsync();
+        }
         GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
         GLPreviewControl?.SetSceneShaderGpuHiZActive(false);
         if (ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.IsShaderViewEnabled)
@@ -2012,7 +2033,16 @@ public partial class MainWindow
             if (displayModeChanged || meshDebugBlocksComposite || _scene3DShaderLastRenderedCount != 0 || _scene3DShaderHasRenderedUnifiedFrame)
             {
                 _scene3DShaderHasRenderedUnifiedFrame = false;
+                GLPreviewControl.NativeScenePresentationActive = false;
                 GLPreviewControl.SetScene3DShaderFrame(null);
+                if (SceneGpuPreviewHost != null)
+                {
+                    SceneGpuPreviewHost.IsVisible = false;
+                }
+                if (SceneOverlayHost != null)
+                {
+                    SceneOverlayHost.IsVisible = false;
+                }
                 UpdateScene3DShaderStatus(0, force: false);
             }
             return;
@@ -2050,6 +2080,19 @@ public partial class MainWindow
             return;
         }
 
+        if (_scene3DShaderSnapshot != null
+            && _scene3DShaderWorker is { IsRenderBusy: true }
+            && _scene3DShaderHasRenderedUnifiedFrame
+            && !displayModeChanged
+            && !needsMorePrep
+            && ReferenceEquals(_scene3DShaderSnapshot, ViewModel.Scene3DPreview.CurrentSnapshot))
+        {
+            // Keep dirtyVersion unconsumed and re-arm refresh so the worker continuation
+            // captures and renders the latest pose/camera immediately when the active frame finishes.
+            _scene3DShaderNeedsFrameRefresh = true;
+            return;
+        }
+
         var request = GLPreviewControl.CaptureScene3DShaderViewRequest();
         if (request == null || !ReferenceEquals(request.Snapshot, ViewModel.Scene3DPreview.CurrentSnapshot))
         {
@@ -2067,12 +2110,16 @@ public partial class MainWindow
             return;
         }
 
-        if (worker == null && GLPreviewControl.SharedOpenGlViewport == null
-            && ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
+        var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
+        bool isOpenGlPrimary = preferredBackend == ShaderPreviewBackendKind.OpenGL;
+        bool isNativeD3D11Primary = preferredBackend == ShaderPreviewBackendKind.Direct3D11;
+        if (worker == null && isOpenGlPrimary
+            && GLPreviewControl.SharedOpenGlViewport == null)
             return;
 
         bool zeroCopyUpgradedAfterGlInit = worker != null
             && !_scene3DShaderWorkerUsesVulkanZeroCopy
+            && !isNativeD3D11Primary
             && GLPreviewControl.SupportsZeroCopyD3D11Interop
             && (!_scene3DShaderWorkerCreatedWithSharedPresent
                 || _scene3DShaderWorkerAdapterLuid != GLPreviewControl.PreferredD3D11AdapterLuid);
@@ -2080,7 +2127,7 @@ public partial class MainWindow
         if (worker == null
             || _scene3DShaderAssetSession == null
             || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot)
-            || !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport)
+            || (isOpenGlPrimary && !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport))
             || zeroCopyUpgradedAfterGlInit)
         {
             isNewSnapshot = true;
@@ -2190,7 +2237,9 @@ public partial class MainWindow
         bool enableShadows = ViewModel.Scene3DPreview.EnableShadows;
         bool enableSkybox = ViewModel.Scene3DPreview.EnableSkybox;
         bool enableFog = ViewModel.Scene3DPreview.EnableSceneFog;
-        bool allowSharedPresent = GLPreviewControl.SupportsZeroCopyD3D11Interop || worker.OpenGlViewport != null;
+        bool allowSharedPresent = ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.Direct3D11
+            || GLPreviewControl.SupportsZeroCopyD3D11Interop
+            || worker.OpenGlViewport != null;
         bool requireVulkanPresent = _scene3DShaderWorkerUsesVulkanZeroCopy;
 
         long renderSequence = ++_scene3DShaderRenderSequence;
@@ -2258,6 +2307,13 @@ public partial class MainWindow
 
                         if (outcome.Skipped)
                         {
+                            if (ReferenceEquals(worker, _scene3DShaderWorker)
+                                && !worker.IsRenderBusy
+                                && (_scene3DShaderNeedsFrameRefresh
+                                    || (GLPreviewControl != null && GLPreviewControl.SceneShaderDirtyVersion != _scene3DShaderLastCapturedDirtyVersion)))
+                            {
+                                TickScene3DShaderView();
+                            }
                             return;
                         }
 
@@ -2267,11 +2323,15 @@ public partial class MainWindow
                             return;
                         }
 
+                        bool hasNativeVulkanFrame = outcome.Frame?.VulkanPresentPacket is { IsZeroCopy: true };
+                        bool hasNativeD3D11Frame = outcome.Frame is { SharedPresentHandle: not 0 };
+                        bool hasOpenGlFrame = GLPreviewControl != null
+                            && ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport)
+                            && (outcome.Frame?.VulkanPresentPacket is not { } packet
+                                || GLPreviewControl.IsRequestedVulkanSize(packet));
                         if (!MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode())
                             || ViewModel.Scene3DPreview.IsMeshDebugModeActive
-                            || GLPreviewControl == null
-                            || !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport)
-                            || (outcome.Frame?.VulkanPresentPacket is { } packet && !GLPreviewControl.IsRequestedVulkanSize(packet)))
+                            || (!hasNativeVulkanFrame && !hasNativeD3D11Frame && !hasOpenGlFrame))
                         {
                             ReleaseUnpresentedFrame(worker, outcome.Frame);
                             _scene3DShaderNeedsFrameRefresh = true;
@@ -2286,8 +2346,52 @@ public partial class MainWindow
                         }
                         _scene3DShaderLastRealDrawCount = outcome.RealDrawCount;
                         _scene3DShaderLastFallbackDrawCount = outcome.FallbackDrawCount;
-                        GLPreviewControl?.SetScene3DShaderFrame(outcome.Frame, renderedViewProj);
+                        if (hasNativeD3D11Frame
+                            && ShaderPreviewRendererFactory.Default.PreferredBackend
+                                == ShaderPreviewBackendKind.Direct3D11)
+                        {
+                            GLPreviewControl?.NativeScenePresentationActive = true;
+                            GLPreviewControl?.SetScene3DShaderFrame(null);
+                            SceneGpuPreviewHost.IsVisible = true;
+                            SceneOverlayHost.IsVisible = true;
+                            GLPreviewControl?.InvalidateSceneOverlay();
+                            _ = PresentSceneD3D11FrameAsync(
+                                outcome.Frame!,
+                                worker.DeviceAdapterLuid,
+                                generation).ContinueWith(
+                                static task => _ = task.Exception,
+                                TaskContinuationOptions.OnlyOnFaulted);
+                        }
+                        else if (hasNativeVulkanFrame
+                            && ShaderPreviewRendererFactory.Default.PreferredBackend
+                                == ShaderPreviewBackendKind.Vulkan
+                            && outcome.Frame?.VulkanPresentPacket is { } vulkanPacket)
+                        {
+                            GLPreviewControl?.NativeScenePresentationActive = true;
+                            GLPreviewControl?.SetScene3DShaderFrame(null);
+                            SceneGpuPreviewHost.IsVisible = true;
+                            SceneOverlayHost.IsVisible = true;
+                            GLPreviewControl?.InvalidateSceneOverlay();
+                            _ = PresentSceneVulkanFrameAsync(vulkanPacket, worker, generation).ContinueWith(
+                                static task => _ = task.Exception,
+                                TaskContinuationOptions.OnlyOnFaulted);
+                        }
+                        else
+                        {
+                            GLPreviewControl?.NativeScenePresentationActive = false;
+                            GLPreviewControl?.SetScene3DShaderFrame(outcome.Frame, renderedViewProj);
+                            SceneGpuPreviewHost.IsVisible = false;
+                            SceneOverlayHost.IsVisible = true;
+                            GLPreviewControl?.InvalidateSceneOverlay();
+                        }
                         UpdateScene3DShaderStatus(outcome.Frame?.RenderedItemIndices.Count ?? 0, force: false);
+                        if (ReferenceEquals(worker, _scene3DShaderWorker)
+                            && !worker.IsRenderBusy
+                            && (_scene3DShaderNeedsFrameRefresh
+                                || (GLPreviewControl != null && GLPreviewControl.SceneShaderDirtyVersion != _scene3DShaderLastCapturedDirtyVersion)))
+                        {
+                            TickScene3DShaderView();
+                        }
                     }
                     else if (task.Exception != null)
                     {
@@ -2385,6 +2489,53 @@ public partial class MainWindow
             hash.Add(0);
         }
 
+        if (request.WalkAvatar is { } walkAvatarSig)
+        {
+            hash.Add(1);
+            hash.Add(walkAvatarSig.GeometryVersion);
+            hash.Add(walkAvatarSig.WorldUnity);
+            hash.Add((int)walkAvatarSig.ShadingMode);
+            hash.Add(walkAvatarSig.OutlineWidthMeters);
+            hash.Add(walkAvatarSig.SkinPoseHash);
+            hash.Add(walkAvatarSig.HasExplicitLighting);
+            if (walkAvatarSig.HasExplicitLighting)
+            {
+                hash.Add(walkAvatarSig.LightDirUnity);
+                hash.Add(walkAvatarSig.LightColor);
+                hash.Add(walkAvatarSig.AmbientSky);
+                hash.Add(walkAvatarSig.AmbientGround);
+                hash.Add(walkAvatarSig.LocalLightCount);
+                if (walkAvatarSig.LocalLights is { } localLightsSig)
+                {
+                    int sigCount = Math.Min(Math.Min(walkAvatarSig.LocalLightCount, localLightsSig.Length), 4);
+                    for (int li = 0; li < sigCount; li++)
+                    {
+                        hash.Add(localLightsSig[li].PositionLH);
+                        hash.Add(localLightsSig[li].Range);
+                        hash.Add(localLightsSig[li].Color);
+                    }
+                }
+            }
+            if (walkAvatarSig.ContactShadow is { } contactShadowSig)
+            {
+                hash.Add(1);
+                hash.Add(contactShadowSig.WorldUnity);
+                hash.Add(contactShadowSig.Opacity);
+                hash.Add(contactShadowSig.LeftFootLocalXZ);
+                hash.Add(contactShadowSig.RightFootLocalXZ);
+                hash.Add(contactShadowSig.LeftFootStrength);
+                hash.Add(contactShadowSig.RightFootStrength);
+            }
+            else
+            {
+                hash.Add(0);
+            }
+        }
+        else
+        {
+            hash.Add(0);
+        }
+
         for (int i = 0; i < draws.Count; i++)
         {
             var draw = draws[i];
@@ -2470,6 +2621,8 @@ public partial class MainWindow
             var liveEdited = request.LiveEditedItemIndices;
             bool hasLiveEdited = liveEdited != null && liveEdited.Count > 0;
             bool hasProbes = probes.Length > 0;
+
+            renderer.SetWalkAvatar(request.WalkAvatar);
 
             for (int i = 0; i < items.Count; i++)
             {
@@ -2774,9 +2927,19 @@ public partial class MainWindow
         ClearScene3DShaderSceneState(clearStreamCaches: !preserveStreamCache);
         EnsureStreamCacheBoundToSnapshot(snapshot);
 
-        // Serialize new worker & session construction strictly AFTER previous scene teardown completes
-        // so two full scenes never coexist in RAM or VRAM simultaneously (zero UI thread blocking).
-        if (teardownTask.IsCompleted)
+        var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
+        Task<PreviewGpuSurface?>? surfaceInitTask = null;
+        if (preferredBackend is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan
+            && !IsSceneGpuSurfaceReadyForBackend(preferredBackend.Value)
+            && SceneGpuPreviewHost is { } gpuHost
+            && gpuHost.IsAttachedToVisualTree())
+        {
+            surfaceInitTask = TryPrepareSceneGpuSurfaceAsync(preferredBackend.Value);
+        }
+
+        // Serialize new worker & session construction strictly AFTER previous scene teardown
+        // and native compositor surface LUID initialization complete (zero UI thread blocking).
+        if (teardownTask.IsCompleted && surfaceInitTask == null)
         {
             _scene3DShaderPendingTransitionSnapshot = null;
             _scene3DShaderPendingTransitionGeneration = 0;
@@ -2788,34 +2951,49 @@ public partial class MainWindow
         _scene3DShaderPendingTransitionGeneration = generation;
         ViewModel.Scene3DPreview.ShaderViewStatusText = "Switching scene...";
 
-        _ = _scene3DShaderTransitionGate.ScheduleAfterTeardownAsync(
-            teardownTask,
-            prepToken,
-            () => Dispatcher.UIThread.Post(() =>
-            {
-                if (generation != _scene3DShaderGeneration
-                    || prepToken.IsCancellationRequested
-                    || IsWindowClosingOrClosed
-                    || !ViewModel.Scene3DPreview.IsSceneModeActive
-                    || !ViewModel.Scene3DPreview.IsShaderViewEnabled)
-                {
-                    return;
-                }
+        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request, generation, prepToken)
+            .ContinueWith(static task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
+    }
 
-                _scene3DShaderPendingTransitionSnapshot = null;
-                _scene3DShaderPendingTransitionGeneration = 0;
-                if (!ReferenceEquals(ViewModel.Scene3DPreview.CurrentSnapshot, snapshot))
-                {
-                    return;
-                }
+    private async Task CompleteSceneTransitionAsync(
+        Task teardownTask,
+        Task<PreviewGpuSurface?>? surfaceInitTask,
+        Scene3DPreviewSnapshot snapshot,
+        Scene3DShaderViewRequest request,
+        int generation,
+        CancellationToken prepToken)
+    {
+        if (!teardownTask.IsCompleted)
+        {
+            try { await teardownTask.ConfigureAwait(true); } catch { }
+        }
+        if (surfaceInitTask != null)
+        {
+            try { await surfaceInitTask.ConfigureAwait(true); } catch { }
+        }
 
-                var freshRequest = GLPreviewControl?.CaptureScene3DShaderViewRequest();
-                CompleteWorkerInitializationForSnapshot(
-                    freshRequest != null && ReferenceEquals(freshRequest.Snapshot, snapshot) ? freshRequest : request,
-                    generation,
-                    prepToken);
-                TickScene3DShaderView();
-            }, DispatcherPriority.Normal));
+        if (generation != _scene3DShaderGeneration
+            || prepToken.IsCancellationRequested
+            || IsWindowClosingOrClosed
+            || !ViewModel.Scene3DPreview.IsSceneModeActive
+            || !ViewModel.Scene3DPreview.IsShaderViewEnabled)
+        {
+            return;
+        }
+
+        _scene3DShaderPendingTransitionSnapshot = null;
+        _scene3DShaderPendingTransitionGeneration = 0;
+        if (!ReferenceEquals(ViewModel.Scene3DPreview.CurrentSnapshot, snapshot))
+        {
+            return;
+        }
+
+        var freshRequest = GLPreviewControl?.CaptureScene3DShaderViewRequest();
+        CompleteWorkerInitializationForSnapshot(
+            freshRequest != null && ReferenceEquals(freshRequest.Snapshot, snapshot) ? freshRequest : request,
+            generation,
+            prepToken);
+        TickScene3DShaderView();
     }
 
     private void CompleteWorkerInitializationForSnapshot(
@@ -2829,20 +3007,17 @@ public partial class MainWindow
         }
 
         var snapshot = request.Snapshot;
-        bool useVulkan = ShaderPreviewRendererFactory.Default.PreferredBackend
-            == ShaderPreviewBackendKind.Vulkan;
-        long? preferredLuid = GLPreviewControl?.PreferredD3D11AdapterLuid;
-        bool enableSharedPresent = GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
+        var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
+        bool useVulkan = preferredBackend == ShaderPreviewBackendKind.Vulkan;
+        long? preferredLuid = preferredBackend.HasValue
+            && _sceneGpuSurface is { AdapterLuid: > 0 } gpuSurface
+            && gpuSurface.BackendKind == preferredBackend
+            ? gpuSurface.AdapterLuid
+            : (useVulkan ? null : GLPreviewControl?.PreferredD3D11AdapterLuid);
+        bool enableSharedPresent = preferredBackend == ShaderPreviewBackendKind.Direct3D11
+            || GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
         if (useVulkan)
         {
-            if (GLPreviewControl is null || !GLPreviewControl.SupportsZeroCopyVulkanInterop)
-            {
-                throw new Scene3DShaderDeviceInitializationException(
-                    GLPreviewControl?.VulkanZeroCopyUnavailableReason
-                    ?? "Vulkan shader preview requires a shared viewport.",
-                    new PlatformNotSupportedException("Vulkan zero-copy viewport interop is unavailable."));
-            }
-
             var vulkanWorker = Scene3DShaderViewWorker.CreateForVulkan(
                 new VulkanContextOptions(PreferredAdapterLuid: preferredLuid),
                 enableZeroCopyPresent: true);
@@ -2850,13 +3025,8 @@ public partial class MainWindow
             _scene3DShaderWorkerCreatedWithSharedPresent = false;
             _scene3DShaderWorkerAdapterLuid = preferredLuid;
             _scene3DShaderWorkerUsesVulkanZeroCopy = true;
-            GLPreviewControl.ConfigureVulkanZeroCopyCallbacks(
-                packet => TryExportVulkanPresentSlotSafe(vulkanWorker, packet),
-                (packet, signaled) => NotifyVulkanPresentConsumerCompletedSafe(vulkanWorker, packet, signaled),
-                packet => FlushVulkanPresentSlotForFenceConsumerSafe(vulkanWorker, packet),
-                packet => DiscardVulkanFrame(vulkanWorker, packet));
         }
-        else if (ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
+        else if (preferredBackend == ShaderPreviewBackendKind.OpenGL)
         {
             if (GLPreviewControl?.SharedOpenGlViewport is not { IsActive: true } viewport)
                 return;
@@ -2892,6 +3062,249 @@ public partial class MainWindow
 
         // Load Skybox, Environment Reflection, Lightmaps, and ReflectionProbes off the UI thread.
         StartScene3DShaderEnvironmentLoadAsync(_scene3DShaderWorker, _scene3DShaderAssetSession, request, generation, prepToken);
+    }
+
+    private bool IsSceneGpuSurfaceReadyForBackend(ShaderPreviewBackendKind backend) =>
+        _sceneGpuSurface is { Ready: true } surface
+        && surface.BackendKind == backend
+        && _sceneGpuSurfaceBackend == backend
+        && _sceneGpuSurfaceInitialization is { IsCompletedSuccessfully: true };
+
+    private async Task<PreviewGpuSurface?> TryPrepareSceneGpuSurfaceAsync(ShaderPreviewBackendKind backend)
+    {
+        try
+        {
+            return await EnsureSceneGpuSurfaceAsync(backend).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            LogScene3DShaderWarningOnce(
+                "gpu-surface-preinit",
+                ex.Message,
+                $"Native {backend} preview surface pre-initialization failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    private async Task<PreviewGpuSurface> EnsureSceneGpuSurfaceAsync(ShaderPreviewBackendKind backend)
+    {
+        var host = SceneGpuPreviewHost;
+        if (host == null)
+            throw new InvalidOperationException("Native preview host is unavailable.");
+
+        var surface = _sceneGpuSurface;
+        var initialization = _sceneGpuSurfaceInitialization;
+        bool needsReset = surface != null
+            && (_sceneGpuSurfaceBackend != backend
+                || initialization is { IsFaulted: true } or { IsCanceled: true }
+                || (initialization is { IsCompletedSuccessfully: true } && !surface.Ready));
+        if (needsReset)
+        {
+            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
+            surface = null;
+            initialization = null;
+        }
+
+        surface = _sceneGpuSurface;
+        if (surface == null)
+        {
+            surface = new PreviewGpuSurface(host);
+            _sceneGpuSurface = surface;
+            _sceneGpuSurfaceBackend = backend;
+            initialization = surface.InitializeAsync(backend);
+            _sceneGpuSurfaceInitialization = initialization;
+        }
+        else
+        {
+            initialization = _sceneGpuSurfaceInitialization;
+            if (initialization == null)
+            {
+                initialization = surface.InitializeAsync(backend);
+                _sceneGpuSurfaceInitialization = initialization;
+            }
+        }
+
+        try
+        {
+            await initialization.ConfigureAwait(true);
+            if (!ReferenceEquals(_sceneGpuSurface, surface) || !surface.Ready)
+                throw new InvalidOperationException("The native preview surface was reset during initialization.");
+            return surface;
+        }
+        catch
+        {
+            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
+            throw;
+        }
+    }
+
+    private bool IsScenePresentGenerationCurrent(int generation) =>
+        generation == _scene3DShaderGeneration
+        && !IsWindowClosingOrClosed
+        && ViewModel.Scene3DPreview.IsShaderViewEnabled
+        && ViewModel.Scene3DPreview.IsSceneModeActive
+        && MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode())
+        && !ViewModel.Scene3DPreview.IsMeshDebugModeActive;
+
+    private async Task PresentSceneD3D11FrameAsync(
+        Scene3DShaderFrame frame,
+        long? rendererAdapterLuid,
+        int generation)
+    {
+        var host = SceneGpuPreviewHost;
+        if (host == null || !IsScenePresentGenerationCurrent(generation))
+        {
+            return;
+        }
+
+        PreviewGpuSurface? surface = null;
+        try
+        {
+            surface = await EnsureSceneGpuSurfaceAsync(ShaderPreviewBackendKind.Direct3D11).ConfigureAwait(true);
+            if (!IsScenePresentGenerationCurrent(generation))
+            {
+                return;
+            }
+
+            if (rendererAdapterLuid is not > 0
+                || surface.AdapterLuid is not > 0
+                || rendererAdapterLuid.Value != surface.AdapterLuid.Value)
+            {
+                throw new InvalidOperationException(
+                    rendererAdapterLuid is > 0 && surface.AdapterLuid is > 0
+                        ? $"The Direct3D 11 preview adapter does not match the compositor adapter (renderer 0x{rendererAdapterLuid.Value:X16}, compositor 0x{surface.AdapterLuid.Value:X16})."
+                        : "The Direct3D 11 preview adapter or compositor adapter LUID is unavailable.");
+            }
+
+            await surface.PresentSharedHandleAsync(
+                frame.SharedPresentHandle,
+                frame.Width,
+                frame.Height,
+                frame.PresentSlotIndex >= 0 ? frame.PresentSlotIndex : 0).ConfigureAwait(true);
+            if (IsScenePresentGenerationCurrent(generation))
+            {
+                host.IsVisible = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!IsScenePresentGenerationCurrent(generation))
+            {
+                return;
+            }
+            LogScene3DShaderWarningOnce(
+                "d3d11-present",
+                ex.Message,
+                $"Direct3D 11 scene present failed: {ex.Message}");
+            GLPreviewControl?.NativeScenePresentationActive = false;
+            GLPreviewControl?.InvalidateSceneOverlay();
+            host.IsVisible = false;
+            if (SceneOverlayHost != null)
+            {
+                SceneOverlayHost.IsVisible = false;
+            }
+            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
+        }
+    }
+
+    private async Task ResetSceneGpuSurfaceImportsAsync()
+    {
+        var surface = _sceneGpuSurface;
+        if (surface == null)
+        {
+            return;
+        }
+        try
+        {
+            await surface.ResetAsync().ConfigureAwait(true);
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task ResetSceneGpuSurfaceAsync(PreviewGpuSurface? expectedSurface = null)
+    {
+        var surface = _sceneGpuSurface;
+        if (expectedSurface != null && !ReferenceEquals(surface, expectedSurface))
+        {
+            return;
+        }
+        _sceneGpuSurface = null;
+        _sceneGpuSurfaceInitialization = null;
+        _sceneGpuSurfaceBackend = null;
+        if (SceneGpuPreviewHost != null)
+        {
+            SceneGpuPreviewHost.IsVisible = false;
+        }
+        if (surface != null)
+        {
+            await surface.DisposeAsync().ConfigureAwait(true);
+        }
+    }
+
+    private Task<PreviewGpuSurface> GetNativeMeshSurfaceAsync()
+    {
+        var backend = ShaderPreviewRendererFactory.Default.PreferredBackend
+            ?? throw new PlatformNotSupportedException("No graphics backend is available.");
+        return EnsureSceneGpuSurfaceAsync(backend);
+    }
+
+    private async Task PresentSceneVulkanFrameAsync(
+        VulkanZeroCopyFramePacket packet,
+        Scene3DShaderViewWorker worker,
+        int generation)
+    {
+        var host = SceneGpuPreviewHost;
+        if (host == null || !IsScenePresentGenerationCurrent(generation))
+        {
+            DiscardVulkanFrame(worker, packet);
+            return;
+        }
+
+        PreviewGpuSurface? surface = null;
+        try
+        {
+            surface = await EnsureSceneGpuSurfaceAsync(ShaderPreviewBackendKind.Vulkan).ConfigureAwait(true);
+            if (!IsScenePresentGenerationCurrent(generation))
+            {
+                DiscardVulkanFrame(worker, packet);
+                return;
+            }
+            await surface.Vulkan.PresentAsync(
+                packet,
+                frame => Task.Run(() => TryExportVulkanPresentSlotSafe(worker, frame)),
+                async (frame, signaled) =>
+                {
+                    NotifyVulkanPresentConsumerCompletedSafe(worker, frame, signaled);
+                    await Task.CompletedTask;
+                })
+                .ConfigureAwait(true);
+            if (IsScenePresentGenerationCurrent(generation))
+            {
+                host.IsVisible = true;
+            }
+        }
+        catch (Exception ex)
+        {
+            DiscardVulkanFrame(worker, packet);
+            if (!IsScenePresentGenerationCurrent(generation))
+            {
+                return;
+            }
+            LogScene3DShaderWarningOnce(
+                "vulkan-present",
+                ex.Message,
+                $"Vulkan scene present failed: {ex.Message}");
+            GLPreviewControl?.NativeScenePresentationActive = false;
+            GLPreviewControl?.InvalidateSceneOverlay();
+            host.IsVisible = false;
+            if (SceneOverlayHost != null)
+            {
+                SceneOverlayHost.IsVisible = false;
+            }
+            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
+        }
     }
 
     private static void ReleaseUnpresentedFrame(Scene3DShaderViewWorker worker, Scene3DShaderFrame? frame)

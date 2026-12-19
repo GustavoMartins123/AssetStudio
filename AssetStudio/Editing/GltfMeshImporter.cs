@@ -17,6 +17,9 @@ public sealed record SubMeshReplacementSpec(
     Vector3 LocalAabbCenter,
     Vector3 LocalAabbExtent);
 
+public sealed record BlendShapeReplacementSpec(
+    string Name, float[]? Positions, float[]? Normals, float[]? Tangents);
+
 public sealed class MeshReplacementSpec
 {
     public string Name { get; init; } = string.Empty;
@@ -27,6 +30,25 @@ public sealed class MeshReplacementSpec
     public float[]? Colors { get; init; }
     public float[]? UV0 { get; init; }
     public float[]? UV1 { get; init; }
+    public float[]? UV2 { get; init; }
+    public float[]? UV3 { get; init; }
+    public float[]? UV4 { get; init; }
+    public float[]? UV5 { get; init; }
+    public float[]? UV6 { get; init; }
+    public float[]? UV7 { get; init; }
+
+    public float[]? GetUV(int channel) => channel switch
+    {
+        0 => UV0, 1 => UV1, 2 => UV2, 3 => UV3,
+        4 => UV4, 5 => UV5, 6 => UV6, 7 => UV7,
+        _ => throw new ArgumentOutOfRangeException(nameof(channel))
+    };
+
+    public BlendShapeReplacementSpec[] BlendShapes { get; init; } = [];
+    public Matrix4x4[] BindPoses { get; init; } = [];
+    public string[] BonePaths { get; init; } = [];
+    public string? RootBonePath { get; init; }
+    public int InfluencesPerVertex { get; init; } = 4;
     public float[]? BoneWeights { get; init; }
     public uint[]? BoneIndices { get; init; }
     public uint[] Indices { get; init; } = Array.Empty<uint>();
@@ -44,7 +66,7 @@ public sealed class MeshReplacementSpec
 /// Unity left-handed space (<c>(-x, y, z)</c>, flipped UV <c>(u, 1-v)</c>, reversed triangle winding)
 /// so exported .glb meshes edited in Blender or other DCC tools round-trip accurately back into Unity Mesh assets.
 /// </summary>
-public static class GltfMeshImporter
+public static partial class GltfMeshImporter
 {
     private const uint GlbMagic = 0x46546C67u;        // "glTF"
     private const uint GlbVersion2 = 2u;
@@ -200,13 +222,14 @@ public static class GltfMeshImporter
             ? (nameEl.GetString() ?? string.Empty)
             : string.Empty;
 
+        var skin = ReadSkin(root, startMesh, endMesh, accessors, bufferViews, buffers);
         var primitives = new List<ExtractedPrimitive>();
         for (int m = startMesh; m < endMesh; m++)
         {
             var meshObj = meshesEl[m];
             if (!meshObj.TryGetProperty("primitives", out var primsEl) || primsEl.ValueKind != JsonValueKind.Array)
             {
-                continue;
+                throw new InvalidDataException($"Mesh {m} has no primitive array.");
             }
 
             foreach (var primEl in primsEl.EnumerateArray())
@@ -231,31 +254,28 @@ public static class GltfMeshImporter
 
                 float[] gltfPos = ReadFloatAccessor(accessors[posAccEl.GetInt32()], bufferViews, buffers, expectedComponents: 3, out int vCount);
                 if (vCount == 0)
-                {
-                    continue;
-                }
+                    throw new InvalidDataException("An empty primitive cannot be reimported.");
 
-                float[]? gltfNorm = attrsEl.TryGetProperty("NORMAL", out var normAccEl)
-                    ? ReadFloatAccessor(accessors[normAccEl.GetInt32()], bufferViews, buffers, expectedComponents: 3, out _)
-                    : null;
-                float[]? gltfTan = attrsEl.TryGetProperty("TANGENT", out var tanAccEl)
-                    ? ReadFloatAccessor(accessors[tanAccEl.GetInt32()], bufferViews, buffers, expectedComponents: 4, out _)
-                    : null;
-                float[]? gltfUv0 = attrsEl.TryGetProperty("TEXCOORD_0", out var uv0AccEl)
-                    ? ReadFloatAccessor(accessors[uv0AccEl.GetInt32()], bufferViews, buffers, expectedComponents: 2, out _)
-                    : null;
-                float[]? gltfUv1 = attrsEl.TryGetProperty("TEXCOORD_1", out var uv1AccEl)
-                    ? ReadFloatAccessor(accessors[uv1AccEl.GetInt32()], bufferViews, buffers, expectedComponents: 2, out _)
-                    : null;
+                float[]? gltfNorm = ReadAttribute(attrsEl, "NORMAL", 3, vCount, accessors, bufferViews, buffers);
+                float[]? gltfTan = ReadAttribute(attrsEl, "TANGENT", 4, vCount, accessors, bufferViews, buffers);
+                var uvs = new float[]?[8];
+                foreach (var attribute in attrsEl.EnumerateObject())
+                {
+                    if (!attribute.Name.StartsWith("TEXCOORD_", StringComparison.Ordinal)) continue;
+                    if (!int.TryParse(attribute.Name.AsSpan(9), out int channel) || (uint)channel >= 8
+                        || attribute.Name != $"TEXCOORD_{channel}" || uvs[channel] != null)
+                        throw new InvalidDataException($"Unsupported or duplicate Unity UV channel '{attribute.Name}'.");
+                    var uv = ReadAttribute(attrsEl, attribute.Name, 2, vCount, accessors, bufferViews, buffers)!;
+                    for (int i = 1; i < uv.Length; i += 2) uv[i] = 1f - uv[i];
+                    uvs[channel] = uv;
+                }
                 float[]? gltfColor = attrsEl.TryGetProperty("COLOR_0", out var colAccEl)
                     ? ReadColor4Accessor(accessors[colAccEl.GetInt32()], bufferViews, buffers)
                     : null;
-                float[]? gltfWeights = attrsEl.TryGetProperty("WEIGHTS_0", out var wAccEl)
-                    ? ReadFloatAccessor(accessors[wAccEl.GetInt32()], bufferViews, buffers, expectedComponents: 4, out _)
-                    : null;
-                uint[]? gltfJoints = attrsEl.TryGetProperty("JOINTS_0", out var jAccEl)
-                    ? ReadUIntVec4Accessor(accessors[jAccEl.GetInt32()], bufferViews, buffers)
-                    : null;
+                if (gltfColor != null && (gltfColor.Length != checked(4 * vCount) || !gltfColor.All(float.IsFinite)))
+                    throw new InvalidDataException("Invalid COLOR_0 data or vertex count.");
+                var (weights, joints, influences) = ReadWeights(attrsEl, vCount, skin, accessors, bufferViews, buffers);
+                var shapes = ReadBlendShapes(meshObj, primEl, vCount, accessors, bufferViews, buffers);
 
                 uint[] gltfIndices;
                 if (primEl.TryGetProperty("indices", out var idxAccEl))
@@ -298,49 +318,20 @@ public static class GltfMeshImporter
                     unityIndices[i + 2] = i1;
                 }
 
-                float[]? unityNorm = null;
-                if (gltfNorm != null && gltfNorm.Length >= vCount * 3)
+                float[] unityNorm = gltfNorm != null
+                    ? ReflectX(gltfNorm)
+                    : ComputeSmoothNormals(unityPos, unityIndices, vCount);
+                if (gltfTan != null)
                 {
-                    unityNorm = new float[vCount * 3];
                     for (int v = 0; v < vCount; v++)
                     {
-                        unityNorm[v * 3 + 0] = -gltfNorm[v * 3 + 0];
-                        unityNorm[v * 3 + 1] = gltfNorm[v * 3 + 1];
-                        unityNorm[v * 3 + 2] = gltfNorm[v * 3 + 2];
-                    }
-                }
-                else
-                {
-                    unityNorm = ComputeSmoothNormals(unityPos, unityIndices, vCount);
-                }
-
-                float[]? unityTan = null;
-                if (gltfTan != null && gltfTan.Length >= vCount * 4)
-                {
-                    unityTan = new float[vCount * 4];
-                    for (int v = 0; v < vCount; v++)
-                    {
-                        unityTan[v * 4 + 0] = -gltfTan[v * 4 + 0];
-                        unityTan[v * 4 + 1] = gltfTan[v * 4 + 1];
-                        unityTan[v * 4 + 2] = gltfTan[v * 4 + 2];
-                        unityTan[v * 4 + 3] = -gltfTan[v * 4 + 3];
+                        gltfTan[v * 4] *= -1;
+                        gltfTan[v * 4 + 3] *= -1;
                     }
                 }
 
-                float[]? unityUv0 = FlipUvVertical(gltfUv0, vCount);
-                float[]? unityUv1 = FlipUvVertical(gltfUv1, vCount);
-
-                primitives.Add(new ExtractedPrimitive(
-                    vCount,
-                    unityPos,
-                    unityNorm,
-                    unityTan,
-                    gltfColor,
-                    unityUv0,
-                    unityUv1,
-                    gltfWeights,
-                    gltfJoints,
-                    unityIndices));
+                primitives.Add(new ExtractedPrimitive(vCount, unityPos, unityNorm, gltfTan, gltfColor, uvs,
+                    weights, joints, influences, shapes, unityIndices));
             }
         }
 
@@ -349,24 +340,22 @@ public static class GltfMeshImporter
             throw new InvalidDataException("Selected glTF mesh contains no valid triangle primitives.");
         }
 
-        bool anyNormals = primitives.Any(p => p.Normals != null);
-        bool anyTangents = primitives.Any(p => p.Tangents != null);
-        bool anyColors = primitives.Any(p => p.Colors != null);
-        bool anyUv0 = primitives.Any(p => p.UV0 != null);
-        bool anyUv1 = primitives.Any(p => p.UV1 != null);
-        bool anySkin = primitives.Any(p => p.Weights != null && p.Joints != null);
-
+        var first = primitives[0];
         int totalVertices = primitives.Sum(p => p.VertexCount);
         int totalIndices = primitives.Sum(p => p.Indices.Length);
 
         var mergedPos = new float[checked(totalVertices * 3)];
-        float[]? mergedNorm = anyNormals ? new float[checked(totalVertices * 3)] : null;
-        float[]? mergedTan = anyTangents ? new float[checked(totalVertices * 4)] : null;
-        float[]? mergedCol = anyColors ? new float[checked(totalVertices * 4)] : null;
-        float[]? mergedUv0 = anyUv0 ? new float[checked(totalVertices * 2)] : null;
-        float[]? mergedUv1 = anyUv1 ? new float[checked(totalVertices * 2)] : null;
-        float[]? mergedWeights = anySkin ? new float[checked(totalVertices * 4)] : null;
-        uint[]? mergedJoints = anySkin ? new uint[checked(totalVertices * 4)] : null;
+        var mergedNorm = new float[mergedPos.Length];
+        float[]? mergedTan = first.Tangents != null ? new float[checked(totalVertices * 4)] : null;
+        float[]? mergedCol = first.Colors != null ? new float[checked(totalVertices * 4)] : null;
+        var mergedUvs = new float[]?[8];
+        for (int channel = 0; channel < 8; channel++)
+            if (first.Uvs[channel] != null) mergedUvs[channel] = new float[checked(totalVertices * 2)];
+        int influenceCount = primitives.Max(p => p.Influences);
+        float[]? mergedWeights = skin != null ? new float[checked(totalVertices * influenceCount)] : null;
+        uint[]? mergedJoints = skin != null ? new uint[checked(totalVertices * influenceCount)] : null;
+        var mergedShapes = MergeShapes(primitives, totalVertices);
+
         var mergedIndices = new uint[totalIndices];
         var subMeshes = new SubMeshReplacementSpec[primitives.Count];
 
@@ -391,45 +380,18 @@ public static class GltfMeshImporter
                 ExpandBounds(x, y, z, ref globalMin, ref globalMax);
             }
 
-            if (mergedNorm != null)
-            {
-                if (prim.Normals != null)
-                    Array.Copy(prim.Normals, 0, mergedNorm, vCursor * 3, prim.VertexCount * 3);
-                else
-                    for (int v = 0; v < prim.VertexCount; v++) mergedNorm[(vCursor + v) * 3 + 1] = 1f;
-            }
-            if (mergedTan != null)
-            {
-                if (prim.Tangents != null)
-                    Array.Copy(prim.Tangents, 0, mergedTan, vCursor * 4, prim.VertexCount * 4);
-                else
-                    for (int v = 0; v < prim.VertexCount; v++)
-                    {
-                        mergedTan[(vCursor + v) * 4 + 0] = 1f;
-                        mergedTan[(vCursor + v) * 4 + 3] = 1f;
-                    }
-            }
-            if (mergedCol != null)
-            {
-                if (prim.Colors != null)
-                    Array.Copy(prim.Colors, 0, mergedCol, vCursor * 4, prim.VertexCount * 4);
-                else
-                    for (int v = 0; v < prim.VertexCount * 4; v++) mergedCol[vCursor * 4 + v] = 1f;
-            }
-            if (mergedUv0 != null && prim.UV0 != null)
-                Array.Copy(prim.UV0, 0, mergedUv0, vCursor * 2, prim.VertexCount * 2);
-            if (mergedUv1 != null && prim.UV1 != null)
-                Array.Copy(prim.UV1, 0, mergedUv1, vCursor * 2, prim.VertexCount * 2);
+            Array.Copy(prim.Normals, 0, mergedNorm, vCursor * 3, prim.Normals.Length);
+            CopyAttribute(prim.Tangents, mergedTan, vCursor * 4, "TANGENT");
+            CopyAttribute(prim.Colors, mergedCol, vCursor * 4, "COLOR_0");
+            for (int channel = 0; channel < 8; channel++)
+                CopyAttribute(prim.Uvs[channel], mergedUvs[channel], vCursor * 2, $"TEXCOORD_{channel}");
             if (mergedWeights != null && mergedJoints != null)
             {
-                if (prim.Weights != null && prim.Joints != null)
+                for (int v = 0; v < prim.VertexCount; v++)
                 {
-                    Array.Copy(prim.Weights, 0, mergedWeights, vCursor * 4, prim.VertexCount * 4);
-                    Array.Copy(prim.Joints, 0, mergedJoints, vCursor * 4, prim.VertexCount * 4);
-                }
-                else
-                {
-                    for (int v = 0; v < prim.VertexCount; v++) mergedWeights[(vCursor + v) * 4] = 1f;
+                    int start = (v + vCursor) * influenceCount;
+                    Array.Copy(prim.Weights!, v * prim.Influences, mergedWeights, start, prim.Influences);
+                    Array.Copy(prim.Joints!, v * prim.Influences, mergedJoints, start, prim.Influences);
                 }
             }
 
@@ -458,8 +420,13 @@ public static class GltfMeshImporter
             Normals = mergedNorm,
             Tangents = mergedTan,
             Colors = mergedCol,
-            UV0 = mergedUv0,
-            UV1 = mergedUv1,
+            UV0 = mergedUvs[0], UV1 = mergedUvs[1], UV2 = mergedUvs[2], UV3 = mergedUvs[3],
+            UV4 = mergedUvs[4], UV5 = mergedUvs[5], UV6 = mergedUvs[6], UV7 = mergedUvs[7],
+            BlendShapes = mergedShapes,
+            BindPoses = skin?.BindPoses ?? [],
+            BonePaths = skin?.BonePaths ?? [],
+            RootBonePath = skin?.RootPath,
+            InfluencesPerVertex = influenceCount,
             BoneWeights = mergedWeights,
             BoneIndices = mergedJoints,
             Indices = mergedIndices,
@@ -474,13 +441,14 @@ public static class GltfMeshImporter
     private sealed record ExtractedPrimitive(
         int VertexCount,
         float[] Positions,
-        float[]? Normals,
+        float[] Normals,
         float[]? Tangents,
         float[]? Colors,
-        float[]? UV0,
-        float[]? UV1,
+        float[]?[] Uvs,
         float[]? Weights,
         uint[]? Joints,
+        int Influences,
+        BlendShapeReplacementSpec[] Shapes,
         uint[] Indices);
 
     private static List<byte[]> ResolveBuffers(JsonElement root, byte[]? embeddedBin, string baseDir)
@@ -551,6 +519,7 @@ public static class GltfMeshImporter
                 values[i * compCount + c] = ReadComponentAsFloat(span.Slice(elemOffset + c * compSize, compSize), compType, normalized);
             }
         }
+        if (!values.All(float.IsFinite)) throw new InvalidDataException("glTF attribute contains non-finite values.");
         return values;
     }
 
@@ -626,42 +595,80 @@ public static class GltfMeshImporter
         out int count,
         out int componentCount)
     {
-        int bvIdx = accessor.GetProperty("bufferView").GetInt32();
-        var bv = bufferViews[bvIdx];
-        int bufIdx = bv.GetProperty("buffer").GetInt32();
-        byte[] buffer = buffers[bufIdx];
-
-        int bvOffset = bv.TryGetProperty("byteOffset", out var bvo) ? bvo.GetInt32() : 0;
-        int bvLength = bv.GetProperty("byteLength").GetInt32();
-        int accOffset = accessor.TryGetProperty("byteOffset", out var ao) ? ao.GetInt32() : 0;
         componentType = accessor.GetProperty("componentType").GetInt32();
         count = accessor.GetProperty("count").GetInt32();
-        normalized = accessor.TryGetProperty("normalized", out var normEl) && normEl.ValueKind == JsonValueKind.True;
-        string typeStr = accessor.GetProperty("type").GetString() ?? "SCALAR";
-        componentCount = typeStr switch
+        if (count <= 0) throw new InvalidDataException("A glTF accessor requires at least one element.");
+        normalized = accessor.TryGetProperty("normalized", out var normEl) && normEl.GetBoolean();
+        string? type = accessor.GetProperty("type").GetString();
+        componentCount = type switch
         {
-            "SCALAR" => 1,
-            "VEC2" => 2,
-            "VEC3" => 3,
-            "VEC4" => 4,
-            _ => throw new NotSupportedException($"Unsupported glTF accessor type '{typeStr}'.")
+            "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, "MAT4" => 16,
+            _ => throw new InvalidDataException($"Unsupported glTF accessor type '{type}'.")
         };
-
         int elemBytes = GetComponentByteSize(componentType) * componentCount;
-        stride = bv.TryGetProperty("byteStride", out var strideEl) ? strideEl.GetInt32() : elemBytes;
-        if (stride < elemBytes)
+        bool hasBase = accessor.TryGetProperty("bufferView", out _);
+        if (hasBase)
+            slice = ReadView(accessor, bufferViews, buffers, count, elemBytes, true, out stride);
+        else
         {
-            throw new InvalidDataException($"Invalid glTF byteStride {stride} (< {elemBytes}).");
+            stride = elemBytes;
+            slice = default;
+            if (accessor.TryGetProperty("byteOffset", out _))
+                throw new InvalidDataException("Accessor byteOffset requires a buffer view.");
         }
+        bool hasSparse = accessor.TryGetProperty("sparse", out var sparse);
+        if (hasBase && !hasSparse) return;
 
-        int start = checked(bvOffset + accOffset);
-        long needed = count == 0 ? 0 : checked((long)(count - 1) * stride + elemBytes);
-        if (start < 0 || start + needed > buffer.LongLength || accOffset + needed > bvLength)
+        // glTF 2.0 sparse accessors replace selected elements of a strided base, or an implicit zero array.
+        int length = checked(count * elemBytes);
+        if (length > SerializedFileObjectPatcher.DefaultSizeLimit)
+            throw new InvalidDataException("Expanded glTF accessor exceeds the mesh edit size limit.");
+        var dense = new byte[length];
+        if (hasBase)
+            for (int i = 0; i < count; i++)
+                slice.Slice(i * stride, elemBytes).CopyTo(dense.AsSpan(i * elemBytes));
+        if (hasSparse)
         {
+            int n = sparse.GetProperty("count").GetInt32();
+            if (n <= 0 || n > count) throw new InvalidDataException("Invalid sparse glTF element count.");
+            var indexInfo = sparse.GetProperty("indices");
+            int indexType = indexInfo.GetProperty("componentType").GetInt32();
+            int indexBytes = GetComponentByteSize(indexType);
+            var indices = ReadView(indexInfo, bufferViews, buffers, n, indexBytes, false, out _);
+            var values = ReadView(sparse.GetProperty("values"), bufferViews, buffers, n, elemBytes, false, out _);
+            int previous = -1;
+            for (int i = 0; i < n; i++)
+            {
+                uint index = ReadComponentAsUInt(indices.Slice(i * indexBytes, indexBytes), indexType);
+                if (index >= count || index <= previous) throw new InvalidDataException("Invalid sparse glTF index order or range.");
+                previous = (int)index;
+                values.Slice(i * elemBytes, elemBytes).CopyTo(dense.AsSpan(previous * elemBytes));
+            }
+        }
+        slice = dense;
+        stride = elemBytes;
+    }
+
+    private static ReadOnlySpan<byte> ReadView(JsonElement descriptor, JsonElement views, List<byte[]> buffers,
+        int count, int elementBytes, bool allowStride, out int stride)
+    {
+        int viewIndex = descriptor.GetProperty("bufferView").GetInt32();
+        if ((uint)viewIndex >= (uint)views.GetArrayLength()) throw new InvalidDataException("Invalid glTF buffer view index.");
+        var view = views[viewIndex];
+        int bufferIndex = view.GetProperty("buffer").GetInt32();
+        if ((uint)bufferIndex >= (uint)buffers.Count) throw new InvalidDataException("Invalid glTF buffer index.");
+        byte[] buffer = buffers[bufferIndex];
+        int offset = view.TryGetProperty("byteOffset", out var vo) ? vo.GetInt32() : 0;
+        int length = view.GetProperty("byteLength").GetInt32();
+        int relative = descriptor.TryGetProperty("byteOffset", out var ao) ? ao.GetInt32() : 0;
+        bool strided = view.TryGetProperty("byteStride", out var st);
+        stride = strided ? st.GetInt32() : elementBytes;
+        if (stride < elementBytes || (strided && !allowStride))
+            throw new InvalidDataException("Invalid glTF buffer view stride.");
+        long needed = (long)(count - 1) * stride + elementBytes;
+        if (offset < 0 || relative < 0 || length < 0 || (long)offset + length > buffer.Length || relative + needed > length)
             throw new InvalidDataException("glTF accessor range exceeds buffer bounds.");
-        }
-
-        slice = buffer.AsSpan(start, checked((int)needed));
+        return buffer.AsSpan(offset + relative, (int)needed);
     }
 
     private static int GetComponentByteSize(int componentType) => componentType switch
@@ -690,18 +697,6 @@ public static class GltfMeshImporter
         ComponentUnsignedInt => BinaryPrimitives.ReadUInt32LittleEndian(bytes),
         _ => throw new NotSupportedException($"Unsupported glTF integer componentType {componentType}.")
     };
-
-    private static float[]? FlipUvVertical(float[]? uv, int vertexCount)
-    {
-        if (uv == null || uv.Length < vertexCount * 2) return null;
-        var flipped = new float[vertexCount * 2];
-        for (int v = 0; v < vertexCount; v++)
-        {
-            flipped[v * 2 + 0] = uv[v * 2 + 0];
-            flipped[v * 2 + 1] = 1f - uv[v * 2 + 1];
-        }
-        return flipped;
-    }
 
     private static float[] ComputeSmoothNormals(float[] positions, uint[] indices, int vertexCount)
     {
@@ -744,7 +739,7 @@ public static class GltfMeshImporter
             }
             else
             {
-                normals[v * 3 + 1] = 1f;
+                throw new InvalidDataException($"Cannot derive a normal for isolated or degenerate vertex {v}.");
             }
         }
         return normals;

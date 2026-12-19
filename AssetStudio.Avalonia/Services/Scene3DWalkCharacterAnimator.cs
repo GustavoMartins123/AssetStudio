@@ -904,7 +904,8 @@ public sealed class Scene3DWalkCharacterAnimator
         bool allowIk = motion.IsGrounded && !motion.IsOnTooSteepSlope && colliderIndex is { HasAnyColliders: true };
         float targetBlend = allowIk ? 1f : 0f;
         float blendRate = allowIk ? 14f : 22f;
-        _groundedIkBlend += (targetBlend - _groundedIkBlend) * (1f - MathF.Exp(-dt * blendRate));
+        float blendT = dt > 0f ? (1f - MathF.Exp(-dt * blendRate)) : 1f;
+        _groundedIkBlend += (targetBlend - _groundedIkBlend) * blendT;
         if (_groundedIkBlend < 0.002f)
         {
             _groundedIkBlend = 0f;
@@ -925,7 +926,7 @@ public sealed class Scene3DWalkCharacterAnimator
 
         float normScale = _asset.NormalizationScale > 1e-4f ? _asset.NormalizationScale : 1f;
         float cosSlope = float.IsFinite(motion.SlopeLimitCos) ? Math.Clamp(motion.SlopeLimitCos, 0.25f, 0.99f) : 0.5735f;
-        float smoothT = 1f - MathF.Exp(-dt * 18f);
+        float smoothT = dt > 0f ? (1f - MathF.Exp(-dt * 18f)) : 1f;
 
         // Compute stride-aware per-foot plant weights from animated foot clearance above ground
         Vector3 lAnkleAnim = _worldMats[rig.LeftFootJoint].Translation;
@@ -988,10 +989,19 @@ public sealed class Scene3DWalkCharacterAnimator
         if (MathF.Abs(_smoothedPelvisOffsetY) > 1e-4f)
         {
             int shiftJoint = rig.RootJoint >= 0 ? rig.RootJoint : rig.PelvisJoint;
-            _curPos[shiftJoint] = new Vector3(
-                _curPos[shiftJoint].X,
-                _curPos[shiftJoint].Y + _smoothedPelvisOffsetY,
-                _curPos[shiftJoint].Z);
+            int shiftParent = _asset.JointParents[shiftJoint];
+            if (shiftParent >= 0 && Matrix4x4.Invert(_worldMats[shiftParent], out var invShiftParent))
+            {
+                Vector3 localShift = Vector3.TransformNormal(new Vector3(0f, _smoothedPelvisOffsetY, 0f), invShiftParent);
+                _curPos[shiftJoint] += localShift;
+            }
+            else
+            {
+                _curPos[shiftJoint] = new Vector3(
+                    _curPos[shiftJoint].X,
+                    _curPos[shiftJoint].Y + _smoothedPelvisOffsetY,
+                    _curPos[shiftJoint].Z);
+            }
             BuildHierarchyFromLocalTrs(_smoothedTurnLeanRadians);
         }
 

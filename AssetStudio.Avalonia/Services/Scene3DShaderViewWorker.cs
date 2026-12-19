@@ -177,6 +177,15 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
     internal Scene3DShaderPresentationPath ActivePresentationPath => _activePresentationPath;
 
+    internal long? DeviceAdapterLuid
+    {
+        get
+        {
+            var renderer = Volatile.Read(ref _renderer);
+            return renderer?.DeviceAdapterLuid is { } luid and not 0 ? luid : null;
+        }
+    }
+
     internal VulkanZeroCopyCapabilities? VulkanZeroCopyCapabilities =>
         Volatile.Read(ref _vulkanDevice)?.ZeroCopyCapabilities;
 
@@ -741,6 +750,8 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             _activeRenderCts = renderCts;
         }
 
+        bool canceled = false;
+        Exception? failure = null;
         try
         {
             var renderer = GetOrCreateRenderer();
@@ -748,11 +759,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }
         catch (OperationCanceledException)
         {
-            item.Cancel();
+            canceled = true;
         }
         catch (Exception ex)
         {
-            item.Fail(ex);
+            failure = ex;
         }
         finally
         {
@@ -765,6 +776,21 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             }
 
             renderCts.Dispose();
+        }
+
+        // Publish task completion only after _activeRenderCts is cleared so continuations
+        // observe worker.IsRenderBusy == false and can immediately dispatch the latest coalesced frame.
+        if (canceled)
+        {
+            item.Cancel();
+        }
+        else if (failure != null)
+        {
+            item.Fail(failure);
+        }
+        else
+        {
+            item.PublishResult();
         }
     }
 
@@ -884,6 +910,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         public long Epoch { get; } = epoch;
 
         public abstract void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token);
+        public abstract void PublishResult();
         public abstract void Cancel();
         public abstract void Fail(Exception ex);
     }
@@ -895,11 +922,19 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         : RenderWorkItem(callerToken, epoch)
     {
         private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private T? _result;
 
         public Task<T> Task => _completion.Task;
 
         public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer, CancellationToken token) =>
-            _completion.TrySetResult(work(renderer, token));
+            _result = work(renderer, token);
+
+        public override void PublishResult()
+        {
+            var result = _result!;
+            _result = default;
+            _completion.TrySetResult(result);
+        }
 
         public override void Cancel()
         {

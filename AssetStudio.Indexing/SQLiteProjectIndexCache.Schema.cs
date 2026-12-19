@@ -1880,6 +1880,7 @@ namespace AssetStudio.Indexing
         private static void CreateSemanticBulkSecondaryIndexes(SqliteConnection conn, SqliteTransaction transaction)
         {
             CreateSemanticPreAnimationIndexes(conn, transaction);
+            EnsureReferenceLookupIndexes(conn, transaction);
             using var cmd = conn.CreateCommand();
             cmd.Transaction = transaction;
             cmd.CommandText = @"

@@ -961,6 +961,8 @@ public partial class MainWindow
         var captured = baseState.Clone();
 
         if (GLPreviewControl != null
+            && ViewModel.Scene3DPreview.IsSceneModeActive
+            && !ViewModel.Scene3DPreview.IsLoading
             && GLPreviewControl.TryCaptureScene3DCameraPose(out var pos, out var yaw, out var pitch))
         {
             captured.HasCameraPose = true;

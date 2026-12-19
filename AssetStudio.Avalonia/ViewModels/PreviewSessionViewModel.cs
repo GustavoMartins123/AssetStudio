@@ -159,7 +159,7 @@ namespace AssetStudio.Avalonia.ViewModels
         }
     }
 
-    public sealed class PreviewSessionViewModel : ViewModelBase, IDisposable
+    public sealed partial class PreviewSessionViewModel : ViewModelBase, IDisposable
     {
         public const int MaxPreviewTextChars = 100_000;
         public const string DefaultPlaceholderTitle = "[Preview Panel]";
@@ -617,6 +617,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
                     if (IsReferencesTabActive != prevReferences)
                     {
+                        if (!IsReferencesTabActive) ClearReferences();
                         OnPropertyChanged(nameof(IsReferencesTabActive));
                     }
 
@@ -735,7 +736,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _activeReferencesTypeFilter, value))
                 {
                     NotifyReferencesFilterChipStates();
-                    ApplyReferencesFilterCore();
+                    if (_referenceBrowser != null) _ = LoadReferencePagesAsync(0, 0);
+                    else if (!IsReferencesLoading) ApplyReferencesFilterCore();
                 }
             }
         }
@@ -811,7 +813,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 var normalized = value ?? string.Empty;
                 if (SetProperty(ref _referencesFilterText, normalized))
                 {
-                    ApplyReferencesFilterCore();
+                    if (_referenceBrowser != null) _ = LoadReferencePagesAsync(0, 0, debounce: true);
+                    else if (!IsReferencesLoading) ApplyReferencesFilterCore();
                 }
             }
         }
@@ -864,9 +867,9 @@ namespace AssetStudio.Avalonia.ViewModels
             set => SetProperty(ref _selectedReferenceItem, value);
         }
 
-        public int TotalReferencedByCount => _allReferencedBy.Count;
+        public int TotalReferencedByCount => _referencePages?.Incoming.TotalCount ?? _allReferencedBy.Count;
 
-        public int TotalReferencesCount => _allReferences.Count;
+        public int TotalReferencesCount => _referencePages?.Outgoing.TotalCount ?? _allReferences.Count;
 
         public bool IsDialogueCardsVisible
         {
@@ -1670,6 +1673,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public CancellationToken BeginReferencesRequest(out long requestId, AssetItem? targetAsset = null)
         {
             var token = _referencesCoordinator.BeginNewRequest(out requestId);
+            var generation = requestId;
             var title = targetAsset != null
                 ? $"{targetAsset.DisplayType}: {targetAsset.Name}"
                 : DefaultReferencesTargetTitle;
@@ -1677,6 +1681,15 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 lock (_stateLock)
                 {
+                    if (!_referencesCoordinator.IsCurrent(generation)) return;
+                    CloseReferenceBrowser();
+                    _allReferencedBy = Array.Empty<AssetReferenceItem>();
+                    _allReferences = Array.Empty<AssetReferenceItem>();
+                    FilteredReferencedByItems.Clear();
+                    FilteredReferencesItems.Clear();
+                    SelectedReferenceItem = null;
+                    HasReferencedByItems = false;
+                    HasReferencesItems = false;
                     IsReferencesLoading = true;
                     ReferencesTargetTitle = title;
                     ReferencesHeaderSummary = "Scanning references...";
@@ -1827,6 +1840,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 lock (_stateLock)
                 {
+                    CloseReferenceBrowser();
                     _allReferencedBy = Array.Empty<AssetReferenceItem>();
                     _allReferences = Array.Empty<AssetReferenceItem>();
                     SelectedReferenceItem = null;
@@ -1846,6 +1860,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void CancelPendingReferences()
         {
+            _referencePageCoordinator.CancelCurrent();
             _referencesCoordinator.CancelCurrent();
             _dispatchToUi(() =>
             {
@@ -1867,6 +1882,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ClearReferencesCore()
         {
+            CloseReferenceBrowser();
             _allReferencedBy = Array.Empty<AssetReferenceItem>();
             _allReferences = Array.Empty<AssetReferenceItem>();
             SelectedReferenceItem = null;
@@ -2049,6 +2065,7 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             _previewCoordinator.CancelCurrent();
             _dumpCoordinator.CancelCurrent();
+            _referencePageCoordinator.CancelCurrent();
             _referencesCoordinator.CancelCurrent();
             _inspectorCoordinator.CancelCurrent();
             _scriptCoordinator.CancelCurrent();
@@ -3571,6 +3588,9 @@ namespace AssetStudio.Avalonia.ViewModels
             ComputeShaderPreview.Clear();
             _previewCoordinator.Dispose();
             _dumpCoordinator.Dispose();
+            _referencePageCoordinator.Dispose();
+            _referenceBrowser?.Dispose();
+            _referenceBrowser = null;
             _referencesCoordinator.Dispose();
             _inspectorCoordinator.Dispose();
             _scriptCoordinator.Dispose();

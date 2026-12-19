@@ -625,10 +625,10 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             tex.Image,
             tex.Format.AspectMask,
             tex.CurrentLayout,
-            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             (uint)tex.Desc.MipLevels,
             tex.ArrayLayers);
-        tex.CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
         bool useSemaphores = exp.CanUseExternalSemaphoreSync;
         ulong waitSem = useSemaphores && exp.AwaitPresentCompleteSemaphore ? exp.PresentCompleteSemaphore : 0UL;

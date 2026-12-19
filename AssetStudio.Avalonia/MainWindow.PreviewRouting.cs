@@ -229,6 +229,14 @@ public partial class MainWindow : Window
         CancelPendingPreview();
         SuspendPreviewMediaAndTimersForHiddenTab();
         GLPreviewControl?.SuspendForHiddenTab();
+        if (SceneGpuPreviewHost != null)
+        {
+            SceneGpuPreviewHost.IsVisible = false;
+        }
+        if (SceneOverlayHost != null)
+        {
+            SceneOverlayHost.IsVisible = false;
+        }
         SuspendUiAndParticlePreviewForHiddenTab();
     }
 
@@ -289,6 +297,18 @@ public partial class MainWindow : Window
                     {
                         GLPreviewControl.IsVisible = true;
                         GLPreviewControl.ResumeAfterHiddenTab();
+                        bool showNativeScene = GLPreviewControl.NativeScenePresentationActive
+                            && ViewModel.Scene3DPreview.IsShaderViewEnabled
+                            && MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode())
+                            && !ViewModel.Scene3DPreview.IsMeshDebugModeActive;
+                        if (SceneGpuPreviewHost != null)
+                        {
+                            SceneGpuPreviewHost.IsVisible = showNativeScene;
+                        }
+                        if (SceneOverlayHost != null)
+                        {
+                            SceneOverlayHost.IsVisible = showNativeScene;
+                        }
                     }
                     if (_scene3DShaderWorker != null)
                     {
@@ -323,6 +343,14 @@ public partial class MainWindow : Window
                     {
                         GLPreviewControl.IsVisible = false;
                     }
+                    if (SceneGpuPreviewHost != null)
+                    {
+                        SceneGpuPreviewHost.IsVisible = false;
+                    }
+                    if (SceneOverlayHost != null)
+                    {
+                        SceneOverlayHost.IsVisible = false;
+                    }
                     _live2DLastTickUtc = DateTime.UtcNow;
                     _live2DPreviewTimer?.Start();
                     RenderLive2DPreviewFrame();
@@ -339,6 +367,10 @@ public partial class MainWindow : Window
                     && string.Equals(_lastPreviewedAssetUniqueId, _currentlySelectedUniqueID, StringComparison.Ordinal))
                 {
                     GLPreviewControl?.ResumeAfterHiddenTab();
+                    if (SceneGpuPreviewHost != null && GLPreviewControl?.NativeMeshPresentationActive == true)
+                    {
+                        SceneGpuPreviewHost.IsVisible = true;
+                    }
                     TextureGLPreview?.RequestNextFrameRendering();
                     if (_2dAnimWasPlayingBeforeTabSwitch && _is2dAnimationPreviewActive && !_2dAnimPaused)
                     {
@@ -495,84 +527,15 @@ public partial class MainWindow : Window
         var (target, isScene3DTarget, pickedItemSnapshot) = await ResolveInspectionTargetForRightTabAsync(preferScriptComponent: false);
         if (isScene3DTarget && target != null)
         {
-            await UpdateReferencesForScene3DAssetItemAsync(target, pickedItemSnapshot);
-            return;
+            await UpdateReferencesForAssetAsync(target, true, pickedItemSnapshot);
         }
-
-        await UpdateReferencesForSelectedAssetAsync();
-    }
-
-    private async Task UpdateReferencesForScene3DAssetItemAsync(AssetItem assetItem, Scene3DRenderItem? pickedItemSnapshot)
-    {
-        var token = PreviewSession.BeginReferencesRequest(out var requestId, assetItem);
-        PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
-
-        var filesSnapshot = GetLoadedFilesSnapshot();
-        var isLazy = assetsManager.LazyLoading;
-        var scanResultSnapshot = currentScanResult;
-        var folderPath = GetCurrentCacheFolderPath();
-
-        try
+        else if (AssetListDataGrid.SelectedItem is AssetItem selected)
         {
-            var snapshot = await Task.Run(() =>
-            {
-                token.ThrowIfCancellationRequested();
-
-                AssetStudio.Object? resolvedObj = assetItem.Asset;
-                if (resolvedObj == null && isLazy && assetItem.Handle != null)
-                {
-                    if (assetItem.Handle.RealObject != null)
-                    {
-                        resolvedObj = assetItem.Handle.RealObject;
-                    }
-                    else
-                    {
-                        EnsureLazyAssetReadyForPreview(assetItem);
-                        resolvedObj = assetItem.Asset;
-                    }
-                }
-
-                token.ThrowIfCancellationRequested();
-
-                Action<string, List<AssetReferenceItem>, List<AssetReferenceItem>, int>? semanticLoader = null;
-                if (scanResultSnapshot != null && !string.IsNullOrWhiteSpace(folderPath))
-                {
-                    var signature = _sqliteCache.GetFolderSignature(scanResultSnapshot);
-                    semanticLoader = (uid, usedByOut, usesOut, limit) =>
-                        _sqliteCache.LoadAssetReferencesFromSemanticCache(folderPath, signature, uid, usedByOut, usesOut, limit);
-                }
-
-                var context = new AssetReferencesQueryContext
-                {
-                    LoadedFiles = filesSnapshot,
-                    ProjectIndex = assetsManager.ProjectIndex,
-                    SemanticCacheLoader = semanticLoader,
-                    MaxItemsPerDirection = 500
-                };
-
-                return AssetReferencesService.BuildReferences(assetItem, resolvedObj, context, token);
-            }, token);
-
-            if (token.IsCancellationRequested
-                || !PreviewSession.IsReferencesRequestCurrent(requestId, token)
-                || !IsInspectionTargetStillCurrent(assetItem, isScene3DTarget: true, pickedItemSnapshot))
-            {
-                return;
-            }
-
-            PreviewSession.CompleteReferencesRequest(requestId, snapshot);
+            await UpdateReferencesForAssetAsync(selected, false, null);
         }
-        catch (OperationCanceledException)
+        else
         {
-        }
-        catch (Exception ex)
-        {
-            logger.Log(LoggerEvent.Warning, $"Failed to build references for Scene 3D object {assetItem.Name}: {ex.Message}");
-            if (PreviewSession.IsReferencesRequestCurrent(requestId, token)
-                && IsInspectionTargetStillCurrent(assetItem, isScene3DTarget: true, pickedItemSnapshot))
-            {
-                PreviewSession.FailReferencesRequest(requestId, ex.Message);
-            }
+            PreviewSession.ClearReferences();
         }
     }
 

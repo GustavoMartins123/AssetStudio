@@ -27,6 +27,10 @@ namespace AssetStudio.Avalonia
                     MathF.Atan2(direction.X, direction.Z), MathF.Asin(Math.Clamp(direction.Y / scale, -0.99f, 0.99f)),
                     Math.Clamp(4 / scale, 1.45f, 12f), new System.Numerics.Vector2(viewMatrixData.Row3.X, viewMatrixData.Row3.Y) / scale));
             }
+            if (NativeMeshPresentationActive)
+            {
+                RequestNativeMeshRender();
+            }
             RequestNextFrameRendering();
         }
 
@@ -703,7 +707,7 @@ namespace AssetStudio.Avalonia
         private bool flyAltHeld;
         private bool walkJumpPending;
         private global::Avalonia.Threading.DispatcherTimer? sceneFlyTimer;
-        private DateTime sceneFlyLastTickUtc;
+        private long sceneFlyLastTickTimestamp;
 
         private void EnsureSceneFlyTimerRunning()
         {
@@ -718,7 +722,7 @@ namespace AssetStudio.Avalonia
 
             if (!sceneFlyTimer.IsEnabled)
             {
-                sceneFlyLastTickUtc = DateTime.UtcNow;
+                sceneFlyLastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 sceneFlyTimer.Start();
             }
         }
@@ -740,9 +744,9 @@ namespace AssetStudio.Avalonia
         {
             if (IsWalkModeActive)
             {
-                var nowWalk = DateTime.UtcNow;
-                float walkDt = (float)Math.Clamp((nowWalk - sceneFlyLastTickUtc).TotalSeconds, 0.004, 0.05);
-                sceneFlyLastTickUtc = nowWalk;
+                long nowWalk = System.Diagnostics.Stopwatch.GetTimestamp();
+                float walkDt = (float)Math.Clamp((nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency, 0.001, 0.05);
+                sceneFlyLastTickTimestamp = nowWalk;
 
                 float walkFwd = 0f, walkRight = 0f;
                 if (pressedFlyKeys.Contains(Key.W) || pressedFlyKeys.Contains(Key.Up)) walkFwd += 1f;
@@ -759,12 +763,12 @@ namespace AssetStudio.Avalonia
                     sceneWalkController.ClearIdleMotionInput();
                     bool needsIdleAnimLoop = sceneWalkController.IsThirdPerson
                         && ShouldUseRiggedWalkCharacter()
+                        && !WalkAvatarLoadFailed
                         && (!HasActiveAnimatedWalkCharacter || sceneWalkCharacterAsset!.IsSkinned || sceneWalkCharacterAsset.Animations.Count > 0);
                     if (needsIdleAnimLoop && !scene3DSuspendedByHiddenTab)
                     {
-                        // Keep Idle breathing, transition bridges, and Foot IK settle fluid without forcing heavy scene re-renders.
+                        // Keep Idle breathing, transition bridges, and Foot IK settle fluid without forcing double renders.
                         UpdateWalkCharacterAnimationAndFootIk(walkDt);
-                        RequestNextFrameRendering();
                         return;
                     }
 
@@ -788,9 +792,9 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
-            var now = DateTime.UtcNow;
-            float dt = (float)Math.Clamp((now - sceneFlyLastTickUtc).TotalSeconds, 0.004, 0.08);
-            sceneFlyLastTickUtc = now;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            float dt = (float)Math.Clamp((now - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency, 0.004, 0.08);
+            sceneFlyLastTickTimestamp = now;
 
             float fwd = 0f, right = 0f, up = 0f;
             if (pressedFlyKeys.Contains(Key.W) || pressedFlyKeys.Contains(Key.Up)) fwd += 1f;

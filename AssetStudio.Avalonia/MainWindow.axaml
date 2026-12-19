@@ -2412,6 +2412,18 @@
                         <local:MeshPreviewControl x:Name="GLPreviewControl" IsVisible="False" Focusable="True"
                                                   IsMaterialShaderPreview="{Binding PreviewSession.ShaderPreview.IsActive}"
                                                   MaterialShaderFrame="{Binding PreviewSession.ShaderPreview.Frame}" />
+                        <Border x:Name="SceneGpuPreviewHost"
+                                Background="Transparent"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                IsVisible="False"
+                                IsHitTestVisible="False" />
+                        <Border x:Name="SceneOverlayHost"
+                                Background="Transparent"
+                                HorizontalAlignment="Stretch"
+                                VerticalAlignment="Stretch"
+                                IsVisible="False"
+                                IsHitTestVisible="False" />
                         <!-- Full-Scene 3D Free Camera + Frustum Culling + Layer/Collider Overlay -->
                         <Border x:Name="Scene3DControlsOverlay"
                                 Classes="overlay-panel"
@@ -3885,11 +3897,22 @@
                             </Border>
 
                             <Grid Grid.Row="3" RowDefinitions="Auto,*,Auto,*" RowSpacing="6">
-                                <TextBlock Grid.Row="0"
-                                           Text="{Binding PreviewSession.ReferencedBySectionHeader}"
-                                           FontWeight="SemiBold"
-                                           FontSize="12"
-                                           Margin="2,0" />
+                                <Grid Grid.Row="0" ColumnDefinitions="*,Auto" ColumnSpacing="6" Margin="2,0">
+                                    <TextBlock Text="{Binding PreviewSession.ReferencedBySectionHeader}"
+                                               FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"
+                                               TextWrapping="Wrap" />
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4"
+                                                IsVisible="{Binding PreviewSession.HasIncomingPages}">
+                                        <Button x:Name="PreviousIncomingPage" Content="Previous" Padding="7,2" FontSize="11"
+                                                IsEnabled="{Binding PreviewSession.CanPreviousIncoming}"
+                                                Command="{Binding PreviewSession.PreviousIncomingPageCommand}"
+                                                ToolTip.Tip="Previous page of incoming references" />
+                                        <Button x:Name="NextIncomingPage" Content="Next" Padding="7,2" FontSize="11"
+                                                IsEnabled="{Binding PreviewSession.CanNextIncoming}"
+                                                Command="{Binding PreviewSession.NextIncomingPageCommand}"
+                                                ToolTip.Tip="Next page of incoming references" />
+                                    </StackPanel>
+                                </Grid>
                                 <Border Grid.Row="1"
                                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                         BorderThickness="1"
@@ -3924,11 +3947,22 @@
                                     </ListBox>
                                 </Border>
 
-                                <TextBlock Grid.Row="2"
-                                           Text="{Binding PreviewSession.ReferencesSectionHeader}"
-                                           FontWeight="SemiBold"
-                                           FontSize="12"
-                                           Margin="2,4,2,0" />
+                                <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="6" Margin="2,4,2,0">
+                                    <TextBlock Text="{Binding PreviewSession.ReferencesSectionHeader}"
+                                               FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"
+                                               TextWrapping="Wrap" />
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4"
+                                                IsVisible="{Binding PreviewSession.HasOutgoingPages}">
+                                        <Button x:Name="PreviousOutgoingPage" Content="Previous" Padding="7,2" FontSize="11"
+                                                IsEnabled="{Binding PreviewSession.CanPreviousOutgoing}"
+                                                Command="{Binding PreviewSession.PreviousOutgoingPageCommand}"
+                                                ToolTip.Tip="Previous page of outgoing references" />
+                                        <Button x:Name="NextOutgoingPage" Content="Next" Padding="7,2" FontSize="11"
+                                                IsEnabled="{Binding PreviewSession.CanNextOutgoing}"
+                                                Command="{Binding PreviewSession.NextOutgoingPageCommand}"
+                                                ToolTip.Tip="Next page of outgoing references" />
+                                    </StackPanel>
+                                </Grid>
                                 <Border Grid.Row="3"
                                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                         BorderThickness="1"

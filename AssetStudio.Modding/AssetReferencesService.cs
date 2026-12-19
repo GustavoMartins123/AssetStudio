@@ -26,14 +26,11 @@ namespace AssetStudio.Modding
         public IReadOnlyList<SerializedFile> LoadedFiles { get; init; } = Array.Empty<SerializedFile>();
         public ProjectIndex? ProjectIndex { get; init; }
         public Action<string, List<AssetReferenceItem>, List<AssetReferenceItem>, int>? SemanticCacheLoader { get; init; }
-        public int MaxItemsPerDirection { get; init; } = 500;
+        public int MaxItemsPerDirection { get; init; } = int.MaxValue;
     }
 
     public static class AssetReferencesService
     {
-        private const int MaxGenericPPtrDepth = 6;
-        private const int MaxGenericPPtrsPerObject = 128;
-
         public static AssetReferencesSnapshot BuildReferences(
             AssetItem? selectedItem,
             AssetStudio.Object? resolvedObject,
@@ -47,7 +44,7 @@ namespace AssetStudio.Modding
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            var maxItems = Math.Max(1, context?.MaxItemsPerDirection ?? 500);
+            var maxItems = Math.Max(1, context?.MaxItemsPerDirection ?? int.MaxValue);
             var targetUniqueId = ResolveTargetUniqueId(selectedItem, resolvedObject);
             var targetPathId = resolvedObject?.m_PathID ?? selectedItem?.PathID ?? 0L;
             var targetFile = resolvedObject?.assetsFile ?? selectedItem?.SourceFile;
@@ -63,18 +60,7 @@ namespace AssetStudio.Modding
             if (context?.SemanticCacheLoader != null && !string.IsNullOrWhiteSpace(targetUniqueId))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    context.SemanticCacheLoader(targetUniqueId, rawReferencedBy, rawReferences, maxItems);
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Cache query is best-effort; still return in-memory references cleanly.
-                }
+                context.SemanticCacheLoader(targetUniqueId, rawReferencedBy, rawReferences, maxItems);
             }
 
             // 2) Direct outgoing references from the currently materialized object in memory.
@@ -85,7 +71,7 @@ namespace AssetStudio.Modding
                     resolvedObject,
                     targetUniqueId,
                     context?.ProjectIndex,
-                    rawReferences,
+                    rawReferences.Add,
                     cancellationToken);
             }
 
@@ -101,9 +87,8 @@ namespace AssetStudio.Modding
                     targetPathId,
                     resolvedObject,
                     context?.ProjectIndex,
-                    rawReferencedBy,
-                    rawReferences,
-                    maxItems,
+                    rawReferencedBy.Add,
+                    rawReferences.Add,
                     cancellationToken);
             }
 
@@ -122,7 +107,20 @@ namespace AssetStudio.Modding
             };
         }
 
-        private static string ResolveTargetUniqueId(AssetItem? selectedItem, AssetStudio.Object? resolvedObject)
+        public static AssetReferenceBrowser OpenLoadedReferenceBrowser(
+            AssetItem item, AssetStudio.Object source, IReadOnlyList<SerializedFile> loadedFiles,
+            ProjectIndex? projectIndex, CancellationToken cancellationToken = default)
+        {
+            var uid = ResolveTargetUniqueId(item, source);
+            return AssetReferenceBrowser.FromLoadedAssets(emit =>
+            {
+                CollectOutgoingReferencesFromObject(source, uid, projectIndex, emit, cancellationToken);
+                CollectIncomingReferencesFromLoadedFiles(loadedFiles, uid, source.assetsFile, source.m_PathID,
+                    source, projectIndex, emit, emit, cancellationToken);
+            }, cancellationToken);
+        }
+
+        public static string ResolveTargetUniqueId(AssetItem? selectedItem, AssetStudio.Object? resolvedObject)
         {
             if (resolvedObject?.assetsFile != null)
             {
@@ -151,7 +149,7 @@ namespace AssetStudio.Modding
             AssetStudio.Object obj,
             string selfUniqueId,
             ProjectIndex? projectIndex,
-            List<AssetReferenceItem> referencesOut,
+            Action<AssetReferenceItem> referencesOut,
             CancellationToken cancellationToken)
         {
             var sourceFile = obj.assetsFile;
@@ -173,7 +171,7 @@ namespace AssetStudio.Modding
                     projectIndex);
                 if (item != null && !string.Equals(item.AssetUniqueId, selfUniqueId, StringComparison.Ordinal))
                 {
-                    referencesOut.Add(item);
+                    referencesOut(item);
                 }
             }
 
@@ -215,7 +213,7 @@ namespace AssetStudio.Modding
                 case SpriteAtlas atlas:
                     if (atlas.m_PackedSprites != null)
                     {
-                        var limit = Math.Min(atlas.m_PackedSprites.Length, 256);
+                        var limit = atlas.m_PackedSprites.Length;
                         for (var i = 0; i < limit; i++)
                         {
                             AddPPtr(atlas.m_PackedSprites[i], "Packed Sprite", ClassIDType.Sprite);
@@ -341,7 +339,7 @@ namespace AssetStudio.Modding
                     AddPPtr(tr.m_Father, "Parent Transform", ClassIDType.Transform);
                     if (tr.m_Children != null)
                     {
-                        var limit = Math.Min(tr.m_Children.Length, 128);
+                        var limit = tr.m_Children.Length;
                         for (var i = 0; i < limit; i++)
                         {
                             AddPPtr(tr.m_Children[i], "Child Transform", ClassIDType.Transform);
@@ -360,31 +358,11 @@ namespace AssetStudio.Modding
                     // Extract embedded TypeTree PPtrs safely without ever prompting for assembly loading!
                     if (mb.serializedType?.m_Type != null && sourceFile != null)
                     {
-                        try
+                        var fields = mb.ToType();
+                        if (fields != null)
                         {
-                            var fields = mb.ToType();
-                            if (fields != null)
-                            {
-                                var foundCount = 0;
-                                ExtractGenericPPtrsFromDictionary(
-                                    fields,
-                                    prefix: string.Empty,
-                                    depth: 0,
-                                    sourceFile,
-                                    selfUniqueId,
-                                    projectIndex,
-                                    referencesOut,
-                                    ref foundCount,
-                                    cancellationToken);
-                            }
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch
-                        {
-                            // Ignore malformed TypeTree dumps safely.
+                            ExtractGenericPPtrsFromDictionary(fields, string.Empty, sourceFile, selfUniqueId,
+                                projectIndex, referencesOut, cancellationToken);
                         }
                     }
                     break;
@@ -392,7 +370,7 @@ namespace AssetStudio.Modding
                 case AssetBundle ab:
                     if (ab.m_PreloadTable != null)
                     {
-                        var limit = Math.Min(ab.m_PreloadTable.Length, 200);
+                        var limit = ab.m_PreloadTable.Length;
                         for (var i = 0; i < limit; i++)
                         {
                             AddPPtr(ab.m_PreloadTable[i], "Preload Asset");
@@ -413,14 +391,14 @@ namespace AssetStudio.Modding
             long targetPathId,
             AssetStudio.Object? targetObj,
             ProjectIndex? projectIndex,
-            List<AssetReferenceItem> referencedByOut,
-            List<AssetReferenceItem> referencesOut,
-            int maxItems,
+            Action<AssetReferenceItem> referencedByOut,
+            Action<AssetReferenceItem> referencesOut,
             CancellationToken cancellationToken)
         {
             var meshTarget = targetObj as Mesh;
             var avatarTarget = targetObj as Avatar;
             var clipTarget = targetObj as AnimationClip;
+            var referencingControllerIds = new HashSet<string>(StringComparer.Ordinal);
 
             for (var f = 0; f < loadedFiles.Count; f++)
             {
@@ -467,29 +445,21 @@ namespace AssetStudio.Modding
 
                     void AddUsedBy(AssetStudio.Object source, string relation)
                     {
-                        if (referencedByOut.Count >= maxItems * 2)
-                        {
-                            return;
-                        }
-
                         var item = BuildReferenceItemFromObject(source, relation, AssetReferenceDirection.ReferencedBy);
                         if (!string.Equals(item.AssetUniqueId, targetUniqueId, StringComparison.Ordinal))
                         {
-                            referencedByOut.Add(item);
+                            if (clipTarget != null && item.AssetType is ClassIDType.AnimatorController or ClassIDType.AnimatorOverrideController)
+                                referencingControllerIds.Add(item.AssetUniqueId);
+                            referencedByOut(item);
                         }
                     }
 
                     void AddUses(AssetStudio.Object target, string relation)
                     {
-                        if (referencesOut.Count >= maxItems * 2)
-                        {
-                            return;
-                        }
-
                         var item = BuildReferenceItemFromObject(target, relation, AssetReferenceDirection.References);
                         if (!string.Equals(item.AssetUniqueId, targetUniqueId, StringComparison.Ordinal))
                         {
-                            referencesOut.Add(item);
+                            referencesOut(item);
                         }
                     }
 
@@ -603,7 +573,7 @@ namespace AssetStudio.Modding
                                                 projectIndex);
                                             if (matItem != null)
                                             {
-                                                referencesOut.Add(matItem);
+                                                referencesOut(matItem);
                                             }
                                         }
                                     }
@@ -638,7 +608,7 @@ namespace AssetStudio.Modding
                                             projectIndex);
                                         if (matItem != null)
                                         {
-                                            referencesOut.Add(matItem);
+                                            referencesOut(matItem);
                                         }
                                     }
                                 }
@@ -838,11 +808,6 @@ namespace AssetStudio.Modding
             // Eager enrichment: if target is an AnimationClip, also discover Avatars via AnimatorController -> Animator in loaded files.
             if (clipTarget != null && loadedFiles.Count > 0)
             {
-                var referencingControllerIds = new HashSet<string>(
-                    referencedByOut
-                        .Where(r => r.AssetType is ClassIDType.AnimatorController or ClassIDType.AnimatorOverrideController)
-                        .Select(r => r.AssetUniqueId),
-                    StringComparer.Ordinal);
                 if (referencingControllerIds.Count > 0)
                 {
                     for (var f = 0; f < loadedFiles.Count; f++)
@@ -871,7 +836,7 @@ namespace AssetStudio.Modding
                                         projectIndex);
                                     if (avatarItem != null)
                                     {
-                                        referencesOut.Add(avatarItem);
+                                        referencesOut(avatarItem);
                                     }
                                 }
                             }
@@ -884,19 +849,13 @@ namespace AssetStudio.Modding
         private static void ExtractGenericPPtrsFromDictionary(
             IDictionary dict,
             string prefix,
-            int depth,
             SerializedFile sourceFile,
             string selfUniqueId,
             ProjectIndex? projectIndex,
-            List<AssetReferenceItem> referencesOut,
-            ref int foundCount,
+            Action<AssetReferenceItem> referencesOut,
             CancellationToken cancellationToken)
         {
-            if (depth > MaxGenericPPtrDepth || foundCount >= MaxGenericPPtrsPerObject)
-            {
-                return;
-            }
-
+            System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
             cancellationToken.ThrowIfCancellationRequested();
 
             if (TryReadPPtrFields(dict, out var fileId, out var pathId))
@@ -914,8 +873,7 @@ namespace AssetStudio.Modding
                         projectIndex);
                     if (item != null && !string.Equals(item.AssetUniqueId, selfUniqueId, StringComparison.Ordinal))
                     {
-                        referencesOut.Add(item);
-                        foundCount++;
+                        referencesOut(item);
                     }
                 }
 
@@ -924,11 +882,6 @@ namespace AssetStudio.Modding
 
             foreach (DictionaryEntry entry in dict)
             {
-                if (foundCount >= MaxGenericPPtrsPerObject)
-                {
-                    return;
-                }
-
                 var key = entry.Key?.ToString() ?? string.Empty;
                 if (key is "m_Script" or "m_GameObject")
                 {
@@ -942,12 +895,10 @@ namespace AssetStudio.Modding
                     ExtractGenericPPtrsFromDictionary(
                         childDict,
                         nextPrefix,
-                        depth + 1,
                         sourceFile,
                         selfUniqueId,
                         projectIndex,
                         referencesOut,
-                        ref foundCount,
                         cancellationToken);
                 }
                 else if (value is IEnumerable enumerable and not string)
@@ -955,22 +906,16 @@ namespace AssetStudio.Modding
                     var elemIdx = 0;
                     foreach (var elem in enumerable)
                     {
-                        if (foundCount >= MaxGenericPPtrsPerObject || elemIdx >= 64)
-                        {
-                            break;
-                        }
-
+                        cancellationToken.ThrowIfCancellationRequested();
                         if (elem is IDictionary elemDict)
                         {
                             ExtractGenericPPtrsFromDictionary(
                                 elemDict,
                                 $"{nextPrefix}[{elemIdx.ToString(CultureInfo.InvariantCulture)}]",
-                                depth + 1,
                                 sourceFile,
                                 selfUniqueId,
                                 projectIndex,
                                 referencesOut,
-                                ref foundCount,
                                 cancellationToken);
                         }
 
@@ -1223,8 +1168,7 @@ namespace AssetStudio.Modding
                     }
 
                     if (!string.IsNullOrWhiteSpace(item.Relation)
-                        && !entry.Relations.Contains(item.Relation, StringComparer.OrdinalIgnoreCase)
-                        && entry.Relations.Count < 4)
+                        && !entry.Relations.Contains(item.Relation, StringComparer.OrdinalIgnoreCase))
                     {
                         entry.Relations.Add(item.Relation);
                     }

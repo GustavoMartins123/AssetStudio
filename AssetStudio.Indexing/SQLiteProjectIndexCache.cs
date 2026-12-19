@@ -1822,6 +1822,7 @@ namespace AssetStudio.Indexing
                                 // Idempotent additive column/table guards for existing v16 caches.
                                 EnsureV16SceneTablesAndIndexes(conn, transaction: null);
                                 EnsureIndexingCheckpointTables(conn, transaction: null);
+                                EnsureReferenceLookupIndexes(conn, tx: null);
 
                                 TryOptimizeDatabase(conn, "database initialization");
                             }

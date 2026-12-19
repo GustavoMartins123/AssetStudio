@@ -705,15 +705,6 @@ void main()
                         throw new PlatformNotSupportedException("The OpenGL scene backend requires a desktop OpenGL viewport.");
                     SharedOpenGlViewport = OpenGlOffscreenContext.Viewport.Capture(gl.GetProcAddress);
                 }
-            if (ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.Vulkan)
-                {
-                    if (!InitializeVulkanZeroCopyInterop(gl, eglDisplay: 0))
-                    {
-                        throw new PlatformNotSupportedException(
-                            VulkanZeroCopyUnavailableReason
-                            ?? "Explicit Vulkan shader backend requires OpenGL external-memory interop for the viewport.");
-                    }
-                }
                 if (OperatingSystem.IsWindows() && isGles
                     && Services.D3D11AngleInterop.TryCreate(out var angleInterop)
                     && angleInterop != null)

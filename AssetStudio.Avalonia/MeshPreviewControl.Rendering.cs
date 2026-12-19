@@ -572,6 +572,11 @@ namespace AssetStudio.Avalonia
         {
             try
             {
+                if ((NativeScenePresentationActive && isScene3DMode || NativeMeshPresentationActive)
+                    && !IsMaterialShaderPreview)
+                {
+                    return;
+                }
                 if (IsMaterialShaderPreview)
                 {
                     RenderMaterialShaderFrame(fb);

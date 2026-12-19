@@ -3673,7 +3673,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureHdrpTonemapPipeline();
             var cb = BuildHdrpTonemapCb(frameCtx, width, height, out var bloomTex, out var autoExpTex);
             return ExecuteGpuPostFxTonemapAndPresentCore(
-                hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, out sharedHandle, out presentSlotIndex);
+                hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, frameCtx, out sharedHandle, out presentSlotIndex);
         }
 
         private HdrpCameraColorCb BuildUrpTonemapCb(
@@ -3814,7 +3814,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             EnsureHdrpTonemapPipeline();
             var cb = BuildUrpTonemapCb(frameCtx, urpColor, width, height, out var bloomTex, out var autoExpTex);
             return ExecuteGpuPostFxTonemapAndPresentCore(
-                hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, out sharedHandle, out presentSlotIndex);
+                hdrTarget, bloomTex, autoExpTex, in cb, width, height, frameId, options, frameCtx, out sharedHandle, out presentSlotIndex);
         }
 
         internal static Vec3 NormalizeUrpBloomTintLinear(Vec3 tintLinear)
@@ -3932,6 +3932,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int height,
             long frameId,
             Scene3DShaderRenderOptions options,
+            SceneFrameContext frameCtx,
             out nint sharedHandle,
             out int presentSlotIndex)
         {
@@ -3953,6 +3954,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 try
                 {
                     RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, targetSlot, width, height);
+                    RenderWalkAvatarOverlayIfActive(targetSlot, width, height, frameCtx);
                     if (slot >= 0)
                     {
                         sharedHandle = _presentSlotHandles[slot];
@@ -3992,6 +3994,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             RunHdrpTonemapPass(hdrTarget, bloomTex, autoExpTex, _presentReadbackTarget, width, height);
+            RenderWalkAvatarOverlayIfActive(_presentReadbackTarget, width, height, frameCtx);
             return options.RequireCpuReadback
                 ? ReadPresentPixels(_presentReadbackTarget, width, height, options.ReuseReadbackBuffer)
                 : Array.Empty<byte>();

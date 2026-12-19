@@ -3069,6 +3069,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                                 height,
                                 frameId,
                                 options,
+                                frameCtx,
                                 urpEvaluatedColor,
                                 out sharedHandle,
                                 out presentSlotIndex);

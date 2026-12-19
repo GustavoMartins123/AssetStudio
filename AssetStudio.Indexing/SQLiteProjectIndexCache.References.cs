@@ -56,7 +56,7 @@ namespace AssetStudio.Indexing
             string assetUniqueId,
             List<AssetReferenceItem> referencedByOut,
             List<AssetReferenceItem> referencesOut,
-            int maxPerDirection = 500)
+            int maxPerDirection)
         {
             if (string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature)
@@ -494,9 +494,10 @@ namespace AssetStudio.Indexing
                          AND go.UniqueID = ca.RootGameObjectAssetUniqueID
                         WHERE cap.ProjectId = @projectId
                           AND cap.MeshAssetUniqueID = @assetId
-                        LIMIT 64";
+                        LIMIT @limit";
                     cmd.Parameters.AddWithValue("@projectId", projectId);
                     cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
+                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
                     using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
@@ -594,9 +595,10 @@ namespace AssetStudio.Indexing
                         WHERE t.ProjectId = @projectId
                           AND t.ClipAssetUniqueID = @assetId
                         ORDER BY t.MatchScore DESC
-                        LIMIT 64";
+                        LIMIT @limit";
                     cmd.Parameters.AddWithValue("@projectId", projectId);
                     cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
+                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
                     using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {
@@ -789,9 +791,10 @@ namespace AssetStudio.Indexing
                          AND go.UniqueID = ca.RootGameObjectAssetUniqueID
                         WHERE ca.ProjectId = @projectId
                           AND ca.AvatarAssetUniqueID = @assetId
-                        LIMIT 128";
+                        LIMIT @limit";
                     cmd.Parameters.AddWithValue("@projectId", projectId);
                     cmd.Parameters.AddWithValue("@assetId", assetUniqueId);
+                    cmd.Parameters.AddWithValue("@limit", maxPerDirection);
                     using var reader = cmd.ExecuteReader();
                     while (reader.Read())
                     {

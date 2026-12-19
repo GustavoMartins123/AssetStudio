@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using AssetStudio.Avalonia.Services.Pipelines;
@@ -1073,7 +1074,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 WorldToObject = invWorld,
                 WorldTransformParams = new NumericsVector4(
                     frameCtx.HasHdrpLitLightTiles && frameCtx.SceneLighting?.Environment?.HdrpSettings is { LightLayers: true }
-                        ? draw.RenderingLayerMask & 0xFFFFu : -1f, 0f, 0f, isMirrored ? -1f : 1f),
+                        ? draw.RenderingLayerMask & 0xFFFFu : -1f,
+                    0f,
+                    0f,
+                    isMirrored ? -1f : 1f),
                 LightmapST = drawCtx.LightmapST,
                 BaseColor = data.BaseColorLinear,
                 EmissionColor = emissionColor,
@@ -1658,6 +1662,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int height,
             long frameId,
             Scene3DShaderRenderOptions options,
+            SceneFrameContext frameCtx,
             Scene3DCameraColor? cameraColor,
             out nint sharedHandle,
             out int presentSlotIndex)
@@ -1681,6 +1686,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 try
                 {
                     RunAcesTonemapPass(hdrTarget, targetSlot, width, height);
+                    RenderWalkAvatarOverlayIfActive(targetSlot, width, height, frameCtx);
                     if (slot >= 0)
                     {
                         sharedHandle = _presentSlotHandles[slot];
@@ -1721,6 +1727,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             RunAcesTonemapPass(hdrTarget, _presentReadbackTarget, width, height);
+            RenderWalkAvatarOverlayIfActive(_presentReadbackTarget, width, height, frameCtx);
             return options.RequireCpuReadback
                 ? ReadPresentPixels(_presentReadbackTarget, width, height, options.ReuseReadbackBuffer)
                 : Array.Empty<byte>();

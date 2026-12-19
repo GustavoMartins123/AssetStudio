@@ -17,6 +17,107 @@ namespace AssetStudio.Tests;
 
 public sealed class StructuredEditRoundTripTests
 {
+    [Fact]
+    public async System.Threading.Tasks.Task UnitySplitEdit_ReassembleCopyAndRollbackAfterFirstReplacement()
+    {
+        using var temp = new TempTestDir("as-split-edit-");
+        byte[] original = File.ReadAllBytes(FixturePath("6000.5/fixture/StandaloneWindows64/lz4/fixture"));
+        string stem = Path.Combine(temp.Root, "source.bundle");
+        int size = (original.Length + 11) / 12;
+        int index = 0;
+        foreach (var block in original.Chunk(size))
+            File.WriteAllBytes(stem + ".split" + index++, block);
+        string first = stem + ".split0";
+        string output = Path.Combine(temp.Root, "edited.bundle.split0");
+        using var archive = UnitySplitArchive.Open(stem + ".split10");
+        Assert.Equal(original, File.ReadAllBytes(archive.LogicalPath));
+        Assert.Equal(ContainerStorageKind.SplitArchive, archive.Probe().StorageKind);
+        string message = "Split archive transactional replacement " + new string('x', 5000);
+        AssetEditCommand cmd;
+        using (var manager = CreateIsolatedManager())
+        {
+            manager.LoadFiles(archive.LogicalPath);
+            var asset = manager.assetsFileList.Single().Objects.OfType<TextAsset>().First();
+            cmd = AssetEditCommand.CreateReplaceTextAsset(asset, message, containerFilePath: first);
+        }
+        var patch = EditRoundTripVerifier.WritePatchedContainerCopy(first, output, new[] { cmd });
+        using (var result = UnitySplitArchive.Open(output))
+        using (var manager = CreateIsolatedManager())
+        {
+            Assert.Equal(patch.ContainerBytes, File.ReadAllBytes(result.LogicalPath));
+            manager.LoadFiles(result.LogicalPath);
+            Assert.Equal(message, Encoding.UTF8.GetString(manager.assetsFileList.Single().Objects
+                .OfType<TextAsset>().Single(t => t.m_PathID == cmd.Target.PathId).m_Script));
+        }
+        var options = new AssetEditTransactionOptions { JournalDirectory = Path.Combine(temp.Root, "journal") };
+        var failed = await archive.CommitAsync(new[] { cmd }, first, options with
+        {
+            FaultInjector = new DelegateTransactionFaultInjector(ctx =>
+            {
+                if (ctx.Stage == TransactionFaultStage.AfterReplaceFile && ctx.OperationIndex == 0)
+                    throw new IOException("Injected fragment replacement failure.");
+            })
+        }, inPlace: true);
+        Assert.Equal(TransactionStatus.RolledBack, failed.Status);
+        using (var restored = UnitySplitArchive.Open(first))
+            Assert.Equal(original, File.ReadAllBytes(restored.LogicalPath));
+        var success = await archive.CommitAsync(new[] { cmd }, first, options, inPlace: true);
+        Assert.True(success.IsSuccess, success.FailureReason);
+        using var written = UnitySplitArchive.Open(first);
+        Assert.Equal(patch.ContainerBytes, File.ReadAllBytes(written.LogicalPath));
+        Assert.False(File.Exists(stem));
+    }
+
+    [Fact]
+    public void UnitySplitEdit_RejectsGapsAliasesAndEmptyFragments()
+    {
+        using var temp = new TempTestDir("as-split-bad-");
+        string prefix = Path.Combine(temp.Root, "level.split");
+        File.WriteAllBytes(prefix + "0", new byte[] { 1 });
+        File.WriteAllBytes(prefix + "2", new byte[] { 2 });
+        Assert.Throws<InvalidDataException>(() => UnitySplitArchive.Open(prefix + "0"));
+        File.WriteAllBytes(prefix + "1", Array.Empty<byte>());
+        Assert.Throws<InvalidDataException>(() => UnitySplitArchive.Open(prefix + "0"));
+        File.WriteAllBytes(prefix + "1", new byte[] { 1 });
+        File.WriteAllBytes(prefix + "01", new byte[] { 1 });
+        Assert.Throws<InvalidDataException>(() => UnitySplitArchive.Open(prefix + "0"));
+    }
+
+    [Fact]
+    public void ManagedPayloads_EditConcreteTypesAndShareExistingIdentity()
+    {
+        using var temp = new TempTestDir("as-managed-ref-");
+        string source = CopyFixtureToTemp("6000.5/fixture/StandaloneWindows64/lz4/fixture", temp.Root, "input.bundle");
+        string output = Path.Combine(temp.Root, "edited.bundle");
+        using var original = CreateIsolatedManager();
+        original.LoadFiles(source);
+        var mono = FindRichMonoBehaviour(original.assetsFileList.Single());
+        var layout = ManagedReferenceEditLayout.Resolve(mono.assetsFile, mono.serializedType!.m_Type!, mono.ToType()!)!;
+        var records = layout.Entries.ToList();
+        Assert.True(records.Count >= 2);
+        var field = records.SelectMany(p => p.Data.Keys.Cast<string>().Where(k => p.Data[k] is float)
+            .Select(k => (Record: p, Key: k))).First();
+        string id = field.Record.Rid.ToString(CultureInfo.InvariantCulture);
+        var command = AssetEditCommand.CreateGenericSerializedField(mono, new[]
+        {
+            new GenericSerializedFieldPatch(field.Record.Path + "." + field.Key, "123.75"),
+            new GenericSerializedFieldPatch("shape.rid", id),
+            new GenericSerializedFieldPatch("shapes[0].rid", id)
+        }, containerFilePath: source);
+        EditRoundTripVerifier.WritePatchedContainerCopy(source, output, new[] { command });
+        using var edited = CreateIsolatedManager();
+        edited.LoadFiles(output);
+        var after = FindRichMonoBehaviour(edited.assetsFileList.Single());
+        var parsed = after.ToType()!;
+        var reopened = ManagedReferenceEditLayout.Resolve(after.assetsFile, after.serializedType!.m_Type!, parsed)!;
+        Assert.Equal(records.Select(p => (p.Rid, p.ClassName)), reopened.Entries.Select(p => (p.Rid, p.ClassName)));
+        Assert.Equal(123.75f, reopened.Entries.Single(p => p.Rid == field.Record.Rid).Data[field.Key]);
+        Assert.Equal(field.Record.Rid, ((OrderedDictionary)parsed["shape"]!)["rid"]);
+        Assert.Equal(field.Record.Rid, ((OrderedDictionary)((IList)parsed["shapes"]!)[0]!)["rid"]);
+        var invalid = AssetEditCommand.CreateGenericSerializedField(mono, field.Record.Path[..^4] + "rid", "123", containerFilePath: source);
+        Assert.False(invalid.Validate(mono, mono.assetsFile).IsValid);
+    }
+
     private static string FixturePath(string relativePath) => UnityFixtureCorpus.File(relativePath);
 
     // =========================================================================

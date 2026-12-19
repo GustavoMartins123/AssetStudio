@@ -24,7 +24,7 @@ public sealed record MeshEditResult(
 /// SerializedFiles (formats 22/23) and UnityFS bundles (None/LZ4/LZ4HC), supporting both inline vertex data
 /// and streamed <c>.resS</c> buffers with full read-back verification.
 /// </summary>
-public static class MeshEditor
+public static partial class MeshEditor
 {
     public static MeshEditResult WriteStandaloneEditedCopy(
         string sourcePath,
@@ -205,6 +205,7 @@ public static class MeshEditor
         out string? resSEntryFileName,
         out byte[]? updatedResSBytes)
     {
+        ValidateReplacement(replacement);
         bool localStreamed = false;
         string? localResSName = null;
         byte[]? localResSBytes = null;
@@ -237,7 +238,7 @@ public static class MeshEditor
                 bool useStreamed = replacement.WriteToStreamedResS ?? existingStreamed;
                 localStreamed = useStreamed;
 
-                PackedVertexPayload packed = BuildPackedVertexPayload(replacement);
+                PackedVertexPayload packed = BuildPackedVertexPayload(replacement, currentMesh, ctx);
                 byte[] indexBytes = BuildIndexBufferBytes(replacement);
 
                 ulong streamOffset = 0;
@@ -304,10 +305,12 @@ public static class MeshEditor
 
     private sealed record PackedVertexPayload(
         ChannelInfo[] Channels,
-        byte[] VertexBufferBytes);
+        byte[] VertexBufferBytes,
+        SkinPayload Skin);
 
-    private static PackedVertexPayload BuildPackedVertexPayload(MeshReplacementSpec spec)
+    private static PackedVertexPayload BuildPackedVertexPayload(MeshReplacementSpec spec, Mesh current, SerializedObjectContext context)
     {
+        var skin = BuildSkin(spec, current, context);
         // Unity 2018.2+ VertexData has 14 standard shader channels:
         //  0=Position (3xFloat), 1=Normal (3xFloat), 2=Tangent (4xFloat), 3=Color (4xFloat),
         //  4=UV0 (2xFloat), 5=UV1 (2xFloat), 6..11=UV2..7, 12=BlendWeight (4xFloat), 13=BlendIndices (4xUInt32).
@@ -335,17 +338,18 @@ public static class MeshEditor
             channels[3] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.Float, dimension = 4 };
             offset += 16;
         }
-        if (spec.UV0 != null)
+        for (int uv = 0; uv < 8; uv++)
         {
-            channels[4] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.Float, dimension = 2 };
+            if (spec.GetUV(uv) == null) continue;
+            channels[4 + uv] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.Float, dimension = 2 };
             offset += 8;
         }
-        if (spec.UV1 != null)
+        if (skin.VariableWeights.Length != 0)
         {
-            channels[5] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.Float, dimension = 2 };
+            channels[13] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.UInt32, dimension = 2 };
             offset += 8;
         }
-        if (spec.BoneWeights != null && spec.BoneIndices != null)
+        else if (spec.BoneWeights != null)
         {
             channels[12] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.Float, dimension = 4 };
             offset += 16;
@@ -367,18 +371,19 @@ public static class MeshEditor
                 WriteFloats(dst, row + channels[2].offset, spec.Tangents, v * 4, 4);
             if (spec.Colors != null)
                 WriteFloats(dst, row + channels[3].offset, spec.Colors, v * 4, 4);
-            if (spec.UV0 != null)
-                WriteFloats(dst, row + channels[4].offset, spec.UV0, v * 2, 2);
-            if (spec.UV1 != null)
-                WriteFloats(dst, row + channels[5].offset, spec.UV1, v * 2, 2);
-            if (spec.BoneWeights != null && spec.BoneIndices != null)
+            for (int uv = 0; uv < 8; uv++)
+                if (spec.GetUV(uv) is { } values)
+                    WriteFloats(dst, row + channels[4 + uv].offset, values, v * 2, 2);
+            if (skin.VariableWeights.Length != 0)
+                WriteUInts(dst, row + channels[13].offset, skin.IndexData, v * 2, 2);
+            else if (spec.BoneWeights != null)
             {
                 WriteFloats(dst, row + channels[12].offset, spec.BoneWeights, v * 4, 4);
-                WriteUInts(dst, row + channels[13].offset, spec.BoneIndices, v * 4, 4);
+                WriteUInts(dst, row + channels[13].offset, skin.IndexData, v * 4, 4);
             }
         }
 
-        return new PackedVertexPayload(channels, buffer);
+        return new PackedVertexPayload(channels, buffer, skin);
     }
 
     private static byte[] BuildIndexBufferBytes(MeshReplacementSpec spec)
@@ -438,6 +443,21 @@ public static class MeshEditor
                 case "m_SubMeshes":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                     WriteSubMeshesLE(outMs, replacement, bytesPerIndex);
+                    AlignOutputIfNeeded(outMs, node);
+                    break;
+
+                case "m_Shapes":
+                case "m_BindPose":
+                case "m_BoneNameHashes":
+                case "m_RootBoneNameHash":
+                case "m_BonesAABB":
+                case "m_VariableBoneCountWeights":
+                case "m_BakedConvexCollisionMesh":
+                case "m_BakedTriangleCollisionMesh":
+                case "m_MeshMetrics[0]":
+                case "m_MeshMetrics[1]":
+                    TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                    WriteGeometryField(outMs, node.m_Name, replacement, packed.Skin);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
@@ -655,8 +675,7 @@ public static class MeshEditor
         uint bytesPerIndex = replacement.Use32BitIndices ? 4u : 2u;
         WriteSubMeshesLE(outMs, replacement, bytesPerIndex);
 
-        // 3) Copy m_Shapes + m_BindPose + m_BoneNameHashes + m_RootBoneNameHash + m_BonesAABB + m_VariableBoneCountWeights verbatim
-        long middleStart = inMs.Position;
+        // 3) Consume the old layout. Rebuild every array addressed by a bone or vertex index.
         // Skip BlendShapeData
         int bsVerts = br.ReadInt32();
         inMs.Position += (long)bsVerts * 40;
@@ -682,8 +701,8 @@ public static class MeshEditor
         inMs.Position += (long)bonesAabbCount * 24;
         int varWeightsCount = br.ReadInt32();
         inMs.Position += (long)varWeightsCount * 4;
-        long middleEnd = inMs.Position;
-        outMs.Write(objBytes, checked((int)middleStart), checked((int)(middleEnd - middleStart)));
+        foreach (string field in new[] { "m_Shapes", "m_BindPose", "m_BoneNameHashes", "m_RootBoneNameHash", "m_BonesAABB", "m_VariableBoneCountWeights" })
+            WriteGeometryField(outMs, field, replacement, packed.Skin);
 
         // 4) m_MeshCompression (set 0) + m_IsReadable, m_KeepVertices, m_KeepIndices
         _ = br.ReadByte();
@@ -736,23 +755,20 @@ public static class MeshEditor
         inMs.Position += 24;
         WriteAabbLE(outMs, replacement.LocalAabbCenter, replacement.LocalAabbExtent);
 
-        // 9) Copy m_MeshUsageFlags, m_CookingOptions, baked collision meshes, m_MeshMetrics up to m_StreamData
-        long tailStart = inMs.Position;
-        _ = br.ReadInt32(); // m_MeshUsageFlags
-        if (version[0] > 2022 || (version[0] == 2022 && version[1] >= 1))
+        // 9) Preserve cooking settings, invalidate topology-dependent physics caches and recompute UV metrics.
+        int flagsSize = version[0] > 2022 || (version[0] == 2022 && version[1] >= 1) ? 8 : 4;
+        outMs.Write(br.ReadBytes(flagsSize));
+        foreach (string field in new[] { "m_BakedConvexCollisionMesh", "m_BakedTriangleCollisionMesh" })
         {
-            _ = br.ReadInt32(); // m_CookingOptions
+            int length = br.ReadInt32();
+            inMs.Position += length;
+            AlignReader4(inMs);
+            WriteGeometryField(outMs, field, replacement, packed.Skin);
         }
-        int convexLen = br.ReadInt32();
-        inMs.Position += convexLen;
+        inMs.Position += 8;
         AlignReader4(inMs);
-        int triLen = br.ReadInt32();
-        inMs.Position += triLen;
-        AlignReader4(inMs);
-        inMs.Position += 8; // m_MeshMetrics[2]
-        AlignReader4(inMs);
-        long tailEnd = inMs.Position;
-        outMs.Write(objBytes, checked((int)tailStart), checked((int)(tailEnd - tailStart)));
+        WriteGeometryField(outMs, "m_MeshMetrics[0]", replacement, packed.Skin);
+        WriteGeometryField(outMs, "m_MeshMetrics[1]", replacement, packed.Skin);
 
         // 10) m_StreamData
         bool offsetIs64 = version[0] >= 2020;
@@ -921,14 +937,9 @@ public static class MeshEditor
                 $"Edited Mesh read-back mismatch (got verts={mesh.m_VertexCount}, submeshes={mesh.m_SubMeshes.Length}, indices={mesh.m_Indices.Count}; expected verts={expected.VertexCount}, submeshes={expected.SubMeshes.Length}, indices={expected.Indices.Length}).");
         }
 
-        // Spot-check first and last vertices to verify byte layout and endianness
-        for (int i = 0; i < Math.Min(9, expected.Positions.Length); i++)
-        {
-            if (MathF.Abs(mesh.m_Vertices[i] - expected.Positions[i]) > 1e-4f)
-            {
-                throw new InvalidDataException($"Edited Mesh vertex verification failed at float index {i}.");
-            }
-        }
+        if (!mesh.m_Vertices.AsSpan().SequenceEqual(expected.Positions) || !mesh.m_Indices.SequenceEqual(expected.Indices))
+            throw new InvalidDataException("Edited mesh geometry failed read-back verification.");
+        VerifyDeformation(mesh, expected);
     }
 
     private static void ValidateReplacement(MeshReplacementSpec spec)
@@ -946,6 +957,7 @@ public static class MeshEditor
         {
             throw new ArgumentException("Mesh replacement must define at least one SubMesh.", nameof(spec));
         }
+        ValidateGeometry(spec);
     }
 
     private static void WriteFloats(Span<byte> dst, int byteOffset, float[] src, int srcStart, int count)

@@ -2651,77 +2651,10 @@ TextureImporter:
         }
 
         public static bool ExportAnimatorController(AnimatorController controller, string exportFullPath)
-        {
-            if (File.Exists(exportFullPath)) return false;
-
-            var sb = new StringBuilder();
-            sb.AppendLine("%YAML 1.1");
-            sb.AppendLine("%TAG !u! tag:unity3d.com,2011:");
-            sb.AppendLine("--- !u!91 &9100000");
-            sb.AppendLine("AnimatorController:");
-            sb.AppendLine("  m_ObjectHideFlags: 0");
-            sb.AppendLine("  m_CorrespondingSourceObject: {fileID: 0}");
-            sb.AppendLine("  m_PrefabInstance: {fileID: 0}");
-            sb.AppendLine("  m_PrefabAsset: {fileID: 0}");
-            sb.AppendLine($"  m_Name: {YamlString(controller.m_Name)}");
-            sb.AppendLine("  serializedVersion: 5");
-            sb.AppendLine("  m_AnimatorParameters: []");
-            sb.AppendLine("  m_AnimatorLayers: []");
-            if (controller.m_AnimationClips != null && controller.m_AnimationClips.Length > 0)
-            {
-                sb.AppendLine("  # Animation Clips referenced by this controller:");
-                foreach (var clipPtr in controller.m_AnimationClips)
-                {
-                    if (clipPtr.TryGet(out var clip))
-                    {
-                        sb.AppendLine($"  # - Name: {clip.m_Name}, PathID: {clipPtr.m_PathID}");
-                    }
-                }
-            }
-
-            EnsureParentDirectory(exportFullPath);
-            File.WriteAllText(exportFullPath, sb.ToString(), Encoding.UTF8);
-            return true;
-        }
+            => UnityProjectExporterService.ExportStandaloneAnimator(controller, exportFullPath);
 
         public static bool ExportAnimatorOverrideController(AnimatorOverrideController overrideController, string exportFullPath)
-        {
-            if (File.Exists(exportFullPath)) return false;
-
-            var sb = new StringBuilder();
-            sb.AppendLine("%YAML 1.1");
-            sb.AppendLine("%TAG !u! tag:unity3d.com,2011:");
-            sb.AppendLine("--- !u!221 &22100000");
-            sb.AppendLine("AnimatorOverrideController:");
-            sb.AppendLine("  m_ObjectHideFlags: 0");
-            sb.AppendLine("  m_CorrespondingSourceObject: {fileID: 0}");
-            sb.AppendLine("  m_PrefabInstance: {fileID: 0}");
-            sb.AppendLine("  m_PrefabAsset: {fileID: 0}");
-            sb.AppendLine($"  m_Name: {YamlString(overrideController.m_Name)}");
-            if (overrideController.m_Controller.TryGet(out var baseController))
-            {
-                sb.AppendLine($"  m_Controller: {{fileID: 0}} # Base Controller: {baseController.m_Name}");
-            }
-            else
-            {
-                sb.AppendLine("  m_Controller: {fileID: 0}");
-            }
-            sb.AppendLine("  m_Clips:");
-            if (overrideController.m_Clips != null)
-            {
-                foreach (var clipOverride in overrideController.m_Clips)
-                {
-                    string origName = clipOverride.m_OriginalClip.TryGet(out var origClip) ? origClip.m_Name : "None";
-                    string overrideName = clipOverride.m_OverrideClip.TryGet(out var overClip) ? overClip.m_Name : "None";
-                    sb.AppendLine($"  - m_OriginalClip: {{fileID: 0}} # {origName}");
-                    sb.AppendLine($"    m_OverrideClip: {{fileID: 0}} # {overrideName}");
-                }
-            }
-
-            EnsureParentDirectory(exportFullPath);
-            File.WriteAllText(exportFullPath, sb.ToString(), Encoding.UTF8);
-            return true;
-        }
+            => UnityProjectExporterService.ExportStandaloneAnimator(overrideController, exportFullPath);
         #endregion
 
         private static void EnsureParentDirectory(string filePath)

@@ -1306,6 +1306,7 @@ namespace AssetStudio.Avalonia.ViewModels
             IsBusy = true;
             StatusMessage = $"Probing '{Path.GetFileName(candidatePath)}' in background...";
             AssetsManager? preloaded = null;
+            UnitySplitArchive? split = null;
             try
             {
                 preloaded = await Task.Run(() =>
@@ -1318,11 +1319,12 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
 
                     var mgr = CreateIsolatedAssetsManager();
-                    mgr.LoadFiles(full);
+                    if (UnitySplitArchive.IsFragment(full)) split = UnitySplitArchive.Open(full);
+                    mgr.LoadFiles(split?.LogicalPath ?? full);
                     return mgr;
                 }, cancellationToken).ConfigureAwait(true);
 
-                return ProbeContainer(preloaded, preserveVerificationState: false);
+                return ProbeContainer(preloaded, preserveVerificationState: false, split);
             }
             catch (OperationCanceledException)
             {
@@ -1338,11 +1340,12 @@ namespace AssetStudio.Avalonia.ViewModels
             finally
             {
                 preloaded?.Dispose();
+                split?.Dispose();
                 IsBusy = false;
             }
         }
 
-        private bool ProbeContainer(AssetsManager? preloadedManager, bool preserveVerificationState)
+        private bool ProbeContainer(AssetsManager? preloadedManager, bool preserveVerificationState, UnitySplitArchive? preloadedSplit = null)
         {
             EditableObjects.Clear();
             FilteredEditableObjects.Clear();
@@ -1380,17 +1383,28 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
+            using var ownedSplit = preloadedSplit == null && UnitySplitArchive.IsFragment(fullPath)
+                ? UnitySplitArchive.Open(fullPath) : null;
+            var split = preloadedSplit ?? ownedSplit;
+            if (split != null) fullPath = split.FirstPart;
             ContainerFilePath = fullPath;
-
-            var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullPath);
+            var probe = split == null ? AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullPath) : split.Probe();
             ProbedStorageKind = probe.StorageKind;
             ProbedCompressionKind = probe.CompressionKind;
             StorageKindText = probe.StorageKind.ToString();
             CompressionKindText = probe.CompressionKind.ToString();
 
-            var fingerprint = AssetEditTransaction.CaptureFileFingerprint(fullPath);
-            SourceSha256 = fingerprint.Sha256 ?? string.Empty;
-            SourceByteLength = fingerprint.Length;
+            if (split != null)
+            {
+                SourceSha256 = split.Sha256;
+                SourceByteLength = split.Length;
+            }
+            else
+            {
+                var fingerprint = AssetEditTransaction.CaptureFileFingerprint(fullPath);
+                SourceSha256 = fingerprint.Sha256 ?? string.Empty;
+                SourceByteLength = fingerprint.Length;
+            }
 
             if (string.IsNullOrWhiteSpace(OutputCopyPath) || string.Equals(Path.GetFullPath(OutputCopyPath), fullPath, SafePathValidator.PathComparison))
             {
@@ -1398,6 +1412,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             bool storageWritable = probe.StorageKind is ContainerStorageKind.StandaloneSerializedFile
+                or ContainerStorageKind.SplitArchive
                 or ContainerStorageKind.UnityFsBundle
                 or ContainerStorageKind.EncryptedUnityFsReversible;
 
@@ -1418,11 +1433,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 else
                 {
                     ownedManager = CreateIsolatedAssetsManager();
-                    ownedManager.LoadFiles(fullPath);
+                    ownedManager.LoadFiles(split?.LogicalPath ?? fullPath);
                     activeManager = ownedManager;
                 }
 
-                var matchingFiles = ResolveSerializedFilesForContainer(activeManager, fullPath);
+                var matchingFiles = ResolveSerializedFilesForContainer(activeManager, split?.LogicalPath ?? fullPath);
                 if (matchingFiles.Count == 0)
                 {
                     ProbedSupportLevel = EditSupportLevel.ReadOnly;
@@ -1970,7 +1985,7 @@ namespace AssetStudio.Avalonia.ViewModels
                         _capabilityRegistry),
                     cancellationToken).ConfigureAwait(true);
 
-                long sourceLen = new FileInfo(sourcePath).Length;
+                long sourceLen = SourceByteLength;
                 long patchedLen = patchResult.ContainerBytes.LongLength;
                 long delta = patchedLen - sourceLen;
 
@@ -2422,6 +2437,22 @@ namespace AssetStudio.Avalonia.ViewModels
                 TransactionResult txResult = await Task.Run(async () =>
                 {
                     cancellationToken.ThrowIfCancellationRequested();
+                    if (UnitySplitArchive.IsFragment(sourcePath))
+                    {
+                        using var split = UnitySplitArchive.Open(sourcePath);
+                        if (!string.Equals(split.Sha256, expectedSourceSha, StringComparison.OrdinalIgnoreCase))
+                            return new TransactionResult
+                            {
+                                Status = TransactionStatus.ConcurrentModificationBlocked,
+                                FailureReason = "Split archive changed since the last probe."
+                            };
+                        return await split.CommitAsync(coalesced, sourcePath, new AssetEditTransactionOptions
+                        {
+                            JournalDirectory = journalDir,
+                            BackupPolicy = backupPolicy
+                        }, true, targetCompression, _capabilityRegistry, report => capturedReport = report,
+                            cancellationToken).ConfigureAwait(false);
+                    }
 
                     // Check live fingerprint BEFORE building patched bytes so external modifications
                     // always flow cleanly into AssetEditTransaction's ConcurrentModificationBlocked outcome.
@@ -2740,10 +2771,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
+            using var split = UnitySplitArchive.IsFragment(ContainerFilePath) ? UnitySplitArchive.Open(ContainerFilePath) : null;
             using var isolated = CreateIsolatedAssetsManager();
             try
             {
-                isolated.LoadFiles(ContainerFilePath);
+                isolated.LoadFiles(split?.LogicalPath ?? ContainerFilePath);
             }
             catch (Exception ex)
             {
@@ -2784,10 +2816,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            using var split = UnitySplitArchive.IsFragment(ContainerFilePath) ? UnitySplitArchive.Open(ContainerFilePath) : null;
             using var isolated = CreateIsolatedAssetsManager();
             try
             {
-                isolated.LoadFiles(ContainerFilePath);
+                isolated.LoadFiles(split?.LogicalPath ?? ContainerFilePath);
             }
             catch (Exception ex)
             {
@@ -2878,6 +2911,24 @@ namespace AssetStudio.Avalonia.ViewModels
                     objReader.Reset();
                     var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
                     var extracted = ExtractEditableFields(typeTree, parsed);
+                    var managed = ManagedReferenceEditLayout.Resolve(sf, typeTree, parsed);
+                    if (managed != null)
+                    {
+                        foreach (var payload in managed.Entries)
+                        {
+                            var members = payload.Schema.m_Nodes;
+                            var ends = TypeTreeHelper.GetNextSiblingTable(members);
+                            for (int idx = 1; idx < members.Count; idx++)
+                            {
+                                if (members[idx].m_Type == "ManagedReferencesRegistry")
+                                {
+                                    idx = ends[idx] - 1;
+                                    continue;
+                                }
+                                ExtractNode(members, ends, ref idx, payload.Path, payload.Data, extracted, 0);
+                            }
+                        }
+                    }
                     foreach (var field in extracted)
                     {
                         EditableFields.Add(new EditableFieldRow(
@@ -3117,6 +3168,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private bool CanRepackOrCommitCurrentContainer() =>
             ProbedStorageKind is ContainerStorageKind.StandaloneSerializedFile
+                or ContainerStorageKind.SplitArchive
                 or ContainerStorageKind.UnityFsBundle
                 or ContainerStorageKind.EncryptedUnityFsReversible
             && (StagedEdits.Count == 0 || IsEditable);
@@ -3523,7 +3575,8 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             if (StructuredTypeContractBuilder.IsUnsupportedContainerType(node.m_Type)
-                || StructuredTypeContractBuilder.IsManagedReferenceType(node.m_Type))
+                || (StructuredTypeContractBuilder.IsManagedReferenceType(node.m_Type)
+                    && !ManagedReferenceEditLayout.IsLink(node.m_Type)))
             {
                 i = nodeEnd - 1;
                 return;
@@ -3605,7 +3658,8 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             if (StructuredTypeContractBuilder.IsUnsupportedContainerType(elemNode.m_Type)
-                || StructuredTypeContractBuilder.IsManagedReferenceType(elemNode.m_Type))
+                || (StructuredTypeContractBuilder.IsManagedReferenceType(elemNode.m_Type)
+                    && !ManagedReferenceEditLayout.IsLink(elemNode.m_Type)))
             {
                 return;
             }

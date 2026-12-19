@@ -138,6 +138,11 @@ public static class EditRoundTripVerifier
             throw new FileNotFoundException($"Source file not found: '{fullSourcePath}'.", fullSourcePath);
         }
 
+        if (UnitySplitArchive.IsFragment(fullSourcePath))
+        {
+            using var split = UnitySplitArchive.Open(fullSourcePath);
+            return BuildNoOpRepackedContainerBytes(split.LogicalPath, bundleCompression);
+        }
         var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullSourcePath);
         if (probe.StorageKind == ContainerStorageKind.StandaloneSerializedFile)
         {
@@ -271,6 +276,11 @@ public static class EditRoundTripVerifier
         }
 
         var effectiveRegistry = registry ?? AssetEditCapabilityRegistry.Default;
+        if (UnitySplitArchive.IsFragment(fullSourcePath))
+        {
+            using var split = UnitySplitArchive.Open(fullSourcePath);
+            return split.Build(commands, bundleCompression, effectiveRegistry);
+        }
         var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullSourcePath);
 
         if (commands.Count == 0)
@@ -552,6 +562,21 @@ public static class EditRoundTripVerifier
             throw new IOException($"Output file already exists: '{fullOutputPath}'.");
         }
 
+        if (UnitySplitArchive.IsFragment(sourceContainerPath))
+        {
+            using var split = UnitySplitArchive.Open(sourceContainerPath);
+            var patch = split.Build(commands, bundleCompression, registry);
+            var transaction = split.WriteAsync(patch, commands, fullOutputPath, new AssetEditTransactionOptions
+            {
+                JournalDirectory = Path.Combine(Path.GetDirectoryName(fullOutputPath)!, ".assetstudio-transactions")
+            }, false, null, default).GetAwaiter().GetResult();
+            if (!transaction.IsSuccess)
+                throw new IOException($"Split archive write failed ({transaction.Status}): {transaction.FailureReason} " +
+                    string.Join(" ", transaction.ValidationErrors.Concat(transaction.VerificationFailures.Select(f => f.Reason))));
+            return patch;
+        }
+        if (UnitySplitArchive.IsFragment(fullOutputPath))
+            throw new InvalidDataException("A single container cannot be written as one fragment of a split archive.");
         var patchResult = BuildPatchedContainerBytes(sourceContainerPath, commands, bundleCompression, registry);
 
         string outputDir = Path.GetDirectoryName(fullOutputPath)
@@ -606,8 +631,10 @@ public static class EditRoundTripVerifier
             throw new ArgumentException("Written file path is required.", nameof(writtenFilePath));
         }
 
-        string origFull = Path.GetFullPath(originalFilePath);
-        string writtenFull = Path.GetFullPath(writtenFilePath);
+        using var originalSplit = UnitySplitArchive.IsFragment(originalFilePath) ? UnitySplitArchive.Open(originalFilePath) : null;
+        using var writtenSplit = UnitySplitArchive.IsFragment(writtenFilePath) ? UnitySplitArchive.Open(writtenFilePath) : null;
+        string origFull = originalSplit?.LogicalPath ?? Path.GetFullPath(originalFilePath);
+        string writtenFull = writtenSplit?.LogicalPath ?? Path.GetFullPath(writtenFilePath);
 
         var issues = new List<RoundTripVerificationIssue>();
         var editedDetails = new List<EditedObjectVerificationDetail>();
@@ -2036,7 +2063,7 @@ public static class EditRoundTripVerifier
             _ => UnityFsCompressionMode.Lz4HC
         };
 
-    private static string DeriveDefaultResourceName(string fileName)
+    internal static string DeriveDefaultResourceName(string fileName)
     {
         string nameOnly = Path.GetFileName(fileName);
         return nameOnly.EndsWith(".assets", StringComparison.OrdinalIgnoreCase)

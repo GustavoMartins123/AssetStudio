@@ -2287,6 +2287,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 try
                 {
                     RunAdvancedFinalPostFxPass(ldrScratch, targetSlot, width, height, frameCtx);
+                    RenderWalkAvatarOverlayIfActive(targetSlot, width, height, frameCtx);
                 if (slot >= 0)
                 {
                     sharedHandle = _presentSlotHandles[slot];
@@ -2326,6 +2327,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             RunAdvancedFinalPostFxPass(ldrScratch, _presentReadbackTarget, width, height, frameCtx);
+            RenderWalkAvatarOverlayIfActive(_presentReadbackTarget, width, height, frameCtx);
             return options.RequireCpuReadback
                 ? ReadPresentPixels(_presentReadbackTarget, width, height, options.ReuseReadbackBuffer)
                 : Array.Empty<byte>();

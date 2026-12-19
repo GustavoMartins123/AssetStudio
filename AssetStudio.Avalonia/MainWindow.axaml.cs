@@ -225,6 +225,8 @@ public partial class MainWindow : Window
         AssetClassesDataGrid.ItemsSource = visibleAssetClassItems;
         GLPreviewControl.LoadMeshPreviewGeometryCache = LoadMeshPreviewGeometryCache;
         GLPreviewControl.SaveMeshPreviewGeometryCache = SaveMeshPreviewGeometryCache;
+        GLPreviewControl.GetNativeMeshSurface = GetNativeMeshSurfaceAsync;
+        SceneOverlayHost.Child = GLPreviewControl.CreateSceneOverlayControl();
         _previewContentHostSizeChangedHandler = (_, _) => Update2DAnimationImageLayout();
         PreviewContentHost.SizeChanged += _previewContentHostSizeChangedHandler;
         PreviewContentHost.PointerWheelChanged += ImagePreviewBox_PointerWheelChanged;
@@ -2619,6 +2621,7 @@ public partial class MainWindow : Window
         TeardownWorkspaceTabs();
         ClearPreview();
         StopScene3DShaderView(synchronousDispose: true);
+        GLPreviewControl?.DisposeNativeMeshRenderer();
         ReleaseGlPreviewResources();
 
         PreviewContentHost.SizeChanged -= _previewContentHostSizeChangedHandler;
@@ -2657,6 +2660,7 @@ public partial class MainWindow : Window
             GLPreviewControl.DisplayOptionsChanged -= OnGlPreviewDisplayOptionsChanged;
             GLPreviewControl.LoadMeshPreviewGeometryCache = null;
             GLPreviewControl.SaveMeshPreviewGeometryCache = null;
+            GLPreviewControl.GetNativeMeshSurface = null;
         }
 
         if (_audioTimer != null)

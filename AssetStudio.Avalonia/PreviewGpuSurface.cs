@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Vulkan;
@@ -13,26 +14,50 @@ using Avalonia.VisualTree;
 
 namespace AssetStudio.Avalonia;
 
-internal sealed class PreviewGpuSurface(Decorator owner) : IAsyncDisposable
+internal sealed class PreviewGpuSurface(Control owner) : IAsyncDisposable
 {
     private const string SharedTexture = KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle;
     private ICompositionGpuInterop? _interop;
     private CompositionDrawingSurface? _surface;
     private CompositionSurfaceVisual? _visual;
     private readonly (nint Handle, int Width, int Height, ICompositionImportedGpuImage? Image)[] _images = new (nint, int, int, ICompositionImportedGpuImage?)[2];
-    private VulkanPreviewSurface? _vulkan;
+    private VulkanCompositionSurface? _vulkan;
     private Task _update = Task.CompletedTask;
+    private readonly SemaphoreSlim _presentGate = new(1, 1);
+    private ShaderPreviewBackendKind? _backendKind;
+    private bool _sizeHandlerAttached;
     private bool _disposed;
 
     internal long? AdapterLuid { get; private set; }
-    internal bool Ready => !_disposed && (_interop is { IsLost: false } || _vulkan != null);
+    internal ShaderPreviewBackendKind? BackendKind => _backendKind;
+    internal bool Ready => !_disposed && (_interop is { IsLost: false } || _vulkan is { IsReady: true });
 
     internal async Task InitializeAsync(ShaderPreviewBackendKind backend)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (!owner.IsAttachedToVisualTree()) throw new InvalidOperationException("The GPU preview is detached.");
         if (backend == ShaderPreviewBackendKind.Vulkan)
         {
-            _vulkan = new VulkanPreviewSurface { IsHitTestVisible = false };
+            var vulkan = new VulkanCompositionSurface(owner);
+            _vulkan = vulkan;
+            _backendKind = backend;
+            try
+            {
+                await vulkan.InitializeAsync().ConfigureAwait(true);
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                AdapterLuid = vulkan.AdapterLuid;
+            }
+            catch
+            {
+                if (ReferenceEquals(_vulkan, vulkan))
+                {
+                    _vulkan = null;
+                    _backendKind = null;
+                    AdapterLuid = null;
+                }
+                await vulkan.DisposeAsync().ConfigureAwait(true);
+                throw;
+            }
             return;
         }
         if (backend != ShaderPreviewBackendKind.Direct3D11)
@@ -48,13 +73,18 @@ internal sealed class PreviewGpuSurface(Decorator owner) : IAsyncDisposable
 
         if (interop.DeviceLuid is { Length: 8 } luid && BitConverter.ToInt64(luid) is not 0)
             AdapterLuid = BitConverter.ToInt64(luid);
+        _backendKind = backend;
         _interop = interop;
         _surface = compositor.CreateDrawingSurface();
         _visual = compositor.CreateSurfaceVisual();
         _visual.Surface = _surface;
+        owner.SizeChanged += Owner_SizeChanged;
+        _sizeHandlerAttached = true;
         Resize();
         ElementComposition.SetElementChildVisual(owner, _visual);
     }
+
+    private void Owner_SizeChanged(object? sender, SizeChangedEventArgs e) => Resize();
 
     internal void Resize()
     {
@@ -63,18 +93,19 @@ internal sealed class PreviewGpuSurface(Decorator owner) : IAsyncDisposable
 
     internal void SetVisible(bool visible)
     {
-        if (!visible) _vulkan?.CancelPending();
+        _vulkan?.SetVisible(visible);
         if (_visual != null) _visual.Opacity = visible ? 1 : 0;
     }
+
+    internal Task PresentSharedHandleAsync(nint handle, int width, int height, int slot = 0) => PresentAsync(handle, width, height, slot);
+
+    internal VulkanCompositionSurface Vulkan => _vulkan ?? throw new InvalidOperationException("Vulkan surface is not initialized.");
 
     internal Task PresentAsync(IShaderPreviewDevice device, GpuTextureHandle handle, int width, int height)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (device is VulkanPreviewDevice vk && _vulkan != null)
-        {
-            if (owner.Child != _vulkan) owner.Child = _vulkan;
-            return _vulkan.PresentAsync(vk, handle, width, height);
-        }
+            return _vulkan.PresentTextureAsync(vk, handle, width, height);
         if (device is not D3D11PreviewDevice dx || !dx.HasKeyedMutex(handle))
             throw new InvalidOperationException("A shared Direct3D 11 texture with a keyed mutex is required.");
         return PresentAsync(dx.GetTextureSharedHandle(handle), width, height, 0);
@@ -86,40 +117,60 @@ internal sealed class PreviewGpuSurface(Decorator owner) : IAsyncDisposable
             throw new InvalidOperationException("The Direct3D 11 preview surface is unavailable.");
         if (handle == 0 || width < 1 || height < 1 || (uint)slot >= _images.Length)
             throw new ArgumentException("Invalid shared preview texture.");
-        var image = _images[slot];
-        if (image.Handle != handle || image.Width != width || image.Height != height)
+        await _presentGate.WaitAsync().ConfigureAwait(true);
+        try
         {
-            if (image.Image != null)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var image = _images[slot];
+            if (image.Handle != handle || image.Width != width || image.Height != height)
             {
-                _images[slot] = default;
-                await image.Image.DisposeAsync();
-                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (image.Image != null)
+                {
+                    _images[slot] = default;
+                    await image.Image.DisposeAsync().ConfigureAwait(true);
+                    ObjectDisposedException.ThrowIf(_disposed, this);
+                }
+                var properties = new PlatformGraphicsExternalImageProperties
+                {
+                    Width = width, Height = height, TopLeftOrigin = true,
+                    Format = PlatformGraphicsExternalImageFormat.R8G8B8A8UNorm
+                };
+                var imported = _interop.ImportImage(new PlatformHandle(handle, SharedTexture), properties);
+                _images[slot] = image = (handle, width, height, imported);
             }
-            var properties = new PlatformGraphicsExternalImageProperties
-            {
-                Width = width, Height = height, TopLeftOrigin = true,
-                Format = PlatformGraphicsExternalImageFormat.R8G8B8A8UNorm
-            };
-            var imported = _interop.ImportImage(new PlatformHandle(handle, SharedTexture), properties);
-            _images[slot] = image = (handle, width, height, imported);
+            Resize();
+            _update = _surface.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
+            await _update.ConfigureAwait(true);
+            SetVisible(true);
         }
-        Resize();
-        _update = _surface.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
-        await _update;
-        SetVisible(true);
+        finally
+        {
+            _presentGate.Release();
+        }
     }
 
     internal async Task ResetAsync()
     {
         SetVisible(false);
-        if (_vulkan != null && owner.Child == _vulkan)
-            owner.Child = null;
-        if (!_update.IsCompleted) await _update;
-        for (int slot = 0; slot < _images.Length; slot++)
+        if (_vulkan != null)
         {
-            var image = _images[slot].Image;
-            _images[slot] = default;
-            if (image != null) await image.DisposeAsync();
+            await _vulkan.ResetAsync().ConfigureAwait(true);
+            return;
+        }
+        await _presentGate.WaitAsync().ConfigureAwait(true);
+        try
+        {
+            if (!_update.IsCompleted) await _update.ConfigureAwait(true);
+            for (int slot = 0; slot < _images.Length; slot++)
+            {
+                var image = _images[slot].Image;
+                _images[slot] = default;
+                if (image != null) await image.DisposeAsync().ConfigureAwait(true);
+            }
+        }
+        finally
+        {
+            _presentGate.Release();
         }
     }
 
@@ -127,9 +178,14 @@ internal sealed class PreviewGpuSurface(Decorator owner) : IAsyncDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_sizeHandlerAttached)
+        {
+            owner.SizeChanged -= Owner_SizeChanged;
+            _sizeHandlerAttached = false;
+        }
         if (_visual != null && ElementComposition.GetElementChildVisual(owner) == _visual)
             ElementComposition.SetElementChildVisual(owner, null);
-        try { await ResetAsync(); }
+        try { await ResetAsync().ConfigureAwait(true); }
         finally
         {
             if (_visual != null) _visual.Surface = null;
@@ -137,7 +193,12 @@ internal sealed class PreviewGpuSurface(Decorator owner) : IAsyncDisposable
             _visual = null;
             _surface = null;
             _interop = null;
-            _vulkan = null;
+            _backendKind = null;
+            if (_vulkan != null)
+            {
+                await _vulkan.DisposeAsync().ConfigureAwait(true);
+                _vulkan = null;
+            }
         }
     }
 }

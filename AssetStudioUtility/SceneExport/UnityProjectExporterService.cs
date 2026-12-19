@@ -1252,6 +1252,7 @@ public sealed partial class UnityProjectExporterService
         public ExportedNativeTerrainAsset? ResolvedNativeTerrain { get; set; }
         public ExportedVfxAsset? ResolvedVfxAsset { get; init; }
         public ExportedPlayableDirectorData? PlayableDirectorData { get; init; }
+        public AnimatorLinks? AnimatorLinks { get; init; }
         public string? MonoScriptGuid { get; init; }
         public bool IsBuiltInUiDocument { get; init; }
     }
@@ -1397,6 +1398,11 @@ public sealed partial class UnityProjectExporterService
         public Dictionary<(string FileName, long PathId), ExportedAnimationClipAsset> AnimationClipsByKey { get; } = new();
         public Dictionary<AnimationClip, ExportedAnimationClipAsset> AnimationClipsByRef { get; } = new(ReferenceEqualityComparer.Instance);
         public List<ExportedAnimationClipAsset> AnimationClipsToExport { get; } = new();
+        public Dictionary<NamedObject, RegisteredAnimatorAsset> AnimatorAssets { get; } = new(ReferenceEqualityComparer.Instance);
+        public HashSet<string> AnimatorFileNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<uint, string> AnimatorBones { get; } = new();
+        public Dictionary<uint, string> AnimatorMorphs { get; } = new();
+        public HashSet<SerializedFile> AnimatorBindingSources { get; } = new(ReferenceEqualityComparer.Instance);
 
         public Dictionary<(string FileName, long PathId), ExportedAudioClipAsset> AudioClipsByKey { get; } = new();
         public Dictionary<AudioClip, ExportedAudioClipAsset> AudioClipsByRef { get; } = new(ReferenceEqualityComparer.Instance);
@@ -2028,6 +2034,10 @@ public sealed partial class UnityProjectExporterService
                     RegisterComponentForNode(go, nodeRecord, compObj, state);
                 }
             }
+            if (go.m_Animator != null && !state.LocalFileIdByObject.ContainsKey(go.m_Animator))
+            {
+                RegisterAnimator(nodeRecord, go.m_Animator, state);
+            }
 
             state.SceneNodes.Add(nodeRecord);
             if (state.TrackScriptSpawnAnchors)
@@ -2076,6 +2086,10 @@ public sealed partial class UnityProjectExporterService
         {
             case Transform:
                 return;
+
+            case Animator animator:
+                RegisterAnimator(node, animator, state);
+                break;
 
             case MeshFilter mf:
             {
@@ -4893,6 +4907,7 @@ public sealed partial class UnityProjectExporterService
             or ClassIDType.MeshFilter
             or ClassIDType.MeshRenderer
             or ClassIDType.SkinnedMeshRenderer
+            or ClassIDType.Animator
             or ClassIDType.Camera
             or ClassIDType.Light
             or ClassIDType.LODGroup => true,

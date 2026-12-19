@@ -3522,6 +3522,16 @@ public static class StructuredInspectorService
         var ttNodes = typeTree?.m_Nodes;
         int[]? nextSibling = ttNodes is { Count: > 1 } ? TypeTreeHelper.GetNextSiblingTable(ttNodes) : null;
         string ownerSfName = ownerObject.assetsFile?.fileName ?? string.Empty;
+        ManagedReferenceEditLayout? managed = null;
+        if (ownerObject.assetsFile != null && typeTree != null && parsedFields != null)
+        {
+            try { managed = ManagedReferenceEditLayout.Resolve(ownerObject.assetsFile, typeTree, parsedFields); }
+            catch (InvalidDataException ex)
+            {
+                ownerSupportsEditing = false;
+                ownerReadOnlyReason = ex.Message;
+            }
+        }
 
         for (int i = 0; i < nodes.Count; i++)
         {
@@ -3529,6 +3539,7 @@ public static class StructuredInspectorService
                 nodes[i],
                 ownerObject,
                 ownerSfName,
+                managed,
                 ttNodes,
                 nextSibling,
                 parsedFields,
@@ -3543,6 +3554,7 @@ public static class StructuredInspectorService
         StructuredInspectorNode node,
         AssetStudio.Object ownerObject,
         string ownerSfName,
+        ManagedReferenceEditLayout? managed,
         List<TypeTreeNode>? ttNodes,
         int[]? nextSibling,
         OrderedDictionary? parsedFields,
@@ -3566,6 +3578,7 @@ public static class StructuredInspectorService
                     node.Children[c],
                     ownerObject,
                     ownerSfName,
+                    managed,
                     ttNodes,
                     nextSibling,
                     parsedFields,
@@ -3586,10 +3599,24 @@ public static class StructuredInspectorService
 
         if (!node.IsComponentHeader && !string.IsNullOrWhiteSpace(editablePath) && ttNodes != null && nextSibling != null)
         {
-            if (TryLocateTypeTreeNode(ttNodes, nextSibling, editablePath, out int nodeIdx))
+            string localPath = editablePath;
+            string prefix = string.Empty;
+            bool metadata = managed != null && managed.IsRegistryPath(editablePath);
+            if (managed != null && managed.TryGetPayload(editablePath, out var payload, out string member))
             {
-                string canonicalTreePath = NormalizeMapPairAliases(ttNodes, nextSibling, editablePath);
-                editablePath = canonicalTreePath;
+                ttNodes = payload!.Schema.m_Nodes;
+                nextSibling = TypeTreeHelper.GetNextSiblingTable(ttNodes);
+                prefix = payload.Path + ".";
+                localPath = member;
+                metadata = false;
+            }
+            if (metadata)
+            {
+                readOnlyReason = "Managed reference IDs and type descriptors are owned by the registry.";
+            }
+            else if (TryLocateTypeTreeNode(ttNodes, nextSibling, localPath, out int nodeIdx))
+            {
+                editablePath = prefix + NormalizeMapPairAliases(ttNodes, nextSibling, localPath);
                 typeTreeTypeName = ttNodes[nodeIdx].m_Type;
                 if (StructuredTypeContractBuilder.TryBuildContract(
                     ttNodes,

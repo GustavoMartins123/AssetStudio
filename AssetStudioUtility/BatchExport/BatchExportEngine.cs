@@ -828,59 +828,26 @@ namespace AssetStudio.BatchExport
                             cancellationToken: request.CancellationToken)
                     };
 
-                case AnimatorController controller:
+                case RuntimeAnimatorController controller:
+                {
+                    bool isOverride = controller is AnimatorOverrideController;
+                    string extension = isOverride ? ".overrideController" : ".controller";
+                    var bundle = new Lazy<(string Yaml, Action<string, Action<string>> WriteCompanions)>(
+                        () => UnityProjectExporterService.PrepareStandaloneAnimator(controller));
                     return new List<BatchExportManifestEntry>
                     {
                         ExportSingleFile(
-                            handle,
-                            sourceKey,
-                            sourceSha256,
-                            baseName,
-                            ".controller",
-                            sliceIndex: null,
-                            resolver,
-                            fullOutputRoot,
-                            previousByKey,
-                            dryRun,
-                            progressWriter,
-                            conversions: new List<string> { "AnimatorController->UnityYaml(.controller)" },
+                            handle, sourceKey, sourceSha256, baseName, extension, sliceIndex: null,
+                            resolver, fullOutputRoot, previousByKey, dryRun, progressWriter,
+                            conversions: new List<string> { $"{controller.GetType().Name}->UnityYaml({extension})" },
                             losses: new List<BatchFormatLoss>(),
-                            writeToPath: path =>
-                            {
-                                if (!AssetExportHelper.ExportAnimatorController(controller, path))
-                                {
-                                    throw new InvalidDataException($"Could not export AnimatorController '{baseName}'.");
-                                }
-                            },
+                            writeToPath: path => File.WriteAllText(path, bundle.Value.Yaml),
+                            writeCompanionsAfterCommit: (finalPath, _, companions) =>
+                                bundle.Value.WriteCompanions(finalPath, path => companions.Add(
+                                    BuildCompanionArtifact(fullOutputRoot, path, "AnimatorDependency", request.CancellationToken))),
                             cancellationToken: request.CancellationToken)
                     };
-
-                case AnimatorOverrideController overrideController:
-                    return new List<BatchExportManifestEntry>
-                    {
-                        ExportSingleFile(
-                            handle,
-                            sourceKey,
-                            sourceSha256,
-                            baseName,
-                            ".overrideController",
-                            sliceIndex: null,
-                            resolver,
-                            fullOutputRoot,
-                            previousByKey,
-                            dryRun,
-                            progressWriter,
-                            conversions: new List<string> { "AnimatorOverrideController->UnityYaml(.overrideController)" },
-                            losses: new List<BatchFormatLoss>(),
-                            writeToPath: path =>
-                            {
-                                if (!AssetExportHelper.ExportAnimatorOverrideController(overrideController, path))
-                                {
-                                    throw new InvalidDataException($"Could not export AnimatorOverrideController '{baseName}'.");
-                                }
-                            },
-                            cancellationToken: request.CancellationToken)
-                    };
+                }
 
                 default:
                     return new List<BatchExportManifestEntry>

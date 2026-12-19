@@ -5480,6 +5480,15 @@ public sealed partial class UnityProjectExporterService
                     }
                 }
                 if (comp.ResolvedVfxAsset != null) guids.Add(comp.ResolvedVfxAsset.Guid);
+                if (comp.AnimatorLinks is { } links)
+                {
+                    if (links.Avatar != null) guids.Add(links.Avatar.Guid);
+                    if (links.Controller != null)
+                    {
+                        guids.Add(links.Controller.Guid);
+                        guids.UnionWith(links.Controller.Dependencies);
+                    }
+                }
                 if (comp.PlayableDirectorData?.Timeline != null)
                 {
                     var tl = comp.PlayableDirectorData.Timeline;

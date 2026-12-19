@@ -73,100 +73,89 @@ public partial class MainWindow
         }
     }
 
-    private async Task UpdateReferencesForSelectedAssetAsync()
+    private async Task UpdateReferencesForAssetAsync(AssetItem assetItem, bool isSceneTarget, Scene3DRenderItem? pickedItem)
     {
-        if (AssetListDataGrid.SelectedItem is not AssetItem assetItem)
-        {
-            PreviewSession.ClearReferences();
-            return;
-        }
-
         var token = PreviewSession.BeginReferencesRequest(out var requestId, assetItem);
         PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
-
-        var filesSnapshot = GetLoadedFilesSnapshot();
         var isLazy = assetsManager.LazyLoading;
-        var scanResultSnapshot = currentScanResult;
-        var folderPath = GetCurrentCacheFolderPath();
+        IReadOnlyList<SerializedFile> files = isLazy ? Array.Empty<SerializedFile>() : GetLoadedFilesSnapshot();
+        var scan = currentScanResult;
+        var folder = GetCurrentCacheFolderPath();
+        var filter = PreviewSession.ReferencesFilterText;
+        var type = PreviewSession.ActiveReferencesTypeFilter;
+        var projectIndex = assetsManager.ProjectIndex;
+        AssetReferenceBrowser? pending = null;
 
         try
         {
-            var (snapshot, visualSnapshot) = await Task.Run(() =>
+            var (pages, visual) = await Task.Run(() =>
             {
                 token.ThrowIfCancellationRequested();
-
-                // Avoid blocking or loading entire projects: use already-materialized object if available,
-                // or materialize ONLY the selected asset handle on demand if needed.
-                AssetStudio.Object? resolvedObj = assetItem.Asset;
-                if (resolvedObj == null && isLazy && assetItem.Handle != null)
+                var obj = assetItem.Asset ?? assetItem.Handle?.RealObject;
+                var uid = AssetReferencesService.ResolveTargetUniqueId(assetItem, obj);
+                Action<string, List<AssetReferenceItem>, List<AssetReferenceItem>, int>? lookup = null;
+                if (isLazy)
                 {
-                    if (assetItem.Handle.RealObject != null)
-                    {
-                        resolvedObj = assetItem.Handle.RealObject;
-                    }
-                    else
-                    {
-                        EnsureLazyAssetReadyForPreview(assetItem);
-                        resolvedObj = assetItem.Asset;
-                    }
+                    if (scan == null || string.IsNullOrWhiteSpace(folder))
+                        throw new InvalidOperationException("The project index is required to browse lazy references.");
+                    var signature = _sqliteCache.GetFolderSignature(scan);
+                    pending = _sqliteCache.OpenReferenceBrowser(folder, signature, uid, token);
+                    lookup = (id, incoming, outgoing, limit) =>
+                        _sqliteCache.LoadAssetReferencesFromSemanticCache(folder, signature, id, incoming, outgoing, limit);
+                }
+                else
+                {
+                    if (obj == null)
+                        throw new InvalidOperationException("The selected object is not loaded.");
+                    pending = AssetReferencesService.OpenLoadedReferenceBrowser(assetItem, obj, files, projectIndex, token);
                 }
 
-                token.ThrowIfCancellationRequested();
-
-                Action<string, List<AssetReferenceItem>, List<AssetReferenceItem>, int>? semanticLoader = null;
-                if (scanResultSnapshot != null && !string.IsNullOrWhiteSpace(folderPath))
-                {
-                    var signature = _sqliteCache.GetFolderSignature(scanResultSnapshot);
-                    semanticLoader = (uid, usedByOut, usesOut, limit) =>
-                        _sqliteCache.LoadAssetReferencesFromSemanticCache(folderPath, signature, uid, usedByOut, usesOut, limit);
-                }
-
+                var first = pending.ReadPages(filter: filter,
+                    matchesType: type == ReferencesTypeFilter.All ? null : t => AssetVisualReferencesService.MatchesTypeFilter(t, type),
+                    token: token);
                 var context = new AssetReferencesQueryContext
                 {
-                    LoadedFiles = filesSnapshot,
-                    ProjectIndex = assetsManager.ProjectIndex,
-                    SemanticCacheLoader = semanticLoader,
-                    MaxItemsPerDirection = 500
+                    LoadedFiles = files,
+                    ProjectIndex = projectIndex,
+                    SemanticCacheLoader = lookup,
+                    MaxItemsPerDirection = AssetReferenceBrowser.PageSize
                 };
-
-                var refs = AssetReferencesService.BuildReferences(assetItem, resolvedObj, context, token);
-                var visual = AssetVisualReferencesService.BuildVisualSnapshot(
-                    assetItem,
-                    resolvedObj,
-                    refs,
-                    context,
-                    resolveReferenceObject: reference => ResolveReferenceObjectLightweight(reference),
+                // Visual cards are a bounded preview, independent of the complete graph and its search filters.
+                var cards = type == ReferencesTypeFilter.All && string.IsNullOrWhiteSpace(filter)
+                    ? first : pending.ReadPages(token: token);
+                var snapshot = new AssetReferencesSnapshot
+                {
+                    TargetUniqueId = uid, TargetName = assetItem.Name, TargetType = assetItem.Type,
+                    ReferencedBy = cards.Incoming.Items, References = cards.Outgoing.Items
+                };
+                var visualSnapshot = AssetVisualReferencesService.BuildVisualSnapshot(
+                    assetItem, obj, snapshot, context,
+                    resolveReferenceObject: ResolveReferenceObjectLightweight,
                     cancellationToken: token);
-
-                return (refs, visual);
+                return (first, visualSnapshot);
             }, token);
 
-            if (token.IsCancellationRequested
-                || !PreviewSession.IsReferencesRequestCurrent(requestId, token)
-                || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
-            {
+            if (!PreviewSession.IsReferencesRequestCurrent(requestId, token)
+                || !IsInspectionTargetStillCurrent(assetItem, isSceneTarget, pickedItem)
+                || !PreviewSession.CompleteReferenceBrowserRequest(requestId, pending!, pages, filter, type))
                 return;
-            }
 
-            PreviewSession.CompleteReferencesRequest(requestId, snapshot);
-            PreviewSession.SetVisualReferencesSnapshot(requestId, visualSnapshot);
-
-            if (visualSnapshot.LinkedTextures.Count > 0)
-            {
-                _ = HydrateVisualReferenceThumbnailsAsync(requestId, visualSnapshot.LinkedTextures, token);
-            }
+            pending = null; // The preview session now owns this selection's SQLite workspace.
+            PreviewSession.SetVisualReferencesSnapshot(requestId, visual);
+            if (visual.LinkedTextures.Count > 0)
+                _ = HydrateVisualReferenceThumbnailsAsync(requestId, visual.LinkedTextures, token);
         }
-        catch (OperationCanceledException)
-        {
-        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
             logger.Log(LoggerEvent.Warning, $"Failed to build references for {assetItem.Name}: {ex.Message}");
             if (PreviewSession.IsReferencesRequestCurrent(requestId, token)
-                && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
-            {
+                && IsInspectionTargetStillCurrent(assetItem, isSceneTarget, pickedItem))
                 PreviewSession.FailReferencesRequest(requestId, ex.Message);
-            }
+        }
+        finally
+        {
+            pending?.Dispose();
         }
     }
 
@@ -376,7 +365,7 @@ public partial class MainWindow
             return;
         }
 
-        // Select, scroll into view, and switch RightTabControl to Preview tab so it previews immediately.
+        // Select the exact indexed asset and preserve navigation history.
         var previousHistoryFlag = _isNavigatingHistory;
         if (!recordHistory)
         {
@@ -396,13 +385,14 @@ public partial class MainWindow
             _isNavigatingHistory = previousHistoryFlag;
         }
 
-        if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+        // SelectionChanged already requested the new reference pages. Stay in the graph
+        // when following an edge or navigating back and forward from this tab.
+        if (!PreviewSession.IsReferencesTabActive)
         {
-            RightTabControl.SelectedIndex = 0;
-        }
-        else
-        {
-            QueuePreviewAsset(locatedItem, immediate: true);
+            if (RightTabControl != null && RightTabControl.SelectedIndex != 0)
+                RightTabControl.SelectedIndex = 0;
+            else
+                QueuePreviewAsset(locatedItem, immediate: true);
         }
 
         StatusStripUpdate($"Navigated to {locatedItem.DisplayType}: {locatedItem.Name}");

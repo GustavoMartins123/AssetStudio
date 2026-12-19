@@ -912,11 +912,18 @@ public sealed partial class UnityProjectExporterService
 
                     if (ownerNode != null)
                     {
+                        if (target is Animator animator)
+                        {
+                            RegisterAnimator(ownerNode, animator, state);
+                            continue;
+                        }
+                        if (target.type == ClassIDType.Animator)
+                            throw new InvalidDataException($"Animator {target.m_PathID} was not materialized.");
                         long compFileId = state.AllocateFileId();
                         state.RegisterLocalObject(target, compFileId);
                         ownerNode.Components.Add(new ExportedComponentRecord
                         {
-                            Kind = target.type == ClassIDType.Animator ? ExportedComponentKind.Animator : ExportedComponentKind.AudioSource,
+                            Kind = ExportedComponentKind.AudioSource,
                             FileId = compFileId,
                             OwnerGameObjectFileId = ownerNode.GameObjectFileId,
                             OwnerGameObjectName = ownerGo?.m_Name ?? ownerNode.GameObject.m_Name ?? string.Empty,
@@ -943,60 +950,18 @@ public sealed partial class UnityProjectExporterService
                 WriteFolderMeta(state.RootDirWithSep, animDirMeta, "Animations");
             }
 
-            var emptyBones = new Dictionary<uint, string>();
-            var emptyMorphs = new Dictionary<uint, string>();
-
-            for (int i = 0; i < state.AnimationClipsToExport.Count; i++)
+            foreach (var anim in state.AnimationClipsToExport)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var anim = state.AnimationClipsToExport[i];
                 if (anim.Exported) continue;
-
                 var animPath = EnsureConfinedPath(state.RootDirWithSep, Path.Combine(animDir, anim.SafeName + ".anim"));
-                var animMeta = EnsureConfinedPath(state.RootDirWithSep, animPath + ".meta");
-                try
-                {
-                    bool hasNativeCurveData = anim.Clip.m_MuscleClip?.m_Clip != null
-                        || anim.Clip.m_FloatCurves is { Length: > 0 }
-                        || anim.Clip.m_PositionCurves is { Length: > 0 }
-                        || anim.Clip.m_RotationCurves is { Length: > 0 }
-                        || anim.Clip.m_EulerCurves is { Length: > 0 }
-                        || anim.Clip.m_ScaleCurves is { Length: > 0 };
-
-                    if (hasNativeCurveData)
-                    {
-                        AssetExportHelper.ExportAnimationClipToFile(anim.Clip, animPath, emptyBones, emptyMorphs);
-                    }
-                    else
-                    {
-                        WriteMinimalValidAnimationClipFile(animPath, anim.Clip, anim.SafeName);
-                    }
-
-                    WriteNativeAssetMetaFile(animMeta, anim.Guid, AnimationClipMainObjectFileId);
-                    anim.Exported = true;
-                }
-                catch (OperationCanceledException)
-                {
-                    AssetExportHelper.TryDeletePartialExport(animPath);
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    AssetExportHelper.TryDeletePartialExport(animPath);
-                    WriteMinimalValidAnimationClipFile(animPath, anim.Clip, anim.SafeName);
-                    WriteNativeAssetMetaFile(animMeta, anim.Guid, AnimationClipMainObjectFileId);
-                    anim.Exported = true;
-                    state.RecordAssetPartial(
-                        "AnimationClip",
-                        anim.Clip.m_Name ?? anim.SafeName,
-                        anim.Clip.assetsFile?.fileName,
-                        anim.Clip.m_PathID,
-                        "AnimationClipFallbackYaml",
-                        anim.SafeName + ".anim",
-                        $"AnimationClip '{anim.SafeName}' fell back to minimal Unity YAML clip ({ex.Message}).");
-                }
+                WriteAnimatorClip(state, anim, animPath);
+                WriteNativeAssetMetaFile(animPath + ".meta", anim.Guid, AnimationClipMainObjectFileId);
+                anim.Exported = true;
             }
         }
+
+        ExportRegisteredAnimatorAssets(state, assetsDir, cancellationToken);
 
         if (state.AudioClipsToExport.Count > 0)
         {
@@ -1108,72 +1073,6 @@ public sealed partial class UnityProjectExporterService
         }
     }
 
-    private static void WriteMinimalValidAnimationClipFile(string animPath, AnimationClip clip, string safeName)
-    {
-        float sampleRate = clip.m_SampleRate > 0f && float.IsFinite(clip.m_SampleRate) ? clip.m_SampleRate : 60f;
-        using var fs = new FileStream(animPath, FileMode.Create, FileAccess.Write, FileShare.None, SmallFileStreamBufferSize);
-        using var sw = new StreamWriter(fs, Utf8NoBom, SmallStreamWriterCharBufferSize) { NewLine = "\n" };
-
-        sw.WriteLine("%YAML 1.1");
-        sw.WriteLine("%TAG !u! tag:unity3d.com,2011:");
-        sw.Write("--- !u!74 &");
-        WriteInvariant(sw, AnimationClipMainObjectFileId);
-        sw.WriteLine();
-        sw.WriteLine("AnimationClip:");
-        sw.WriteLine("  m_ObjectHideFlags: 0");
-        sw.WriteLine("  m_CorrespondingSourceObject: {fileID: 0}");
-        sw.WriteLine("  m_PrefabInstance: {fileID: 0}");
-        sw.WriteLine("  m_PrefabAsset: {fileID: 0}");
-        sw.Write("  m_Name: ");
-        WriteYamlScalarString(sw, string.IsNullOrWhiteSpace(clip.m_Name) ? safeName : clip.m_Name);
-        sw.WriteLine();
-        sw.WriteLine("  serializedVersion: 7");
-        sw.WriteLine("  m_Legacy: 0");
-        sw.WriteLine("  m_Compressed: 0");
-        sw.WriteLine("  m_UseHighQualityCurve: 1");
-        sw.WriteLine("  m_RotationCurves: []");
-        sw.WriteLine("  m_CompressedRotationCurves: []");
-        sw.WriteLine("  m_EulerCurves: []");
-        sw.WriteLine("  m_PositionCurves: []");
-        sw.WriteLine("  m_ScaleCurves: []");
-        sw.WriteLine("  m_FloatCurves: []");
-        sw.WriteLine("  m_PPtrCurves: []");
-        sw.Write("  m_SampleRate: ");
-        WriteFloat(sw, sampleRate, 60f);
-        sw.WriteLine();
-        sw.WriteLine("  m_WrapMode: 0");
-        sw.WriteLine("  m_Bounds:");
-        sw.WriteLine("    m_Center: {x: 0, y: 0, z: 0}");
-        sw.WriteLine("    m_Extent: {x: 0, y: 0, z: 0}");
-        sw.WriteLine("  m_ClipBindingConstant:");
-        sw.WriteLine("    genericBindings: []");
-        sw.WriteLine("    pptrCurveMapping: []");
-        sw.WriteLine("  m_AnimationClipSettings:");
-        sw.WriteLine("    serializedVersion: 2");
-        sw.WriteLine("    m_AdditiveReferencePoseClip: {fileID: 0}");
-        sw.WriteLine("    m_AdditiveReferencePoseTime: 0");
-        sw.WriteLine("    m_StartTime: 0");
-        sw.WriteLine("    m_StopTime: 1");
-        sw.WriteLine("    m_OrientationOffsetY: 0");
-        sw.WriteLine("    m_Level: 0");
-        sw.WriteLine("    m_CycleOffset: 0");
-        sw.WriteLine("    m_HasAdditiveReferencePose: 0");
-        sw.WriteLine("    m_LoopTime: 0");
-        sw.WriteLine("    m_LoopBlend: 0");
-        sw.WriteLine("    m_LoopBlendOrientation: 0");
-        sw.WriteLine("    m_LoopBlendPositionY: 0");
-        sw.WriteLine("    m_LoopBlendPositionXZ: 0");
-        sw.WriteLine("    m_KeepOriginalOrientation: 0");
-        sw.WriteLine("    m_KeepOriginalPositionY: 1");
-        sw.WriteLine("    m_KeepOriginalPositionXZ: 0");
-        sw.WriteLine("    m_HeightFromFeet: 0");
-        sw.WriteLine("    m_Mirror: 0");
-        sw.WriteLine("  m_EditorCurves: []");
-        sw.WriteLine("  m_EulerEditorCurves: []");
-        sw.WriteLine("  m_HasGenericRootTransform: 0");
-        sw.WriteLine("  m_HasMotionFloatCurves: 0");
-        sw.WriteLine("  m_Events: []");
-    }
 
     private static byte[] BuildSilentPcmWav(int sampleRate, int channels, float durationSeconds)
     {
@@ -1661,17 +1560,19 @@ public sealed partial class UnityProjectExporterService
         sw.Write("  m_GameObject: {fileID: ");
         WriteInvariant(sw, comp.OwnerGameObjectFileId);
         sw.WriteLine("}");
-        sw.WriteLine("  m_Enabled: 1");
-        sw.WriteLine("  m_Avatar: {fileID: 0}");
-        sw.WriteLine("  m_Controller: {fileID: 0}");
-        sw.WriteLine("  m_CullingMode: 0");
-        sw.WriteLine("  m_UpdateMode: 0");
-        sw.WriteLine("  m_ApplyRootMotion: 0");
-        sw.WriteLine("  m_LinearVelocityBlending: 0");
-        sw.WriteLine("  m_StabilizeFeet: 0");
-        sw.WriteLine("  m_HasTransformHierarchy: 1");
-        sw.WriteLine("  m_AllowConstantClipSamplingOptimization: 1");
-        sw.WriteLine("  m_KeepAnimatorStateOnDisable: 0");
+        var animator = (Animator)comp.SourceObject!;
+        var links = comp.AnimatorLinks ?? throw new InvalidDataException("Animator links were not registered.");
+        sw.WriteLine($"  m_Enabled: {animator.m_Enabled}");
+        sw.WriteLine("  m_Avatar: " + (links.Avatar?.Reference ?? "{fileID: 0}"));
+        sw.WriteLine("  m_Controller: " + (links.Controller?.Reference ?? "{fileID: 0}"));
+        sw.WriteLine($"  m_CullingMode: {animator.m_CullingMode}");
+        sw.WriteLine($"  m_UpdateMode: {animator.m_UpdateMode}");
+        sw.WriteLine($"  m_ApplyRootMotion: {(animator.m_ApplyRootMotion ? 1 : 0)}");
+        sw.WriteLine($"  m_LinearVelocityBlending: {(animator.m_LinearVelocityBlending ? 1 : 0)}");
+        sw.WriteLine($"  m_StabilizeFeet: {(animator.m_StabilizeFeet ? 1 : 0)}");
+        sw.WriteLine($"  m_HasTransformHierarchy: {(animator.m_HasTransformHierarchy ? 1 : 0)}");
+        sw.WriteLine($"  m_AllowConstantClipSamplingOptimization: {(animator.m_AllowConstantClipSamplingOptimization ? 1 : 0)}");
+        sw.WriteLine($"  m_KeepAnimatorStateOnDisable: {(animator.m_KeepAnimatorControllerStateOnDisable ? 1 : 0)}");
         sw.WriteLine("  m_WriteDefaultValuesOnDisable: 0");
     }
 

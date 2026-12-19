@@ -255,8 +255,17 @@ public partial class MainWindow
         }
         if (GLPreviewControl != null)
         {
+            GLPreviewControl.ClearNativeMeshPresentation();
             GLPreviewControl.StopAnimation();
             GLPreviewControl.IsVisible = false;
+        }
+        if (SceneGpuPreviewHost != null)
+        {
+            SceneGpuPreviewHost.IsVisible = false;
+        }
+        if (SceneOverlayHost != null)
+        {
+            SceneOverlayHost.IsVisible = false;
         }
         HideAnimationPlayback();
         if (TextureGLPreview != null)

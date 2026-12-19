@@ -51,6 +51,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal bool LastFrameDirShadowCacheHit { get; private set; }
 
         private GpuTextureHandle _shadowMap;
+        private GpuTextureHandle _staticShadowMap;
+        private bool _staticShadowMapValid;
+        private bool _shadowMapContainsWalkAvatar;
+        private ulong _lastWalkAvatarShadowKey;
         private GpuSamplerHandle _shadowComparisonSampler;
         private GpuSamplerHandle _shadowLinearWrapSampler;
         private GpuBufferHandle _fallbackShadowCasterCb;
@@ -555,9 +559,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             LastFrameDirShadowDrawCount = 0;
             LastFrameDirShadowCacheHit = false;
 
+            bool hasWalkCaster = HasActiveWalkAvatarShadowCaster;
             if (!frameCtx.Options.EnableShadows
                 || frameCtx.MainLightShadowStrength <= 1e-4f
-                || _shadowCastersScratch.Count == 0)
+                || (_shadowCastersScratch.Count == 0 && !hasWalkCaster))
             {
                 var identity = NumericsMatrix4x4.Identity;
                 frameCtx.ShadowActive = false;
@@ -597,6 +602,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 castersMin = NumericsVector3.Min(castersMin, minW);
                 castersMax = NumericsVector3.Max(castersMax, maxW);
                 allCastersHash = HashShadowCaster(allCastersHash, in item);
+            }
+
+            if (casterCount == 0 && hasWalkCaster)
+            {
+                ComputeWalkAvatarShadowBounds(out castersMin, out castersMax);
             }
 
             var receiversSpan = CollectionsMarshal.AsSpan(_visibleScratch);
@@ -755,25 +765,83 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 && (!anyAnimatedCulled || _dirShadowLastTime == frameCtx.Time))
             {
                 LastFrameDirShadowCacheHit = true;
+                if (hasWalkCaster)
+                {
+                    ulong walkKey = ComputeWalkAvatarShadowKey(frameCtx, urpBiasVec);
+                    if (!_staticShadowMapValid && !_shadowMapContainsWalkAvatar)
+                    {
+                        EnsureStaticShadowMap();
+                        _device.CopySubresource(_shadowMap, 0, 0, _staticShadowMap, 0, 0);
+                        _staticShadowMapValid = true;
+                    }
+
+                    if (_staticShadowMapValid && (!_shadowMapContainsWalkAvatar || walkKey != _lastWalkAvatarShadowKey))
+                    {
+                        _device.CopySubresource(_staticShadowMap, 0, 0, _shadowMap, 0, 0);
+                        DrawWalkAvatarShadowPass(frameCtx, urpBiasVec);
+                        _shadowMapContainsWalkAvatar = true;
+                        _lastWalkAvatarShadowKey = walkKey;
+                    }
+                }
+                else if (_shadowMapContainsWalkAvatar && _staticShadowMapValid)
+                {
+                    _device.CopySubresource(_staticShadowMap, 0, 0, _shadowMap, 0, 0);
+                    _shadowMapContainsWalkAvatar = false;
+                    _lastWalkAvatarShadowKey = 0;
+                }
                 return;
             }
 
             _device.ClearBindings();
             _device.ClearDepth(_shadowMap, 0f, clearStencil: false);
 
-            if (EnsureCbRingBuffer())
+            if (culledCount > 0)
             {
-                DrawDirectionalShadowCastersRingBuffered(frameCtx, lightView, lightOrthoRev, urpBiasVec, token);
+                if (EnsureCbRingBuffer())
+                {
+                    DrawDirectionalShadowCastersRingBuffered(frameCtx, lightView, lightOrthoRev, urpBiasVec, token);
+                }
+                else
+                {
+                    DrawDirectionalShadowCastersLegacy(frameCtx, lightView, lightOrthoRev, urpBiasVec, token);
+                }
+            }
+
+            if (hasWalkCaster)
+            {
+                EnsureStaticShadowMap();
+                _device.CopySubresource(_shadowMap, 0, 0, _staticShadowMap, 0, 0);
+                _staticShadowMapValid = true;
+                DrawWalkAvatarShadowPass(frameCtx, urpBiasVec);
+                _shadowMapContainsWalkAvatar = true;
+                _lastWalkAvatarShadowKey = ComputeWalkAvatarShadowKey(frameCtx, urpBiasVec);
             }
             else
             {
-                DrawDirectionalShadowCastersLegacy(frameCtx, lightView, lightOrthoRev, urpBiasVec, token);
+                _staticShadowMapValid = false;
+                _shadowMapContainsWalkAvatar = false;
+                _lastWalkAvatarShadowKey = 0;
             }
 
             _device.ClearBindings();
             _dirShadowCacheKey = cacheKey;
             _dirShadowCached = true;
             _dirShadowLastTime = frameCtx.Time;
+        }
+
+        private void EnsureStaticShadowMap()
+        {
+            if (_staticShadowMap.IsValid)
+            {
+                return;
+            }
+
+            _staticShadowMap = _device.CreateTexture(new PreviewTextureDesc(
+                Width: ShadowMapSize,
+                Height: ShadowMapSize,
+                Format: PreviewTextureFormat.Depth32Float,
+                Usage: PreviewTextureUsage.DepthStencil | PreviewTextureUsage.ShaderResource,
+                IncludeStencil: false));
         }
 
         private void DrawDirectionalShadowCastersLegacy(
@@ -1147,7 +1215,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             LightViewProj = frameCtx.LightViewProj,
                             ObjectToWorld = item.WorldUnity,
-                            ShadowBias = urpBiasVec,
+                            ShadowBias = new NumericsVector4(urpBiasVec.X, urpBiasVec.Y, urpBiasVec.Z, 0f),
                             LightDir = new NumericsVector4(frameCtx.MainLightDirLH, 0f),
                             UvScaleOffset = uvSt,
                             Cutoff = new NumericsVector4(cutoff, alphaScale, 0f, 0f)
@@ -1480,7 +1548,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     LightViewProj = frameCtx.LightViewProj,
                     ObjectToWorld = item.WorldUnity,
-                    ShadowBias = urpBiasVec,
+                    ShadowBias = new NumericsVector4(urpBiasVec.X, urpBiasVec.Y, urpBiasVec.Z, 0f),
                     LightDir = new NumericsVector4(frameCtx.MainLightDirLH, 0f),
                     UvScaleOffset = uvSt,
                     Cutoff = new NumericsVector4(cutoff, alphaScale, 0f, 0f)
@@ -1543,6 +1611,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             BindMeshGeometry(in mesh, fbLayout, PreviewPrimitiveTopology.TriangleList, ref bindState);
 
+
             if (cbSlice.ByteSize > 0 && instSlice.ByteSize > 0)
             {
                 _device.SetConstantBufferRange(ShaderPreviewProgramKind.Vertex, ShadowCasterCb.Slot, _cbRingBuffer, cbSlice.ByteOffset, cbSlice.ByteSize);
@@ -1558,7 +1627,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 {
                     LightViewProj = frameCtx.LightViewProj,
                     ObjectToWorld = first.WorldUnity,
-                    ShadowBias = urpBiasVec,
+                    ShadowBias = new NumericsVector4(urpBiasVec.X, urpBiasVec.Y, urpBiasVec.Z, 0f),
                     LightDir = new NumericsVector4(frameCtx.MainLightDirLH, 0f),
                     UvScaleOffset = uvSt,
                     Cutoff = new NumericsVector4(cutoff, alphaScale, 0f, 0f)
@@ -1723,6 +1792,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         private void DisposeShadowResources()
         {
             ReleaseTexture(_shadowMap);
+            ReleaseTexture(_staticShadowMap);
             ReleaseSampler(_shadowComparisonSampler);
             ReleaseSampler(_shadowLinearWrapSampler);
             ReleaseBuffer(_fallbackShadowCasterCb);
@@ -1736,6 +1806,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             ReleaseSampler(_screenSpaceShadowSampler);
 
             _shadowMap = default;
+            _staticShadowMap = default;
+            _staticShadowMapValid = false;
+            _shadowMapContainsWalkAvatar = false;
+            _lastWalkAvatarShadowKey = 0;
             _shadowComparisonSampler = default;
             _shadowLinearWrapSampler = default;
             _fallbackShadowCasterCb = default;

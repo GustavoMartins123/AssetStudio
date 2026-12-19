@@ -560,8 +560,11 @@ void main()
         private Scene3DWalkCharacterAsset? sceneWalkCharacterAsset;
         private Scene3DWalkCharacterAnimator? sceneWalkCharacterAnimator;
         private bool sceneWalkCharacterLoadAttempted;
+        private bool sceneWalkCharacterLoadFailed;
+        private string? sceneWalkCharacterLoadError;
         private Scene3DWalkAvatarMode sceneWalkCharacterLoadedMode = Scene3DWalkAvatarMode.Character;
         private string? sceneWalkCharacterLoadedCustomPath;
+        private int sceneWalkCharacterInstanceId;
         private bool pendingReleaseWalkCharacterGlOnly;
         private int sceneWalkCharacterVao;
         private int sceneWalkCharacterVbo;
@@ -615,6 +618,25 @@ void main()
             && sceneWalkCharacterAsset != null
             && !sceneWalkCharacterAsset.IsDisposed;
 
+        internal bool UsesNativeWalkAvatar
+        {
+            get
+            {
+                if (!IsWalkModeActive
+                    || !sceneWalkController.IsThirdPerson
+                    || activeSceneViewModel?.IsShaderViewEnabled != true)
+                {
+                    return false;
+                }
+
+                return ShaderPreviewRendererFactory.Default.PreferredBackend is
+                    ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan;
+            }
+        }
+
+        internal bool WalkAvatarLoadFailed => sceneWalkCharacterLoadFailed;
+        internal string? WalkAvatarLoadError => sceneWalkCharacterLoadError;
+
         private bool ShouldUseRiggedWalkCharacter()
         {
             if (sceneWalkController.AvatarVisual is not ProceduralCapsuleAvatarDescriptor)
@@ -649,6 +671,8 @@ void main()
                 }
                 sceneWalkCharacterLoadedMode = Scene3DWalkAvatarMode.Capsule;
                 sceneWalkCharacterLoadedCustomPath = null;
+                sceneWalkCharacterLoadFailed = false;
+                sceneWalkCharacterLoadError = null;
                 return;
             }
 
@@ -658,6 +682,8 @@ void main()
             {
                 ReleaseSceneWalkCharacterCpuResources();
                 pendingReleaseWalkCharacterGlOnly = true;
+                sceneWalkCharacterLoadFailed = false;
+                sceneWalkCharacterLoadError = null;
                 sceneWalkCharacterLoadedMode = desiredMode;
                 sceneWalkCharacterLoadedCustomPath = desiredPath;
             }
@@ -667,9 +693,17 @@ void main()
             }
         }
 
-        private void EnsureWalkCharacterCpuLoadedIfNeeded()
+        private void EnsureWalkCharacterCpuLoadedIfNeeded(bool notify = true)
         {
-            if (sceneWalkCharacterAsset != null || sceneWalkCharacterLoadAttempted || !ShouldUseRiggedWalkCharacter())
+            if (UsesNativeWalkAvatar
+                && sceneWalkCharacterAsset is { IsDisposed: false, HasCpuGeometry: false }
+                && _nativeWalkAvatarVertices == null)
+            {
+                // Walk Mode originally ran in OpenGL which released CPU geometry/images after upload;
+                // reload once now that native DX11/Vulkan Walk Avatar rendering is active.
+                ReleaseSceneWalkCharacterCpuResources();
+            }
+            else if (sceneWalkCharacterAsset != null || sceneWalkCharacterLoadAttempted || !ShouldUseRiggedWalkCharacter())
             {
                 return;
             }
@@ -688,6 +722,7 @@ void main()
                     : Scene3DWalkCharacterAsset.TryResolveDefaultAssetPath();
                 if (string.IsNullOrWhiteSpace(glbPath))
                 {
+                    MarkWalkCharacterLoadFailure("Walk avatar asset was not found.", vm, mode, notify);
                     return;
                 }
 
@@ -698,28 +733,88 @@ void main()
                 var animator = new Scene3DWalkCharacterAnimator(asset);
                 sceneWalkCharacterAsset = asset;
                 sceneWalkCharacterAnimator = animator;
+                sceneWalkCharacterInstanceId++;
+                ClearNativeWalkAvatarCache();
                 sceneWalkCharacterUploadedToGpu = false;
+                sceneWalkCharacterLoadFailed = false;
+                sceneWalkCharacterLoadError = null;
+                if (notify)
+                {
+                    NotifyWalkAvatarFrameChanged();
+                }
             }
             catch (Exception ex)
             {
-                AssetStudio.Logger.Warning($"Walk Mode character asset unavailable, falling back to procedural capsule: {ex.Message}");
-                ReleaseSceneWalkCharacterCpuResources();
-                sceneWalkCharacterLoadAttempted = true;
-                if (mode == Scene3DWalkAvatarMode.CustomGlb)
-                {
-                    vm?.ReportCustomWalkAvatarLoadFailed(ex.Message);
-                }
+                MarkWalkCharacterLoadFailure(ex.Message, vm, mode, notify);
             }
         }
 
-        private void UpdateWalkCharacterAnimationAndFootIk(float dt)
+        private void MarkWalkCharacterLoadFailure(
+            string message,
+            AssetStudio.Avalonia.ViewModels.Scene3DPreviewViewModel? vm,
+            Scene3DWalkAvatarMode mode,
+            bool notify = true)
+        {
+            sceneWalkCharacterLoadFailed = true;
+            sceneWalkCharacterLoadError = string.IsNullOrWhiteSpace(message)
+                ? "Walk avatar could not be loaded."
+                : message.Trim();
+            ReleaseSceneWalkCharacterCpuResources();
+            sceneWalkCharacterLoadAttempted = true;
+            if (mode == Scene3DWalkAvatarMode.CustomGlb)
+            {
+                vm?.ReportCustomWalkAvatarLoadFailed(sceneWalkCharacterLoadError);
+            }
+            else if (vm?.IsWalkModeEnabled == true)
+            {
+                vm.UpdateWalkStatus($"Walk avatar failed ({sceneWalkCharacterLoadError})");
+            }
+            if (notify)
+            {
+                NotifyWalkAvatarFrameChanged();
+            }
+        }
+
+        internal bool TryGetNativeWalkAvatarState(
+            out Scene3DWalkCharacterAsset asset,
+            out Scene3DWalkCharacterAnimator animator)
+        {
+            EnsureWalkCharacterCpuLoadedIfNeeded(notify: false);
+            if (!UsesNativeWalkAvatar
+                || sceneWalkCharacterLoadFailed
+                || sceneWalkCharacterAsset is not { HasCpuGeometry: true, IsDisposed: false }
+                || sceneWalkCharacterAnimator == null)
+            {
+                asset = null!;
+                animator = null!;
+                return false;
+            }
+
+            asset = sceneWalkCharacterAsset;
+            animator = sceneWalkCharacterAnimator;
+            return true;
+        }
+
+        private void NotifyWalkAvatarFrameChanged()
+        {
+            if (!IsWalkModeActive || scene3DSuspendedByHiddenTab)
+            {
+                return;
+            }
+
+            MarkSceneShaderDirty();
+            RequestNextFrameRendering();
+            SceneShaderLiveUpdateRequested?.Invoke();
+        }
+
+        private void UpdateWalkCharacterAnimationAndFootIk(float dt, bool notify = true)
         {
             if (!IsWalkModeActive || !sceneWalkController.IsThirdPerson || !ShouldUseRiggedWalkCharacter())
             {
                 return;
             }
 
-            EnsureWalkCharacterCpuLoadedIfNeeded();
+            EnsureWalkCharacterCpuLoadedIfNeeded(notify);
             if (sceneWalkCharacterAnimator == null)
             {
                 return;
@@ -728,6 +823,10 @@ void main()
             var motion = sceneWalkController.CreateMotionInput();
             var filter = GetActiveWalkColliderFilter();
             sceneWalkCharacterAnimator.Update(dt, in motion, sceneColliderIndex, filter);
+            if (notify)
+            {
+                NotifyWalkAvatarFrameChanged();
+            }
         }
 
         private void EnsureSceneWalkCharacterShaderReady()
@@ -942,8 +1041,8 @@ void main()
             GL.BindTexture(TextureTarget.Texture2D, 0);
             sceneWalkCharacterGlTextures = glTex;
 
-            // Memory-less: free CPU vertex, index, and PNG/JPEG arrays right after GPU upload!
-            asset.ReleaseCpuGeometryAndImageData();
+            if (!UsesNativeWalkAvatar)
+                asset.ReleaseCpuGeometryAndImageData();
             sceneWalkCharacterUploadedToGpu = true;
             return true;
         }
@@ -1933,6 +2032,7 @@ void main()
                 sceneWalkCharacterAsset.Dispose();
                 sceneWalkCharacterAsset = null;
             }
+            ClearNativeWalkAvatarCache();
             sceneWalkCharacterLoadAttempted = false;
             sceneWalkCharacterUploadedToGpu = false;
         }

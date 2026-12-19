@@ -745,7 +745,7 @@ namespace AssetStudio.Tests
         // Helpers
         // =========================================================================
 
-        private static SerializedFile CreateSyntheticSerializedFile(string fileName, string unityVersion)
+        internal static SerializedFile CreateSyntheticSerializedFile(string fileName, string unityVersion)
         {
             var sf = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
             sf.fileName = fileName;
@@ -762,7 +762,7 @@ namespace AssetStudio.Tests
             return sf;
         }
 
-        private static AnimationClip CreateSyntheticClip(SerializedFile sf, long pathId, string name)
+        internal static AnimationClip CreateSyntheticClip(SerializedFile sf, long pathId, string name)
         {
             var clip = (AnimationClip)RuntimeHelpers.GetUninitializedObject(typeof(AnimationClip));
             clip.assetsFile = sf;
@@ -775,7 +775,7 @@ namespace AssetStudio.Tests
             return clip;
         }
 
-        private static AnimatorController BuildRichMultiLayerController(
+        internal static AnimatorController BuildRichMultiLayerController(
             SerializedFile sf,
             long pathId,
             string name,

@@ -50,7 +50,9 @@ public readonly record struct WalkCharacterMaterial(
     int MetallicRoughnessImageIndex,
     int NormalImageIndex,
     bool DoubleSided,
-    WalkCharacterMaterialRegion Region = WalkCharacterMaterialRegion.Default);
+    WalkCharacterMaterialRegion Region = WalkCharacterMaterialRegion.Default,
+    int AlphaMode = 0,
+    float AlphaCutoff = 0.5f);
 
 public sealed class WalkCharacterImageData
 {
@@ -1426,11 +1428,17 @@ public sealed class Scene3DWalkCharacterAsset : IDisposable
 
             int normImg = ResolveTexImg(el, "normalTexture");
             bool ds = el.TryGetProperty("doubleSided", out var dsProp) && dsProp.GetBoolean();
+            int alphaMode = el.TryGetProperty("alphaMode", out var alphaModeProp)
+                ? alphaModeProp.GetString() switch { "MASK" => 1, "BLEND" => 2, _ => 0 }
+                : 0;
+            float alphaCutoff = el.TryGetProperty("alphaCutoff", out var alphaCutoffProp)
+                ? Math.Clamp(alphaCutoffProp.GetSingle(), 0f, 1f)
+                : 0.5f;
             string? bcImgName = (uint)bcImg < (uint)images.Length ? images[bcImg].Name : null;
             string? normImgName = (uint)normImg < (uint)images.Length ? images[normImg].Name : null;
             var region = ClassifyMaterialRegion(name, bcImgName, normImgName);
 
-            list[idx++] = new WalkCharacterMaterial(name, bcf, metallic, roughness, bcImg, mrImg, normImg, ds, region);
+            list[idx++] = new WalkCharacterMaterial(name, bcf, metallic, roughness, bcImg, mrImg, normImg, ds, region, alphaMode, alphaCutoff);
         }
         return list;
     }

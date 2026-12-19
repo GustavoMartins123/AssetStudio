@@ -108,8 +108,18 @@ class Program
             .WithInterFont()
             .LogToTrace();
 
-        if (OperatingSystem.IsWindows() && ShaderPreviewRendererFactory.Default.PreferredBackend
-            is ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Vulkan)
+        var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
+        if (OperatingSystem.IsWindows() && preferredBackend != ShaderPreviewBackendKind.OpenGL)
+        {
+            builder = builder.With(new Win32PlatformOptions
+            {
+                RenderingMode = preferredBackend == ShaderPreviewBackendKind.Vulkan
+                    ? [Win32RenderingMode.Vulkan]
+                    : [Win32RenderingMode.AngleEgl]
+            });
+        }
+        else if (OperatingSystem.IsWindows()
+            && ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
         {
             builder = builder.With(new Win32PlatformOptions
             {

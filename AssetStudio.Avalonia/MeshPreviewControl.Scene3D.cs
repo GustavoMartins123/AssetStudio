@@ -1557,7 +1557,7 @@ void main()
             sceneWalkController.Teleport(targetFeet, yawRadians: facingYawRadians, pitchRadians: -0.18f);
             UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, centerOverride: targetFeet, allowAsync: true);
             sceneWalkController.InvalidateGroundSupport();
-            UpdateWalkCharacterAnimationAndFootIk(0f);
+            UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
             sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
             vm.UpdateCameraReadout(eye);
             UpdateWalkStatusReadout(vm);
@@ -2101,6 +2101,7 @@ void main()
 
             EnsureScene3DPickingHandlersAttached();
             StopSceneFlyTimer();
+            ClearNativeMeshPresentation();
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
             ApplyMaterialResetState(resetMaterialOverrides: true);
@@ -2196,6 +2197,7 @@ void main()
 
             EnsureScene3DPickingHandlersAttached();
             StopSceneFlyTimer();
+            ClearNativeMeshPresentation();
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
             ApplyMaterialResetState(resetMaterialOverrides: true);
@@ -2305,6 +2307,7 @@ void main()
 
             EnsureScene3DPickingHandlersAttached();
             StopSceneFlyTimer();
+            ClearNativeMeshPresentation();
             ClearAvatarPreviewState();
             ClearMeshPreviewSource();
             ApplyMaterialResetState(resetMaterialOverrides: !preserveCamera);
@@ -2934,6 +2937,8 @@ void main()
 
         internal void ClearScene3DMode()
         {
+            ClearNativeMeshPresentation();
+            NativeScenePresentationActive = false;
             ReleaseWalkMouseLookLock(pauseHover: false);
             StopSceneFlyTimer();
             DisableTransformGizmo();
@@ -5438,6 +5443,9 @@ void main()
             bool walkNow = vm.CanUseWalkMode && vm.IsWalkModeEnabled;
 
             // Update capsule & camera config unconditionally (pure value-type writes, zero allocs)
+            bool prevThirdPerson = sceneWalkController.IsThirdPerson;
+            int prevWalkAssetId = sceneWalkCharacterInstanceId;
+            bool prevWalkWasRigged = HasActiveAnimatedWalkCharacter;
             ref var cfg = ref sceneWalkController.Config;
             cfg.Height = (float)vm.WalkCapsuleHeight;
             cfg.Radius = (float)vm.WalkCapsuleRadius;
@@ -5445,6 +5453,10 @@ void main()
             cfg.StepOffset = (float)vm.WalkStepOffset;
             sceneWalkController.IsThirdPerson = vm.IsThirdPersonWalkCamera;
             SyncWalkAvatarModeFromViewModel(vm);
+            bool walkAvatarOrPerspectiveChanged = prevThirdPerson != sceneWalkController.IsThirdPerson
+                || prevWalkAssetId != sceneWalkCharacterInstanceId
+                || prevWalkWasRigged != HasActiveAnimatedWalkCharacter
+                || (walkNow && sceneWalkController.IsThirdPerson && ShouldUseRiggedWalkCharacter() && !HasActiveAnimatedWalkCharacter && !WalkAvatarLoadFailed);
 
             int colliderSettingsHash = HashCode.Combine(
                 vm.ShowInactiveObjects,
@@ -5480,7 +5492,7 @@ void main()
                 sceneWalkController.SyncFromFreeCamera(NavigationCamera, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
                 UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm);
                 sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
-                UpdateWalkCharacterAnimationAndFootIk(0f);
+                UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
                 vm.UpdateCameraReadout(eye);
                 UpdateWalkStatusReadout(vm);
                 // Always start physics loop on Walk Mode entry so gravity and ground-support settle
@@ -5536,10 +5548,18 @@ void main()
                 {
                     EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
                     UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: false);
-                    UpdateWalkCharacterAnimationAndFootIk(0f);
+                    UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
                     // Re-verify gravity & ground support whenever layers, triggers, inactive, or visual-mesh settings change.
                     sceneWalkController.InvalidateGroundSupport();
                     EnsureSceneFlyTimerRunning();
+                }
+                else if (walkAvatarOrPerspectiveChanged)
+                {
+                    UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
+                    if (sceneWalkController.IsThirdPerson && ShouldUseRiggedWalkCharacter() && !WalkAvatarLoadFailed)
+                    {
+                        EnsureSceneFlyTimerRunning();
+                    }
                 }
                 UpdateWalkStatusReadout(vm);
             }
@@ -5606,7 +5626,7 @@ void main()
             var filter = GetActiveWalkColliderFilter();
             var input = new WalkInputState(fwd, right, jumpPressed, jumpHeld, sprintHeld, slowHeld);
             sceneWalkController.Step(sceneColliderIndex, in input, dt, filter);
-            UpdateWalkCharacterAnimationAndFootIk(dt);
+            UpdateWalkCharacterAnimationAndFootIk(dt, notify: false);
             sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
             vm.UpdateCameraReadout(eye);
             UpdateWalkStatusReadout(vm);
@@ -5841,6 +5861,11 @@ void main()
             Scene3DShaderFrame? sceneShaderFrame = null,
             bool unifiedPresented = false)
         {
+            if (UsesNativeWalkAvatar && TryGetNativeWalkAvatarState(out _, out _))
+            {
+                return;
+            }
+
             // 1. Populate real OpenGL depth buffer in Shader View (Path A pixel depth or Path B zero-readback geometry)
             RenderWalkDepthOcclusionPrePass(sceneShaderFrame, unifiedPresented, ref glView, ref glProj, cameraPos);
 

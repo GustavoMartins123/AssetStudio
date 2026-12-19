@@ -1227,7 +1227,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         OnPropertyChanged(nameof(WalkAvatarToolTip));
         if (_isWalkModeEnabled)
         {
-            UpdateWalkStatus($"Custom avatar failed ({clean}) · Using Capsule");
+            UpdateWalkStatus($"Custom avatar failed ({clean})");
         }
     }
 

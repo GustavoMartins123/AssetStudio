@@ -356,6 +356,7 @@ namespace AssetStudio
         public uint m_SpeedParamID;
         public uint m_MirrorParamID;
         public uint m_CycleOffsetParamID;
+        public uint m_TimeParamID;
         public float m_Speed;
         public float m_CycleOffset;
         public bool m_IKOnFeet;
@@ -416,7 +417,7 @@ namespace AssetStudio
 
             if (version[0] > 2017 || (version[0] == 2017 && version[1] >= 2)) //2017.2 and up
             {
-                var m_TimeParamID = reader.ReadUInt32();
+                m_TimeParamID = reader.ReadUInt32();
             }
 
             m_Speed = reader.ReadSingle();
