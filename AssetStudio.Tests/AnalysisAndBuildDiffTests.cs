@@ -459,6 +459,21 @@ namespace AssetStudio.Tests
                 extraRels.MaterialCaches.Add(new SemanticMaterialCacheEntry(
                     builtinMatUid, "BuiltInStd_Mat", string.Empty, string.Empty, string.Empty,
                     shaderName: "Universal Render Pipeline/Lit", textureSlotCount: 0));
+                // The default analysis query must return the complete graph.
+                // Keep this above the old 500-row limit to guard against silent
+                // truncation while preserving explicit maxResults bounds.
+                for (var i = 0; i < 600; i++)
+                {
+                    var bulkId = $"sharedassets0.assets#h#bulk-{i:D4}";
+                    extraRels.MaterialCaches.Add(new SemanticMaterialCacheEntry(
+                        bulkId,
+                        $"BulkMaterial_{i:D4}",
+                        string.Empty,
+                        string.Empty,
+                        string.Empty,
+                        shaderName: "Bulk/TestShader",
+                        textureSlotCount: 0));
+                }
                 using (var s2 = cache.BeginSemanticStagingSession(projectDir, signature))
                 {
                     s2.FlushBatch(relations, clearBatch: false);
@@ -468,6 +483,10 @@ namespace AssetStudio.Tests
 
                 var urpMaterials = cache.FindMaterialsUsingShader(projectDir, signature, "Universal Render Pipeline/Lit");
                 Assert.Contains(urpMaterials.Items, i => i.AssetUniqueId == builtinMatUid);
+
+                var allBulkMaterials = cache.FindMaterialsUsingShader(projectDir, signature, "Bulk/TestShader");
+                Assert.Equal(600, allBulkMaterials.Items.Count);
+                Assert.False(allBulkMaterials.IsTruncated);
 
                 // FindWhoUsesAsset wrapper: live cache + graceful unavailable fallback
                 var viaService = GlobalProjectQueryService.FindWhoUsesAsset(cache, projectDir, signature, texMainUid, ClassIDType.Texture2D, "Hero_Albedo");

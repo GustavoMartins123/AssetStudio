@@ -84,6 +84,55 @@ public sealed class StructuredEditRoundTripTests
     }
 
     [Fact]
+    public async System.Threading.Tasks.Task UnitySplitEdit_ShrinkRemovesTrailingFragmentsAndRollsBack()
+    {
+        using var temp = new TempTestDir("as-split-shrink-");
+        byte[] original = File.ReadAllBytes(FixturePath("6000.5/fixture/StandaloneWindows64/extracted/fixture"));
+        string stem = Path.Combine(temp.Root, "source.bundle");
+        const int originalPartCount = 8;
+        int firstPartLength = original.Length - (originalPartCount - 1);
+        File.WriteAllBytes(stem + ".split0", original.AsSpan(0, firstPartLength));
+        for (int index = 1; index < originalPartCount; index++)
+            File.WriteAllBytes(stem + ".split" + index, new[] { original[firstPartLength + index - 1] });
+
+        string first = stem + ".split0";
+        using var archive = UnitySplitArchive.Open(stem + ".split0");
+        AssetEditCommand command;
+        using (var manager = CreateIsolatedManager())
+        {
+            manager.LoadFiles(archive.LogicalPath);
+            var asset = manager.assetsFileList.Single().Objects.OfType<TextAsset>().First();
+            command = AssetEditCommand.CreateReplaceTextAsset(asset, Array.Empty<byte>(), containerFilePath: first);
+        }
+
+        var patch = EditRoundTripVerifier.BuildPatchedContainerBytes(first, new[] { command });
+        Assert.True(patch.ContainerBytes.Length < original.Length,
+            $"original={original.Length} patched={patch.ContainerBytes.Length}");
+
+        var options = new AssetEditTransactionOptions { JournalDirectory = Path.Combine(temp.Root, "journal") };
+        var failed = await archive.CommitAsync(new[] { command }, first, options with
+        {
+            FaultInjector = new DelegateTransactionFaultInjector(ctx =>
+            {
+                if (ctx.Stage == TransactionFaultStage.AfterReplaceFile && ctx.TargetPath?.EndsWith(".split7", StringComparison.Ordinal) == true)
+                    throw new IOException("Injected trailing-fragment deletion failure.");
+            })
+            }, inPlace: true);
+        Assert.Equal(TransactionStatus.RolledBack, failed.Status);
+        Assert.Equal(originalPartCount, Directory.EnumerateFiles(temp.Root, "source.bundle.split*").Count());
+        using (var restored = UnitySplitArchive.Open(first))
+            Assert.Equal(original, File.ReadAllBytes(restored.LogicalPath));
+
+            var success = await archive.CommitAsync(new[] { command }, first, options, inPlace: true);
+        Assert.True(success.IsSuccess, success.FailureReason);
+        using var written = UnitySplitArchive.Open(first);
+        Assert.True(written.PartCount < originalPartCount);
+        Assert.Equal(patch.ContainerBytes, File.ReadAllBytes(written.LogicalPath));
+        for (int i = written.PartCount; i < originalPartCount; i++)
+            Assert.False(File.Exists(stem + ".split" + i));
+    }
+
+    [Fact]
     public void ManagedPayloads_EditConcreteTypesAndShareExistingIdentity()
     {
         using var temp = new TempTestDir("as-managed-ref-");
@@ -116,6 +165,108 @@ public sealed class StructuredEditRoundTripTests
         Assert.Equal(field.Record.Rid, ((OrderedDictionary)((IList)parsed["shapes"]!)[0]!)["rid"]);
         var invalid = AssetEditCommand.CreateGenericSerializedField(mono, field.Record.Path[..^4] + "rid", "123", containerFilePath: source);
         Assert.False(invalid.Validate(mono, mono.assetsFile).IsValid);
+    }
+
+    [Fact]
+    public void ManagedReferenceEditor_TypeSwitchCreateRemoveAndReadBack()
+    {
+        using var temp = new TempTestDir("as-managed-registry-edit-");
+        string source = CopyFixtureToTemp("6000.5/fixture/StandaloneWindows64/lz4/fixture", temp.Root, "input.bundle");
+        using var manager = CreateIsolatedManager();
+        manager.LoadFiles(source);
+        var mono = FindRichMonoBehaviour(manager.assetsFileList.Single());
+        var tree = mono.serializedType!.m_Type!;
+        var parsed = mono.ToType()!;
+        var layout = ManagedReferenceEditLayout.Resolve(mono.assetsFile, tree, parsed)!;
+        var records = layout.Entries.ToList();
+        var sourceRecord = records[0];
+        var targetRecord = records.FirstOrDefault(x => x.ClassName != sourceRecord.ClassName);
+        Assert.NotNull(targetRecord);
+        var registryNode = tree.m_Nodes.Single(x => x.m_Level == 1 && x.m_Type == "ManagedReferencesRegistry");
+        var registry = Assert.IsType<OrderedDictionary>(parsed[registryNode.m_Name]);
+        var sourceEntry = FindRegistryEntry(registry, sourceRecord.Rid);
+        var targetEntry = FindRegistryEntry(registry, targetRecord!.Rid);
+        string targetJson = JsonSerializer.Serialize(ToJsonCompatible(Assert.IsType<OrderedDictionary>(targetEntry["data"])));
+        long newRid = records.Max(x => x.Rid) + 100;
+
+        byte[] sourceAssets = ReadAllBytes(mono.assetsFile.reader.BaseStream);
+        long linkedRid = Assert.IsType<long>(Assert.IsType<OrderedDictionary>(parsed["shape"]!)["rid"]);
+        Assert.Throws<InvalidDataException>(() => MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            sourceAssets,
+            mono.m_PathID,
+            new ManagedReferenceEditSpec(new[] { new ManagedReferenceRecordEdit(linkedRid, Remove: true) })));
+        byte[] switched = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            sourceAssets,
+            mono.m_PathID,
+            new ManagedReferenceEditSpec(new[]
+            {
+                new ManagedReferenceRecordEdit(sourceRecord.Rid,
+                    Assert.IsType<OrderedDictionary>(targetEntry["type"])["class"] as string,
+                    Assert.IsType<OrderedDictionary>(targetEntry["type"])["ns"] as string,
+                    Assert.IsType<OrderedDictionary>(targetEntry["type"])["asm"] as string,
+                    targetJson),
+                new ManagedReferenceRecordEdit(newRid,
+                    Assert.IsType<OrderedDictionary>(targetEntry["type"])["class"] as string,
+                    Assert.IsType<OrderedDictionary>(targetEntry["type"])["ns"] as string,
+                    Assert.IsType<OrderedDictionary>(targetEntry["type"])["asm"] as string,
+                    targetJson)
+            }));
+        string switchedPath = Path.Combine(temp.Root, "switched.assets");
+        File.WriteAllBytes(switchedPath, switched);
+        using var switchedManager = CreateIsolatedManager();
+        switchedManager.LoadFiles(switchedPath);
+        var switchedMono = FindRichMonoBehaviour(switchedManager.assetsFileList.Single());
+        var switchedLayout = ManagedReferenceEditLayout.Resolve(switchedMono.assetsFile, switchedMono.serializedType!.m_Type!, switchedMono.ToType()!)!;
+        Assert.Equal(targetRecord.ClassName, switchedLayout.Entries.Single(x => x.Rid == sourceRecord.Rid).ClassName);
+        Assert.Equal(targetRecord.ClassName, switchedLayout.Entries.Single(x => x.Rid == newRid).ClassName);
+
+        byte[] removed = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            switched,
+            mono.m_PathID,
+            new ManagedReferenceEditSpec(new[] { new ManagedReferenceRecordEdit(newRid, Remove: true) }));
+        string removedPath = Path.Combine(temp.Root, "removed.assets");
+        File.WriteAllBytes(removedPath, removed);
+        using var removedManager = CreateIsolatedManager();
+        removedManager.LoadFiles(removedPath);
+        var removedMono = FindRichMonoBehaviour(removedManager.assetsFileList.Single());
+        var removedLayout = ManagedReferenceEditLayout.Resolve(removedMono.assetsFile, removedMono.serializedType!.m_Type!, removedMono.ToType()!)!;
+        Assert.DoesNotContain(removedLayout.Entries, x => x.Rid == newRid);
+        Assert.Throws<InvalidDataException>(() => MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            switched,
+            mono.m_PathID,
+            new ManagedReferenceEditSpec(new[] { new ManagedReferenceRecordEdit(newRid + 1, Remove: true) })));
+    }
+
+    private static OrderedDictionary FindRegistryEntry(OrderedDictionary registry, long rid)
+    {
+        if (registry["RefIds"] is IList list)
+            return list.Cast<OrderedDictionary>().Single(x => (long)x["rid"]! == rid);
+        string key = rid.ToString("D8", CultureInfo.InvariantCulture);
+        return Assert.IsType<OrderedDictionary>(registry[key]);
+    }
+
+    private static object? ToJsonCompatible(object? value)
+    {
+        if (value is IDictionary dictionary)
+        {
+            var result = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (DictionaryEntry entry in dictionary)
+                result[Convert.ToString(entry.Key, CultureInfo.InvariantCulture)!] = ToJsonCompatible(entry.Value);
+            return result;
+        }
+        if (value is IEnumerable enumerable && value is not string)
+            return enumerable.Cast<object?>().Select(ToJsonCompatible).ToList();
+        return value;
+    }
+
+    private static byte[] ReadAllBytes(Stream stream)
+    {
+        long position = stream.CanSeek ? stream.Position : 0;
+        if (stream.CanSeek) stream.Position = 0;
+        using var copy = new MemoryStream();
+        stream.CopyTo(copy);
+        if (stream.CanSeek) stream.Position = position;
+        return copy.ToArray();
     }
 
     private static string FixturePath(string relativePath) => UnityFixtureCorpus.File(relativePath);
@@ -1058,10 +1209,9 @@ public sealed class StructuredEditRoundTripTests
             Assert.NotEmpty(res.Reason);
         }
 
-        // Unsupported storage kinds (split archive, streaming-only, read-only encrypted, legacy web/raw, webfile)
+        // Unsupported storage kinds (streaming-only, read-only encrypted, legacy web/raw, webfile)
         foreach (var badStorage in new[]
         {
-            ContainerStorageKind.SplitArchive,
             ContainerStorageKind.StreamingOnly,
             ContainerStorageKind.EncryptedUnityFsReadOnly,
             ContainerStorageKind.LegacyUnityWebOrRaw,
@@ -1116,6 +1266,30 @@ public sealed class StructuredEditRoundTripTests
         File.WriteAllBytes(splitFile, new byte[64]);
         var splitProbe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(splitFile);
         Assert.Equal(ContainerStorageKind.SplitArchive, splitProbe.StorageKind);
+
+        var splitWithoutLogicalLength = reg.Assess(
+            ClassIDType.TextAsset,
+            "6000.5.10f1",
+            SerializedFileFormatVersion.ExtractableTypeTree,
+            true,
+            ContainerCompressionKind.None,
+            ContainerStorageKind.SplitArchive,
+            AssetEditCommandKind.ReplaceTextAsset,
+            containerByteLength: 0);
+        Assert.Equal(EditSupportLevel.ReadOnly, splitWithoutLogicalLength.SupportLevel);
+
+        var splitWithLogicalLength = reg.Assess(
+            ClassIDType.TextAsset,
+            "6000.5.10f1",
+            SerializedFileFormatVersion.ExtractableTypeTree,
+            true,
+            ContainerCompressionKind.None,
+            ContainerStorageKind.SplitArchive,
+            AssetEditCommandKind.ReplaceTextAsset,
+            objectByteOffset: 16,
+            objectByteSize: 16,
+            containerByteLength: 64);
+        Assert.NotEqual(EditSupportLevel.ReadOnly, splitWithLogicalLength.SupportLevel);
     }
 
     // =========================================================================

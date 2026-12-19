@@ -2525,9 +2525,18 @@ TextureImporter:
 
                 sb.AppendLine($"    m_RootMotionBoneIndex: {m_Avatar.m_RootMotionBoneIndex}");
                 sb.AppendLine("    m_RootMotionBoneX:");
-                sb.AppendLine($"      t: {{x: {F(m_Avatar.m_RootMotionBoneX.t.X)}, y: {F(m_Avatar.m_RootMotionBoneX.t.Y)}, z: {F(m_Avatar.m_RootMotionBoneX.t.Z)}}}");
-                sb.AppendLine($"      q: {{x: {F(m_Avatar.m_RootMotionBoneX.q.X)}, y: {F(m_Avatar.m_RootMotionBoneX.q.Y)}, z: {F(m_Avatar.m_RootMotionBoneX.q.Z)}, w: {F(m_Avatar.m_RootMotionBoneX.q.W)}}}");
-                sb.AppendLine($"      s: {{x: {F(m_Avatar.m_RootMotionBoneX.s.X)}, y: {F(m_Avatar.m_RootMotionBoneX.s.Y)}, z: {F(m_Avatar.m_RootMotionBoneX.s.Z)}}}");
+                if (m_Avatar.m_RootMotionBoneX is { } rootMotionBone)
+                {
+                    sb.AppendLine($"      t: {{x: {F(rootMotionBone.t.X)}, y: {F(rootMotionBone.t.Y)}, z: {F(rootMotionBone.t.Z)}}}");
+                    sb.AppendLine($"      q: {{x: {F(rootMotionBone.q.X)}, y: {F(rootMotionBone.q.Y)}, z: {F(rootMotionBone.q.Z)}, w: {F(rootMotionBone.q.W)}}}");
+                    sb.AppendLine($"      s: {{x: {F(rootMotionBone.s.X)}, y: {F(rootMotionBone.s.Y)}, z: {F(rootMotionBone.s.Z)}}}");
+                }
+                else
+                {
+                    sb.AppendLine("      t: {x: 0, y: 0, z: 0}");
+                    sb.AppendLine("      q: {x: 0, y: 0, z: 0, w: 1}");
+                    sb.AppendLine("      s: {x: 1, y: 1, z: 1}");
+                }
 
                 sb.AppendLine("    m_RootMotionSkeleton:");
                 WriteSkeleton(sb, "      ", m_Avatar.m_RootMotionSkeleton);

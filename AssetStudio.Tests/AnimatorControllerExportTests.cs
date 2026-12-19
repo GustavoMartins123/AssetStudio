@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using Xunit;
@@ -118,6 +119,28 @@ public sealed class AnimatorControllerExportTests : IDisposable
         Assert.Contains("m_OriginalClip: {fileID: 7400000, guid: " + GuidOf("Clip_1.anim"), yaml);
         Assert.Contains("m_OverrideClip: {fileID: 7400000, guid: " + GuidOf("SkinIdle.anim"), yaml);
         Assert.Equal(8, Directory.GetFiles(folder, "*.anim").Length);
+    }
+
+    [Fact]
+    public void AvatarExportWritesIdentityRootMotionWhenOptionalDataIsMissing()
+    {
+        var builder = typeof(AnimationAndExportFidelityTests).GetMethod(
+            "BuildSyntheticHumanoidAvatar",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(builder);
+        var avatar = (Avatar)builder!.Invoke(null, new object[] { 1.0f, "ProofAvatar" })!;
+        Assert.NotNull(avatar.m_Avatar);
+        Assert.NotNull(avatar.m_Avatar!.m_AvatarSkeleton);
+        Assert.NotNull(avatar.m_Avatar.m_AvatarSkeletonPose);
+        Assert.NotNull(avatar.m_Avatar.m_DefaultPose);
+        Assert.NotNull(avatar.m_Avatar.m_Human);
+        var path = Path.Combine(directory, "ProofAvatar.asset");
+
+        Assert.True(AssetExportHelper.ExportAvatar(avatar, path));
+        var yaml = File.ReadAllText(path);
+        Assert.Contains("--- !u!90 &9000000", yaml);
+        Assert.Contains("m_RootMotionBoneX:", yaml);
+        Assert.Contains("q: {x: 0, y: 0, z: 0, w: 1}", yaml);
     }
 
     [Theory]

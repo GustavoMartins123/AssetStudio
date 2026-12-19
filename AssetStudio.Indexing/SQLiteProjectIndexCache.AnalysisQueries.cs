@@ -101,8 +101,11 @@ namespace AssetStudio.Indexing
 {
     public partial class SQLiteProjectIndexCache
     {
-        internal const int DefaultAnalysisGraphMaxResults = 500;
-        private const int HardAnalysisGraphMaxResults = 5000;
+        // Analysis queries are complete by default. Callers that need a bounded
+        // view can pass an explicit positive maxResults value. Keeping the
+        // default unbounded avoids silently dropping graph edges once a project
+        // has more than 500 references.
+        internal const int DefaultAnalysisGraphMaxResults = int.MaxValue;
 
         public SemanticGraphUsageResult FindMaterialsUsingShader(
             string folderPath,
@@ -130,7 +133,7 @@ namespace AssetStudio.Indexing
             }
 
             var limit = ClampAnalysisLimit(maxResults);
-            var fetchLimit = limit + 1;
+            var fetchLimit = GetFetchLimit(limit);
             var queryKey = shaderNameOrAssetId.Trim();
             var items = new List<SemanticGraphUsageItem>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -430,7 +433,7 @@ namespace AssetStudio.Indexing
             }
 
             var limit = ClampAnalysisLimit(maxResults);
-            var fetchLimit = limit + 1;
+            var fetchLimit = GetFetchLimit(limit);
             var items = new List<SemanticGraphUsageItem>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var materialIds = new List<string>();
@@ -816,7 +819,7 @@ namespace AssetStudio.Indexing
             }
 
             var limit = ClampAnalysisLimit(maxResults);
-            var fetchLimit = limit + 1;
+            var fetchLimit = GetFetchLimit(limit);
             var items = new List<SemanticGraphUsageItem>();
             var seenClips = new HashSet<string>(StringComparer.Ordinal);
             var targetName = targetId;
@@ -1412,7 +1415,7 @@ namespace AssetStudio.Indexing
                     ORDER BY COALESCE(a.Name, '') ASC, mrc.MeshAssetUniqueID ASC, mrc.SubMeshIndex ASC
                     LIMIT @limit";
                 cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", limit + 1);
+                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                 {
@@ -1497,7 +1500,7 @@ namespace AssetStudio.Indexing
                     ORDER BY mm.MaterialScore DESC, COALESCE(a.Name, '') ASC, mm.MeshAssetUniqueID ASC
                     LIMIT @limit";
                 cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", limit + 1);
+                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                 {
@@ -1585,7 +1588,7 @@ namespace AssetStudio.Indexing
                     ORDER BY ca.DisplayName ASC, ca.CompositeAssetUniqueID ASC
                     LIMIT @limit";
                 cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", limit + 1);
+                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
                 ReadCompositeModelRows(cmd, items, seen, limit, ref truncated);
             }
 
@@ -1622,7 +1625,7 @@ namespace AssetStudio.Indexing
                     ORDER BY ca.DisplayName ASC, ca.CompositeAssetUniqueID ASC
                     LIMIT @limit";
                 cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", limit + 1);
+                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
                 ReadCompositeModelRows(cmd, items, seen, limit, ref truncated);
             }
 
@@ -1659,7 +1662,7 @@ namespace AssetStudio.Indexing
                     ORDER BY mg.GroupName ASC, mg.GroupAssetUniqueID ASC
                     LIMIT @limit";
                 cmd.Parameters.AddWithValue("@projectId", projectId);
-                cmd.Parameters.AddWithValue("@limit", limit + 1);
+                cmd.Parameters.AddWithValue("@limit", GetFetchLimit(limit));
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
                 {
@@ -2299,7 +2302,12 @@ namespace AssetStudio.Indexing
                 return DefaultAnalysisGraphMaxResults;
             }
 
-            return Math.Min(maxResults, HardAnalysisGraphMaxResults);
+            return maxResults;
+        }
+
+        private static int GetFetchLimit(int limit)
+        {
+            return limit == int.MaxValue ? int.MaxValue : checked(limit + 1);
         }
     }
 }

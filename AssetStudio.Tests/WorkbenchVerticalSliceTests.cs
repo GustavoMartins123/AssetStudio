@@ -834,7 +834,10 @@ public sealed class WorkbenchVerticalSliceTests
         workbench.SelectedObject = workbench.EditableObjects.Single(o => o.PathId == monoPathId);
         Assert.Contains(workbench.EditableFields, f => f.FieldPath == "nested");
         Assert.Contains(workbench.EditableFields, f => f.FieldPath == "names");
-        Assert.DoesNotContain(workbench.EditableFields, f => f.FieldPath == "shapes" || f.FieldPath.StartsWith("shapes[", StringComparison.Ordinal));
+        Assert.DoesNotContain(workbench.EditableFields, f => f.FieldPath == "shapes");
+        Assert.DoesNotContain(workbench.EditableFields, f => f.FieldPath.StartsWith("shapes[", StringComparison.Ordinal) && !f.FieldPath.EndsWith(".rid", StringComparison.Ordinal));
+        Assert.Contains(workbench.EditableFields, f => f.FieldPath == "shape.rid");
+        Assert.Contains(workbench.EditableFields, f => f.FieldPath == "shapes[0].rid");
         Assert.True(workbench.StageFieldEdit("nested", """{"id":404,"pos":{"x":6.25,"y":-1.5},"tag":"tx-vertical-slice"}"""));
 
         // Verify live preview projections (Transform RH matrix override + MonoBehaviour in-memory inspector document) & Undo/Redo

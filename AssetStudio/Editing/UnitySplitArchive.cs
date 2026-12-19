@@ -139,27 +139,55 @@ public sealed class UnitySplitArchive : IDisposable
             registry: registry);
     }
 
-    private IEnumerable<(int Offset, int Length)> Partition(int length)
+    private IReadOnlyList<(int Offset, int Length)> Partition(int length)
     {
-        if (length < _parts.Count) throw new InvalidDataException("The payload cannot fill all fragments.");
+        if (length <= 0) throw new InvalidDataException("The payload cannot be empty.");
         // Preserve existing cut points wherever possible. If the payload shrinks across
-        // a boundary, redistribute the tail instead of leaving stale higher-numbered files.
+        // a boundary, redistribute the tail and remove stale higher-numbered files.
         long capacity = _parts.Max(p => p.Size);
+        long existingLength = _parts.Sum(static p => p.Size);
+        int partCount = _parts.Count;
+        if (length <= existingLength)
+        {
+            long cumulative = 0;
+            for (int i = 0; i < _parts.Count; i++)
+            {
+                cumulative += _parts[i].Size;
+                if (length <= cumulative)
+                {
+                    partCount = i + 1;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            long cumulative = existingLength;
+            while (cumulative < length)
+            {
+                cumulative = checked(cumulative + capacity);
+                partCount++;
+            }
+        }
+        var result = new List<(int Offset, int Length)>(partCount);
         int offset = 0;
-        for (int i = 0; offset < length; i++)
+        for (int i = 0; i < partCount; i++)
         {
             int remaining = length - offset;
-            int outstanding = _parts.Count - i;
+            int outstanding = partCount - i;
             long size = i < _parts.Count - 1 ? _parts[i].Size : capacity;
             if (outstanding > 1 && remaining - size < outstanding - 1)
             {
                 size = remaining / outstanding;
                 if (size >= 8) size &= ~7L;
             }
-            int count = checked((int)Math.Min(remaining, size));
-            yield return (offset, count);
+            size = Math.Max(1, size);
+            int count = checked((int)Math.Min(remaining - (outstanding - 1), size));
+            result.Add((offset, count));
             offset = checked(offset + count);
         }
+
+        return result;
     }
 
     public async Task<TransactionResult> CommitAsync(
@@ -188,7 +216,8 @@ public sealed class UnitySplitArchive : IDisposable
             throw new IOException($"The merged sibling '{stem}' would shadow the updated fragments.");
         var operations = new List<FileEditOperation>();
         var created = new HashSet<int>();
-        foreach (var (offset, length) in Partition(patch.ContainerBytes.Length))
+        var partitions = Partition(patch.ContainerBytes.Length);
+        foreach (var (offset, length) in partitions)
         {
             int i = operations.Count;
             var existing = inPlace && i < _parts.Count ? _parts[i] : null;
@@ -197,7 +226,17 @@ public sealed class UnitySplitArchive : IDisposable
                 _ => Task.FromResult<Stream>(new MemoryStream(patch.ContainerBytes, offset, length, writable: false)),
                 existing?.Sha256, allowCreateNew: existing == null));
         }
-        int count = operations.Count;
+        int count = partitions.Count;
+        if (inPlace)
+        {
+            for (int i = count; i < _parts.Count; i++)
+            {
+                operations.Add(FileEditOperation.Delete(
+                    _parts[i].Path,
+                    _parts[i].Sha256,
+                    label: "Remove obsolete Unity split fragment"));
+            }
+        }
         foreach (var (name, bytes) in patch.UpdatedSidecarFiles)
         {
             string target = Path.Combine(destination, Path.GetFileName(name));
@@ -251,9 +290,17 @@ public sealed class UnitySplitArchive : IDisposable
                     var result = await options.PostApplyVerifier(ctx, ct).ConfigureAwait(false);
                     if (!result.IsValid) return result;
                 }
-                var written = AssetEditTransaction.CaptureFileFingerprint(ctx.TargetPath);
-                if (written.Sha256 != ctx.WrittenSha256 || written.Length != ctx.WrittenByteLength)
-                    return StagedFileVerificationResult.Failed($"Written file changed: '{ctx.TargetPath}'.");
+                if (ctx.DeleteTarget)
+                {
+                    if (File.Exists(ctx.TargetPath))
+                        return StagedFileVerificationResult.Failed($"Deleted fragment still exists: '{ctx.TargetPath}'.");
+                }
+                else
+                {
+                    var written = AssetEditTransaction.CaptureFileFingerprint(ctx.TargetPath);
+                    if (written.Sha256 != ctx.WrittenSha256 || written.Length != ctx.WrittenByteLength)
+                        return StagedFileVerificationResult.Failed($"Written file changed: '{ctx.TargetPath}'.");
+                }
                 if (ctx.OperationIndex != 0) return StagedFileVerificationResult.Passed();
                 using var final = Open(outputFirstPart);
                 return Verify(final);

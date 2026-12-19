@@ -97,6 +97,24 @@ public static class MonoBehaviourFieldEditor
             externalTypeTree);
     }
 
+    /// <summary>
+    /// Applies a verified SerializeReference registry edit through the same
+    /// MonoBehaviour editing surface used by scalar and structured fields.
+    /// </summary>
+    public static byte[] PatchManagedReferenceSerializedFileBytes(
+        byte[] originalSerializedBytes,
+        long pathId,
+        ManagedReferenceEditSpec spec,
+        TypeTree? externalTypeTree = null)
+    {
+        return ManagedReferenceEditor.PatchSerializedFileBytes(
+            originalSerializedBytes,
+            pathId,
+            ClassIDType.MonoBehaviour,
+            spec,
+            externalTypeTree);
+    }
+
     private static void ValidatePatches(IReadOnlyList<MonoBehaviourFieldPatch> patches)
     {
         if (patches == null || patches.Count == 0)

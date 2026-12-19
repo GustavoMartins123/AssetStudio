@@ -159,7 +159,8 @@ public sealed class FileEditOperation
         string? stagedSourceFilePath,
         string? expectedOriginalSha256,
         bool allowCreateNew,
-        string? label)
+        string? label,
+        bool deleteTarget)
     {
         if (string.IsNullOrWhiteSpace(targetPath))
         {
@@ -175,6 +176,7 @@ public sealed class FileEditOperation
         ExpectedOriginalSha256 = expectedOriginalSha256;
         AllowCreateNew = allowCreateNew;
         Label = string.IsNullOrWhiteSpace(label) ? null : label.Trim();
+        DeleteTarget = deleteTarget;
     }
 
     /// <summary>Target live file path to replace or create.</summary>
@@ -188,6 +190,10 @@ public sealed class FileEditOperation
 
     /// <summary>Optional human-readable label for diagnostics and journal inspection.</summary>
     public string? Label { get; }
+
+    /// <summary>Whether this operation removes the existing target after staging.
+    /// The transaction keeps a verified backup so rollback restores it.</summary>
+    public bool DeleteTarget { get; }
 
     /// <summary>Optional source file path when created via <see cref="FromStagedFile"/>.</summary>
     public string? StagedSourceFilePath { get; }
@@ -212,7 +218,8 @@ public sealed class FileEditOperation
             stagedSourceFilePath: null,
             expectedOriginalSha256: expectedOriginalSha256,
             allowCreateNew: allowCreateNew,
-            label: label);
+            label: label,
+            deleteTarget: false);
     }
 
     /// <summary>Creates a file edit operation from an already-open readable stream.</summary>
@@ -239,7 +246,8 @@ public sealed class FileEditOperation
             stagedSourceFilePath: null,
             expectedOriginalSha256: expectedOriginalSha256,
             allowCreateNew: allowCreateNew,
-            label: label);
+            label: label,
+            deleteTarget: false);
     }
 
     /// <summary>Creates a file edit operation from an async stream factory invoked during staging.</summary>
@@ -260,7 +268,8 @@ public sealed class FileEditOperation
             stagedSourceFilePath: null,
             expectedOriginalSha256: expectedOriginalSha256,
             allowCreateNew: allowCreateNew,
-            label: label);
+            label: label,
+            deleteTarget: false);
     }
 
     /// <summary>Creates a file edit operation by copying payload bytes from an existing staged file on disk.</summary>
@@ -285,8 +294,26 @@ public sealed class FileEditOperation
             stagedSourceFilePath: stagedSourceFilePath,
             expectedOriginalSha256: expectedOriginalSha256,
             allowCreateNew: allowCreateNew,
-            label: label);
+            label: label,
+            deleteTarget: false);
     }
+
+    /// <summary>Creates a transactional deletion of an existing file.</summary>
+    public static FileEditOperation Delete(
+        string targetPath,
+        string? expectedOriginalSha256 = null,
+        string? label = null) =>
+        new(
+            targetPath,
+            bytes: Array.Empty<byte>(),
+            stream: null,
+            leaveStreamOpen: true,
+            streamFactory: null,
+            stagedSourceFilePath: null,
+            expectedOriginalSha256: expectedOriginalSha256,
+            allowCreateNew: false,
+            label: label,
+            deleteTarget: true);
 
     internal async Task<(string Sha256, long Length)> WritePayloadToStreamAsync(
         FileStream destination,
@@ -524,6 +551,7 @@ public sealed record PostApplyVerificationContext(
     string? OriginalSha256,
     string? BackupPath,
     bool ExistedBefore,
+    bool DeleteTarget,
     string? Label,
     IReadOnlyList<TransactionFileJournalEntry> AllEntries);
 
@@ -579,6 +607,7 @@ public sealed record TransactionFileJournalEntry
     public string? OriginalSha256 { get; init; }
     public long OriginalLength { get; init; }
     public DateTimeOffset? OriginalLastWriteTimeUtc { get; init; }
+    public bool DeleteTarget { get; init; }
     public string ExpectedNewSha256 { get; init; } = string.Empty;
     public long ExpectedNewLength { get; init; }
     public string? Label { get; init; }
@@ -1064,6 +1093,11 @@ public static class AssetEditTransaction
             {
                 validationErrors.Add($"Target file '{item.FullTargetPath}' does not exist and AllowCreateNew is false.");
             }
+
+            if (item.Operation.DeleteTarget && !fp.Exists)
+            {
+                validationErrors.Add($"Delete target '{item.FullTargetPath}' does not exist.");
+            }
         }
 
         if (initialConflicts.Count > 0)
@@ -1105,6 +1139,7 @@ public static class AssetEditTransaction
                 OriginalSha256 = fp.Exists ? fp.Sha256 : null,
                 OriginalLength = fp.Exists ? fp.Length : 0,
                 OriginalLastWriteTimeUtc = fp.Exists ? fp.LastWriteTimeUtc : null,
+                DeleteTarget = item.Operation.DeleteTarget,
                 ExpectedNewSha256 = string.Empty,
                 ExpectedNewLength = 0,
                 Label = item.Operation.Label,
@@ -1537,7 +1572,20 @@ public static class AssetEditTransaction
                 }
 
                 // Per-file atomic replacement on same filesystem/directory.
-                if (entry.ExistedBefore)
+                if (entry.DeleteTarget)
+                {
+                    // Move the live target to the staged sibling before deleting
+                    // it. The verified backup remains the rollback source if the
+                    // process stops between these filesystem operations.
+                    File.Delete(entry.TempStagedPath);
+                    File.Move(entry.OriginalPath, entry.TempStagedPath, overwrite: false);
+                    File.Delete(entry.TempStagedPath);
+                    if (File.Exists(entry.OriginalPath))
+                    {
+                        throw new IOException($"Post-delete verification failed for '{entry.OriginalPath}': file still exists.");
+                    }
+                }
+                else if (entry.ExistedBefore)
                 {
                     File.Move(entry.TempStagedPath, entry.OriginalPath, overwrite: true);
                 }
@@ -1546,9 +1594,12 @@ public static class AssetEditTransaction
                     File.Move(entry.TempStagedPath, entry.OriginalPath, overwrite: false);
                 }
 
-                var (writtenSha, writtenLen) = ComputeFileSha256AndLength(entry.OriginalPath);
-                if (!string.Equals(writtenSha, entry.ExpectedNewSha256, StringComparison.Ordinal)
-                    || writtenLen != entry.ExpectedNewLength)
+                var (writtenSha, writtenLen) = entry.DeleteTarget
+                    ? (ComputeEmptySha256(), 0L)
+                    : ComputeFileSha256AndLength(entry.OriginalPath);
+                if (!entry.DeleteTarget
+                    && (!string.Equals(writtenSha, entry.ExpectedNewSha256, StringComparison.Ordinal)
+                        || writtenLen != entry.ExpectedNewLength))
                 {
                     throw new IOException(
                         $"Post-replace SHA-256 verification failed for '{entry.OriginalPath}': expected {entry.ExpectedNewSha256} ({entry.ExpectedNewLength} bytes), found {writtenSha} ({writtenLen} bytes).");
@@ -1557,7 +1608,9 @@ public static class AssetEditTransaction
                 entries[i] = entry with
                 {
                     StepState = TransactionFileStepState.Replaced,
-                    StepMessage = "Replaced atomically and verified."
+                    StepMessage = entry.DeleteTarget
+                        ? "Deleted atomically and verified."
+                        : "Replaced atomically and verified."
                 };
 
                 journal = journal with
@@ -1592,21 +1645,34 @@ public static class AssetEditTransaction
             var postApplyFailures = new List<StagedFileVerificationFailure>();
             if (options.RequireIndependentReopenValidation)
             {
-                var reopenTargets = new IndependentReopenTarget[entries.Length];
-                for (int i = 0; i < entries.Length; i++)
+                var reopenEntries = entries
+                    .Select((entry, index) => (entry, index))
+                    .Where(static pair => !pair.entry.DeleteTarget)
+                    .ToArray();
+                var reopenTargets = new IndependentReopenTarget[reopenEntries.Length];
+                for (int i = 0; i < reopenEntries.Length; i++)
                 {
+                    var entry = reopenEntries[i].entry;
                     reopenTargets[i] = new IndependentReopenTarget(
-                        TargetPath: entries[i].OriginalPath,
-                        ExpectedSha256: entries[i].ExpectedNewSha256,
-                        ExpectedLength: entries[i].ExpectedNewLength,
-                        BackupPath: entries[i].BackupPath,
+                        TargetPath: entry.OriginalPath,
+                        ExpectedSha256: entry.ExpectedNewSha256,
+                        ExpectedLength: entry.ExpectedNewLength,
+                        BackupPath: entry.BackupPath,
                         IsCatalogUpdate: false,
                         RequireContainerReopen: true);
                 }
 
-                IndependentReopenValidationResult reopenResult = await TransactionalWriteJournal
-                    .VerifyWrittenTargetsIndependentlyAsync(reopenTargets, strictContainerTypeCheck: true, cancellationToken)
-                    .ConfigureAwait(false);
+                IndependentReopenValidationResult reopenResult = reopenTargets.Length == 0
+                    ? new IndependentReopenValidationResult(
+                        Passed: true,
+                        VerifiedUnityContainers: 0,
+                        VerifiedResourceStreams: 0,
+                        VerifiedAddressablesCatalogs: 0,
+                        VerifiedGenericFiles: 0,
+                        Failures: Array.Empty<IndependentReopenFailure>())
+                    : await TransactionalWriteJournal
+                        .VerifyWrittenTargetsIndependentlyAsync(reopenTargets, strictContainerTypeCheck: true, cancellationToken)
+                        .ConfigureAwait(false);
 
                 if (!reopenResult.Passed)
                 {
@@ -1646,6 +1712,7 @@ public static class AssetEditTransaction
                         OriginalSha256: entries[i].OriginalSha256,
                         BackupPath: entries[i].BackupPath,
                         ExistedBefore: entries[i].ExistedBefore,
+                        DeleteTarget: entries[i].DeleteTarget,
                         Label: entries[i].Label,
                         AllEntries: entriesSnapshot);
 
@@ -3411,6 +3478,9 @@ public static class AssetEditTransaction
 
         return (Convert.ToHexStringLower(hasher.GetHashAndReset()), total);
     }
+
+    private static string ComputeEmptySha256() =>
+        Convert.ToHexStringLower(SHA256.HashData(Array.Empty<byte>()));
 
     private static long ComputeDirectoryTotalBytes(string directoryPath)
     {
