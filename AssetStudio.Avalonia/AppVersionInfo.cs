@@ -8,7 +8,7 @@ namespace AssetStudio.Avalonia;
 /// </summary>
 internal static class AppVersionInfo
 {
-    public const string FallbackVersion = "0.25.1";
+    public const string FallbackVersion = "0.26.0";
 
     public static string Version => GetVersion(typeof(AppVersionInfo).Assembly);
 

@@ -382,7 +382,7 @@ resolve_release_version() {
     fi
 
     if [[ -z "$git_tag" ]]; then
-        printf '%s' "${default_ver:-0.25.1}"
+        printf '%s' "${default_ver:-0.26.0}"
         return 0
     fi
     if [[ -z "$default_ver" ]]; then
@@ -406,7 +406,7 @@ resolve_release_version() {
 RESOLVED_VERSION="$(resolve_release_version "$VERSION")"
 BUNDLE_NUMERIC_VERSION="${RESOLVED_VERSION%%-*}"
 if [[ ! "$BUNDLE_NUMERIC_VERSION" =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
-    BUNDLE_NUMERIC_VERSION="0.25.1"
+    BUNDLE_NUMERIC_VERSION="0.26.0"
 fi
 
 echo "=== AssetStudio macOS Publish ($RID, $CONFIGURATION, self-contained=$SELF_CONTAINED, version=$RESOLVED_VERSION) ==="

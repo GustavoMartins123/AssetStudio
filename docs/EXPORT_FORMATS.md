@@ -45,7 +45,7 @@ Unity shaders are not converted. A custom or URP/HDRP shader becomes the closest
 | Source | Output | Notes |
 | --- | --- | --- |
 | `AnimationClip` | Unity `.anim` (YAML) with `.meta` | Bone paths and blend shape names are rebuilt from the loaded Transforms, Avatars and Meshes. Curves whose path can't be found keep the numeric hash. |
-| `AnimatorController`, `AnimatorOverrideController` | `.controller`, `.overrideController` | |
+| `AnimatorController`, `AnimatorOverrideController` | `.controller`, `.overrideController` | Reconstructs full state-machine YAML (layers, states, transitions, blend trees, parameters) with companion `.anim`/`.meta` files linked via deterministic GUIDs. |
 | `MonoBehaviour`, `ScriptableObject` | `.json` with the serialized fields | Needs TypeTrees or the game's assemblies. `[SerializeReference]` objects are written with their class name. |
 | `TextAsset`, `Font`, `VideoClip`, `MovieTexture` | original bytes | Not converted. |
 | `Shader` | ShaderLab text (`.shader`) | Rebuilt from the compiled shader. Compiled programs stay compiled (disassembly where available). This is not the original source. |

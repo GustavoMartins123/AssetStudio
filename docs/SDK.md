@@ -47,7 +47,7 @@ Create a local NuGet package from the repository root:
 dotnet pack AssetStudio.Sdk/AssetStudio.Sdk.csproj -c Release -o ./local-feed
 ```
 
-The package version automatically synchronizes with the repository release version (for example, `AssetStudio.Sdk.0.25.1.nupkg`) while keeping locked-mode restores clean.
+The package version automatically synchronizes with the repository release version (for example, `AssetStudio.Sdk.0.26.0.nupkg`) while keeping locked-mode restores clean.
 
 Configure a local feed in your extension repository (`nuget.config`):
 
@@ -64,7 +64,7 @@ Reference `AssetStudio.Sdk` from your extension `.csproj` with `ExcludeAssets="r
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="AssetStudio.Sdk" Version="0.25.1" ExcludeAssets="runtime" />
+  <PackageReference Include="AssetStudio.Sdk" Version="0.26.0" ExcludeAssets="runtime" />
 </ItemGroup>
 ```
 
@@ -81,7 +81,7 @@ Pack and install the template pack locally:
 
 ```bash
 dotnet pack templates/AssetStudio.Extension.Templates/AssetStudio.Extension.Templates.csproj -c Release -o ./local-feed
-dotnet new install ./local-feed/AssetStudio.Extension.Templates.0.25.1.nupkg
+dotnet new install ./local-feed/AssetStudio.Extension.Templates.0.26.0.nupkg
 ```
 
 Create a new extension project:
@@ -96,7 +96,7 @@ Supported template options:
 - `-n <Name>`: Project, assembly, and namespace name.
 - `--PluginId <id>`: Lowercase extension identifier (ASCII letters, digits, `.`, `-`, `_`).
 - `--Publisher <name>`: Publisher string written to `extension.json`.
-- `--SdkVersion <version>`: `AssetStudio.Sdk` package version (default `0.25.1`).
+- `--SdkVersion <version>`: `AssetStudio.Sdk` package version (default `0.26.0`).
 - `--IsolationMode <IsolatedOutOfProcess|TrustedInProcess>`: Isolation mode in `extension.json` (default `IsolatedOutOfProcess`).
 
 To uninstall the template pack later:
