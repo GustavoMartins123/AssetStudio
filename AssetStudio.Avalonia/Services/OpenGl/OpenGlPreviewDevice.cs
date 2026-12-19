@@ -579,7 +579,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
     internal bool CanUploadLayerArray(ShaderPreviewTexture map)
     {
-        if (!_caps.SupportsGl43) return false;
+        if (!_caps.SupportsTextureArrays) return false;
         ResolveTextureFormat(map.Format, map.Srgb, out bool needsCpuDecode);
         return !needsCpuDecode;
     }
@@ -592,7 +592,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             ShaderPreviewTextureDimension.Texture2DArray, first.MipCount, layers.Count, Srgb: first.Srgb);
         var fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode);
         var storage = (delegate* unmanaged<uint, int, uint, int, int, int, void>)_context.GetProcAddress("glTexStorage3D");
-        if (needsCpuDecode || storage == null)
+        if (!_caps.SupportsTextureArrays || needsCpuDecode || storage == null)
             throw new NotSupportedException("Terrain texture arrays require native immutable storage.");
 
         const uint target = GlDispatchTable.GL_TEXTURE_2D_ARRAY;

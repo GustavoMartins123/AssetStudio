@@ -33,6 +33,7 @@ internal readonly record struct OpenGlContextCapabilities(
     int MaxFragmentShaderStorageBlocks)
 {
     internal bool SupportsBindlessTexture { get; init; }
+    internal bool SupportsTextureArrays { get; init; }
     internal bool SupportsGl41 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 1);
     internal bool SupportsGl43 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 3);
     internal bool SupportsGl45 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 5);
@@ -377,6 +378,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         bool supportsSsbo = isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_shader_storage_buffer_object");
         bool supportsTessellation = gl.PatchParameteri != null &&
             (isVersionAtLeast(4, 0) || extensions.Contains("GL_ARB_tessellation_shader"));
+        bool supportsTextureArrays = isVersionAtLeast(4, 3);
         bool supportsCopyImage = gl.CopyImageSubData != null &&
             (isVersionAtLeast(4, 3) || extensions.Contains("GL_ARB_copy_image"));
         bool supportsClearTex = gl.ClearTexImage != null &&
@@ -450,8 +452,10 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             SupportsBindlessTexture = extensions.Contains("GL_ARB_bindless_texture") &&
                 gl.GetTextureHandleARB != null && gl.GetTextureSamplerHandleARB != null &&
                 gl.MakeTextureHandleResidentARB != null && gl.MakeTextureHandleNonResidentARB != null &&
-                gl.UniformHandleui64ARB != null
+                gl.UniformHandleui64ARB != null,
+            SupportsTextureArrays = supportsTextureArrays
         };
+
     }
 
     private static bool IsEnvEnabled(string name)

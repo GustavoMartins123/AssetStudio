@@ -128,6 +128,27 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void OpenGlCapabilities_MakeOptionalFeaturesExplicit()
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+            return;
+
+        using var context = OpenGlOffscreenContext.Create();
+        var caps = context.Capabilities;
+        Assert.True(caps.SupportsGl41);
+        if (caps.SupportsTextureArrays)
+        {
+            Assert.True(caps.SupportsGl43);
+            Assert.NotEqual(0, context.GetProcAddress("glTexStorage3D"));
+            Assert.NotEqual(0, context.GetProcAddress("glTextureView"));
+        }
+
+        // Bindless is an optimization. A valid OpenGL context must remain
+        // usable when the extension is absent.
+        _output.WriteLine($"OpenGL {caps.MajorVersion}.{caps.MinorVersion}, arrays={caps.SupportsTextureArrays}, bindless={caps.SupportsBindlessTexture}");
+    }
+
+    [Fact]
     public void OpenGlOffscreenContext_PreservesActiveContextAndEglApiAcrossCreateScopeAndDispose()
     {
         if (!OperatingSystem.IsLinux())
