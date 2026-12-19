@@ -151,7 +151,7 @@ USAGE
   AssetStudio.Fuzzing --list-targets
 
 TARGETS
-  containers, serialized-file, typetrees, assets   (or "all")
+  containers, serialized-file, typetrees, assets, compute-shader, dxil-sm6, external-middleware, archive-security   (or "all")
 
 CAMPAIGNS
   By default a supervisor process runs the campaign in a child worker with DOTNET_GCHeapHardLimit set to

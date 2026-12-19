@@ -235,6 +235,10 @@ namespace AssetStudio.Fuzzing
         public static void SerializedFile(ReadOnlySpan<byte> data) => Run("serialized-file", data);
         public static void TypeTrees(ReadOnlySpan<byte> data) => Run("typetrees", data);
         public static void Assets(ReadOnlySpan<byte> data) => Run("assets", data);
+        public static void ComputeShader(ReadOnlySpan<byte> data) => Run("compute-shader", data);
+        public static void DxilSm6(ReadOnlySpan<byte> data) => Run("dxil-sm6", data);
+        public static void ExternalMiddleware(ReadOnlySpan<byte> data) => Run("external-middleware", data);
+        public static void ArchiveSecurity(ReadOnlySpan<byte> data) => Run("archive-security", data);
 
         public static void Run(string targetName, ReadOnlySpan<byte> data)
         {

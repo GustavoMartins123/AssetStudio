@@ -3268,8 +3268,25 @@ namespace AssetStudio
         private static string NormalizeLineEndings(string text) =>
             text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n');
 
-        private static IList GetList(OrderedDictionary dict, string key) =>
-            dict.Contains(key) && dict[key] is IList list ? list : Array.Empty<object>();
+        private const int MaxTypeTreeCollectionElements = 65_536;
+        private const int MaxTypeTreeBytecodeBytes = 64 * 1024 * 1024;
+
+        private static IList GetList(OrderedDictionary dict, string key)
+        {
+            if (!dict.Contains(key) || dict[key] is not IList list)
+            {
+                return Array.Empty<object>();
+            }
+            if (list is TypeTreeZeroByteCollection zb)
+            {
+                throw new InvalidDataException($"ComputeShader TypeTree field '{key}' is an unmaterializable zero-byte collection ({zb.Count} elements).");
+            }
+            if (list.Count > MaxTypeTreeCollectionElements)
+            {
+                throw new InvalidDataException($"ComputeShader TypeTree field '{key}' element count {list.Count} exceeds safety limit ({MaxTypeTreeCollectionElements}).");
+            }
+            return list;
+        }
 
         private static string? GetString(OrderedDictionary dict, string key) =>
             dict.Contains(key) ? dict[key]?.ToString() : null;
@@ -3324,10 +3341,22 @@ namespace AssetStudio
             }
             if (dict[key] is byte[] bytes)
             {
+                if (bytes.Length > MaxTypeTreeBytecodeBytes)
+                {
+                    throw new InvalidDataException($"ComputeShader TypeTree byte buffer '{key}' length {bytes.Length} exceeds safety limit ({MaxTypeTreeBytecodeBytes}).");
+                }
                 return bytes;
+            }
+            if (dict[key] is TypeTreeZeroByteCollection zb)
+            {
+                throw new InvalidDataException($"ComputeShader TypeTree byte buffer '{key}' is a zero-byte collection ({zb.Count} elements).");
             }
             if (dict[key] is IList list)
             {
+                if (list.Count > MaxTypeTreeBytecodeBytes)
+                {
+                    throw new InvalidDataException($"ComputeShader TypeTree byte buffer '{key}' length {list.Count} exceeds safety limit ({MaxTypeTreeBytecodeBytes}).");
+                }
                 var result = new byte[list.Count];
                 for (int i = 0; i < list.Count; i++)
                 {

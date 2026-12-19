@@ -8,6 +8,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Threading;
+using AssetStudio.Security;
 
 namespace AssetStudio
 {
@@ -265,7 +266,12 @@ namespace AssetStudio
                 return false;
             }
 
-            return SafePathValidator.TryNormalizeRelativePath(rawEntryPath, out normalizedPosixPath, out error);
+            return SafePathGuard.TryNormalizeRelativeEntryPath(
+                rawEntryPath,
+                out normalizedPosixPath,
+                out _,
+                out error,
+                allowMixedSeparators: false);
         }
 
         public static bool IsDirectoryEntryName(string? rawEntryPath)
@@ -371,9 +377,10 @@ namespace AssetStudio
                     int nameLength = BinaryPrimitives.ReadUInt16LittleEndian(fixedHeader.AsSpan(28, 2));
                     int extraLength = BinaryPrimitives.ReadUInt16LittleEndian(fixedHeader.AsSpan(30, 2));
                     int commentLength = BinaryPrimitives.ReadUInt16LittleEndian(fixedHeader.AsSpan(32, 2));
+                    uint externalAttributes = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(38, 4));
                     long localHeaderOffset = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(42, 4));
 
-                    long nextCursor = cdCursor + CentralDirectoryFixedSize + nameLength + extraLength + commentLength;
+                    long nextCursor = checked(cdCursor + CentralDirectoryFixedSize + nameLength + extraLength + commentLength);
                     if (nextCursor > cdEnd)
                     {
                         throw new InvalidDataException($"ZIP central directory entry {i} extends past directory bounds.");
@@ -400,6 +407,11 @@ namespace AssetStudio
                             ref localHeaderOffset);
                     }
 
+                    if (compressedSize < 0 || uncompressedSize < 0 || localHeaderOffset < 0)
+                    {
+                        throw new InvalidDataException($"ZIP central directory entry {i} has negative size or offset.");
+                    }
+
                     string rawName = nameLength > 0
                         ? Encoding.UTF8.GetString(varScratch, 0, nameLength)
                         : string.Empty;
@@ -408,6 +420,19 @@ namespace AssetStudio
 
                     if (IsDirectoryEntryName(rawName))
                     {
+                        continue;
+                    }
+
+                    bool isUnixSymlink = (((externalAttributes >> 16) & 0xF000u) == 0xA000u);
+                    if (isUnixSymlink)
+                    {
+                        string symlinkReason = $"Symbolic link archive entry '{rawName}' is not permitted.";
+                        if (throwOnUnsafeEntry)
+                        {
+                            throw new InvalidDataException($"Blocked unsafe archive entry '{rawName}': {symlinkReason}");
+                        }
+
+                        rejected.Add((rawName, symlinkReason));
                         continue;
                     }
 
@@ -622,7 +647,9 @@ namespace AssetStudio
             ArchiveContainerEntry entry,
             long inMemoryThresholdBytes = DefaultInMemoryThresholdBytes,
             Action<long>? onBytesExtracted = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            long maxUncompressedBytes = long.MaxValue,
+            double maxCompressionRatio = 0.0)
         {
             ThrowIfDisposed();
             ArgumentNullException.ThrowIfNull(entry);
@@ -633,6 +660,17 @@ namespace AssetStudio
                 throw new NotSupportedException($"Encrypted ZIP entry '{entry.NormalizedPath}' is not supported.");
             }
 
+            if (entry.UncompressedSize < 0 || entry.CompressedSize < 0)
+            {
+                throw new InvalidDataException($"Archive entry '{entry.NormalizedPath}' has negative size metadata.");
+            }
+
+            if (maxUncompressedBytes > 0 && entry.UncompressedSize > maxUncompressedBytes)
+            {
+                throw new InvalidDataException(
+                    $"Archive entry '{entry.NormalizedPath}' declared uncompressed size ({entry.UncompressedSize} bytes) exceeds limit ({maxUncompressedBytes} bytes).");
+            }
+
             if (!TryResolveEntryDataRange(entry, out long dataOffset, out long compressedSize))
             {
                 throw new InvalidDataException($"Corrupt local file header or out-of-bounds data for archive entry '{entry.NormalizedPath}'.");
@@ -640,12 +678,27 @@ namespace AssetStudio
 
             if (entry.IsStored)
             {
+                if (maxUncompressedBytes > 0 && entry.UncompressedSize > maxUncompressedBytes)
+                {
+                    throw new InvalidDataException(
+                        $"Stored archive entry '{entry.NormalizedPath}' exceeds size limit ({maxUncompressedBytes} bytes).");
+                }
                 return CreateZeroCopySlice(dataOffset, entry.UncompressedSize);
             }
 
             if (!entry.IsDeflate)
             {
                 throw new NotSupportedException($"Unsupported ZIP compression method {entry.RawCompressionMethod} for entry '{entry.NormalizedPath}'.");
+            }
+
+            if (maxCompressionRatio >= 1.0 && entry.UncompressedSize > 0)
+            {
+                SafePathGuard.ValidateDecompressionBudget(
+                    compressedSize,
+                    entry.UncompressedSize,
+                    maxUncompressedBytes,
+                    maxCompressionRatio,
+                    declaredUncompressedBytes: entry.UncompressedSize);
             }
 
             Stream compressedSlice = CreateZeroCopySlice(dataOffset, compressedSize);
@@ -668,6 +721,14 @@ namespace AssetStudio
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         totalWritten = checked(totalWritten + read);
+
+                        SafePathGuard.ValidateDecompressionBudget(
+                            compressedSize,
+                            totalWritten,
+                            maxUncompressedBytes,
+                            maxCompressionRatio,
+                            declaredUncompressedBytes: entry.UncompressedSize);
+
                         onBytesExtracted?.Invoke(read);
 
                         if (output is MemoryStream && totalWritten > threshold)

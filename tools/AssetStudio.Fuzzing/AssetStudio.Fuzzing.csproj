@@ -38,6 +38,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../../AssetStudio.Avalonia/Services/Dxil/*.cs" Link="Dxil/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Remove="Corpus/**" />
     <None Remove="artifacts/**" />
     <Compile Remove="artifacts/**" />

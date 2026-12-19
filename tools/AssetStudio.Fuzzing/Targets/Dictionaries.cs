@@ -33,6 +33,37 @@ namespace AssetStudio.Fuzzing.Targets
             "ASF1", "FSB5", "SMOL", "RIFF", "WAVE", "fmt ", "data", "OggS", "vorbis", "\u00af\u001b\u00b1\u00fa", "\u0003\u0002\u0023\u0007",
             "DXBC", "SHDR", "SHEX", "ftyp", "moov", "\u001aE\u00df\u00a3", "@UTF", "AFS2", "BKHD", "DIDX");
 
+        public static readonly IReadOnlyList<byte[]> ComputeShader = Tokens(
+            "CSMain", "main", "DXBC", "DXIL", "SHDR", "SHEX", "GWCS", "SMOL", "\u0003\u0002\u0023\u0007",
+            "@compute", "@workgroup_size", "group(", "binding(", "RWStructuredBuffer", "StructuredBuffer",
+            "RWTexture2D", "cbuffer", "#version 450", "layout(local_size_x", "kernel void", "device ",
+            "6000.5.0f1", "6000.7.0a1", "7000.0.0a1", "2022.3.20f1", "m_Variants", "m_Kernels", "m_Resources",
+            "m_ConstantBuffers", "m_AssetGuid", "m_Platform", "m_Code");
+
+        public static readonly IReadOnlyList<byte[]> DxilSm6 = Tokens(
+            "DXBC", "DXIL", "ISGN", "OSGN", "PSV0", "RDEF", "STAT", "SFI0", "BC\u00c0\u00de",
+            "dx.op.", "dx.entryPoints", "dx.resources", "dx.shaderModel", "dx.version",
+            "dx.op.createHandle", "dx.op.createHandleFromHeap", "dx.op.createHandleFromBinding",
+            "dx.op.annotateHandle", "dx.op.bufferLoad", "dx.op.bufferStore", "dx.op.rawBufferLoad",
+            "dx.op.rawBufferStore", "dx.op.atomicBinOp", "dx.op.atomicCompareExchange",
+            "dx.op.textureLoad", "dx.op.textureStore", "dx.op.sample", "dx.op.loadInput",
+            "dx.op.storeOutput", "dx.op.threadId", "dx.op.groupId", "dx.op.barrier",
+            "dx.op.waveReadLaneAt", "dx.op.waveActiveBallot", "cbufferLoadLegacy", "CSMain", "VSMain", "PSMain");
+
+        public static readonly IReadOnlyList<byte[]> ExternalMiddleware = Tokens(
+            "HCA\0", "fmt\0", "comp", "dec\0", "vbr\0", "ath\0", "loop", "ciph", "rva\0", "comm", "pad\0",
+            "CPK ", "@UTF", "TOC ", "ITOC", "GTOC", "ETOC", "HTOC", "CRILAYLA", "AFS2",
+            "FSB5", "RIFF", "WAVE", "fmt ", "data", "seek", "JUNK", "XMA2", "OpusHead", "OggS",
+            "BKHD", "DIDX", "DATA", "HIRC", "STID",
+            "CRID", "@SFV", "@SFA", "@SBT", "@CUE", "@ALP", "H264", "VP90", "MPEG", "HCA ");
+
+        public static readonly IReadOnlyList<byte[]> ArchiveSecurity = Tokens(
+            "../", "..\\", "/../", "\\..\\", "C:\\", "C:", "\\\\server\\share\\", "\\\\?\\", "\\\\.\\",
+            "//server/share/", "\0", "\r\n", "CON", "PRN", "AUX", "NUL", "COM1", "LPT1", "LPT\u00b9",
+            "PK\u0003\u0004", "PK\u0001\u0002", "PK\u0005\u0006", "manifest.json", "payload/",
+            "\"schemaVersion\":1", "\"entries\":[", "\"targetPath\":", "\"packagePath\":", "\"sha256\":",
+            "\"byteLength\":", "assets/", "res/", "lib/", "AndroidManifest.xml", "classes.dex");
+
         private static IReadOnlyList<byte[]> Tokens(params string[] tokens) =>
             tokens.Select(t => t.Select(c => (byte)c).ToArray()).ToArray();
 
@@ -42,6 +73,10 @@ namespace AssetStudio.Fuzzing.Targets
             "serialized-file" => SerializedFile,
             "typetrees" => TypeTrees,
             "assets" => Assets,
+            "compute-shader" => ComputeShader,
+            "dxil-sm6" => DxilSm6,
+            "external-middleware" => ExternalMiddleware,
+            "archive-security" => ArchiveSecurity,
             _ => Containers
         };
 

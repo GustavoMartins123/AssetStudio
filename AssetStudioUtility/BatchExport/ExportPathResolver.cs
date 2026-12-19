@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
+using AssetStudio.Security;
 
 namespace AssetStudio.BatchExport
 {
@@ -65,13 +66,14 @@ namespace AssetStudio.BatchExport
             }
 
             string candidateRelative = BuildCandidateRelativePosixPath(handle, baseName, safeExtension);
-            candidateRelative = SafePathValidator.NormalizeRelativePath(candidateRelative);
+            candidateRelative = SafePathGuard.NormalizeRelativeEntryPath(candidateRelative, allowMixedSeparators: false);
 
-            // Validate symlink/root containment through SafePathValidator.
-            string candidateFull = SafePathValidator.ResolveSafeOutputPath(
+            // Validate symlink/reparse-point and root containment through SafePathGuard.
+            string candidateFull = SafePathGuard.ResolveSafePath(
                 _outputRoot,
                 candidateRelative,
-                validateNoSymlinkEscape: true,
+                allowMixedSeparators: false,
+                validateNoReparsePointEscape: true,
                 caseSensitive: _caseSensitive);
 
             if (_reservedRelativePaths.Add(candidateRelative))

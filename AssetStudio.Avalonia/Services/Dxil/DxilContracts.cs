@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using AssetStudio;
 using AssetStudio.Avalonia.Services.Dxbc;
 
@@ -419,14 +420,27 @@ internal sealed record DxilReflectionInfo(
     internal uint MaxOutputPrimitives { get; init; }
     internal DxilStageSupportDiagnostic? StageDiagnostic { get; init; }
     internal IReadOnlyList<DxilDynamicHeapAccess> DynamicHeapAccesses { get; init; } = Array.Empty<DxilDynamicHeapAccess>();
+    private static int SafeToInt32(uint value, string fieldName)
+    {
+        if (value > int.MaxValue)
+        {
+            throw new InvalidDataException($"DXIL reflection {fieldName} value {value} exceeds signed 32-bit range.");
+        }
+        return (int)value;
+    }
+
     internal ShaderPreviewBuffer[] ToPreviewBuffers()
     {
         var result = new ShaderPreviewBuffer[ConstantBuffers.Count];
         for (int i = 0; i < ConstantBuffers.Count; i++)
         {
             var cb = ConstantBuffers[i];
-            int size = cb.SizeBytes > 0 ? checked((int)cb.SizeBytes) : 16;
-            size = (size + 15) & ~15;
+            ulong rounded = cb.SizeBytes > 0 ? (((ulong)cb.SizeBytes + 15UL) & ~15UL) : 16UL;
+            if (rounded > int.MaxValue)
+            {
+                throw new InvalidDataException($"DXIL constant buffer '{cb.Name}' size {cb.SizeBytes} exceeds signed 32-bit range.");
+            }
+            int size = (int)rounded;
             var parameters = new ShaderPreviewParameter[cb.Fields.Count];
             for (int f = 0; f < cb.Fields.Count; f++)
             {
@@ -441,9 +455,9 @@ internal sealed record DxilReflectionInfo(
                     field.ParameterType);
             }
             string name = string.IsNullOrEmpty(cb.Name) ? $"cb{cb.LowerBound}" : cb.Name;
-            result[i] = new ShaderPreviewBuffer(name, checked((int)cb.LowerBound), size, parameters)
+            result[i] = new ShaderPreviewBuffer(name, SafeToInt32(cb.LowerBound, "CBuffer.LowerBound"), size, parameters)
             {
-                DescriptorSet = checked((int)cb.Space)
+                DescriptorSet = SafeToInt32(cb.Space, "CBuffer.Space")
             };
         }
         return result;
@@ -460,10 +474,10 @@ internal sealed record DxilReflectionInfo(
             }
             int samplerSlot = FindMatchingSamplerSlot(srv.Name, srv.LowerBound);
             string name = string.IsNullOrEmpty(srv.Name) ? $"t{srv.LowerBound}" : srv.Name;
-            list.Add(new ShaderPreviewTextureBinding(name, checked((int)srv.LowerBound), samplerSlot, dim)
+            list.Add(new ShaderPreviewTextureBinding(name, SafeToInt32(srv.LowerBound, "SRV.LowerBound"), samplerSlot, dim)
             {
                 IsMultiSampled = isMs,
-                DescriptorSet = checked((int)srv.Space)
+                DescriptorSet = SafeToInt32(srv.Space, "SRV.Space")
             });
         }
         return list.ToArray();
@@ -477,9 +491,9 @@ internal sealed record DxilReflectionInfo(
             if (srv.Kind is DxilResourceKind.StructuredBuffer or DxilResourceKind.RawBuffer or DxilResourceKind.TypedBuffer)
             {
                 string name = string.IsNullOrEmpty(srv.Name) ? $"t{srv.LowerBound}" : srv.Name;
-                list.Add(new ShaderPreviewStructuredBufferBinding(name, checked((int)srv.LowerBound))
+                list.Add(new ShaderPreviewStructuredBufferBinding(name, SafeToInt32(srv.LowerBound, "SRV.LowerBound"))
                 {
-                    DescriptorSet = checked((int)srv.Space)
+                    DescriptorSet = SafeToInt32(srv.Space, "SRV.Space")
                 });
             }
         }
@@ -492,9 +506,10 @@ internal sealed record DxilReflectionInfo(
         foreach (var uav in UnorderedAccessViews)
         {
             string name = string.IsNullOrEmpty(uav.Name) ? $"u{uav.LowerBound}" : uav.Name;
-            list.Add(new ShaderPreviewUavBinding(name, checked((int)uav.LowerBound), checked((int)uav.LowerBound))
+            int slot = SafeToInt32(uav.LowerBound, "UAV.LowerBound");
+            list.Add(new ShaderPreviewUavBinding(name, slot, slot)
             {
-                DescriptorSet = checked((int)uav.Space)
+                DescriptorSet = SafeToInt32(uav.Space, "UAV.Space")
             });
         }
         return list.ToArray();
@@ -505,7 +520,7 @@ internal sealed record DxilReflectionInfo(
         var list = new List<ShaderPreviewSamplerBinding>(Samplers.Count);
         foreach (var s in Samplers)
         {
-            list.Add(new ShaderPreviewSamplerBinding(checked((int)s.LowerBound), Filter: 1, Wrap: 1)
+            list.Add(new ShaderPreviewSamplerBinding(SafeToInt32(s.LowerBound, "Sampler.LowerBound"), Filter: 1, Wrap: 1)
             {
                 WrapU = 1,
                 WrapV = 1,
@@ -534,7 +549,7 @@ internal sealed record DxilReflectionInfo(
             {
                 if (s.Name.Equals(expectedSamplerName, StringComparison.OrdinalIgnoreCase))
                 {
-                    return checked((int)s.LowerBound);
+                    return SafeToInt32(s.LowerBound, "Sampler.LowerBound");
                 }
             }
         }
@@ -542,10 +557,10 @@ internal sealed record DxilReflectionInfo(
         {
             if (s.LowerBound == texSlot)
             {
-                return checked((int)s.LowerBound);
+                return SafeToInt32(s.LowerBound, "Sampler.LowerBound");
             }
         }
-        return Samplers.Count > 0 ? checked((int)Samplers[0].LowerBound) : -1;
+        return Samplers.Count > 0 ? SafeToInt32(Samplers[0].LowerBound, "Sampler.LowerBound") : -1;
     }
 
     internal static bool TryMapTextureDimension(DxilResourceKind kind, out ShaderPreviewTextureDimension dim, out bool isMultiSampled)

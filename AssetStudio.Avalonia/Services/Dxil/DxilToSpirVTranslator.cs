@@ -1005,7 +1005,12 @@ internal sealed class DxilToSpirVTranslator
                     continue;
                 }
                 ValidateResourceRange(cb);
-                int vec4Count = Math.Max(1, checked((int)((cb.SizeBytes + 15u) / 16u)));
+                ulong vec4CountU = ((ulong)cb.SizeBytes + 15UL) / 16UL;
+                if (vec4CountU > 16_777_216UL)
+                {
+                    throw new InvalidDataException($"DXIL constant buffer '{cb.Name}' vec4 count {vec4CountU} exceeds safety bound.");
+                }
+                int vec4Count = Math.Max(1, (int)vec4CountU);
                 for (uint i = 0; i < cb.RangeSize; i++)
                 {
                     uint slot = cb.LowerBound + i;
@@ -1019,7 +1024,7 @@ internal sealed class DxilToSpirVTranslator
                     Emit(_types, 59, ptrStruct, varId, ScUniform);
                     EmitName(varId, $"cb{slot}_0");
                     Decorate(varId, DecDescriptorSet, 0u);
-                    Decorate(varId, DecBinding, (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 0, checked((int)slot)));
+                    Decorate(varId, DecBinding, (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 0, SafeSlotInt(slot, "CBuffer")));
                     var res = new CbResource(cb, varId, vec4Count);
                     if (i == 0) _cbByRangeId[cb.RangeId] = res;
                     _cbBySlot[(cb.Space, slot)] = res;
@@ -1047,7 +1052,7 @@ internal sealed class DxilToSpirVTranslator
                 for (uint i = 0; i < srv.RangeSize; i++)
                 {
                     uint slot = srv.LowerBound + i;
-                    uint binding = (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 1, checked((int)slot));
+                    uint binding = (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 1, SafeSlotInt(slot, "SRV"));
                     SrvResource res;
                     if (isBuf)
                     {
@@ -1101,7 +1106,7 @@ internal sealed class DxilToSpirVTranslator
                 for (uint i = 0; i < samp.RangeSize; i++)
                 {
                     uint slot = samp.LowerBound + i;
-                    uint binding = (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 2, checked((int)slot));
+                    uint binding = (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 2, SafeSlotInt(slot, "Sampler"));
                     uint varId = AllocId();
                     Emit(_types, 59, _tPtrUnifSampler, varId, ScUniformConstant);
                     EmitName(varId, $"s{slot}");
@@ -1138,7 +1143,7 @@ internal sealed class DxilToSpirVTranslator
                 for (uint i = 0; i < uav.RangeSize; i++)
                 {
                     uint slot = uav.LowerBound + i;
-                    uint binding = (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 3, checked((int)slot));
+                    uint binding = (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, 3, SafeSlotInt(slot, "UAV"));
                     UavResource res;
                     if (isBuf)
                     {
@@ -1248,7 +1253,11 @@ internal sealed class DxilToSpirVTranslator
                 LlvmTypeKind.Float or LlvmTypeKind.Half => _tFloat,
                 LlvmTypeKind.Integer => ty.BitWidth == 1 ? _tBool : (ty.BitWidth <= 32 ? _tUint : throw new NotSupportedException($"Unsupported {ty.BitWidth}-bit integer in DXIL memory type.")),
                 LlvmTypeKind.Vector => MapVectorSpvType(ConvertLlvmTypeToSpvMemoryType(ty.ElementTypeId), (int)ty.ElementCount),
-                LlvmTypeKind.Array => GetArrayType(ConvertLlvmTypeToSpvMemoryType(ty.ElementTypeId), checked((uint)ty.ElementCount)),
+                LlvmTypeKind.Array => GetArrayType(
+                    ConvertLlvmTypeToSpvMemoryType(ty.ElementTypeId),
+                    ty.ElementCount is > 0 and <= uint.MaxValue
+                        ? (uint)ty.ElementCount
+                        : throw new InvalidDataException($"Invalid DXIL array element count {ty.ElementCount}.")),
                 LlvmTypeKind.Struct => BuildSpvStructType(ty),
                 _ => throw new NotSupportedException($"Unsupported LLVM memory type kind '{ty.Kind}' in DXIL.")
             };
@@ -2479,7 +2488,11 @@ internal sealed class DxilToSpirVTranslator
                 }
                 case LlvmTypeKind.Vector:
                 {
-                    var fields = new SpvPromotedSlot[checked((int)ty.ElementCount)];
+                    if (ty.ElementCount > 4096UL)
+                    {
+                        throw new InvalidDataException($"DXIL promoted vector element count {ty.ElementCount} exceeds safety limit.");
+                    }
+                    var fields = new SpvPromotedSlot[(int)ty.ElementCount];
                     for (int i = 0; i < fields.Length; i++)
                     {
                         fields[i] = AllocatePromotedSlotForLlvmType(ty.ElementTypeId)
@@ -2917,7 +2930,11 @@ internal sealed class DxilToSpirVTranslator
                 LlvmTypeKind.Integer when ty.BitWidth == 1 => new SpvVal(_cBoolFalse, SpvScalarKind.Bool, 1),
                 LlvmTypeKind.Integer when ty.BitWidth <= 32 => new SpvVal(_cUint0, SpvScalarKind.Uint, ty.BitWidth),
                 LlvmTypeKind.Struct => BuildZeroAggregate(ty.MemberTypeIds),
-                LlvmTypeKind.Vector or LlvmTypeKind.Array => BuildZeroRepeated(ty.ElementTypeId, checked((int)ty.ElementCount)),
+                LlvmTypeKind.Vector or LlvmTypeKind.Array => BuildZeroRepeated(
+                    ty.ElementTypeId,
+                    ty.ElementCount <= 4096UL
+                        ? (int)ty.ElementCount
+                        : throw new InvalidDataException($"DXIL zero aggregate element count {ty.ElementCount} exceeds safety limit.")),
                 _ => new SpvVal(_cUint0, SpvScalarKind.Uint, 32)
             };
         }
@@ -4856,7 +4873,16 @@ internal sealed class DxilToSpirVTranslator
                 DxilResourceClass.Uav => 3,
                 _ => 1
             };
-            return (0u, (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, bank, checked((int)h.BaseLowerBound)));
+            return (0u, (uint)VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(_refl.Stage, bank, SafeSlotInt(h.BaseLowerBound, "DynamicHandle")));
+        }
+
+        private static int SafeSlotInt(uint slot, string kind)
+        {
+            if (slot > int.MaxValue)
+            {
+                throw new InvalidDataException($"DXIL {kind} register slot {slot} exceeds signed 32-bit range.");
+            }
+            return (int)slot;
         }
 
         private uint GetOrCreateDynamicImageArray(ResolvedHandle h, DxilResourceKind kind, uint sampledCompType, uint imgTypeId, bool isStorage)

@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using AssetStudio.Security;
 
 namespace AssetStudio
 {
@@ -30,9 +31,39 @@ namespace AssetStudio
                 return false;
             }
 
-            if (Path.IsPathRooted(rawPath))
+            for (int i = 0; i < rawPath.Length; i++)
             {
-                blockReason = $"Blocked rooted path in bundle entry: '{rawPath}'";
+                char ch = rawPath[i];
+                if (ch < 0x20 || ch == 0x7F)
+                {
+                    blockReason = "Blocked control character or NUL byte in bundle entry path.";
+                    return false;
+                }
+            }
+
+            if (rawPath.StartsWith(@"\\?\", StringComparison.Ordinal)
+                || rawPath.StartsWith(@"\\.\", StringComparison.Ordinal)
+                || rawPath.StartsWith("//?/", StringComparison.Ordinal)
+                || rawPath.StartsWith("//./", StringComparison.Ordinal)
+                || rawPath.StartsWith(@"\\", StringComparison.Ordinal)
+                || rawPath.StartsWith("//", StringComparison.Ordinal))
+            {
+                blockReason = $"Blocked UNC or device path in bundle entry: '{rawPath}'";
+                return false;
+            }
+
+            if (rawPath.StartsWith('/')
+                || rawPath.StartsWith('\\')
+                || Path.IsPathRooted(rawPath)
+                || (rawPath.Length >= 2 && rawPath[1] == ':' && char.IsAsciiLetter(rawPath[0])))
+            {
+                blockReason = $"Blocked rooted or drive-qualified path in bundle entry: '{rawPath}'";
+                return false;
+            }
+
+            if (rawPath.Contains('/') && rawPath.Contains('\\'))
+            {
+                blockReason = $"Blocked mixed path separators in bundle entry: '{rawPath}'";
                 return false;
             }
 
@@ -53,17 +84,17 @@ namespace AssetStudio
                 return false;
             }
 
-            var rootFullPath = Path.GetFullPath(rootDirectory)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                + Path.DirectorySeparatorChar;
-            var comparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-
-            var candidatePath = Path.GetFullPath(Path.Combine(rootFullPath, Path.Combine(safeSegments)));
-            if (!candidatePath.StartsWith(rootFullPath, comparison))
+            string normalizedSafeRelative = string.Join('/', safeSegments);
+            if (!SafePathGuard.TryResolveSafePath(
+                    rootDirectory,
+                    normalizedSafeRelative,
+                    out string candidatePath,
+                    out _,
+                    out string? guardError,
+                    allowMixedSeparators: false,
+                    validateNoReparsePointEscape: true))
             {
-                blockReason = $"Blocked path traversal attempt in bundle entry: '{rawPath}'";
+                blockReason = guardError ?? $"Blocked unsafe bundle entry path: '{rawPath}'";
                 return false;
             }
 
@@ -128,8 +159,10 @@ namespace AssetStudio
                     var fileDirectory = Path.GetDirectoryName(filePath);
                     if (!string.IsNullOrEmpty(fileDirectory))
                     {
-                        Directory.CreateDirectory(fileDirectory);
+                        SafePathGuard.EnsureSafeDirectory(extractPath, fileDirectory, allowEqualToRoot: true);
                     }
+
+                    SafePathGuard.ValidateWritableOutputPath(filePath, extractPath);
 
                     if (requireAllEntries && File.Exists(filePath))
                         throw new IOException($"Duplicate bundle entry destination: {filePath}");

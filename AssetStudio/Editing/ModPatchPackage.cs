@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AssetStudio.Security;
 
 namespace AssetStudio.Editing;
 
@@ -620,17 +621,26 @@ public static class ModPatchPackage
 
     internal static bool TryNormalizeRelativePath(string? rawPath, out string normalized, out string? error)
     {
-        return SafePathValidator.TryNormalizeRelativePath(rawPath, out normalized, out error);
+        return SafePathGuard.TryNormalizeRelativeEntryPath(
+            rawPath,
+            out normalized,
+            out _,
+            out error,
+            allowMixedSeparators: false);
     }
 
     internal static string NormalizeAndValidateRelativePath(string? rawPath)
     {
-        return SafePathValidator.NormalizeRelativePath(rawPath);
+        return SafePathGuard.NormalizeRelativeEntryPath(rawPath, allowMixedSeparators: false);
     }
 
     internal static string ResolvePathUnderRoot(string rootDirectory, string relativePath)
     {
-        return SafePathValidator.ResolveSafeOutputPath(rootDirectory, relativePath, validateNoSymlinkEscape: true);
+        return SafePathGuard.ResolveSafePath(
+            rootDirectory,
+            relativePath,
+            allowMixedSeparators: false,
+            validateNoReparsePointEscape: true);
     }
 
     internal static bool IsValidLowercaseSha256(string? value)
@@ -699,6 +709,7 @@ public static class ModPatchPackage
 
     internal static void WriteNewFileAtomic(string outputPath, byte[] bytes)
     {
+        SafePathGuard.ValidateWritableOutputPath(outputPath);
         string parent = Path.GetDirectoryName(outputPath)
             ?? throw new ArgumentException($"Invalid output path: '{outputPath}'.", nameof(outputPath));
         Directory.CreateDirectory(parent);
@@ -725,6 +736,7 @@ public static class ModPatchPackage
 
     internal static void CopyFileToNewPathFlushed(string sourcePath, string destinationPath)
     {
+        SafePathGuard.ValidateWritableOutputPath(destinationPath);
         string parent = Path.GetDirectoryName(destinationPath)
             ?? throw new ArgumentException($"Invalid destination path: '{destinationPath}'.", nameof(destinationPath));
         Directory.CreateDirectory(parent);
@@ -1476,6 +1488,8 @@ public static class ModPatchPackage
 
         public void ExtractEntryToNewFile(string normalizedRelativePath, string destinationPath, long maxBytes)
         {
+            SafePathGuard.ValidateWritableOutputPath(destinationPath);
+
             if (_rawZipStream != null && _rawPayloadHeaders != null)
             {
                 if (!_rawPayloadHeaders.TryGetValue(normalizedRelativePath, out var rawHeader))
@@ -1504,23 +1518,14 @@ public static class ModPatchPackage
                 int read;
                 while ((read = src.Read(buffer, 0, buffer.Length)) > 0)
                 {
-                    total += read;
-                    if (total > maxBytes || total > rawHeader.UncompressedSize)
-                    {
-                        throw new InvalidDataException(
-                            $"Payload extraction for '{normalizedRelativePath}' exceeded allowed size ({Math.Min(maxBytes, rawHeader.UncompressedSize)} bytes).");
-                    }
-                    if (total >= _limits.MinBytesForCompressionRatioCheck)
-                    {
-                        double ratio = rawHeader.CompressedSize <= 0
-                            ? double.PositiveInfinity
-                            : (double)total / rawHeader.CompressedSize;
-                        if (ratio > _limits.MaxCompressionRatio)
-                        {
-                            throw new InvalidDataException(
-                                $"Payload extraction for '{normalizedRelativePath}' exceeded maximum compression ratio {_limits.MaxCompressionRatio:F1}x.");
-                        }
-                    }
+                    total = checked(total + read);
+                    SafePathGuard.ValidateDecompressionBudget(
+                        rawHeader.CompressedSize,
+                        total,
+                        maxBytes,
+                        _limits.MaxCompressionRatio,
+                        declaredUncompressedBytes: rawHeader.UncompressedSize,
+                        minBytesForRatioCheck: _limits.MinBytesForCompressionRatioCheck);
 
                     runningCrc = UpdateCrc32(runningCrc, buffer.AsSpan(0, read));
                     dst.Write(buffer, 0, read);

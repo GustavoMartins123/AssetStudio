@@ -169,12 +169,17 @@ internal static class DxilContainerParser
             throw new NotSupportedException($"Unsupported DXIL shader model {header.ShaderModelMajor}.{header.ShaderModelMinor} (supported: 6.0-6.8).");
         }
 
-        int bitcodeStart = checked(8 + (int)header.BitcodeOffset);
-        int bitcodeSize = checked((int)header.BitcodeSize);
-        if (bitcodeStart < MinDxilProgramHeaderBytes || bitcodeSize < 4 || bitcodeStart + bitcodeSize > dxilChunk.Length)
+        ulong bitcodeStartU = 8UL + header.BitcodeOffset;
+        ulong bitcodeSizeU = header.BitcodeSize;
+        if (bitcodeStartU < (ulong)MinDxilProgramHeaderBytes
+            || bitcodeSizeU < 4UL
+            || bitcodeStartU > (ulong)dxilChunk.Length
+            || bitcodeSizeU > (ulong)dxilChunk.Length - bitcodeStartU)
         {
-            throw new InvalidDataException($"DXIL bitcode slice [{bitcodeStart}..{bitcodeStart + bitcodeSize}) exceeds DXIL chunk length {dxilChunk.Length}.");
+            throw new InvalidDataException($"DXIL bitcode slice [{bitcodeStartU}..{bitcodeStartU + bitcodeSizeU}) exceeds DXIL chunk length {dxilChunk.Length}.");
         }
+        int bitcodeStart = (int)bitcodeStartU;
+        int bitcodeSize = (int)bitcodeSizeU;
 
         var bitcodeSpan = dxilChunk.Slice(bitcodeStart, bitcodeSize);
         uint bcMagic = ReadUInt(bitcodeSpan, 0);
@@ -488,7 +493,8 @@ internal static class DxilContainerParser
                 string name = TryReadNullTerminatedAscii(payload, (int)ReadUInt(payload, entry)) ?? $"cb{i}";
                 uint varCount = ReadUInt(payload, entry + 4);
                 uint varOffset = ReadUInt(payload, entry + 8);
-                int cbSize = checked((int)ReadUInt(payload, entry + 12));
+                uint rawCbSize = ReadUInt(payload, entry + 12);
+                int cbSize = rawCbSize <= int.MaxValue ? (int)rawCbSize : throw new InvalidDataException($"Invalid DXIL RDEF constant buffer size {rawCbSize}.");
                 var fields = new List<DxilCBufferField>();
                 int varEntrySize = isRd11 ? 40 : 24;
                 if (varCount <= 4096 && varOffset + (ulong)varCount * (uint)varEntrySize <= (ulong)payload.Length)
@@ -497,8 +503,14 @@ internal static class DxilContainerParser
                     {
                         int vPos = (int)(varOffset + v * (uint)varEntrySize);
                         string varName = TryReadNullTerminatedAscii(payload, (int)ReadUInt(payload, vPos)) ?? $"var_{v}";
-                        int startOffset = checked((int)ReadUInt(payload, vPos + 4));
-                        int varSize = checked((int)ReadUInt(payload, vPos + 8));
+                        uint rawStartOffset = ReadUInt(payload, vPos + 4);
+                        uint rawVarSize = ReadUInt(payload, vPos + 8);
+                        if (rawStartOffset > int.MaxValue || rawVarSize > int.MaxValue)
+                        {
+                            throw new InvalidDataException($"Invalid DXIL RDEF variable range (offset={rawStartOffset}, size={rawVarSize}).");
+                        }
+                        int startOffset = (int)rawStartOffset;
+                        int varSize = (int)rawVarSize;
                         uint typeOffset = ReadUInt(payload, vPos + 16);
                         int rows = 1, cols = 4, arraySize = 1, paramType = 0;
                         bool isMatrix = false;

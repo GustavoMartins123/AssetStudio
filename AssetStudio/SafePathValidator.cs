@@ -429,10 +429,11 @@ public static class SafePathValidator
             return false;
         }
 
-        Func<string, SymlinkProbeResult> probe = linkProbe ?? ProbeFileSystemEntry;
+        Func<string, SymlinkProbeResult> rootProbe = linkProbe ?? (path => ProbeFileSystemEntry(path, failClosedOnOpaqueReparsePoint: false));
+        Func<string, SymlinkProbeResult> probe = linkProbe ?? (path => ProbeFileSystemEntry(path, failClosedOnOpaqueReparsePoint: true));
         StringComparison comparison = GetComparison(caseSensitive);
 
-        if (!TryResolveCanonicalRoot(fullRoot, probe, out string canonicalRoot, out error))
+        if (!TryResolveCanonicalRoot(fullRoot, rootProbe, out string canonicalRoot, out error))
         {
             return false;
         }
@@ -613,7 +614,7 @@ public static class SafePathValidator
             throw new InvalidDataException($"Output file path '{filePath}' targets reserved Windows device name '{fileName}'.");
         }
 
-        SymlinkProbeResult probe = ProbeFileSystemEntry(fullPath);
+        SymlinkProbeResult probe = ProbeFileSystemEntry(fullPath, failClosedOnOpaqueReparsePoint: true);
         if (probe.ResolutionFailed || probe.IsLink)
         {
             throw new InvalidDataException($"Refusing to write through symbolic link destination '{fullPath}'.");
@@ -860,7 +861,7 @@ public static class SafePathValidator
         return true;
     }
 
-    private static SymlinkProbeResult ProbeFileSystemEntry(string fullPath)
+    private static SymlinkProbeResult ProbeFileSystemEntry(string fullPath, bool failClosedOnOpaqueReparsePoint = false)
     {
         try
         {
@@ -879,6 +880,20 @@ public static class SafePathValidator
             }
 
             bool exists = fileInfo.Exists || dirInfo.Exists;
+            if (exists && failClosedOnOpaqueReparsePoint)
+            {
+                FileAttributes attributes = File.GetAttributes(fullPath);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    return new SymlinkProbeResult(
+                        Exists: true,
+                        IsLink: true,
+                        ResolvedTargetPath: null,
+                        ResolutionFailed: true,
+                        FailureReason: "Opaque reparse point without resolvable LinkTarget.");
+                }
+            }
+
             return new SymlinkProbeResult(Exists: exists, IsLink: false, ResolvedTargetPath: null);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

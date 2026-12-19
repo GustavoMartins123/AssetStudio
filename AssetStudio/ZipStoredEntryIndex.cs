@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using AssetStudio.Security;
 
 namespace AssetStudio
 {
@@ -68,10 +69,19 @@ namespace AssetStudio
                 return false;
             }
 
-            long offset = entry.LocalHeaderOffset + 30
-                + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(26, 2))
-                + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(28, 2));
-            if (offset < 0 || entry.Size > _source.Length - offset)
+            long offset;
+            try
+            {
+                offset = checked(entry.LocalHeaderOffset + 30
+                    + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(26, 2))
+                    + BinaryPrimitives.ReadUInt16LittleEndian(header.Slice(28, 2)));
+            }
+            catch (OverflowException)
+            {
+                return false;
+            }
+
+            if (offset < 0 || entry.Size < 0 || entry.Size > _source.Length - offset)
             {
                 return false;
             }
@@ -189,11 +199,16 @@ namespace AssetStudio
                 }
 
                 bool encrypted = (flags & 0x1) != 0;
-                if (method == 0 && !encrypted && compressedSize == uncompressedSize && localHeaderOffset >= 0)
+                uint externalAttrs = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(38, 4));
+                bool isUnixSymlink = (((externalAttrs >> 16) & 0xF000u) == 0xA000u);
+                if (method == 0 && !encrypted && !isUnixSymlink && compressedSize >= 0 && compressedSize == uncompressedSize && localHeaderOffset >= 0)
                 {
                     // Same decoding as System.IO.Compression.ZipArchive on .NET (UTF-8), so names match its entries.
                     var name = Encoding.UTF8.GetString(directory, pos + 46, nameLength);
-                    stored[name] = (localHeaderOffset, uncompressedSize);
+                    if (SafePathGuard.TryValidateRelativeEntryPath(name.AsSpan(), out _, allowMixedSeparators: false))
+                    {
+                        stored[name] = (localHeaderOffset, uncompressedSize);
+                    }
                 }
 
                 pos = next;

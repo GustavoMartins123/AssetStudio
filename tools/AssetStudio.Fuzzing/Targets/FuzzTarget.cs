@@ -200,7 +200,11 @@ namespace AssetStudio.Fuzzing.Targets
             new ContainersTarget(),
             new SerializedFileTarget(),
             new TypeTreesTarget(),
-            new AssetsTarget()
+            new AssetsTarget(),
+            new ComputeShaderTarget(),
+            new DxilSm6Target(),
+            new ExternalMiddlewareTarget(),
+            new ArchiveSecurityTarget()
         });
 
         public static IReadOnlyList<IFuzzTarget> All => all.Value;

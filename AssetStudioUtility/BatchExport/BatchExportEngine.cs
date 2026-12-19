@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using AssetStudio.Interchange;
+using AssetStudio.Security;
 using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.BatchExport
@@ -102,7 +103,10 @@ namespace AssetStudio.BatchExport
             string fullOutputRoot = Path.GetFullPath(request.OutputDirectory);
             string manifestPath = !string.IsNullOrWhiteSpace(request.ManifestPath)
                 ? Path.GetFullPath(request.ManifestPath)
-                : Path.Combine(fullOutputRoot, _preset.Execution.ManifestFileName);
+                : SafePathGuard.ResolveSafePath(fullOutputRoot, _preset.Execution.ManifestFileName);
+            SafePathGuard.ValidateWritableOutputPath(
+                manifestPath,
+                rootDirectory: string.IsNullOrWhiteSpace(request.ManifestPath) ? fullOutputRoot : null);
 
             string optionsFingerprint = _preset.ComputeOptionsFingerprint();
             bool dryRun = _preset.Execution.DryRun;
@@ -1191,8 +1195,10 @@ namespace AssetStudio.BatchExport
                     if (_preset.Format.ExportSpriteAtlasImages && atlas.m_PackedSprites != null && atlas.m_PackedSprites.Length > 0)
                     {
                         string parentDir = Path.GetDirectoryName(tempManifestPath)!;
-                        string spritesSubDir = Path.Combine(parentDir, resolver.SanitizeSegment(baseName + "_sprites", "atlas_sprites"));
-                        Directory.CreateDirectory(spritesSubDir);
+                        string spritesSubDir = SafePathGuard.ResolveSafePath(
+                            parentDir,
+                            resolver.SanitizeSegment(baseName + "_sprites", "atlas_sprites"));
+                        SafePathGuard.EnsureSafeDirectory(fullOutputRoot, spritesSubDir, allowEqualToRoot: false);
 
                         var batchOpts = new SpriteAtlasExportOptions
                         {
@@ -1261,14 +1267,16 @@ namespace AssetStudio.BatchExport
 
                     if (formats.Contains(SpriteMetadataFormat.Csv))
                     {
-                        string csvPath = Path.Combine(dir, stem + ".atlas.csv");
+                        string csvPath = SafePathGuard.ResolveSafePath(dir, stem + ".atlas.csv");
+                        SafePathGuard.ValidateWritableOutputPath(csvPath, fullOutputRoot);
                         SpriteAtlasStructuredExporter.ExportAtlasCsv(doc, csvPath);
                         companions.Add(BuildCompanionArtifact(fullOutputRoot, csvPath, "SpriteAtlasCsv", cancellationToken));
                     }
 
                     if (formats.Contains(SpriteMetadataFormat.TexturePackerJson))
                     {
-                        string tpPath = Path.Combine(dir, stem + ".tp.json");
+                        string tpPath = SafePathGuard.ResolveSafePath(dir, stem + ".tp.json");
+                        SafePathGuard.ValidateWritableOutputPath(tpPath, fullOutputRoot);
                         SpriteAtlasStructuredExporter.ExportTexturePackerJsonHash(doc, tpPath, indented: true);
                         companions.Add(BuildCompanionArtifact(fullOutputRoot, tpPath, "SpriteAtlasTexturePackerJson", cancellationToken));
                     }
@@ -1993,8 +2001,9 @@ namespace AssetStudio.BatchExport
                 foreach (var stagedSidecar in Directory.EnumerateFiles(stagingDir, "*", SearchOption.AllDirectories))
                 {
                     string relFromStage = Path.GetRelativePath(stagingDir, stagedSidecar);
-                    string destPath = Path.Combine(targetDir, relFromStage);
-                    EnsureParentDirectory(destPath);
+                    string destPath = SafePathGuard.ResolveSafePath(targetDir, relFromStage, allowMixedSeparators: false, validateNoReparsePointEscape: true);
+                    SafePathGuard.ValidateWritableOutputPath(destPath, fullOutputRoot);
+                    EnsureParentDirectory(destPath, fullOutputRoot);
                     File.Move(stagedSidecar, destPath, overwrite: true);
                     companions.Add(BuildCompanionArtifact(fullOutputRoot, destPath, "ModelCompanion", cancellationToken));
                 }
@@ -3039,12 +3048,20 @@ namespace AssetStudio.BatchExport
             };
         }
 
-        private static void EnsureParentDirectory(string filePath)
+        private static void EnsureParentDirectory(string filePath, string? rootDirectory = null)
         {
+            SafePathGuard.ValidateWritableOutputPath(filePath, rootDirectory);
             string? dir = Path.GetDirectoryName(filePath);
             if (!string.IsNullOrEmpty(dir))
             {
-                Directory.CreateDirectory(dir);
+                if (!string.IsNullOrEmpty(rootDirectory))
+                {
+                    SafePathGuard.EnsureSafeDirectory(rootDirectory, dir, allowEqualToRoot: true);
+                }
+                else
+                {
+                    Directory.CreateDirectory(dir);
+                }
             }
         }
 

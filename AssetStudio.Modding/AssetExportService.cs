@@ -1,4 +1,5 @@
 using AssetStudio;
+using AssetStudio.Security;
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
@@ -151,6 +152,7 @@ namespace AssetStudio.Modding
             {
                 try
                 {
+                    SafePathGuard.ValidateWritableOutputPath(_currentExportPath);
                     var dir = Path.GetDirectoryName(_currentExportPath);
                     if (!string.IsNullOrEmpty(dir))
                     {
@@ -693,8 +695,8 @@ namespace AssetStudio.Modding
             string Resolve(string stem)
             {
                 var relativePath = Path.GetRelativePath(root, Path.Combine(fullDirectory, stem + extension));
-                var path = SafePathValidator.ResolveSafeOutputPath(root, relativePath);
-                SafePathValidator.ValidateWritableOutputFilePath(path);
+                var path = SafePathGuard.ResolveSafePath(root, relativePath, allowMixedSeparators: false, validateNoReparsePointEscape: true);
+                SafePathGuard.ValidateWritableOutputPath(path, root);
                 return path;
             }
         }
@@ -708,7 +710,8 @@ namespace AssetStudio.Modding
 
             if (OutputRoot != null)
             {
-                SafePathValidator.ValidateTargetWithinRoot(OutputRoot, directory, allowEqualToRoot: true);
+                SafePathGuard.EnsureSafeDirectory(OutputRoot, directory, allowEqualToRoot: true);
+                return;
             }
             Directory.CreateDirectory(directory);
         }
@@ -2504,14 +2507,16 @@ namespace AssetStudio.Modding
                     reservedPaths ??= new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
                 }
 
+                string exportDir = Path.GetDirectoryName(exportFile)!;
                 foreach (var anim in effectiveConvert.AnimationList)
                 {
-                    var candidateAnimFile = Path.Combine(
-                        Path.GetDirectoryName(exportFile)!,
+                    var candidateAnimFile = SafePathGuard.ResolveSafePath(
+                        exportDir,
                         $"{Path.GetFileNameWithoutExtension(exportFile)}_{FixFileName(anim.Name)}{ext}");
                     var animFile = reservedPaths != null
                         ? ReserveUniqueFilePath(candidateAnimFile, reservedPaths)
                         : GetUniqueFilePath(candidateAnimFile);
+                    SafePathGuard.ValidateWritableOutputPath(animFile, exportDir);
                     var animConvert = new ImportedWrapper(effectiveConvert)
                     {
                         AnimationList = new List<ImportedKeyframedAnimation> { anim }
@@ -2526,9 +2531,10 @@ namespace AssetStudio.Modding
 
                     if (!dryRun && exportOptions.ExportUnityAnimClips)
                     {
-                        var animClipPath = Path.Combine(
-                            Path.GetDirectoryName(exportFile)!,
+                        var animClipPath = SafePathGuard.ResolveSafePath(
+                            exportDir,
                             $"{Path.GetFileNameWithoutExtension(exportFile)}_{FixFileName(anim.Name)}.anim");
+                        SafePathGuard.ValidateWritableOutputPath(animClipPath, exportDir);
                         AssetExportHelper.ExportUnityAnimationClip(anim, stageOutputPath?.Invoke(animClipPath) ?? animClipPath,
                             effectiveConvert.RootFrame?.Name);
                     }
@@ -2642,14 +2648,17 @@ namespace AssetStudio.Modding
                     var node = exportNodes[i];
                     var gameObject = node.GameObject!;
                     var targetFolder = createObjectFolders
-                        ? ReserveUniqueDirectoryPath(Path.Combine(exportRoot, FixFileName(gameObject.m_Name)), reservedPaths)
+                        ? ReserveUniqueDirectoryPath(
+                            SafePathGuard.ResolveSafePath(exportRoot, FixFileName(gameObject.m_Name)),
+                            reservedPaths)
                         : exportRoot;
-                    Directory.CreateDirectory(targetFolder);
+                    SafePathGuard.EnsureSafeDirectory(exportRoot, targetFolder, allowEqualToRoot: true);
 
                     var modelExt = GetModelFileExtension(exportOptions);
                     var exportFile = ReserveUniqueFilePath(
-                        Path.Combine(targetFolder, FixFileName(gameObject.m_Name) + modelExt),
+                        SafePathGuard.ResolveSafePath(targetFolder, FixFileName(gameObject.m_Name) + modelExt),
                         reservedPaths);
+                    SafePathGuard.ValidateWritableOutputPath(exportFile, exportRoot);
                     statusUpdate?.Invoke($"Exporting {Path.GetFileName(exportFile)}");
 
                     bool forceFlushCurrent = false;

@@ -55,6 +55,10 @@ namespace AssetStudio.Fuzzing.Engine
             {
                 // IOException covers EndOfStreamException, ExternalResourceLimitException and adapter errors.
                 InvalidDataException or IOException or FormatException or NotSupportedException => true,
+                // Cryptographic and filesystem access denials are expected fail-closed rejections on tampered/protected inputs.
+                CryptographicException or UnauthorizedAccessException => true,
+                // Exact ArgumentException (never ArgumentOutOfRangeException or ArgumentNullException) covers fail-closed validation guards.
+                ArgumentException ae when ae.GetType() == typeof(ArgumentException) => true,
                 // System.Text.Json input errors are the documented failure mode of the JSON schema / catalog loaders.
                 JsonException => true,
                 // Explicit memory-budget refusals are a controlled rejection, not an OOM.

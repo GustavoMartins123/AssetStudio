@@ -258,6 +258,43 @@ internal static class LlvmBitcodeReader
     private const uint UnabbrevRecordId = 3;
 
     private const string Char6Alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+    private const int MaxBasicBlocksPerFunction = 65_536;
+    private const int MaxRecordOperands = 262_144;
+
+    private static int SafeToInt32(ulong value, string context) =>
+        value <= int.MaxValue
+            ? (int)value
+            : throw new InvalidDataException($"LLVM bitcode {context} value {value} exceeds signed 32-bit range.");
+
+    private static int SafeToInt32(long value, string context) =>
+        value is >= int.MinValue and <= int.MaxValue
+            ? (int)value
+            : throw new InvalidDataException($"LLVM bitcode {context} value {value} exceeds signed 32-bit range.");
+
+    private static uint SafeToUInt32(ulong value, string context) =>
+        value <= uint.MaxValue
+            ? (uint)value
+            : throw new InvalidDataException($"LLVM bitcode {context} value {value} exceeds unsigned 32-bit range.");
+
+    private static int SafeSubInt32(int left, long right, string context)
+    {
+        long diff = (long)left - right;
+        if (diff is < int.MinValue or > int.MaxValue)
+        {
+            throw new InvalidDataException($"LLVM bitcode {context} relative value ID overflowed ({left} - {right}).");
+        }
+        return (int)diff;
+    }
+
+    private static long SafeAddBitOffset(long bitPos, uint words, string context)
+    {
+        long delta = (long)words * 32L;
+        if (bitPos > long.MaxValue - delta)
+        {
+            throw new InvalidDataException($"LLVM bitcode {context} block end bit overflow.");
+        }
+        return bitPos + delta;
+    }
 
     internal static LlvmModule Read(ReadOnlySpan<byte> bitcodeBytes)
     {
@@ -306,7 +343,7 @@ internal static class LlvmBitcodeReader
             int abbrevWidth = (int)reader.ReadVbr(4);
             reader.AlignTo32();
             uint blockWords = (uint)reader.ReadFixed(32);
-            long blockEndBit = checked(reader.BitPosition + (long)blockWords * 32L);
+            long blockEndBit = SafeAddBitOffset(reader.BitPosition, blockWords, "top-level");
             if (abbrevWidth < 2 || abbrevWidth > 32 || blockEndBit > reader.TotalBits)
             {
                 throw new InvalidDataException($"Invalid LLVM top-level subblock {blockId} (abbrevWidth={abbrevWidth}, words={blockWords}).");
@@ -461,7 +498,7 @@ internal static class LlvmBitcodeReader
             switch (code)
             {
                 case 1: // MODULE_CODE_VERSION
-                    if (ops.Count >= 1) module.Version = checked((int)ops[0]);
+                    if (ops.Count >= 1) module.Version = SafeToInt32(ops[0], "MODULE_CODE_VERSION");
                     break;
                 case 2: // MODULE_CODE_TRIPLE
                     module.TargetTriple = ReadAsciiFromOpsOrBlob(ops, blob);
@@ -475,7 +512,7 @@ internal static class LlvmBitcodeReader
                     {
                         throw new InvalidDataException("Truncated LLVM MODULE_CODE_GLOBALVAR record.");
                     }
-                    int rawTypeId = checked((int)ops[0]);
+                    int rawTypeId = SafeToInt32(ops[0], "GLOBALVAR.typeId");
                     ulong flags = ops[1];
                     bool isConst = (flags & 1UL) != 0;
                     bool explicitType = (flags & 2UL) != 0;
@@ -484,7 +521,7 @@ internal static class LlvmBitcodeReader
                     int ptrTypeId;
                     if (explicitType)
                     {
-                        addrSpace = checked((int)(flags >> 2));
+                        addrSpace = SafeToInt32(flags >> 2, "GLOBALVAR.addrSpace");
                         pointeeTypeId = rawTypeId;
                         ptrTypeId = EnsurePointerType(module, pointeeTypeId, addrSpace);
                     }
@@ -499,12 +536,12 @@ internal static class LlvmBitcodeReader
                         }
                         else
                         {
-                            addrSpace = checked((int)(flags >> 2));
+                            addrSpace = SafeToInt32(flags >> 2, "GLOBALVAR.addrSpace");
                             pointeeTypeId = rawTypeId;
                             ptrTypeId = EnsurePointerType(module, pointeeTypeId, addrSpace);
                         }
                     }
-                    int initId = ops.Count > 2 && ops[2] > 0 ? checked((int)ops[2] - 1) : -1;
+                    int initId = ops.Count > 2 && ops[2] > 0 ? SafeToInt32(ops[2] - 1UL, "GLOBALVAR.initId") : -1;
                     var gv = new LlvmGlobalVar
                     {
                         Id = module.Values.Count,
@@ -525,7 +562,7 @@ internal static class LlvmBitcodeReader
                     {
                         throw new InvalidDataException("Truncated LLVM MODULE_CODE_FUNCTION record.");
                     }
-                    int rawTypeId = checked((int)ops[0]);
+                    int rawTypeId = SafeToInt32(ops[0], "FUNCTION.typeId");
                     var rawType = module.GetType(rawTypeId);
                     int fnTypeId;
                     int ptrTypeId;
@@ -562,7 +599,7 @@ internal static class LlvmBitcodeReader
                 }
                 case 9: // MODULE_CODE_ALIAS
                 {
-                    int tyId = ops.Count > 0 ? checked((int)ops[0]) : -1;
+                    int tyId = ops.Count > 0 ? SafeToInt32(ops[0], "ALIAS.typeId") : -1;
                     module.Values.Add(new LlvmValue
                     {
                         Id = module.Values.Count,
@@ -631,27 +668,27 @@ internal static class LlvmBitcodeReader
                     break;
                 case 7: // TYPE_CODE_INTEGER
                     if (ops.Count < 1) throw new InvalidDataException("Truncated TYPE_CODE_INTEGER.");
-                    module.Types.Add(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = checked((int)ops[0]) });
+                    module.Types.Add(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = SafeToInt32(ops[0], "TYPE_CODE_INTEGER.bitWidth") });
                     break;
                 case 8: // TYPE_CODE_POINTER
                     if (ops.Count < 1) throw new InvalidDataException("Truncated TYPE_CODE_POINTER.");
                     module.Types.Add(new LlvmType
                     {
                         Kind = LlvmTypeKind.Pointer,
-                        ElementTypeId = checked((int)ops[0]),
-                        AddressSpace = ops.Count > 1 ? checked((int)ops[1]) : 0
+                        ElementTypeId = SafeToInt32(ops[0], "TYPE_CODE_POINTER.elemType"),
+                        AddressSpace = ops.Count > 1 ? SafeToInt32(ops[1], "TYPE_CODE_POINTER.addrSpace") : 0
                     });
                     break;
                 case 9: // TYPE_CODE_FUNCTION_OLD: [vararg, attrid, retType, paramTypes...]
                 {
                     if (ops.Count < 3) throw new InvalidDataException("Truncated TYPE_CODE_FUNCTION_OLD.");
                     int[] paramTypes = new int[ops.Count - 3];
-                    for (int i = 0; i < paramTypes.Length; i++) paramTypes[i] = checked((int)ops[3 + i]);
+                    for (int i = 0; i < paramTypes.Length; i++) paramTypes[i] = SafeToInt32(ops[3 + i], "TYPE_CODE_FUNCTION_OLD.param");
                     module.Types.Add(new LlvmType
                     {
                         Kind = LlvmTypeKind.Function,
                         IsVarArg = ops[0] != 0,
-                        ReturnTypeId = checked((int)ops[2]),
+                        ReturnTypeId = SafeToInt32(ops[2], "TYPE_CODE_FUNCTION_OLD.retType"),
                         MemberTypeIds = paramTypes
                     });
                     break;
@@ -665,7 +702,7 @@ internal static class LlvmBitcodeReader
                     {
                         Kind = LlvmTypeKind.Array,
                         ElementCount = ops[0],
-                        ElementTypeId = checked((int)ops[1])
+                        ElementTypeId = SafeToInt32(ops[1], "TYPE_CODE_ARRAY.elemType")
                     });
                     break;
                 case 12: // TYPE_CODE_VECTOR
@@ -674,7 +711,7 @@ internal static class LlvmBitcodeReader
                     {
                         Kind = LlvmTypeKind.Vector,
                         ElementCount = ops[0],
-                        ElementTypeId = checked((int)ops[1])
+                        ElementTypeId = SafeToInt32(ops[1], "TYPE_CODE_VECTOR.elemType")
                     });
                     break;
                 case 13: // X86_FP80
@@ -690,7 +727,7 @@ internal static class LlvmBitcodeReader
                 {
                     if (ops.Count < 1) throw new InvalidDataException("Truncated TYPE_CODE_STRUCT_ANON.");
                     int[] fields = new int[ops.Count - 1];
-                    for (int i = 0; i < fields.Length; i++) fields[i] = checked((int)ops[1 + i]);
+                    for (int i = 0; i < fields.Length; i++) fields[i] = SafeToInt32(ops[1 + i], "TYPE_CODE_STRUCT_ANON.field");
                     module.Types.Add(new LlvmType
                     {
                         Kind = LlvmTypeKind.Struct,
@@ -706,7 +743,7 @@ internal static class LlvmBitcodeReader
                 {
                     if (ops.Count < 1) throw new InvalidDataException("Truncated TYPE_CODE_STRUCT_NAMED.");
                     int[] fields = new int[ops.Count - 1];
-                    for (int i = 0; i < fields.Length; i++) fields[i] = checked((int)ops[1 + i]);
+                    for (int i = 0; i < fields.Length; i++) fields[i] = SafeToInt32(ops[1 + i], "TYPE_CODE_STRUCT_NAMED.field");
                     module.Types.Add(new LlvmType
                     {
                         Kind = LlvmTypeKind.Struct,
@@ -721,12 +758,12 @@ internal static class LlvmBitcodeReader
                 {
                     if (ops.Count < 2) throw new InvalidDataException("Truncated TYPE_CODE_FUNCTION.");
                     int[] paramTypes = new int[ops.Count - 2];
-                    for (int i = 0; i < paramTypes.Length; i++) paramTypes[i] = checked((int)ops[2 + i]);
+                    for (int i = 0; i < paramTypes.Length; i++) paramTypes[i] = SafeToInt32(ops[2 + i], "TYPE_CODE_FUNCTION.param");
                     module.Types.Add(new LlvmType
                     {
                         Kind = LlvmTypeKind.Function,
                         IsVarArg = ops[0] != 0,
-                        ReturnTypeId = checked((int)ops[1]),
+                        ReturnTypeId = SafeToInt32(ops[1], "TYPE_CODE_FUNCTION.retType"),
                         MemberTypeIds = paramTypes
                     });
                     break;
@@ -775,7 +812,7 @@ internal static class LlvmBitcodeReader
             if (code == 1) // CST_CODE_SETTYPE
             {
                 if (ops.Count < 1) throw new InvalidDataException("Truncated CST_CODE_SETTYPE.");
-                curTypeId = checked((int)ops[0]);
+                curTypeId = SafeToInt32(ops[0], "CST_CODE_SETTYPE");
                 continue;
             }
 
@@ -827,7 +864,7 @@ internal static class LlvmBitcodeReader
                     TypeId = curTypeId,
                     ExprKind = 10,
                     SubOpcode = ops.Count > 0 ? (uint)ops[0] : 0u,
-                    OperandValueIds = ops.Count >= 3 ? [checked((int)ops[1]), checked((int)ops[2])] : []
+                    OperandValueIds = ops.Count >= 3 ? [SafeToInt32(ops[1], "CST_CE_BINOP.lhs"), SafeToInt32(ops[2], "CST_CE_BINOP.rhs")] : []
                 },
                 11 => new LlvmConstantExpr
                 {
@@ -836,7 +873,7 @@ internal static class LlvmBitcodeReader
                     TypeId = curTypeId,
                     ExprKind = 11,
                     SubOpcode = ops.Count > 0 ? (uint)ops[0] : 0u,
-                    OperandValueIds = ops.Count >= 3 ? [checked((int)ops[2])] : []
+                    OperandValueIds = ops.Count >= 3 ? [SafeToInt32(ops[2], "CST_CE_CAST.val")] : []
                 },
                 12 or 20 => BuildGepConstantExpr(valId, curTypeId, code, ops),
                 13 => new LlvmConstantExpr
@@ -845,7 +882,7 @@ internal static class LlvmBitcodeReader
                     Kind = LlvmValueKind.ConstantExpr,
                     TypeId = curTypeId,
                     ExprKind = 13,
-                    OperandValueIds = ops.Count >= 3 ? [checked((int)ops[0]), checked((int)ops[1]), checked((int)ops[2])] : []
+                    OperandValueIds = ops.Count >= 3 ? [SafeToInt32(ops[0], "CST_CE_SELECT.op0"), SafeToInt32(ops[1], "CST_CE_SELECT.op1"), SafeToInt32(ops[2], "CST_CE_SELECT.op2")] : []
                 },
                 14 or 15 or 16 or 17 or 18 or 19 or 21 => new LlvmConstantExpr
                 {
@@ -917,8 +954,8 @@ internal static class LlvmBitcodeReader
                     module.Metadata.Add(new LlvmMetadata
                     {
                         Kind = LlvmMetadataKind.Value,
-                        ValueTypeId = checked((int)ops[0]),
-                        ValueId = checked((int)ops[1])
+                        ValueTypeId = SafeToInt32(ops[0], "METADATA_VALUE.typeId"),
+                        ValueId = SafeToInt32(ops[1], "METADATA_VALUE.valueId")
                     });
                     break;
                 case 3: // METADATA_NODE
@@ -926,7 +963,7 @@ internal static class LlvmBitcodeReader
                     int[] operands = new int[ops.Count];
                     for (int i = 0; i < ops.Count; i++)
                     {
-                        operands[i] = ops[i] == 0 ? -1 : checked((int)ops[i] - 1);
+                        operands[i] = ops[i] == 0 ? -1 : SafeToInt32(ops[i] - 1UL, "METADATA_NODE.op");
                     }
                     module.Metadata.Add(new LlvmMetadata { Kind = LlvmMetadataKind.Node, Operands = operands });
                     break;
@@ -939,7 +976,7 @@ internal static class LlvmBitcodeReader
                     int[] operands = new int[ops.Count];
                     for (int i = 0; i < ops.Count; i++)
                     {
-                        operands[i] = ops[i] == 0 ? -1 : checked((int)ops[i] - 1);
+                        operands[i] = ops[i] == 0 ? -1 : SafeToInt32(ops[i] - 1UL, "METADATA_DISTINCT_NODE.op");
                     }
                     module.Metadata.Add(new LlvmMetadata { Kind = LlvmMetadataKind.DistinctNode, Operands = operands });
                     break;
@@ -956,7 +993,7 @@ internal static class LlvmBitcodeReader
                     int[] entries = new int[ops.Count];
                     for (int i = 0; i < ops.Count; i++)
                     {
-                        entries[i] = checked((int)ops[i]);
+                        entries[i] = SafeToInt32(ops[i], "METADATA_NAMED_NODE.entry");
                     }
                     if (!string.IsNullOrEmpty(pendingNamedMd))
                     {
@@ -1009,7 +1046,7 @@ internal static class LlvmBitcodeReader
             uint code = ReadRecord(ref reader, id, biAbbrevs, localAbbrevs, ops, out byte[]? blob);
             if (code == 1 && ops.Count >= 1) // VST_CODE_ENTRY
             {
-                int valId = checked((int)ops[0]);
+                int valId = SafeToInt32(ops[0], "VST_CODE_ENTRY.valId");
                 string name = ReadAsciiSliceFromOpsOrBlob(ops, 1, blob);
                 if ((uint)valId < (uint)values.Count)
                 {
@@ -1018,7 +1055,7 @@ internal static class LlvmBitcodeReader
             }
             else if (code == 2 && ops.Count >= 1 && basicBlocks != null) // VST_CODE_BBENTRY
             {
-                int bbId = checked((int)ops[0]);
+                int bbId = SafeToInt32(ops[0], "VST_CODE_BBENTRY.bbId");
                 string name = ReadAsciiSliceFromOpsOrBlob(ops, 1, blob);
                 if ((uint)bbId < (uint)basicBlocks.Count)
                 {
@@ -1061,7 +1098,7 @@ internal static class LlvmBitcodeReader
         int curBlockIdx = 0;
 
         int ResolveValueId(ulong raw, int nextValId) =>
-            relativeIds ? unchecked(nextValId - (int)raw) : checked((int)raw);
+            relativeIds ? unchecked(nextValId - (int)raw) : SafeToInt32(raw, "ResolveValueId");
 
         int ResolveValueTypePair(List<ulong> record, ref int opIdx, int nextValId, out int typeId)
         {
@@ -1076,7 +1113,7 @@ internal static class LlvmBitcodeReader
                 {
                     throw new InvalidDataException("Truncated LLVM forward-referenced operand type ID.");
                 }
-                typeId = checked((int)record[opIdx++]);
+                typeId = SafeToInt32(record[opIdx++], "ResolveValueTypePair.typeId");
             }
             else
             {
@@ -1154,8 +1191,11 @@ internal static class LlvmBitcodeReader
                 case 1: // FUNC_CODE_DECLAREBLOCKS
                 {
                     if (ops.Count < 1) throw new InvalidDataException("Truncated FUNC_CODE_DECLAREBLOCKS.");
-                    int count = checked((int)ops[0]);
-                    if (count <= 0) throw new InvalidDataException($"Invalid LLVM basic block count {count}.");
+                    int count = SafeToInt32(ops[0], "FUNC_CODE_DECLAREBLOCKS");
+                    if (count <= 0 || count > MaxBasicBlocksPerFunction)
+                    {
+                        throw new InvalidDataException($"Invalid LLVM basic block count {count}.");
+                    }
                     fn.BasicBlocks.Clear();
                     for (int b = 0; b < count; b++)
                     {
@@ -1188,7 +1228,7 @@ internal static class LlvmBitcodeReader
                     int idx = 0;
                     int src = ResolveValueTypePair(ops, ref idx, nextValId, out _);
                     if (idx + 2 > ops.Count) throw new InvalidDataException("Truncated FUNC_CODE_INST_CAST.");
-                    int dstTy = checked((int)ops[idx++]);
+                    int dstTy = SafeToInt32(ops[idx++], "INST_CAST.dstTy");
                     uint castOp = (uint)ops[idx++];
                     AddInst(new LlvmInstruction
                     {
@@ -1212,7 +1252,7 @@ internal static class LlvmBitcodeReader
                     {
                         if (ops.Count < 3) throw new InvalidDataException("Truncated FUNC_CODE_INST_GEP.");
                         flags = (uint)ops[idx++];
-                        explicitElemType = checked((int)ops[idx++]);
+                        explicitElemType = SafeToInt32(ops[idx++], "INST_GEP.explicitElemType");
                     }
                     else
                     {
@@ -1367,13 +1407,13 @@ internal static class LlvmBitcodeReader
                             InstKind = LlvmInstKind.Br,
                             TypeId = EnsureVoidType(module),
                             IsConditional = false,
-                            TargetBlocks = [checked((int)ops[0])]
+                            TargetBlocks = [SafeToInt32(ops[0], "INST_BR.target")]
                         }, producesValue: false, isTerminator: true);
                     }
                     else if (ops.Count >= 3)
                     {
-                        int trueBb = checked((int)ops[0]);
-                        int falseBb = checked((int)ops[1]);
+                        int trueBb = SafeToInt32(ops[0], "INST_BR.trueBb");
+                        int falseBb = SafeToInt32(ops[1], "INST_BR.falseBb");
                         int condVal = ResolveValueId(ops[2], nextValId);
                         AddInst(new LlvmInstruction
                         {
@@ -1401,13 +1441,13 @@ internal static class LlvmBitcodeReader
                         throw new NotSupportedException("LLVM range-encoded switch instruction is not supported.");
                     }
                     int condVal = ResolveValueId(ops[1], nextValId);
-                    int defaultBb = checked((int)ops[2]);
+                    int defaultBb = SafeToInt32(ops[2], "INST_SWITCH.defaultBb");
                     int caseCount = (ops.Count - 3) / 2;
                     var cases = new (long CaseValue, int BlockIndex)[caseCount];
                     for (int c = 0; c < caseCount; c++)
                     {
-                        int constId = checked((int)ops[3 + c * 2]);
-                        int targetBb = checked((int)ops[3 + c * 2 + 1]);
+                        int constId = SafeToInt32(ops[3 + c * 2], "INST_SWITCH.constId");
+                        int targetBb = SafeToInt32(ops[3 + c * 2 + 1], "INST_SWITCH.targetBb");
                         long caseVal = 0;
                         if ((uint)constId < (uint)values.Count && values[constId] is LlvmConstantInt ci)
                         {
@@ -1440,15 +1480,15 @@ internal static class LlvmBitcodeReader
                     {
                         throw new InvalidDataException("Malformed FUNC_CODE_INST_PHI.");
                     }
-                    int tyId = checked((int)ops[0]);
+                    int tyId = SafeToInt32(ops[0], "INST_PHI.tyId");
                     int pairs = (ops.Count - 1) / 2;
                     var incoming = new (int ValueId, int BlockIndex)[pairs];
                     for (int p = 0; p < pairs; p++)
                     {
                         int valId = relativeIds
-                            ? checked(nextValId - (int)DecodeSignRotated(ops[1 + p * 2]))
-                            : checked((int)ops[1 + p * 2]);
-                        int bbIdx = checked((int)ops[1 + p * 2 + 1]);
+                            ? SafeSubInt32(nextValId, DecodeSignRotated(ops[1 + p * 2]), "INST_PHI")
+                            : SafeToInt32(ops[1 + p * 2], "INST_PHI.valId");
+                        int bbIdx = SafeToInt32(ops[1 + p * 2 + 1], "INST_PHI.bbIdx");
                         incoming[p] = (valId, bbIdx);
                     }
                     AddInst(new LlvmInstruction
@@ -1463,8 +1503,8 @@ internal static class LlvmBitcodeReader
                 case 19: // FUNC_CODE_INST_ALLOCA
                 {
                     if (ops.Count < 4) throw new InvalidDataException("Truncated FUNC_CODE_INST_ALLOCA.");
-                    int elemTyId = checked((int)ops[0]);
-                    int sizeValId = checked((int)ops[2]);
+                    int elemTyId = SafeToInt32(ops[0], "INST_ALLOCA.elemTyId");
+                    int sizeValId = SafeToInt32(ops[2], "INST_ALLOCA.sizeValId");
                     ulong alignWord = ops[3];
                     bool explicitType = (alignWord & (1UL << 6)) != 0;
                     int ptrTyId = explicitType ? EnsurePointerType(module, elemTyId, 0) : elemTyId;
@@ -1491,14 +1531,14 @@ internal static class LlvmBitcodeReader
                     // In LLVM 3.7: [ptr, (explicitType), align, vol] -> if 3 remaining ops: explicitType, align, vol; if 2 remaining ops: align, vol
                     if (ops.Count - idx >= 3)
                     {
-                        loadedTyId = checked((int)ops[idx++]);
-                        align = checked((int)ops[idx++]);
+                        loadedTyId = SafeToInt32(ops[idx++], "INST_LOAD.loadedTyId");
+                        align = SafeToInt32(ops[idx++], "INST_LOAD.align");
                         isVol = ops[idx++] != 0;
                     }
                     else
                     {
                         loadedTyId = module.GetType(ptrTyId).ElementTypeId;
-                        if (idx < ops.Count) align = checked((int)ops[idx++]);
+                        if (idx < ops.Count) align = SafeToInt32(ops[idx++], "INST_LOAD.align");
                         if (idx < ops.Count) isVol = ops[idx++] != 0;
                     }
                     AddInst(new LlvmInstruction
@@ -1520,7 +1560,7 @@ internal static class LlvmBitcodeReader
                     int val = code == 44
                         ? ResolveValueTypePair(ops, ref idx, nextValId, out _)
                         : (idx < ops.Count ? ResolveValueId(ops[idx++], nextValId) : throw new InvalidDataException("Truncated STORE."));
-                    int align = idx < ops.Count ? checked((int)ops[idx++]) : 0;
+                    int align = idx < ops.Count ? SafeToInt32(ops[idx++], "INST_STORE.align") : 0;
                     bool isVol = idx < ops.Count && ops[idx] != 0;
                     AddInst(new LlvmInstruction
                     {
@@ -1541,12 +1581,21 @@ internal static class LlvmBitcodeReader
                     int curTyId = aggTyId;
                     for (int i = 0; i < indices.Length; i++)
                     {
-                        int fieldIdx = checked((int)ops[idx + i]);
+                        int fieldIdx = SafeToInt32(ops[idx + i], "INST_EXTRACTVAL.fieldIdx");
                         indices[i] = fieldIdx;
                         var curTy = module.GetType(curTyId);
-                        curTyId = curTy.Kind == LlvmTypeKind.Struct
-                            ? curTy.MemberTypeIds[fieldIdx]
-                            : curTy.ElementTypeId;
+                        if (curTy.Kind == LlvmTypeKind.Struct)
+                        {
+                            if ((uint)fieldIdx >= (uint)curTy.MemberTypeIds.Length)
+                            {
+                                throw new InvalidDataException($"LLVM extractvalue struct field index {fieldIdx} out of bounds (fields={curTy.MemberTypeIds.Length}).");
+                            }
+                            curTyId = curTy.MemberTypeIds[fieldIdx];
+                        }
+                        else
+                        {
+                            curTyId = curTy.ElementTypeId;
+                        }
                     }
                     AddInst(new LlvmInstruction
                     {
@@ -1566,7 +1615,7 @@ internal static class LlvmBitcodeReader
                     var indices = new int[ops.Count - idx];
                     for (int i = 0; i < indices.Length; i++)
                     {
-                        indices[i] = checked((int)ops[idx + i]);
+                        indices[i] = SafeToInt32(ops[idx + i], "INST_INSERTVAL.index");
                     }
                     AddInst(new LlvmInstruction
                     {
@@ -1584,7 +1633,9 @@ internal static class LlvmBitcodeReader
                     int idx = 1; // skip paramAttrs at ops[0]
                     ulong ccInfo = ops[idx++];
                     bool explicitFnTy = ((ccInfo >> 15) & 1UL) != 0;
-                    int explicitFnTyId = explicitFnTy ? checked((int)ops[idx++]) : -1;
+                    int explicitFnTyId = explicitFnTy
+                        ? (idx < ops.Count ? SafeToInt32(ops[idx++], "INST_CALL.explicitFnTyId") : throw new InvalidDataException("Truncated FUNC_CODE_INST_CALL explicit function type."))
+                        : -1;
                     int calleeId = ResolveValueTypePair(ops, ref idx, nextValId, out int calleeTyId);
 
                     int callFnTyId = explicitFnTyId >= 0 ? explicitFnTyId : calleeTyId;
@@ -1608,7 +1659,7 @@ internal static class LlvmBitcodeReader
                             var paramTy = module.GetType(callFnTy.MemberTypeIds[argSlot]);
                             if (paramTy.Kind == LlvmTypeKind.Metadata)
                             {
-                                callArgs.Add(checked((int)ops[idx++]));
+                                callArgs.Add(SafeToInt32(ops[idx++], "INST_CALL.mdArg"));
                             }
                             else
                             {
@@ -1674,6 +1725,7 @@ internal static class LlvmBitcodeReader
                     }
                     else
                     {
+                        if (idx >= ops.Count) throw new InvalidDataException("Truncated CMPXCHG_OLD cmp operand.");
                         cmp = ResolveValueId(ops[idx++], nextValId);
                         elemTyId = module.GetType(ptrTyId).ElementTypeId;
                     }
@@ -1721,9 +1773,13 @@ internal static class LlvmBitcodeReader
             }
             else if (curTy.Kind == LlvmTypeKind.Struct)
             {
+                if (curTy.MemberTypeIds.Length == 0)
+                {
+                    throw new InvalidDataException("LLVM GEP indexed into empty struct type.");
+                }
                 int opId = operands[i];
                 int fieldIdx = (uint)opId < (uint)values.Count && values[opId] is LlvmConstantInt ci
-                    ? checked((int)ci.SignedValue)
+                    ? SafeToInt32(ci.SignedValue, "GEP.fieldIdx")
                     : 0;
                 curTyId = (uint)fieldIdx < (uint)curTy.MemberTypeIds.Length
                     ? curTy.MemberTypeIds[fieldIdx]
@@ -1793,7 +1849,7 @@ internal static class LlvmBitcodeReader
     private static LlvmConstantAggregate BuildAggregateConstant(int valId, int typeId, List<ulong> ops)
     {
         var ids = new int[ops.Count];
-        for (int i = 0; i < ops.Count; i++) ids[i] = checked((int)ops[i]);
+        for (int i = 0; i < ops.Count; i++) ids[i] = SafeToInt32(ops[i], "ConstantAggregate.elem");
         return new LlvmConstantAggregate
         {
             Id = valId,
@@ -1810,7 +1866,7 @@ internal static class LlvmBitcodeReader
         int start = (ops.Count & 1) == 1 ? 1 : 0;
         for (int i = start; i + 1 < ops.Count; i += 2)
         {
-            ids.Add(checked((int)ops[i + 1]));
+            ids.Add(SafeToInt32(ops[i + 1], "ConstantExpr.gep"));
         }
         return new LlvmConstantExpr
         {
@@ -1826,7 +1882,7 @@ internal static class LlvmBitcodeReader
     {
         if (start >= ops.Count) return [];
         int[] res = new int[ops.Count - start];
-        for (int i = 0; i < res.Length; i++) res[i] = checked((int)ops[start + i]);
+        for (int i = 0; i < res.Length; i++) res[i] = SafeToInt32(ops[start + i], "ConstantExpr.op");
         return res;
     }
 
@@ -1849,7 +1905,7 @@ internal static class LlvmBitcodeReader
         subAbbrevWidth = (int)reader.ReadVbr(4);
         reader.AlignTo32();
         uint words = (uint)reader.ReadFixed(32);
-        subEndBit = checked(reader.BitPosition + (long)words * 32L);
+        subEndBit = SafeAddBitOffset(reader.BitPosition, words, "subblock");
         if (subAbbrevWidth < 2 || subAbbrevWidth > 32 || subEndBit > parentEndBit)
         {
             throw new InvalidDataException($"Invalid LLVM subblock {subId} (abbrevWidth={subAbbrevWidth}, words={words}).");
@@ -1913,8 +1969,8 @@ internal static class LlvmBitcodeReader
                             uint eltEnc = (uint)reader.ReadFixed(3);
                             eltOp = eltEnc switch
                             {
-                                1 => new AbbrevScalarOp(AbbrevEncoding.Fixed, reader.ReadVbr(5)),
-                                2 => new AbbrevScalarOp(AbbrevEncoding.Vbr, reader.ReadVbr(5)),
+                                1 => ValidateArrayElementWidth(AbbrevEncoding.Fixed, reader.ReadVbr(5), 0, 64),
+                                2 => ValidateArrayElementWidth(AbbrevEncoding.Vbr, reader.ReadVbr(5), 2, 32),
                                 4 => new AbbrevScalarOp(AbbrevEncoding.Char6, 6),
                                 _ => throw new InvalidDataException($"Unsupported LLVM Array element encoding {eltEnc}.")
                             };
@@ -1950,8 +2006,13 @@ internal static class LlvmBitcodeReader
 
         if (abbrevId == UnabbrevRecordId)
         {
-            uint code = (uint)reader.ReadVbr(6);
-            int numOps = (int)reader.ReadVbr(6);
+            uint code = SafeToUInt32(reader.ReadVbr(6), "UnabbrevRecord.code");
+            ulong rawNumOps = reader.ReadVbr(6);
+            if (rawNumOps > MaxRecordOperands)
+            {
+                throw new InvalidDataException($"LLVM unabbrev record operand count {rawNumOps} exceeds safety limit.");
+            }
+            int numOps = (int)rawNumOps;
             for (int i = 0; i < numOps; i++)
             {
                 ops.Add(reader.ReadVbr(6));
@@ -1959,7 +2020,11 @@ internal static class LlvmBitcodeReader
             return code;
         }
 
-        int index = checked((int)abbrevId - 4);
+        if (abbrevId < 4u || abbrevId > int.MaxValue)
+        {
+            throw new InvalidDataException($"Invalid LLVM abbreviation ID {abbrevId}.");
+        }
+        int index = (int)abbrevId - 4;
         int biCount = biAbbrevs?.Count ?? 0;
         AbbrevDef abbrev;
         if (index >= 0 && index < biCount)
@@ -1996,6 +2061,10 @@ internal static class LlvmBitcodeReader
                 case AbbrevEncoding.Array:
                 {
                     ulong count = reader.ReadVbr(6);
+                    if (count > MaxRecordOperands)
+                    {
+                        throw new InvalidDataException($"LLVM abbreviated Array element count {count} exceeds safety limit.");
+                    }
                     for (ulong e = 0; e < count; e++)
                     {
                         ulong elem = op.ArrayElement.Encoding switch
@@ -2012,7 +2081,7 @@ internal static class LlvmBitcodeReader
                 }
                 case AbbrevEncoding.Blob:
                 {
-                    int len = checked((int)reader.ReadVbr(6));
+                    int len = SafeToInt32(reader.ReadVbr(6), "AbbrevEncoding.Blob.len");
                     reader.AlignTo32();
                     blob = reader.ReadBytesAligned(len);
                     reader.AlignTo32();
@@ -2028,11 +2097,20 @@ internal static class LlvmBitcodeReader
         return recCode;
     }
 
+    private static AbbrevScalarOp ValidateArrayElementWidth(AbbrevEncoding encoding, ulong width, ulong minWidth, ulong maxWidth)
+    {
+        if (width < minWidth || width > maxWidth)
+        {
+            throw new InvalidDataException($"Invalid LLVM Array element {encoding} width {width}.");
+        }
+        return new AbbrevScalarOp(encoding, width);
+    }
+
     private static void EmitScalar(ulong value, ref bool haveCode, ref uint recCode, List<ulong> ops)
     {
         if (!haveCode)
         {
-            recCode = checked((uint)value);
+            recCode = SafeToUInt32(value, "EmitScalar.recCode");
             haveCode = true;
         }
         else

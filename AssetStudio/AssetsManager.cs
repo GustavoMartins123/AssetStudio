@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using AssetStudio.Security;
 using static AssetStudio.ImportHelper;
 
 namespace AssetStudio
@@ -26,6 +27,8 @@ namespace AssetStudio
     {
         private static readonly List<WeakReference<AssetsManager>> activeManagers = new List<WeakReference<AssetsManager>>();
         private static readonly object activeManagersLock = new object();
+
+        public double MaxZipCompressionRatio { get; set; } = 500.0;
 
         private void RegisterManager()
         {
@@ -1971,9 +1974,22 @@ namespace AssetStudio
             LoadContext? context,
             Action? checkCancellation,
             long declaredLength = 0,
-            long maxDecompressedBytes = long.MaxValue)
+            long maxDecompressedBytes = long.MaxValue,
+            long compressedLength = -1,
+            bool enforceDeclaredLength = false,
+            double maxCompressionRatio = 0.0)
         {
             extractionBudget?.EnsureRoomFor(declaredLength, sourcePath);
+            if (enforceDeclaredLength && declaredLength >= 0 && maxCompressionRatio >= 1.0 && compressedLength >= 0)
+            {
+                SafePathGuard.ValidateDecompressionBudget(
+                    compressedLength,
+                    declaredLength,
+                    maxDecompressedBytes,
+                    maxCompressionRatio,
+                    declaredUncompressedBytes: declaredLength,
+                    minBytesForRatioCheck: 256 * 1024);
+            }
             long remainingNestedBudget = context == null
                 ? long.MaxValue
                 : context.Limits.MaxNestedContainerExtractedBytes - context.NestedExtractedBytes;
@@ -2011,6 +2027,17 @@ namespace AssetStudio
                             sourcePath);
                     }
                     totalWritten += bytesRead;
+
+                    if (enforceDeclaredLength || (maxCompressionRatio >= 1.0 && compressedLength >= 0))
+                    {
+                        SafePathGuard.ValidateDecompressionBudget(
+                            compressedLength >= 0 ? compressedLength : 1L,
+                            totalWritten,
+                            maxDecompressedBytes,
+                            maxCompressionRatio,
+                            declaredUncompressedBytes: enforceDeclaredLength ? declaredLength : -1L,
+                            minBytesForRatioCheck: 256 * 1024);
+                    }
 
                     if (output is MemoryStream && ShouldExtractToTemporaryFile(totalWritten, context, inMemoryLimit))
                     {
@@ -2858,6 +2885,16 @@ namespace AssetStudio
                             continue;
                         }
 
+                        if (((entry.ExternalAttributes >> 16) & 0xF000) == 0xA000)
+                        {
+                            context.ReportLoadError(
+                                $"Rejected symbolic link archive entry '{entry.FullName}' in {reader.FileName}",
+                                new InvalidDataException($"Blocked symbolic link archive entry '{entry.FullName}'."),
+                                filePath: reader.FullPath,
+                                defaultStage: AssetOperationStage.Read);
+                            continue;
+                        }
+
                         if (!ArchiveContainerReader.TrySanitizeEntryPath(entry.FullName, out string normalizedEntryPath, out string? pathError))
                         {
                             context.ReportLoadError(
@@ -3045,7 +3082,10 @@ namespace AssetStudio
                                     long entryLength = Math.Max(0L, entry.Length);
                                     streamReader = CopyContainerEntryWithLimits(entryStream, virtualEntryPath, "zipentry", entryLength,
                                         currentExtractionBudget.Value, GetInMemoryExtractionLimit(), context,
-                                        () => ThrowIfCanceledOrSuperseded(context), declaredLength: entryLength);
+                                        () => ThrowIfCanceledOrSuperseded(context), declaredLength: entryLength,
+                                        compressedLength: entry.CompressedLength,
+                                        enforceDeclaredLength: true,
+                                        maxCompressionRatio: MaxZipCompressionRatio);
                                 }
                             }
 
