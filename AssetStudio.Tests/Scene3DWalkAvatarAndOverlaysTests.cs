@@ -1852,4 +1852,367 @@ public sealed class Scene3DWalkAvatarAndOverlaysTests
         Assert.True(walk.CameraForward.Y > 0.15f,
             $"Expected CameraForward to pitch up, got fwd={walk.CameraForward}");
     }
+
+    private static CompactMeshColliderBvh BuildSubdividedWallMesh(
+        float xMin, float xMax, float yMin, float yMax, float z, int cols, int rows)
+    {
+        var verts = new List<float>((cols + 1) * (rows + 1) * 3);
+        var indices = new List<int>(cols * rows * 6);
+        for (int r = 0; r <= rows; r++)
+        {
+            float y = yMin + (yMax - yMin) * r / rows;
+            for (int c = 0; c <= cols; c++)
+            {
+                float x = xMin + (xMax - xMin) * c / cols;
+                verts.Add(x);
+                verts.Add(y);
+                verts.Add(z);
+            }
+        }
+        int stride = cols + 1;
+        for (int r = 0; r < rows; r++)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                int i00 = r * stride + c;
+                int i10 = i00 + 1;
+                int i01 = i00 + stride;
+                int i11 = i01 + 1;
+                indices.Add(i00); indices.Add(i10); indices.Add(i11);
+                indices.Add(i00); indices.Add(i11); indices.Add(i01);
+            }
+        }
+        var bvh = CompactMeshColliderBvh.BuildFromRightHandedTriangles(
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(verts),
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(indices),
+            floatStride: 3);
+        Assert.NotNull(bvh);
+        return bvh!;
+    }
+
+    [Fact]
+    public void WalkController_FrontalCollision_BoxDenseMeshAndThinMesh_NeverKnocksBackOrReversesVelocity()
+    {
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var fwd = new WalkInputState(1f, 0f);
+        var sprintFwd = new WalkInputState(1f, 0f, sprintHeld: true);
+
+        // 1. Thick BoxCollider wall at z = 3.0 (front face at z = 2.75)
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            b.AddBoxCollider(new Vector3(0f, 1.5f, 3.0f), new Vector3(6f, 2f, 0.25f), Matrix4x4.Identity, 0, true, false, 1);
+            using var idx = b.Build();
+            AssertFrontalNoKnockback(idx, filter, fwd, sprintFwd, wallFaceZ: 2.75f, "BoxWall");
+        }
+
+        // 2. Dense multi-triangle MeshCollider wall at z = 3.0 (8x4 grid = 64 triangles at identical plane)
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            int mId = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-6f, 6f, 0f, 4f, 3.0f, cols: 8, rows: 4));
+            b.AddMeshColliderInstance(mId, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+            AssertFrontalNoKnockback(idx, filter, fwd, sprintFwd, wallFaceZ: 3.0f, "DenseMeshWall");
+        }
+
+        // 3. Thin single-plane MeshCollider wall (2 triangles, zero thickness) at z = 3.0, including extreme sprint speed
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            int mId = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-6f, 6f, 0f, 4f, 3.0f, cols: 1, rows: 1));
+            b.AddMeshColliderInstance(mId, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+            AssertFrontalNoKnockback(idx, filter, fwd, sprintFwd, wallFaceZ: 3.0f, "ThinMeshWall");
+
+            // High-speed sprint against thin wall must never tunnel to Z > 3.0
+            var fast = new Scene3DWalkController { IsThirdPerson = false };
+            fast.Config.WalkSpeed = 40f;
+            fast.Config.SprintMultiplier = 2.5f; // 100 m/s
+            fast.Teleport(new Vector3(0f, 0f, 1.0f), yawRadians: 0f, pitchRadians: 0f);
+            for (int t = 0; t < 40; t++)
+            {
+                fast.Step(idx, in sprintFwd, 0.05f, filter);
+                Assert.True(fast.FeetPosition.Z <= 3.0f - fast.Config.SafeRadius() + 0.02f,
+                    $"High-speed thin wall tunnel at t={t}: pos={fast.FeetPosition}");
+                Assert.True(fast.Velocity.Z >= -1e-4f,
+                    $"High-speed thin wall reverse velocity at t={t}: vel={fast.Velocity}");
+            }
+        }
+
+        // 4. Overlapping BoxCollider + 2 dense MeshColliders at the same wall plane (simulates explicit + visual fallback overlap)
+        {
+            using var b = new Scene3DColliderIndexBuilder(6);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            b.AddBoxCollider(new Vector3(0f, 1.5f, 3.25f), new Vector3(6f, 2f, 0.25f), Matrix4x4.Identity, 0, true, false, 1);
+            int m1 = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-6f, 6f, 0f, 4f, 3.0f, cols: 8, rows: 4));
+            b.AddMeshColliderInstance(m1, Matrix4x4.Identity, 0, true, false, false, 2);
+            b.AddMeshColliderInstance(m1, Matrix4x4.Identity, 0, true, false, true, 3);
+            using var idx = b.Build();
+            AssertFrontalNoKnockback(idx, filter, fwd, sprintFwd, wallFaceZ: 3.0f, "OverlappingBoxAndMeshes");
+        }
+
+        static void AssertFrontalNoKnockback(
+            Scene3DColliderIndex idx,
+            ColliderQueryFilter filter,
+            WalkInputState fwd,
+            WalkInputState sprintFwd,
+            float wallFaceZ,
+            string label)
+        {
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 0f, 1.5f), yawRadians: 0f, pitchRadians: 0f);
+            float maxZ = walk.FeetPosition.Z;
+            float r = walk.Config.SafeRadius();
+            float expectedStopZ = wallFaceZ - r;
+
+            for (int t = 0; t < 180; t++)
+            {
+                float prevZ = walk.FeetPosition.Z;
+                var input = t < 90 ? fwd : sprintFwd;
+                walk.Step(idx, in input, 1f / 60f, filter);
+                float z = walk.FeetPosition.Z;
+
+                Assert.True(float.IsFinite(z) && float.IsFinite(walk.Velocity.Z), $"{label}: non-finite state at t={t}");
+                Assert.True(z <= expectedStopZ + 0.02f, $"{label}: penetrated wall at t={t}: z={z:F4} > {expectedStopZ:F4}");
+                Assert.True(z >= prevZ - 0.005f, $"{label}: knocked backward at t={t}: prevZ={prevZ:F4} -> z={z:F4}");
+                Assert.True(walk.Velocity.Z >= -1e-4f, $"{label}: negative reverse velocity at t={t}: vel={walk.Velocity}");
+                if (z > maxZ) maxZ = z;
+            }
+
+            Assert.InRange(maxZ, expectedStopZ - 0.05f, expectedStopZ + 0.02f);
+
+            // Releasing movement while flush against the wall must stay put (zero recoil).
+            float releaseZ = walk.FeetPosition.Z;
+            var idle = default(WalkInputState);
+            for (int t = 0; t < 30; t++)
+            {
+                walk.Step(idx, in idle, 1f / 60f, filter);
+                Assert.InRange(walk.FeetPosition.Z, releaseZ - 0.005f, expectedStopZ + 0.02f);
+                Assert.True(MathF.Abs(walk.Velocity.Z) <= 1e-3f, $"{label}: recoil velocity on release: {walk.Velocity}");
+            }
+        }
+    }
+
+    [Fact]
+    public void WalkController_DiagonalSlideAndCorners_SmoothWithNoKnockbackOrTunnel()
+    {
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var fwd = new WalkInputState(1f, 0f);
+
+        // 1. Diagonal slide along a dense multi-triangle MeshCollider wall (x = 2.0, facing -X)
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            int mId = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-10f, 10f, 0f, 4f, 0f, cols: 10, rows: 4));
+            b.AddMeshColliderInstance(mId, Matrix4x4.CreateRotationY(MathF.PI * 0.5f) * Matrix4x4.CreateTranslation(2.0f, 0f, 0f), 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(1.0f, 0f, 0f), yawRadians: MathF.PI * 0.25f, pitchRadians: 0f); // Facing (+X, +Z)
+            for (int t = 0; t < 120; t++)
+            {
+                float prevZ = walk.FeetPosition.Z;
+                walk.Step(idx, in fwd, 1f / 60f, filter);
+                Assert.True(walk.FeetPosition.X <= 2.0f - walk.Config.SafeRadius() + 0.02f, $"Diagonal slide penetrated X wall: {walk.FeetPosition}");
+                Assert.True(walk.FeetPosition.Z >= prevZ - 1e-4f, $"Diagonal slide kicked backward along Z at t={t}: {prevZ:F4} -> {walk.FeetPosition.Z:F4}");
+                Assert.True(walk.Velocity.X >= -1e-4f && walk.Velocity.Z >= -1e-4f, $"Diagonal slide reverse velocity: {walk.Velocity}");
+            }
+            Assert.True(walk.FeetPosition.Z > 3.0f, $"Expected smooth diagonal slide along +Z, got {walk.FeetPosition}");
+        }
+
+        // 2. Acute V-corner (two walls converging at 60 deg) + overlapping colliders at apex
+        {
+            using var b = new Scene3DColliderIndexBuilder(6);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            var leftWall = Matrix4x4.CreateRotationY(0.5236f) * Matrix4x4.CreateTranslation(-1.5f, 1.5f, 4.0f);
+            var rightWall = Matrix4x4.CreateRotationY(-0.5236f) * Matrix4x4.CreateTranslation(1.5f, 1.5f, 4.0f);
+            b.AddBoxCollider(Vector3.Zero, new Vector3(0.25f, 2f, 6f), leftWall, 0, true, false, 1);
+            b.AddBoxCollider(Vector3.Zero, new Vector3(0.25f, 2f, 6f), rightWall, 0, true, false, 2);
+            // Extra overlapping thin mesh right across the apex
+            int apexMesh = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-2f, 2f, 0f, 4f, 5.2f, cols: 6, rows: 3));
+            b.AddMeshColliderInstance(apexMesh, Matrix4x4.Identity, 0, true, false, false, 3);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 0f, 1.0f), yawRadians: 0f, pitchRadians: 0f);
+            for (int t = 0; t < 180; t++)
+            {
+                float prevZ = walk.FeetPosition.Z;
+                walk.Step(idx, in fwd, 1f / 60f, filter);
+                Assert.True(float.IsFinite(walk.FeetPosition.X) && float.IsFinite(walk.FeetPosition.Z));
+                Assert.True(walk.FeetPosition.Z <= 5.2f - walk.Config.SafeRadius() + 0.03f, $"V-corner tunneled past apex: {walk.FeetPosition}");
+                Assert.True(walk.FeetPosition.Z >= prevZ - 0.01f, $"V-corner knocked backward at t={t}: {prevZ:F4} -> {walk.FeetPosition.Z:F4}");
+                Assert.True(walk.Velocity.Z >= -1e-4f, $"V-corner reverse velocity at t={t}: {walk.Velocity}");
+            }
+        }
+    }
+
+    [Fact]
+    public void WalkController_SmallDtDepenetration_NeverExplodesHorizontalVelocity()
+    {
+        using var b = new Scene3DColliderIndexBuilder(6);
+        b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+        b.AddBoxCollider(new Vector3(0f, 1.5f, 3.25f), new Vector3(6f, 2f, 0.25f), Matrix4x4.Identity, 0, true, false, 1);
+        int denseMesh = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-6f, 6f, 0f, 4f, 3.0f, cols: 8, rows: 4));
+        b.AddMeshColliderInstance(denseMesh, Matrix4x4.Identity, 0, true, false, false, 2);
+        using var idx = b.Build();
+
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var idle = default(WalkInputState);
+        var fwd = new WalkInputState(1f, 0f);
+        var walk = new Scene3DWalkController { IsThirdPerson = false };
+
+        // Start overlapping the dense wall by 0.20m and tick with dt = 1ms while idle
+        walk.Teleport(new Vector3(0f, 0f, 2.85f), yawRadians: 0f, pitchRadians: 0f);
+        for (int t = 0; t < 20; t++)
+        {
+            walk.Step(idx, in idle, 0.001f, filter);
+            Assert.True(walk.HorizontalSpeed <= 1e-3f,
+                $"1ms idle depenetration exploded HorizontalSpeed={walk.HorizontalSpeed}, vel={walk.Velocity}, pos={walk.FeetPosition}");
+            Assert.True(walk.FeetPosition.Z >= 2.60f && walk.FeetPosition.Z <= 2.67f,
+                $"1ms idle depenetration overshot position: {walk.FeetPosition}");
+        }
+
+        // Start overlapping while holding forward and tick with dt = 1ms
+        walk.Teleport(new Vector3(0f, 0f, 2.85f), yawRadians: 0f, pitchRadians: 0f);
+        for (int t = 0; t < 20; t++)
+        {
+            walk.Step(idx, in fwd, 0.001f, filter);
+            Assert.True(walk.Velocity.Z >= -1e-4f,
+                $"1ms forward depenetration produced reverse velocity: {walk.Velocity}");
+            Assert.True(walk.HorizontalSpeed <= walk.Config.SafeWalkSpeed() + 0.05f,
+                $"1ms forward depenetration exploded HorizontalSpeed={walk.HorizontalSpeed}, vel={walk.Velocity}");
+        }
+    }
+
+    [Fact]
+    public void WalkController_FallingGrazeOnFenceEdge82DegWallAndSteepRamp_NeverCatapultsBack()
+    {
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var idle = default(WalkInputState);
+
+        // 1. Falling at vy = -12 m/s grazing the top edge of a 0.8m BoxCollider fence
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            b.AddBoxCollider(new Vector3(0f, 0.4f, 3.0f), new Vector3(6f, 0.4f, 0.15f), Matrix4x4.Identity, 0, true, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 1.0f, 2.60f), yawRadians: 0f, pitchRadians: 0f);
+            walk.Velocity = new Vector3(0f, -12f, 0f);
+            float startZ = walk.FeetPosition.Z;
+            for (int t = 0; t < 90; t++)
+            {
+                walk.Step(idx, in idle, 1f / 60f, filter);
+                Assert.True(walk.HorizontalSpeed <= 1.0f, $"Fence edge graze catapulted avatar! t={t}, vel={walk.Velocity}, pos={walk.FeetPosition}");
+                Assert.True(walk.FeetPosition.Z >= startZ - 0.35f, $"Fence edge graze pushed avatar far back! t={t}, pos={walk.FeetPosition}");
+            }
+            Assert.True(walk.IsGrounded);
+        }
+
+        // 2. Falling at vy = -12 m/s against an 82-degree nearly-vertical MeshCollider wall
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            float run = 4.0f / MathF.Tan(82f * (MathF.PI / 180f));
+            float[] wallVerts =
+            [
+                -6f, 0f, 3.0f,
+                 6f, 0f, 3.0f,
+                 6f, 4f, 3.0f + run,
+                -6f, 4f, 3.0f + run
+            ];
+            int[] wallIdx = [0, 1, 2, 0, 2, 3];
+            int mId = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(wallVerts, wallIdx, 3)!);
+            b.AddMeshColliderInstance(mId, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 2.2f, 2.95f), yawRadians: 0f, pitchRadians: 0f);
+            walk.Velocity = new Vector3(0f, -12f, 0f);
+            float startZ = walk.FeetPosition.Z;
+            for (int t = 0; t < 90; t++)
+            {
+                walk.Step(idx, in idle, 1f / 60f, filter);
+                Assert.True(walk.HorizontalSpeed <= 0.5f, $"82-deg wall treated as steep-slope catapult! t={t}, vel={walk.Velocity}, pos={walk.FeetPosition}");
+                Assert.True(walk.FeetPosition.Z >= startZ - 0.50f, $"82-deg wall pushed avatar far back! t={t}, pos={walk.FeetPosition}");
+            }
+            Assert.True(walk.IsGrounded);
+        }
+
+        // 3. Falling at vy = -12 m/s onto a steep 65-degree MeshCollider ramp: must slide smoothly, never catapult
+        {
+            using var b = new Scene3DColliderIndexBuilder(4);
+            b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+            float[] steepVerts =
+            [
+                -6f, 0f,   2.0f,
+                 6f, 0f,   2.0f,
+                 6f, 6.4f, 5.0f,
+                -6f, 6.4f, 5.0f
+            ];
+            int[] steepIdx = [0, 1, 2, 0, 2, 3];
+            int sId = b.RegisterMeshColliderBvh(CompactMeshColliderBvh.BuildFromRightHandedTriangles(steepVerts, steepIdx, 3)!);
+            b.AddMeshColliderInstance(sId, Matrix4x4.Identity, 0, true, false, false, 1);
+            using var idx = b.Build();
+
+            var walk = new Scene3DWalkController { IsThirdPerson = false };
+            walk.Teleport(new Vector3(0f, 2.5f, 2.90f), yawRadians: 0f, pitchRadians: 0f);
+            walk.Velocity = new Vector3(0f, -12f, 0f);
+            for (int t = 0; t < 120; t++)
+            {
+                walk.Step(idx, in idle, 1f / 60f, filter);
+                Assert.True(walk.HorizontalSpeed <= 7.55f, $"65-deg ramp catapulted avatar! t={t}, speed={walk.HorizontalSpeed:F2}, vel={walk.Velocity}");
+                Assert.True(walk.FeetPosition.Z >= -2.5f, $"65-deg ramp launched avatar out of bounds! t={t}, pos={walk.FeetPosition}");
+            }
+            Assert.True(walk.IsGrounded);
+        }
+    }
+
+    [Fact]
+    public void WalkController_ThinHollowDoubleFacedMeshWall_NeverKnocksBackOrTeleportsThrough()
+    {
+        using var b = new Scene3DColliderIndexBuilder(6);
+        b.AddBoxCollider(new Vector3(0f, -0.5f, 0f), new Vector3(20f, 0.5f, 20f), Matrix4x4.Identity, 0, true, false, 0);
+        // Two closely spaced opposing thin MeshCollider faces (hollow prop/trunk/handrail at z=3.0 and z=3.15)
+        int frontId = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-12f, 12f, 0f, 4f, 3.00f, cols: 12, rows: 3));
+        int backId = b.RegisterMeshColliderBvh(BuildSubdividedWallMesh(-12f, 12f, 0f, 4f, 3.15f, cols: 12, rows: 3));
+        b.AddMeshColliderInstance(frontId, Matrix4x4.Identity, 0, true, false, false, 1);
+        b.AddMeshColliderInstance(backId, Matrix4x4.CreateRotationY(MathF.PI) * Matrix4x4.CreateTranslation(0f, 0f, 6.30f), 0, true, false, false, 2);
+        using var idx = b.Build();
+
+        var filter = ColliderQueryFilter.SolidWalkDefault;
+        var fwd = new WalkInputState(1f, 0f);
+        var sprint = new WalkInputState(1f, 0f, sprintHeld: true);
+        var walk = new Scene3DWalkController { IsThirdPerson = false };
+        float r = walk.Config.SafeRadius();
+
+        // Frontal walk + sprint against double-faced thin wall
+        walk.Teleport(new Vector3(0f, 0f, 1.5f), yawRadians: 0f, pitchRadians: 0f);
+        float maxZ = walk.FeetPosition.Z;
+        for (int t = 0; t < 180; t++)
+        {
+            float prevZ = walk.FeetPosition.Z;
+            var input = t < 90 ? fwd : sprint;
+            walk.Step(idx, in input, 1f / 60f, filter);
+            Assert.True(walk.FeetPosition.Z <= 3.00f - r + 0.02f, $"Double-faced thin wall tunneled at t={t}: pos={walk.FeetPosition}");
+            Assert.True(walk.FeetPosition.Z >= prevZ - 0.005f, $"Double-faced thin wall knocked back at t={t}: {prevZ:F4} -> {walk.FeetPosition.Z:F4}");
+            Assert.True(walk.Velocity.Z >= -1e-4f, $"Double-faced thin wall reverse velocity at t={t}: vel={walk.Velocity}");
+            if (walk.FeetPosition.Z > maxZ) maxZ = walk.FeetPosition.Z;
+        }
+        Assert.InRange(maxZ, 3.00f - r - 0.05f, 3.00f - r + 0.02f);
+
+        // Diagonal slide along double-faced thin wall must stay on front side and slide cleanly along +X
+        walk.Teleport(new Vector3(0f, 0f, 1.8f), yawRadians: MathF.PI * 0.25f, pitchRadians: 0f);
+        for (int t = 0; t < 120; t++)
+        {
+            float prevX = walk.FeetPosition.X;
+            walk.Step(idx, in fwd, 1f / 60f, filter);
+            Assert.True(walk.FeetPosition.Z <= 3.00f - r + 0.02f, $"Diagonal double-faced wall tunneled: pos={walk.FeetPosition}");
+            Assert.True(walk.FeetPosition.X >= prevX - 1e-4f, $"Diagonal double-faced wall kicked back in X: {prevX:F4} -> {walk.FeetPosition.X:F4}");
+        }
+        Assert.True(walk.FeetPosition.X > 2.5f, $"Expected smooth diagonal slide along +X, got {walk.FeetPosition}");
+    }
 }
