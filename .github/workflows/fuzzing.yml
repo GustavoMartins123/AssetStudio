@@ -2,7 +2,8 @@ name: Fuzzing
 
 # Continuous fuzzing of AssetStudio parsers, TypeTrees and containers (tools/AssetStudio.Fuzzing).
 #  (a) push / pull_request: fast deterministic smoke (fixed seed + iteration budget) + replay of the seed corpus
-#      and every committed regression reproducer, plus the xUnit ContinuousFuzzingRegressionTests.
+#      and every committed regression reproducer, plus the xUnit ContinuousFuzzingRegressionTests and
+#      FuzzTargetsAndSecurityHardeningTests.
 #  (b) nightly schedule: time-boxed continuous campaign across every target with a fresh seed.
 #  (c) workflow_dispatch: configurable target / duration / seed / memory.
 # Crash, hang, OOM and allocation-spike reproducers plus a summary are uploaded as artifacts on failure.
@@ -15,10 +16,12 @@ on:
       - 'AssetStudioUtility/**'
       - 'AssetStudio.Modding/**'
       - 'AssetStudio.Scripting/**'
+      - 'AssetStudio.Avalonia/Services/Dxil/**'
       - 'Texture2DDecoderNative/**'
       - 'Texture2DDecoderWrapper/**'
       - 'tools/AssetStudio.Fuzzing/**'
       - 'AssetStudio.Tests/ContinuousFuzzingRegressionTests.cs'
+      - 'AssetStudio.Tests/FuzzTargetsAndSecurityHardeningTests.cs'
       - '.github/workflows/fuzzing.yml'
   pull_request:
     branches: [main]
@@ -27,17 +30,19 @@ on:
       - 'AssetStudioUtility/**'
       - 'AssetStudio.Modding/**'
       - 'AssetStudio.Scripting/**'
+      - 'AssetStudio.Avalonia/Services/Dxil/**'
       - 'Texture2DDecoderNative/**'
       - 'Texture2DDecoderWrapper/**'
       - 'tools/AssetStudio.Fuzzing/**'
       - 'AssetStudio.Tests/ContinuousFuzzingRegressionTests.cs'
+      - 'AssetStudio.Tests/FuzzTargetsAndSecurityHardeningTests.cs'
       - '.github/workflows/fuzzing.yml'
   schedule:
     - cron: '17 3 * * *'
   workflow_dispatch:
     inputs:
       target:
-        description: 'Fuzz target: all, containers, serialized-file, typetrees, assets (comma separated allowed)'
+        description: 'Fuzz target: all, containers, serialized-file, typetrees, assets, compute-shader, dxil-sm6, external-middleware, archive-security (comma separated allowed)'
         required: false
         default: 'all'
       seconds:
@@ -71,6 +76,8 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      ASSETSTUDIO_FFMPEG_DIR: ${{ github.workspace }}/AssetStudio.Avalonia/Libraries/x64/ffmpeg
 
     steps:
       - name: Check out source
@@ -80,6 +87,17 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+
+      - name: Cache Linux FFmpeg shared libraries
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: AssetStudio.Avalonia/Libraries/x64/ffmpeg
+          key: ffmpeg-linux-x64-${{ hashFiles('scripts/publish-linux.sh') }}
+
+      - name: Set up Linux FFmpeg shared libraries
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: bash scripts/publish-linux.sh --stage-ffmpeg-only
 
       - name: Build Texture2DDecoderNative (Linux x64)
         run: |
@@ -112,13 +130,13 @@ jobs:
       - name: Restore tests (locked)
         run: dotnet restore AssetStudio.Tests/AssetStudio.Tests.csproj --locked-mode
 
-      - name: Continuous fuzzing regression tests
+      - name: Continuous fuzzing and security hardening regression tests
         env:
           MSBUILDDISABLENODEREUSE: '1'
           DOTNET_CLI_USE_MSBUILD_SERVER: '0'
         run: >-
           dotnet test AssetStudio.Tests/AssetStudio.Tests.csproj -c Release --no-restore
-          --filter "FullyQualifiedName~ContinuousFuzzingRegressionTests"
+          --filter "FullyQualifiedName~ContinuousFuzzingRegressionTests|FullyQualifiedName~FuzzTargetsAndSecurityHardeningTests"
           --logger "trx;LogFileName=fuzz-regressions.trx" --results-directory TestResults
 
       - name: Upload fuzzing artifacts
@@ -137,6 +155,8 @@ jobs:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      ASSETSTUDIO_FFMPEG_DIR: ${{ github.workspace }}/AssetStudio.Avalonia/Libraries/x64/ffmpeg
 
     steps:
       - name: Check out source
@@ -146,6 +166,17 @@ jobs:
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+
+      - name: Cache Linux FFmpeg shared libraries
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: AssetStudio.Avalonia/Libraries/x64/ffmpeg
+          key: ffmpeg-linux-x64-${{ hashFiles('scripts/publish-linux.sh') }}
+
+      - name: Set up Linux FFmpeg shared libraries
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: bash scripts/publish-linux.sh --stage-ffmpeg-only
 
       - name: Build Texture2DDecoderNative (Linux x64)
         run: |
@@ -173,7 +204,7 @@ jobs:
           seed="${INPUT_SEED:-}"
           memory="${INPUT_MEMORY:-3072}"
           if [ -z "$seed" ]; then seed="${GITHUB_RUN_ID}"; fi
-          if ! [[ "$target" =~ ^[a-z,-]+$ ]]; then echo "Invalid target '$target'" >&2; exit 2; fi
+          if ! [[ "$target" =~ ^[a-z0-9,-]+$ ]]; then echo "Invalid target '$target'" >&2; exit 2; fi
           if ! [[ "$seconds" =~ ^[0-9]+$ ]]; then echo "Invalid seconds '$seconds'" >&2; exit 2; fi
           if ! [[ "$seed" =~ ^(0x[0-9A-Fa-f]+|[0-9]+)$ ]]; then echo "Invalid seed '$seed'" >&2; exit 2; fi
           if ! [[ "$memory" =~ ^[0-9]+$ ]]; then echo "Invalid memory '$memory'" >&2; exit 2; fi

@@ -8,6 +8,7 @@ WORK="${FIXTURE_WORK:-${TMPDIR:-/tmp}/assetstudio-unity-fixtures}"
 OUT="${FIXTURE_OUT:-$REPO/AssetStudio.Tests/Fixtures/Unity}"
 LOGS="$WORK/asfix-logs"
 V7=7000.0.0a22
+V67=6000.7.1f1
 V5=6000.5.10f1
 V3=6000.3.18f1
 V60=6000.0.85f2
@@ -193,6 +194,7 @@ write_manifest() {
 }
 
 P7="$WORK/asfix-$V7"
+P67="$WORK/asfix-$V67"
 P5="$WORK/asfix-$V5"
 P3="$WORK/asfix-$V3"
 P60="$WORK/asfix-$V60"
@@ -217,6 +219,7 @@ PV60="$WORK/asfix-video-$V60"
 PV22="$WORK/asfix-video-$V22"
 
 rm -rf "$P7/Out/$WIN/lz4" "$P7/Out/$WIN/lzma" "$P7/Out/$WIN/raw-notypetree" \
+    "$P67/Out/$WIN/lz4" "$P67/Out/$WIN/lzma" "$P67/Out/$WIN/raw-notypetree" \
     "$P5/Out/$WIN/lz4" "$P5/Out/$WIN/lzma" "$P5/Out/$WIN/raw-notypetree" "$P5/Out/$WIN/extracted" \
     "$P5/Out/Android/lz4" "$P5/Out/Android/lzma" "$P5/Out/Android/raw-notypetree" \
     "$P5/Out/WebGL/lz4" "$P5/Out/WebGL/lzma" "$P5/Out/WebGL/raw-notypetree" "$P5/Out/Player-Mono" \
@@ -240,6 +243,9 @@ rm -rf "$P7/Out/$WIN/lz4" "$P7/Out/$WIN/lzma" "$P7/Out/$WIN/raw-notypetree" \
 
 fixture_project "$V7"
 run_method "$V7" "$P7" "$WIN" MakeAllFixture.BuildBundles "$V7-$WIN-bundles"
+
+fixture_project "$V67"
+run_method "$V67" "$P67" "$WIN" MakeAllFixture.BuildBundles "$V67-$WIN-bundles"
 
 fixture_project "$V5"
 run_method "$V5" "$P5" "$WIN" MakeAllFixture.BuildBundles "$V5-$WIN-bundles"
@@ -322,6 +328,7 @@ video_project "$V22"
 run_method "$V22" "$PV22" "$WIN" MakeVideoFixture.BuildBundles "$V22-video-$WIN"
 
 export_roundtrip_packages
+editor_roundtrip "$V67"
 editor_roundtrip "$V3"
 editor_roundtrip "$V60"
 editor_roundtrip "$V22"
@@ -329,6 +336,7 @@ editor_roundtrip "$V22"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 put "$P7/Out/$WIN/lz4/fixture" 7000.0.0a22/fixture/$WIN/lz4/fixture "$V7" "$WIN" "ChunkBasedCompression (LZ4)"
+put "$P67/Out/$WIN/lz4/fixture" 6000.7/fixture/$WIN/lz4/fixture "$V67" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$P5/Out/$WIN/lz4/fixture" 6000.5/fixture/$WIN/lz4/fixture "$V5" "$WIN" "ChunkBasedCompression (LZ4)"
 put "$P5/Out/$WIN/lzma/fixture" 6000.5/fixture/$WIN/lzma/fixture "$V5" "$WIN" "None (LZMA)"
 put "$P5/Out/$WIN/raw-notypetree/fixture" 6000.5/fixture/$WIN/raw-notypetree/fixture "$V5" "$WIN" "UncompressedAssetBundle, DisableWriteTypeTree"

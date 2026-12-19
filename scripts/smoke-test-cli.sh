@@ -82,6 +82,50 @@ if [[ "$update_help_out" != *"--check"* || "$update_help_out" != *"--status"* ]]
   exit 1
 fi
 
+echo "[smoke] Checking middleware-modules --format json and middleware/compute help..."
+mw_modules_json="$("$cli_bin" middleware-modules --format json)"
+python3 - "$mw_modules_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["schemaVersion"] == 1, data
+assert data["moduleCount"] >= 5, data
+modules = data["modules"]
+assert len(modules) == data["moduleCount"], data
+ids = {m["moduleId"] for m in modules}
+expected = {"criware-audio", "external-auxiliary", "external-video", "fmod-audio", "wwise-audio"}
+assert expected.issubset(ids), f"Missing modules: {expected - ids}"
+PY
+
+mw_inspect_help="$("$cli_bin" middleware-inspect --help)"
+for flag in --key-profile --hca-subkey --fmod-key --fmod-xor-mode; do
+  if [[ "$mw_inspect_help" != *"$flag"* ]]; then
+    echo "middleware-inspect --help output missing expected option '$flag'." >&2
+    exit 1
+  fi
+done
+
+mw_export_help="$("$cli_bin" middleware-export --help)"
+for flag in --key-profile --hca-subkey --fmod-key --fmod-xor-mode --decode-audio; do
+  if [[ "$mw_export_help" != *"$flag"* ]]; then
+    echo "middleware-export --help output missing expected option '$flag'." >&2
+    exit 1
+  fi
+done
+
+mw_demux_help="$("$cli_bin" middleware-demux --help)"
+for flag in --key-profile --hca-subkey --fmod-key --fmod-xor-mode --decode-audio; do
+  if [[ "$mw_demux_help" != *"$flag"* ]]; then
+    echo "middleware-demux --help output missing expected option '$flag'." >&2
+    exit 1
+  fi
+done
+
+compute_help_out="$("$cli_bin" compute inspect --help)"
+if [[ "$compute_help_out" != *"--platform"* || "$compute_help_out" != *"--format"* ]]; then
+  echo "compute inspect --help output missing expected options." >&2
+  exit 1
+fi
+
 echo "[smoke] Checking offline update --status --json..."
 update_status_json="$("$cli_bin" update --status --json)"
 python3 - "$update_status_json" <<'PY'
@@ -319,6 +363,31 @@ assert data["schemaVersion"] == 1 and data["status"] == "Completed", data
 with open(sys.argv[2], "rb") as fh:
     assert fh.read(4) == b"glTF"
 PY
+
+  echo "[smoke] Checking ComputeShader list and compute inspect on fixture..."
+  cs_list_json="$("$cli_bin" list --no-local-profiles --no-decompression-cache "$fixture_bundle" --type ComputeShader --json)"
+  cs_count="$(python3 - "$cs_list_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["schemaVersion"] == 1, data
+print(int(data["count"]))
+PY
+)"
+  if [[ "$cs_count" -gt 0 ]]; then
+    compute_json="$("$cli_bin" compute inspect --no-local-profiles --no-decompression-cache "$fixture_bundle" --format json)"
+    python3 - "$compute_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+assert data["schemaVersion"] == 1, data
+assert data["command"] == "compute inspect", data
+assert data["count"] >= 1 and data["failedCount"] == 0, data
+first = data["computeShaders"][0]
+assert first["success"] is True, first
+assert first["trailingBytes"] == 0, first
+assert len(first["variants"]) >= 1, first
+print(f"[smoke] Verified compute inspect for '{first['name']}' ({first['variantCount']} variants, {first['kernelCount']} kernels, 0 trailing bytes).")
+PY
+  fi
 fi
 
 echo "[smoke] All AssetStudio.CLI smoke checks passed!"

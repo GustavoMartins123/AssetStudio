@@ -103,6 +103,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$cliDir/x64" | Out-Null
           Copy-Item -LiteralPath "Texture2DDecoderNative/bin/x64/Release/Texture2DDecoderNative.dll" -Destination "$cliDir/x64/"
           pwsh -File scripts/smoke-test-cli.ps1 -CliExecutable (Join-Path $cliDir "AssetStudio.CLI.exe") -RequireNativeDecoder -FixturePath "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
+          pwsh -File scripts/smoke-test-cli.ps1 -CliExecutable (Join-Path $cliDir "AssetStudio.CLI.exe") -RequireNativeDecoder -FixturePath "AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture"
 
       - name: Upload AssetStudio.CLI (win-x64) Artifact
         uses: actions/upload-artifact@v4

@@ -1,0 +1,260 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Xunit;
+
+namespace AssetStudio.Tests;
+
+public sealed class CiWorkflowAndSmokeScriptParityTests
+{
+    private const string Fixture6000_5 = "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture";
+    private const string Fixture6000_7 = "AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture";
+
+    private static readonly string[] ExpectedFuzzTargets =
+    {
+        "containers",
+        "serialized-file",
+        "typetrees",
+        "assets",
+        "compute-shader",
+        "dxil-sm6",
+        "external-middleware",
+        "archive-security"
+    };
+
+    private static readonly string[] ExpectedRoundtripVersions =
+    {
+        "2022.3.62f3",
+        "6000.0.85f2",
+        "6000.3.18f1",
+        "6000.7.1f1"
+    };
+
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "AssetStudio.sln")))
+            {
+                return dir.FullName;
+            }
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not locate repository root containing AssetStudio.sln.");
+    }
+
+    private static string ReadRepoFile(params string[] relativeParts)
+    {
+        var path = Path.Combine(new[] { FindRepoRoot() }.Concat(relativeParts).ToArray());
+        Assert.True(File.Exists(path), $"Expected repository file missing: {string.Join('/', relativeParts)}");
+        return File.ReadAllText(path);
+    }
+
+    private static string ExtractSection(string content, string startMarker, string? endMarker)
+    {
+        int start = content.IndexOf(startMarker, StringComparison.Ordinal);
+        Assert.True(start >= 0, $"Missing section marker '{startMarker}'.");
+        if (endMarker == null)
+        {
+            return content[start..];
+        }
+        int end = content.IndexOf(endMarker, start + startMarker.Length, StringComparison.Ordinal);
+        Assert.True(end > start, $"Missing end marker '{endMarker}' after '{startMarker}'.");
+        return content[start..end];
+    }
+
+    private static void AssertBasicYamlIntegrity(string content, string fileName)
+    {
+        Assert.False(string.IsNullOrWhiteSpace(content), $"{fileName} is empty.");
+        var lines = content.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var line = lines[i];
+            if (line.Length == 0 || line.TrimStart().StartsWith('#'))
+            {
+                continue;
+            }
+            int leadingWhitespace = line.Length - line.TrimStart().Length;
+            Assert.False(
+                line.Take(leadingWhitespace).Contains('\t'),
+                $"{fileName}:{i + 1} uses tabs for YAML indentation.");
+        }
+        Assert.Contains("\nname:", "\n" + content, StringComparison.Ordinal);
+        Assert.Contains("\non:", "\n" + content, StringComparison.Ordinal);
+        Assert.Contains("\njobs:", "\n" + content, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FuzzingWorkflow_ListsAllTargets_TriggersOnDxilAndHardeningTests_AndStagesFfmpeg()
+    {
+        var repoRoot = FindRepoRoot();
+        var targetsDir = Path.Combine(repoRoot, "tools", "AssetStudio.Fuzzing", "Targets");
+        var discoveredTargets = Directory.EnumerateFiles(targetsDir, "*.cs")
+            .SelectMany(file => Regex.Matches(File.ReadAllText(file), @"public\s+string\s+Name\s*=>\s*""([^""]+)""\s*;")
+                .Select(m => m.Groups[1].Value))
+            .OrderBy(x => x, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(ExpectedFuzzTargets.OrderBy(x => x, StringComparer.Ordinal), discoveredTargets);
+
+        var yaml = ReadRepoFile(".github", "workflows", "fuzzing.yml");
+        AssertBasicYamlIntegrity(yaml, "fuzzing.yml");
+
+        var pushSection = ExtractSection(yaml, "\n  push:", "\n  pull_request:");
+        var prSection = ExtractSection(yaml, "\n  pull_request:", "\n  schedule:");
+        foreach (var (name, section) in new[] { ("push", pushSection), ("pull_request", prSection) })
+        {
+            Assert.True(
+                section.Contains("'AssetStudio.Avalonia/Services/Dxil/**'", StringComparison.Ordinal),
+                $"fuzzing.yml {name}.paths is missing AssetStudio.Avalonia/Services/Dxil/**");
+            Assert.True(
+                section.Contains("'AssetStudio.Tests/FuzzTargetsAndSecurityHardeningTests.cs'", StringComparison.Ordinal),
+                $"fuzzing.yml {name}.paths is missing AssetStudio.Tests/FuzzTargetsAndSecurityHardeningTests.cs");
+        }
+
+        var dispatchSection = ExtractSection(yaml, "\n  workflow_dispatch:", "\npermissions:");
+        var descriptionMatch = Regex.Match(dispatchSection, @"description:\s*'([^']+)'");
+        Assert.True(descriptionMatch.Success, "Missing workflow_dispatch.inputs.target.description.");
+        var description = descriptionMatch.Groups[1].Value;
+        Assert.Contains("all", description, StringComparison.Ordinal);
+        foreach (var target in ExpectedFuzzTargets)
+        {
+            Assert.Contains(target, description, StringComparison.Ordinal);
+        }
+
+        var smokeSection = ExtractSection(yaml, "\n  smoke:", "\n  campaign:");
+        var campaignSection = ExtractSection(yaml, "\n  campaign:", null);
+        foreach (var (jobName, section) in new[] { ("smoke", smokeSection), ("campaign", campaignSection) })
+        {
+            Assert.True(
+                section.Contains("actions/cache@v4", StringComparison.Ordinal),
+                $"fuzzing.yml {jobName} job must cache FFmpeg libraries.");
+            Assert.True(
+                section.Contains("AssetStudio.Avalonia/Libraries/x64/ffmpeg", StringComparison.Ordinal),
+                $"fuzzing.yml {jobName} job must cache AssetStudio.Avalonia/Libraries/x64/ffmpeg.");
+            Assert.True(
+                section.Contains("scripts/publish-linux.sh --stage-ffmpeg-only", StringComparison.Ordinal),
+                $"fuzzing.yml {jobName} job must stage FFmpeg via scripts/publish-linux.sh --stage-ffmpeg-only.");
+            Assert.True(
+                section.Contains("ASSETSTUDIO_FFMPEG_DIR:", StringComparison.Ordinal),
+                $"fuzzing.yml {jobName} job must expose ASSETSTUDIO_FFMPEG_DIR.");
+
+            int ffmpegStepIdx = section.IndexOf("--stage-ffmpeg-only", StringComparison.Ordinal);
+            int runFuzzIdx = jobName == "smoke"
+                ? section.IndexOf("--replay tools/AssetStudio.Fuzzing/Corpus", StringComparison.Ordinal)
+                : section.IndexOf("Run continuous campaign", StringComparison.Ordinal);
+            Assert.True(ffmpegStepIdx >= 0 && runFuzzIdx > ffmpegStepIdx,
+                $"fuzzing.yml {jobName} job must stage FFmpeg before running the fuzzer.");
+        }
+
+        Assert.Contains(
+            "FullyQualifiedName~ContinuousFuzzingRegressionTests|FullyQualifiedName~FuzzTargetsAndSecurityHardeningTests",
+            smokeSection,
+            StringComparison.Ordinal);
+
+        var targetRegexMatch = Regex.Match(campaignSection, @"\[\[\s*""\$target""\s*=~\s*(.+?)\s*\]\]");
+        Assert.True(targetRegexMatch.Success, "Missing target validation regex in fuzzing.yml campaign job.");
+        var targetRegex = new Regex(targetRegexMatch.Groups[1].Value, RegexOptions.CultureInvariant);
+        Assert.True(targetRegex.IsMatch("all"), $"Target regex '{targetRegex}' must accept 'all'.");
+        foreach (var target in ExpectedFuzzTargets)
+        {
+            Assert.True(targetRegex.IsMatch(target), $"Target regex '{targetRegex}' must accept '{target}'.");
+        }
+        Assert.True(targetRegex.IsMatch("compute-shader,dxil-sm6"), $"Target regex '{targetRegex}' must accept comma-separated targets.");
+        Assert.False(targetRegex.IsMatch("dxil-sm6;id"), $"Target regex '{targetRegex}' must reject shell metacharacters.");
+        Assert.False(targetRegex.IsMatch("DXIL-SM6"), $"Target regex '{targetRegex}' must reject uppercase target names.");
+        Assert.False(targetRegex.IsMatch(string.Empty), $"Target regex '{targetRegex}' must reject empty target.");
+    }
+
+    [Fact]
+    public void CiWorkflows_SmokeTestBothUnity6000_5And6000_7Fixtures()
+    {
+        var repoRoot = FindRepoRoot();
+        Assert.True(File.Exists(Path.Combine(repoRoot, Fixture6000_5.Replace('/', Path.DirectorySeparatorChar))));
+        Assert.True(File.Exists(Path.Combine(repoRoot, Fixture6000_7.Replace('/', Path.DirectorySeparatorChar))));
+
+        var manifestJson = JsonDocument.Parse(ReadRepoFile("AssetStudio.Tests", "Fixtures", "Unity", "manifest.json"));
+        using (manifestJson)
+        {
+            var paths = manifestJson.RootElement.GetProperty("files")
+                .EnumerateArray()
+                .Select(e => e.GetProperty("path").GetString())
+                .ToHashSet(StringComparer.Ordinal);
+            Assert.Contains("6000.5/fixture/StandaloneWindows64/lz4/fixture", paths);
+            Assert.Contains("6000.7/fixture/StandaloneWindows64/lz4/fixture", paths);
+        }
+
+        foreach (var workflowName in new[] { "build.yml", "avalonia.yml", "cli-portability.yml" })
+        {
+            var yaml = ReadRepoFile(".github", "workflows", workflowName);
+            AssertBasicYamlIntegrity(yaml, workflowName);
+            Assert.Contains(Fixture6000_5, yaml, StringComparison.Ordinal);
+            Assert.Contains(Fixture6000_7, yaml, StringComparison.Ordinal);
+        }
+
+        var portability = ReadRepoFile(".github", "workflows", "cli-portability.yml");
+        Assert.Contains("compute inspect", portability, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CliSmokeScripts_PowerShellAndBash_MaintainMiddlewareAndComputeParity()
+    {
+        var ps1 = ReadRepoFile("scripts", "smoke-test-cli.ps1");
+        var sh = ReadRepoFile("scripts", "smoke-test-cli.sh");
+
+        var requiredTokens = new[]
+        {
+            "middleware-modules",
+            "--format",
+            "middleware-inspect",
+            "middleware-export",
+            "middleware-demux",
+            "--key-profile",
+            "--hca-subkey",
+            "--fmod-key",
+            "--fmod-xor-mode",
+            "--decode-audio",
+            "criware-audio",
+            "external-auxiliary",
+            "external-video",
+            "fmod-audio",
+            "wwise-audio",
+            "ComputeShader",
+            "compute inspect",
+            "trailingBytes"
+        };
+
+        foreach (var token in requiredTokens)
+        {
+            Assert.True(ps1.Contains(token, StringComparison.Ordinal), $"smoke-test-cli.ps1 missing '{token}'.");
+            Assert.True(sh.Contains(token, StringComparison.Ordinal), $"smoke-test-cli.sh missing '{token}'.");
+        }
+
+        Assert.Contains("[string]$FixturePath = \"\"", ps1, StringComparison.Ordinal);
+        Assert.Contains("--fixture)", sh, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnityFixtureAndRoundtripScripts_IncludeUnity6000_7InVersionMatrix()
+    {
+        var generateSh = ReadRepoFile("tools", "unity-fixtures", "generate.sh");
+        Assert.Contains("V67=6000.7.1f1", generateSh, StringComparison.Ordinal);
+        Assert.Contains("P67=\"$WORK/asfix-$V67\"", generateSh, StringComparison.Ordinal);
+        Assert.Contains("fixture_project \"$V67\"", generateSh, StringComparison.Ordinal);
+        Assert.Contains("run_method \"$V67\" \"$P67\" \"$WIN\" MakeAllFixture.BuildBundles", generateSh, StringComparison.Ordinal);
+        Assert.Contains("editor_roundtrip \"$V67\"", generateSh, StringComparison.Ordinal);
+        Assert.Contains("6000.7/fixture/$WIN/lz4/fixture", generateSh, StringComparison.Ordinal);
+
+        var roundtripPs1 = ReadRepoFile("tools", "unity-fixtures", "run-unity-roundtrip.ps1");
+        var srpRoundtripSh = ReadRepoFile("tools", "unity-fixtures", "srp-roundtrip.sh");
+        foreach (var version in ExpectedRoundtripVersions)
+        {
+            Assert.Contains(version, roundtripPs1, StringComparison.Ordinal);
+            Assert.Contains(version, srpRoundtripSh, StringComparison.Ordinal);
+        }
+    }
+}

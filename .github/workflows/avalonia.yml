@@ -106,6 +106,7 @@ jobs:
           mkdir -p "$cli_dir/x64"
           cp Texture2DDecoderNative/build/libTexture2DDecoderNative.so "$cli_dir/x64/"
           bash scripts/smoke-test-cli.sh "$cli_dir/AssetStudio.CLI" --require-native-decoder --fixture "AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture"
+          bash scripts/smoke-test-cli.sh "$cli_dir/AssetStudio.CLI" --require-native-decoder --fixture "AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture"
 
       - name: Upload AssetStudio.CLI (linux-x64) Artifact
         uses: actions/upload-artifact@v4

@@ -50,7 +50,7 @@ jobs:
           cmake --build native-build --config Release --parallel
           cmake --install native-build --config Release --prefix "package/$arch"
           tar -czf "AssetStudio.CLI-${{ matrix.rid }}.tar.gz" -C package .
-      - name: Extract the archive and verify a compressed texture
+      - name: Extract the archive and verify compressed textures and ComputeShader inspection
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -61,16 +61,31 @@ jobs:
             $version = & $cli --version
             if ($version -cne "AssetStudio.CLI v$env:RELEASE_VERSION") { throw "Unexpected CLI version: $version" }
           }
-          & $cli export --no-local-profiles --no-decompression-cache AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture --type Texture2D --image-format bmp --output decoded
-          $bytes = [IO.File]::ReadAllBytes('decoded/Texture2D/tex_dxt1.bmp')
-          $width = [BitConverter]::ToInt32($bytes, 18)
-          $height = [BitConverter]::ToInt32($bytes, 22)
-          $offset = [BitConverter]::ToInt32($bytes, 10)
-          if ($width -ne 64 -or $height -ne 64 -or $bytes.Length -ne $offset + 64 * 64 * 4) { throw 'Invalid BMP dimensions or length.' }
-          # The corpus has a solid white 6x6 square at the top left and a red gradient across the bottom.
-          $white = $offset + 63 * 64 * 4
-          if ($bytes[$white] -ne 255 -or $bytes[$white+1] -ne 255 -or $bytes[$white+2] -ne 255) { throw 'White reference pixel mismatch.' }
-          if ($bytes[$offset+2] -gt 48 -or $bytes[$offset+63*4+2] -lt 207) { throw 'Red gradient mismatch.' }
+          $fixtures = @(
+            @{ Version = '6000.5'; Path = 'AssetStudio.Tests/Fixtures/Unity/6000.5/fixture/StandaloneWindows64/lz4/fixture'; ExpectCompute = $false },
+            @{ Version = '6000.7'; Path = 'AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture'; ExpectCompute = $true }
+          )
+          foreach ($fixture in $fixtures) {
+            $outDir = "decoded/$($fixture.Version)"
+            & $cli export --no-local-profiles --no-decompression-cache $fixture.Path --type Texture2D --image-format bmp --output $outDir
+            $bytes = [IO.File]::ReadAllBytes("$outDir/Texture2D/tex_dxt1.bmp")
+            $width = [BitConverter]::ToInt32($bytes, 18)
+            $height = [BitConverter]::ToInt32($bytes, 22)
+            $offset = [BitConverter]::ToInt32($bytes, 10)
+            if ($width -ne 64 -or $height -ne 64 -or $bytes.Length -ne $offset + 64 * 64 * 4) { throw "Invalid BMP dimensions or length for $($fixture.Version)." }
+            # The corpus has a solid white 6x6 square at the top left and a red gradient across the bottom.
+            $white = $offset + 63 * 64 * 4
+            if ($bytes[$white] -ne 255 -or $bytes[$white+1] -ne 255 -or $bytes[$white+2] -ne 255) { throw "White reference pixel mismatch for $($fixture.Version)." }
+            if ($bytes[$offset+2] -gt 48 -or $bytes[$offset+63*4+2] -lt 207) { throw "Red gradient mismatch for $($fixture.Version)." }
+            if ($fixture.ExpectCompute) {
+              $computeRaw = & $cli compute inspect --no-local-profiles --no-decompression-cache $fixture.Path --format json
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($computeRaw -join "`n"))) { throw "compute inspect failed for $($fixture.Version)." }
+              $computeJson = ($computeRaw -join "`n") | ConvertFrom-Json
+              if ($computeJson.schemaVersion -ne 1 -or $computeJson.command -ne 'compute inspect' -or $computeJson.count -lt 1 -or $computeJson.failedCount -ne 0) {
+                throw "Unexpected compute inspect JSON for $($fixture.Version)."
+              }
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: portable-cli-${{ matrix.rid }}

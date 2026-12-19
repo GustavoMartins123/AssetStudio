@@ -174,6 +174,57 @@ try {
         throw "update --help failed or missing --check / --status options."
     }
 
+    Write-Host "[smoke] Checking middleware-modules --format json and middleware/compute help..."
+    $mwModulesRes = Invoke-Cli @("middleware-modules", "--format", "json")
+    if ($mwModulesRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($mwModulesRes.StdOut)) {
+        throw "middleware-modules --format json failed with exit code $($mwModulesRes.ExitCode). StdErr: $($mwModulesRes.StdErr)"
+    }
+    $mwModulesJson = $mwModulesRes.StdOut | ConvertFrom-Json
+    if ($mwModulesJson.schemaVersion -ne 1 -or $mwModulesJson.moduleCount -lt 5 -or $mwModulesJson.modules.Count -ne $mwModulesJson.moduleCount) {
+        throw "Unexpected middleware-modules --format json payload: $($mwModulesRes.StdOut)"
+    }
+    $mwIds = @($mwModulesJson.modules | ForEach-Object { $_.moduleId })
+    foreach ($expectedId in @("criware-audio", "external-auxiliary", "external-video", "fmod-audio", "wwise-audio")) {
+        if ($mwIds -notcontains $expectedId) {
+            throw "middleware-modules --format json missing expected module '$expectedId'."
+        }
+    }
+
+    $mwInspectHelpRes = Invoke-Cli @("middleware-inspect", "--help")
+    if ($mwInspectHelpRes.ExitCode -ne 0) {
+        throw "middleware-inspect --help failed with exit code $($mwInspectHelpRes.ExitCode). StdErr: $($mwInspectHelpRes.StdErr)"
+    }
+    foreach ($flag in @("--key-profile", "--hca-subkey", "--fmod-key", "--fmod-xor-mode")) {
+        if ($mwInspectHelpRes.StdOut -notmatch [regex]::Escape($flag)) {
+            throw "middleware-inspect --help missing expected option '$flag'."
+        }
+    }
+
+    $mwExportHelpRes = Invoke-Cli @("middleware-export", "--help")
+    if ($mwExportHelpRes.ExitCode -ne 0) {
+        throw "middleware-export --help failed with exit code $($mwExportHelpRes.ExitCode). StdErr: $($mwExportHelpRes.StdErr)"
+    }
+    foreach ($flag in @("--key-profile", "--hca-subkey", "--fmod-key", "--fmod-xor-mode", "--decode-audio")) {
+        if ($mwExportHelpRes.StdOut -notmatch [regex]::Escape($flag)) {
+            throw "middleware-export --help missing expected option '$flag'."
+        }
+    }
+
+    $mwDemuxHelpRes = Invoke-Cli @("middleware-demux", "--help")
+    if ($mwDemuxHelpRes.ExitCode -ne 0) {
+        throw "middleware-demux --help failed with exit code $($mwDemuxHelpRes.ExitCode). StdErr: $($mwDemuxHelpRes.StdErr)"
+    }
+    foreach ($flag in @("--key-profile", "--hca-subkey", "--fmod-key", "--fmod-xor-mode", "--decode-audio")) {
+        if ($mwDemuxHelpRes.StdOut -notmatch [regex]::Escape($flag)) {
+            throw "middleware-demux --help missing expected option '$flag'."
+        }
+    }
+
+    $computeHelpRes = Invoke-Cli @("compute", "inspect", "--help")
+    if ($computeHelpRes.ExitCode -ne 0 -or $computeHelpRes.StdOut -notmatch "--platform" -or $computeHelpRes.StdOut -notmatch "--format") {
+        throw "compute inspect --help failed or missing expected options."
+    }
+
     Write-Host "[smoke] Checking offline update --status --json..."
     $updateStatusRes = Invoke-Cli @("update", "--status", "--json")
     if ($updateStatusRes.ExitCode -ne 0) { throw "update --status --json failed with exit code $($updateStatusRes.ExitCode). StdErr: $($updateStatusRes.StdErr)" }
@@ -336,6 +387,31 @@ try {
         if (-not (Test-Path -LiteralPath $sceneOutFile)) { throw "Expected scene GLB missing: $sceneOutFile" }
         $glbHeader = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($sceneOutFile), 0, 4)
         if ($glbHeader -ne "glTF") { throw "Exported scene GLB magic mismatch: '$glbHeader'." }
+
+        Write-Host "[smoke] Checking ComputeShader list and compute inspect on fixture..."
+        $csListRes = Invoke-Cli @("list", "--no-local-profiles", "--no-decompression-cache", $FixturePath, "--type", "ComputeShader", "--json")
+        if ($csListRes.ExitCode -ne 0) {
+            throw "Fixture list --type ComputeShader failed with exit code $($csListRes.ExitCode). StdErr: $($csListRes.StdErr)"
+        }
+        $csListJson = $csListRes.StdOut | ConvertFrom-Json
+        if ($csListJson.schemaVersion -ne 1) {
+            throw "Unexpected list --type ComputeShader JSON: $($csListRes.StdOut)"
+        }
+        if ($csListJson.count -gt 0) {
+            $computeRes = Invoke-Cli @("compute", "inspect", "--no-local-profiles", "--no-decompression-cache", $FixturePath, "--format", "json")
+            if ($computeRes.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($computeRes.StdOut)) {
+                throw "Fixture compute inspect failed with exit code $($computeRes.ExitCode). StdErr: $($computeRes.StdErr)"
+            }
+            $computeJson = $computeRes.StdOut | ConvertFrom-Json
+            if ($computeJson.schemaVersion -ne 1 -or $computeJson.command -ne "compute inspect" -or $computeJson.count -lt 1 -or $computeJson.failedCount -ne 0) {
+                throw "Unexpected fixture compute inspect JSON: $($computeRes.StdOut)"
+            }
+            $firstCs = $computeJson.computeShaders[0]
+            if (-not $firstCs.success -or $firstCs.trailingBytes -ne 0 -or $firstCs.variants.Count -lt 1) {
+                throw "ComputeShader inspection reported invalid result for '$($firstCs.name)' (success=$($firstCs.success), trailingBytes=$($firstCs.trailingBytes), variants=$($firstCs.variants.Count))."
+            }
+            Write-Host "[smoke] Verified compute inspect for '$($firstCs.name)' ($($firstCs.variantCount) variants, $($firstCs.kernelCount) kernels, 0 trailing bytes)."
+        }
     }
 
     Write-Host "[smoke] All AssetStudio.CLI smoke checks passed!"

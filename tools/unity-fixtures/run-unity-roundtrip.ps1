@@ -14,7 +14,7 @@ param(
     [string]$UnityEditorExe = "",
     [string]$UnityEditorsDir = "",
     [string[]]$Pipelines = @("builtin", "urp", "hdrp"),
-    [string[]]$UnityVersions = @("2022.3.62f3", "6000.0.85f2", "6000.3.18f1"),
+    [string[]]$UnityVersions = @("2022.3.62f3", "6000.0.85f2", "6000.3.18f1", "6000.7.1f1"),
     [string]$WorkDir = "",
     [string]$ReportDir = "",
     [switch]$RequireUnityEditor,
