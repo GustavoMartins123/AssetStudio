@@ -2829,7 +2829,8 @@ public partial class MainWindow
         }
 
         var snapshot = request.Snapshot;
-        bool useVulkan = ShaderPreviewRendererFactory.IsExplicitVulkanRequested;
+        bool useVulkan = ShaderPreviewRendererFactory.Default.PreferredBackend
+            == ShaderPreviewBackendKind.Vulkan;
         long? preferredLuid = GLPreviewControl?.PreferredD3D11AdapterLuid;
         bool enableSharedPresent = GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
         if (useVulkan)
@@ -2838,7 +2839,7 @@ public partial class MainWindow
             {
                 throw new Scene3DShaderDeviceInitializationException(
                     GLPreviewControl?.VulkanZeroCopyUnavailableReason
-                    ?? "Explicit Vulkan shader backend requires initialized OpenGL external-memory interop.",
+                    ?? "Vulkan shader preview requires a shared viewport.",
                     new PlatformNotSupportedException("Vulkan zero-copy viewport interop is unavailable."));
             }
 

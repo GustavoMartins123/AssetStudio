@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Pipelines;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -110,6 +111,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bool DepthOnly,
             bool FrontCounterClockwise,
             PreviewTextureFormat[]? ColorTargetFormats,
+            SharedTextureSlots? SharedFragmentTextures,
             PreviewVertexLayoutKind VertexLayout = PreviewVertexLayoutKind.Monolithic240);
 
         internal readonly record struct SharedTextureKey(
@@ -864,7 +866,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         public int MeshCount => _meshCount;
 
-        public int CachedTextureCount => _sharedTextures.Count;
+        public int CachedTextureCount => _sharedTextures.Count + (_terrainLayers?.Values.Count(static layer => layer.Layer == 0) ?? 0);
 
         public int CachedPipelineCount => _pipelines.Count;
 
@@ -1105,6 +1107,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         {
                             draw = draw with { Pass = draw.Pass with { State = draw.Pass.State with { ColorMask = 15, Blend = false } } };
                         }
+                        if (!depthOnly && _device is OpenGlPreviewDevice gl &&
+                            draw.Pass.ShaderName == HdrpTerrainLit.ShaderName)
+                            draw = PrepareTerrainLayerTextures(gl, scene, draw, grabTextures, materialTextures);
                         var gpu = depthOnly ? GetDepthPassMeta(draw.Pass) : GetPass(draw.Pass, effectiveFormats);
                         Dictionary<string, NumericsVector4>? ownValuesTarget = null;
                         IReadOnlyDictionary<string, NumericsVector4> effectiveFrameValues = frameValues;
@@ -2073,6 +2078,67 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             return scene with { Textures = stripped };
         }
 
+        private Dictionary<SharedTextureKey, (ShaderPreviewRenderer.GpuTexture Array, int Layer)>? _terrainLayers;
+
+        private ShaderPreviewDraw PrepareTerrainLayerTextures(OpenGlPreviewDevice gl, ShaderPreviewScene scene,
+            ShaderPreviewDraw draw, HashSet<string> grabTextures, Dictionary<string, ShaderPreviewRenderer.GpuTexture> materialTextures)
+        {
+            if (!gl.ContextCapabilities.SupportsGl43 || !draw.Pass.Fragment.Bytecode.AsSpan().StartsWith("DXBC"u8))
+                return HdrpTerrainLit.ShareLayerTextures(draw, scene.Textures);
+
+            var candidates = HdrpTerrainLit.GetArrayCandidates(draw, scene, grabTextures);
+            var groups = candidates
+                .Where(map => !materialTextures.ContainsKey(map.Name) && gl.CanUploadLayerArray(map.Texture))
+                .Select(map => (Map: map, Key: SharedTextureKey.Create(map.Texture)))
+                .GroupBy(entry => (entry.Map.Family, entry.Map.Sampler, Layout: entry.Key with { AssetCacheKey = null }));
+            Dictionary<int, (int Source, int Layer)>? slots = null;
+            foreach (var group in groups)
+            {
+                var pending = group.Where(entry => entry.Map.Texture.Pixels.Length > 0
+                        && !_sharedTextures.ContainsKey(entry.Key) && _terrainLayers?.ContainsKey(entry.Key) != true)
+                    .DistinctBy(entry => entry.Key).ToArray();
+                if (pending.Length > 1)
+                {
+                    var layers = pending.Select(entry => entry.Map.Texture).ToArray();
+                    var array = CreateTerrainTexture(gl, layers[0], gl.UploadLayerArray(layers));
+                    _terrainLayers ??= new();
+                    for (int i = 0; i < layers.Length; i++)
+                    {
+                        var texture = layers[i];
+                        _terrainLayers.Add(pending[i].Key, (array, i));
+                        _residentTextureStubs.TryAdd((texture.AssetCacheKey!, texture.Srgb, texture.Dimension),
+                            texture.ToGpuResidentStub());
+                    }
+                }
+
+                if (_terrainLayers == null) continue;
+                var sources = new Dictionary<GpuTextureHandle, int>();
+                foreach (var (map, key) in group)
+                {
+                    if (!_terrainLayers.TryGetValue(key, out var layer)) continue;
+                    sources.TryAdd(layer.Array.Image, map.Slot);
+                    (slots ??= []).Add(map.Slot, (sources[layer.Array.Image], layer.Layer));
+                    materialTextures[map.Name] = layer.Array;
+                }
+            }
+            return HdrpTerrainLit.ShareLayerTextures(draw, scene.Textures, slots);
+        }
+
+        private static ShaderPreviewRenderer.GpuTexture CreateTerrainTexture(OpenGlPreviewDevice gl,
+            ShaderPreviewTexture texture, GpuTextureHandle image)
+        {
+            try
+            {
+                return new(image, gl.CreateSampler(new PreviewSamplerDesc(texture.Filter, texture.Wrap,
+                    texture.Anisotropy, texture.MipBias, WrapV: texture.WrapV, WrapW: texture.WrapW)));
+            }
+            catch
+            {
+                gl.DestroyTexture(image);
+                throw;
+            }
+        }
+
         private ShaderPreviewRenderer.GpuTexture GetOrUploadSharedTexture(
             ShaderPreviewTexture texture,
             string name,
@@ -2101,13 +2167,20 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             var key = SharedTextureKey.Create(texture, effectiveGenMips);
             if (!_sharedTextures.TryGetValue(key, out var gpu))
             {
-                if (texture.IsGpuResidentStub)
+                if (_terrainLayers != null && _terrainLayers.TryGetValue(key, out var layer))
+                {
+                    var gl = (OpenGlPreviewDevice)_device;
+                    gpu = CreateTerrainTexture(gl, texture, gl.CreateLayerView(layer.Array.Image, layer.Layer));
+                }
+                else if (texture.IsGpuResidentStub)
                 {
                     throw new InvalidOperationException(
                         $"GPU-resident texture stub '{texture.AssetCacheKey}' ('{name}') was not found in the active renderer's shared texture cache.");
                 }
-
-                gpu = ShaderPreviewRenderer.UploadTexture(_device, texture, name, mutable: false, generateMips: effectiveGenMips);
+                else
+                {
+                    gpu = ShaderPreviewRenderer.UploadTexture(_device, texture, name, mutable: false, generateMips: effectiveGenMips);
+                }
                 _sharedTextures.Add(key, gpu);
             }
 
@@ -2275,6 +2348,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 depthOnly,
                 frontCounterClockwise,
                 targetFormats,
+                includeFragment ? fragment?.SharedTextures : null,
                 vertexLayout);
             if (_pipelines.TryGetValue(key, out var cached))
             {
@@ -2817,6 +2891,13 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         ReleaseTexture(gpu.Image);
                         ReleaseSampler(gpu.Sampler);
                     }
+                    if (_terrainLayers != null)
+                        foreach (var layer in _terrainLayers.Values)
+                            if (layer.Layer == 0)
+                            {
+                                ReleaseTexture(layer.Array.Image);
+                                ReleaseSampler(layer.Array.Sampler);
+                            }
                     ReleaseBuffer(_defaultVertexStreamBuffer);
                     _defaultVertexStreamBuffer = default;
                     ReleaseBuffer(_cbRingBuffer);
@@ -2889,6 +2970,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             finally
             {
                 _residentTextureStubs.Clear();
+                _terrainLayers?.Clear();
                 _sharedTextures.Clear();
                 _texturesByReference.Clear();
                 Array.Clear(_denseMaterials, 0, _materialSlotHighWater);

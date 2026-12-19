@@ -44,8 +44,35 @@ namespace AssetStudio
     }
     public sealed record ShaderPreviewSpecializationConstant(string Name, int Slot, uint EncodedData = 0);
     public enum ShaderPreviewProgramKind { Pixel, Vertex, Geometry, Hull, Domain, Compute }
+    internal sealed class SharedTextureSlots : IEquatable<SharedTextureSlots>
+    {
+        private readonly (int Slot, int Source, int Layer)[] _pairs;
+        private readonly int _hash;
+
+        internal SharedTextureSlots(List<(int Slot, int Source, int Layer)> pairs)
+        {
+            _pairs = pairs.ToArray();
+            var hash = new HashCode();
+            foreach (var pair in _pairs) hash.Add(pair);
+            _hash = hash.ToHashCode();
+        }
+
+        internal (int Source, int Layer) Resolve(int slot)
+        {
+            foreach (var pair in _pairs)
+                if (pair.Slot == slot) return (pair.Source, pair.Layer);
+            return (slot, -1);
+        }
+
+        public bool Equals(SharedTextureSlots? other) => ReferenceEquals(this, other) ||
+            (other != null && _hash == other._hash && _pairs.AsSpan().SequenceEqual(other._pairs));
+        public override bool Equals(object? obj) => obj is SharedTextureSlots other && Equals(other);
+        public override int GetHashCode() => _hash;
+    }
+
     public sealed record ShaderPreviewStage(byte[] Bytecode, ShaderPreviewBuffer[] Buffers, ShaderPreviewTextureBinding[] Textures)
     {
+        internal SharedTextureSlots? SharedTextures { get; init; }
         public IReadOnlyDictionary<int, int>? VertexChannels { get; init; }
         public string EntryPoint { get; init; } = "main";
         public ShaderPreviewStructuredBufferBinding[] StructuredBuffers { get; init; } = [];

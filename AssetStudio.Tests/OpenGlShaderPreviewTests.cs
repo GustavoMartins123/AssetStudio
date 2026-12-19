@@ -237,21 +237,42 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void ShaderPreviewFactory_RegistersAndSelectsOpenGlOnLinux()
+    public void ShaderPreviewFactory_RegistersAndSelectsOpenGlWhenRequested()
     {
-        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())
+        if (!OpenGlOffscreenContext.IsAvailable(out _))
+            return;
+
+        var factory = new ShaderPreviewRendererFactory(getOverrideSetting: static () => "opengl");
+        Assert.True(factory.IsAvailable);
+        Assert.Equal(ShaderPreviewBackendKind.OpenGL, factory.PreferredBackend);
+        bool available = ShaderPreviewRendererFactory.Default.IsAvailable;
+        Assert.Equal(available, ShaderPreviewService.UsesShaderPreview([2019, 3, 15]));
+        Assert.Equal(available, ShaderPreviewService.UsesShaderPreview([2022, 3, 10]));
+        Assert.Equal(available, ShaderPreviewService.UsesShaderPreview([6000, 3, 18]));
+        Assert.Equal(available, ShaderPreviewService.UsesShaderPreview([7000, 0, 0, 22]));
+        Assert.False(ShaderPreviewService.UsesShaderPreview([5, 2, 5]));
+    }
+
+    [Fact]
+    public void ShaderPreviewFactory_SelectsHardwareOpenGlWithoutAnOverrideWhenNoOtherApiIsAvailable()
+    {
+        var gl = Assert.Single(ShaderPreviewRendererFactory.GetRegisteredBackends(),
+            backend => backend.Kind == ShaderPreviewBackendKind.OpenGL);
+        var factory = new ShaderPreviewRendererFactory(() => [gl], static () => null);
+        if (!OpenGlOffscreenContext.IsAvailable(out _))
         {
+            Assert.False(factory.IsAvailable);
             return;
         }
 
-        var factory = ShaderPreviewRendererFactory.Default;
-        Assert.True(factory.IsAvailable);
-        Assert.Equal(ShaderPreviewBackendKind.OpenGL, factory.PreferredBackend);
-        Assert.True(ShaderPreviewService.UsesShaderPreview([2019, 3, 15]));
-        Assert.True(ShaderPreviewService.UsesShaderPreview([2022, 3, 10]));
-        Assert.True(ShaderPreviewService.UsesShaderPreview([6000, 3, 18]));
-        Assert.True(ShaderPreviewService.UsesShaderPreview([7000, 0, 0, 22]));
-        Assert.False(ShaderPreviewService.UsesShaderPreview([5, 2, 5]));
+        using var context = OpenGlOffscreenContext.Create();
+        Assert.Equal(!context.Capabilities.IsSoftwareRenderer, factory.IsAvailable);
+        if (!factory.IsAvailable)
+            return;
+
+        using var device = factory.CreateDevice();
+        Assert.Equal(ShaderPreviewBackendKind.OpenGL, device.BackendKind);
+        Assert.False(device.Capabilities.IsSoftwareRenderer);
     }
 
     [Theory]
@@ -399,6 +420,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
             return;
         }
 
+        var factory = new ShaderPreviewRendererFactory(getOverrideSetting: static () => "opengl");
         using var manager = new AssetsManager { LazyLoading = true };
         manager.LoadFiles(UnityFixtureCorpus.File("7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture"));
         var handles = manager.ProjectIndex.GetHandles().ToArray();
@@ -416,7 +438,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
                 manager.ResolveHandle, CancellationToken.None);
             using var renderer = forceGl41Profile
                 ? (IShaderPreviewRenderer)new ShaderPreviewRenderer(scene, new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: true))
-                : ShaderPreviewRendererFactory.Default.Create(scene);
+                : factory.Create(scene);
 
             Assert.Equal(ShaderPreviewBackendKind.OpenGL, renderer.BackendKind);
 
@@ -444,7 +466,7 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
             manager.ResolveHandle, CancellationToken.None);
         using var matRenderer = forceGl41Profile
             ? (IShaderPreviewRenderer)new ShaderPreviewRenderer(matScene, new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: true))
-            : ShaderPreviewRendererFactory.Default.Create(matScene);
+            : factory.Create(matScene);
 
         Assert.Equal(ShaderPreviewBackendKind.OpenGL, matRenderer.BackendKind);
         var matFrame1 = matRenderer.Render(ShaderPreviewCamera.Default, CancellationToken.None);

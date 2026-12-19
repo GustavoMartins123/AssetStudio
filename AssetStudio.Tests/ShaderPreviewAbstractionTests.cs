@@ -338,59 +338,42 @@ namespace AssetStudio.Tests
             int glProbeCount = 0;
             var d3d = new ShaderPreviewBackendRegistration(
                 ShaderPreviewBackendKind.Direct3D11, "Direct3D 11",
-                () => { d3dProbeCount++; return true; },
+                () => { d3dProbeCount++; return ShaderPreviewBackendSupport.HardwarePresentation; },
                 () => new RecordingPreviewDevice(ShaderPreviewBackendKind.Direct3D11, "Direct3D 11"));
             var gl = new ShaderPreviewBackendRegistration(
                 ShaderPreviewBackendKind.OpenGL, "OpenGL 4.6 Core",
-                () => { glProbeCount++; return true; },
+                () => { glProbeCount++; return ShaderPreviewBackendSupport.HardwarePresentation; },
                 () => new RecordingPreviewDevice(ShaderPreviewBackendKind.OpenGL, "OpenGL 4.6 Core"));
+            int vulkanProbeCount = 0;
+            var vulkan = new ShaderPreviewBackendRegistration(
+                ShaderPreviewBackendKind.Vulkan, "Vulkan",
+                () => { vulkanProbeCount++; return ShaderPreviewBackendSupport.HardwarePresentation; },
+                () => new RecordingPreviewDevice(ShaderPreviewBackendKind.Vulkan, "Vulkan"));
 
             // Windows prefers D3D11
-            var winFactory = new ShaderPreviewRendererFactory(() => [d3d, gl], () => null, () => true);
+            var winFactory = new ShaderPreviewRendererFactory(() => [gl, vulkan, d3d], () => null, () => true);
             Assert.True(winFactory.IsAvailable);
             Assert.Equal(ShaderPreviewBackendKind.Direct3D11, winFactory.PreferredBackend);
             Assert.Equal("Direct3D 11", winFactory.PreferredBackendName);
             Assert.Equal(1, d3dProbeCount);
+            Assert.Equal(0, vulkanProbeCount);
             Assert.Equal(0, glProbeCount);
 
             // Windows respects explicit ASSETSTUDIO_SHADER_BACKEND=opengl override
             string? overrideValue = "opengl";
-            var overrideFactory = new ShaderPreviewRendererFactory(() => [d3d, gl], () => overrideValue, () => true);
+            var overrideFactory = new ShaderPreviewRendererFactory(() => [d3d, vulkan, gl], () => overrideValue, () => true);
             Assert.Equal(ShaderPreviewBackendKind.OpenGL, overrideFactory.PreferredBackend);
             Assert.Equal("OpenGL 4.6 Core", overrideFactory.PreferredBackendName);
             overrideValue = "invalid-backend";
             Assert.False(overrideFactory.IsAvailable);
             Assert.Null(overrideFactory.PreferredBackend);
 
-            // Linux/macOS selects OpenGL and never selects D3D11
-            int linuxD3dProbes = 0, linuxGlProbes = 0;
-            var linuxFactory = new ShaderPreviewRendererFactory(
-                () =>
-                [
-                    new ShaderPreviewBackendRegistration(ShaderPreviewBackendKind.Direct3D11, "Direct3D 11", () => { linuxD3dProbes++; return true; },
-                        () => throw new PlatformNotSupportedException()),
-                    new ShaderPreviewBackendRegistration(ShaderPreviewBackendKind.OpenGL, "OpenGL 4.6 Core (EGL)", () => { linuxGlProbes++; return true; },
-                        () => new RecordingPreviewDevice(ShaderPreviewBackendKind.OpenGL, "OpenGL 4.6 Core (EGL)"))
-                ],
-                () => null,
-                () => false);
-
+            var linuxFactory = new ShaderPreviewRendererFactory(() => [gl, d3d, vulkan], () => null, () => false);
             Assert.True(linuxFactory.IsAvailable);
-            Assert.Equal(ShaderPreviewBackendKind.OpenGL, linuxFactory.PreferredBackend);
-            Assert.Equal(ShaderPreviewBackendKind.OpenGL, linuxFactory.PreferredBackend); // cached
-            Assert.Equal(0, linuxD3dProbes);
-            Assert.Equal(1, linuxGlProbes);
-
-            // Windows falls back to OpenGL when D3D11 probe returns false
-            var fallbackWinFactory = new ShaderPreviewRendererFactory(
-                () =>
-                [
-                    new ShaderPreviewBackendRegistration(ShaderPreviewBackendKind.Direct3D11, "Direct3D 11", () => false, () => throw new InvalidOperationException()),
-                    gl
-                ],
-                () => null,
-                () => true);
-            Assert.Equal(ShaderPreviewBackendKind.OpenGL, fallbackWinFactory.PreferredBackend);
+            Assert.Equal(ShaderPreviewBackendKind.Vulkan, linuxFactory.PreferredBackend);
+            Assert.Equal(1, d3dProbeCount);
+            Assert.Equal(1, vulkanProbeCount);
+            Assert.Equal(1, glProbeCount);
 
             // No backend available throws PlatformNotSupportedException on Create
             var emptyFactory = new ShaderPreviewRendererFactory(() => [], () => null, () => false);
@@ -401,6 +384,85 @@ namespace AssetStudio.Tests
                 new Dictionary<string, NumericsVector4>(), new Dictionary<string, ShaderPreviewTexture>(), [],
                 BuiltInLightingPass.None, null, new HashSet<string>());
             Assert.Throws<PlatformNotSupportedException>(() => emptyFactory.Create(dummyScene));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ShaderPreviewRendererFactory_OnlySelectsOpenGlAfterCheckingHardwarePresentation(bool windows)
+        {
+            var probes = new List<ShaderPreviewBackendKind>();
+            ShaderPreviewBackendRegistration Register(ShaderPreviewBackendKind kind, ShaderPreviewBackendSupport support) =>
+                new(kind, kind.ToString(), () => { probes.Add(kind); return support; },
+                    () => new RecordingPreviewDevice(kind, kind.ToString()));
+
+            var dx11 = Register(ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendSupport.Unavailable);
+            var gl = Register(ShaderPreviewBackendKind.OpenGL, ShaderPreviewBackendSupport.HardwarePresentation);
+            var primary = Register(windows ? ShaderPreviewBackendKind.Direct3D12 : ShaderPreviewBackendKind.Metal,
+                ShaderPreviewBackendSupport.HardwarePresentation);
+            var vulkan = Register(ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendSupport.HardwarePresentation);
+            var factory = new ShaderPreviewRendererFactory(() => [gl, primary, dx11, vulkan], () => null, () => windows);
+            Assert.Equal(ShaderPreviewBackendKind.Vulkan, factory.PreferredBackend);
+            Assert.DoesNotContain(gl.Kind, probes);
+            Assert.DoesNotContain(primary.Kind, probes);
+
+            foreach (var support in new[] { ShaderPreviewBackendSupport.Software, ShaderPreviewBackendSupport.OffscreenOnly, ShaderPreviewBackendSupport.Unavailable })
+            {
+                probes.Clear();
+                var limited = Register(ShaderPreviewBackendKind.Vulkan, support);
+                factory = new ShaderPreviewRendererFactory(() => [gl, limited, primary, dx11], () => null, () => windows);
+                Assert.Equal(primary.Kind, factory.PreferredBackend);
+                Assert.DoesNotContain(gl.Kind, probes);
+
+                probes.Clear();
+                var missing = Register(primary.Kind, ShaderPreviewBackendSupport.Unavailable);
+                factory = new ShaderPreviewRendererFactory(() => [gl, limited, missing, dx11], () => null, () => windows);
+                Assert.Equal(gl.Kind, factory.PreferredBackend);
+                using var device = factory.CreateDevice();
+                Assert.Equal(gl.Kind, device.BackendKind);
+                ShaderPreviewBackendKind[] expected = windows
+                    ? [dx11.Kind, limited.Kind, missing.Kind, gl.Kind]
+                    : [limited.Kind, missing.Kind, gl.Kind];
+                Assert.Equal(expected, probes);
+            }
+        }
+
+        [Fact]
+        public void ShaderPreviewRendererFactory_RequiresExplicitSoftwareAndPreservesCreationErrors()
+        {
+            string? requested = null;
+            var vulkan = new ShaderPreviewBackendRegistration(
+                ShaderPreviewBackendKind.Vulkan, "Vulkan", () => ShaderPreviewBackendSupport.Software,
+                () => new RecordingPreviewDevice(ShaderPreviewBackendKind.Vulkan, "Vulkan"));
+            var gl = new ShaderPreviewBackendRegistration(
+                ShaderPreviewBackendKind.OpenGL, "OpenGL", () => ShaderPreviewBackendSupport.Unavailable,
+                () => new RecordingPreviewDevice(ShaderPreviewBackendKind.OpenGL, "OpenGL"));
+            var factory = new ShaderPreviewRendererFactory(() => [gl, vulkan], () => requested, () => false);
+            Assert.False(factory.IsAvailable);
+            requested = "vulkan";
+            using var device = factory.CreateDevice();
+            Assert.Equal(vulkan.Kind, device.BackendKind);
+            requested = "opengl";
+            gl = gl with { Probe = () => ShaderPreviewBackendSupport.Software };
+            factory = new ShaderPreviewRendererFactory(() => [gl, vulkan], () => requested, () => false);
+            Assert.Equal(gl.Kind, factory.PreferredBackend);
+            requested = null;
+            gl = gl with { Probe = () => ShaderPreviewBackendSupport.HardwarePresentation };
+            vulkan = vulkan with
+            {
+                Probe = () => ShaderPreviewBackendSupport.HardwarePresentation,
+                CreateDevice = () => throw new InvalidOperationException("Vulkan initialization failed.")
+            };
+            factory = new ShaderPreviewRendererFactory(() => [gl, vulkan], () => requested, () => false);
+            Assert.False(factory.TryCreateDevice(out var failed, out string? reason));
+            Assert.Null(failed);
+            Assert.Equal("Vulkan initialization failed.", reason);
+
+            requested = "vulkan";
+            vulkan = vulkan with { Probe = () => ShaderPreviewBackendSupport.Unavailable };
+            factory = new ShaderPreviewRendererFactory(() => [gl, vulkan], () => requested, () => false);
+            Assert.False(factory.IsAvailable);
+            Assert.Null(factory.PreferredBackend);
         }
 
         [Fact]

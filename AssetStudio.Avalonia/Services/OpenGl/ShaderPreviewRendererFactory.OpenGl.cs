@@ -9,16 +9,23 @@ internal sealed partial class ShaderPreviewRendererFactory
         ParseBackendOverride(Environment.GetEnvironmentVariable(BackendOverrideEnvVar)?.Trim() ?? string.Empty)
         == ShaderPreviewBackendKind.OpenGL;
 
-    private static readonly Lazy<bool> OpenGlAvailable = new(() =>
-        (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || (OperatingSystem.IsWindows() && IsExplicitOpenGlRequested))
-        && OpenGlOffscreenContext.IsAvailable(out _));
+    private static readonly Lazy<ShaderPreviewBackendSupport> OpenGlSupport = new(static () =>
+    {
+        using var context = OpenGlOffscreenContext.Create();
+        var caps = context.Capabilities;
+        if (!caps.SupportsGl41)
+            return ShaderPreviewBackendSupport.Unavailable;
+        return caps.IsSoftwareRenderer
+            ? ShaderPreviewBackendSupport.Software
+            : ShaderPreviewBackendSupport.HardwarePresentation;
+    });
 
     static partial void RegisterBuiltInBackends()
     {
         RegisterBackend(new ShaderPreviewBackendRegistration(
             Kind: ShaderPreviewBackendKind.OpenGL,
             DisplayName: "OpenGL Core",
-            IsAvailable: static () => OpenGlAvailable.Value,
-            CreateDevice: static () => new OpenGlPreviewDevice()));
+            Probe: static () => OpenGlSupport.Value,
+            CreateDevice: static () => new OpenGlPreviewDevice(forceSoftware: OpenGlSupport.Value == ShaderPreviewBackendSupport.Software)));
     }
 }

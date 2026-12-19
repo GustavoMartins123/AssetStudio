@@ -95,6 +95,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             buffers += (long)buffer.Capacity * buffer.ElementStride + sizeof(uint);
         foreach (var texture in _textures.Values)
         {
+            if (texture.IsLayerView) continue;
             var desc = texture.Desc with { IncludeStencil = false };
             if (!texture.Format.IsCompressed && PreviewTextureFormatInfo.IsBlockCompressed(desc.Format))
                 desc = desc with { Format = PreviewTextureFormat.Rgba8Unorm };
@@ -161,6 +162,17 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         {
             using (_context.EnterScope())
             {
+                _profile = _profile with
+                {
+                    TextureLimits = new GlslTextureLimits(
+                        _gl.GetInteger(GlDispatchTable.GL_MAX_TEXTURE_IMAGE_UNITS),
+                        _gl.GetInteger(GlDispatchTable.GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS),
+                        _gl.GetInteger(GlDispatchTable.GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS),
+                        _gl.GetInteger(GlDispatchTable.GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS),
+                        _gl.GetInteger(GlDispatchTable.GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS),
+                        _gl.GetInteger(GlDispatchTable.GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS),
+                        _caps.SupportsBindlessTexture)
+                };
                 int queriedAlign = _gl.GetInteger(GlDispatchTable.GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT);
                 if (queriedAlign > 0)
                 {
@@ -564,6 +576,88 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     // -------------------------------------------------------------------------
     // Textures
     // -------------------------------------------------------------------------
+
+    internal bool CanUploadLayerArray(ShaderPreviewTexture map)
+    {
+        if (!_caps.SupportsGl43) return false;
+        ResolveTextureFormat(map.Format, map.Srgb, out bool needsCpuDecode);
+        return !needsCpuDecode;
+    }
+
+    internal GpuTextureHandle UploadLayerArray(IReadOnlyList<ShaderPreviewTexture> layers)
+    {
+        var first = layers[0];
+        var desc = new PreviewTextureDesc(first.Width, first.Height, first.Format,
+            PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
+            ShaderPreviewTextureDimension.Texture2DArray, first.MipCount, layers.Count, Srgb: first.Srgb);
+        var fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode);
+        var storage = (delegate* unmanaged<uint, int, uint, int, int, int, void>)_context.GetProcAddress("glTexStorage3D");
+        if (needsCpuDecode || storage == null)
+            throw new NotSupportedException("Terrain texture arrays require native immutable storage.");
+
+        const uint target = GlDispatchTable.GL_TEXTURE_2D_ARRAY;
+        uint texture = _gl.GenTexture();
+        try
+        {
+            _gl.BindTexture(target, texture);
+            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+            storage(target, desc.MipLevels, fmt.InternalFormat, desc.Width, desc.Height, layers.Count);
+            int offset = 0;
+            for (int mip = 0; mip < desc.MipLevels; mip++)
+            {
+                int width = Math.Max(1, desc.Width >> mip);
+                int height = Math.Max(1, desc.Height >> mip);
+                int bytes = fmt.IsCompressed ? CompressedSliceBytes(desc.Format, width, height)
+                    : checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(desc.Format));
+                for (int layer = 0; layer < layers.Count; layer++)
+                {
+                    var data = layers[layer].Pixels.AsSpan(offset, bytes);
+                    Upload2DArraySlice(target, mip, layer, width, height, desc.Format, fmt, false, data);
+                    ActiveProfiler?.RecordUpload(bytes);
+                }
+                offset = checked(offset + bytes);
+            }
+            foreach (var layer in layers)
+                if (layer.Pixels.Length != offset)
+                    throw new InvalidDataException("Incorrect mip layout in the terrain texture array.");
+            _gl.CheckError("UploadLayerArray");
+            int id = _nextHandleId++;
+            _textures.Add(id, new GlTextureResource(texture, target, desc, fmt));
+            return new GpuTextureHandle(id);
+        }
+        catch
+        {
+            _gl.DeleteTexture(texture);
+            throw;
+        }
+        finally
+        {
+            _gl.BindTexture(target, 0);
+        }
+    }
+
+    internal GpuTextureHandle CreateLayerView(GpuTextureHandle array, int layer)
+    {
+        var source = GetTexture(array);
+        var view = (delegate* unmanaged<uint, uint, uint, uint, uint, uint, uint, uint, void>)_context.GetProcAddress("glTextureView");
+        if (view == null) throw new NotSupportedException("OpenGL texture views are unavailable.");
+        uint texture = _gl.GenTexture();
+        try
+        {
+            view(texture, GlDispatchTable.GL_TEXTURE_2D, source.GlTexture, source.Format.InternalFormat,
+                0, (uint)source.Desc.MipLevels, (uint)layer, 1);
+            _gl.CheckError("CreateLayerView");
+            int id = _nextHandleId++;
+            var desc = source.Desc with { Dimension = ShaderPreviewTextureDimension.Texture2D, ArraySize = 1 };
+            _textures.Add(id, new GlTextureResource(texture, GlDispatchTable.GL_TEXTURE_2D, desc, source.Format) { IsLayerView = true });
+            return new GpuTextureHandle(id);
+        }
+        catch
+        {
+            _gl.DeleteTexture(texture);
+            throw;
+        }
+    }
 
     public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
         ReadOnlySpan<PreviewTextureSubresource> subresources = default)
@@ -1019,7 +1113,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             HullBytecode: desc.Hull?.Bytecode,
             DomainBytecode: desc.Domain?.Bytecode,
             ForceLayerArrayOutput: desc.OutputArraySize > 1,
-            HasAppendBuffer: desc.IsBokehCollect);
+            HasAppendBuffer: desc.IsBokehCollect,
+            SharedFragmentTextures: desc.Fragment?.SharedTextures);
 
         TranslatedGraphicsProgram translated = DxbcToGlslTranslator.TranslateGraphics(request);
         var compiledShaders = new List<uint>(5);
@@ -1053,7 +1148,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
 
             program = _gl.LinkProgramStages(CollectionsMarshal.AsSpan(compiledShaders));
-            ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers);
+            var bindless = ConfigureProgramBindings(program, translated.UniformBuffers, translated.CombinedSamplers, translated.StorageBuffers);
 
             var resolvedAttrs = ShaderPreviewRenderer.ResolveVertexAttributesForLayout(desc.VertexAttributes, desc.VertexLayout);
             var attributeBindings = BuildVertexAttributeBindings(translated.VertexInputs, resolvedAttrs);
@@ -1061,7 +1156,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             _gl.CheckError("CreateGraphicsPipeline");
 
             int id = _nextHandleId++;
-            _graphicsPipelines.Add(id, new GlGraphicsPipelineResource(program, vao, desc, translated, attributeBindings));
+            _graphicsPipelines.Add(id, new GlGraphicsPipelineResource(program, vao, desc, translated, attributeBindings, bindless));
             return new GpuGraphicsPipelineHandle(id);
         }
         catch
@@ -1088,7 +1183,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         return new GpuComputePipelineHandle(id);
     }
 
-    private void ConfigureProgramBindings(
+    private BindlessUniform[]? ConfigureProgramBindings(
         uint program,
         IReadOnlyList<GlslUniformBufferBinding> uniformBuffers,
         IReadOnlyList<GlslCombinedSamplerBinding> combinedSamplers,
@@ -1104,13 +1199,15 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         _gl.UseProgram(program);
+        List<BindlessUniform>? bindless = null;
         foreach (var sampler in combinedSamplers)
         {
             int loc = _gl.GetUniformLocationUtf8(program, sampler.GlslUniformName);
-            if (loc >= 0)
-            {
+            if (loc < 0) continue;
+            if (sampler.IsBindless)
+                (bindless ??= []).Add(new BindlessUniform(sampler, loc));
+            else
                 _gl.Uniform1i(loc, sampler.TextureUnit);
-            }
         }
         foreach (var sb in storageBuffers)
         {
@@ -1124,6 +1221,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             }
         }
         _gl.UseProgram(0);
+        return bindless?.ToArray();
     }
 
     private static VertexAttributeSlot[] BuildVertexAttributeBindings(
@@ -1903,6 +2001,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         BindUniformBuffers(pipeline.Translated.UniformBuffers);
         BindCombinedSamplers(pipeline.Translated.CombinedSamplers);
+        if (pipeline.Bindless != null) BindTextureHandles(pipeline.Bindless);
         BindStorageBuffers(pipeline.Translated.StorageBuffers);
     }
 
@@ -1933,6 +2032,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
     {
         foreach (var cs in bindings)
         {
+            if (cs.IsBindless) continue;
             var stage = MapFromDxbcStage(cs.Stage);
             _gl.ActiveTexture(GlDispatchTable.GL_TEXTURE0 + (uint)cs.TextureUnit);
             if (_boundTextures.TryGetValue((stage, cs.TextureSlot), out var texHandle))
@@ -2477,6 +2577,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
             return;
         }
 
+        ReleaseTextureHandles(resource);
         if (resource.ShadowDepthMirror != 0)
         {
             _gl.DeleteTexture(resource.ShadowDepthMirror);
@@ -2496,6 +2597,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         if (resource.GlSampler != 0)
         {
+            ReleaseSamplerHandles(handle.Id, resource);
             _gl.DeleteSampler(resource.GlSampler);
         }
     }
@@ -2530,12 +2632,13 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                         _gl.DeleteProgram(v.Program);
                     }
                 }
-                foreach (var s in _samplers.Values) _gl.DeleteSampler(s.GlSampler);
                 foreach (var t in _textures.Values)
                 {
+                    ReleaseTextureHandles(t);
                     if (t.ShadowDepthMirror != 0) _gl.DeleteTexture(t.ShadowDepthMirror);
                     _gl.DeleteTexture(t.GlTexture);
                 }
+                foreach (var s in _samplers.Values) _gl.DeleteSampler(s.GlSampler);
                 foreach (var b in _buffers.Values)
                 {
                     _gl.DeleteTexture(b.TboTexture);
@@ -3107,20 +3210,26 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
 
         internal uint GlTexture { get; }
+        internal Dictionary<int, ulong>? ResidentHandles { get; set; }
+        internal bool IsLayerView { get; init; }
         internal uint Target { get; }
         internal PreviewTextureDesc Desc { get; }
         internal GlTextureFormatInfo Format { get; }
         internal uint ShadowDepthMirror { get; set; }
         internal bool ShadowDepthMirrorDirty { get; set; }
     }
-    private sealed record GlSamplerResource(uint GlSampler, PreviewSamplerDesc Desc);
+    private sealed record GlSamplerResource(uint GlSampler, PreviewSamplerDesc Desc)
+    {
+        internal HashSet<GlTextureResource>? ResidentTextures { get; set; }
+    }
 
     private sealed record GlGraphicsPipelineResource(
         uint Program,
         uint Vao,
         PreviewGraphicsPipelineDesc Desc,
         TranslatedGraphicsProgram Translated,
-        VertexAttributeSlot[] VertexAttributes);
+        VertexAttributeSlot[] VertexAttributes,
+        BindlessUniform[]? Bindless);
 
     private sealed record GlCompiledComputeVariant(uint Program, TranslatedComputeProgram Translated);
 

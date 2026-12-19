@@ -100,7 +100,7 @@ public partial class MainWindow
                     }
                 });
             }
-        }, token);
+            });
     }
 
     private void PreviewLegacyBitmapOrSystemFont(AssetItem assetItem, AssetStudio.Font m_Font)
@@ -437,7 +437,28 @@ public partial class MainWindow
         Volatile.Write(ref _spriteDependenciesLoadedFor, sprite);
     }
 
-    private void UpdateImagePreview(bool forceCpu = false)
+    private string? _textureGpuInfo;
+    private string? _textureGpuBackend;
+
+    private void ShowTextureGpuError(string reason)
+    {
+        string message = $"GPU texture preview failed: {reason}";
+        logger.Log(LoggerEvent.Warning, message);
+        TextureGLPreview.IsVisible = false;
+        ImagePreviewBox.IsVisible = false;
+        StatusStripUpdate(message);
+        SetPreviewInfoOverlay(message);
+    }
+
+    private void UpdateGpuTextureInfo()
+    {
+        if (_textureGpuInfo == null) return;
+        string[] names = ["R", "G", "B", "A"];
+        string channels = string.Join(" ", names.Where((_, i) => textureChannels[i]));
+        SetPreviewInfoOverlay($"{_textureGpuInfo}\nChannels: {(channels.Length > 0 ? channels : "None")}\nRender mode: GPU ({_textureGpuBackend})");
+    }
+
+    private void UpdateImagePreview()
     {
         var previewTexture = currentPreviewTexture;
         var previewTextureMipLevel = currentPreviewTextureMipLevel;
@@ -452,16 +473,23 @@ public partial class MainWindow
         PreviewSession.SetChannels(textureChannels);
         var channelsSnapshot = (bool[])textureChannels.Clone();
 
-        if (useGpuTexturePreview && TextureGLPreview != null && !forceCpu)
+        if (useGpuTexturePreview && TextureGLPreview != null)
         {
-            var glControl = TextureGLPreview;
-            var glCapabilities = glControl.CurrentGlCapabilities;
+            var control = TextureGLPreview;
+            ImagePreviewBox.IsVisible = false;
+            GLPreviewControl.IsVisible = false;
+            TextPreviewBox.IsVisible = false;
+            PreviewLabel.IsVisible = false;
+            control.IsVisible = true;
             StatusStripUpdate("Loading preview (GPU)...");
 
-            _ = Task.Run(() =>
+            _ = Dispatcher.UIThread.InvokeAsync(async () =>
             {
                 try
                 {
+                    var (glCapabilities, backendName) = await control.GetBackendOnUiAsync();
+                    await Task.Run(async () =>
+                    {
                     token.ThrowIfCancellationRequested();
                     PreparedGpuTexturePayload preparedPayload;
                     string infoText = string.Empty;
@@ -479,7 +507,6 @@ public partial class MainWindow
                         }
                         else
                         {
-                            // Perform .resS I/O, Crunch unpack, and CPU fallback decode (e.g., ASTC) strictly off the UI/GL thread.
                             preparedPayload = TextureGLPreviewControl.PrepareGpuTexturePayload(previewTexture, glCapabilities, token);
                         }
                     }
@@ -509,31 +536,6 @@ public partial class MainWindow
 
                     token.ThrowIfCancellationRequested();
 
-                    int validChannel = 0;
-                    for (int i = 0; i < 4; i++)
-                    {
-                        if (channelsSnapshot[i]) validChannel++;
-                    }
-
-                    infoText += "\nChannels: ";
-                    if (validChannel == 0)
-                    {
-                        infoText += "None";
-                    }
-                    else
-                    {
-                        var channelNames = new string[4] { "R", "G", "B", "A" };
-                        var activeList = new List<string>(4);
-                        for (int i = 0; i < 4; i++)
-                        {
-                            if (channelsSnapshot[i])
-                                activeList.Add(channelNames[i]);
-                        }
-                        infoText += string.Join(" ", activeList);
-                    }
-                    infoText += "\nRender mode: GPU (OpenGL)";
-
-                    string finalInfoText = infoText;
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (!IsPreviewRequestCurrent(requestId, previewVersion, token))
@@ -547,43 +549,41 @@ public partial class MainWindow
                             GLPreviewControl.IsVisible = false;
                             TextPreviewBox.IsVisible = false;
                             PreviewLabel.IsVisible = false;
-                            glControl.IsVisible = true;
-                            glControl.Focus();
-
-                            glControl.SetPreparedTexture(preparedPayload);
-                            glControl.SetChannels(textureChannels);
-
-                            SetPreviewInfoOverlay(finalInfoText);
+                            control.IsVisible = true;
+                            control.Focus();
+                            control.SetPreparedTexture(preparedPayload);
+                            control.SetChannels(textureChannels);
+                            _textureGpuInfo = infoText;
+                            _textureGpuBackend = backendName;
+                            UpdateGpuTextureInfo();
 
                             ClearPreviewCacheBadge();
                             StatusStripUpdate("'Ctrl'+'R'/'G'/'B'/'A' for Channel Toggle | Drag to Pan, Scroll to Zoom");
                         }
                         catch (Exception ex)
                         {
-                            logger.Log(LoggerEvent.Warning, $"GPU texture preview failed setup: {ex.Message}. Falling back to CPU.");
-                            UpdateImagePreview(forceCpu: true);
+                            ShowTextureGpuError(ex.Message);
                         }
                     });
+                    }, token);
                 }
                 catch (OperationCanceledException)
                 {
                 }
                 catch (Exception ex)
                 {
-                    logger.Log(LoggerEvent.Warning, $"GPU texture preview failed preparation: {ex.Message}. Falling back to CPU.");
                     Dispatcher.UIThread.Post(() =>
                     {
                         if (IsPreviewRequestCurrent(requestId, previewVersion, token))
                         {
-                            UpdateImagePreview(forceCpu: true);
+                            ShowTextureGpuError(ex.Message);
                         }
                     });
                 }
-            }, token);
+            });
             return;
         }
 
-        // CPU Fallback path
         if (TextureGLPreview != null)
         {
             TextureGLPreview.IsVisible = false;

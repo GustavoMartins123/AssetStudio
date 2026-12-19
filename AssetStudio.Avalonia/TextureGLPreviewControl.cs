@@ -1,6 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Threading;
+using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Vulkan;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -37,10 +42,10 @@ namespace AssetStudio.Avalonia
         public required bool WasCrunchUnpacked { get; init; }
         public required bool WasCpuDecoded { get; init; }
         public required TextureGLPreviewControl.GlCapabilities TargetCapabilities { get; init; }
-        internal Texture2D? SourceTextureForFallback { get; init; }
+        internal bool Premultiplied { get; init; }
     }
 
-    public class TextureGLPreviewControl : OpenGlControlBase
+    public class TextureGLPreviewControl : Decorator
     {
         private const string vsSource = @"
 layout(location = 0) in vec2 vertexPosition;
@@ -99,7 +104,6 @@ void main()
         private bool hasTexture;
         private int textureWidth;
         private int textureHeight;
-        private Texture2D? currentTexture;
 
         // Panning & Zooming
         private Vector2 panOffset = Vector2.Zero;
@@ -167,7 +171,6 @@ void main()
             }
         }
 
-        // Conservative capability set used only before OnOpenGlInit has queried the real GPU context.
         public static GlCapabilities ConservativeUninitializedCapabilities { get; } = new(
             IsOpenGles: false,
             MajorVersion: 3,
@@ -181,50 +184,215 @@ void main()
             SupportsAstcLdr: false,
             SupportsAstcHdr: false);
 
-        // Pending texture upload data
-        private readonly object textureLock = new object();
-        private PreparedGpuTexturePayload? pendingPreparedPayload;
-        private PreparedGpuTexturePayload? lastUploadedPreparedPayload;
-        private byte[]? pendingTextureData;
-        private int pendingWidth;
-        private int pendingHeight;
-        private TextureFormat pendingFormat;
-        private int[]? pendingVersion;
-        private BuildTarget pendingPlatform;
-        private bool pendingNeedsYFlip;
+        private sealed class GlView(TextureGLPreviewControl owner) : OpenGlControlBase
+        {
+            protected override void OnOpenGlInit(GlInterface gl) => owner.OnOpenGlInit(gl);
+            protected override void OnOpenGlRender(GlInterface gl, int fb) => owner.OnOpenGlRender();
+            protected override void OnOpenGlDeinit(GlInterface gl) => owner.OnOpenGlDeinit();
+        }
+
+        private readonly SemaphoreSlim _nativeWork = new(1, 1);
+        private GlView? _glView;
+        private PreviewGpuSurface? _surface;
+        private TexturePreviewRenderer? _renderer;
+        private PreparedGpuTexturePayload? _payload;
+        private bool _uploadPending;
+        private bool _scheduled;
+        private bool _pending;
+        private bool _attached;
         private bool currentNeedsYFlip;
-        private bool hasPendingTexture;
-        private GlCapabilities glCapabilities;
-        private bool hasGlCapabilities;
+        private GlCapabilities _capabilities;
+        private TaskCompletionSource<GlCapabilities> _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public event Action<string>? GpuErrorOccurred;
-
-        public bool HasGlCapabilities
-        {
-            get
-            {
-                lock (textureLock)
-                {
-                    return hasGlCapabilities;
-                }
-            }
-        }
-
-        public GlCapabilities CurrentGlCapabilities
-        {
-            get
-            {
-                lock (textureLock)
-                {
-                    return hasGlCapabilities ? glCapabilities : ConservativeUninitializedCapabilities;
-                }
-            }
-        }
+        public bool HasGlCapabilities { get; private set; }
+        public GlCapabilities CurrentGlCapabilities => HasGlCapabilities ? _capabilities : ConservativeUninitializedCapabilities;
 
         public TextureGLPreviewControl()
         {
             ClipToBounds = true;
             Focusable = true;
+            PropertyChanged += OnVisibilityChanged;
+            SizeChanged += (_, _) => RequestNextFrameRendering();
+        }
+
+        private void OnVisibilityChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+        {
+            if (e.Property == IsVisibleProperty) RequestNextFrameRendering();
+        }
+
+        internal async Task<(GlCapabilities Capabilities, string Name)> GetBackendAsync()
+        {
+            await _nativeWork.WaitAsync();
+            try
+            {
+                await InitializeBackendAsync();
+                if (_glView != null)
+                    _capabilities = await _glReady.Task;
+                return (CurrentGlCapabilities, _renderer?.Device.BackendName ?? "OpenGL");
+            }
+            finally
+            {
+                _nativeWork.Release();
+            }
+        }
+
+        internal Task<(GlCapabilities Capabilities, string Name)> GetBackendOnUiAsync()
+        {
+            if (Dispatcher.UIThread.CheckAccess())
+                return GetBackendAsync();
+            return InvokeBackendOnUiAsync();
+        }
+
+        private async Task<(GlCapabilities Capabilities, string Name)> InvokeBackendOnUiAsync()
+        {
+            return await Dispatcher.UIThread.InvokeAsync(async () => await GetBackendAsync());
+        }
+
+        private async Task InitializeBackendAsync()
+        {
+            if (_glView != null || _renderer != null) return;
+            if (!_attached) throw new InvalidOperationException("The texture preview is not attached.");
+            var factory = ShaderPreviewRendererFactory.Default;
+            var kind = await Task.Run(() => factory.PreferredBackend)
+                ?? throw new NotSupportedException("No texture preview device is available.");
+            if (!_attached) throw new InvalidOperationException("The texture preview was detached.");
+            if (kind == ShaderPreviewBackendKind.OpenGL)
+            {
+                Child = _glView = new GlView(this) { IsHitTestVisible = false };
+                return;
+            }
+            var surface = new PreviewGpuSurface(this);
+            try
+            {
+                await surface.InitializeAsync(kind);
+                long? luid = surface.AdapterLuid;
+                IShaderPreviewDevice device = await Task.Run<IShaderPreviewDevice>(() =>
+                    kind == ShaderPreviewBackendKind.Vulkan
+                        ? new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: luid))
+                        : factory.CreateDevice(luid));
+                _renderer = new TexturePreviewRenderer(device);
+                _surface = surface;
+                var caps = device.Capabilities;
+                _capabilities = new GlCapabilities(false, 0, 0, true, caps.SupportsS3tc, caps.SupportsRgtc,
+                    caps.SupportsBptc, false, false, false, false);
+                HasGlCapabilities = true;
+                _uploadPending = true;
+            }
+            catch
+            {
+                await surface.DisposeAsync();
+                throw;
+            }
+        }
+
+        protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+        {
+            base.OnAttachedToVisualTree(e);
+            _attached = true;
+            foreach (var parent in this.GetVisualAncestors()) parent.PropertyChanged += OnVisibilityChanged;
+            RequestNextFrameRendering();
+        }
+
+        protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+        {
+            _attached = false;
+            foreach (var parent in this.GetVisualAncestors()) parent.PropertyChanged -= OnVisibilityChanged;
+            RequestNextFrameRendering();
+            base.OnDetachedFromVisualTree(e);
+        }
+
+        public void RequestNextFrameRendering()
+        {
+            if (_glView != null)
+            {
+                _glView.RequestNextFrameRendering();
+                return;
+            }
+            if (_renderer == null && _surface == null && _nativeWork.CurrentCount != 0 && (_payload == null || !_attached || !IsEffectivelyVisible))
+                return;
+            _pending = true;
+            if (_scheduled) return;
+            _scheduled = true;
+            Dispatcher.UIThread.Post(RenderPending, DispatcherPriority.Render);
+        }
+
+        private async void RenderPending()
+        {
+            await _nativeWork.WaitAsync();
+            try
+            {
+                while (_pending)
+                {
+                    _pending = false;
+                    if (!_attached || !IsEffectivelyVisible || _payload == null || Bounds.Width <= 0 || Bounds.Height <= 0)
+                    {
+                        await ReleaseResourcesAsync();
+                        continue;
+                    }
+                    await InitializeBackendAsync();
+                    if (_glView != null)
+                    {
+                        _glView.RequestNextFrameRendering();
+                        return;
+                    }
+                    if (!_attached || !IsEffectivelyVisible || _payload == null || Bounds.Width <= 0 || Bounds.Height <= 0)
+                    {
+                        await ReleaseResourcesAsync();
+                        continue;
+                    }
+                    var surface = _surface!;
+                    var renderer = _renderer!;
+                    var size = PixelSize.FromSize(Bounds.Size, TopLevel.GetTopLevel(this)!.RenderScaling);
+                    if (renderer.TargetWidth > 0 && (renderer.TargetWidth != size.Width || renderer.TargetHeight != size.Height))
+                    {
+                        await surface.ResetAsync();
+                        renderer.ReleaseImages(includeSource: false);
+                    }
+                    var upload = _payload;
+                    if (upload == null) continue;
+                    if (_uploadPending)
+                    {
+                        _uploadPending = false;
+                        await Task.Run(() => renderer.SetImage(upload));
+                        if (_pending || !_attached || !IsEffectivelyVisible) continue;
+                    }
+                    var handle = renderer.Render(size.Width, size.Height, panOffset.X, panOffset.Y, zoomLevel, channelMask);
+                    await surface.PresentAsync(renderer.Device, handle, size.Width, size.Height);
+                }
+            }
+            catch (Exception ex)
+            {
+                _pending = false;
+                GpuErrorOccurred?.Invoke(ex.Message);
+            }
+            finally
+            {
+                _scheduled = false;
+                _nativeWork.Release();
+                if (_pending) RequestNextFrameRendering();
+            }
+        }
+
+        private async Task ReleaseResourcesAsync()
+        {
+            if (_surface == null) return;
+            var surface = _surface;
+            var renderer = _renderer!;
+            if (!_attached)
+            {
+                _surface = null;
+                _renderer = null;
+                HasGlCapabilities = false;
+                try { await surface.DisposeAsync(); }
+                finally { renderer.Dispose(); }
+            }
+            else if (renderer.TargetWidth > 0 || !_uploadPending)
+            {
+                await surface.ResetAsync();
+                renderer.ReleaseImages(includeSource: true);
+                _uploadPending = true;
+            }
         }
 
         public override void Render(DrawingContext context)
@@ -310,8 +478,7 @@ void main()
                     NeedsYFlip = false,
                     WasCrunchUnpacked = wasCrunchUnpacked,
                     WasCpuDecoded = false,
-                    TargetCapabilities = capabilities,
-                    SourceTextureForFallback = texture
+                    TargetCapabilities = capabilities
                 };
             }
 
@@ -394,7 +561,6 @@ void main()
                 };
             }
 
-            // Off-UI CPU fallback decode for formats the active GL context does not natively support (e.g. ASTC on Desktop GL).
             cancellationToken.ThrowIfCancellationRequested();
             long requiredBytes = checked((long)width * height * 4L);
             if (requiredBytes > Array.MaxLength)
@@ -483,6 +649,7 @@ void main()
                     UploadKind = PreparedGpuTextureUploadKind.Bgra32,
                     GlInternalFormat = 0,
                     NeedsYFlip = true,
+                    Premultiplied = image.AlphaType == SKAlphaType.Premul,
                     WasCrunchUnpacked = false,
                     WasCpuDecoded = false,
                     TargetCapabilities = capabilities
@@ -502,6 +669,7 @@ void main()
                 UploadKind = PreparedGpuTextureUploadKind.Rgba32,
                 GlInternalFormat = 0,
                 NeedsYFlip = true,
+                Premultiplied = image.AlphaType == SKAlphaType.Premul,
                 WasCrunchUnpacked = false,
                 WasCpuDecoded = false,
                 TargetCapabilities = capabilities
@@ -531,57 +699,14 @@ void main()
         public void SetPreparedTexture(PreparedGpuTexturePayload payload)
         {
             ArgumentNullException.ThrowIfNull(payload);
+            _payload = payload;
+            _uploadPending = true;
             ResetPanAndZoom();
-
-            lock (textureLock)
-            {
-                pendingPreparedPayload = payload;
-                lastUploadedPreparedPayload = payload;
-                currentTexture = payload.SourceTextureForFallback;
-                pendingTextureData = null;
-                pendingWidth = payload.Width;
-                pendingHeight = payload.Height;
-                pendingFormat = payload.UploadFormat;
-                pendingVersion = null;
-                pendingPlatform = BuildTarget.NoTarget;
-                pendingNeedsYFlip = payload.NeedsYFlip;
-                hasPendingTexture = true;
-            }
-
-            hasTexture = true;
-            RequestNextFrameRendering();
         }
 
         public void SetTexture(Texture2D texture)
         {
-            ResetPanAndZoom();
-
-            lock (textureLock)
-            {
-                pendingPreparedPayload = null;
-                lastUploadedPreparedPayload = null;
-                currentTexture = texture;
-                pendingWidth = texture.m_Width;
-                pendingHeight = texture.m_Height;
-                pendingFormat = texture.m_TextureFormat;
-                pendingVersion = texture.version;
-                pendingPlatform = texture.platform;
-                pendingNeedsYFlip = false;
-                hasPendingTexture = true;
-
-                try
-                {
-                    pendingTextureData = texture.image_data.GetData();
-                }
-                catch (Exception ex)
-                {
-                    GpuErrorOccurred?.Invoke($"Failed to get raw texture data: {ex.Message}");
-                    return;
-                }
-            }
-
-            hasTexture = true;
-            RequestNextFrameRendering();
+            SetPreparedTexture(PrepareGpuTexturePayload(texture, CurrentGlCapabilities));
         }
 
         public void SetImage(SKBitmap image)
@@ -606,17 +731,15 @@ void main()
             RequestNextFrameRendering();
         }
 
-        protected override void OnOpenGlInit(GlInterface gl)
+        private void OnOpenGlInit(GlInterface gl)
         {
             try
             {
                 GL.LoadBindings(new AvaloniaBindingsContext(gl));
                 var queriedCapabilities = QueryGlCapabilities(gl);
-                lock (textureLock)
-                {
-                    glCapabilities = queriedCapabilities;
-                    hasGlCapabilities = true;
-                }
+                _capabilities = queriedCapabilities;
+                HasGlCapabilities = true;
+                _glReady.TrySetResult(queriedCapabilities);
 
                 bool isGles = queriedCapabilities.IsOpenGles;
                 string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
@@ -642,38 +765,17 @@ void main()
                 uniformIsAlphaOnly = GL.GetUniformLocation(pgmID, "isAlphaOnly");
                 uniformYFlip = GL.GetUniformLocation(pgmID, "yFlip");
 
-                bool shouldRequestFrame = false;
-                lock (textureLock)
-                {
-                    if (!hasPendingTexture && lastUploadedPreparedPayload != null)
-                    {
-                        pendingPreparedPayload = lastUploadedPreparedPayload;
-                        pendingWidth = lastUploadedPreparedPayload.Width;
-                        pendingHeight = lastUploadedPreparedPayload.Height;
-                        pendingFormat = lastUploadedPreparedPayload.UploadFormat;
-                        pendingNeedsYFlip = lastUploadedPreparedPayload.NeedsYFlip;
-                        hasPendingTexture = true;
-                        hasTexture = true;
-                        shouldRequestFrame = true;
-                    }
-                    else if (hasPendingTexture)
-                    {
-                        shouldRequestFrame = true;
-                    }
-                }
-
-                if (shouldRequestFrame)
-                {
-                    RequestNextFrameRendering();
-                }
+                _uploadPending = _payload != null;
+                if (_uploadPending) RequestNextFrameRendering();
             }
             catch (Exception ex)
             {
+                _glReady.TrySetException(ex);
                 GpuErrorOccurred?.Invoke($"OpenGL initialization failed: {ex.Message}");
             }
         }
 
-        protected override void OnOpenGlDeinit(GlInterface gl)
+        private void OnOpenGlDeinit()
         {
             try
             {
@@ -689,60 +791,30 @@ void main()
                     glTextureId = 0;
                 }
                 hasTexture = false;
+                HasGlCapabilities = false;
+                _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
             }
             catch
             {
             }
         }
 
-        protected override void OnOpenGlRender(GlInterface gl, int fb)
+        private void OnOpenGlRender()
         {
             try
             {
-                // Check if there is a pending texture to upload
-                bool uploadNew = false;
-                PreparedGpuTexturePayload? prepared = null;
-                byte[]? texBytes = null;
-                int texW = 0, texH = 0;
-                TextureFormat texFormat = TextureFormat.RGBA32;
-                int[]? texVersion = null;
-                BuildTarget texPlatform = BuildTarget.NoTarget;
-
-                lock (textureLock)
+                if (_uploadPending && _payload is { } prepared)
                 {
-                    if (hasPendingTexture)
-                    {
-                        uploadNew = true;
-                        prepared = pendingPreparedPayload;
-                        texBytes = pendingTextureData;
-                        texW = pendingWidth;
-                        texH = pendingHeight;
-                        texFormat = pendingFormat;
-                        texVersion = pendingVersion;
-                        texPlatform = pendingPlatform;
-                        currentNeedsYFlip = pendingNeedsYFlip;
-                        hasPendingTexture = false;
-                        pendingPreparedPayload = null;
-                        pendingTextureData = null;
-                    }
-                }
-
-                if (uploadNew)
-                {
+                    _uploadPending = false;
+                    hasTexture = false;
                     if (glTextureId != 0)
                     {
                         GL.DeleteTexture(glTextureId);
                         glTextureId = 0;
                     }
-
-                    if (prepared != null)
-                    {
-                        UploadPreparedTexture(prepared);
-                    }
-                    else if (texBytes != null)
-                    {
-                        UploadTexture(texBytes, texW, texH, texFormat, texVersion, texPlatform);
-                    }
+                    UploadPreparedTexture(prepared);
+                    currentNeedsYFlip = prepared.NeedsYFlip;
+                    hasTexture = true;
                 }
 
                 GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
@@ -884,7 +956,6 @@ void main()
                     return;
                 }
 
-                // Driver rejected compressed upload unexpectedly; delete texture and report error to trigger async CPU fallback.
                 GL.DeleteTexture(glTextureId);
                 glTextureId = 0;
                 while (GL.GetError() != ErrorCode.NoError) { }
@@ -1235,158 +1306,6 @@ void main()
                 default:
                     return false;
             }
-        }
-
-        private void UploadTexture(byte[] rawBytes, int width, int height, TextureFormat format, int[]? version, BuildTarget platform)
-        {
-            textureWidth = width;
-            textureHeight = height;
-
-            var capabilities = CurrentGlCapabilities;
-            byte[] dataToUpload = rawBytes;
-            TextureFormat uploadFormat = format;
-
-            if (format == TextureFormat.DXT1Crunched || format == TextureFormat.DXT5Crunched ||
-                format == TextureFormat.ETC_RGB4Crunched || format == TextureFormat.ETC2_RGBA8Crunched)
-            {
-                byte[]? unpacked = UnpackCrunchedTextureBytes(rawBytes, format, version);
-                if (unpacked != null)
-                {
-                    dataToUpload = unpacked;
-                    if (format == TextureFormat.DXT1Crunched) uploadFormat = TextureFormat.DXT1;
-                    else if (format == TextureFormat.DXT5Crunched) uploadFormat = TextureFormat.DXT5;
-                    else if (format == TextureFormat.ETC_RGB4Crunched) uploadFormat = TextureFormat.ETC_RGB4;
-                    else if (format == TextureFormat.ETC2_RGBA8Crunched) uploadFormat = TextureFormat.ETC2_RGBA8;
-                }
-            }
-
-            int mip0Size = GetMip0Size(uploadFormat, width, height);
-            bool hasFullMip0 = mip0Size > 0 && dataToUpload.Length >= mip0Size;
-            int glInternalFormat = 0;
-            bool isCompressed = hasFullMip0 && TryResolveCompressedInternalFormat(uploadFormat, capabilities, out glInternalFormat);
-
-            while (GL.GetError() != ErrorCode.NoError) { }
-
-            glTextureId = GL.GenTexture();
-            GL.BindTexture(TextureTarget.Texture2D, glTextureId);
-
-            if (isCompressed)
-            {
-                try
-                {
-                    GL.CompressedTexImage2D(TextureTarget.Texture2D, 0, (InternalFormat)glInternalFormat, width, height, 0, mip0Size, dataToUpload);
-
-                    ErrorCode err = GL.GetError();
-                    if (err != ErrorCode.NoError)
-                    {
-                        throw new Exception($"CompressedTexImage2D failed with OpenGL error: {err}");
-                    }
-
-                    SetupTextureParameters();
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"GPU Compressed texture upload failed, falling back to CPU decode: {ex.Message}");
-                    GL.DeleteTexture(glTextureId);
-                    while (GL.GetError() != ErrorCode.NoError) { }
-                    glTextureId = GL.GenTexture();
-                    GL.BindTexture(TextureTarget.Texture2D, glTextureId);
-                }
-            }
-
-            if (hasFullMip0 && uploadFormat == TextureFormat.RGBA32)
-            {
-                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, width, height, 0, PixelFormat.Rgba, PixelType.UnsignedByte, dataToUpload);
-            }
-            else if (hasFullMip0 && uploadFormat == TextureFormat.BGRA32)
-            {
-                if (capabilities.SupportsBgraUpload)
-                {
-                    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, width, height, 0, PixelFormat.Bgra, PixelType.UnsignedByte, dataToUpload);
-                }
-                else
-                {
-                    byte[] rgbaBytes = BigArrayPool<byte>.Shared.Rent(mip0Size);
-                    try
-                    {
-                        Texture2DConverter.SwizzleRgbaBgra(dataToUpload.AsSpan(0, mip0Size), rgbaBytes.AsSpan(0, mip0Size));
-                        GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, width, height, 0, PixelFormat.Rgba, PixelType.UnsignedByte, rgbaBytes);
-                    }
-                    finally
-                    {
-                        BigArrayPool<byte>.Shared.Return(rgbaBytes);
-                    }
-                }
-            }
-            else if (hasFullMip0 && uploadFormat == TextureFormat.RGB24)
-            {
-                GL.PixelStore(PixelStoreParameter.UnpackAlignment, 1);
-                try
-                {
-                    GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgb, width, height, 0, PixelFormat.Rgb, PixelType.UnsignedByte, dataToUpload);
-                }
-                finally
-                {
-                    GL.PixelStore(PixelStoreParameter.UnpackAlignment, 4);
-                }
-            }
-            else
-            {
-                if (currentTexture != null)
-                {
-                    if (width <= 0 || height <= 0)
-                    {
-                        throw new Exception($"Invalid texture dimensions: {width}x{height}.");
-                    }
-
-                    long requiredBytes = checked((long)width * height * 4L);
-                    if (requiredBytes > Array.MaxLength)
-                    {
-                        throw new OverflowException($"Decoded texture buffer size exceeds supported limits ({width}x{height}).");
-                    }
-
-                    int byteCount = checked((int)requiredBytes);
-                    byte[] decodedBytes = BigArrayPool<byte>.Shared.Rent(byteCount);
-                    try
-                    {
-                        var converter = new Texture2DConverter(currentTexture);
-                        if (converter.DecodeTexture2D(decodedBytes.AsSpan(0, byteCount)))
-                        {
-                            if (capabilities.SupportsBgraUpload)
-                            {
-                                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, width, height, 0, PixelFormat.Bgra, PixelType.UnsignedByte, decodedBytes);
-                            }
-                            else
-                            {
-                                var decodedSpan = decodedBytes.AsSpan(0, byteCount);
-                                Texture2DConverter.SwizzleRgbaBgra(decodedSpan, decodedSpan);
-                                GL.TexImage2D(TextureTarget.Texture2D, 0, PixelInternalFormat.Rgba, width, height, 0, PixelFormat.Rgba, PixelType.UnsignedByte, decodedBytes);
-                            }
-                        }
-                        else
-                        {
-                            throw new Exception($"Unable to decode texture format {format} on CPU.");
-                        }
-                    }
-                    finally
-                    {
-                        BigArrayPool<byte>.Shared.Return(decodedBytes);
-                    }
-                }
-                else
-                {
-                    throw new Exception($"Unable to decode texture format {format} (no source texture reference).");
-                }
-            }
-
-            ErrorCode finalErr = GL.GetError();
-            if (finalErr != ErrorCode.NoError)
-            {
-                throw new Exception($"TexImage2D failed with OpenGL error: {finalErr}");
-            }
-
-            SetupTextureParameters();
         }
 
         private void SetupTextureParameters()

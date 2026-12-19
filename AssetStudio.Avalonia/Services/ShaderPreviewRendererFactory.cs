@@ -12,13 +12,15 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
     private static readonly ShaderPreviewBackendRegistration Direct3D11Registration = new(
         ShaderPreviewBackendKind.Direct3D11,
         "Direct3D 11",
-        D3D11PreviewDevice.IsSupportedOnCurrentHost,
+        static () => D3D11PreviewDevice.IsSupportedOnCurrentHost()
+            ? ShaderPreviewBackendSupport.HardwarePresentation
+            : ShaderPreviewBackendSupport.Unavailable,
         static () => new D3D11PreviewDevice());
 
     private readonly Func<IReadOnlyList<ShaderPreviewBackendRegistration>> _getBackends;
     private readonly Func<string?> _getOverrideSetting;
     private readonly Func<bool> _isWindows;
-    private readonly ConcurrentDictionary<ShaderPreviewBackendKind, bool> _availabilityCache = new();
+    private readonly ConcurrentDictionary<ShaderPreviewBackendKind, ShaderPreviewBackendSupport> _availabilityCache = new();
 
     internal static ShaderPreviewRendererFactory Default { get; } = new();
 
@@ -56,8 +58,10 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             if (!string.IsNullOrEmpty(requested) && ParseBackendOverride(requested) != ShaderPreviewBackendKind.Vulkan)
                 throw new NotSupportedException($"Native SPIR-V conflicts with {BackendOverrideEnvVar}={requested}.");
             var backend = _getBackends().SingleOrDefault(b => b.Kind == ShaderPreviewBackendKind.Vulkan);
-            if (backend == null || !IsBackendAvailable(backend))
+            if (backend == null || GetSupport(backend) == ShaderPreviewBackendSupport.Unavailable)
                 throw new PlatformNotSupportedException("Native SPIR-V requires an available Vulkan device.");
+            if (string.IsNullOrEmpty(requested) && GetSupport(backend) == ShaderPreviewBackendSupport.Software)
+                throw new PlatformNotSupportedException("Native SPIR-V requires a Vulkan GPU or an explicit Vulkan selection for software rendering.");
             return new ShaderPreviewRenderer(scene, backend.CreateDevice());
         }
         return new ShaderPreviewRenderer(scene, CreateDevice());
@@ -135,7 +139,7 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
                 failureReason = $"Requested shader preview backend '{requested.Value}' ({BackendOverrideEnvVar}={rawOverride}) is not registered.";
                 return false;
             }
-            if (!IsBackendAvailable(match))
+            if (GetSupport(match) == ShaderPreviewBackendSupport.Unavailable)
             {
                 selected = null!;
                 failureReason = $"Requested shader preview backend '{match.DisplayName}' ({BackendOverrideEnvVar}={rawOverride}) is unavailable on this host.";
@@ -147,14 +151,29 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
             return true;
         }
 
-        ShaderPreviewBackendKind[] order = _isWindows()
-            ? [ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.OpenGL, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Direct3D12]
-            : [ShaderPreviewBackendKind.OpenGL, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Metal];
+        bool windows = _isWindows();
+        ReadOnlySpan<ShaderPreviewBackendKind> order = windows
+            ? [ShaderPreviewBackendKind.Direct3D11, ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Direct3D12, ShaderPreviewBackendKind.OpenGL]
+            : [ShaderPreviewBackendKind.Vulkan, ShaderPreviewBackendKind.Metal, ShaderPreviewBackendKind.OpenGL];
 
         foreach (var kind in order)
         {
-            var candidate = backends.FirstOrDefault(item => item.Kind == kind);
-            if (candidate != null && IsBackendAvailable(candidate))
+            for (int i = 0; i < backends.Count; i++)
+            {
+                var candidate = backends[i];
+                if (candidate.Kind != kind || GetSupport(candidate) != ShaderPreviewBackendSupport.HardwarePresentation)
+                    continue;
+                selected = candidate;
+                failureReason = null;
+                return true;
+            }
+        }
+
+        for (int i = 0; i < backends.Count; i++)
+        {
+            var candidate = backends[i];
+            if (candidate.Kind == ShaderPreviewBackendKind.OpenGL
+                && GetSupport(candidate) == ShaderPreviewBackendSupport.Software)
             {
                 selected = candidate;
                 failureReason = null;
@@ -163,24 +182,24 @@ internal sealed partial class ShaderPreviewRendererFactory : IShaderPreviewRende
         }
 
         selected = null!;
-        failureReason = _isWindows()
-            ? "No supported Direct3D 11, OpenGL, Vulkan, or Direct3D 12 shader preview backend is available on this Windows host."
-            : "No supported OpenGL, Vulkan, or Metal shader preview backend is available on this host.";
+        failureReason = windows
+            ? "No Direct3D 11, Vulkan, Direct3D 12 or OpenGL GPU can present the shader preview on this Windows host."
+            : "No Vulkan, Metal or OpenGL GPU can present the shader preview on this host.";
         return false;
     }
 
-    private bool IsBackendAvailable(ShaderPreviewBackendRegistration registration) =>
-        _availabilityCache.GetOrAdd(registration.Kind, _ =>
+    private ShaderPreviewBackendSupport GetSupport(ShaderPreviewBackendRegistration registration) =>
+        _availabilityCache.GetOrAdd(registration.Kind, static (_, backend) =>
         {
             try
             {
-                return registration.IsAvailable();
+                return backend.Probe();
             }
             catch
             {
-                return false;
+                return ShaderPreviewBackendSupport.Unavailable;
             }
-        });
+        }, registration);
 
     private static ShaderPreviewBackendKind? ParseBackendOverride(string value)
     {

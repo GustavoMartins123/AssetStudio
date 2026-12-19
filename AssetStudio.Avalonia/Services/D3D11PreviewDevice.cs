@@ -15,7 +15,8 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         DxgiRgba8 = 28, DxgiRgba8Srgb = 29, DxgiRg16Float = 34,
         DxgiR32Typeless = 39, DxgiD32Float = 40, DxgiR32Float = 41, DxgiR32Uint = 42, DxgiD24UnormS8Uint = 45,
         DxgiRg8Unorm = 49, DxgiR16Float = 54, DxgiR16Unorm = 56, DxgiR16Uint = 57, DxgiR8Unorm = 61, DxgiA8Unorm = 65,
-        DxgiBc1Unorm = 71, DxgiBc1UnormSrgb = 72, DxgiBc3Unorm = 77, DxgiBc3UnormSrgb = 78, DxgiBc4Unorm = 80, DxgiBc5Unorm = 83,
+        DxgiBc1Unorm = 71, DxgiBc1UnormSrgb = 72, DxgiBc2Unorm = 74, DxgiBc2UnormSrgb = 75,
+        DxgiBc3Unorm = 77, DxgiBc3UnormSrgb = 78, DxgiBc4Unorm = 80, DxgiBc5Unorm = 83,
         DxgiB5G6R5Unorm = 85, DxgiBgra8Unorm = 87, DxgiBgra8UnormSrgb = 91, DxgiBc6hUf16 = 95, DxgiBc7Unorm = 98, DxgiBc7UnormSrgb = 99,
         DxgiB4G4R4A4Unorm = 115;
 
@@ -242,6 +243,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         PreviewTextureFormat.R8Unorm => DxgiR8Unorm,
         PreviewTextureFormat.A8Unorm => DxgiA8Unorm,
         PreviewTextureFormat.Bc1Unorm => DxgiBc1Unorm,
+        PreviewTextureFormat.Bc2Unorm => DxgiBc2Unorm,
         PreviewTextureFormat.Bc3Unorm => DxgiBc3Unorm,
         PreviewTextureFormat.Bc4Unorm => DxgiBc4Unorm,
         PreviewTextureFormat.Bc5Unorm => DxgiBc5Unorm,
@@ -259,6 +261,7 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
             PreviewTextureFormat.Rgba8Unorm => DxgiRgba8Srgb,
             PreviewTextureFormat.Bgra8Unorm => DxgiBgra8UnormSrgb,
             PreviewTextureFormat.Bc1Unorm => DxgiBc1UnormSrgb,
+            PreviewTextureFormat.Bc2Unorm => DxgiBc2UnormSrgb,
             PreviewTextureFormat.Bc3Unorm => DxgiBc3UnormSrgb,
             PreviewTextureFormat.Bc7Unorm => DxgiBc7UnormSrgb,
             _ => ToDxgiFormat(format)

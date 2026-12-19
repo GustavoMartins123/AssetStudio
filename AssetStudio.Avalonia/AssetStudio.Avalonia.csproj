@@ -35,6 +35,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Services\Pipelines\TexturePreview.dxbc" LogicalName="TexturePreview.dxbc" />
+    <EmbeddedResource Include="Services\Pipelines\TexturePreviewRgb24.dxbc" LogicalName="TexturePreviewRgb24.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpDeferredLighting.dxbc" LogicalName="HdrpDeferredLighting.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpDeferredLightingLayers.dxbc" LogicalName="HdrpDeferredLightingLayers.dxbc" />
     <EmbeddedResource Include="Services\Pipelines\HdrpDeferredSceneLighting.dxbc" LogicalName="HdrpDeferredSceneLighting.dxbc" />

@@ -358,18 +358,10 @@ public partial class MainWindow : Window
             {
                 return;
             }
-            logger.Log(LoggerEvent.Warning, $"GPU texture preview error: {errMsg}. Falling back to CPU.");
             global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
             {
-                if (IsWindowClosingOrClosed)
-                {
-                    return;
-                }
-                if (errMsg.Contains("initialization") || errMsg.Contains("link error") || errMsg.Contains("compile error"))
-                {
-                    useGpuTexturePreview = false;
-                }
-                UpdateImagePreview(forceCpu: true);
+                if (!IsWindowClosingOrClosed && TextureGLPreview?.IsVisible == true)
+                    ShowTextureGpuError(errMsg);
             });
         };
         if (TextureGLPreview != null)
@@ -600,6 +592,12 @@ public partial class MainWindow : Window
         handlers.TextureChannelToggled = _ =>
         {
             PreviewSession.CopyChannelsTo(textureChannels);
+            if (useGpuTexturePreview && TextureGLPreview?.IsVisible == true)
+            {
+                TextureGLPreview.SetChannels(textureChannels);
+                UpdateGpuTextureInfo();
+                return;
+            }
             UpdateImagePreview();
         };
 

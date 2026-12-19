@@ -74,13 +74,13 @@ public sealed class SrpPipelineRenderingTests(ITestOutputHelper output)
     public void ShaderPreviewRendererFactory_RecognizesVulkanD3D12AndMetalOverridesAndCapabilities()
     {
         var vulkan = new ShaderPreviewBackendRegistration(
-            ShaderPreviewBackendKind.Vulkan, "Vulkan 1.2", () => true, () => throw new NotImplementedException());
+            ShaderPreviewBackendKind.Vulkan, "Vulkan 1.2", () => ShaderPreviewBackendSupport.HardwarePresentation, () => throw new NotImplementedException());
         var d3d12 = new ShaderPreviewBackendRegistration(
-            ShaderPreviewBackendKind.Direct3D12, "Direct3D 12", () => true, () => throw new NotImplementedException());
+            ShaderPreviewBackendKind.Direct3D12, "Direct3D 12", () => ShaderPreviewBackendSupport.HardwarePresentation, () => throw new NotImplementedException());
         var metal = new ShaderPreviewBackendRegistration(
-            ShaderPreviewBackendKind.Metal, "Metal", () => true, () => throw new NotImplementedException());
+            ShaderPreviewBackendKind.Metal, "Metal", () => ShaderPreviewBackendSupport.HardwarePresentation, () => throw new NotImplementedException());
         var gl = new ShaderPreviewBackendRegistration(
-            ShaderPreviewBackendKind.OpenGL, "OpenGL Core", () => true, () => throw new NotImplementedException());
+            ShaderPreviewBackendKind.OpenGL, "OpenGL Core", () => ShaderPreviewBackendSupport.HardwarePresentation, () => throw new NotImplementedException());
 
         string? env = "vulkan";
         var factory = new ShaderPreviewRendererFactory(() => [gl, vulkan, d3d12, metal], () => env, () => false);

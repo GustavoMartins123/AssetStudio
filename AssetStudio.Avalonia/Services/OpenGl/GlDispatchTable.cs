@@ -44,6 +44,12 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal const uint GL_MAX_DEPTH_TEXTURE_SAMPLES = 0x910F;
     internal const uint GL_MAX_TEXTURE_MAX_ANISOTROPY = 0x84FF;
     internal const uint GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS = 0x90DA;
+    internal const uint GL_MAX_TEXTURE_IMAGE_UNITS = 0x8872;
+    internal const uint GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS = 0x8B4C;
+    internal const uint GL_MAX_GEOMETRY_TEXTURE_IMAGE_UNITS = 0x8C29;
+    internal const uint GL_MAX_TESS_CONTROL_TEXTURE_IMAGE_UNITS = 0x8E81;
+    internal const uint GL_MAX_TESS_EVALUATION_TEXTURE_IMAGE_UNITS = 0x8E82;
+    internal const uint GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS = 0x8B4D;
     internal const uint GL_SAMPLES = 0x80A9;
     internal const uint GL_NUM_SAMPLE_COUNTS = 0x9380;
     internal const uint GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT = 0x8A34;
@@ -393,6 +399,11 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
     internal readonly delegate* unmanaged<uint, void> UseProgram;
     internal readonly delegate* unmanaged<uint, byte*, int> GetUniformLocation;
     internal readonly delegate* unmanaged<int, int, void> Uniform1i;
+    internal readonly delegate* unmanaged<uint, ulong> GetTextureHandleARB;
+    internal readonly delegate* unmanaged<uint, uint, ulong> GetTextureSamplerHandleARB;
+    internal readonly delegate* unmanaged<ulong, void> MakeTextureHandleResidentARB;
+    internal readonly delegate* unmanaged<ulong, void> MakeTextureHandleNonResidentARB;
+    internal readonly delegate* unmanaged<int, ulong, void> UniformHandleui64ARB;
     internal readonly delegate* unmanaged<uint, byte*, uint> GetUniformBlockIndex;
     internal readonly delegate* unmanaged<uint, uint, uint, void> UniformBlockBinding;
 
@@ -542,6 +553,11 @@ internal sealed unsafe class GlDispatchTable : GlSyncCommands
         UseProgram = (delegate* unmanaged<uint, void>)LoadRequired("glUseProgram");
         GetUniformLocation = (delegate* unmanaged<uint, byte*, int>)LoadRequired("glGetUniformLocation");
         Uniform1i = (delegate* unmanaged<int, int, void>)LoadRequired("glUniform1i");
+        GetTextureHandleARB = (delegate* unmanaged<uint, ulong>)LoadOptional("glGetTextureHandleARB");
+        GetTextureSamplerHandleARB = (delegate* unmanaged<uint, uint, ulong>)LoadOptional("glGetTextureSamplerHandleARB");
+        MakeTextureHandleResidentARB = (delegate* unmanaged<ulong, void>)LoadOptional("glMakeTextureHandleResidentARB");
+        MakeTextureHandleNonResidentARB = (delegate* unmanaged<ulong, void>)LoadOptional("glMakeTextureHandleNonResidentARB");
+        UniformHandleui64ARB = (delegate* unmanaged<int, ulong, void>)LoadOptional("glUniformHandleui64ARB");
         GetUniformBlockIndex = (delegate* unmanaged<uint, byte*, uint>)LoadRequired("glGetUniformBlockIndex");
         UniformBlockBinding = (delegate* unmanaged<uint, uint, uint, void>)LoadRequired("glUniformBlockBinding");
 

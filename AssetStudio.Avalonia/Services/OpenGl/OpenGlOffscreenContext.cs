@@ -32,6 +32,7 @@ internal readonly record struct OpenGlContextCapabilities(
     float MaxAnisotropy,
     int MaxFragmentShaderStorageBlocks)
 {
+    internal bool SupportsBindlessTexture { get; init; }
     internal bool SupportsGl41 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 1);
     internal bool SupportsGl43 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 3);
     internal bool SupportsGl45 => MajorVersion > 4 || (MajorVersion == 4 && MinorVersion >= 5);
@@ -444,7 +445,13 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             SupportsMirrorClampToEdge: supportsMirrorClamp,
             MaxMsaaSamples: maxSamples,
             MaxAnisotropy: maxAniso,
-            MaxFragmentShaderStorageBlocks: maxFragmentSsbos);
+            MaxFragmentShaderStorageBlocks: maxFragmentSsbos)
+        {
+            SupportsBindlessTexture = extensions.Contains("GL_ARB_bindless_texture") &&
+                gl.GetTextureHandleARB != null && gl.GetTextureSamplerHandleARB != null &&
+                gl.MakeTextureHandleResidentARB != null && gl.MakeTextureHandleNonResidentARB != null &&
+                gl.UniformHandleui64ARB != null
+        };
     }
 
     private static bool IsEnvEnabled(string name)

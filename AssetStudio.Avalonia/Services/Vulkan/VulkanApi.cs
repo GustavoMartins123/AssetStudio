@@ -218,6 +218,8 @@ internal static unsafe class VulkanApi
     internal const uint VK_FORMAT_D32_SFLOAT_S8_UINT = 130;
     internal const uint VK_FORMAT_BC1_RGBA_UNORM_BLOCK = 133;
     internal const uint VK_FORMAT_BC1_RGBA_SRGB_BLOCK = 134;
+    internal const uint VK_FORMAT_BC2_UNORM_BLOCK = 135;
+    internal const uint VK_FORMAT_BC2_SRGB_BLOCK = 136;
     internal const uint VK_FORMAT_BC3_UNORM_BLOCK = 137;
     internal const uint VK_FORMAT_BC3_SRGB_BLOCK = 138;
     internal const uint VK_FORMAT_BC4_UNORM_BLOCK = 139;

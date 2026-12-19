@@ -108,12 +108,16 @@ class Program
             .WithInterFont()
             .LogToTrace();
 
-        if (OperatingSystem.IsWindows() && (ShaderPreviewRendererFactory.IsExplicitVulkanRequested
-            || ShaderPreviewRendererFactory.IsExplicitOpenGlRequested))
+        if (OperatingSystem.IsWindows() && ShaderPreviewRendererFactory.Default.PreferredBackend
+            is ShaderPreviewBackendKind.OpenGL or ShaderPreviewBackendKind.Vulkan)
         {
             builder = builder.With(new Win32PlatformOptions
             {
-                RenderingMode = [Win32RenderingMode.Wgl]
+                RenderingMode = [Win32RenderingMode.Wgl],
+                WglProfiles = [new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 6),
+                    new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 5),
+                    new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 3),
+                    new(global::Avalonia.OpenGL.GlProfileType.OpenGL, 4, 1)]
             });
         }
 
@@ -738,10 +742,6 @@ internal static class MacOsRuntimeVerifier
             if (!available)
             {
                 throw new InvalidOperationException("ShaderPreviewRendererFactory reported no available shader preview backend.");
-            }
-            if (OperatingSystem.IsMacOS() && preferred != ShaderPreviewBackendKind.OpenGL)
-            {
-                throw new InvalidOperationException($"Expected OpenGL preferred backend on macOS, got '{preferred}'.");
             }
 
             sw.Stop();

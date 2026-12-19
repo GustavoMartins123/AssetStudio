@@ -3,12 +3,52 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace AssetStudio.Avalonia.Services.Dxbc;
 
 internal static class DxbcToGlslTranslator
 {
+    private static readonly ConditionalWeakTable<byte[], Dictionary<int, int>> ArraySamplers = new();
+
+    internal static IReadOnlyDictionary<int, int> GetArraySamplers(byte[] bytecode) =>
+        ArraySamplers.GetValue(bytecode, static bytes =>
+        {
+            var program = DxbcParser.Parse(bytes);
+            var slots = new Dictionary<int, int>();
+            foreach (var resource in program.Resources)
+                if (resource.Dimension == DxbcResourceDimension.Texture2D && resource.ReturnType == DxbcReturnType.Float)
+                    slots.Add(resource.Slot, -1);
+            foreach (var instruction in program.Instructions)
+            {
+                var ops = instruction.Operands;
+                foreach (var op in ops)
+                {
+                    if (op.Type != DxbcOperandType.Resource) continue;
+                    if (op.Indices is not [{ IsRelative: false }]) return [];
+                    int slot = (int)op.Indices[0].Immediate;
+                    if (!slots.TryGetValue(slot, out int previous)) continue;
+                    if (instruction.Opcode is not (DxbcOpcode.Sample or DxbcOpcode.SampleL or DxbcOpcode.SampleB or DxbcOpcode.SampleD)
+                        || ops.Length < 4 || ops[2] != op || ops[3].Type != DxbcOperandType.Sampler
+                        || ops[3].Indices is not [{ IsRelative: false }])
+                    {
+                        slots.Remove(slot);
+                        continue;
+                    }
+                    int sampler = (int)ops[3].Indices[0].Immediate;
+                    if (previous != -1 && previous != sampler)
+                        slots.Remove(slot);
+                    else
+                        slots[slot] = sampler;
+                }
+            }
+            foreach (var pair in slots)
+                if (!program.Samplers.Any(s => s.Slot == pair.Value && !s.IsComparison))
+                    slots.Remove(pair.Key);
+            return slots;
+        });
+
     internal static TranslatedGraphicsProgram TranslateGraphics(DxbcGraphicsTranslationRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -170,7 +210,8 @@ internal static class DxbcToGlslTranslator
                 outputPatchInterface: null,
                 applyClipTransform: false,
                 emitLayerToVarying: false,
-                hasAppendBuffer: request.HasAppendBuffer);
+                hasAppendBuffer: request.HasAppendBuffer,
+                sharedTextures: request.SharedFragmentTextures);
             string psGlsl = psEmitter.Emit(out _, out fragmentOutputs, out writesDepth);
             psStage = new TranslatedGlslStage(DxbcShaderStage.Pixel, psGlsl);
         }
@@ -411,6 +452,7 @@ internal static class DxbcToGlslTranslator
         private readonly bool _applyClipTransform;
         private readonly bool _emitLayerToVarying;
         private readonly bool _hasAppendBuffer;
+        private readonly SharedTextureSlots? _sharedTextures;
         private readonly string _prefix;
 
         private readonly Dictionary<int, DxbcResourceDecl> _resourcesBySlot = [];
@@ -425,6 +467,7 @@ internal static class DxbcToGlslTranslator
         private readonly Dictionary<uint, DxbcOutputDecl> _outputDeclsByReg = [];
         private readonly HashSet<int> _readUavs = [];
         private readonly HashSet<int> _appendUavs = [];
+        private bool _usesBindlessTextures;
 
         private readonly HashSet<uint> _outputRegs = [];
         private readonly HashSet<uint> _patchOutputRegs = [];
@@ -456,9 +499,11 @@ internal static class DxbcToGlslTranslator
             StageInterfaceMap? outputPatchInterface,
             bool applyClipTransform,
             bool emitLayerToVarying,
-            bool hasAppendBuffer)
+            bool hasAppendBuffer,
+            SharedTextureSlots? sharedTextures = null)
         {
             _program = program;
+            _sharedTextures = sharedTextures;
             _profile = profile;
             _allocator = allocator;
             _uboBindings = uboBindings;
@@ -497,10 +542,12 @@ internal static class DxbcToGlslTranslator
             out IReadOnlyList<GlslFragmentOutputBinding> fragmentOutputs,
             out bool writesDepth)
         {
-            PrescanResources();
+            bool usesImmediateConstants = PrescanResources();
 
             var sb = new StringBuilder(4096);
             sb.AppendLine($"#version {_profile.GlslVersion} core");
+            if (_usesBindlessTextures)
+                sb.AppendLine("#extension GL_ARB_bindless_texture : require");
 
             bool usesVertexLayerExtension = _program.Stage == DxbcShaderStage.Vertex
                 && ((_layerOutReg.HasValue && !_emitLayerToVarying) || _viewportOutReg.HasValue)
@@ -516,7 +563,7 @@ internal static class DxbcToGlslTranslator
             EmitStorageBuffers(sb);
             EmitImages(sb);
             EmitTgsm(sb);
-            EmitImmediateConstantBuffer(sb);
+            if (usesImmediateConstants) EmitImmediateConstantBuffer(sb);
             EmitGlsl410HalfHelpersIfNeeded(sb);
 
             var vInputs = new List<GlslVertexInputBinding>();
@@ -540,7 +587,34 @@ internal static class DxbcToGlslTranslator
             return sb.ToString();
         }
 
-        private void PrescanResources()
+        private struct BufferUsage
+        {
+            public UInt128 Constants, Resources, Uavs;
+            public bool Immediate;
+
+            public void Track(DxbcOperand operand)
+            {
+                switch (operand.Type)
+                {
+                    case DxbcOperandType.ConstantBuffer: Constants |= Mask(operand); break;
+                    case DxbcOperandType.Resource: Resources |= Mask(operand); break;
+                    case DxbcOperandType.UnorderedAccessView: Uavs |= Mask(operand); break;
+                    case DxbcOperandType.ImmediateConstantBuffer: Immediate = true; break;
+                }
+                foreach (var index in operand.Indices)
+                    if (index.Relative != null) Track(index.Relative);
+            }
+
+            // D3D11 has up to 128 resource slots. A relative register can address the entire class.
+            private static UInt128 Mask(DxbcOperand operand) =>
+                operand.Indices.Length == 0 || operand.Indices[0].IsRelative || operand.Indices[0].Immediate >= 128
+                    ? UInt128.MaxValue : UInt128.One << GetSlot(operand);
+
+            public static bool Contains(UInt128 mask, int slot) =>
+                (uint)slot >= 128 || (mask & (UInt128.One << slot)) != 0;
+        }
+
+        private bool PrescanResources()
         {
             // Analyze outputs from signature
             foreach (var o in _program.Outputs)
@@ -586,6 +660,8 @@ internal static class DxbcToGlslTranslator
                 _patchOutputRegs.Add(pc.Register);
             }
 
+            bool graphics = _program.Stage != DxbcShaderStage.Compute;
+            BufferUsage usage = default;
             // Prescan instructions for texture/sampler pairs, UAV reads, append counters, depth writes
             foreach (var inst in _program.Instructions)
             {
@@ -633,6 +709,8 @@ internal static class DxbcToGlslTranslator
                         if (tIdx >= 0 && tIdx < inst.Operands.Length && inst.Operands[tIdx].Type == DxbcOperandType.Resource)
                         {
                             int tSlot = GetSlot(inst.Operands[tIdx]);
+                            if (inst.Opcode is DxbcOpcode.SampleInfo or DxbcOpcode.SamplePos && !NeedsSampleCount(tSlot))
+                                break;
                             if (!_resourcesBySlot.TryGetValue(tSlot, out var rDecl) ||
                                 rDecl.Dimension is not (DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer))
                             {
@@ -692,6 +770,7 @@ internal static class DxbcToGlslTranslator
                 // Detect oDepth writes even if signature omitted it
                 foreach (var op in inst.Operands)
                 {
+                    if (graphics) usage.Track(op);
                     if (op.Type is DxbcOperandType.OutputDepth or DxbcOperandType.OutputDepthGreaterEqual or DxbcOperandType.OutputDepthLessEqual)
                     {
                         _writesDepth = true;
@@ -703,9 +782,21 @@ internal static class DxbcToGlslTranslator
                 }
             }
 
+            if (graphics && _profile.TextureLimits is { } limits)
+            {
+                int textureBuffers = 0;
+                if (!_profile.SupportsShaderStorageBuffers)
+                    foreach (var resource in _program.Resources)
+                        if (resource.Dimension is DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer &&
+                            BufferUsage.Contains(usage.Resources, resource.Slot))
+                            textureBuffers++;
+                AssignTextureUnits(limits, textureBuffers);
+            }
+
             // Register UBOs
             foreach (var cb in _program.ConstantBuffers)
             {
+                if (graphics && !BufferUsage.Contains(usage.Constants, cb.Slot)) continue;
                 if (_stageUbos.ContainsKey(cb.Slot)) continue;
                 var binding = new GlslUniformBufferBinding(
                     _program.Stage,
@@ -722,6 +813,7 @@ internal static class DxbcToGlslTranslator
             {
                 if (res.Dimension is DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer)
                 {
+                    if (graphics && !BufferUsage.Contains(usage.Resources, res.Slot)) continue;
                     bool useTbo = !_profile.SupportsShaderStorageBuffers;
                     var binding = new GlslStorageBufferBinding(
                         _program.Stage,
@@ -742,6 +834,7 @@ internal static class DxbcToGlslTranslator
             // Register UAVs (images or structured/raw/typed-buffer storage buffers)
             foreach (var uav in _program.UnorderedAccessViews)
             {
+                if (graphics && !BufferUsage.Contains(usage.Uavs, uav.Slot)) continue;
                 if (uav.Dimension is DxbcResourceDimension.StructuredBuffer or DxbcResourceDimension.RawBuffer or DxbcResourceDimension.Buffer)
                 {
                     if (!_profile.SupportsShaderStorageBuffers)
@@ -792,10 +885,59 @@ internal static class DxbcToGlslTranslator
                     _imageBindings?.Add(binding);
                 }
             }
+            return !graphics || usage.Immediate;
+        }
+
+        private bool NeedsSampleCount(int slot) =>
+            _program.Stage == DxbcShaderStage.Compute || !_resourcesBySlot.TryGetValue(slot, out var resource) ||
+            resource.Dimension is DxbcResourceDimension.Texture2DMultisample or DxbcResourceDimension.Texture2DMultisampleArray;
+
+        private void AssignTextureUnits(GlslTextureLimits limits, int textureBuffers)
+        {
+            int firstUnit = _allocator.NextTextureUnit - _stageSamplers.Count;
+            int capacity = Math.Min(limits.ForStage(_program.Stage), limits.Combined - firstUnit);
+            int requested = _stageSamplers.Count + textureBuffers;
+            int overflow = requested - capacity;
+            if (overflow <= 0) return;
+            if (!limits.Bindless)
+                throw new NotSupportedException($"OpenGL {_program.Stage} shader requires {requested} texture units, " +
+                    $"but only {capacity} are available and GL_ARB_bindless_texture is unavailable.");
+
+            int first = _samplerBindings.Count - _stageSamplers.Count;
+            int unit = firstUnit + _stageSamplers.Count - overflow;
+            for (int i = _samplerBindings.Count - 1; i >= first; i--)
+            {
+                var binding = _samplerBindings[i];
+                bool bindless = overflow > 0 && !binding.IsShadowComparison &&
+                    binding.ReturnType is not (DxbcReturnType.SInt or DxbcReturnType.UInt) &&
+                    binding.Dimension is DxbcResourceDimension.Texture2D or DxbcResourceDimension.Texture2DArray;
+                int next = bindless ? -1 : --unit;
+                if (bindless) overflow--;
+                if (next == binding.TextureUnit) continue;
+                binding = binding with { TextureUnit = next };
+                _samplerBindings[i] = binding;
+                _stageSamplers[(binding.TextureSlot, binding.SamplerSlot, binding.IsShadowComparison)] = binding;
+            }
+            if (overflow > 0)
+                throw new NotSupportedException($"OpenGL {_program.Stage} shader still exceeds the {capacity} available texture units " +
+                    $"by {overflow} after moving eligible 2D textures to bindless samplers.");
+            _allocator.NextTextureUnit = firstUnit + capacity - textureBuffers;
+            _usesBindlessTextures = true;
         }
 
         private GlslCombinedSamplerBinding EnsureCombinedSampler(int tSlot, int sSlot, bool isShadow)
         {
+            bool array = false;
+            if (_sharedTextures != null)
+            {
+                var (source, layer) = _sharedTextures.Resolve(tSlot);
+                array = layer >= 0;
+                if (source != tSlot && _resourcesBySlot.TryGetValue(source, out var first) &&
+                    _resourcesBySlot.TryGetValue(tSlot, out var current) &&
+                    first.Dimension == DxbcResourceDimension.Texture2D && current.Dimension == first.Dimension &&
+                    current.ReturnType == first.ReturnType)
+                    tSlot = source;
+            }
             if (sSlot >= 0 && _samplersBySlot.TryGetValue(sSlot, out var sDecl) && sDecl.IsComparison)
             {
                 isShadow = true;
@@ -819,7 +961,7 @@ internal static class DxbcToGlslTranslator
                 sSlot,
                 name,
                 _allocator.NextTextureUnit++,
-                res.Dimension,
+                array ? DxbcResourceDimension.Texture2DArray : res.Dimension,
                 isShadow,
                 res.Dimension is DxbcResourceDimension.Texture2DMultisample or DxbcResourceDimension.Texture2DMultisampleArray,
                 res.ReturnType);
@@ -918,6 +1060,7 @@ internal static class DxbcToGlslTranslator
                     (DxbcResourceDimension.TextureCubeArray, false) => $"{typePrefix}samplerCubeArray",
                     _ => $"{typePrefix}sampler2D"
                 };
+                if (s.IsBindless) sb.Append("layout(bindless_sampler) ");
                 sb.AppendLine($"uniform {samplerType} {s.GlslUniformName};");
             }
         }
@@ -2240,7 +2383,7 @@ internal static class DxbcToGlslTranslator
                     byte m = DestMask(ops[0]);
                     bool asUint = (inst.Controls & 3u) == 2u || (inst.Controls & 1u) != 0u;
                     string sampleCountInt = "1";
-                    if (ops[1].Type == DxbcOperandType.Resource)
+                    if (ops[1].Type == DxbcOperandType.Resource && NeedsSampleCount(GetSlot(ops[1])))
                     {
                         var binding = EnsureCombinedSampler(GetSlot(ops[1]), -1, isShadow: false);
                         if (binding.Dimension is DxbcResourceDimension.Texture2DMultisample or DxbcResourceDimension.Texture2DMultisampleArray)
@@ -2258,7 +2401,7 @@ internal static class DxbcToGlslTranslator
                 {
                     byte m = DestMask(ops[0]);
                     string sampleCountInt = "1";
-                    if (ops[1].Type == DxbcOperandType.Resource)
+                    if (ops[1].Type == DxbcOperandType.Resource && NeedsSampleCount(GetSlot(ops[1])))
                     {
                         var binding = EnsureCombinedSampler(GetSlot(ops[1]), -1, isShadow: false);
                         if (binding.Dimension is DxbcResourceDimension.Texture2DMultisample or DxbcResourceDimension.Texture2DMultisampleArray)
@@ -2346,8 +2489,10 @@ internal static class DxbcToGlslTranslator
             int tSlot = GetSlot(ops[2]);
             int sSlot = GetSlot(ops[3]);
             var binding = EnsureCombinedSampler(tSlot, sSlot, isShadow);
-            int coordCount = CoordCount(binding.Dimension);
+            int layer = _sharedTextures?.Resolve(tSlot).Layer ?? -1;
+            int coordCount = layer >= 0 ? 2 : CoordCount(binding.Dimension);
             string coord = ReadFloat(ops[1], (byte)((1 << coordCount) - 1));
+            if (layer >= 0) coord = $"vec3({coord}, {layer}.0)";
             bool canOffset = inst.HasTexOffset && binding.Dimension is not (DxbcResourceDimension.TextureCube or DxbcResourceDimension.TextureCubeArray);
             string offsetArg = OffsetExpr(binding.Dimension, inst.TexOffsetU, inst.TexOffsetV, inst.TexOffsetW);
 

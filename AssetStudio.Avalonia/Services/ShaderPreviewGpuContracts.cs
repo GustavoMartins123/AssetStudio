@@ -121,7 +121,8 @@ internal enum PreviewTextureFormat
     Bc6hUf16,
     Bc7Unorm,
     B4G4R4A4Unorm,
-    R11G11B10Float
+    R11G11B10Float,
+    Bc2Unorm
 }
 
 internal static class PreviewTextureFormatInfo
@@ -142,6 +143,7 @@ internal static class PreviewTextureFormatInfo
         PreviewTextureFormat.R8Unorm => 1,
         PreviewTextureFormat.A8Unorm => 1,
         PreviewTextureFormat.Bc1Unorm => 8,
+        PreviewTextureFormat.Bc2Unorm => 16,
         PreviewTextureFormat.Bc3Unorm => 16,
         PreviewTextureFormat.Bc4Unorm => 8,
         PreviewTextureFormat.Bc5Unorm => 16,
@@ -155,6 +157,7 @@ internal static class PreviewTextureFormatInfo
 
     internal static bool IsBlockCompressed(PreviewTextureFormat format) => format is
         PreviewTextureFormat.Bc1Unorm or
+        PreviewTextureFormat.Bc2Unorm or
         PreviewTextureFormat.Bc3Unorm or
         PreviewTextureFormat.Bc4Unorm or
         PreviewTextureFormat.Bc5Unorm or
@@ -745,10 +748,18 @@ internal interface IShaderPreviewRendererFactory
     IShaderPreviewRenderer Create(ShaderPreviewScene scene);
 }
 
+internal enum ShaderPreviewBackendSupport
+{
+    Unavailable,
+    Software,
+    OffscreenOnly,
+    HardwarePresentation
+}
+
 internal sealed record ShaderPreviewBackendRegistration(
     ShaderPreviewBackendKind Kind,
     string DisplayName,
-    Func<bool> IsAvailable,
+    Func<ShaderPreviewBackendSupport> Probe,
     Func<IShaderPreviewDevice> CreateDevice);
 
 internal sealed partial class ShaderPreviewRendererFactory

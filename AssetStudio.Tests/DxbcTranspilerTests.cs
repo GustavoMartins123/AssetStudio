@@ -9,6 +9,7 @@ using System.Text;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.Vulkan;
 using K4os.Compression.LZ4;
 using Xunit;
@@ -216,6 +217,68 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
         glCompiler?.AssertGraphicsProgramCompilesAndLinks(gl41, "LayerArray Synthesized GS (GLSL 410)");
     }
 
+    [Fact]
+    public void TerrainLitSharesOnlyIdenticalTexturesAndKeepsDistinctSamplers()
+    {
+        var vs = new ShaderPreviewStage(SyntheticDxbcBuilder.BuildStandardUvVertexShader(), [], []);
+        var ps = new ShaderPreviewStage(SyntheticDxbcBuilder.BuildLayerPixelShader(), [], [
+            new("_Splat5", 0, -1, ShaderPreviewTextureDimension.Texture2D),
+            new("_Splat6", 1, -1, ShaderPreviewTextureDimension.Texture2D),
+            new("_Splat7", 2, -1, ShaderPreviewTextureDimension.Texture2D)
+        ]);
+        var pass = new LegacyShaderPreviewPass(HdrpTerrainLit.ShaderName, "GBuffer", "GBuffer", [], new(), vs, ps);
+        var draw = new ShaderPreviewDraw(pass, default);
+        var first = SoftUniformDefaults.CreateSolid2D([60, 70, 80, 255]);
+        var second = SoftUniformDefaults.CreateSolid2D([60, 70, 80, 255]);
+        var maps = new Dictionary<string, ShaderPreviewTexture>
+        {
+            ["_Splat5"] = first, ["_Splat6"] = first, ["_Splat7"] = second
+        };
+        var shared = HdrpTerrainLit.ShareLayerTextures(draw, maps).Pass.Fragment;
+        Assert.NotNull(shared.SharedTextures);
+        Assert.Equal(shared, HdrpTerrainLit.ShareLayerTextures(draw, maps).Pass.Fragment);
+        Assert.Null(ps.SharedTextures);
+        Assert.NotEqual(ps, shared);
+        foreach (var profile in new[] { GlslTargetProfile.OpenGl41Core, GlslTargetProfile.OpenGl45Core })
+        {
+            var request = new DxbcGraphicsTranslationRequest(vs.Bytecode, ps.Bytecode, profile);
+            var translated = DxbcToGlslTranslator.TranslateGraphics(request with { SharedFragmentTextures = shared.SharedTextures });
+            Assert.Equal([(0, 0), (0, 1), (2, 0)], translated.CombinedSamplers.Select(s => (s.TextureSlot, s.SamplerSlot)).ToArray());
+            Assert.DoesNotContain("ps_t1_s0", translated.Fragment!.GlslSource, StringComparison.Ordinal);
+            Assert.Equal(4, DxbcToGlslTranslator.TranslateGraphics(request).CombinedSamplers.Count);
+        }
+
+        maps["_Splat6"] = second;
+        Assert.NotEqual(shared, HdrpTerrainLit.ShareLayerTextures(draw, maps).Pass.Fragment);
+        maps["_Splat6"] = SoftUniformDefaults.CreateSolid2D([11, 22, 33, 255]);
+        Assert.Same(draw, HdrpTerrainLit.ShareLayerTextures(draw, maps));
+    }
+
+    [Fact]
+    public void TerrainLitArrayLayersKeepTheOriginalGradientsAndSampler()
+    {
+        var vs = SyntheticDxbcBuilder.BuildStandardUvVertexShader();
+        var ps = SyntheticDxbcBuilder.BuildLayerPixelShader();
+        var eligible = DxbcToGlslTranslator.GetArraySamplers(ps);
+        Assert.Equal(0, eligible[0]);
+        Assert.Equal(0, eligible[2]);
+        Assert.False(eligible.ContainsKey(1));
+
+        var slots = new SharedTextureSlots([(0, 0, 0), (2, 0, 1)]);
+        Assert.NotEqual(slots, new SharedTextureSlots([(0, 0, 1), (2, 0, 0)]));
+        var request = new DxbcGraphicsTranslationRequest(vs, ps, GlslTargetProfile.OpenGl45Core,
+            SharedFragmentTextures: slots);
+        var program = DxbcToGlslTranslator.TranslateGraphics(request);
+        var array = Assert.Single(program.CombinedSamplers, s => s.Dimension == DxbcResourceDimension.Texture2DArray);
+        Assert.Equal((0, 0), (array.TextureSlot, array.SamplerSlot));
+        Assert.Equal(3, program.CombinedSamplers.Count);
+        string source = program.Fragment!.GlslSource;
+        Assert.Contains($"texture({array.GlslUniformName}, vec3(", source, StringComparison.Ordinal);
+        Assert.Contains($"textureGrad({array.GlslUniformName}, vec3(", source, StringComparison.Ordinal);
+        Assert.Contains(", 1.0), ", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("ps_t2_s0", source, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -243,6 +306,69 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
         }
         Assert.NotEqual(0u, quotient);
         Assert.Equal(discard, preciseIds.Contains(quotient));
+    }
+
+    [Fact]
+    public void TranslateGraphics_SampleQueriesNeedOnlyTheMultisampledTexture()
+    {
+        var vs = SyntheticDxbcBuilder.BuildStandardUvVertexShader();
+        var ps = SyntheticDxbcBuilder.BuildSampleQueryShader();
+        var profile = GlslTargetProfile.OpenGl45Core with { TextureLimits = new(1, 1, 1, 1, 1, 5, Bindless: false) };
+        var program = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(vs, ps, profile));
+        var ms = Assert.Single(program.CombinedSamplers);
+        Assert.True(ms.IsMultisampled);
+        Assert.Equal(1, ms.TextureSlot);
+        Assert.Contains($"textureSamples({ms.GlslUniformName})", program.Fragment!.GlslSource, StringComparison.Ordinal);
+        Assert.Contains("dxbc_sample_pos(1,", program.Fragment.GlslSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("ps_t0_fetch", program.Fragment.GlslSource, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TranslateGraphics_UsesBindlessOnlyForTextureUnitsOverTheStageLimit()
+    {
+        var vs = SyntheticDxbcBuilder.BuildStandardUvVertexShader();
+        var limits = new GlslTextureLimits(32, 32, 32, 32, 32, 160, Bindless: true);
+        var profile = GlslTargetProfile.OpenGl45Core with { TextureLimits = limits };
+        var req = new DxbcGraphicsTranslationRequest(vs, SyntheticDxbcBuilder.BuildTextureSumShader(32), profile);
+        var regular = DxbcToGlslTranslator.TranslateGraphics(req);
+        Assert.DoesNotContain("GL_ARB_bindless_texture", regular.Fragment!.GlslSource, StringComparison.Ordinal);
+        Assert.DoesNotContain(regular.CombinedSamplers, s => s.IsBindless);
+
+        foreach (bool fetch in new[] { false, true })
+        {
+            var large = req with { FragmentBytecode = SyntheticDxbcBuilder.BuildTextureSumShader(33, fetch) };
+            var program = DxbcToGlslTranslator.TranslateGraphics(large);
+            var extra = Assert.Single(program.CombinedSamplers, s => s.IsBindless);
+            Assert.Equal(32, extra.TextureSlot);
+            Assert.Equal(fetch ? -1 : 0, extra.SamplerSlot);
+            Assert.Equal(Enumerable.Range(0, 32), program.CombinedSamplers.Where(s => !s.IsBindless).Select(s => s.TextureUnit));
+            Assert.Contains($"layout(bindless_sampler) uniform sampler2D {extra.GlslUniformName};", program.Fragment!.GlslSource, StringComparison.Ordinal);
+            Assert.DoesNotContain("GL_ARB_bindless_texture", program.Vertex.GlslSource, StringComparison.Ordinal);
+            var unsupported = profile with { TextureLimits = limits with { Bindless = false } };
+            var error = Assert.Throws<NotSupportedException>(() => DxbcToGlslTranslator.TranslateGraphics(large with { Profile = unsupported }));
+            Assert.Contains("GL_ARB_bindless_texture", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void TranslateGraphics_KeepsOnlyReferencedBuffersPerStage()
+    {
+        var vs = SyntheticDxbcBuilder.BuildVertexShaderWithLayerOutput();
+        var ps = SyntheticDxbcBuilder.BuildPixelShaderWithUnusedBuffers();
+        foreach (var profile in new[] { GlslTargetProfile.OpenGl41Core, GlslTargetProfile.OpenGl45Core })
+        {
+            var program = DxbcToGlslTranslator.TranslateGraphics(new DxbcGraphicsTranslationRequest(vs, ps, profile));
+            Assert.Equal([(DxbcShaderStage.Vertex, 0, 0), (DxbcShaderStage.Pixel, 3, 1), (DxbcShaderStage.Pixel, 6, 2)],
+                program.UniformBuffers.Select(b => (b.Stage, b.DxbcSlot, b.BindingPoint)).ToArray());
+            var buffer = Assert.Single(program.StorageBuffers);
+            Assert.Equal(7, buffer.DxbcSlot);
+            Assert.Equal(0, buffer.UsesTextureBuffer ? buffer.TextureUnit : buffer.BindingPoint);
+            Assert.Empty(program.CombinedSamplers);
+            string source = program.Fragment!.GlslSource;
+            Assert.DoesNotContain("ps_cb0", source, StringComparison.Ordinal);
+            Assert.DoesNotContain("dxbc_icb", source, StringComparison.Ordinal);
+            Assert.Contains("ps_cb3_buf.data[floatBitsToInt(ps_cb6_buf.data[0].x)]", source, StringComparison.Ordinal);
+        }
     }
 
     [Fact]
@@ -1485,6 +1611,27 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
             return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
         }
 
+        public static byte[] BuildLayerPixelShader()
+        {
+            var inputs = new List<SigSpec> { new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0x3) };
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            for (uint i = 0; i < 3; i++)
+                EmitInst(body, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.Texture2D, [OpSimple(DxbcOperandType.Resource, i), 0x5555u]);
+            for (uint i = 0; i < 2; i++)
+                EmitInst(body, DxbcOpcode.DclSampler, 0, [OpSimple(DxbcOperandType.Sampler, i)]);
+            EmitInst(body, DxbcOpcode.DclInputPs, (uint)DxbcInterpolationMode.Linear, [OpReg(DxbcOperandType.Input, 1, 0x3)]);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
+            foreach (var (texture, sampler, mask) in new[] { (0u, 0u, 1u), (1u, 0u, 2u), (1u, 1u, 4u) })
+                EmitInst(body, DxbcOpcode.Sample, 0, [OpReg(DxbcOperandType.Output, 0, (byte)mask), OpSrc(DxbcOperandType.Input, 1),
+                    OpSrc(DxbcOperandType.Resource, texture), OpSimple(DxbcOperandType.Sampler, sampler)]);
+            EmitInst(body, DxbcOpcode.SampleD, 0, [OpReg(DxbcOperandType.Output, 0, 8), OpSrc(DxbcOperandType.Input, 1),
+                OpSrc(DxbcOperandType.Resource, 2), OpSimple(DxbcOperandType.Sampler, 0),
+                OpSrc(DxbcOperandType.Input, 1), OpSrc(DxbcOperandType.Input, 1)]);
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
+        }
+
         public static byte[] BuildDivisionPixelShader(bool discard)
         {
             var inputs = new List<SigSpec> { new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0x3) };
@@ -1499,6 +1646,71 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
             EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Temp, 0, 0)]);
             EmitInst(body, DxbcOpcode.Ret, 0, []);
             return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
+        }
+
+        public static byte[] BuildSampleQueryShader()
+        {
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.Texture2D, [OpSimple(DxbcOperandType.Resource, 0), 0x5555u]);
+            EmitInst(body, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.Texture2DMultisample | (4u << 5), [OpSimple(DxbcOperandType.Resource, 1), 0x5555u]);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
+            for (uint i = 0; i < 2; i++)
+            {
+                EmitInst(body, DxbcOpcode.SampleInfo, 0, [OpReg(DxbcOperandType.Output, 0, (byte)(1 << (int)i)), OpSrc(DxbcOperandType.Resource, i)]);
+                EmitInst(body, DxbcOpcode.SamplePos, 0, [OpReg(DxbcOperandType.Output, 0, (byte)(4 << (int)i)), OpSrc(DxbcOperandType.Resource, i), OpImm1(0)]);
+            }
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0, [], outputs, body);
+        }
+
+        public static byte[] BuildTextureSumShader(int count, bool fetchLast = false)
+        {
+            var inputs = new List<SigSpec> { new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0x3) };
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclTemps, 0, [2u]);
+            for (uint i = 0; i < count; i++)
+                EmitInst(body, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.Texture2D, [OpSimple(DxbcOperandType.Resource, i), 0x5555u]);
+            EmitInst(body, DxbcOpcode.DclSampler, 0, [OpSimple(DxbcOperandType.Sampler, 0)]);
+            EmitInst(body, DxbcOpcode.DclInputPs, (uint)DxbcInterpolationMode.Linear, [OpReg(DxbcOperandType.Input, 1, 0x3)]);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Temp, 0, 0xF), OpImm4(0, 0, 0, 0)]);
+            for (uint i = 0; i < count; i++)
+            {
+                if (fetchLast && i == count - 1)
+                    EmitInst(body, DxbcOpcode.Ld, 0, [OpReg(DxbcOperandType.Temp, 1, 0xF), OpImm4(0, 0, 0, 0), OpSrc(DxbcOperandType.Resource, i)]);
+                else
+                    EmitInst(body, DxbcOpcode.Sample, 0, [OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrc(DxbcOperandType.Input, 1),
+                        OpSrc(DxbcOperandType.Resource, i), OpSimple(DxbcOperandType.Sampler, 0)]);
+                EmitInst(body, DxbcOpcode.Add, 0, [OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrc(DxbcOperandType.Temp, 0), OpSrc(DxbcOperandType.Temp, 1)]);
+            }
+            uint scale = BitConverter.SingleToUInt32Bits(1f / count);
+            EmitInst(body, DxbcOpcode.Mul, 0, [OpReg(DxbcOperandType.Output, 0, 0xF), OpSrc(DxbcOperandType.Temp, 0), OpImm4(scale, scale, scale, scale)]);
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body);
+        }
+
+        public static byte[] BuildPixelShaderWithUnusedBuffers()
+        {
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclConstantBuffer, 0, [OpCb(0, 1)]);
+            EmitInst(body, DxbcOpcode.DclConstantBuffer, 1, [OpCb(3, 8)]);
+            EmitInst(body, DxbcOpcode.DclConstantBuffer, 0, [OpCb(6, 1)]);
+            EmitInst(body, DxbcOpcode.DclResourceRaw, 0, [OpSimple(DxbcOperandType.Resource, 2)]);
+            EmitInst(body, DxbcOpcode.DclResourceStructured, 0, [OpSimple(DxbcOperandType.Resource, 7), 4u]);
+            EmitInst(body, DxbcOpcode.DclUavRaw, 0, [OpSimple(DxbcOperandType.UnorderedAccessView, 1)]);
+            EmitInst(body, DxbcOpcode.DclUavTyped, (uint)DxbcResourceDimension.Texture2D, [OpSimple(DxbcOperandType.UnorderedAccessView, 2), 0x5555u]);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, [OpReg(DxbcOperandType.Output, 0, 0xF)]);
+            body.AddRange([DxbcOpcode.CustomData | (3u << 11), 6u, 0u, 0u, 0u, 0u]);
+
+            var cb = OpCbSrc(3, 0);
+            uint[] indexed = [cb[0] | (2u << 25), cb[1], .. OpCbSrc(6, 0)];
+            EmitInst(body, DxbcOpcode.Mov, 0, [OpReg(DxbcOperandType.Output, 0, 0xE), indexed]);
+            EmitInst(body, DxbcOpcode.LdStructured, 0, [OpReg(DxbcOperandType.Output, 0, 1), OpImm1(0), OpImm1(0), OpSrc(DxbcOperandType.Resource, 7)]);
+            EmitInst(body, DxbcOpcode.Ret, 0, []);
+            return Assemble(DxbcShaderStage.Pixel, 5, 0, [], outputs, body);
         }
 
         public static byte[] BuildRichFeaturePixelShader()

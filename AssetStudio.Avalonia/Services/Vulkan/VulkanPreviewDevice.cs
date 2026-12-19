@@ -1266,7 +1266,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         int mips = desc.MipLevels;
         int layers = (int)tex.ArrayLayers;
 
-        var uploadPayloads = new List<(byte[] Bytes, VkBufferImageCopy Region)>();
+        var uploadPayloads = new List<(byte[]? Bytes, VkBufferImageCopy Region)>();
         ulong totalStagingBytes = 0;
 
         if (desc.Dimension == ShaderPreviewTextureDimension.Texture3D)
@@ -1349,7 +1349,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                     ReadOnlySpan<byte> slice = GetSubresourceSlice(initialData, subresources, subIndex);
                     if (slice.IsEmpty) continue;
 
-                    byte[] prepared = PrepareUploadBytes2D(desc.Format, fmt, slice, w, h);
+                    byte[]? prepared = fmt.UploadTransform == CpuUploadTransform.None
+                        ? null : PrepareUploadBytes2D(desc.Format, fmt, slice, w, h);
                     ulong alignedOffset = AlignUp(totalStagingBytes, 16UL);
                     var region = new VkBufferImageCopy
                     {
@@ -1366,7 +1367,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                         ImageExtent = new VkExtent3D { Width = (uint)w, Height = (uint)h, Depth = 1 }
                     };
                     uploadPayloads.Add((prepared, region));
-                    totalStagingBytes = alignedOffset + (ulong)prepared.Length;
+                    totalStagingBytes = alignedOffset + (ulong)(prepared?.Length ?? slice.Length);
                 }
             }
         }
@@ -1391,7 +1392,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             {
                 foreach (var (bytes, region) in uploadPayloads)
                 {
-                    bytes.CopyTo(new Span<byte>((byte*)mapped + region.BufferOffset, bytes.Length));
+                    ReadOnlySpan<byte> source = bytes != null ? bytes : GetSubresourceSlice(initialData, subresources,
+                        checked((int)(region.ImageSubresource.BaseArrayLayer * mips + region.ImageSubresource.MipLevel)));
+                    source.CopyTo(new Span<byte>((byte*)mapped + region.BufferOffset, source.Length));
                 }
             }
             finally
@@ -6200,6 +6203,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         PreviewTextureFormat.Bc1Unorm => _caps.SupportsTextureCompressionBc
             ? new(srgb ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK : VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
+        PreviewTextureFormat.Bc2Unorm => _caps.SupportsTextureCompressionBc
+            ? new(srgb ? VK_FORMAT_BC2_SRGB_BLOCK : VK_FORMAT_BC2_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
+            : throw new NotSupportedException("The Vulkan device does not support BC2 textures."),
         PreviewTextureFormat.Bc3Unorm => _caps.SupportsTextureCompressionBc
             ? new(srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK, VK_IMAGE_ASPECT_COLOR_BIT, false, false, true, CpuUploadTransform.None)
             : new(srgb ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, false, false, false, CpuUploadTransform.DecodeBcToBgra8),
