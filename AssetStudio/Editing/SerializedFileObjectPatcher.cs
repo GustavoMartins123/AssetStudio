@@ -76,10 +76,10 @@ public sealed record UnaffectedObjectsVerificationResult(
     string? FailureReason = null);
 
 /// <summary>
-/// Verified object splicing for extended-header Unity SerializedFiles.
+/// Verified object splicing for legacy and modern Unity SerializedFiles (formats 2, 3, 5..23, 26, 28, LE/BE).
 /// Supports both in-memory splicing and file-backed streaming splicing/verification that preserves
-/// alignment, updates m_FileSize and object offsets, and verifies byte-for-byte identity of every
-/// unaffected object without duplicating entire files into RAM.
+/// alignment, trailing or leading metadata, updates m_FileSize and object offsets, and verifies
+/// byte-for-byte identity of every unaffected object without duplicating entire files into RAM.
 /// </summary>
 public static partial class SerializedFileObjectPatcher
 {
@@ -225,7 +225,9 @@ public static partial class SerializedFileObjectPatcher
                     }
 
                     patchedObjectSize = checked((uint)replacementLen);
-                    var splice = PlanSplice(initial.Stream, target, patchedObjectSize);
+                    var profile = UnityFormatProfile.FromSerializedFile(initial.Context.SerializedFile);
+                    var splice = PlanSplice(initial.Stream, profile, initial.Context.SerializedFile, target, patchedObjectSize);
+                    ValidateSpliceBounds(profile, beforeObjects, target, initial.Context.DataOffset, splice);
                     patchedFileSize = splice.FileSize;
 
                     using (var tempFs = new FileStream(
@@ -258,8 +260,8 @@ public static partial class SerializedFileObjectPatcher
 
                         initial.Stream.Position = splice.Tail;
                         StreamCopyHelper.CopyExactPooled(initial.Stream, tempFs, originalFileSize - splice.Tail, cancellationToken);
-                        PatchMetadata(tempFs, beforeObjects, initial.Context.OffsetFields, target, patchedObjectSize,
-                            initial.Context.DataOffset, initial.Context.SerializedFile.header.m_Endianess == 1, splice, cancellationToken);
+                        PatchMetadata(tempFs, profile, beforeObjects, initial.Context.OffsetFields, target, patchedObjectSize,
+                            initial.Context.DataOffset, splice, cancellationToken);
                         tempFs.Flush(flushToDisk: true);
                     }
                 }
@@ -399,6 +401,7 @@ public static partial class SerializedFileObjectPatcher
 
         sizeLimit = Math.Min(sizeLimit, Array.MaxLength);
         byte[] newObjectBytes;
+        UnityFormatProfile profile;
         IReadOnlyList<ObjectInfo> beforeObjects;
         Dictionary<long, long> beforeFields;
         ObjectInfo target;
@@ -417,11 +420,13 @@ public static partial class SerializedFileObjectPatcher
                 throw new NotSupportedException($"Replacement object payload exceeds the {sizeLimit / (1024 * 1024)} MiB editing limit.");
             }
 
+            profile = UnityFormatProfile.FromSerializedFile(initial.Context.SerializedFile);
             beforeObjects = initial.Context.Objects;
             beforeFields = initial.Context.OffsetFields;
             target = initial.Context.TargetInfo;
             dataOffset = initial.Context.DataOffset;
-            splice = PlanSplice(initial.Context.SerializedFile.reader.BaseStream, target, (uint)newObjectBytes.Length);
+            splice = PlanSplice(initial.Context.SerializedFile.reader.BaseStream, profile, initial.Context.SerializedFile, target, (uint)newObjectBytes.Length);
+            ValidateSpliceBounds(profile, beforeObjects, target, dataOffset, splice);
         }
 
         int start = checked((int)target.byteStart);
@@ -434,11 +439,11 @@ public static partial class SerializedFileObjectPatcher
         var edited = new byte[(int)newSize];
         original.AsSpan(0, start).CopyTo(edited);
         newObjectBytes.CopyTo(edited.AsSpan(start));
-        original.AsSpan((int)splice.Tail).CopyTo(edited.AsSpan((int)splice.NewTail));
+        original.AsSpan(checked((int)splice.Tail)).CopyTo(edited.AsSpan(checked((int)splice.NewTail)));
         using (var output = new WritableMemoryStream(edited))
         {
-            PatchMetadata(output, beforeObjects, beforeFields, target, (uint)newObjectBytes.Length,
-                dataOffset, original[16] == 1, splice);
+            PatchMetadata(output, profile, beforeObjects, beforeFields, target, (uint)newObjectBytes.Length,
+                dataOffset, splice);
         }
 
         using (var verified = OpenAndValidate(edited, pathId, expectedClassId, allowBigEndian))
@@ -452,7 +457,7 @@ public static partial class SerializedFileObjectPatcher
             {
                 var before = beforeObjects[i];
                 var after = verified.Context.Objects[i];
-                if (before.m_PathID != after.m_PathID || before.typeID != after.typeID)
+                if (before.m_PathID != after.m_PathID || before.typeID != after.typeID || before.classID != after.classID)
                 {
                     throw new InvalidDataException("Object table identity changed during verification.");
                 }
@@ -574,34 +579,58 @@ public static partial class SerializedFileObjectPatcher
     }
 
     private static void ValidateStreamSerializedHeader(Stream stream, bool allowBigEndian)
-    {
-        if (stream.Length < ExtendedHeaderSize)
-            throw new NotSupportedException("Input is not a valid Unity SerializedFile.");
-
-        Span<byte> header = stackalloc byte[ExtendedHeaderSize];
-        stream.Position = 0;
-        stream.ReadExactly(header);
-        stream.Position = 0;
-        ValidateHeader(header, stream.Length, allowBigEndian);
-    }
+        => ValidateStreamHeader(stream, allowBigEndian);
 
     private static void ValidateSerializedFileStructure(SerializedFile file, FileReader reader, long streamLength)
     {
         if (file.HasMismatchedSharedTreeVersion)
             throw new InvalidDataException($"Incompatible tthm encoding for serialized file format {(uint)file.header.m_Version}.");
 
+        var profile = UnityFormatProfile.FromSerializedFile(file);
+
         bool hasSupportedVersion = EditFormatCapabilities.SupportsEngine(file.unityVersion, file.header.m_Version, out _);
         if (!hasSupportedVersion
-            || file.m_TargetPlatform is BuildTarget.NoTarget or BuildTarget.UnknownPlatform)
+            || (profile.HasTargetPlatform && file.m_TargetPlatform is BuildTarget.NoTarget or BuildTarget.UnknownPlatform))
         {
             throw new NotSupportedException($"Unsupported engine version '{file.unityVersion}' or target platform '{file.m_TargetPlatform}' for editing.");
         }
 
-        if (reader.Position > file.header.m_DataOffset || file.header.m_DataOffset % 8 != 0
-            || reader.Position > (long)ExtendedHeaderSize + file.header.m_MetadataSize
-            || (long)ExtendedHeaderSize + file.header.m_MetadataSize > file.header.m_DataOffset)
+        long dataFloor;
+        long dataRegionEnd;
+        if (profile.MetadataAtEnd)
         {
-            throw new InvalidDataException("Inconsistent serialized metadata bounds.");
+            long metadataStart = file.OriginalMetadataStartOffset;
+            if (metadataStart < profile.HeaderSize
+                || metadataStart > streamLength
+                || file.OriginalMetadataLength == 0
+                || metadataStart + file.OriginalMetadataLength != streamLength
+                || reader.Position > streamLength)
+            {
+                throw new InvalidDataException("Inconsistent legacy serialized metadata bounds.");
+            }
+
+            if (file.header.m_DataOffset != 0
+                && (file.header.m_DataOffset < profile.HeaderSize || file.header.m_DataOffset > metadataStart))
+            {
+                throw new InvalidDataException("Inconsistent legacy serialized dataOffset bounds.");
+            }
+
+            dataFloor = Math.Max(profile.HeaderSize, file.header.m_DataOffset);
+            dataRegionEnd = metadataStart;
+        }
+        else
+        {
+            if (reader.Position > file.header.m_DataOffset
+                || file.header.m_DataOffset < profile.HeaderSize
+                || (profile.Uses64BitHeaderSizes && file.header.m_DataOffset % 8 != 0)
+                || reader.Position > (long)profile.HeaderSize + file.header.m_MetadataSize
+                || (long)profile.HeaderSize + file.header.m_MetadataSize > file.header.m_DataOffset)
+            {
+                throw new InvalidDataException("Inconsistent serialized metadata bounds.");
+            }
+
+            dataFloor = file.header.m_DataOffset;
+            dataRegionEnd = streamLength;
         }
 
         // Table order is independent of file order. Keep only the ranges for
@@ -610,8 +639,10 @@ public static partial class SerializedFileObjectPatcher
         int index = 0;
         foreach (var info in file.m_Objects)
         {
-            if (info.byteSize == 0 || info.byteStart < file.header.m_DataOffset || info.byteStart % 8 != 0
-                || info.byteStart > streamLength - (long)info.byteSize)
+            if (info.byteSize == 0
+                || info.byteStart < dataFloor
+                || (profile.Uses64BitObjectOffsets && info.byteStart % 8 != 0)
+                || info.byteStart > dataRegionEnd - (long)info.byteSize)
             {
                 throw new InvalidDataException($"Invalid object range for PathID {info.m_PathID}.");
             }

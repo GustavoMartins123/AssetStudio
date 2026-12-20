@@ -54,6 +54,10 @@ namespace AssetStudio
         public int SharedTypeTreeDefinitionCount { get; private set; }
         /// <summary>End byte offset of the declared metadata region.</summary>
         public long MetadataEndPosition { get; private set; }
+        internal long OriginalMetadataStartOffset { get; }
+        internal long OriginalMetadataLength { get; }
+        internal bool OriginalBigIdEnabled => bigIDEnabled != 0;
+        internal bool IsBigEndian => header.m_Endianess != 0;
         /// <summary>Number of unread bytes remaining inside the declared metadata region after header/table parsing.</summary>
         public long UnreadMetadataByteCount { get; private set; }
         /// <summary>True when unread trailing metadata bytes contain non-zero data (indicating unrecognized trailer fields).</summary>
@@ -161,10 +165,11 @@ namespace AssetStudio
 
                 throw new NotSupportedException($"Unsupported serialized file format {rawFormatVersion} in {fileName}: {formatReason}");
             }
-            if (requireKnownFormat && header.m_Version < SerializedFileFormatVersion.Unknown_8)
-                throw new NotSupportedException($"Unsupported serialized file format {rawFormatVersion} in {fileName}: strict format validation requires version 8 or newer.");
+            if (requireKnownFormat && !EditFormatCapabilities.SupportsSerializedFile(header.m_Version))
+                throw new NotSupportedException($"Unsupported serialized file format {rawFormatVersion} in {fileName}: {formatReason}");
             header.m_DataOffset = reader.ReadUInt32();
 
+            long legacyMetadataPos = -1;
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_9)
             {
                 header.m_Endianess = reader.ReadByte();
@@ -173,13 +178,14 @@ namespace AssetStudio
             }
             else
             {
-                long metadataPos = header.m_FileSize - header.m_MetadataSize;
-                if (metadataPos < 0 || (reader.BaseStream.CanSeek && metadataPos > reader.BaseStream.Length))
+                legacyMetadataPos = header.m_FileSize - header.m_MetadataSize;
+                if (legacyMetadataPos < 0 || (reader.BaseStream.CanSeek && legacyMetadataPos > reader.BaseStream.Length))
                 {
-                    throw new InvalidDataException($"SerializedFile legacy metadata offset {metadataPos} is outside stream bounds.");
+                    throw new InvalidDataException($"SerializedFile legacy metadata offset {legacyMetadataPos} is outside stream bounds.");
                 }
-                reader.Position = metadataPos;
+                reader.Position = legacyMetadataPos;
                 m_FileEndianess = reader.ReadByte();
+                header.m_Endianess = m_FileEndianess;
             }
 
             if (m_FileEndianess > 1)
@@ -194,6 +200,11 @@ namespace AssetStudio
                 header.m_DataOffset = reader.ReadInt64();
                 header.m_Unknown = reader.ReadInt64();
             }
+
+            OriginalMetadataStartOffset = header.m_Version < SerializedFileFormatVersion.Unknown_9
+                ? legacyMetadataPos
+                : reader.Position;
+            OriginalMetadataLength = header.m_MetadataSize;
 
             if (header.m_DataOffset < 0 || (reader.BaseStream.CanSeek && header.m_DataOffset > reader.BaseStream.Length))
             {

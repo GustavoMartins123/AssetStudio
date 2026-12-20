@@ -1,19 +1,92 @@
-﻿using System.Collections.Generic;
+﻿#nullable enable
+using System;
+using System.Collections.Generic;
 
 namespace AssetStudio
 {
     public class SerializedTypeHelper
     {
+        public const int ManagedReferenceRegistryFrameFlag = 0x10;
+
         private readonly int[] version;
+        private readonly SerializedFileFormatVersion? format;
+        private readonly BuildTarget platform;
 
         public SerializedTypeHelper(int[] version)
+            : this(version, format: null, platform: BuildTarget.UnknownPlatform)
         {
-            this.version = version;
+        }
+
+        public SerializedTypeHelper(
+            int[] version,
+            SerializedFileFormatVersion? format,
+            BuildTarget platform = BuildTarget.UnknownPlatform)
+        {
+            this.version = version ?? Array.Empty<int>();
+            this.format = format;
+            this.platform = platform;
+        }
+
+        public SerializedFileFormatVersion? Format => format;
+        public BuildTarget Platform => platform;
+        public int ManagedReferencesRegistryVersion => ResolveManagedReferencesRegistryVersion();
+
+        private int Major => version.Length > 0 ? version[0] : 0;
+        private int Minor => version.Length > 1 ? version[1] : 0;
+
+        private bool VersionAtLeast(int major, int minor = 0) =>
+            Major != major ? Major > major : Minor >= minor;
+
+        private bool VersionLessThan(int major, int minor = 0) => !VersionAtLeast(major, minor);
+
+        private bool Uses64BitPPtrPathId => format.HasValue
+            ? format.Value >= SerializedFileFormatVersion.Unknown_14
+            : VersionAtLeast(5);
+
+        private int ResolveManagedReferencesRegistryVersion()
+        {
+            if (format is SerializedFileFormatVersion.SharedTypeTreesFormat26
+                or SerializedFileFormatVersion.SharedTypeTrees)
+            {
+                return 3;
+            }
+
+            if (!format.HasValue && (VersionAtLeast(7000) || VersionAtLeast(6000, 7)))
+            {
+                return 3;
+            }
+
+            if (VersionAtLeast(2019, 3) && VersionLessThan(2021, 2))
+            {
+                return 1;
+            }
+
+            return 2;
+        }
+
+        public void AddEditorExtensionPrefix(List<TypeTreeNode> nodes, int indent)
+        {
+            nodes.Add(new TypeTreeNode("unsigned int", "m_ObjectHideFlags", indent, false));
+            if (VersionAtLeast(2018, 3))
+            {
+                AddPPtr(nodes, "EditorExtension", "m_CorrespondingSourceObject", indent);
+                AddPPtr(nodes, "PrefabInstance", "m_PrefabInstance", indent);
+                AddPPtr(nodes, "PrefabAsset", "m_PrefabAsset", indent);
+            }
+            else
+            {
+                AddPPtr(nodes, "EditorExtension", "m_PrefabParentObject", indent);
+                AddPPtr(nodes, "Prefab", "m_PrefabInternal", indent);
+            }
         }
 
         public void AddMonoBehaviour(List<TypeTreeNode> nodes, int indent)
         {
             nodes.Add(new TypeTreeNode("MonoBehaviour", "Base", indent, false));
+            if (platform == BuildTarget.NoTarget)
+            {
+                AddEditorExtensionPrefix(nodes, indent + 1);
+            }
             AddPPtr(nodes, "GameObject", "m_GameObject", indent + 1);
             nodes.Add(new TypeTreeNode("UInt8", "m_Enabled", indent + 1, true));
             AddPPtr(nodes, "MonoScript", "m_Script", indent + 1);
@@ -24,7 +97,7 @@ namespace AssetStudio
         {
             nodes.Add(new TypeTreeNode($"PPtr<{type}>", name, indent, false));
             nodes.Add(new TypeTreeNode("int", "m_FileID", indent + 1, false));
-            if (version[0] >= 5) //5.0 and up
+            if (Uses64BitPPtrPathId)
             {
                 nodes.Add(new TypeTreeNode("SInt64", "m_PathID", indent + 1, false));
             }
@@ -58,7 +131,7 @@ namespace AssetStudio
             nodes.Add(new TypeTreeNode("float", "value", indent + 4, false));
             nodes.Add(new TypeTreeNode("float", "inSlope", indent + 4, false));
             nodes.Add(new TypeTreeNode("float", "outSlope", indent + 4, false));
-            if (version[0] >= 2018) //2018 and up
+            if (VersionAtLeast(2018))
             {
                 nodes.Add(new TypeTreeNode("int", "weightedMode", indent + 4, false));
                 nodes.Add(new TypeTreeNode("float", "inWeight", indent + 4, false));
@@ -66,7 +139,7 @@ namespace AssetStudio
             }
             nodes.Add(new TypeTreeNode("int", "m_PreInfinity", indent + 1, false));
             nodes.Add(new TypeTreeNode("int", "m_PostInfinity", indent + 1, false));
-            if (version[0] > 5 || (version[0] == 5 && version[1] >= 3)) //5.3 and up
+            if (VersionAtLeast(5, 3))
             {
                 nodes.Add(new TypeTreeNode("int", "m_RotationOrder", indent + 1, false));
             }
@@ -75,7 +148,7 @@ namespace AssetStudio
         public void AddGradient(List<TypeTreeNode> nodes, string name, int indent)
         {
             nodes.Add(new TypeTreeNode("Gradient", name, indent, false));
-            if (version[0] > 5 || (version[0] == 5 && version[1] >= 6)) //5.6 and up
+            if (VersionAtLeast(5, 6))
             {
                 AddColorRGBA(nodes, "key0", indent + 1);
                 AddColorRGBA(nodes, "key1", indent + 1);
@@ -113,12 +186,12 @@ namespace AssetStudio
             nodes.Add(new TypeTreeNode("UInt16", "atime5", indent + 1, false));
             nodes.Add(new TypeTreeNode("UInt16", "atime6", indent + 1, false));
             nodes.Add(new TypeTreeNode("UInt16", "atime7", indent + 1, false));
-            if (version[0] > 2022 || (version[0] == 2022 && version[1] >= 2)) //2022.2 and up
+            if (VersionAtLeast(2022, 2))
             {
                 nodes.Add(new TypeTreeNode("UInt8", "m_Mode", indent + 1, false));
                 nodes.Add(new TypeTreeNode("SInt8", "m_ColorSpace", indent + 1, false));
             }
-            else if (version[0] > 5 || (version[0] == 5 && version[1] >= 5)) //5.5 - 2022.1
+            else if (VersionAtLeast(5, 5))
             {
                 nodes.Add(new TypeTreeNode("int", "m_Mode", indent + 1, false));
             }
@@ -139,7 +212,7 @@ namespace AssetStudio
             AddGUIStyleState(nodes, "m_OnActive", indent + 1);
             AddGUIStyleState(nodes, "m_OnFocused", indent + 1);
             AddRectOffset(nodes, "m_Border", indent + 1);
-            if (version[0] >= 4) //4 and up
+            if (VersionAtLeast(4))
             {
                 AddRectOffset(nodes, "m_Margin", indent + 1);
                 AddRectOffset(nodes, "m_Padding", indent + 1);
@@ -151,7 +224,7 @@ namespace AssetStudio
             }
             AddRectOffset(nodes, "m_Overflow", indent + 1);
             AddPPtr(nodes, "Font", "m_Font", indent + 1);
-            if (version[0] >= 4) //4 and up
+            if (VersionAtLeast(4))
             {
                 nodes.Add(new TypeTreeNode("int", "m_FontSize", indent + 1, false));
                 nodes.Add(new TypeTreeNode("int", "m_FontStyle", indent + 1, false));
@@ -176,7 +249,7 @@ namespace AssetStudio
                 AddVector2f(nodes, "m_ClipOffset", indent + 1);
                 nodes.Add(new TypeTreeNode("float", "m_FixedWidth", indent + 1, false));
                 nodes.Add(new TypeTreeNode("float", "m_FixedHeight", indent + 1, false));
-                if (version[0] >= 3) //3 and up
+                if (VersionAtLeast(3))
                 {
                     nodes.Add(new TypeTreeNode("int", "m_FontSize", indent + 1, false));
                     nodes.Add(new TypeTreeNode("int", "m_FontStyle", indent + 1, false));
@@ -306,22 +379,98 @@ namespace AssetStudio
         public void AddManagedReference(List<TypeTreeNode> nodes, string name, int indent)
         {
             nodes.Add(new TypeTreeNode("ManagedReference", name, indent, false));
-            nodes.Add(new TypeTreeNode("SInt64", "rid", indent + 1, false));
+            if (ManagedReferencesRegistryVersion == 1)
+            {
+                nodes.Add(new TypeTreeNode("int", "id", indent + 1, false));
+            }
+            else
+            {
+                nodes.Add(new TypeTreeNode("SInt64", "rid", indent + 1, false));
+            }
         }
 
         public void AddManagedReferencesRegistry(List<TypeTreeNode> nodes, string name, int indent)
         {
-            nodes.Add(new TypeTreeNode("ManagedReferencesRegistry", name, indent, false));
-            nodes.Add(new TypeTreeNode("int", "version", indent + 1, false));
-            nodes.Add(new TypeTreeNode("vector", "RefIds", indent + 1, false));
-            AddArray(nodes, indent + 2);
-            nodes.Add(new TypeTreeNode("ReferencedObject", "data", indent + 3, false));
-            nodes.Add(new TypeTreeNode("SInt64", "rid", indent + 4, false));
-            nodes.Add(new TypeTreeNode("ReferencedManagedType", "type", indent + 4, false));
-            AddString(nodes, "class", indent + 5);
-            AddString(nodes, "ns", indent + 5);
-            AddString(nodes, "asm", indent + 5);
-            nodes.Add(new TypeTreeNode("ReferencedObjectData", "data", indent + 4, false));
+            switch (ManagedReferencesRegistryVersion)
+            {
+                case 1:
+                    nodes.Add(new TypeTreeNode("ManagedReferencesRegistry", name, indent, false));
+                    nodes.Add(new TypeTreeNode("int", "version", indent + 1, false));
+                    nodes.Add(new TypeTreeNode("ReferencedObject", "00000000", indent + 1, false));
+                    nodes.Add(new TypeTreeNode("ReferencedManagedType", "type", indent + 2, false));
+                    AddString(nodes, "class", indent + 3);
+                    AddString(nodes, "ns", indent + 3);
+                    AddString(nodes, "asm", indent + 3);
+                    nodes.Add(new TypeTreeNode("ReferencedObjectData", "data", indent + 2, false));
+                    break;
+
+                case 3:
+                    int firstUserFieldIndex = FindFirstManagedReferenceHostFieldIndex(nodes, indent);
+                    if (firstUserFieldIndex >= 0)
+                    {
+                        nodes[firstUserFieldIndex].m_TypeFlags |= ManagedReferenceRegistryFrameFlag;
+                    }
+                    else
+                    {
+                        nodes.Add(new TypeTreeNode("ManagedReferencesRegistry", name, indent, false)
+                        {
+                            m_Version = 3,
+                            m_TypeFlags = ManagedReferenceRegistryFrameFlag
+                        });
+                    }
+                    break;
+
+                default:
+                    nodes.Add(new TypeTreeNode("ManagedReferencesRegistry", name, indent, false));
+                    nodes.Add(new TypeTreeNode("int", "version", indent + 1, false));
+                    nodes.Add(new TypeTreeNode("vector", "RefIds", indent + 1, false));
+                    AddArray(nodes, indent + 2);
+                    nodes.Add(new TypeTreeNode("ReferencedObject", "data", indent + 3, false));
+                    nodes.Add(new TypeTreeNode("SInt64", "rid", indent + 4, false));
+                    nodes.Add(new TypeTreeNode("ReferencedManagedType", "type", indent + 4, false));
+                    AddString(nodes, "class", indent + 5);
+                    AddString(nodes, "ns", indent + 5);
+                    AddString(nodes, "asm", indent + 5);
+                    nodes.Add(new TypeTreeNode("ReferencedObjectData", "data", indent + 4, false));
+                    break;
+            }
         }
+
+        private static int FindFirstManagedReferenceHostFieldIndex(List<TypeTreeNode> nodes, int indent)
+        {
+            bool hasMonoRoot = nodes.Count > 0
+                && nodes[0].m_Level == indent - 1
+                && string.Equals(nodes[0].m_Type, "MonoBehaviour", StringComparison.Ordinal);
+
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                var node = nodes[i];
+                if (node.m_Level != indent)
+                {
+                    continue;
+                }
+
+                if (hasMonoRoot && IsMonoBehaviourHeaderField(node.m_Name))
+                {
+                    continue;
+                }
+
+                return i;
+            }
+
+            return -1;
+        }
+
+        private static bool IsMonoBehaviourHeaderField(string fieldName) => fieldName is
+            "m_ObjectHideFlags"
+            or "m_PrefabParentObject"
+            or "m_PrefabInternal"
+            or "m_CorrespondingSourceObject"
+            or "m_PrefabInstance"
+            or "m_PrefabAsset"
+            or "m_GameObject"
+            or "m_Enabled"
+            or "m_Script"
+            or "m_Name";
     }
 }

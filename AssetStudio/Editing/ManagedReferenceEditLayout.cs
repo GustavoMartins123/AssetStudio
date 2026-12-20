@@ -22,7 +22,10 @@ public sealed partial class ManagedReferenceEditLayout
     }
     private readonly Dictionary<string, Payload> _entries = new(StringComparer.Ordinal);
     private readonly HashSet<long> _ids = new();
+    private readonly HashSet<long> _nullSlotIds = new();
     public IEnumerable<Payload> Entries => _entries.Values;
+    public IReadOnlyCollection<long> NullSlotRids => _nullSlotIds;
+    public bool IsNullRid(long rid) => rid == -2 || _nullSlotIds.Contains(rid);
     private readonly string _registry;
     private readonly int _version;
     public int Version => _version;
@@ -89,7 +92,11 @@ public sealed partial class ManagedReferenceEditLayout
             if (!seen.Add(id) || (id < 0 && id != -2))
                 throw new InvalidDataException($"Invalid or duplicate managed reference RID {id}.");
             if (record.ClassName.Length == 0 && record.NamespaceName.Length == 0 && record.AssemblyName.Length == 0)
+            {
+                if (version == 1 && id >= 0)
+                    _nullSlotIds.Add(id);
                 continue; // Null or an empty slot. Neither is a concrete link target.
+            }
             if (id == -2)
                 throw new InvalidDataException("Unity's null RID must not have a concrete type.");
             var schema = ManagedReferenceEditor.ResolveReferencedSchema(file, host,
@@ -109,7 +116,7 @@ public sealed partial class ManagedReferenceEditLayout
             CollectLinks(schema, record.Data, id, links);
         }
         foreach (var link in links)
-            if (link.TargetRid != -2 && !_ids.Contains(link.TargetRid))
+            if (!IsNullRid(link.TargetRid) && !_ids.Contains(link.TargetRid))
                 throw new InvalidDataException($"Managed link '{link.FieldPath}' in {link.SourceRid?.ToString(CultureInfo.InvariantCulture) ?? "host"} points to missing RID {link.TargetRid}.");
 
         Links = links.AsReadOnly();
@@ -180,7 +187,7 @@ public sealed partial class ManagedReferenceEditLayout
     {
         // Kahn's algorithm handles deep chains without growing the call stack.
         var inbound = _ids.ToDictionary(id => id, _ => 0);
-        var edges = links.Where(link => link.SourceRid != null && link.TargetRid != -2)
+        var edges = links.Where(link => link.SourceRid != null && !IsNullRid(link.TargetRid))
             .ToLookup(link => link.SourceRid!.Value, link => link.TargetRid);
         foreach (var group in edges)
             foreach (var id in group) inbound[id]++;
@@ -227,7 +234,7 @@ public sealed partial class ManagedReferenceEditLayout
             }
             if (IsLinkPath(schema, local)
                 && (!long.TryParse(patch.ValueText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id)
-                    || (id != -2 && !_ids.Contains(id))))
+                    || (!IsNullRid(id) && !_ids.Contains(id))))
                 throw new InvalidDataException($"'{path}' must refer to an existing managed RID or null (-2).");
         }
 

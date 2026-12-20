@@ -29,11 +29,16 @@ public sealed record ExternalResourceDescriptor(
     string Path,
     ExternalResourceAssetKind AssetKind)
 {
-    public StreamingInfo ToStreamingInfo()
+    public StreamingInfo ToStreamingInfo(bool use64BitOffset = true)
     {
         if (Offset < 0)
         {
             throw new InvalidDataException($"Streamed resource offset cannot be negative: {Offset}.");
+        }
+        if (!use64BitOffset && Offset > uint.MaxValue)
+        {
+            throw new OverflowException(
+                $"StreamingInfo.offset ({Offset}) exceeds 32-bit UInt32 limit ({uint.MaxValue}) required for Unity < 2020.");
         }
         if (Size < 0 || Size > uint.MaxValue)
         {
@@ -96,6 +101,7 @@ public sealed record ExternalResourcePatchRequest
     public string? DescriptorPath { get; init; }
     public string? BundleEntryName { get; init; }
     public bool OverwriteOutput { get; init; }
+    public long MaxOffset { get; init; } = long.MaxValue;
 
     public static ExternalResourcePatchRequest FromFile(
         string? sourceResourcePath,
@@ -108,7 +114,8 @@ public sealed record ExternalResourcePatchRequest
         long? existingSize = null,
         string? descriptorPath = null,
         string? bundleEntryName = null,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        long maxOffset = long.MaxValue)
     {
         if (string.IsNullOrWhiteSpace(payloadFilePath))
         {
@@ -127,7 +134,8 @@ public sealed record ExternalResourcePatchRequest
             ExistingSize = existingSize,
             DescriptorPath = descriptorPath,
             BundleEntryName = bundleEntryName,
-            OverwriteOutput = overwriteOutput
+            OverwriteOutput = overwriteOutput,
+            MaxOffset = maxOffset
         };
     }
 
@@ -144,7 +152,8 @@ public sealed record ExternalResourcePatchRequest
         long? existingSize = null,
         string? descriptorPath = null,
         string? bundleEntryName = null,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        long maxOffset = long.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(payloadStream);
         return new ExternalResourcePatchRequest
@@ -161,7 +170,8 @@ public sealed record ExternalResourcePatchRequest
             ExistingSize = existingSize,
             DescriptorPath = descriptorPath,
             BundleEntryName = bundleEntryName,
-            OverwriteOutput = overwriteOutput
+            OverwriteOutput = overwriteOutput,
+            MaxOffset = maxOffset
         };
     }
 
@@ -177,7 +187,8 @@ public sealed record ExternalResourcePatchRequest
         long? existingSize = null,
         string? descriptorPath = null,
         string? bundleEntryName = null,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        long maxOffset = long.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(payloadStreamFactory);
         return new ExternalResourcePatchRequest
@@ -193,7 +204,8 @@ public sealed record ExternalResourcePatchRequest
             ExistingSize = existingSize,
             DescriptorPath = descriptorPath,
             BundleEntryName = bundleEntryName,
-            OverwriteOutput = overwriteOutput
+            OverwriteOutput = overwriteOutput,
+            MaxOffset = maxOffset
         };
     }
 
@@ -208,7 +220,8 @@ public sealed record ExternalResourcePatchRequest
         long? existingSize = null,
         string? descriptorPath = null,
         string? bundleEntryName = null,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        long maxOffset = long.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(payloadBytes);
         return new ExternalResourcePatchRequest
@@ -224,7 +237,8 @@ public sealed record ExternalResourcePatchRequest
             ExistingSize = existingSize,
             DescriptorPath = descriptorPath,
             BundleEntryName = bundleEntryName,
-            OverwriteOutput = overwriteOutput
+            OverwriteOutput = overwriteOutput,
+            MaxOffset = maxOffset
         };
     }
 }
@@ -271,6 +285,7 @@ public sealed record ExternalResourceBatchOperation
     public long? ExistingSize { get; init; }
     public string? DescriptorPath { get; init; }
     public string? BundleEntryName { get; init; }
+    public long MaxOffset { get; init; } = long.MaxValue;
 }
 
 public sealed record ExternalResourceBatchPatchResult(
@@ -293,11 +308,18 @@ public static class ExternalResourceStreamPatcher
     public const int DefaultBufferSize = 128 * 1024;
     public const int DefaultAlignment = 16;
 
-    public static ExternalResourcePatchResult PatchResource(ExternalResourcePatchRequest request)
+    public static ExternalResourcePatchResult PatchResource(
+        ExternalResourcePatchRequest request,
+        long maxOffset = long.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(request);
+        if (maxOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxOffset), "MaxOffset cannot be negative.");
+        }
         ValidateRequest(request, out string? fullSourcePath, out string fullOutputPath, out bool sourceExists, out long sourceLength);
 
+        long effectiveMaxOffset = Math.Min(request.MaxOffset, maxOffset);
         string descriptorPath = ResolveDescriptorPath(request.DescriptorPath, request.BundleEntryName, fullOutputPath);
         long? knownPayloadLength = ResolveKnownPayloadLength(request);
 
@@ -309,6 +331,19 @@ public static class ExternalResourceStreamPatcher
             request.ExistingSize,
             request.Alignment,
             knownPayloadLength);
+
+        long plannedOffset = effectiveMode switch
+        {
+            ExternalResourceWriteMode.AppendAligned => AlignUp(sourceLength, request.Alignment),
+            ExternalResourceWriteMode.ReplaceInPlaceOrAppend => request.ExistingOffset!.Value,
+            ExternalResourceWriteMode.ReplaceRangeAndShift => AlignUp(request.ExistingOffset!.Value, request.Alignment),
+            _ => AlignUp(sourceLength, request.Alignment)
+        };
+        if (plannedOffset > effectiveMaxOffset)
+        {
+            throw new OverflowException(
+                $"Planned external resource offset ({plannedOffset}) exceeds configured maximum representable offset ({effectiveMaxOffset}).");
+        }
 
         string parentDir = Path.GetDirectoryName(fullOutputPath)
             ?? throw new ArgumentException($"Invalid output path: '{fullOutputPath}'.", nameof(request));
@@ -471,7 +506,7 @@ public static class ExternalResourceStreamPatcher
 
             StreamingInfo? streamingInfo = request.AssetKind is ExternalResourceAssetKind.Texture2D or ExternalResourceAssetKind.Mesh
                 && writtenSize <= uint.MaxValue
-                    ? descriptor.ToStreamingInfo()
+                    ? descriptor.ToStreamingInfo(use64BitOffset: effectiveMaxOffset > uint.MaxValue)
                     : null;
 
             return new ExternalResourcePatchResult(
@@ -497,7 +532,8 @@ public static class ExternalResourceStreamPatcher
         string? sourceResourcePath,
         string outputResourcePath,
         IReadOnlyList<ExternalResourceBatchOperation> operations,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        long maxOffset = long.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(operations);
         if (operations.Count == 0)
@@ -507,6 +543,10 @@ public static class ExternalResourceStreamPatcher
         if (string.IsNullOrWhiteSpace(outputResourcePath))
         {
             throw new ArgumentException("Output resource path is required.", nameof(outputResourcePath));
+        }
+        if (maxOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxOffset), "MaxOffset cannot be negative.");
         }
 
         string fullOutputPath = Path.GetFullPath(outputResourcePath);
@@ -527,6 +567,10 @@ public static class ExternalResourceStreamPatcher
             var op = operations[i] ?? throw new ArgumentException($"Operation at index {i} is null.", nameof(operations));
             ValidateAlignment(op.Alignment);
             ValidateBatchOperationSource(op, i);
+            if (op.MaxOffset < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(operations), $"Batch operation {i} MaxOffset cannot be negative.");
+            }
 
             if (op.WriteMode == ExternalResourceWriteMode.ReplaceRangeAndShift)
             {
@@ -563,6 +607,37 @@ public static class ExternalResourceStreamPatcher
             if (inPlaceReplacements[i].Offset < prevEnd)
             {
                 throw new InvalidDataException("Overlapping in-place external resource replacement ranges detected.");
+            }
+        }
+
+        foreach (var rep in inPlaceReplacements)
+        {
+            long opMaxOffset = Math.Min(rep.Op.MaxOffset, maxOffset);
+            if (rep.Offset > opMaxOffset)
+            {
+                throw new OverflowException(
+                    $"Batch operation {rep.OpIndex} in-place offset ({rep.Offset}) exceeds configured maximum representable offset ({opMaxOffset}).");
+            }
+        }
+
+        long plannedAppendPos = sourceLength;
+        foreach (var (opIndex, op) in appendedOps)
+        {
+            long opMaxOffset = Math.Min(op.MaxOffset, maxOffset);
+            long plannedOffset = AlignUp(plannedAppendPos, op.Alignment);
+            if (plannedOffset > opMaxOffset)
+            {
+                throw new OverflowException(
+                    $"Batch operation {opIndex} planned append offset ({plannedOffset}) exceeds configured maximum representable offset ({opMaxOffset}).");
+            }
+            long? knownLen = ResolveKnownBatchPayloadLength(op);
+            if (knownLen.HasValue && knownLen.Value > 0)
+            {
+                plannedAppendPos = checked(plannedOffset + knownLen.Value);
+            }
+            else
+            {
+                plannedAppendPos = plannedOffset;
             }
         }
 
@@ -632,7 +707,13 @@ public static class ExternalResourceStreamPatcher
                 long currentPos = sourceLength;
                 foreach (var (opIndex, op) in appendedOps)
                 {
+                    long opMaxOffset = Math.Min(op.MaxOffset, maxOffset);
                     long alignedOffset = AlignUp(currentPos, op.Alignment);
+                    if (alignedOffset > opMaxOffset)
+                    {
+                        throw new OverflowException(
+                            $"Batch operation {opIndex} append offset ({alignedOffset}) exceeds configured maximum representable offset ({opMaxOffset}).");
+                    }
                     long pad = alignedOffset - currentPos;
                     if (pad > 0)
                     {
@@ -831,6 +912,10 @@ public static class ExternalResourceStreamPatcher
         if (request.ExpectedPayloadLength.HasValue && request.ExpectedPayloadLength.Value <= 0)
         {
             throw new ArgumentOutOfRangeException(nameof(request), "ExpectedPayloadLength must be positive.");
+        }
+        if (request.MaxOffset < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(request), "MaxOffset cannot be negative.");
         }
 
         fullOutputPath = Path.GetFullPath(request.OutputResourcePath);

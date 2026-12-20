@@ -371,7 +371,10 @@ public static class EditRoundTripVerifier
             }
         }
 
-        if (probe.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible)
+        bool isEditableBundle = probe.StorageKind is ContainerStorageKind.UnityFsBundle
+            or ContainerStorageKind.EncryptedUnityFsReversible
+            or ContainerStorageKind.LegacyUnityWebOrRaw;
+        if (isEditableBundle && probe.CanRepack)
         {
             UnityFsCompressionMode compression = bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind);
             var tempDir = Directory.CreateTempSubdirectory("as-staged-patch-");
@@ -385,7 +388,7 @@ public static class EditRoundTripVerifier
                     {
                         if (bundle.DirectoryNodes.Count == 0)
                         {
-                            throw new InvalidDataException("UnityFS bundle contains zero directory entries.");
+                            throw new InvalidDataException("Bundle contains zero directory entries.");
                         }
 
                         var first = bundle.DirectoryNodes[0];
@@ -410,7 +413,7 @@ public static class EditRoundTripVerifier
                     EmptyStagedSidecars,
                     appliedCommandCount: 0,
                     validationResults: Array.Empty<AssetEditValidationResult>(),
-                    appliedBundleCompression: compression,
+                    appliedBundleCompression: repack.CompressionMode,
                     reEncryptedProfileId: repack.ReEncryptedProfileId,
                     ownedTempDirectory: tempDir);
             }
@@ -552,15 +555,18 @@ public static class EditRoundTripVerifier
         }
 
         var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullSourcePath);
+        bool isEditableBundle = probe.StorageKind is ContainerStorageKind.UnityFsBundle
+            or ContainerStorageKind.EncryptedUnityFsReversible
+            or ContainerStorageKind.LegacyUnityWebOrRaw;
         if (commands.Count == 0)
         {
-            UnityFsCompressionMode? chosenComp = probe.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible
+            UnityFsCompressionMode? chosenComp = isEditableBundle && probe.CanRepack
                 ? (bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind))
                 : null;
             return BuildNoOpRepackedContainerToFile(fullSourcePath, chosenComp, cancellationToken);
         }
 
-        if (probe.StorageKind is not (ContainerStorageKind.StandaloneSerializedFile or ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible))
+        if (!probe.CanRepack || (!isEditableBundle && probe.StorageKind != ContainerStorageKind.StandaloneSerializedFile))
         {
             throw new NotSupportedException(
                 $"Refusing edit on ReadOnly container '{fullSourcePath}' ({probe.StorageKind}, {probe.CompressionKind}): {probe.DiagnosticReason}");
@@ -602,7 +608,7 @@ public static class EditRoundTripVerifier
                     foreach (var node in bundle.DirectoryNodes)
                     {
                         nodesByPath[node.path] = node;
-                        if ((node.flags & 4) != 0)
+                        if (UnityFsEditEntries.IsSerializedNode(bundle, node))
                         {
                             serializedNodes.Add(node);
                         }
@@ -628,9 +634,9 @@ public static class EditRoundTripVerifier
                         string trimmed = requested.Trim();
                         if (nodesByPath.TryGetValue(trimmed, out var exact))
                         {
-                            if ((exact.flags & 4) == 0)
+                            if (!UnityFsEditEntries.IsSerializedNode(bundle, exact))
                             {
-                                throw new InvalidDataException($"UnityFS entry '{trimmed}' is not marked as serialized.");
+                                throw new InvalidDataException($"Bundle entry '{trimmed}' is not marked as serialized.");
                             }
                             return exact.path;
                         }
@@ -642,7 +648,7 @@ public static class EditRoundTripVerifier
                             return byFileName.path;
                         }
 
-                        throw new InvalidDataException($"No serialized UnityFS entry named '{trimmed}' was found.");
+                        throw new InvalidDataException($"No serialized bundle entry named '{trimmed}' was found.");
                     }
 
                     // Group commands by serialized entry while preserving exact execution order per entry
@@ -1249,6 +1255,7 @@ public static class EditRoundTripVerifier
 
             if (origSf.header.m_Version != writtenSf.header.m_Version || origSf.header.m_Endianess != writtenSf.header.m_Endianess
                 || origSf.header.m_DataOffset != writtenSf.header.m_DataOffset || origSf.header.m_MetadataSize != writtenSf.header.m_MetadataSize
+                || origSf.OriginalMetadataLength != writtenSf.OriginalMetadataLength || origSf.OriginalBigIdEnabled != writtenSf.OriginalBigIdEnabled
                 || origSf.unityVersion != writtenSf.unityVersion || origSf.SharedTypeTreeDefinitionCount != writtenSf.SharedTypeTreeDefinitionCount)
                 issues.Add(new RoundTripVerificationIssue("SERIALIZED_LAYOUT_CHANGED", sfName, null, "Serialized file identity or metadata layout changed."));
             VerifySerializedFileLayout(writtenSf, issues);
@@ -1694,39 +1701,49 @@ public static class EditRoundTripVerifier
                 using var origBundle = UnityFsBundleRepacker.OpenStreamingBundle(origReader, origReader.BaseStream.Length);
                 using var writtenBundle = UnityFsBundleRepacker.OpenStreamingBundle(writtenReader, writtenReader.BaseStream.Length);
 
-                if (writtenBundle.m_Header.signature != "UnityFS")
+                if (!string.Equals(writtenBundle.m_Header.signature, origBundle.m_Header.signature, StringComparison.Ordinal))
                 {
                     issues.Add(new RoundTripVerificationIssue(
                         "CONTAINER_UNEXPECTED_SIGNATURE",
                         null,
                         null,
-                        $"Written bundle signature is '{writtenBundle.m_Header.signature}', expected 'UnityFS'."));
+                        $"Written bundle signature changed from '{origBundle.m_Header.signature}' to '{writtenBundle.m_Header.signature}'; container format must be preserved verbatim."));
                 }
 
-                if (writtenReader.AppliedDecryptionProvider == null && writtenBundle.m_Header.size != writtenFs.Length)
+                long declaredWrittenSize = writtenBundle.GetDeclaredContainerByteLength();
+                if (writtenReader.AppliedDecryptionProvider == null && declaredWrittenSize != writtenFs.Length)
                 {
                     issues.Add(new RoundTripVerificationIssue(
                         "CONTAINER_HEADER_SIZE_MISMATCH",
                         null,
                         null,
-                        $"Written UnityFS header size ({writtenBundle.m_Header.size}) does not match file length ({writtenFs.Length})."));
+                        $"Written {writtenBundle.m_Header.signature} v{writtenBundle.m_Header.version} declared size ({declaredWrittenSize}) does not match file length ({writtenFs.Length})."));
                 }
 
+                bool headerFlagsChanged = !origBundle.IsLegacyWebOrRawBundle
+                    && (origBundle.m_Header.flags & ~ArchiveFlags.CompressionTypeMask) !=
+                       (writtenBundle.m_Header.flags & ~ArchiveFlags.CompressionTypeMask);
                 if (origBundle.m_Header.version != writtenBundle.m_Header.version ||
+                    origBundle.IsLegacyWebOrRawBundle != writtenBundle.IsLegacyWebOrRawBundle ||
                     origBundle.m_Header.unityVersion != writtenBundle.m_Header.unityVersion ||
                     origBundle.m_Header.unityRevision != writtenBundle.m_Header.unityRevision ||
-                    (origBundle.m_Header.flags & ~ArchiveFlags.CompressionTypeMask) !=
-                    (writtenBundle.m_Header.flags & ~ArchiveFlags.CompressionTypeMask))
-                    issues.Add(new RoundTripVerificationIssue("BUNDLE_HEADER_CHANGED", null, null, "UnityFS header identity or flags changed."));
+                    headerFlagsChanged)
+                {
+                    issues.Add(new RoundTripVerificationIssue(
+                        "BUNDLE_HEADER_CHANGED",
+                        null,
+                        null,
+                        $"Bundle header identity or format version changed ({origBundle.m_Header.signature} v{origBundle.m_Header.version} -> {writtenBundle.m_Header.signature} v{writtenBundle.m_Header.version})."));
+                }
 
                 var origNodes = origBundle.DirectoryNodes;
                 var writtenNodes = writtenBundle.DirectoryNodes;
 
                 bool allowResSMutation = !isNoOp && expectations.Any(static e =>
-                    e.ExpectedClassId is ClassIDType.Texture2D or ClassIDType.Mesh or ClassIDType.UnknownType);
+                    e.ExpectedClassId is ClassIDType.Texture2D or ClassIDType.Mesh or ClassIDType.AudioClip or ClassIDType.UnknownType);
                 bool allowResourceMutation = !isNoOp && expectations.Any(static e =>
                     e.ExpectedClassId is ClassIDType.AudioClip or ClassIDType.UnknownType);
-                int origSerializedNodeCount = origNodes.Count(static n => (n.flags & 4) != 0);
+                int origSerializedNodeCount = origNodes.Count(n => UnityFsEditEntries.IsSerializedNode(origBundle, n));
 
                 if (isNoOp)
                 {
@@ -1736,7 +1753,7 @@ public static class EditRoundTripVerifier
                             "BUNDLE_DIRECTORY_COUNT_MISMATCH",
                             null,
                             null,
-                            $"UnityFS directory node count changed during no-op round-trip: original={origNodes.Count}, written={writtenNodes.Count}."));
+                            $"Bundle directory node count changed during no-op round-trip: original={origNodes.Count}, written={writtenNodes.Count}."));
                     }
                 }
                 else if (writtenNodes.Count < origNodes.Count)
@@ -1745,7 +1762,7 @@ public static class EditRoundTripVerifier
                         "BUNDLE_DIRECTORY_ENTRY_REMOVED",
                         null,
                         null,
-                        $"UnityFS directory node count shrank: original={origNodes.Count}, written={writtenNodes.Count}."));
+                        $"Bundle directory node count shrank: original={origNodes.Count}, written={writtenNodes.Count}."));
                 }
 
                 int commonCount = Math.Min(origNodes.Count, writtenNodes.Count);
@@ -1761,7 +1778,7 @@ public static class EditRoundTripVerifier
                             "BUNDLE_DIRECTORY_ORDER_OR_PATH_MISMATCH",
                             writtenNode.path,
                             null,
-                            $"UnityFS directory entry[{i}] path/order changed: original='{origNode.path}', written='{writtenNode.path}'."));
+                            $"Bundle directory entry[{i}] path/order changed: original='{origNode.path}', written='{writtenNode.path}'."));
                         continue;
                     }
 
@@ -1771,10 +1788,10 @@ public static class EditRoundTripVerifier
                             "BUNDLE_DIRECTORY_FLAGS_MISMATCH",
                             origNode.path,
                             null,
-                            $"UnityFS directory entry '{origNode.path}' flags changed: original=0x{origNode.flags:X}, written=0x{writtenNode.flags:X}."));
+                            $"Bundle directory entry '{origNode.path}' flags changed: original=0x{origNode.flags:X}, written=0x{writtenNode.flags:X}."));
                     }
 
-                    bool isSerialized = (origNode.flags & 4) != 0;
+                    bool isSerialized = UnityFsEditEntries.IsSerializedNode(origBundle, origNode);
 
                     if (isNoOp)
                     {
@@ -1787,7 +1804,7 @@ public static class EditRoundTripVerifier
                                 "BUNDLE_ENTRY_BYTES_CHANGED",
                                 origNode.path,
                                 null,
-                                $"UnityFS entry '{origNode.path}' drifted during no-op round-trip (size {origNode.size}->{writtenNode.size}, sha256 {origSha}->{writtenSha})."));
+                                $"Bundle entry '{origNode.path}' drifted during no-op round-trip (size {origNode.size}->{writtenNode.size}, sha256 {origSha}->{writtenSha})."));
                         }
                         else if (!isSerialized)
                         {
@@ -1810,7 +1827,7 @@ public static class EditRoundTripVerifier
                                     "BUNDLE_NONSERIALIZED_ENTRY_CHANGED",
                                     origNode.path,
                                     null,
-                                    $"Untouched non-serialized UnityFS entry '{origNode.path}' changed (size {origNode.size}->{writtenNode.size}, sha256 {origSha}->{writtenSha})."));
+                                    $"Untouched non-serialized bundle entry '{origNode.path}' changed (size {origNode.size}->{writtenNode.size}, sha256 {origSha}->{writtenSha})."));
                             }
                             else
                             {
@@ -1823,7 +1840,7 @@ public static class EditRoundTripVerifier
                                 "BUNDLE_SIDECAR_ENTRY_EMPTY",
                                 origNode.path,
                                 null,
-                                $"Mutated sidecar UnityFS entry '{origNode.path}' has invalid empty size {writtenNode.size}."));
+                                $"Mutated sidecar bundle entry '{origNode.path}' has invalid empty size {writtenNode.size}."));
                         }
                     }
                     else
@@ -1839,7 +1856,7 @@ public static class EditRoundTripVerifier
                                     "BUNDLE_UNTOUCHED_SERIALIZED_ENTRY_CHANGED",
                                     origNode.path,
                                     null,
-                                    $"Untouched serialized UnityFS entry '{origNode.path}' changed (size {origNode.size}->{writtenNode.size}, sha256 {origSha}->{writtenSha})."));
+                                    $"Untouched serialized bundle entry '{origNode.path}' changed (size {origNode.size}->{writtenNode.size}, sha256 {origSha}->{writtenSha})."));
                             }
                         }
                     }
@@ -1852,7 +1869,7 @@ public static class EditRoundTripVerifier
                     {
                         var added = writtenNodes[i];
                         bundleNodesVerified++;
-                        bool isAddedSerialized = (added.flags & 4) != 0;
+                        bool isAddedSerialized = UnityFsEditEntries.IsSerializedNode(writtenBundle, added);
                         bool isAllowedAddedResS = !isAddedSerialized && added.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase) && allowResSMutation;
                         bool isAllowedAddedResource = !isAddedSerialized && added.path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase) && allowResourceMutation;
 
@@ -1862,7 +1879,7 @@ public static class EditRoundTripVerifier
                                 "BUNDLE_UNEXPECTED_ADDED_ENTRY",
                                 added.path,
                                 null,
-                                $"Unexpected UnityFS directory entry '{added.path}' (flags=0x{added.flags:X}, size={added.size}) was appended."));
+                                $"Unexpected bundle directory entry '{added.path}' (flags=0x{added.flags:X}, size={added.size}) was appended."));
                         }
                     }
                 }
@@ -1932,26 +1949,7 @@ public static class EditRoundTripVerifier
     {
         string sfName = sf.fileName ?? string.Empty;
         long streamLen = sf.reader?.BaseStream?.Length ?? 0;
-
-        if (sf.header.m_DataOffset < 0 || sf.header.m_DataOffset > streamLen)
-        {
-            issues.Add(new RoundTripVerificationIssue(
-                "SERIALIZED_DATA_OFFSET_INVALID",
-                sfName,
-                null,
-                $"SerializedFile '{sfName}' dataOffset ({sf.header.m_DataOffset}) is out of stream bounds ({streamLen})."));
-            return;
-        }
-
-        bool require8ByteAlign = sf.header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport;
-        if (require8ByteAlign && sf.header.m_DataOffset % 8 != 0)
-        {
-            issues.Add(new RoundTripVerificationIssue(
-                "SERIALIZED_DATA_OFFSET_MISALIGNED",
-                sfName,
-                null,
-                $"SerializedFile '{sfName}' dataOffset ({sf.header.m_DataOffset}) is not 8-byte aligned."));
-        }
+        var profile = UnityFormatProfile.FromSerializedFile(sf);
 
         if (sf.header.m_FileSize != streamLen)
         {
@@ -1962,16 +1960,84 @@ public static class EditRoundTripVerifier
                 $"SerializedFile '{sfName}' header m_FileSize ({sf.header.m_FileSize}) does not match stream length ({streamLen})."));
         }
 
-        long previousEnd = sf.header.m_DataOffset;
+        long dataRegionEnd;
+        long previousEnd;
+
+        if (profile.MetadataAtEnd)
+        {
+            dataRegionEnd = sf.OriginalMetadataStartOffset;
+            if (dataRegionEnd < profile.HeaderSize
+                || dataRegionEnd > streamLen
+                || sf.OriginalMetadataLength <= 0
+                || dataRegionEnd + sf.OriginalMetadataLength != streamLen)
+            {
+                issues.Add(new RoundTripVerificationIssue(
+                    "SERIALIZED_METADATA_BOUNDS_INVALID",
+                    sfName,
+                    null,
+                    $"Legacy format {(uint)sf.header.m_Version} SerializedFile '{sfName}' trailing metadata range [{dataRegionEnd}..{dataRegionEnd + sf.OriginalMetadataLength}) does not align with stream length ({streamLen})."));
+                return;
+            }
+
+            if (sf.header.m_DataOffset < 0 || sf.header.m_DataOffset > dataRegionEnd)
+            {
+                issues.Add(new RoundTripVerificationIssue(
+                    "SERIALIZED_DATA_OFFSET_INVALID",
+                    sfName,
+                    null,
+                    $"SerializedFile '{sfName}' dataOffset ({sf.header.m_DataOffset}) is outside legacy data region [0..{dataRegionEnd}]."));
+                return;
+            }
+
+            previousEnd = Math.Max(sf.header.m_DataOffset, profile.HeaderSize);
+        }
+        else
+        {
+            dataRegionEnd = streamLen;
+            if (sf.header.m_DataOffset < profile.HeaderSize || sf.header.m_DataOffset > streamLen)
+            {
+                issues.Add(new RoundTripVerificationIssue(
+                    "SERIALIZED_DATA_OFFSET_INVALID",
+                    sfName,
+                    null,
+                    $"SerializedFile '{sfName}' dataOffset ({sf.header.m_DataOffset}) is out of stream bounds ({streamLen})."));
+                return;
+            }
+
+            if (sf.header.m_MetadataSize == 0
+                || (sf.header.m_Version >= SerializedFileFormatVersion.ExtractableTypeTree
+                    && sf.OriginalMetadataStartOffset + sf.OriginalMetadataLength > sf.header.m_DataOffset))
+            {
+                issues.Add(new RoundTripVerificationIssue(
+                    "SERIALIZED_METADATA_OVERLAPS_DATA",
+                    sfName,
+                    null,
+                    $"SerializedFile '{sfName}' metadata region [{sf.OriginalMetadataStartOffset}..{sf.OriginalMetadataStartOffset + sf.OriginalMetadataLength}) is empty or overlaps dataOffset ({sf.header.m_DataOffset})."));
+                return;
+            }
+
+            previousEnd = sf.header.m_DataOffset;
+        }
+
+        bool require8ByteAlign = profile.Uses64BitObjectOffsets;
+        if (require8ByteAlign && sf.header.m_DataOffset % 8 != 0)
+        {
+            issues.Add(new RoundTripVerificationIssue(
+                "SERIALIZED_DATA_OFFSET_MISALIGNED",
+                sfName,
+                null,
+                $"SerializedFile '{sfName}' dataOffset ({sf.header.m_DataOffset}) is not 8-byte aligned."));
+        }
+
         foreach (var info in sf.m_Objects.OrderBy(static o => o.byteStart))
         {
-            if (info.byteSize == 0 || info.byteStart < previousEnd || info.byteStart > streamLen - info.byteSize)
+            if (info.byteSize == 0 || info.byteStart < previousEnd || info.byteStart > dataRegionEnd - info.byteSize)
             {
                 issues.Add(new RoundTripVerificationIssue(
                     "OBJECT_BOUNDS_INVALID",
                     sfName,
                     info.m_PathID,
-                    $"Object PathID {info.m_PathID} has invalid or overlapping range [{info.byteStart}..{info.byteStart + info.byteSize}) in '{sfName}' (previousEnd={previousEnd}, streamLen={streamLen})."));
+                    $"Object PathID {info.m_PathID} has invalid or overlapping range [{info.byteStart}..{info.byteStart + info.byteSize}) in '{sfName}' (previousEnd={previousEnd}, dataRegionEnd={dataRegionEnd})."));
             }
             else if (require8ByteAlign && info.byteStart % 8 != 0)
             {
@@ -2326,9 +2392,13 @@ public static class EditRoundTripVerifier
                 }
 
             case AssetEditCommandKind.ModifyManagedReferences:
-                return ManagedReferenceEditor.PatchSerializedFileBytes(currentBytes, pathId, ClassIDType.MonoBehaviour,
+                return ManagedReferenceEditor.PatchSerializedFileBytes(
+                    currentBytes,
+                    pathId,
+                    ClassIDType.MonoBehaviour,
                     command.AfterState.TypedValue as ManagedReferenceEditSpec
-                        ?? throw new InvalidDataException("Missing managed reference graph edits."));
+                        ?? throw new InvalidDataException("Missing managed reference graph edits."),
+                    command.ExternalTypeTree);
 
             case AssetEditCommandKind.ModifyMonoBehaviourField:
                 {
@@ -2393,11 +2463,13 @@ public static class EditRoundTripVerifier
                     byte[] payload = command.AfterState.TypedValue as byte[]
                         ?? command.AfterState.GetRawBytesCopy()
                         ?? throw new InvalidDataException("ReplaceRawObjectPayload command is missing raw bytes.");
+                    bool allowBigEndian = SupportsBigEndianForHeader(currentBytes);
                     return SerializedFileObjectPatcher.PatchSingleObject(
                         currentBytes,
                         pathId,
                         command.Target.ClassId,
-                        _ => (byte[])payload.Clone());
+                        _ => (byte[])payload.Clone(),
+                        allowBigEndian: allowBigEndian);
                 }
 
             default:
@@ -2669,8 +2741,9 @@ public static class EditRoundTripVerifier
         sourceCompression switch
         {
             ContainerCompressionKind.None => UnityFsCompressionMode.None,
+            ContainerCompressionKind.Lzma => UnityFsCompressionMode.Lzma,
             ContainerCompressionKind.Lz4 => UnityFsCompressionMode.Lz4,
-            ContainerCompressionKind.Lz4HC or ContainerCompressionKind.Lzma => UnityFsCompressionMode.Lz4HC,
+            ContainerCompressionKind.Lz4HC => UnityFsCompressionMode.Lz4HC,
             ContainerCompressionKind.Zstd => UnityFsCompressionMode.Zstd,
             _ => throw new NotSupportedException($"Unsupported source compression {sourceCompression}.")
         };
@@ -2702,6 +2775,16 @@ public static class EditRoundTripVerifier
         return ExternalResourceStreamPatcher.ComputeRangeSha256(fs, 0, fs.Length, cancellationToken);
     }
 
+    private static bool SupportsBigEndianForHeader(ReadOnlySpan<byte> header)
+    {
+        if (header.Length < 12)
+        {
+            return false;
+        }
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
+    }
+
     private static bool SupportsBigEndianForSerializedFile(string path)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -2711,8 +2794,7 @@ public static class EditRoundTripVerifier
         }
         Span<byte> header = stackalloc byte[12];
         fs.ReadExactly(header);
-        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
-        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
+        return SupportsBigEndianForHeader(header);
     }
 
     private static string AllocateWorkFile(string workDir, ref int counter, string prefix) =>

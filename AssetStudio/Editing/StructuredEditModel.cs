@@ -885,6 +885,17 @@ public sealed record AssetEditCapabilityQuery(
     long ObjectByteSize = 0,
     long ContainerByteLength = 0)
 {
+    public string? BundleSignature { get; init; }
+    public uint? BundleFormatVersion { get; init; }
+    public bool IsMultiLevelLegacyBundle { get; init; }
+    public bool HasLearnedOrAssemblySchema { get; init; }
+    public bool UsesExternalResources { get; init; }
+    public bool RequestsStreamedExternalResource { get; init; }
+    public bool Requires32BitMeshIndices { get; init; }
+    public bool HasTypeTreeHashes { get; init; }
+    public bool HasScriptIdHash { get; init; }
+    public int? ScriptTypeIndex { get; init; }
+
     public static AssetEditCapabilityQuery FromSerializedFile(
         SerializedFile sourceFile,
         ObjectInfo? objectInfo,
@@ -895,15 +906,31 @@ public sealed record AssetEditCapabilityQuery(
     {
         ArgumentNullException.ThrowIfNull(sourceFile);
 
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
         bool fileHasTypeTrees = sourceFile.m_Types != null
             && sourceFile.m_Types.Any(static t => t.m_Type is { m_Nodes.Count: > 0 });
         bool objHasTypeTree = objectInfo?.serializedType?.m_Type is { m_Nodes.Count: > 0 };
-        bool isLittleEndian = sourceFile.header.m_Version >= SerializedFileFormatVersion.Unknown_9
-            ? sourceFile.header.m_Endianess == 0
-            : sourceFile.reader?.Endian != EndianType.BigEndian;
+        bool hasLearnedSchema = !objHasTypeTree
+            && objectInfo?.serializedType != null
+            && sourceFile.assetsManager?.TypeTreeStore?.GetExactTypeTree(
+                objectInfo.serializedType,
+                sourceFile.EffectiveVersion,
+                sourceFile.buildType) is { m_Nodes.Count: > 0 };
+        bool isLittleEndian = !profile.IsBigEndian;
 
-        ContainerStorageKind resolvedStorage = storageKind ?? InferStorageKind(sourceFile);
+        ContainerCapabilityProbeResult? probe = null;
+        if (!string.IsNullOrWhiteSpace(sourceFile.originalPath) && File.Exists(sourceFile.originalPath))
+        {
+            var probed = AssetEditCapabilityRegistry.ProbeContainerCapabilities(sourceFile.originalPath);
+            if (probed.StorageKind != ContainerStorageKind.Unknown)
+            {
+                probe = probed;
+            }
+        }
+
+        ContainerStorageKind resolvedStorage = storageKind ?? probe?.StorageKind ?? InferStorageKind(sourceFile);
         ContainerCompressionKind resolvedCompression = compressionKind
+            ?? probe?.CompressionKind
             ?? (resolvedStorage == ContainerStorageKind.StandaloneSerializedFile
                 ? ContainerCompressionKind.None
                 : ContainerCompressionKind.Lz4);
@@ -921,6 +948,10 @@ public sealed record AssetEditCapabilityQuery(
             containerLength = 0;
         }
 
+        bool usesExternalResources = sourceFile.assetsManager != null
+            && (!sourceFile.assetsManager.resourceFileReaders.IsEmpty
+                || !sourceFile.assetsManager.bundleResourceFileReaders.IsEmpty);
+
         return new AssetEditCapabilityQuery(
             ClassId: objectInfo != null ? (ClassIDType)objectInfo.classID : ClassIDType.UnknownType,
             UnityVersion: sourceFile.unityVersion ?? string.Empty,
@@ -936,7 +967,35 @@ public sealed record AssetEditCapabilityQuery(
             HasObjectTypeTree: objectInfo != null ? objHasTypeTree : null,
             ObjectByteOffset: objectInfo?.byteStart ?? 0,
             ObjectByteSize: objectInfo?.byteSize ?? 0,
-            ContainerByteLength: containerLength);
+            ContainerByteLength: containerLength)
+        {
+            BundleSignature = probe?.BundleSignature,
+            BundleFormatVersion = probe?.BundleFormatVersion,
+            IsMultiLevelLegacyBundle = probe?.IsMultiLevelLegacyBundle ?? false,
+            HasLearnedOrAssemblySchema = hasLearnedSchema,
+            UsesExternalResources = usesExternalResources,
+            HasTypeTreeHashes = HasNonZeroHash(objectInfo?.serializedType?.m_OldTypeHash)
+                || HasNonZeroHash(objectInfo?.serializedType?.m_TypeTreeHash),
+            HasScriptIdHash = HasNonZeroHash(objectInfo?.serializedType?.m_ScriptID),
+            ScriptTypeIndex = objectInfo?.serializedType?.m_ScriptTypeIndex
+        };
+    }
+
+    internal static bool HasNonZeroHash(byte[]? hash)
+    {
+        if (hash == null || hash.Length == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < hash.Length; i++)
+        {
+            if (hash[i] != 0)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static ContainerStorageKind InferStorageKind(SerializedFile file)
@@ -986,14 +1045,133 @@ public sealed record ContainerCapabilityProbeResult(
     string? ReEncryptProfileId,
     string DiagnosticReason)
 {
+    public bool IsMultiLevelLegacyBundle { get; init; }
+    public string? BundleUnityVersion { get; init; }
+    public string? BundleUnityRevision { get; init; }
+
+    public IReadOnlyList<UnityFsCompressionMode> SupportedOutputCompressions =>
+        AssetEditCapabilityRegistry.GetSupportedOutputCompressions(
+            StorageKind,
+            BundleSignature,
+            BundleFormatVersion,
+            IsMultiLevelLegacyBundle);
+
     public bool CanRepack => StorageKind switch
     {
         ContainerStorageKind.StandaloneSerializedFile => CompressionKind == ContainerCompressionKind.None,
         ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible =>
-            BundleFormatVersion is { } version && EditFormatCapabilities.SupportsUnityFS(version)
+            BundleFormatVersion is { } version
+            && ((string.Equals(BundleSignature, "UnityFS", StringComparison.Ordinal) && EditFormatCapabilities.SupportsUnityFS(version))
+                || (BundleSignature is "UnityWeb" or "UnityRaw" or "TuanjieWeb" && version == 6 && EditFormatCapabilities.SupportsUnityWebOrRaw(version)))
             && AssetEditCapabilityRegistry.SupportsSourceCompression(CompressionKind),
+        ContainerStorageKind.LegacyUnityWebOrRaw =>
+            !IsMultiLevelLegacyBundle
+            && BundleFormatVersion is { } legacyVer
+            && legacyVer is >= 1 and <= 4
+            && EditFormatCapabilities.SupportsUnityWebOrRaw(legacyVer)
+            && BundleSignature is "UnityWeb" or "UnityRaw"
+            && AssetEditCapabilityRegistry.SupportsSourceCompression(CompressionKind),
+        ContainerStorageKind.SplitArchive =>
+            BundleSignature == null
+                ? CompressionKind == ContainerCompressionKind.None
+                : BundleFormatVersion is { } splitVer
+                    && ((string.Equals(BundleSignature, "UnityFS", StringComparison.Ordinal) && EditFormatCapabilities.SupportsUnityFS(splitVer))
+                        || (BundleSignature is "UnityWeb" or "UnityRaw" or "TuanjieWeb" && splitVer == 6 && EditFormatCapabilities.SupportsUnityWebOrRaw(splitVer))
+                        || (!IsMultiLevelLegacyBundle && BundleSignature is "UnityWeb" or "UnityRaw" && splitVer is >= 1 and <= 4 && EditFormatCapabilities.SupportsUnityWebOrRaw(splitVer)))
+                    && AssetEditCapabilityRegistry.SupportsSourceCompression(CompressionKind),
         _ => false
     };
+}
+
+/// <summary>
+/// Per-asset-class row inside a <see cref="ContainerEditCapabilityMatrix"/> detailing write support,
+/// schema requirements, external resource compatibility, and technical rationale.
+/// </summary>
+public sealed record AssetClassCapabilityEntry(
+    ClassIDType ClassId,
+    string DisplayName,
+    AssetEditCommandKind? PrimaryCommandKind,
+    EditSupportLevel SupportLevel,
+    bool RequiresTypeTree,
+    bool HasRequiredSchema,
+    bool SupportsExternalResources,
+    string Reason,
+    IReadOnlyList<string> InvariantRequirements)
+{
+    public bool CanWrite => SupportLevel != EditSupportLevel.ReadOnly;
+    public bool IsBlocked => SupportLevel == EditSupportLevel.ReadOnly;
+}
+
+/// <summary>
+/// Centralized 11-dimension capability matrix for a Unity container and SerializedFile, evaluating:
+/// (1) Unity version, (2) SerializedFile format version, (3) container signature &amp; format version,
+/// (4) platform, (5) endianness, (6) asset class, (7) embedded TypeTree availability,
+/// (8) external/learned schema or assembly availability, (9) external resource availability &amp; limits,
+/// (10) source and supported output compression codecs, and (11) per-operation support level and diagnostics.
+/// </summary>
+public sealed record ContainerEditCapabilityMatrix(
+    string ContainerFilePath,
+    string SerializedFileName,
+    string UnityVersion,
+    SerializedFileFormatVersion FormatVersion,
+    ContainerStorageKind StorageKind,
+    string? BundleSignature,
+    uint? BundleFormatVersion,
+    BuildTarget TargetPlatform,
+    bool IsLittleEndian,
+    bool HasEmbeddedTypeTrees,
+    bool HasExternalOrLearnedSchemas,
+    bool HasExternalResources,
+    ContainerCompressionKind SourceCompression,
+    IReadOnlyList<UnityFsCompressionMode> SupportedOutputCompressions,
+    bool CanRepackContainer,
+    string ContainerDiagnosticReason,
+    IReadOnlyList<AssetClassCapabilityEntry> ClassCapabilities)
+{
+    public bool IsMultiLevelLegacyBundle { get; init; }
+    public bool IsLegacyContainer => StorageKind == ContainerStorageKind.LegacyUnityWebOrRaw;
+    public bool HasAnyWritableClass => ClassCapabilities.Any(static c => c.CanWrite);
+
+    public AssetClassCapabilityEntry? GetClassCapability(ClassIDType classId) =>
+        ClassCapabilities.FirstOrDefault(c => c.ClassId == classId);
+
+    public AssetClassCapabilityEntry? GetCapabilityByDisplayName(string displayName) =>
+        ClassCapabilities.FirstOrDefault(c => string.Equals(c.DisplayName, displayName, StringComparison.OrdinalIgnoreCase));
+
+    public AssetEditCapabilityAssessment AssessOperation(
+        ClassIDType classId,
+        AssetEditCommandKind? commandKind = null,
+        bool? hasObjectTypeTree = null,
+        bool? hasExternalTypeTree = null,
+        bool? requestsStreamedExternalResource = null,
+        bool requires32BitMeshIndices = false,
+        AssetEditCapabilityRegistry? registry = null)
+    {
+        var effectiveRegistry = registry ?? AssetEditCapabilityRegistry.Default;
+        var query = new AssetEditCapabilityQuery(
+            ClassId: classId,
+            UnityVersion: UnityVersion,
+            FormatVersion: FormatVersion,
+            HasTypeTrees: HasEmbeddedTypeTrees,
+            CompressionKind: SourceCompression,
+            StorageKind: StorageKind,
+            CommandKind: commandKind,
+            IsLittleEndian: IsLittleEndian,
+            TargetPlatform: TargetPlatform,
+            HasExternalTypeTree: hasExternalTypeTree ?? false,
+            HasObjectTypeTree: hasObjectTypeTree,
+            ContainerByteLength: StorageKind == ContainerStorageKind.SplitArchive && CanRepackContainer ? 1 : 0)
+        {
+            BundleSignature = BundleSignature,
+            BundleFormatVersion = BundleFormatVersion,
+            IsMultiLevelLegacyBundle = IsMultiLevelLegacyBundle,
+            HasLearnedOrAssemblySchema = HasExternalOrLearnedSchemas,
+            UsesExternalResources = HasExternalResources,
+            RequestsStreamedExternalResource = requestsStreamedExternalResource ?? false,
+            Requires32BitMeshIndices = requires32BitMeshIndices
+        };
+        return effectiveRegistry.Assess(query);
+    }
 }
 
 /// <summary>
@@ -1005,21 +1183,117 @@ public sealed class AssetEditCapabilityRegistry
 {
     public static AssetEditCapabilityRegistry Default { get; } = new();
 
+    private static readonly UnityFsCompressionMode[] AllBundleOutputCompressions =
+    {
+        UnityFsCompressionMode.None,
+        UnityFsCompressionMode.Lzma,
+        UnityFsCompressionMode.Lz4,
+        UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode.Zstd
+    };
+
+    private static readonly UnityFsCompressionMode[] UncompressedOnlyCompressions =
+    {
+        UnityFsCompressionMode.None
+    };
+
+    private static readonly UnityFsCompressionMode[] LzmaOnlyCompressions =
+    {
+        UnityFsCompressionMode.Lzma
+    };
+
     internal static bool SupportsSourceCompression(ContainerCompressionKind compression) => compression is
         ContainerCompressionKind.None or ContainerCompressionKind.Lz4 or ContainerCompressionKind.Lz4HC or ContainerCompressionKind.Lzma or ContainerCompressionKind.Zstd;
 
+    public static IReadOnlyList<UnityFsCompressionMode> GetSupportedOutputCompressions(
+        ContainerStorageKind storageKind,
+        string? bundleSignature = null,
+        uint? bundleFormatVersion = null,
+        bool isMultiLevelLegacyBundle = false)
+    {
+        switch (storageKind)
+        {
+            case ContainerStorageKind.StandaloneSerializedFile:
+                return UncompressedOnlyCompressions;
+
+            case ContainerStorageKind.LegacyUnityWebOrRaw:
+                if (isMultiLevelLegacyBundle)
+                {
+                    return Array.Empty<UnityFsCompressionMode>();
+                }
+                if (bundleFormatVersion.HasValue
+                    && (bundleFormatVersion.Value is < 1 or > 4 || !EditFormatCapabilities.SupportsUnityWebOrRaw(bundleFormatVersion.Value)))
+                {
+                    return Array.Empty<UnityFsCompressionMode>();
+                }
+                if (string.Equals(bundleSignature, "UnityRaw", StringComparison.Ordinal))
+                {
+                    return UncompressedOnlyCompressions;
+                }
+                if (string.Equals(bundleSignature, "UnityWeb", StringComparison.Ordinal))
+                {
+                    return LzmaOnlyCompressions;
+                }
+                return Array.Empty<UnityFsCompressionMode>();
+
+            case ContainerStorageKind.UnityFsBundle:
+            case ContainerStorageKind.EncryptedUnityFsReversible:
+                if (bundleFormatVersion.HasValue)
+                {
+                    bool validUnityFs = (string.IsNullOrEmpty(bundleSignature) || string.Equals(bundleSignature, "UnityFS", StringComparison.Ordinal))
+                        && EditFormatCapabilities.SupportsUnityFS(bundleFormatVersion.Value);
+                    bool validV6Legacy = bundleSignature is "UnityWeb" or "UnityRaw" or "TuanjieWeb"
+                        && bundleFormatVersion.Value == 6
+                        && EditFormatCapabilities.SupportsUnityWebOrRaw(bundleFormatVersion.Value);
+                    if (!validUnityFs && !validV6Legacy)
+                    {
+                        return Array.Empty<UnityFsCompressionMode>();
+                    }
+                }
+                return AllBundleOutputCompressions;
+
+            case ContainerStorageKind.SplitArchive:
+                if (string.IsNullOrEmpty(bundleSignature))
+                {
+                    return UncompressedOnlyCompressions;
+                }
+                if (bundleSignature is "UnityWeb" or "UnityRaw" && bundleFormatVersion is >= 1 and <= 4)
+                {
+                    return GetSupportedOutputCompressions(
+                        ContainerStorageKind.LegacyUnityWebOrRaw,
+                        bundleSignature,
+                        bundleFormatVersion,
+                        isMultiLevelLegacyBundle);
+                }
+                return GetSupportedOutputCompressions(
+                    ContainerStorageKind.UnityFsBundle,
+                    bundleSignature,
+                    bundleFormatVersion,
+                    isMultiLevelLegacyBundle);
+
+            default:
+                return Array.Empty<UnityFsCompressionMode>();
+        }
+    }
+
     private static readonly string[] CoreSerializedFileInvariants =
     {
-        "Preserve format 22/23/26/28 header layout, byte order and exact 64-bit m_FileSize.",
-        "Preserve 8-byte object alignment and zero-only inter-object padding.",
+        "Preserve SerializedFile header layout (formats 2-3, 5-23, 26, 28), byte order, and exact m_FileSize.",
+        "Preserve format-required object alignment and zero-only inter-object padding.",
         "Keep every unaffected object PathID, ClassID, ByteSize, and raw payload bit-for-bit identical.",
         "Preserve m_Externals and all PPtr references across unaffected objects."
     };
 
     private static readonly string[] UnityFsBundleInvariants =
     {
-        "Preserve UnityFS v6-v9 container header, directory entry order, flags, and inter-entry alignment.",
+        "Preserve container signature (UnityFS/UnityWeb/UnityRaw/TuanjieWeb), format version (v6-v9), directory entry order, flags, and inter-entry alignment.",
         "Re-read repacked bundle blocks and verify every untouched directory entry byte-for-byte."
+    };
+
+    private static readonly string[] LegacyBundleInvariants =
+    {
+        "Preserve legacy UnityWeb/UnityRaw v1-v4 signature, format version, single-level compression (LZMA for UnityWeb, None for UnityRaw), and directory order.",
+        "Validate 32-bit header/level/entry bounds and verify every untouched directory entry byte-for-byte on read-back."
     };
 
     private static readonly string[] TypeTreeInvariants =
@@ -1070,16 +1344,14 @@ public sealed class AssetEditCapabilityRegistry
     {
         ArgumentNullException.ThrowIfNull(sourceFile);
 
-        ContainerStorageKind? resolvedStorage = storageKind;
-        ContainerCompressionKind? resolvedCompression = compressionKind;
-        if ((!resolvedStorage.HasValue || !resolvedCompression.HasValue)
-            && !string.IsNullOrWhiteSpace(sourceFile.originalPath)
-            && File.Exists(sourceFile.originalPath))
+        ContainerCapabilityProbeResult? probe = null;
+        if (!string.IsNullOrWhiteSpace(sourceFile.originalPath) && File.Exists(sourceFile.originalPath))
         {
-            var probe = ProbeContainerCapabilities(sourceFile.originalPath);
-            resolvedStorage ??= probe.StorageKind;
-            resolvedCompression ??= probe.CompressionKind;
+            probe = ProbeContainerCapabilities(sourceFile.originalPath);
         }
+
+        ContainerStorageKind? resolvedStorage = storageKind ?? (probe is { StorageKind: not ContainerStorageKind.Unknown } ? probe.StorageKind : null);
+        ContainerCompressionKind? resolvedCompression = compressionKind ?? (probe is { StorageKind: not ContainerStorageKind.Unknown } ? probe.CompressionKind : null);
 
         var query = AssetEditCapabilityQuery.FromSerializedFile(
             sourceFile,
@@ -1088,9 +1360,161 @@ public sealed class AssetEditCapabilityRegistry
             resolvedCompression,
             resolvedStorage,
             hasExternalTypeTree);
+        if (probe != null)
+        {
+            query = query with
+            {
+                BundleSignature = probe.BundleSignature,
+                BundleFormatVersion = probe.BundleFormatVersion,
+                IsMultiLevelLegacyBundle = probe.IsMultiLevelLegacyBundle
+            };
+        }
         if (sourceFile.HasMismatchedSharedTreeVersion)
             return Refused(query, "The tthm encoding does not match this shared TypeTree format.", TypeTreeInvariants);
         return Assess(query);
+    }
+
+    public ContainerEditCapabilityMatrix BuildContainerMatrix(
+        SerializedFile sourceFile,
+        ContainerCapabilityProbeResult? containerProbe = null,
+        bool hasExternalSchemaOrAssembly = false,
+        bool? hasExternalResources = null)
+    {
+        ArgumentNullException.ThrowIfNull(sourceFile);
+
+        ContainerCapabilityProbeResult probe = containerProbe
+            ?? (!string.IsNullOrWhiteSpace(sourceFile.originalPath) && File.Exists(sourceFile.originalPath)
+                ? ProbeContainerCapabilities(sourceFile.originalPath)
+                : new ContainerCapabilityProbeResult(
+                    sourceFile.originalPath ?? sourceFile.fullName ?? string.Empty,
+                    ContainerStorageKind.StandaloneSerializedFile,
+                    ContainerCompressionKind.None,
+                    null,
+                    null,
+                    null,
+                    "In-memory or unprobed Unity SerializedFile."));
+
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
+        bool hasEmbeddedTypeTrees = sourceFile.IsTypeTreeEnabled
+            && sourceFile.m_Types != null
+            && sourceFile.m_Types.Any(static t => t.m_Type is { m_Nodes.Count: > 0 });
+        bool hasStoreSchemas = hasExternalSchemaOrAssembly
+            || sourceFile.ExternalSchemaAttachedCount > 0
+            || (sourceFile.assetsManager?.TypeTreeStore?.HasAnySchemas ?? false);
+        bool resolvedHasExternalResources = hasExternalResources
+            ?? (sourceFile.assetsManager != null
+                && (!sourceFile.assetsManager.resourceFileReaders.IsEmpty
+                    || !sourceFile.assetsManager.bundleResourceFileReaders.IsEmpty));
+
+        return BuildContainerMatrix(
+            probe,
+            sourceFile.unityVersion ?? string.Empty,
+            sourceFile.header.m_Version,
+            sourceFile.m_TargetPlatform,
+            !profile.IsBigEndian,
+            hasEmbeddedTypeTrees,
+            hasStoreSchemas,
+            resolvedHasExternalResources,
+            sourceFile.fileName ?? string.Empty);
+    }
+
+    public ContainerEditCapabilityMatrix BuildContainerMatrix(
+        ContainerCapabilityProbeResult containerProbe,
+        string unityVersion,
+        SerializedFileFormatVersion formatVersion,
+        BuildTarget targetPlatform,
+        bool isLittleEndian,
+        bool hasEmbeddedTypeTrees,
+        bool hasExternalOrLearnedSchemas = false,
+        bool hasExternalResources = false,
+        string serializedFileName = "")
+    {
+        ArgumentNullException.ThrowIfNull(containerProbe);
+
+        bool isTuanjie = TuanjieDetector.TryParseTuanjieVersion(unityVersion, out _);
+        int[] parsedVersion = TryParseEngineVersionComponents(unityVersion, isTuanjie);
+        var profile = new UnityFormatProfile(formatVersion, parsedVersion, targetPlatform, !isLittleEndian, isTuanjie);
+
+        var supportedOutputs = containerProbe.SupportedOutputCompressions;
+        long effectiveContainerLen = containerProbe.StorageKind == ContainerStorageKind.SplitArchive && containerProbe.CanRepack ? 1L : 0L;
+
+        AssetClassCapabilityEntry BuildEntry(
+            ClassIDType classId,
+            string displayName,
+            AssetEditCommandKind? commandKind,
+            bool requiresTypeTree,
+            bool supportsExternalRes)
+        {
+            var query = new AssetEditCapabilityQuery(
+                ClassId: classId,
+                UnityVersion: unityVersion ?? string.Empty,
+                FormatVersion: formatVersion,
+                HasTypeTrees: hasEmbeddedTypeTrees,
+                CompressionKind: containerProbe.CompressionKind,
+                StorageKind: containerProbe.StorageKind,
+                CommandKind: commandKind,
+                IsLittleEndian: isLittleEndian,
+                TargetPlatform: targetPlatform,
+                HasExternalTypeTree: hasExternalOrLearnedSchemas,
+                ContainerByteLength: effectiveContainerLen)
+            {
+                BundleSignature = containerProbe.BundleSignature,
+                BundleFormatVersion = containerProbe.BundleFormatVersion,
+                IsMultiLevelLegacyBundle = containerProbe.IsMultiLevelLegacyBundle,
+                HasLearnedOrAssemblySchema = hasExternalOrLearnedSchemas,
+                UsesExternalResources = hasExternalResources
+            };
+
+            var assessment = Assess(query);
+            bool hasSchema = !requiresTypeTree || hasEmbeddedTypeTrees || hasExternalOrLearnedSchemas;
+            return new AssetClassCapabilityEntry(
+                ClassId: classId,
+                DisplayName: displayName,
+                PrimaryCommandKind: commandKind,
+                SupportLevel: assessment.SupportLevel,
+                RequiresTypeTree: requiresTypeTree,
+                HasRequiredSchema: hasSchema,
+                SupportsExternalResources: supportsExternalRes,
+                Reason: assessment.Reason,
+                InvariantRequirements: assessment.InvariantRequirements);
+        }
+
+        var entries = new[]
+        {
+            BuildEntry(ClassIDType.TextAsset, "TextAsset", AssetEditCommandKind.ReplaceTextAsset, requiresTypeTree: false, supportsExternalRes: false),
+            BuildEntry(ClassIDType.Texture2D, "Texture2D", AssetEditCommandKind.ReplaceTexture2D, requiresTypeTree: false, supportsExternalRes: profile.IsStrippedVersion || profile.HasTextureStreamData),
+            BuildEntry(ClassIDType.AudioClip, "AudioClip", AssetEditCommandKind.ReplaceAudioClip, requiresTypeTree: false, supportsExternalRes: profile.IsStrippedVersion || profile.HasAudioClipV5 || profile.HasAudioClipStreamField),
+            BuildEntry(ClassIDType.Mesh, "Mesh", commandKind: null, requiresTypeTree: false, supportsExternalRes: profile.IsStrippedVersion || profile.HasMeshStreamData),
+            BuildEntry(ClassIDType.Material, "Material", AssetEditCommandKind.ModifyMaterialProperty, requiresTypeTree: false, supportsExternalRes: false),
+            BuildEntry(ClassIDType.AnimationClip, "AnimationClip", AssetEditCommandKind.ModifyAnimationClip, requiresTypeTree: false, supportsExternalRes: false),
+            BuildEntry(ClassIDType.MonoBehaviour, "MonoBehaviour", AssetEditCommandKind.ModifyMonoBehaviourField, requiresTypeTree: true, supportsExternalRes: false),
+            BuildEntry(ClassIDType.Transform, "Transform", AssetEditCommandKind.ModifyTransform, requiresTypeTree: false, supportsExternalRes: false),
+            BuildEntry(ClassIDType.GameObject, "GameObject", commandKind: null, requiresTypeTree: false, supportsExternalRes: false),
+            BuildEntry(ClassIDType.MonoBehaviour, "ManagedReference", AssetEditCommandKind.ModifyManagedReferences, requiresTypeTree: true, supportsExternalRes: false),
+            BuildEntry(ClassIDType.UnknownType, "Generic TypeTree", AssetEditCommandKind.GenericSerializedField, requiresTypeTree: true, supportsExternalRes: false)
+        };
+
+        return new ContainerEditCapabilityMatrix(
+            ContainerFilePath: containerProbe.FilePath,
+            SerializedFileName: serializedFileName,
+            UnityVersion: unityVersion ?? string.Empty,
+            FormatVersion: formatVersion,
+            StorageKind: containerProbe.StorageKind,
+            BundleSignature: containerProbe.BundleSignature,
+            BundleFormatVersion: containerProbe.BundleFormatVersion,
+            TargetPlatform: targetPlatform,
+            IsLittleEndian: isLittleEndian,
+            HasEmbeddedTypeTrees: hasEmbeddedTypeTrees,
+            HasExternalOrLearnedSchemas: hasExternalOrLearnedSchemas,
+            HasExternalResources: hasExternalResources,
+            SourceCompression: containerProbe.CompressionKind,
+            SupportedOutputCompressions: supportedOutputs,
+            CanRepackContainer: containerProbe.CanRepack,
+            ContainerDiagnosticReason: containerProbe.DiagnosticReason,
+            ClassCapabilities: entries)
+        {
+            IsMultiLevelLegacyBundle = containerProbe.IsMultiLevelLegacyBundle
+        };
     }
 
     public AssetEditCapabilityAssessment Assess(AssetEditCapabilityQuery query)
@@ -1128,17 +1552,78 @@ public sealed class AssetEditCapabilityRegistry
                 CoreSerializedFileInvariants);
         }
 
-        // 3. Storage kind invariant
+        // 3. Storage kind & container format/signature invariant
         switch (query.StorageKind)
         {
             case ContainerStorageKind.StandaloneSerializedFile:
+                break;
+
             case ContainerStorageKind.UnityFsBundle:
             case ContainerStorageKind.EncryptedUnityFsReversible:
+                if (query.BundleFormatVersion.HasValue)
+                {
+                    bool validUnityFs = (string.IsNullOrEmpty(query.BundleSignature) || string.Equals(query.BundleSignature, "UnityFS", StringComparison.Ordinal))
+                        && EditFormatCapabilities.SupportsUnityFS(query.BundleFormatVersion.Value);
+                    bool validV6 = query.BundleSignature is "UnityWeb" or "UnityRaw" or "TuanjieWeb"
+                        && query.BundleFormatVersion.Value == 6
+                        && EditFormatCapabilities.SupportsUnityWebOrRaw(query.BundleFormatVersion.Value);
+                    if (!validUnityFs && !validV6)
+                    {
+                        return Refused(
+                            query,
+                            $"Bundle format '{query.BundleSignature ?? "UnityFS"}' v{query.BundleFormatVersion.Value} is ReadOnly; supported writable bundle versions are UnityFS v6-v9 and UnityWeb/UnityRaw v1-v4/v6.",
+                            UnityFsBundleInvariants);
+                    }
+                }
+                break;
+
+            case ContainerStorageKind.LegacyUnityWebOrRaw:
+                if (query.IsMultiLevelLegacyBundle)
+                {
+                    return Refused(
+                        query,
+                        $"Multi-level streaming legacy {query.BundleSignature ?? "UnityWeb/UnityRaw"} bundles are ReadOnly; only single-level legacy bundles support verified repacking.",
+                        LegacyBundleInvariants);
+                }
+                if (query.BundleFormatVersion.HasValue
+                    && (query.BundleFormatVersion.Value is < 1 or > 4 || !EditFormatCapabilities.SupportsUnityWebOrRaw(query.BundleFormatVersion.Value)))
+                {
+                    return Refused(
+                        query,
+                        $"Legacy {query.BundleSignature ?? "UnityWeb/UnityRaw"} v{query.BundleFormatVersion.Value} bundle format is ReadOnly; supported legacy versions are v1-v4 (and v6).",
+                        LegacyBundleInvariants);
+                }
+                if (string.Equals(query.BundleSignature, "UnityRaw", StringComparison.Ordinal)
+                    && query.CompressionKind != ContainerCompressionKind.None)
+                {
+                    return Refused(
+                        query,
+                        $"Legacy UnityRaw bundles only support uncompressed (None) storage (got {query.CompressionKind}).",
+                        LegacyBundleInvariants);
+                }
+                if (string.Equals(query.BundleSignature, "UnityWeb", StringComparison.Ordinal)
+                    && query.CompressionKind != ContainerCompressionKind.Lzma)
+                {
+                    return Refused(
+                        query,
+                        $"Legacy UnityWeb bundles only support LZMA-alone storage (got {query.CompressionKind}).",
+                        LegacyBundleInvariants);
+                }
+                if (string.IsNullOrEmpty(query.BundleSignature)
+                    && query.CompressionKind is not (ContainerCompressionKind.None or ContainerCompressionKind.Lzma))
+                {
+                    return Refused(
+                        query,
+                        $"Legacy UnityWeb/UnityRaw bundles only support None (UnityRaw) or LZMA (UnityWeb) compression (got {query.CompressionKind}).",
+                        LegacyBundleInvariants);
+                }
                 break;
 
             case ContainerStorageKind.SplitArchive:
                 if (query.ContainerByteLength <= 0)
                     return Refused(query, "Split editing requires the complete, reassembled SerializedFile.", CoreSerializedFileInvariants);
+                if (query.IsMultiLevelLegacyBundle)
+                    return Refused(query, "Split archive wraps a multi-level legacy bundle, which is ReadOnly.", LegacyBundleInvariants);
                 break;
 
             case ContainerStorageKind.StreamingOnly:
@@ -1151,12 +1636,6 @@ public sealed class AssetEditCapabilityRegistry
                 return Refused(
                     query,
                     "Container is encrypted by a read-only decryption provider without reversible re-encryption support; marked ReadOnly.",
-                    UnityFsBundleInvariants);
-
-            case ContainerStorageKind.LegacyUnityWebOrRaw:
-                return Refused(
-                    query,
-                    "Legacy UnityWeb/UnityRaw bundle formats are ReadOnly; only UnityFS v6-v9 containers support verified repacking.",
                     UnityFsBundleInvariants);
 
             case ContainerStorageKind.WebFile:
@@ -1188,16 +1667,25 @@ public sealed class AssetEditCapabilityRegistry
         {
             return Refused(
                 query,
-                $"SerializedFile format version {(uint)query.FormatVersion} ({query.FormatVersion}) is ReadOnly; verified object patching requires format 22, 23, 26 or 28.",
+                $"SerializedFile format version {(uint)query.FormatVersion} ({query.FormatVersion}) is ReadOnly; verified object patching supports formats 2-3, 5-23, 26, and 28.",
                 CoreSerializedFileInvariants);
         }
 
         // 6. Platform & Unity engine version invariants
-        if (query.TargetPlatform is BuildTarget.NoTarget or BuildTarget.UnknownPlatform)
+        if (query.TargetPlatform == BuildTarget.NoTarget)
         {
             return Refused(
                 query,
-                $"Target platform '{query.TargetPlatform}' is ReadOnly; editor/unknown platform layouts are refused to prevent prefix misalignment.",
+                $"Target platform '{query.TargetPlatform}' is ReadOnly; editor platform layouts are refused to prevent prefix misalignment.",
+                CoreSerializedFileInvariants);
+        }
+
+        if (query.TargetPlatform == BuildTarget.UnknownPlatform
+            && query.FormatVersion >= SerializedFileFormatVersion.Unknown_8)
+        {
+            return Refused(
+                query,
+                $"Target platform '{query.TargetPlatform}' is ReadOnly for format {(uint)query.FormatVersion}; unknown platform layouts are refused.",
                 CoreSerializedFileInvariants);
         }
 
@@ -1209,28 +1697,49 @@ public sealed class AssetEditCapabilityRegistry
                 CoreSerializedFileInvariants);
         }
 
-        bool effectiveHasTypeTree = (query.HasObjectTypeTree ?? query.HasTypeTrees) || query.HasExternalTypeTree;
+        int[] versionComponents = TryParseEngineVersionComponents(query.UnityVersion, isTuanjie);
+        var profile = new UnityFormatProfile(
+            query.FormatVersion,
+            versionComponents,
+            query.TargetPlatform,
+            isBigEndian: !query.IsLittleEndian,
+            isTuanjie: isTuanjie);
+
+        bool effectiveHasTypeTree = (query.HasObjectTypeTree ?? query.HasTypeTrees)
+            || query.HasExternalTypeTree
+            || query.HasLearnedOrAssemblySchema;
+
         var invariants = new List<string>(CoreSerializedFileInvariants);
+        if (profile.MetadataAtEnd)
+        {
+            invariants.Add($"Preserve legacy format {(uint)query.FormatVersion} trailing metadata layout at end of file.");
+        }
         if (query.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible)
         {
             invariants.AddRange(UnityFsBundleInvariants);
         }
+        else if (query.StorageKind == ContainerStorageKind.LegacyUnityWebOrRaw)
+        {
+            invariants.AddRange(LegacyBundleInvariants);
+        }
         if (query.CompressionKind == ContainerCompressionKind.Lzma)
         {
-            invariants.Add("LZMA source bundles are repacked into verified UnityFS chunk-based LZ4/LZ4HC or uncompressed storage blocks.");
+            invariants.Add(query.StorageKind == ContainerStorageKind.LegacyUnityWebOrRaw
+                ? "Legacy UnityWeb bundles preserve LZMA-alone single-level compression."
+                : "LZMA source bundles preserve LZMA compression by default or can be repacked into verified UnityFS None/LZ4/LZ4HC/Zstd blocks.");
         }
         else if (query.CompressionKind == ContainerCompressionKind.Zstd)
         {
-            invariants.Add("Zstd source bundles are repacked into verified UnityFS chunk-based Zstd, LZ4/LZ4HC, or uncompressed storage blocks.");
+            invariants.Add("Zstd source bundles preserve Zstd compression by default or can be repacked into verified UnityFS None/LZMA/LZ4/LZ4HC blocks.");
         }
 
         // 7. Command- and class-specific invariants
         if (query.CommandKind.HasValue)
         {
-            return AssessCommandCapability(query, effectiveHasTypeTree, isTuanjie, invariants);
+            return AssessCommandCapability(query, profile, effectiveHasTypeTree, isTuanjie, invariants);
         }
 
-        return AssessClassCapability(query, effectiveHasTypeTree, isTuanjie, invariants);
+        return AssessClassCapability(query, profile, effectiveHasTypeTree, isTuanjie, invariants);
     }
 
     public static ContainerCapabilityProbeResult ProbeContainerCapabilities(string containerFilePath)
@@ -1393,8 +1902,8 @@ public sealed class AssetEditCapabilityRegistry
         var reader = new EndianBinaryReader(stream, EndianType.BigEndian);
         string signature = reader.ReadStringToNull();
         uint version = reader.ReadUInt32();
-        _ = reader.ReadStringToNull(); // unityVersion
-        _ = reader.ReadStringToNull(); // unityRevision
+        string unityVersion = reader.ReadStringToNull();
+        string unityRevision = reader.ReadStringToNull();
 
         if (signature == "UnityArchive")
         {
@@ -1405,22 +1914,125 @@ public sealed class AssetEditCapabilityRegistry
                 version,
                 signature,
                 reEncryptProfileId,
-                "UnityArchive container is ReadOnly.");
+                "UnityArchive container is ReadOnly.")
+            {
+                BundleUnityVersion = unityVersion,
+                BundleUnityRevision = unityRevision
+            };
         }
 
-        if (signature is "UnityWeb" or "UnityRaw" or "TuanjieWeb" && version != 6)
+        if (signature is "UnityWeb" or "UnityRaw" && version != 6)
         {
-            return new ContainerCapabilityProbeResult(
-                fullPath,
-                ContainerStorageKind.LegacyUnityWebOrRaw,
-                ContainerCompressionKind.Unknown,
-                version,
-                signature,
-                reEncryptProfileId,
-                $"Legacy {signature} v{version} bundle is ReadOnly.");
+            if (version is < 1 or > 4 || !EditFormatCapabilities.SupportsUnityWebOrRaw(version))
+            {
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.LegacyUnityWebOrRaw,
+                    ContainerCompressionKind.Unknown,
+                    version,
+                    signature,
+                    reEncryptProfileId,
+                    $"Legacy {signature} v{version} bundle is ReadOnly (supported legacy versions: v1-v4 and v6).")
+                {
+                    BundleUnityVersion = unityVersion,
+                    BundleUnityRevision = unityRevision
+                };
+            }
+
+            ContainerCompressionKind legacyComp = string.Equals(signature, "UnityWeb", StringComparison.Ordinal)
+                ? ContainerCompressionKind.Lzma
+                : ContainerCompressionKind.None;
+
+            try
+            {
+                stream.Position = 0;
+                using var headerPlain = FileReader.OpenPlain(fullPath, new SubStream(stream, 0, stream.Length, leaveOpen: true));
+                using var headerBundle = BundleFile.OpenForMetadataProbe(
+                    headerPlain,
+                    UnityFsBundleRepacker.UnlimitedReaderLimits,
+                    validateEditLayout: false);
+
+                if (headerBundle.LegacyEditLayout is not { } layout)
+                {
+                    return new ContainerCapabilityProbeResult(
+                        fullPath,
+                        ContainerStorageKind.LegacyUnityWebOrRaw,
+                        ContainerCompressionKind.Unknown,
+                        version,
+                        signature,
+                        reEncryptProfileId,
+                        $"Legacy {signature} v{version} header layout could not be captured for editing.")
+                    {
+                        BundleUnityVersion = unityVersion,
+                        BundleUnityRevision = unityRevision
+                    };
+                }
+
+                if (layout.Levels.Length != 1)
+                {
+                    return new ContainerCapabilityProbeResult(
+                        fullPath,
+                        ContainerStorageKind.LegacyUnityWebOrRaw,
+                        legacyComp,
+                        version,
+                        signature,
+                        reEncryptProfileId,
+                        $"Multi-level streaming legacy {signature} v{version} bundle ({layout.Levels.Length} levels) is ReadOnly; only single-level legacy bundles support repacking.")
+                    {
+                        IsMultiLevelLegacyBundle = true,
+                        BundleUnityVersion = unityVersion,
+                        BundleUnityRevision = unityRevision
+                    };
+                }
+
+                stream.Position = 0;
+                using var strictPlain = FileReader.OpenPlain(fullPath, new SubStream(stream, 0, stream.Length, leaveOpen: true));
+                using var strictBundle = BundleFile.OpenForMetadataProbe(
+                    strictPlain,
+                    UnityFsBundleRepacker.UnlimitedReaderLimits,
+                    validateEditLayout: true);
+
+                long declaredSize = strictBundle.GetDeclaredContainerByteLength();
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.LegacyUnityWebOrRaw,
+                    legacyComp,
+                    version,
+                    signature,
+                    reEncryptProfileId,
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Legacy {signature} v{version} bundle ({legacyComp}, single-level, completeSize={declaredSize})."))
+                {
+                    IsMultiLevelLegacyBundle = false,
+                    BundleUnityVersion = unityVersion,
+                    BundleUnityRevision = unityRevision
+                };
+            }
+            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException or OverflowException)
+            {
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.Unknown,
+                    ContainerCompressionKind.Unknown,
+                    version,
+                    signature,
+                    reEncryptProfileId,
+                    ex.Message)
+                {
+                    BundleUnityVersion = unityVersion,
+                    BundleUnityRevision = unityRevision
+                };
+            }
         }
 
-        if (signature != "UnityFS" || !EditFormatCapabilities.SupportsUnityFS(version))
+        bool isUnityFs = string.Equals(signature, "UnityFS", StringComparison.Ordinal)
+            && EditFormatCapabilities.SupportsUnityFS(version);
+        bool isV6WebOrRaw = signature is "UnityWeb" or "UnityRaw" or "TuanjieWeb"
+            && version == 6
+            && EditFormatCapabilities.SupportsUnityWebOrRaw(version);
+
+        if (!isUnityFs && !isV6WebOrRaw)
         {
             return new ContainerCapabilityProbeResult(
                 fullPath,
@@ -1429,7 +2041,11 @@ public sealed class AssetEditCapabilityRegistry
                 version,
                 signature,
                 reEncryptProfileId,
-                $"Unsupported bundle format '{signature}' v{version} (supported writable formats: UnityFS v6-v9).");
+                $"Unsupported bundle format '{signature}' v{version} (supported writable formats: UnityFS v6-v9, UnityWeb/UnityRaw v1-v4/v6).")
+            {
+                BundleUnityVersion = unityVersion,
+                BundleUnityRevision = unityRevision
+            };
         }
 
         long headerSize = reader.ReadInt64();
@@ -1446,7 +2062,11 @@ public sealed class AssetEditCapabilityRegistry
                 version,
                 signature,
                 reEncryptProfileId,
-                $"UnityFS container uses non-reversible encryption flags (0x{(uint)flags:X}).");
+                $"{signature} container uses non-reversible encryption flags (0x{(uint)flags:X}).")
+            {
+                BundleUnityVersion = unityVersion,
+                BundleUnityRevision = unityRevision
+            };
         }
 
         ContainerStorageKind storage = isEncrypted
@@ -1469,7 +2089,11 @@ public sealed class AssetEditCapabilityRegistry
                     version,
                     signature,
                     reEncryptProfileId,
-                    "UnityFS container has encrypted storage block flags without reversible re-encryption support.");
+                    $"{signature} container has encrypted storage block flags without reversible re-encryption support.")
+                {
+                    BundleUnityVersion = unityVersion,
+                    BundleUnityRevision = unityRevision
+                };
             }
         }
         catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException or OverflowException)
@@ -1488,11 +2112,19 @@ public sealed class AssetEditCapabilityRegistry
                     reEncryptProfileId,
                     string.Create(
                         CultureInfo.InvariantCulture,
-                        $"UnityFS v{version} container ({ContainerCompressionKind.Lzham}, headerSize={headerSize})."));
+                        $"{signature} v{version} container ({ContainerCompressionKind.Lzham}, headerSize={headerSize})."))
+                {
+                    BundleUnityVersion = unityVersion,
+                    BundleUnityRevision = unityRevision
+                };
             }
 
             return new ContainerCapabilityProbeResult(fullPath, ContainerStorageKind.Unknown,
-                ContainerCompressionKind.Unknown, version, signature, reEncryptProfileId, ex.Message);
+                ContainerCompressionKind.Unknown, version, signature, reEncryptProfileId, ex.Message)
+            {
+                BundleUnityVersion = unityVersion,
+                BundleUnityRevision = unityRevision
+            };
         }
 
         return new ContainerCapabilityProbeResult(
@@ -1504,7 +2136,11 @@ public sealed class AssetEditCapabilityRegistry
             reEncryptProfileId,
             string.Create(
                 CultureInfo.InvariantCulture,
-                $"UnityFS v{version} container ({compression}, headerSize={headerSize})."));
+                $"{signature} v{version} container ({compression}, headerSize={headerSize})."))
+        {
+            BundleUnityVersion = unityVersion,
+            BundleUnityRevision = unityRevision
+        };
     }
 
     private static bool SupportsBigEndianQuery(AssetEditCapabilityQuery query)
@@ -1541,7 +2177,8 @@ public sealed class AssetEditCapabilityRegistry
             or ClassIDType.AnimationClip
             or ClassIDType.MonoBehaviour
             || (query.HasObjectTypeTree ?? query.HasTypeTrees)
-            || query.HasExternalTypeTree;
+            || query.HasExternalTypeTree
+            || query.HasLearnedOrAssemblySchema;
     }
 
     private static ContainerCompressionKind ClassifyUnityFsCompression(BundleFile bundle, out bool hasEncryptedBlocks)
@@ -1613,8 +2250,67 @@ public sealed class AssetEditCapabilityRegistry
         return ContainerCompressionKind.None;
     }
 
+    internal static string BuildMissingTypeTreeDiagnostic(
+        ClassIDType classId,
+        SerializedFileFormatVersion formatVersion,
+        string? unityVersion,
+        bool hasOldTypeHash,
+        bool hasScriptIdHash,
+        string operationLabel)
+    {
+        string versionPart = string.IsNullOrWhiteSpace(unityVersion) ? "unknown" : unityVersion;
+        string hashDetail = formatVersion < SerializedFileFormatVersion.HasTypeTreeHashes
+            ? $"SerializedFile format {(uint)formatVersion} ({formatVersion}) is older than format 13 and does not store m_OldTypeHash or m_ScriptID hashes, so hash-based TypeTreeStore lookup is unavailable."
+            : $"SerializedType hash availability on format {(uint)formatVersion} ({formatVersion}): m_OldTypeHash={(hasOldTypeHash ? "present" : "missing")}, m_ScriptID={(hasScriptIdHash ? "present" : "missing")}.";
+
+        string remediation = classId == ClassIDType.MonoBehaviour
+            ? "Provide an external TypeTree (.tpk/.json), load matching game assemblies (Mono/IL2CPP dummy DLLs) to synthesize the MonoBehaviour layout, or pass an explicit externalTypeTree."
+            : "Load an external TypeTree schema (.tpk/.json), open a TypeTree-enabled sibling file in the same session to learn the layout in TypeTreeStore, or pass an explicit externalTypeTree.";
+
+        return $"{operationLabel} requires a complete TypeTree for {classId} (ClassID {(int)classId}, Unity '{versionPart}', format {(uint)formatVersion}/{formatVersion}), but no embedded TypeTree, external schema, or learned TypeTreeStore layout is attached. {hashDetail} {remediation}";
+    }
+
+    internal static int[] TryParseEngineVersionComponents(string? unityVersion, bool isTuanjie)
+    {
+        if (string.IsNullOrWhiteSpace(unityVersion))
+        {
+            return new[] { 0, 0, 0, 0 };
+        }
+
+        var parts = new List<int>(4);
+        int idx = 0;
+        while (idx < unityVersion.Length && parts.Count < 4)
+        {
+            if (unityVersion[idx] is < '0' or > '9')
+            {
+                idx++;
+                continue;
+            }
+
+            int start = idx;
+            while (idx < unityVersion.Length && unityVersion[idx] is >= '0' and <= '9')
+            {
+                idx++;
+            }
+
+            if (int.TryParse(unityVersion.AsSpan(start, idx - start), NumberStyles.None, CultureInfo.InvariantCulture, out int value))
+            {
+                parts.Add(value);
+            }
+        }
+
+        var result = new int[4];
+        for (int i = 0; i < parts.Count && i < 4; i++)
+        {
+            result[i] = parts[i];
+        }
+
+        return isTuanjie ? TuanjieDetector.MapToUnityBaseVersion(unityVersion, result) : result;
+    }
+
     private static AssetEditCapabilityAssessment AssessCommandCapability(
         AssetEditCapabilityQuery query,
+        UnityFormatProfile profile,
         bool effectiveHasTypeTree,
         bool isTuanjie,
         List<string> invariants)
@@ -1626,9 +2322,13 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     return Refused(query, $"ReplaceTextAsset requires ClassIDType.TextAsset, got {query.ClassId}.", invariants);
                 }
+                if (profile.HasTextAssetPathName)
+                {
+                    invariants.Add("Preserve Unity < 2017.1 trailing m_PathName and any additional trailing bytes verbatim.");
+                }
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "TextAsset replacement is verified for validated player layouts.",
+                    $"TextAsset replacement is verified for format {(uint)query.FormatVersion} ({query.FormatVersion}) layouts.",
                     invariants,
                     query);
 
@@ -1637,14 +2337,29 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     return Refused(query, $"ReplaceTexture2D requires ClassIDType.Texture2D, got {query.ClassId}.", invariants);
                 }
+                if (query.RequestsStreamedExternalResource && !profile.IsStrippedVersion && !profile.HasTextureStreamData)
+                {
+                    return Refused(
+                        query,
+                        $"Texture2D streamed .resS storage requires Unity 5.3 or newer (file version is '{query.UnityVersion}').",
+                        invariants);
+                }
                 if (effectiveHasTypeTree)
                 {
                     invariants.AddRange(TypeTreeInvariants);
                 }
+                if (!profile.IsStrippedVersion && !profile.HasTextureMipCount)
+                {
+                    invariants.Add("Unity < 5.2 Texture2D stores boolean m_MipMap (single mip or complete mip chain only).");
+                }
+                if (!profile.IsStrippedVersion && profile.HasTextureStreamData && !profile.HasStreamingInfo64BitOffset)
+                {
+                    invariants.Add("Unity 5.3-2019.4 Texture2D StreamingInfo.offset is 32-bit unsigned (<= 4 GiB).");
+                }
                 invariants.Add("Preserve inline or .resS sidecar streaming metadata and verify exact pixel payload read-back.");
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "Texture2D replacement is verified for both TypeTree and binary format 22/23/26/28 layouts.",
+                    $"Texture2D replacement is verified for format {(uint)query.FormatVersion} ({query.FormatVersion}) TypeTree and binary layouts.",
                     invariants,
                     query);
 
@@ -1657,10 +2372,10 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     invariants.AddRange(TypeTreeInvariants);
                 }
-                invariants.Add("Preserve untouched shader properties, texture slots, keywords, and trailing variant fields.");
+                invariants.Add("Preserve untouched shader properties, texture slots, version-specific keywords, and trailing variant fields.");
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "Material property editing is verified for both TypeTree and binary format 22/23/26/28 layouts.",
+                    $"Material property editing is verified for format {(uint)query.FormatVersion} ({query.FormatVersion}) TypeTree and binary layouts.",
                     invariants,
                     query);
 
@@ -1681,19 +2396,29 @@ public sealed class AssetEditCapabilityRegistry
             case AssetEditCommandKind.ModifyMonoBehaviourField:
                 if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.MonoBehaviour)
                 {
-                    return Refused(query, $"ModifyMonoBehaviourField requires ClassIDType.MonoBehaviour, got {query.ClassId}.", invariants);
+                    return Refused(query, $"{query.CommandKind.Value} requires ClassIDType.MonoBehaviour, got {query.ClassId}.", invariants);
                 }
                 if (!effectiveHasTypeTree)
                 {
                     return Refused(
                         query,
-                        "MonoBehaviour editing requires an embedded or external TypeTree/assembly layout; stripped-TypeTree MonoBehaviour is ReadOnly.",
+                        BuildMissingTypeTreeDiagnostic(
+                            ClassIDType.MonoBehaviour,
+                            query.FormatVersion,
+                            query.UnityVersion,
+                            query.HasTypeTreeHashes,
+                            query.HasScriptIdHash,
+                            query.CommandKind.Value == AssetEditCommandKind.ModifyManagedReferences
+                                ? "SerializeReference (ManagedReferencesRegistry) editing"
+                                : "MonoBehaviour field editing"),
                         TypeTreeInvariants);
                 }
                 invariants.AddRange(TypeTreeInvariants);
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "MonoBehaviour field editing is verified via TypeTree traversal with exact byte-for-byte preservation of untouched fields.",
+                    query.CommandKind.Value == AssetEditCommandKind.ModifyManagedReferences
+                        ? "ManagedReferencesRegistry editing is verified via TypeTree traversal with exact preservation of untouched host fields."
+                        : "MonoBehaviour field editing is verified via TypeTree traversal with exact byte-for-byte preservation of untouched fields.",
                     invariants,
                     query);
 
@@ -1702,14 +2427,20 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     return Refused(
                         query,
-                        "Generic serialized field editing requires a complete TypeTree; stripped-TypeTree files are ReadOnly to prevent dropping unknown fields or corrupting offsets.",
+                        BuildMissingTypeTreeDiagnostic(
+                            query.ClassId,
+                            query.FormatVersion,
+                            query.UnityVersion,
+                            query.HasTypeTreeHashes,
+                            query.HasScriptIdHash,
+                            "Generic serialized field editing"),
                         TypeTreeInvariants);
                 }
-                if (query.HasUnresolvedExternalTypeTrees && !query.HasExternalTypeTree && query.HasObjectTypeTree != true)
+                if (query.HasUnresolvedExternalTypeTrees && !query.HasExternalTypeTree && !query.HasLearnedOrAssemblySchema && query.HasObjectTypeTree != true)
                 {
                     return Refused(
                         query,
-                        "SerializedFile has unresolved external TypeTrees; attach the TypeTree schema before editing generic serialized fields.",
+                        $"SerializedFile (format {(uint)query.FormatVersion}) has unresolved external TypeTrees for {query.ClassId} (ClassID {(int)query.ClassId}); attach the extracted TypeTree archive or external schema before editing generic serialized fields.",
                         TypeTreeInvariants);
                 }
                 invariants.AddRange(TypeTreeInvariants);
@@ -1724,10 +2455,21 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     return Refused(query, $"ReplaceAudioClip requires ClassIDType.AudioClip, got {query.ClassId}.", invariants);
                 }
-                invariants.Add("Preserve AudioClip streaming resource offsets and verify audio payload bytes on read-back.");
+                if (query.RequestsStreamedExternalResource && !profile.IsStrippedVersion && !profile.HasAudioClipV5 && !profile.HasAudioClipStreamField)
+                {
+                    return Refused(
+                        query,
+                        $"AudioClip external streaming requires Unity 3.2 or newer (file version is '{query.UnityVersion}').",
+                        invariants);
+                }
+                invariants.Add(profile.IsStrippedVersion || profile.HasAudioClipV5
+                    ? "Preserve AudioClip 5.0+ FSB5 streaming resource offsets (.resource) and verify audio payload bytes on read-back."
+                    : "Preserve legacy Unity < 5.0 AudioClip format (WAV/OGG/MP3/FSB4, inline or 32-bit .resS offset) and verify audio payload bytes on read-back.");
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "AudioClip replacement is verified for format 22/23/26/28 containers.",
+                    profile.IsStrippedVersion || profile.HasAudioClipV5
+                        ? $"AudioClip replacement (5.0+ FSB5/WAV) is verified for format {(uint)query.FormatVersion} ({query.FormatVersion}) containers."
+                        : $"Legacy AudioClip replacement (< 5.0 WAV/OGG/MP3/FSB4) is verified for format {(uint)query.FormatVersion} ({query.FormatVersion}) containers.",
                     invariants,
                     query);
 
@@ -1747,9 +2489,13 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     invariants.AddRange(TypeTreeInvariants);
                 }
+                if (!profile.IsStrippedVersion && !profile.HasAnimationClipEulerCurves)
+                {
+                    invariants.Add("Unity < 5.3 AnimationClip does not support m_EulerCurves.");
+                }
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "AnimationClip editing is verified for standard Unity format 22/23/26/28 layouts.",
+                    $"AnimationClip editing is verified for standard Unity format {(uint)query.FormatVersion} ({query.FormatVersion}) layouts.",
                     invariants,
                     query);
 
@@ -1772,6 +2518,7 @@ public sealed class AssetEditCapabilityRegistry
 
     private static AssetEditCapabilityAssessment AssessClassCapability(
         AssetEditCapabilityQuery query,
+        UnityFormatProfile profile,
         bool effectiveHasTypeTree,
         bool isTuanjie,
         List<string> invariants)
@@ -1779,16 +2526,71 @@ public sealed class AssetEditCapabilityRegistry
         switch (query.ClassId)
         {
             case ClassIDType.TextAsset:
-            case ClassIDType.Texture2D:
             case ClassIDType.Material:
             case ClassIDType.Transform:
             case ClassIDType.RectTransform:
             case ClassIDType.GameObject:
-            case ClassIDType.Mesh:
-            case ClassIDType.AudioClip:
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    $"Dedicated verified editor available for {query.ClassId}.",
+                    $"Dedicated verified editor available for {query.ClassId} on format {(uint)query.FormatVersion}.",
+                    invariants,
+                    query);
+
+            case ClassIDType.Texture2D:
+                if (query.RequestsStreamedExternalResource && !profile.IsStrippedVersion && !profile.HasTextureStreamData)
+                {
+                    return Refused(
+                        query,
+                        $"Texture2D streamed .resS storage requires Unity 5.3 or newer (file version is '{query.UnityVersion}').",
+                        invariants);
+                }
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    $"Dedicated verified editor available for Texture2D on format {(uint)query.FormatVersion}.",
+                    invariants,
+                    query);
+
+            case ClassIDType.AudioClip:
+                if (query.RequestsStreamedExternalResource && !profile.IsStrippedVersion && !profile.HasAudioClipV5 && !profile.HasAudioClipStreamField)
+                {
+                    return Refused(
+                        query,
+                        $"AudioClip external streaming requires Unity 3.2 or newer (file version is '{query.UnityVersion}').",
+                        invariants);
+                }
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    profile.IsStrippedVersion || profile.HasAudioClipV5
+                        ? $"Dedicated verified editor available for AudioClip (5.0+ FSB5/WAV) on format {(uint)query.FormatVersion}."
+                        : $"Dedicated verified editor available for legacy AudioClip (< 5.0 WAV/OGG/MP3/FSB4) on format {(uint)query.FormatVersion}.",
+                    invariants,
+                    query);
+
+            case ClassIDType.Mesh:
+                if (!profile.IsStrippedVersion && !profile.HasMeshVertexData)
+                {
+                    return Refused(
+                        query,
+                        $"Mesh editing is ReadOnly for Unity '{query.UnityVersion}' (<= 3.4 legacy array-only meshes without m_VertexData).",
+                        invariants);
+                }
+                if (query.RequestsStreamedExternalResource && !profile.IsStrippedVersion && !profile.HasMeshStreamData)
+                {
+                    return Refused(
+                        query,
+                        $"Mesh streamed .resS storage requires Unity 2018.3 or newer (file version is '{query.UnityVersion}').",
+                        invariants);
+                }
+                if (query.Requires32BitMeshIndices && !profile.IsStrippedVersion && !profile.HasMeshIndexFormat)
+                {
+                    return Refused(
+                        query,
+                        $"Mesh 32-bit index buffers (m_IndexFormat) require Unity 2017.3 or newer (file version is '{query.UnityVersion}').",
+                        invariants);
+                }
+                return new AssetEditCapabilityAssessment(
+                    EditSupportLevel.Supported,
+                    $"Dedicated verified editor available for Mesh on format {(uint)query.FormatVersion} ({profile.MeshChannelSchema}).",
                     invariants,
                     query);
 
@@ -1799,7 +2601,7 @@ public sealed class AssetEditCapabilityRegistry
                 }
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "Dedicated verified editor available for AnimationClip.",
+                    $"Dedicated verified editor available for AnimationClip on format {(uint)query.FormatVersion}.",
                     invariants,
                     query);
 
@@ -1808,7 +2610,13 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     return Refused(
                         query,
-                        "MonoBehaviour without embedded or external TypeTree/assembly layout is ReadOnly.",
+                        BuildMissingTypeTreeDiagnostic(
+                            ClassIDType.MonoBehaviour,
+                            query.FormatVersion,
+                            query.UnityVersion,
+                            query.HasTypeTreeHashes,
+                            query.HasScriptIdHash,
+                            "MonoBehaviour editing"),
                         TypeTreeInvariants);
                 }
                 invariants.AddRange(TypeTreeInvariants);
@@ -1823,7 +2631,13 @@ public sealed class AssetEditCapabilityRegistry
                 {
                     return Refused(
                         query,
-                        $"Class '{query.ClassId}' has no dedicated binary editor and TypeTrees are stripped; marked ReadOnly.",
+                        BuildMissingTypeTreeDiagnostic(
+                            query.ClassId,
+                            query.FormatVersion,
+                            query.UnityVersion,
+                            query.HasTypeTreeHashes,
+                            query.HasScriptIdHash,
+                            $"Class '{query.ClassId}' editing"),
                         TypeTreeInvariants);
                 }
                 invariants.AddRange(TypeTreeInvariants);
@@ -2117,7 +2931,11 @@ public sealed class AssetEditCommand
     }
 
     public static AssetEditCommand CreateModifyManagedReferences(MonoBehaviour asset,
-        ManagedReferenceEditSpec spec, string containerFilePath)
+        ManagedReferenceEditSpec spec, string containerFilePath) =>
+        CreateModifyManagedReferences(asset, spec, containerFilePath, externalTypeTree: null);
+
+    public static AssetEditCommand CreateModifyManagedReferences(MonoBehaviour asset,
+        ManagedReferenceEditSpec spec, string containerFilePath, TypeTree? externalTypeTree)
     {
         ArgumentNullException.ThrowIfNull(asset);
         ArgumentNullException.ThrowIfNull(spec);
@@ -2127,7 +2945,7 @@ public sealed class AssetEditCommand
         var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, kind);
         var after = AssetEditStateSnapshot.FromTypedValue(copy,
             $"Managed graph ({copy.Records.Count} nodes, {copy.HostLinks?.Count ?? 0} host links)");
-        return new AssetEditCommand(kind, target, "SerializeReference", before, after);
+        return new AssetEditCommand(kind, target, "SerializeReference", before, after, externalTypeTree: externalTypeTree);
     }
 
     public static AssetEditCommand CreateModifyMonoBehaviourField(
@@ -2258,11 +3076,16 @@ public sealed class AssetEditCommand
 
         var target = AssetEditTarget.FromObject(asset, containerFilePath, baseDirectory, explicitFileScopeKey);
         var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, AssetEditCommandKind.ReplaceAudioClip);
+        string audioSummary = replacement.SupportsUnity5Plus
+            ? string.Create(
+                CultureInfo.InvariantCulture,
+                $"AudioClip {replacement.Channels}ch {replacement.Frequency}Hz {replacement.LengthSeconds:0.###}s ({replacement.CompressionFormat})")
+            : string.Create(
+                CultureInfo.InvariantCulture,
+                $"Legacy AudioClip {replacement.LegacySoundType ?? FMODSoundType.UNKNOWN} ({replacement.LegacyPayloadLength} byte(s))");
         var after = AssetEditStateSnapshot.FromBytes(
             replacement.PayloadBytes,
-            string.Create(
-                CultureInfo.InvariantCulture,
-                $"AudioClip {replacement.Channels}ch {replacement.Frequency}Hz {replacement.LengthSeconds:0.###}s ({replacement.CompressionFormat})"),
+            audioSummary,
             typedValue: replacement);
 
         return new AssetEditCommand(
@@ -2512,7 +3335,7 @@ public sealed class AssetEditCommand
                 break;
 
             case AssetEditCommandKind.ReplaceTexture2D:
-                ValidateTexture2DCommand(obj, issues);
+                ValidateTexture2DCommand(obj, sourceFile, issues);
                 break;
 
             case AssetEditCommandKind.ModifyMaterialProperty:
@@ -2530,8 +3353,28 @@ public sealed class AssetEditCommand
             case AssetEditCommandKind.ModifyManagedReferences:
                 try
                 {
-                    if (obj is not MonoBehaviour || objInfo.serializedType?.m_Type is not { } host
-                        || AfterState.TypedValue is not ManagedReferenceEditSpec graph)
+                    if (obj is not MonoBehaviour)
+                    {
+                        issues.Add(new AssetEditValidationIssue(
+                            "TYPE_MISMATCH",
+                            AssetEditValidationSeverity.Error,
+                            $"ModifyManagedReferences expects a MonoBehaviour instance, found '{obj.GetType().Name}'.",
+                            FieldPath));
+                        break;
+                    }
+
+                    var host = ResolveObjectTypeTree(sourceFile, objInfo, ExternalTypeTree);
+                    if (host == null || host.m_Nodes.Count == 0)
+                    {
+                        issues.Add(new AssetEditValidationIssue(
+                            "MISSING_TYPETREE",
+                            AssetEditValidationSeverity.Error,
+                            BuildMissingTypeTreeIssueMessage(sourceFile, objInfo, "SerializeReference (ManagedReferencesRegistry) editing"),
+                            FieldPath));
+                        break;
+                    }
+
+                    if (AfterState.TypedValue is not ManagedReferenceEditSpec graph)
                         throw new InvalidDataException("A managed edit requires a typed MonoBehaviour and a graph.");
                     using var clone = sourceFile.reader.Clone();
                     var reader = new ObjectReader(clone, sourceFile, objInfo);
@@ -2551,11 +3394,11 @@ public sealed class AssetEditCommand
                 break;
 
             case AssetEditCommandKind.ReplaceAudioClip:
-                ValidateAudioClipCommand(obj, issues);
+                ValidateAudioClipCommand(obj, sourceFile, issues);
                 break;
 
             case AssetEditCommandKind.ModifyAnimationClip:
-                ValidateAnimationClipCommand(obj, issues);
+                ValidateAnimationClipCommand(obj, sourceFile, issues);
                 break;
 
             case AssetEditCommandKind.ReplaceRawObjectPayload:
@@ -2611,7 +3454,7 @@ public sealed class AssetEditCommand
         }
     }
 
-    private void ValidateTexture2DCommand(Object obj, List<AssetEditValidationIssue> issues)
+    private void ValidateTexture2DCommand(Object obj, SerializedFile sourceFile, List<AssetEditValidationIssue> issues)
     {
         if (obj is not Texture2D)
         {
@@ -2627,6 +3470,7 @@ public sealed class AssetEditCommand
         TextureFormat format;
         int mipCount;
         byte[]? imageData;
+        bool? writeToStreamedResS;
 
         if (AfterState.TypedValue is Texture2DReplacementSpec spec)
         {
@@ -2635,6 +3479,7 @@ public sealed class AssetEditCommand
             format = spec.Format;
             mipCount = spec.MipCount;
             imageData = spec.ImageData;
+            writeToStreamedResS = spec.WriteToStreamedResS;
         }
         else if (AfterState.TypedValue is Texture2DEditRequest req)
         {
@@ -2643,6 +3488,7 @@ public sealed class AssetEditCommand
             format = req.Format;
             mipCount = req.MipCount;
             imageData = req.ImageData;
+            writeToStreamedResS = req.WriteToStreamedResS;
         }
         else
         {
@@ -2652,6 +3498,8 @@ public sealed class AssetEditCommand
                 "ReplaceTexture2D requires a Texture2DReplacementSpec or Texture2DEditRequest in AfterState."));
             return;
         }
+
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
 
         if (width <= 0 || width > 16384)
         {
@@ -2679,6 +3527,23 @@ public sealed class AssetEditCommand
                 $"Texture2D format '{(int)format}' is not a valid Unity TextureFormat.",
                 "m_TextureFormat"));
         }
+        else if (profile.IsBigEndian && !IsBigEndianSupportedTextureFormat(format))
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "UNSUPPORTED_BIG_ENDIAN_TEXEL_FORMAT",
+                AssetEditValidationSeverity.Error,
+                $"Big-endian Texture2D replacement is not supported for multi-byte texel format '{format}'. Only byte-ordered or block-compressed formats (RGBA32, ARGB32, BGRA32, RGB24, BGR24, Alpha8, R8, DXT/BC, ETC/EAC, ASTC) are supported.",
+                "m_TextureFormat"));
+        }
+
+        if (writeToStreamedResS == true && !profile.IsStrippedVersion && !profile.HasTextureStreamData)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "UNSUPPORTED_TEXTURE_STREAM_DATA",
+                AssetEditValidationSeverity.Error,
+                $"Texture2D streamed .resS storage requires Unity 5.3 or newer (file version is '{sourceFile.unityVersion}').",
+                "m_StreamData"));
+        }
 
         if (width > 0 && height > 0)
         {
@@ -2690,6 +3555,14 @@ public sealed class AssetEditCommand
                     AssetEditValidationSeverity.Error,
                     $"Texture2D mip count ({mipCount}) must be between 1 and {maxMips} for {width}x{height}.",
                     "m_MipCount"));
+            }
+            else if (!profile.IsStrippedVersion && !profile.HasTextureMipCount && mipCount > 1 && mipCount != maxMips)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_PARTIAL_MIP_CHAIN",
+                    AssetEditValidationSeverity.Error,
+                    $"Unity < 5.2 Texture2D stores boolean m_MipMap only (single mip=1 or complete chain={maxMips} for {width}x{height}; requested {mipCount} mip(s)).",
+                    "m_MipMap"));
             }
         }
 
@@ -2712,6 +3585,54 @@ public sealed class AssetEditCommand
                 "image data"));
         }
     }
+
+    private static bool IsBigEndianSupportedTextureFormat(TextureFormat format) => format is
+        TextureFormat.RGBA32
+        or TextureFormat.ARGB32
+        or TextureFormat.BGRA32
+        or TextureFormat.RGB24
+        or TextureFormat.BGR24
+        or TextureFormat.Alpha8
+        or TextureFormat.R8
+        or TextureFormat.DXT1
+        or TextureFormat.DXT3
+        or TextureFormat.DXT5
+        or TextureFormat.DXT1Crunched
+        or TextureFormat.DXT5Crunched
+        or TextureFormat.BC4
+        or TextureFormat.BC5
+        or TextureFormat.BC6H
+        or TextureFormat.BC7
+        or TextureFormat.ETC_RGB4
+        or TextureFormat.ETC2_RGB
+        or TextureFormat.ETC2_RGBA1
+        or TextureFormat.ETC2_RGBA8
+        or TextureFormat.ETC_RGB4_3DS
+        or TextureFormat.ETC_RGBA8_3DS
+        or TextureFormat.ETC_RGB4Crunched
+        or TextureFormat.ETC2_RGBA8Crunched
+        or TextureFormat.EAC_R
+        or TextureFormat.EAC_R_SIGNED
+        or TextureFormat.EAC_RG
+        or TextureFormat.EAC_RG_SIGNED
+        or TextureFormat.ASTC_RGB_4x4
+        or TextureFormat.ASTC_RGB_5x5
+        or TextureFormat.ASTC_RGB_6x6
+        or TextureFormat.ASTC_RGB_8x8
+        or TextureFormat.ASTC_RGB_10x10
+        or TextureFormat.ASTC_RGB_12x12
+        or TextureFormat.ASTC_RGBA_4x4
+        or TextureFormat.ASTC_RGBA_5x5
+        or TextureFormat.ASTC_RGBA_6x6
+        or TextureFormat.ASTC_RGBA_8x8
+        or TextureFormat.ASTC_RGBA_10x10
+        or TextureFormat.ASTC_RGBA_12x12
+        or TextureFormat.ASTC_HDR_4x4
+        or TextureFormat.ASTC_HDR_5x5
+        or TextureFormat.ASTC_HDR_6x6
+        or TextureFormat.ASTC_HDR_8x8
+        or TextureFormat.ASTC_HDR_10x10
+        or TextureFormat.ASTC_HDR_12x12;
 
     private void ValidateMaterialCommand(Object obj, SerializedFile sourceFile, List<AssetEditValidationIssue> issues)
     {
@@ -2801,9 +3722,11 @@ public sealed class AssetEditCommand
             }
         }
 
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
+
         if (spec.Ints is { Count: > 0 })
         {
-            if (sourceFile.version.Length > 0 && sourceFile.version[0] < 2021)
+            if (!profile.IsStrippedVersion && !profile.HasMaterialInts)
             {
                 issues.Add(new AssetEditValidationIssue(
                     "UNSUPPORTED_MATERIAL_INTS",
@@ -2822,6 +3745,46 @@ public sealed class AssetEditCommand
                         "Material integer property name cannot be empty.",
                         "m_SavedProperties.m_Ints"));
                 }
+            }
+        }
+
+        if (!profile.IsStrippedVersion)
+        {
+            if (spec.DoubleSidedGI.HasValue && !profile.HasMaterialDoubleSidedGI)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_MATERIAL_DOUBLE_SIDED_GI",
+                    AssetEditValidationSeverity.Error,
+                    $"Material m_DoubleSidedGI requires Unity 2017.1 or newer (file version is '{sourceFile.unityVersion}').",
+                    "m_DoubleSidedGI"));
+            }
+
+            if (spec.EnableInstancingVariants.HasValue && !profile.HasMaterialInstancingAndDisabledPasses)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_MATERIAL_INSTANCING_VARIANTS",
+                    AssetEditValidationSeverity.Error,
+                    $"Material m_EnableInstancingVariants requires Unity 5.6 or newer (file version is '{sourceFile.unityVersion}').",
+                    "m_EnableInstancingVariants"));
+            }
+
+            if (spec.CustomRenderQueue.HasValue && !profile.HasMaterialCustomRenderQueue)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_MATERIAL_CUSTOM_RENDER_QUEUE",
+                    AssetEditValidationSeverity.Error,
+                    $"Material m_CustomRenderQueue requires Unity 4.3 or newer (file version is '{sourceFile.unityVersion}').",
+                    "m_CustomRenderQueue"));
+            }
+
+            if ((spec.AddValidKeywords is { Count: > 0 } || spec.RemoveValidKeywords is { Count: > 0 })
+                && profile.MaterialKeywordStyle == MaterialKeywordStyle.None)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_MATERIAL_KEYWORDS",
+                    AssetEditValidationSeverity.Error,
+                    $"Material shader keywords require Unity 4.1 or newer (file version is '{sourceFile.unityVersion}').",
+                    "m_ShaderKeywords"));
             }
         }
 
@@ -3003,13 +3966,13 @@ public sealed class AssetEditCommand
             return;
         }
 
-        var typeTree = ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+        var typeTree = ResolveObjectTypeTree(sourceFile, objInfo, ExternalTypeTree);
         if (typeTree == null || typeTree.m_Nodes.Count == 0)
         {
             issues.Add(new AssetEditValidationIssue(
                 "MISSING_TYPETREE",
                 AssetEditValidationSeverity.Error,
-                "MonoBehaviour has no embedded or external TypeTree; refusing write to preserve layout invariants.",
+                BuildMissingTypeTreeIssueMessage(sourceFile, objInfo, "MonoBehaviour field editing"),
                 FieldPath));
             return;
         }
@@ -3034,13 +3997,13 @@ public sealed class AssetEditCommand
             return;
         }
 
-        var typeTree = ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+        var typeTree = ResolveObjectTypeTree(sourceFile, objInfo, ExternalTypeTree);
         if (typeTree == null || typeTree.m_Nodes.Count == 0)
         {
             issues.Add(new AssetEditValidationIssue(
                 "MISSING_TYPETREE",
                 AssetEditValidationSeverity.Error,
-                $"Object PathID {objInfo.m_PathID} ({(ClassIDType)objInfo.classID}) has no TypeTree; generic serialized field editing is refused.",
+                BuildMissingTypeTreeIssueMessage(sourceFile, objInfo, "Generic serialized field editing"),
                 FieldPath));
             return;
         }
@@ -3048,7 +4011,7 @@ public sealed class AssetEditCommand
         TypeTreeFieldPatcher.ValidatePatches(sourceFile, objInfo, typeTree, patches, issues);
     }
 
-    private void ValidateAudioClipCommand(Object obj, List<AssetEditValidationIssue> issues)
+    private void ValidateAudioClipCommand(Object obj, SerializedFile sourceFile, List<AssetEditValidationIssue> issues)
     {
         if (obj is not AudioClip)
         {
@@ -3068,9 +4031,41 @@ public sealed class AssetEditCommand
             return;
         }
 
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
+        if (!profile.IsStrippedVersion)
+        {
+            if (!profile.HasAudioClipV5)
+            {
+                if (!spec.SupportsLegacyPre5)
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "UNSUPPORTED_LEGACY_AUDIO_PAYLOAD",
+                        AssetEditValidationSeverity.Error,
+                        $"Unity < 5.0 AudioClip ('{sourceFile.unityVersion}') does not support FSB5-only audio payloads; provide a legacy audio payload via FromLegacyAudioBytes/FromLegacyAudioFile or WAV via FromWavBytes/FromWavFile.",
+                        "m_AudioData"));
+                }
+
+                if (spec.WriteToStreamedResource == true && !profile.HasAudioClipStreamField)
+                {
+                    issues.Add(new AssetEditValidationIssue(
+                        "UNSUPPORTED_LEGACY_AUDIO_STREAM",
+                        AssetEditValidationSeverity.Error,
+                        $"AudioClip external streaming requires Unity 3.2 or newer (file version is '{sourceFile.unityVersion}').",
+                        "m_Stream"));
+                }
+            }
+            else if (!spec.SupportsUnity5Plus)
+            {
+                issues.Add(new AssetEditValidationIssue(
+                    "UNSUPPORTED_UNITY5_AUDIO_PAYLOAD",
+                    AssetEditValidationSeverity.Error,
+                    $"Unity 5.0+ AudioClip ('{sourceFile.unityVersion}') requires an FSB5 or WAV audio payload (FromWavBytes/FromWavFile/FromFsb5Bytes/FromFsb5File); legacy pre-5.0 raw payloads are not supported.",
+                    "m_AudioData"));
+            }
+        }
     }
 
-    private void ValidateAnimationClipCommand(Object obj, List<AssetEditValidationIssue> issues)
+    private void ValidateAnimationClipCommand(Object obj, SerializedFile sourceFile, List<AssetEditValidationIssue> issues)
     {
         if (obj is not AnimationClip)
         {
@@ -3098,6 +4093,16 @@ public sealed class AssetEditCommand
                 $"AnimationClip sample rate ({spec.SampleRate.Value}) must be finite and positive.",
                 "m_SampleRate"));
         }
+
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
+        if (!profile.IsStrippedVersion && !profile.HasAnimationClipEulerCurves && spec.EulerCurves.Count > 0)
+        {
+            issues.Add(new AssetEditValidationIssue(
+                "UNSUPPORTED_ANIMATION_EULER_CURVES",
+                AssetEditValidationSeverity.Error,
+                $"AnimationClip m_EulerCurves requires Unity 5.3 or newer (file version is '{sourceFile.unityVersion}').",
+                "m_EulerCurves"));
+        }
     }
 
     private void ValidateRawObjectPayloadCommand(
@@ -3116,17 +4121,20 @@ public sealed class AssetEditCommand
         }
 
 
-        var typeTree = ExternalTypeTree ?? objInfo.serializedType?.m_Type;
+        var typeTree = ResolveObjectTypeTree(sourceFile, objInfo, ExternalTypeTree);
         if (typeTree is { m_Nodes.Count: > 0 })
         {
             try
             {
-                using var ms = new ReadOnlyMemoryStream(rawPayload);
+                var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
+                int leadPad = (int)(objInfo.byteStart & 3L);
+                byte[] buffer = leadPad == 0 ? rawPayload : CreateLeadPaddedBuffer(rawPayload, leadPad);
+                using var ms = new ReadOnlyMemoryStream(buffer);
                 using var fr = FileReader.OpenPlain("validate_raw.assets", ms);
-                fr.Endian = ManagedReferenceEditor.IsBigEndian(sourceFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+                fr.Endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
                 var syntheticInfo = new ObjectInfo
                 {
-                    byteStart = 0,
+                    byteStart = leadPad,
                     byteSize = checked((uint)rawPayload.Length),
                     classID = objInfo.classID,
                     typeID = objInfo.typeID,
@@ -3136,12 +4144,12 @@ public sealed class AssetEditCommand
                 var reader = new ObjectReader(fr, sourceFile, syntheticInfo);
                 reader.Reset();
                 _ = TypeTreeHelper.ReadType(typeTree, reader);
-                if (reader.Position != rawPayload.Length)
+                if (reader.Position - leadPad != rawPayload.Length)
                 {
                     issues.Add(new AssetEditValidationIssue(
                         "RAW_PAYLOAD_TYPETREE_SIZE_MISMATCH",
                         AssetEditValidationSeverity.Error,
-                        $"Raw replacement payload TypeTree consumed {reader.Position} of {rawPayload.Length} bytes."));
+                        $"Raw replacement payload TypeTree consumed {reader.Position - leadPad} of {rawPayload.Length} bytes."));
                 }
             }
             catch (Exception ex)
@@ -3152,6 +4160,48 @@ public sealed class AssetEditCommand
                     $"Raw replacement payload failed TypeTree parse validation: {ex.Message}"));
             }
         }
+    }
+
+    private static TypeTree? ResolveObjectTypeTree(SerializedFile sourceFile, ObjectInfo objInfo, TypeTree? externalTypeTree)
+    {
+        if (externalTypeTree is { m_Nodes.Count: > 0 })
+        {
+            return externalTypeTree;
+        }
+        if (objInfo.serializedType?.m_Type is { m_Nodes.Count: > 0 } embedded)
+        {
+            return embedded;
+        }
+        if (objInfo.serializedType != null
+            && sourceFile.assetsManager?.TypeTreeStore?.GetExactTypeTree(
+                objInfo.serializedType,
+                sourceFile.EffectiveVersion,
+                sourceFile.buildType) is { m_Nodes.Count: > 0 } learned)
+        {
+            return learned;
+        }
+        return null;
+    }
+
+    private static string BuildMissingTypeTreeIssueMessage(SerializedFile sourceFile, ObjectInfo objInfo, string operationLabel)
+    {
+        bool hasOldTypeHash = AssetEditCapabilityQuery.HasNonZeroHash(objInfo.serializedType?.m_OldTypeHash)
+            || AssetEditCapabilityQuery.HasNonZeroHash(objInfo.serializedType?.m_TypeTreeHash);
+        bool hasScriptIdHash = AssetEditCapabilityQuery.HasNonZeroHash(objInfo.serializedType?.m_ScriptID);
+        return AssetEditCapabilityRegistry.BuildMissingTypeTreeDiagnostic(
+            (ClassIDType)objInfo.classID,
+            sourceFile.header.m_Version,
+            sourceFile.unityVersion,
+            hasOldTypeHash,
+            hasScriptIdHash,
+            $"{operationLabel} (PathID {objInfo.m_PathID})");
+    }
+
+    private static byte[] CreateLeadPaddedBuffer(byte[] payload, int leadPad)
+    {
+        var padded = new byte[checked(leadPad + payload.Length)];
+        Buffer.BlockCopy(payload, 0, padded, leadPad, payload.Length);
+        return padded;
     }
 
     private static bool TryComputeExactUncompressedTextureBytes(
@@ -3937,12 +4987,7 @@ internal static class TypeTreeFieldPatcher
             expectedClassId,
             ctx =>
             {
-                var typeTree = externalTypeTree ?? ctx.TargetInfo.serializedType?.m_Type;
-                if (typeTree == null || typeTree.m_Nodes.Count == 0)
-                {
-                    throw new NotSupportedException(
-                        $"Generic serialized field editing for {(ClassIDType)ctx.TargetInfo.classID} PathID {pathId} requires a complete TypeTree.");
-                }
+                var typeTree = ResolveTypeTreeOrThrow(ctx.SerializedFile, ctx.TargetInfo, externalTypeTree, pathId);
 
                 var preValidationIssues = new List<AssetEditValidationIssue>();
                 ValidatePatches(ctx.SerializedFile, ctx.TargetInfo, typeTree, patches, preValidationIssues);
@@ -3957,11 +5002,11 @@ internal static class TypeTreeFieldPatcher
             },
             verifyEditedObject: (verifiedCtx, _) =>
             {
-                var typeTree = externalTypeTree ?? verifiedCtx.TargetInfo.serializedType?.m_Type
-                    ?? throw new NotSupportedException("Missing TypeTree during generic serialized field verification.");
+                var typeTree = ResolveTypeTreeOrThrow(verifiedCtx.SerializedFile, verifiedCtx.TargetInfo, externalTypeTree, pathId);
+                var profile = UnityFormatProfile.FromSerializedFile(verifiedCtx.SerializedFile);
                 using var ms = new ReadOnlyMemoryStream(verifiedCtx.FileBytes);
                 using var fr = FileReader.OpenPlain("verify_generic.assets", ms);
-                fr.Endian = ManagedReferenceEditor.IsBigEndian(verifiedCtx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+                fr.Endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
                 VerifyEditedObjectCore(verifiedCtx.SerializedFile, verifiedCtx.TargetInfo, fr, typeTree, patchMap);
             },
             allowBigEndian: allowBigEndian);
@@ -3987,12 +5032,7 @@ internal static class TypeTreeFieldPatcher
             expectedClassId,
             ctx =>
             {
-                var typeTree = externalTypeTree ?? ctx.TargetInfo.serializedType?.m_Type;
-                if (typeTree == null || typeTree.m_Nodes.Count == 0)
-                {
-                    throw new NotSupportedException(
-                        $"Generic serialized field editing for {(ClassIDType)ctx.TargetInfo.classID} PathID {pathId} requires a complete TypeTree.");
-                }
+                var typeTree = ResolveTypeTreeOrThrow(ctx.SerializedFile, ctx.TargetInfo, externalTypeTree, pathId);
 
                 var preValidationIssues = new List<AssetEditValidationIssue>();
                 ValidatePatches(ctx.SerializedFile, ctx.TargetInfo, typeTree, patches, preValidationIssues);
@@ -4004,28 +5044,75 @@ internal static class TypeTreeFieldPatcher
                 }
 
                 byte[] objectBytes = ctx.ReadTargetObjectBytes();
+                int leadPad = (int)(ctx.TargetInfo.byteStart & 3L);
+                byte[] alignedBuffer;
+                if (leadPad == 0)
+                {
+                    alignedBuffer = objectBytes;
+                }
+                else
+                {
+                    alignedBuffer = new byte[checked(leadPad + objectBytes.Length)];
+                    Buffer.BlockCopy(objectBytes, 0, alignedBuffer, leadPad, objectBytes.Length);
+                }
+
                 var localInfo = new ObjectInfo
                 {
-                    byteStart = 0,
+                    byteStart = leadPad,
                     byteSize = checked((uint)objectBytes.Length),
                     classID = ctx.TargetInfo.classID,
                     typeID = ctx.TargetInfo.typeID,
                     m_PathID = ctx.TargetInfo.m_PathID,
                     serializedType = ctx.TargetInfo.serializedType
                 };
-                return RewriteObjectBytesByTypeTree(ctx.SerializedFile, localInfo, objectBytes, typeTree, patchMap);
+                return RewriteObjectBytesByTypeTree(ctx.SerializedFile, localInfo, alignedBuffer, typeTree, patchMap);
             },
             verifyEditedObject: verifiedCtx =>
             {
-                var typeTree = externalTypeTree ?? verifiedCtx.TargetInfo.serializedType?.m_Type
-                    ?? throw new NotSupportedException("Missing TypeTree during generic serialized field verification.");
+                var typeTree = ResolveTypeTreeOrThrow(verifiedCtx.SerializedFile, verifiedCtx.TargetInfo, externalTypeTree, pathId);
+                var profile = UnityFormatProfile.FromSerializedFile(verifiedCtx.SerializedFile);
                 using var fr = verifiedCtx.SerializedFile.reader.Clone();
-                fr.Endian = ManagedReferenceEditor.IsBigEndian(verifiedCtx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+                fr.Endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
                 VerifyEditedObjectCore(verifiedCtx.SerializedFile, verifiedCtx.TargetInfo, fr, typeTree, patchMap);
             },
             overwriteOutput: overwriteOutput,
             cancellationToken: cancellationToken,
             allowBigEndian: allowBigEndian);
+    }
+
+    private static TypeTree ResolveTypeTreeOrThrow(
+        SerializedFile serializedFile,
+        ObjectInfo targetInfo,
+        TypeTree? externalTypeTree,
+        long pathId)
+    {
+        if (externalTypeTree is { m_Nodes.Count: > 0 })
+        {
+            return externalTypeTree;
+        }
+        if (targetInfo.serializedType?.m_Type is { m_Nodes.Count: > 0 } embedded)
+        {
+            return embedded;
+        }
+        if (targetInfo.serializedType != null
+            && serializedFile.assetsManager?.TypeTreeStore?.GetExactTypeTree(
+                targetInfo.serializedType,
+                serializedFile.EffectiveVersion,
+                serializedFile.buildType) is { m_Nodes.Count: > 0 } learned)
+        {
+            return learned;
+        }
+
+        bool hasOldTypeHash = AssetEditCapabilityQuery.HasNonZeroHash(targetInfo.serializedType?.m_OldTypeHash)
+            || AssetEditCapabilityQuery.HasNonZeroHash(targetInfo.serializedType?.m_TypeTreeHash);
+        bool hasScriptIdHash = AssetEditCapabilityQuery.HasNonZeroHash(targetInfo.serializedType?.m_ScriptID);
+        throw new NotSupportedException(AssetEditCapabilityRegistry.BuildMissingTypeTreeDiagnostic(
+            (ClassIDType)targetInfo.classID,
+            serializedFile.header.m_Version,
+            serializedFile.unityVersion,
+            hasOldTypeHash,
+            hasScriptIdHash,
+            $"Generic serialized field editing (PathID {pathId})"));
     }
 
     private static Dictionary<string, GenericSerializedFieldPatch> BuildPatchMap(IReadOnlyList<GenericSerializedFieldPatch> patches)
@@ -4437,7 +5524,7 @@ internal static class TypeTreeFieldPatcher
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
-        bool bigEndian = ManagedReferenceEditor.IsBigEndian(serializedFile);
+        bool bigEndian = UnityFormatProfile.FromSerializedFile(serializedFile).IsBigEndian;
 
         using var inMs = new ReadOnlyMemoryStream(sourceBytes);
         using var inFr = FileReader.OpenPlain("generic.assets", inMs);
