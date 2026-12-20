@@ -166,8 +166,8 @@ public sealed record Texture2DEditResult(
     UnityFsRepackResult? BundleRepackResult = null);
 
 /// <summary>
-/// Creates verified edited copies of Unity SerializedFiles (formats 22/23/26/28) and UnityFS bundles
-/// with replaced Texture2D payloads, mipmaps, and optional .resS streaming sidecars.
+/// Creates verified edited copies of legacy and modern Unity SerializedFiles and UnityFS/UnityWeb/UnityRaw
+/// bundles with replaced Texture2D payloads, mipmaps, and optional .resS streaming sidecars.
 /// </summary>
 public static class Texture2DEditor
 {
@@ -273,8 +273,34 @@ public static class Texture2DEditor
         string serializedEntryName,
         long pathId,
         Texture2DReplacementSpec replacement,
+        string outputBundlePath) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, replacement, outputBundlePath, compression: null);
+
+    public static Texture2DEditResult WriteBundleEditedCopy(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        Texture2DReplacementSpec replacement,
         string outputBundlePath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.None)
+        UnityFsCompressionMode compression) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, replacement, outputBundlePath, compression);
+
+    public static Texture2DEditResult WriteBundleEditedCopy(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        Texture2DReplacementSpec replacement,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, replacement, outputBundlePath, compression);
+
+    private static Texture2DEditResult WriteBundleEditedCopyCore(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        Texture2DReplacementSpec replacement,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression)
     {
         ArgumentNullException.ThrowIfNull(replacement);
         if (string.IsNullOrWhiteSpace(serializedEntryName))
@@ -288,7 +314,7 @@ public static class Texture2DEditor
         var staging = Directory.CreateTempSubdirectory("AssetStudioTex-");
         try
         {
-            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+            var repack = UnityFsEditEntries.RepackStreaming(
                 sourceBundlePath,
                 outputBundlePath,
                 bundle =>
@@ -299,11 +325,7 @@ public static class Texture2DEditor
                     var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
                     string stagedOriginalCab = Path.Combine(runDir, "original.assets");
                     string stagedEditedCab = Path.Combine(runDir, "edited.assets");
-                    using (var entryStream = new SubStream(bundle.BlocksStream!, target.offset, target.size, leaveOpen: true))
-                    using (var cabFs = new FileStream(stagedOriginalCab, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
-                    {
-                        StreamCopyHelper.CopyPooled(entryStream, cabFs);
-                    }
+                    UnityFsEditEntries.ExtractEntryToFile(bundle, target, stagedOriginalCab);
 
                     int sidecarCounter = 0;
                     string? existingResEntryPath = null;
@@ -325,9 +347,7 @@ public static class Texture2DEditor
 
                             existingResEntryPath = existingRes.path;
                             string stagedSrcRes = Path.Combine(runDir, $"source_{sidecarCounter++}.resS");
-                            using var resStream = new SubStream(bundle.BlocksStream!, existingRes.offset, existingRes.size, leaveOpen: true);
-                            using var resFs = new FileStream(stagedSrcRes, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
-                            StreamCopyHelper.CopyPooled(resStream, resFs);
+                            UnityFsEditEntries.ExtractEntryToFile(bundle, existingRes, stagedSrcRes);
                             return stagedSrcRes;
                         },
                         allocateOutputResSFile: _ => Path.Combine(runDir, $"updated_{sidecarCounter++}.resS"),
@@ -414,13 +434,27 @@ public static class Texture2DEditor
             ClassIDType.Texture2D,
             ctx =>
             {
-                bool isBigEndian = ValidateEndiannessAndFormat(ctx.SerializedFile, replacement);
+                var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
+                bool isBigEndian = ValidateEndiannessAndFormat(profile, replacement);
+                ValidateTextureMipCount(profile, replacement);
+
                 byte[] objBytes = ctx.ReadTargetObjectBytes();
                 var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
+                var typeTree = ctx.TargetInfo.serializedType?.m_Type;
+                bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
 
                 Texture2D currentTex = InspectTexture2D(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
-                bool existingStreamed = !string.IsNullOrEmpty(currentTex.m_StreamData?.path) && currentTex.m_StreamData.size > 0;
-                bool useStreamed = replacement.WriteToStreamedResS ?? existingStreamed;
+                bool supportsStreamData = SupportsStreamData(profile, hasTypeTree ? typeTree : null);
+                if (!supportsStreamData && replacement.WriteToStreamedResS == true)
+                {
+                    throw new NotSupportedException(
+                        $"Streamed .resS Texture2D payloads require Unity 5.3 or newer with m_StreamData support (file is Unity {ctx.SerializedFile.unityVersion}).");
+                }
+
+                bool existingStreamed = supportsStreamData
+                    && !string.IsNullOrEmpty(currentTex.m_StreamData?.path)
+                    && currentTex.m_StreamData.size > 0;
+                bool useStreamed = supportsStreamData && (replacement.WriteToStreamedResS ?? existingStreamed);
                 localStreamed = useStreamed;
 
                 ulong streamOffset = 0;
@@ -429,6 +463,7 @@ public static class Texture2DEditor
 
                 if (useStreamed)
                 {
+                    long maxStreamOffset = ResolveMaxStreamingOffset(profile, hasTypeTree ? typeTree : null);
                     string existingStreamPath = currentTex.m_StreamData?.path ?? string.Empty;
                     string targetResFileName = ResolveTargetResSFileName(replacement, existingStreamPath, defaultResSFileName);
                     localResSName = targetResFileName;
@@ -447,7 +482,9 @@ public static class Texture2DEditor
                             alignment: 16,
                             descriptorPath: streamPath,
                             bundleEntryName: bundleEntryName,
-                            overwriteOutput: true));
+                            overwriteOutput: true,
+                            maxOffset: maxStreamOffset),
+                        maxOffset: maxStreamOffset);
 
                     localResSPath = patchResult.OutputResourcePath;
                     streamOffset = checked((ulong)patchResult.Descriptor.Offset);
@@ -455,12 +492,13 @@ public static class Texture2DEditor
                 }
 
                 byte[] inlineImageBytes = useStreamed ? Array.Empty<byte>() : replacement.ImageData;
-                var typeTree = ctx.TargetInfo.serializedType?.m_Type;
-                bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+                bool preservePlatformBlob = currentTex.m_Width == replacement.Width
+                    && currentTex.m_Height == replacement.Height
+                    && currentTex.m_TextureFormat == replacement.Format;
 
                 return hasTypeTree
-                    ? RewriteTexture2DByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian)
-                    : RewriteTexture2DBinary(ctx.SerializedFile, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian);
+                    ? RewriteTexture2DByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, preservePlatformBlob, isBigEndian)
+                    : RewriteTexture2DBinary(profile, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, preservePlatformBlob);
             },
             overwriteOutput: true,
             cancellationToken: cancellationToken,
@@ -492,16 +530,27 @@ public static class Texture2DEditor
             ClassIDType.Texture2D,
             ctx =>
             {
-                bool isBigEndian = ValidateEndiannessAndFormat(ctx.SerializedFile, replacement);
+                var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
+                bool isBigEndian = ValidateEndiannessAndFormat(profile, replacement);
+                ValidateTextureMipCount(profile, replacement);
+
                 byte[] objBytes = ctx.FileBytes.AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize)).ToArray();
                 var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
                 var typeTree = ctx.TargetInfo.serializedType?.m_Type;
                 bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
 
                 Texture2D currentTex = InspectTexture2D(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
+                bool supportsStreamData = SupportsStreamData(profile, hasTypeTree ? typeTree : null);
+                if (!supportsStreamData && replacement.WriteToStreamedResS == true)
+                {
+                    throw new NotSupportedException(
+                        $"Streamed .resS Texture2D payloads require Unity 5.3 or newer with m_StreamData support (file is Unity {ctx.SerializedFile.unityVersion}).");
+                }
 
-                bool existingStreamed = !string.IsNullOrEmpty(currentTex.m_StreamData?.path) && currentTex.m_StreamData.size > 0;
-                bool useStreamed = replacement.WriteToStreamedResS ?? existingStreamed;
+                bool existingStreamed = supportsStreamData
+                    && !string.IsNullOrEmpty(currentTex.m_StreamData?.path)
+                    && currentTex.m_StreamData.size > 0;
+                bool useStreamed = supportsStreamData && (replacement.WriteToStreamedResS ?? existingStreamed);
                 localStreamed = useStreamed;
 
                 ulong streamOffset = 0;
@@ -510,6 +559,7 @@ public static class Texture2DEditor
 
                 if (useStreamed)
                 {
+                    long maxStreamOffset = ResolveMaxStreamingOffset(profile, hasTypeTree ? typeTree : null);
                     string existingStreamPath = currentTex.m_StreamData?.path ?? string.Empty;
                     string targetResFileName = ResolveTargetResSFileName(replacement, existingStreamPath, defaultResSFileName);
                     localResSName = targetResFileName;
@@ -518,6 +568,11 @@ public static class Texture2DEditor
                     long appendOffset = existingResBytes != null
                         ? SerializedFileObjectPatcher.Align64(existingResBytes.LongLength, 16)
                         : 0;
+                    if (appendOffset > maxStreamOffset)
+                    {
+                        throw new OverflowException(
+                            $"Planned .resS streaming offset ({appendOffset}) exceeds maximum representable StreamingInfo.offset ({maxStreamOffset}) for Unity {ctx.SerializedFile.unityVersion}.");
+                    }
 
                     long newResLength = checked(appendOffset + replacement.ImageData.LongLength);
                     if (newResLength > Array.MaxLength)
@@ -539,10 +594,13 @@ public static class Texture2DEditor
                 }
 
                 byte[] inlineImageBytes = useStreamed ? Array.Empty<byte>() : replacement.ImageData;
+                bool preservePlatformBlob = currentTex.m_Width == replacement.Width
+                    && currentTex.m_Height == replacement.Height
+                    && currentTex.m_TextureFormat == replacement.Format;
 
                 return hasTypeTree
-                    ? RewriteTexture2DByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian)
-                    : RewriteTexture2DBinary(ctx.SerializedFile, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian);
+                    ? RewriteTexture2DByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, preservePlatformBlob, isBigEndian)
+                    : RewriteTexture2DBinary(profile, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, preservePlatformBlob);
             },
             allowBigEndian: AllowBigEndianForHeader(originalSerializedBytes));
 
@@ -552,12 +610,12 @@ public static class Texture2DEditor
         return edited;
     }
 
-    private static bool ValidateEndiannessAndFormat(SerializedFile file, Texture2DReplacementSpec replacement)
+    private static bool ValidateEndiannessAndFormat(UnityFormatProfile profile, Texture2DReplacementSpec replacement)
     {
-        bool isBigEndian = file.header.m_Endianess != 0;
-        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(file.header.m_Version))
+        bool isBigEndian = profile.IsBigEndian;
+        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(profile.Format))
         {
-            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)file.header.m_Version} for Texture2D editing.");
+            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)profile.Format} for Texture2D editing.");
         }
         if (isBigEndian && !IsBigEndianSupportedPixelFormat(replacement.Format))
         {
@@ -566,6 +624,80 @@ public static class Texture2DEditor
                 "Only byte-ordered or block-compressed formats (RGBA32, ARGB32, BGRA32, RGB24, Alpha8, R8, DXT/BC, ETC/EAC, ASTC) are supported.");
         }
         return isBigEndian;
+    }
+
+    private static void ValidateTextureMipCount(UnityFormatProfile profile, Texture2DReplacementSpec replacement)
+    {
+        if (profile.HasTextureMipCount || replacement.MipCount <= 1)
+        {
+            return;
+        }
+
+        int maxMips = Texture2DReplacementSpec.ComputeMaxMipCount(replacement.Width, replacement.Height);
+        if (replacement.MipCount != maxMips)
+        {
+            throw new NotSupportedException(
+                $"Unity < 5.2 Texture2D only stores a boolean m_MipMap flag (single-mip count 1 or full mipmap chain of {maxMips} levels for {replacement.Width}x{replacement.Height}); partial mip count {replacement.MipCount} is not supported.");
+        }
+    }
+
+    private static bool SupportsStreamData(UnityFormatProfile profile, TypeTree? typeTree)
+    {
+        if (!profile.HasTextureStreamData)
+        {
+            return false;
+        }
+
+        if (typeTree is { m_Nodes.Count: > 0 })
+        {
+            return HasTopLevelNode(typeTree, "m_StreamData");
+        }
+
+        return true;
+    }
+
+    private static bool HasTopLevelNode(TypeTree typeTree, string nodeName)
+    {
+        var nodes = typeTree.m_Nodes;
+        for (int i = 1; i < nodes.Count; i++)
+        {
+            if (nodes[i].m_Level == 1 && nodes[i].m_Name == nodeName)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long ResolveMaxStreamingOffset(UnityFormatProfile profile, TypeTree? typeTree)
+    {
+        long maxOffset = profile.MaxStreamingInfoOffset;
+        if (typeTree is { m_Nodes.Count: > 0 })
+        {
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                if (nodes[i].m_Level == 1 && nodes[i].m_Name == "m_StreamData")
+                {
+                    int end = nextSibling[i];
+                    for (int c = i + 1; c < end; c++)
+                    {
+                        if (nodes[c].m_Name == "offset")
+                        {
+                            bool is64Bit = nodes[c].m_Type is "UInt64" or "unsigned long long" or "FileSize" or "SInt64" or "long long";
+                            if (!is64Bit)
+                            {
+                                maxOffset = Math.Min(maxOffset, uint.MaxValue);
+                            }
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return maxOffset;
     }
 
     private static bool IsBigEndianSupportedPixelFormat(TextureFormat format) => format is
@@ -667,6 +799,7 @@ public static class Texture2DEditor
         ulong streamOffset,
         uint streamSize,
         string streamPath,
+        bool preservePlatformBlob,
         bool isBigEndian)
     {
         var nodes = typeTree.m_Nodes;
@@ -722,6 +855,26 @@ public static class Texture2DEditor
                     outMs.WriteByte(replacement.MipCount > 1 ? (byte)1 : (byte)0);
                     AlignOutputIfNeeded(outMs, node);
                     break;
+                case "m_PlatformBlob":
+                    {
+                        bool blobAlign = (node.m_MetaFlag & 0x4000) != 0
+                            || (i + 1 < nodes.Count && nodes[i + 1].m_Type == "Array" && (nodes[i + 1].m_MetaFlag & 0x4000) != 0);
+                        TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                        if (preservePlatformBlob)
+                        {
+                            long blobFieldEnd = reader.Position;
+                            outMs.Write(originalObjectBytes, checked((int)fieldStart), checked((int)(blobFieldEnd - fieldStart)));
+                        }
+                        else
+                        {
+                            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
+                            if (blobAlign)
+                            {
+                                EndianWriteHelper.WriteAlign4(outMs);
+                            }
+                        }
+                        break;
+                    }
                 case "image data":
                 case "image_data":
                     {
@@ -816,23 +969,34 @@ public static class Texture2DEditor
     }
 
     private static byte[] RewriteTexture2DBinary(
-        SerializedFile file,
+        UnityFormatProfile profile,
         byte[] objBytes,
         Texture2DReplacementSpec replacement,
         byte[] inlineImageBytes,
         ulong streamOffset,
         uint streamSize,
         string streamPath,
-        bool isBigEndian)
+        bool preservePlatformBlob)
     {
-        var version = file.version;
+        bool isBigEndian = profile.IsBigEndian;
         using var inMs = new ReadOnlyMemoryStream(objBytes);
         using var br = new EndianBinaryReader(inMs, isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian);
         using var outMs = new MemoryStream(objBytes.Length + inlineImageBytes.Length + 64);
 
+        int editorPrefixSize = profile.GetEditorExtensionPrefixByteSize();
+        if (editorPrefixSize > 0)
+        {
+            if (objBytes.Length < editorPrefixSize)
+            {
+                throw new InvalidDataException($"Texture2D payload ({objBytes.Length} bytes) is shorter than EditorExtension prefix ({editorPrefixSize} bytes).");
+            }
+            outMs.Write(objBytes, 0, editorPrefixSize);
+            inMs.Position = editorPrefixSize;
+        }
+
         // m_Name (aligned string)
         int nameLen = br.ReadInt32();
-        if (nameLen < 0 || nameLen > objBytes.Length - 4)
+        if (nameLen < 0 || nameLen > objBytes.Length - inMs.Position)
         {
             throw new InvalidDataException("Invalid Texture2D m_Name length.");
         }
@@ -843,14 +1007,14 @@ public static class Texture2DEditor
         EndianWriteHelper.WriteAlign4(outMs);
 
         // m_ForcedFallbackFormat + m_DownscaleFallback (2017.3..2023.1) + m_IsAlphaChannelOptional (2020.2+)
-        if (version[0] > 2017 || (version[0] == 2017 && version[1] >= 3))
+        if (profile.VersionAtLeast(2017, 3))
         {
-            if (version[0] < 2023 || (version[0] == 2023 && version[1] < 2))
+            if (profile.VersionLessThan(2023, 2))
             {
                 EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian); // m_ForcedFallbackFormat
                 outMs.WriteByte(br.ReadByte()); // m_DownscaleFallback
             }
-            if (version[0] > 2020 || (version[0] == 2020 && version[1] >= 2))
+            if (profile.VersionAtLeast(2020, 2))
             {
                 outMs.WriteByte(br.ReadByte()); // m_IsAlphaChannelOptional
             }
@@ -867,17 +1031,25 @@ public static class Texture2DEditor
         EndianWriteHelper.WriteUInt32(outMs, checked((uint)replacement.ImageData.Length), isBigEndian);
 
         // m_MipsStripped (2020.1+)
-        if (version[0] >= 2020)
+        if (profile.HasTextureMipsStripped)
         {
             _ = br.ReadInt32();
             EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
         }
 
         // Tuanjie m_StreamingEntry
-        if (file.IsTuanjie)
+        if (profile.IsTuanjie)
         {
+            if (objBytes.Length - inMs.Position < 36)
+            {
+                throw new InvalidDataException("Truncated Tuanjie Texture2D StreamingResourceEntry header.");
+            }
             outMs.Write(br.ReadBytes(32));
             int formatCount = br.ReadInt32();
+            if (formatCount < 0 || (long)formatCount * 4 > objBytes.Length - inMs.Position)
+            {
+                throw new InvalidDataException($"Invalid Tuanjie Texture2D StreamingResourceEntry format count {formatCount}.");
+            }
             EndianWriteHelper.WriteInt32(outMs, formatCount, isBigEndian);
             if (formatCount > 0)
             {
@@ -889,8 +1061,8 @@ public static class Texture2DEditor
         _ = br.ReadInt32();
         EndianWriteHelper.WriteInt32(outMs, (int)replacement.Format, isBigEndian);
 
-        // m_MipCount (5.2+)
-        if (version[0] < 5 || (version[0] == 5 && version[1] < 2))
+        // m_MipMap (< 5.2) vs m_MipCount (5.2+)
+        if (!profile.HasTextureMipCount)
         {
             _ = br.ReadByte();
             outMs.WriteByte(replacement.MipCount > 1 ? (byte)1 : (byte)0);
@@ -902,42 +1074,46 @@ public static class Texture2DEditor
         }
 
         // Flags up through m_StreamingMipmaps
-        if (version[0] > 2 || (version[0] == 2 && version[1] >= 6))
+        if (profile.HasTextureIsReadable)
         {
             outMs.WriteByte(br.ReadByte()); // m_IsReadable
         }
-        if (version[0] >= 2020)
+        if (profile.HasTextureIsPreProcessed)
         {
             outMs.WriteByte(br.ReadByte()); // m_IsPreProcessed
         }
-        if (version[0] > 2022 || (version[0] == 2022 && version[1] >= 2))
+        if (profile.HasTextureMipmapLimitGroup)
         {
             outMs.WriteByte(br.ReadByte()); // m_IgnoreMipmapLimit
             AlignReader4(inMs);
             EndianWriteHelper.WriteAlign4(outMs);
             int groupLen = br.ReadInt32();
+            if (groupLen < 0 || groupLen > objBytes.Length - inMs.Position)
+            {
+                throw new InvalidDataException($"Invalid Texture2D m_MipmapLimitGroupName length {groupLen}.");
+            }
             byte[] groupBytes = br.ReadBytes(groupLen);
             AlignReader4(inMs);
             EndianWriteHelper.WriteInt32(outMs, groupLen, isBigEndian);
             outMs.Write(groupBytes);
             EndianWriteHelper.WriteAlign4(outMs);
         }
-        else if (version[0] > 2019 || (version[0] == 2019 && version[1] >= 3))
+        else if (profile.HasTextureIgnoreMasterTextureLimit)
         {
             outMs.WriteByte(br.ReadByte()); // m_IgnoreMasterTextureLimit
         }
-        if (version[0] >= 3 && (version[0] < 5 || (version[0] == 5 && version[1] <= 4)))
+        if (profile.HasTextureReadAllowed)
         {
             outMs.WriteByte(br.ReadByte()); // m_ReadAllowed
         }
-        if (version[0] > 2018 || (version[0] == 2018 && version[1] >= 2))
+        if (profile.HasTextureStreamingMipmaps)
         {
             outMs.WriteByte(br.ReadByte()); // m_StreamingMipmaps
         }
         AlignReader4(inMs);
         EndianWriteHelper.WriteAlign4(outMs);
 
-        if (version[0] > 2018 || (version[0] == 2018 && version[1] >= 2))
+        if (profile.HasTextureStreamingMipmaps)
         {
             EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian); // m_StreamingMipmapsPriority
         }
@@ -947,28 +1123,40 @@ public static class Texture2DEditor
         EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
 
         // GLTextureSettings (2017+ = 6 ints: FilterMode, Aniso, MipBias, WrapU, WrapV, WrapW)
-        int glSettingsInts = (version[0] >= 2017) ? 6 : 4;
+        int glSettingsInts = profile.HasTextureWrapUVW ? 6 : 4;
         outMs.Write(br.ReadBytes(glSettingsInts * 4));
 
         // m_LightmapFormat (3.0+) + m_ColorSpace (3.5+)
-        if (version[0] >= 3)
+        if (profile.HasTextureLightmapFormat)
         {
             EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
         }
-        if (version[0] > 3 || (version[0] == 3 && version[1] >= 5))
+        if (profile.HasTextureColorSpace)
         {
             EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
         }
 
         // m_PlatformBlob (2020.2+)
-        if (version[0] > 2020 || (version[0] == 2020 && version[1] >= 2))
+        if (profile.HasTexturePlatformBlob)
         {
             int blobLen = br.ReadInt32();
+            if (blobLen < 0 || blobLen > objBytes.Length - inMs.Position)
+            {
+                throw new InvalidDataException($"Invalid Texture2D m_PlatformBlob length {blobLen}.");
+            }
             byte[] blob = br.ReadBytes(blobLen);
             AlignReader4(inMs);
-            EndianWriteHelper.WriteInt32(outMs, blobLen, isBigEndian);
-            outMs.Write(blob);
-            EndianWriteHelper.WriteAlign4(outMs);
+            if (preservePlatformBlob)
+            {
+                EndianWriteHelper.WriteInt32(outMs, blobLen, isBigEndian);
+                outMs.Write(blob);
+                EndianWriteHelper.WriteAlign4(outMs);
+            }
+            else
+            {
+                EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
+                EndianWriteHelper.WriteAlign4(outMs);
+            }
         }
 
         // Original image data
@@ -980,7 +1168,14 @@ public static class Texture2DEditor
         if (origDataSize > 0)
         {
             inMs.Position += origDataSize;
-            AlignReader4(inMs);
+            if (inMs.Position < objBytes.Length)
+            {
+                long aligned = SerializedFileObjectPatcher.Align64(inMs.Position, 4);
+                if (aligned <= objBytes.Length)
+                {
+                    inMs.Position = aligned;
+                }
+            }
         }
 
         // Write replacement inline image data
@@ -988,14 +1183,16 @@ public static class Texture2DEditor
         if (inlineImageBytes.Length > 0)
         {
             outMs.Write(inlineImageBytes);
-            EndianWriteHelper.WriteAlign4(outMs);
+            if (profile.HasTextureStreamData || profile.IsTuanjie)
+            {
+                EndianWriteHelper.WriteAlign4(outMs);
+            }
         }
 
         // m_StreamData (5.3+)
-        bool hasStreamData = (version[0] == 5 && version[1] >= 3) || version[0] > 5;
-        if (hasStreamData)
+        if (profile.HasTextureStreamData)
         {
-            bool offsetIs64 = version[0] >= 2020;
+            bool offsetIs64 = profile.HasStreamingInfo64BitOffset;
             if (inMs.Position < objBytes.Length)
             {
                 if (offsetIs64) _ = br.ReadUInt64();
@@ -1016,6 +1213,12 @@ public static class Texture2DEditor
             EndianWriteHelper.WriteAlignedString(outMs, streamPath, isBigEndian);
         }
 
+        // Tuanjie 24-byte tail: m_OriginalWidth (4B) + m_OriginalHeight (4B) + m_OriginalAssetGuid (16B)
+        if (profile.IsTuanjie && objBytes.Length - inMs.Position >= 24)
+        {
+            outMs.Write(br.ReadBytes(24));
+        }
+
         if (inMs.Position != objBytes.Length)
         {
             throw new InvalidDataException($"Unsupported Texture2D binary tail ({objBytes.Length - inMs.Position} unconsumed bytes).");
@@ -1028,15 +1231,34 @@ public static class Texture2DEditor
     {
         using var am = new AssetsManager();
         am.LoadFiles(path);
-        var tex = am.assetsFileList
-            .SelectMany(static f => f.Objects.OfType<Texture2D>())
-            .SingleOrDefault(t => t.m_PathID == pathId)
-            ?? throw new InvalidDataException($"Edited Texture2D PathID {pathId} not found during read-back verification.");
+
+        SerializedFile? ownerFile = null;
+        Texture2D? tex = null;
+        foreach (var sf in am.assetsFileList)
+        {
+            var found = sf.Objects.OfType<Texture2D>().SingleOrDefault(t => t.m_PathID == pathId);
+            if (found != null)
+            {
+                ownerFile = sf;
+                tex = found;
+                break;
+            }
+        }
+
+        if (tex == null || ownerFile == null)
+        {
+            throw new InvalidDataException($"Edited Texture2D PathID {pathId} not found during read-back verification.");
+        }
+
+        var profile = UnityFormatProfile.FromSerializedFile(ownerFile);
+        bool mipMatches = profile.HasTextureMipCount
+            ? tex.m_MipCount == expected.MipCount
+            : tex.m_MipMap == (expected.MipCount > 1);
 
         if (tex.m_Width != expected.Width
             || tex.m_Height != expected.Height
             || tex.m_TextureFormat != expected.Format
-            || tex.m_MipCount != expected.MipCount)
+            || !mipMatches)
         {
             throw new InvalidDataException("Edited Texture2D header metadata failed read-back verification.");
         }

@@ -231,6 +231,9 @@ namespace AssetStudio
                             }
                             validKeywords = SplitShaderKeywords(keywords);
                             break;
+                        case "m_ShaderKeywords":
+                            validKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
+                            break;
                         case "m_ValidKeywords":
                             validKeywords = ReadStringVectorStreaming(nodes, nextSibling, reader, ref i);
                             break;
@@ -305,14 +308,15 @@ namespace AssetStudio
             bool outerAlign = (nodes[index].m_MetaFlag & 0x4000) != 0;
             int childStart = index + 1;
             int childEnd = nextSibling[index];
+            int arrayNodeIndex = nodes[index].m_Type == "Array" ? index : childStart;
             index = childEnd - 1;
 
-            if (childStart >= childEnd || nodes[childStart].m_Type != "Array")
+            if (arrayNodeIndex >= childEnd || nodes[arrayNodeIndex].m_Type != "Array")
             {
                 throw new InvalidDataException("Invalid Material string vector node.");
             }
 
-            bool arrayAlign = (nodes[childStart].m_MetaFlag & 0x4000) != 0;
+            bool arrayAlign = (nodes[arrayNodeIndex].m_MetaFlag & 0x4000) != 0;
             int count = reader.ReadInt32();
             reader.CheckArrayLength(count);
             var result = count == 0 ? Array.Empty<string>() : new string[count];

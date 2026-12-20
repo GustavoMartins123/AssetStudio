@@ -61,6 +61,7 @@ public sealed class AnimationClipReplacementSpec
         WrapMode = wrapMode;
         Legacy = legacy;
         LoopTime = loopTime;
+        HasExplicitRotationCurves = rotationCurves != null || eulerCurves != null;
         PositionCurves = ValidateVector3Curves(positionCurves, nameof(positionCurves));
         RotationCurves = ValidateQuaternionCurves(rotationCurves, nameof(rotationCurves));
         EulerCurves = ValidateVector3Curves(eulerCurves, nameof(eulerCurves));
@@ -73,6 +74,7 @@ public sealed class AnimationClipReplacementSpec
     public int? WrapMode { get; }
     public bool? Legacy { get; }
     public bool? LoopTime { get; }
+    internal bool HasExplicitRotationCurves { get; }
     public IReadOnlyList<AnimationVector3Curve> PositionCurves { get; }
     public IReadOnlyList<AnimationQuaternionCurve> RotationCurves { get; }
     public IReadOnlyList<AnimationVector3Curve> EulerCurves { get; }
@@ -821,9 +823,10 @@ public sealed record AnimationClipEditResult(
     UnityFsRepackResult? BundleRepackResult = null);
 
 /// <summary>
-/// Creates verified edited copies of Unity SerializedFiles (formats 22/23/26/28) and UnityFS bundles
-/// with replaced <see cref="AnimationClip"/> curves, sample rate, wrap mode, and loop settings,
-/// clearing stale compressed muscle clip tracks while keeping TypeTree byte consumption exact.
+/// Creates verified edited copies of legacy (Unity 3.x/4.x) and modern (Unity 5.x-7000.x) SerializedFiles
+/// and UnityFS/UnityWeb/UnityRaw bundles with replaced <see cref="AnimationClip"/> curves, sample rate,
+/// wrap mode, and loop settings, clearing stale compressed muscle clip tracks while keeping TypeTree
+/// and binary byte consumption exact.
 /// </summary>
 public static class AnimationClipEditor
 {
@@ -877,8 +880,34 @@ public static class AnimationClipEditor
         string serializedEntryName,
         long pathId,
         AnimationClipReplacementSpec replacement,
+        string outputBundlePath) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, replacement, outputBundlePath, compression: null);
+
+    public static AnimationClipEditResult WriteBundleEditedCopy(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        AnimationClipReplacementSpec replacement,
         string outputBundlePath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC)
+        UnityFsCompressionMode compression) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, replacement, outputBundlePath, compression);
+
+    public static AnimationClipEditResult WriteBundleEditedCopy(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        AnimationClipReplacementSpec replacement,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, replacement, outputBundlePath, compression);
+
+    private static AnimationClipEditResult WriteBundleEditedCopyCore(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        AnimationClipReplacementSpec replacement,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression)
     {
         ArgumentNullException.ThrowIfNull(replacement);
         if (string.IsNullOrWhiteSpace(serializedEntryName))
@@ -891,7 +920,7 @@ public static class AnimationClipEditor
         var staging = Directory.CreateTempSubdirectory("AssetStudioAnim-");
         try
         {
-            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+            var repack = UnityFsEditEntries.RepackStreaming(
                 sourceBundlePath,
                 outputBundlePath,
                 bundle =>
@@ -902,11 +931,7 @@ public static class AnimationClipEditor
                     var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
                     string stagedOriginalCab = Path.Combine(runDir, "original.assets");
                     string stagedEditedCab = Path.Combine(runDir, "edited.assets");
-                    using (var entryStream = new SubStream(bundle.BlocksStream!, target.offset, target.size, leaveOpen: true))
-                    using (var cabFs = new FileStream(stagedOriginalCab, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
-                    {
-                        StreamCopyHelper.CopyPooled(entryStream, cabFs);
-                    }
+                    UnityFsEditEntries.ExtractEntryToFile(bundle, target, stagedOriginalCab);
 
                     PatchSerializedFileCore(
                         stagedOriginalCab,
@@ -952,11 +977,15 @@ public static class AnimationClipEditor
         float SampleRate,
         int WrapMode,
         bool Legacy,
+        AnimationType AnimationType,
         bool LoopTime,
         float StartTime,
         float StopTime,
         float DurationSeconds,
         bool HasGenericRootTransform,
+        bool PreserveCompressedRotations,
+        bool ExpectedCompressed,
+        int ExpectedCompressedRotationCurveCount,
         IReadOnlyList<GenericBindingSpec> GenericBindings);
 
     private readonly record struct GenericBindingSpec(
@@ -1060,19 +1089,26 @@ public static class AnimationClipEditor
         AnimationClipReplacementSpec replacement,
         out ResolvedClipSettings settings)
     {
-        if (file.version[0] < 5)
-        {
-            throw new NotSupportedException("AnimationClip editing requires Unity 5.0 or newer.");
-        }
-        if (file.IsTuanjie)
+        var profile = UnityFormatProfile.FromSerializedFile(file);
+        if (profile.IsTuanjie)
         {
             throw new NotSupportedException("Tuanjie custom AnimationClip layouts are not supported by the binary rewriter.");
         }
 
-        bool isBigEndian = file.header.m_Endianess != 0;
-        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(file.header.m_Version))
+        bool isBigEndian = profile.IsBigEndian;
+        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(profile.Format))
         {
-            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)file.header.m_Version} for AnimationClip editing.");
+            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)profile.Format} for AnimationClip editing.");
+        }
+
+        var typeTree = localInfo.serializedType?.m_Type;
+        bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+        bool supportsEulerCurves = profile.HasAnimationClipEulerCurves
+            && (!hasTypeTree || HasTopLevelNode(typeTree!, "m_EulerCurves"));
+        if (!supportsEulerCurves && replacement.EulerCurves.Count > 0)
+        {
+            throw new NotSupportedException(
+                $"AnimationClip m_EulerCurves requires Unity 5.3 or newer (file is Unity {file.unityVersion}); convert Euler curves to Quaternion rotation curves for Unity < 5.3.");
         }
 
         AnimationClip currentClip;
@@ -1084,14 +1120,24 @@ public static class AnimationClipEditor
             currentClip = new AnimationClip(objReader);
         }
 
-        settings = ResolveClipSettings(currentClip, replacement);
-
-        var typeTree = localInfo.serializedType?.m_Type;
-        bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+        settings = ResolveClipSettings(profile, file.unityVersion, currentClip, replacement);
 
         return hasTypeTree
-            ? RewriteAnimationClipByTypeTree(file, localInfo, objBytes, typeTree!, replacement, settings, isBigEndian)
-            : RewriteAnimationClipBinary(file, localInfo, objBytes, replacement, settings, isBigEndian);
+            ? RewriteAnimationClipByTypeTree(file, profile, localInfo, objBytes, typeTree!, replacement, settings)
+            : RewriteAnimationClipBinary(file, profile, localInfo, objBytes, replacement, settings);
+    }
+
+    private static bool HasTopLevelNode(TypeTree typeTree, string nodeName)
+    {
+        var nodes = typeTree.m_Nodes;
+        for (int i = 1; i < nodes.Count; i++)
+        {
+            if (nodes[i].m_Level == 1 && nodes[i].m_Name == nodeName)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static ObjectInfo CreateLocalObjectInfo(ObjectInfo target) => new()
@@ -1106,15 +1152,75 @@ public static class AnimationClipEditor
         serializedType = target.serializedType
     };
 
-    private static ResolvedClipSettings ResolveClipSettings(AnimationClip currentClip, AnimationClipReplacementSpec spec)
+    private static ResolvedClipSettings ResolveClipSettings(
+        UnityFormatProfile profile,
+        string unityVersion,
+        AnimationClip currentClip,
+        AnimationClipReplacementSpec spec)
     {
         string clipName = spec.ClipName ?? currentClip.m_Name ?? string.Empty;
         float sampleRate = spec.SampleRate ?? (currentClip.m_SampleRate > 0f && float.IsFinite(currentClip.m_SampleRate) ? currentClip.m_SampleRate : 60f);
         int wrapMode = spec.WrapMode ?? currentClip.m_WrapMode;
-        bool legacy = spec.Legacy ?? currentClip.m_Legacy;
-        bool loopTime = spec.LoopTime ?? (currentClip.m_MuscleClip?.m_LoopTime ?? false);
+
+        AnimationType animationType;
+        bool legacy;
+        if (profile.HasAnimationClipV5LegacyFlag)
+        {
+            legacy = spec.Legacy ?? currentClip.m_Legacy;
+            animationType = currentClip.m_AnimationType;
+        }
+        else if (profile.HasAnimationClipV4AnimationType)
+        {
+            if (!spec.Legacy.HasValue)
+            {
+                animationType = currentClip.m_AnimationType;
+                legacy = animationType == AnimationType.Legacy;
+            }
+            else if (spec.Legacy.Value)
+            {
+                animationType = AnimationType.Legacy;
+                legacy = true;
+            }
+            else
+            {
+                animationType = currentClip.m_AnimationType is AnimationType.Generic or AnimationType.Humanoid
+                    ? currentClip.m_AnimationType
+                    : AnimationType.Generic;
+                legacy = false;
+            }
+        }
+        else
+        {
+            if (spec.Legacy == false)
+            {
+                throw new NotSupportedException(
+                    $"Unity < 4.0 AnimationClip only supports Legacy clips (file is Unity {unityVersion}).");
+            }
+            legacy = true;
+            animationType = AnimationType.Legacy;
+        }
+
+        bool hasLoopTime = profile.HasAnimationClipUseHighQualityCurve;
+        if (!hasLoopTime && spec.LoopTime == true)
+        {
+            throw new NotSupportedException(
+                $"AnimationClip m_LoopTime requires Unity 4.3 or newer (file is Unity {unityVersion}); use m_WrapMode for Unity < 4.3 looping.");
+        }
+        bool loopTime = hasLoopTime && (spec.LoopTime ?? (currentClip.m_MuscleClip?.m_LoopTime ?? false));
+
+        bool preserveCompressedRotations = !spec.HasExplicitRotationCurves
+            && (currentClip.m_Compressed || currentClip.m_CompressedRotationCurves.Length > 0);
+        bool expectedCompressed = preserveCompressedRotations && currentClip.m_Compressed;
+        int expectedCompressedRotationCurveCount = preserveCompressedRotations
+            ? currentClip.m_CompressedRotationCurves.Length
+            : 0;
 
         ComputeTimeBounds(spec, out float startTime, out float stopTime);
+        if (spec.TotalCurveCount == 0 && preserveCompressedRotations && currentClip.m_MuscleClip != null)
+        {
+            startTime = currentClip.m_MuscleClip.m_StartTime;
+            stopTime = currentClip.m_MuscleClip.m_StopTime;
+        }
         float duration = MathF.Max(0f, stopTime - startTime);
 
         bool hasGenericRootTransform =
@@ -1130,11 +1236,15 @@ public static class AnimationClipEditor
             SampleRate: sampleRate,
             WrapMode: wrapMode,
             Legacy: legacy,
+            AnimationType: animationType,
             LoopTime: loopTime,
             StartTime: startTime,
             StopTime: stopTime,
             DurationSeconds: duration,
             HasGenericRootTransform: hasGenericRootTransform,
+            PreserveCompressedRotations: preserveCompressedRotations,
+            ExpectedCompressed: expectedCompressed,
+            ExpectedCompressedRotationCurveCount: expectedCompressedRotationCurveCount,
             GenericBindings: bindings);
     }
 
@@ -1223,13 +1333,15 @@ public static class AnimationClipEditor
 
     private static byte[] RewriteAnimationClipByTypeTree(
         SerializedFile file,
+        UnityFormatProfile profile,
         ObjectInfo localInfo,
         byte[] objBytes,
         TypeTree typeTree,
         AnimationClipReplacementSpec replacement,
-        ResolvedClipSettings settings,
-        bool isBigEndian)
+        ResolvedClipSettings settings)
     {
+        bool isBigEndian = profile.IsBigEndian;
+        bool defaultPathId64 = profile.HasPPtr64BitPathId;
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
@@ -1259,9 +1371,15 @@ public static class AnimationClipEditor
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
+                case "m_AnimationType":
+                    TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                    EndianWriteHelper.WriteInt32(outMs, (int)settings.AnimationType, isBigEndian);
+                    AlignOutputIfNeeded(outMs, node);
+                    break;
+
                 case "m_Compressed":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    outMs.WriteByte(0); // Uncompressed explicit curves
+                    outMs.WriteByte(settings.ExpectedCompressed ? (byte)1 : (byte)0);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
@@ -1286,8 +1404,16 @@ public static class AnimationClipEditor
                     {
                         int curveRoot = i;
                         TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
-                        AlignVectorOutputIfNeeded(nodes, curveRoot, outMs);
+                        if (settings.PreserveCompressedRotations)
+                        {
+                            long compressedFieldEnd = reader.Position;
+                            outMs.Write(objBytes, checked((int)fieldStart), checked((int)(compressedFieldEnd - fieldStart)));
+                        }
+                        else
+                        {
+                            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
+                            AlignVectorOutputIfNeeded(nodes, curveRoot, outMs);
+                        }
                         break;
                     }
 
@@ -1319,7 +1445,7 @@ public static class AnimationClipEditor
                     {
                         int curveRoot = i;
                         TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                        WriteFloatCurveVectorByTypeTree(nodes, nextSibling, curveRoot, outMs, replacement.FloatCurves, isBigEndian);
+                        WriteFloatCurveVectorByTypeTree(nodes, nextSibling, curveRoot, outMs, replacement.FloatCurves, defaultPathId64, isBigEndian);
                         break;
                     }
 
@@ -1340,7 +1466,7 @@ public static class AnimationClipEditor
                     break;
 
                 case "m_ClipBindingConstant":
-                    RewriteClipBindingConstantByTypeTree(nodes, nextSibling, reader, ref i, outMs, objBytes, settings, isBigEndian);
+                    RewriteClipBindingConstantByTypeTree(nodes, nextSibling, reader, ref i, outMs, objBytes, settings, defaultPathId64, isBigEndian);
                     break;
 
                 case "m_HasGenericRootTransform":
@@ -1457,13 +1583,14 @@ public static class AnimationClipEditor
         int vectorNodeIndex,
         MemoryStream outMs,
         IReadOnlyList<AnimationFloatCurve> curves,
+        bool defaultPathId64,
         bool isBigEndian)
     {
         int subtreeEnd = nextSibling[vectorNodeIndex];
         bool hasWeightedMode = HasDescendantNamed(nodes, vectorNodeIndex, subtreeEnd, "weightedMode");
         bool hasRotationOrder = HasDescendantNamed(nodes, vectorNodeIndex, subtreeEnd, "m_RotationOrder");
         bool hasFlags = HasDescendantNamed(nodes, vectorNodeIndex, subtreeEnd, "flags");
-        bool pathIdIs64 = IsPathId64Bit(nodes, vectorNodeIndex, subtreeEnd);
+        bool pathIdIs64 = IsPathId64Bit(nodes, vectorNodeIndex, subtreeEnd, defaultPathId64);
 
         EndianWriteHelper.WriteInt32(outMs, curves.Count, isBigEndian);
         foreach (var c in curves)
@@ -1728,6 +1855,7 @@ public static class AnimationClipEditor
         MemoryStream outMs,
         byte[] sourceBytes,
         ResolvedClipSettings settings,
+        bool defaultPathId64,
         bool isBigEndian)
     {
         var root = nodes[nodeIndex];
@@ -1744,7 +1872,8 @@ public static class AnimationClipEditor
                 int gbVectorEnd = nextSibling[c];
                 TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
 
-                int elemIdx = gbVectorIdx + 3; // vector -> Array -> size -> GenericBinding data
+                int arrayIdx = nodes[gbVectorIdx].m_Type == "Array" ? gbVectorIdx : gbVectorIdx + 1;
+                int elemIdx = arrayIdx + 2; // Array -> size -> GenericBinding data
                 int elemEnd = elemIdx < gbVectorEnd ? nextSibling[elemIdx] : gbVectorEnd;
 
                 EndianWriteHelper.WriteInt32(outMs, settings.GenericBindings.Count, isBigEndian);
@@ -1765,7 +1894,7 @@ public static class AnimationClipEditor
                                 break;
                             case "script":
                                 EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_FileID
-                                if (IsPathId64Bit(nodes, f, nextSibling[f]))
+                                if (IsPathId64Bit(nodes, f, nextSibling[f], defaultPathId64))
                                 {
                                     EndianWriteHelper.WriteInt64(outMs, 0L, isBigEndian);
                                 }
@@ -1777,6 +1906,7 @@ public static class AnimationClipEditor
                                 f = nextSibling[f] - 1;
                                 break;
                             case "typeID":
+                            case "classID":
                                 if (fNode.m_Type is "UInt16" or "unsigned short" or "SInt16" or "short")
                                 {
                                     EndianWriteHelper.WriteUInt16(outMs, checked((ushort)(int)b.TypeId), isBigEndian);
@@ -1840,13 +1970,13 @@ public static class AnimationClipEditor
 
     private static byte[] RewriteAnimationClipBinary(
         SerializedFile file,
+        UnityFormatProfile profile,
         ObjectInfo localInfo,
         byte[] objBytes,
         AnimationClipReplacementSpec replacement,
-        ResolvedClipSettings settings,
-        bool isBigEndian)
+        ResolvedClipSettings settings)
     {
-        var version = file.version;
+        bool isBigEndian = profile.IsBigEndian;
         using var inMs = new ReadOnlyMemoryStream(objBytes);
         using var inFr = FileReader.OpenPlain("anim_bin.assets", inMs);
         inFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
@@ -1855,181 +1985,259 @@ public static class AnimationClipEditor
 
         using var outMs = new MemoryStream(objBytes.Length + 512);
 
-        bool hasWeightedMode = version[0] >= 2018;
-        bool hasRotationOrder = version[0] > 5 || (version[0] == 5 && version[1] >= 3);
-        bool hasEulerCurves = hasRotationOrder;
-        bool hasCurveFlags = version[0] > 2022 || (version[0] == 2022 && version[1] >= 2);
-        bool hasStopX = version[0] > 5 || (version[0] == 5 && version[1] >= 5);
-        bool hasRefPose = hasRotationOrder;
+        bool hasWeightedMode = profile.HasAnimationClipWeightedMode;
+        bool hasRotationOrder = profile.HasAnimationClipCurveRotationOrder;
+        bool hasEulerCurves = profile.HasAnimationClipEulerCurves;
+        bool hasCurveFlags = profile.HasAnimationClipCurveFlags;
+        bool hasPPtr64BitPathId = profile.HasPPtr64BitPathId;
+        bool hasStopX = profile.VersionAtLeast(5, 5);
+        bool hasRefPose = profile.VersionAtLeast(5, 3);
         bool hasStartAtOrigin = hasStopX;
-        bool hasGenericRootFlags = version[0] > 2018 || (version[0] == 2018 && version[1] >= 3);
-        bool bindingHasOldBinding = version[0] < 2018 || (version[0] == 2018 && version[1] < 3);
-        bool bindingTypeIsInt = version[0] > 5 || (version[0] == 5 && version[1] >= 6);
-        bool bindingHasIsIntCurve = version[0] > 2022 || (version[0] == 2022 && version[1] >= 1);
+        bool hasGenericRootFlags = profile.HasAnimationClipGenericRootTransform;
+        bool bindingHasOldBinding = profile.VersionLessThan(2018, 3);
+        bool bindingTypeIsInt = profile.HasAnimationClipGenericBindingInt32TypeId;
+        bool bindingHasIsIntCurve = profile.VersionAtLeast(2022, 1);
         bool bindingHasIsSerRefCurve = hasCurveFlags;
-        bool bindingHasMetaData = version[0] > 6000 || (version[0] == 6000 && version[1] >= 5);
+        bool bindingHasMetaData = profile.VersionAtLeast(6000, 5);
+        bool hasConstantClip = profile.VersionAtLeast(4, 3);
+        bool hasLoopTime = profile.VersionAtLeast(4, 3);
+        bool hasAdditionalCurveIndexArray = profile.VersionLessThan(4, 3);
+        bool hasMotionStartStopX = profile.Major < 5;
 
-        // 1) m_Name
+        int editorPrefixSize = profile.GetEditorExtensionPrefixByteSize();
+        if (editorPrefixSize > 0)
+        {
+            if (objBytes.Length < editorPrefixSize)
+            {
+                throw new InvalidDataException($"AnimationClip payload ({objBytes.Length} bytes) is shorter than EditorExtension prefix ({editorPrefixSize} bytes).");
+            }
+            outMs.Write(objBytes, 0, editorPrefixSize);
+            reader.Position = editorPrefixSize;
+        }
+
+        // m_Name
         _ = reader.ReadAlignedString();
         EndianWriteHelper.WriteAlignedString(outMs, settings.ClipName, isBigEndian);
 
-        // 2) m_Legacy, m_Compressed, m_UseHighQualityCurve + Align4
+        // m_Legacy (5.0+) / m_AnimationType (4.x) / implicit legacy (< 4.0) + m_Compressed + m_UseHighQualityCurve (4.3+) + Align4
+        if (profile.HasAnimationClipV5LegacyFlag)
+        {
+            _ = reader.ReadBoolean();
+            outMs.WriteByte(settings.Legacy ? (byte)1 : (byte)0);
+        }
+        else if (profile.HasAnimationClipV4AnimationType)
+        {
+            _ = reader.ReadInt32();
+            EndianWriteHelper.WriteInt32(outMs, (int)settings.AnimationType, isBigEndian);
+        }
+
         _ = reader.ReadBoolean();
-        _ = reader.ReadBoolean();
-        bool useHighQuality = reader.ReadBoolean();
+        outMs.WriteByte(settings.ExpectedCompressed ? (byte)1 : (byte)0);
+
+        if (profile.HasAnimationClipUseHighQualityCurve)
+        {
+            bool useHighQuality = reader.ReadBoolean();
+            outMs.WriteByte(useHighQuality ? (byte)1 : (byte)0);
+        }
+
         reader.AlignStream();
-        outMs.WriteByte(settings.Legacy ? (byte)1 : (byte)0);
-        outMs.WriteByte(0); // m_Compressed = false
-        outMs.WriteByte(useHighQuality ? (byte)1 : (byte)0);
         EndianWriteHelper.WriteAlign4(outMs);
 
-        // 3) m_RotationCurves
+        // m_RotationCurves
         int oldRotCount = reader.ReadInt32();
+        reader.CheckArrayLength(oldRotCount);
         for (int i = 0; i < oldRotCount; i++) _ = new QuaternionCurve(reader);
         WriteQuaternionCurvesBinary(outMs, replacement.RotationCurves, hasWeightedMode, hasRotationOrder, isBigEndian);
 
-        // 4) m_CompressedRotationCurves (clear)
+        // m_CompressedRotationCurves
+        long compStart = reader.Position;
         int oldCompCount = reader.ReadInt32();
+        reader.CheckArrayLength(oldCompCount);
         for (int i = 0; i < oldCompCount; i++) _ = new CompressedAnimationCurve(reader);
-        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
+        if (settings.PreserveCompressedRotations)
+        {
+            outMs.Write(objBytes, checked((int)compStart), checked((int)(reader.Position - compStart)));
+        }
+        else
+        {
+            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
+        }
 
-        // 5) m_EulerCurves (5.3+)
+        // m_EulerCurves (5.3+)
         if (hasEulerCurves)
         {
             int oldEulerCount = reader.ReadInt32();
+            reader.CheckArrayLength(oldEulerCount);
             for (int i = 0; i < oldEulerCount; i++) _ = new Vector3Curve(reader);
             WriteVector3CurvesBinary(outMs, replacement.EulerCurves, hasWeightedMode, hasRotationOrder, isBigEndian);
         }
 
-        // 6) m_PositionCurves
+        // m_PositionCurves
         int oldPosCount = reader.ReadInt32();
+        reader.CheckArrayLength(oldPosCount);
         for (int i = 0; i < oldPosCount; i++) _ = new Vector3Curve(reader);
         WriteVector3CurvesBinary(outMs, replacement.PositionCurves, hasWeightedMode, hasRotationOrder, isBigEndian);
 
-        // 7) m_ScaleCurves
+        // m_ScaleCurves
         int oldScaleCount = reader.ReadInt32();
+        reader.CheckArrayLength(oldScaleCount);
         for (int i = 0; i < oldScaleCount; i++) _ = new Vector3Curve(reader);
         WriteVector3CurvesBinary(outMs, replacement.ScaleCurves, hasWeightedMode, hasRotationOrder, isBigEndian);
 
-        // 8) m_FloatCurves
+        // m_FloatCurves
         int oldFloatCount = reader.ReadInt32();
+        reader.CheckArrayLength(oldFloatCount);
         for (int i = 0; i < oldFloatCount; i++) _ = new FloatCurve(reader);
-        WriteFloatCurvesBinary(outMs, replacement.FloatCurves, hasWeightedMode, hasRotationOrder, hasCurveFlags, isBigEndian);
+        WriteFloatCurvesBinary(outMs, replacement.FloatCurves, hasWeightedMode, hasRotationOrder, hasCurveFlags, hasPPtr64BitPathId, isBigEndian);
 
-        // 9) m_PPtrCurves (preserve verbatim)
-        long pptrStart = reader.Position;
-        int oldPptrCount = reader.ReadInt32();
-        for (int i = 0; i < oldPptrCount; i++) _ = new PPtrCurve(reader);
-        outMs.Write(objBytes, checked((int)pptrStart), checked((int)(reader.Position - pptrStart)));
+        // m_PPtrCurves (4.3+, preserve verbatim)
+        if (profile.HasAnimationClipPPtrCurves)
+        {
+            long pptrStart = reader.Position;
+            int oldPptrCount = reader.ReadInt32();
+            reader.CheckArrayLength(oldPptrCount);
+            for (int i = 0; i < oldPptrCount; i++) _ = new PPtrCurve(reader);
+            outMs.Write(objBytes, checked((int)pptrStart), checked((int)(reader.Position - pptrStart)));
+        }
 
-        // 10) m_SampleRate, m_WrapMode
+        // m_SampleRate, m_WrapMode
         _ = reader.ReadSingle();
         _ = reader.ReadInt32();
         EndianWriteHelper.WriteSingle(outMs, settings.SampleRate, isBigEndian);
         EndianWriteHelper.WriteInt32(outMs, settings.WrapMode, isBigEndian);
 
-        // 11) m_Bounds (preserve verbatim)
-        long boundsStart = reader.Position;
-        _ = new AABB(reader);
-        outMs.Write(objBytes, checked((int)boundsStart), checked((int)(reader.Position - boundsStart)));
-
-        // 12) m_MuscleClipSize (preserve) + m_MuscleClip
-        EndianWriteHelper.WriteUInt32(outMs, reader.ReadUInt32(), isBigEndian);
-
-        // Copy m_DeltaPose, m_StartX, m_StopX, m_LeftFootStartX, m_RightFootStartX, m_AverageSpeed verbatim
-        long musclePrefixStart = reader.Position;
-        _ = new HumanPose(reader);
-        _ = new XForm(reader);
-        if (hasStopX) _ = new XForm(reader);
-        _ = new XForm(reader);
-        _ = new XForm(reader);
-        _ = (version[0] > 5 || (version[0] == 5 && version[1] >= 4)) ? reader.ReadVector3() : (Vector3)reader.ReadVector4();
-        outMs.Write(objBytes, checked((int)musclePrefixStart), checked((int)(reader.Position - musclePrefixStart)));
-
-        // Skip old m_Clip and write empty m_Clip
-        _ = new Clip(reader);
-        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_StreamedClip.data (empty)
-        EndianWriteHelper.WriteUInt32(outMs, 0u, isBigEndian); // m_StreamedClip.curveCount (+ discreteCurveCount in 6000.5)
-        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_DenseClip.m_FrameCount
-        EndianWriteHelper.WriteUInt32(outMs, 0u, isBigEndian); // m_DenseClip.m_CurveCount
-        EndianWriteHelper.WriteSingle(outMs, settings.SampleRate, isBigEndian); // m_DenseClip.m_SampleRate
-        EndianWriteHelper.WriteSingle(outMs, settings.StartTime, isBigEndian); // m_DenseClip.m_BeginTime
-        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_DenseClip.m_SampleArray (empty)
-        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_ConstantClip.data (empty)
-        if (bindingHasOldBinding)
+        // m_Bounds (3.4+, preserve verbatim)
+        if (profile.HasAnimationClipBounds)
         {
-            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_Binding.m_ValueArray (empty)
+            long boundsStart = reader.Position;
+            _ = new AABB(reader);
+            outMs.Write(objBytes, checked((int)boundsStart), checked((int)(reader.Position - boundsStart)));
         }
 
-        // m_StartTime, m_StopTime
-        _ = reader.ReadSingle();
-        _ = reader.ReadSingle();
-        EndianWriteHelper.WriteSingle(outMs, settings.StartTime, isBigEndian);
-        EndianWriteHelper.WriteSingle(outMs, settings.StopTime, isBigEndian);
-
-        // m_OrientationOffsetY, m_Level, m_CycleOffset, m_AverageAngularSpeed, m_IndexArray (preserve verbatim)
-        long muscleMidStart = reader.Position;
-        _ = reader.ReadSingle();
-        _ = reader.ReadSingle();
-        _ = reader.ReadSingle();
-        _ = reader.ReadSingle();
-        _ = reader.ReadInt32Array();
-        outMs.Write(objBytes, checked((int)muscleMidStart), checked((int)(reader.Position - muscleMidStart)));
-
-        // Skip old m_ValueArrayDelta + m_ValueArrayReferencePose and write empty
-        int oldDeltaCount = reader.ReadInt32();
-        for (int i = 0; i < oldDeltaCount; i++) _ = new ValueDelta(reader);
-        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
-        if (hasRefPose)
+        // m_MuscleClipSize + m_MuscleClip (4.0+)
+        if (profile.HasAnimationClipMuscleClip)
         {
-            _ = reader.ReadSingleArray();
+            EndianWriteHelper.WriteUInt32(outMs, reader.ReadUInt32(), isBigEndian);
+
+            // Copy m_DeltaPose, m_StartX, optional m_StopX (5.5+), m_LeftFootStartX, m_RightFootStartX,
+            // optional m_MotionStartX/m_MotionStopX (< 5.0), and m_AverageSpeed verbatim
+            long musclePrefixStart = reader.Position;
+            _ = new HumanPose(reader);
+            _ = new XForm(reader);
+            if (hasStopX) _ = new XForm(reader);
+            _ = new XForm(reader);
+            _ = new XForm(reader);
+            if (hasMotionStartStopX)
+            {
+                _ = new XForm(reader);
+                _ = new XForm(reader);
+            }
+            _ = profile.VersionAtLeast(5, 4) ? reader.ReadVector3() : (Vector3)reader.ReadVector4();
+            outMs.Write(objBytes, checked((int)musclePrefixStart), checked((int)(reader.Position - musclePrefixStart)));
+
+            // Skip old m_Clip and write empty m_Clip
+            _ = new Clip(reader);
+            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_StreamedClip.data (empty)
+            EndianWriteHelper.WriteUInt32(outMs, 0u, isBigEndian); // m_StreamedClip.curveCount
+            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_DenseClip.m_FrameCount
+            EndianWriteHelper.WriteUInt32(outMs, 0u, isBigEndian); // m_DenseClip.m_CurveCount
+            EndianWriteHelper.WriteSingle(outMs, settings.SampleRate, isBigEndian); // m_DenseClip.m_SampleRate
+            EndianWriteHelper.WriteSingle(outMs, settings.StartTime, isBigEndian); // m_DenseClip.m_BeginTime
+            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_DenseClip.m_SampleArray (empty)
+            if (hasConstantClip)
+            {
+                EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_ConstantClip.data (empty)
+            }
+            if (bindingHasOldBinding)
+            {
+                EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // m_Binding.m_ValueArray (empty)
+            }
+
+            // m_StartTime, m_StopTime
+            _ = reader.ReadSingle();
+            _ = reader.ReadSingle();
+            EndianWriteHelper.WriteSingle(outMs, settings.StartTime, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, settings.StopTime, isBigEndian);
+
+            // m_OrientationOffsetY, m_Level, m_CycleOffset, m_AverageAngularSpeed, m_IndexArray,
+            // and optional m_AdditionalCurveIndexArray (< 4.3) - preserve verbatim
+            long muscleMidStart = reader.Position;
+            _ = reader.ReadSingle();
+            _ = reader.ReadSingle();
+            _ = reader.ReadSingle();
+            _ = reader.ReadSingle();
+            _ = reader.ReadInt32Array();
+            if (hasAdditionalCurveIndexArray)
+            {
+                _ = reader.ReadInt32Array();
+            }
+            outMs.Write(objBytes, checked((int)muscleMidStart), checked((int)(reader.Position - muscleMidStart)));
+
+            // Skip old m_ValueArrayDelta + optional m_ValueArrayReferencePose (5.3+) and write empty
+            int oldDeltaCount = reader.ReadInt32();
+            reader.CheckArrayLength(oldDeltaCount);
+            for (int i = 0; i < oldDeltaCount; i++) _ = new ValueDelta(reader);
             EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
-        }
+            if (hasRefPose)
+            {
+                _ = reader.ReadSingleArray();
+                EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
+            }
 
-        // MuscleClip boolean flags (update m_LoopTime, preserve all others)
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_Mirror
-        _ = reader.ReadBoolean();
-        outMs.WriteByte(settings.LoopTime ? (byte)1 : (byte)0); // m_LoopTime
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlend
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlendOrientation
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlendPositionY
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlendPositionXZ
-        if (hasStartAtOrigin) outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_StartAtOrigin
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_KeepOriginalOrientation
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_KeepOriginalPositionY
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_KeepOriginalPositionXZ
-        outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_HeightFromFeet
-        reader.AlignStream();
-        EndianWriteHelper.WriteAlign4(outMs);
-
-        // 13) m_ClipBindingConstant
-        int oldBindingCount = reader.ReadInt32();
-        for (int i = 0; i < oldBindingCount; i++) _ = new GenericBinding(reader);
-
-        EndianWriteHelper.WriteInt32(outMs, settings.GenericBindings.Count, isBigEndian);
-        foreach (var b in settings.GenericBindings)
-        {
-            EndianWriteHelper.WriteUInt32(outMs, b.PathHash, isBigEndian);
-            EndianWriteHelper.WriteUInt32(outMs, b.Attribute, isBigEndian);
-            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);  // script.m_FileID
-            EndianWriteHelper.WriteInt64(outMs, 0L, isBigEndian); // script.m_PathID
-            if (bindingTypeIsInt) EndianWriteHelper.WriteInt32(outMs, (int)b.TypeId, isBigEndian);
-            else EndianWriteHelper.WriteUInt16(outMs, checked((ushort)(int)b.TypeId), isBigEndian);
-            outMs.WriteByte(b.CustomType);
-            outMs.WriteByte(b.IsPPtrCurve);
-            if (bindingHasIsIntCurve) outMs.WriteByte(b.IsIntCurve);
-            if (bindingHasIsSerRefCurve) outMs.WriteByte(b.IsSerializeReferenceCurve);
-            if (bindingHasMetaData) EndianWriteHelper.WriteUInt16(outMs, 0, isBigEndian);
+            // MuscleClip boolean flags (update m_LoopTime when >= 4.3, preserve all others)
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_Mirror
+            if (hasLoopTime)
+            {
+                _ = reader.ReadBoolean();
+                outMs.WriteByte(settings.LoopTime ? (byte)1 : (byte)0); // m_LoopTime
+            }
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlend
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlendOrientation
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlendPositionY
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_LoopBlendPositionXZ
+            if (hasStartAtOrigin) outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_StartAtOrigin
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_KeepOriginalOrientation
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_KeepOriginalPositionY
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_KeepOriginalPositionXZ
+            outMs.WriteByte(reader.ReadBoolean() ? (byte)1 : (byte)0); // m_HeightFromFeet
+            reader.AlignStream();
             EndianWriteHelper.WriteAlign4(outMs);
         }
 
-        // Preserve pptrCurveMapping verbatim
-        long pptrMapStart = reader.Position;
-        int oldPptrMapCount = reader.ReadInt32();
-        for (int i = 0; i < oldPptrMapCount; i++) _ = new PPtr<Object>(reader);
-        outMs.Write(objBytes, checked((int)pptrMapStart), checked((int)(reader.Position - pptrMapStart)));
+        // m_ClipBindingConstant (4.3+)
+        if (profile.HasAnimationClipClipBindingConstant)
+        {
+            int oldBindingCount = reader.ReadInt32();
+            reader.CheckArrayLength(oldBindingCount);
+            for (int i = 0; i < oldBindingCount; i++) _ = new GenericBinding(reader);
 
-        // 14) m_HasGenericRootTransform, m_HasMotionFloatCurves (2018.3+)
+            EndianWriteHelper.WriteInt32(outMs, settings.GenericBindings.Count, isBigEndian);
+            foreach (var b in settings.GenericBindings)
+            {
+                EndianWriteHelper.WriteUInt32(outMs, b.PathHash, isBigEndian);
+                EndianWriteHelper.WriteUInt32(outMs, b.Attribute, isBigEndian);
+                EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian); // script.m_FileID
+                if (hasPPtr64BitPathId) EndianWriteHelper.WriteInt64(outMs, 0L, isBigEndian); // script.m_PathID
+                else EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
+                if (bindingTypeIsInt) EndianWriteHelper.WriteInt32(outMs, (int)b.TypeId, isBigEndian);
+                else EndianWriteHelper.WriteUInt16(outMs, checked((ushort)(int)b.TypeId), isBigEndian);
+                outMs.WriteByte(b.CustomType);
+                outMs.WriteByte(b.IsPPtrCurve);
+                if (bindingHasIsIntCurve) outMs.WriteByte(b.IsIntCurve);
+                if (bindingHasIsSerRefCurve) outMs.WriteByte(b.IsSerializeReferenceCurve);
+                if (bindingHasMetaData) EndianWriteHelper.WriteUInt16(outMs, 0, isBigEndian);
+                EndianWriteHelper.WriteAlign4(outMs);
+            }
+
+            // Preserve pptrCurveMapping verbatim
+            long pptrMapStart = reader.Position;
+            int oldPptrMapCount = reader.ReadInt32();
+            reader.CheckArrayLength(oldPptrMapCount);
+            for (int i = 0; i < oldPptrMapCount; i++) _ = new PPtr<Object>(reader);
+            outMs.Write(objBytes, checked((int)pptrMapStart), checked((int)(reader.Position - pptrMapStart)));
+        }
+
+        // m_HasGenericRootTransform, m_HasMotionFloatCurves (2018.3+)
         if (hasGenericRootFlags)
         {
             _ = reader.ReadBoolean();
@@ -2040,13 +2248,14 @@ public static class AnimationClipEditor
             EndianWriteHelper.WriteAlign4(outMs);
         }
 
-        // 15) m_Events (preserve verbatim)
+        // m_Events (preserve verbatim)
         long eventsStart = reader.Position;
         int oldEventCount = reader.ReadInt32();
+        reader.CheckArrayLength(oldEventCount);
         for (int i = 0; i < oldEventCount; i++) _ = new AnimationEvent(reader);
-        if (version[0] >= 2017) reader.AlignStream();
+        if (profile.Major >= 2017) reader.AlignStream();
         outMs.Write(objBytes, checked((int)eventsStart), checked((int)(reader.Position - eventsStart)));
-        if (version[0] >= 2017) EndianWriteHelper.WriteAlign4(outMs);
+        if (profile.Major >= 2017) EndianWriteHelper.WriteAlign4(outMs);
 
         if (reader.Position != localInfo.byteSize)
         {
@@ -2124,6 +2333,7 @@ public static class AnimationClipEditor
         bool hasWeightedMode,
         bool hasRotationOrder,
         bool hasCurveFlags,
+        bool hasPPtr64BitPathId,
         bool isBigEndian)
     {
         EndianWriteHelper.WriteInt32(outMs, curves.Count, isBigEndian);
@@ -2150,7 +2360,8 @@ public static class AnimationClipEditor
             EndianWriteHelper.WriteAlignedString(outMs, c.Path, isBigEndian);
             EndianWriteHelper.WriteInt32(outMs, (int)c.ClassId, isBigEndian);
             EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
-            EndianWriteHelper.WriteInt64(outMs, 0L, isBigEndian);
+            if (hasPPtr64BitPathId) EndianWriteHelper.WriteInt64(outMs, 0L, isBigEndian);
+            else EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
             if (hasCurveFlags) EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
         }
     }
@@ -2182,24 +2393,53 @@ public static class AnimationClipEditor
             throw new InvalidDataException($"Edited AnimationClip PathID {pathId} not found during read-back verification.");
         }
 
+        var profile = UnityFormatProfile.FromSerializedFile(ownerFile);
+
         if (!string.Equals(clip.m_Name, settings.ClipName, StringComparison.Ordinal)
             || MathF.Abs(clip.m_SampleRate - settings.SampleRate) > 1e-4f
             || clip.m_WrapMode != settings.WrapMode
             || clip.m_Legacy != settings.Legacy
-            || clip.m_Compressed)
+            || (profile.HasAnimationClipV4AnimationType && clip.m_AnimationType != settings.AnimationType)
+            || clip.m_Compressed != settings.ExpectedCompressed)
         {
             throw new InvalidDataException("Edited AnimationClip header metadata failed read-back verification.");
         }
 
         if (clip.m_MuscleClip != null)
         {
+            bool loopTimeMismatch = profile.HasAnimationClipUseHighQualityCurve
+                && clip.m_MuscleClip.m_LoopTime != settings.LoopTime;
             if (MathF.Abs(clip.m_MuscleClip.m_StopTime - settings.StopTime) > 1e-4f
-                || clip.m_MuscleClip.m_LoopTime != settings.LoopTime
+                || loopTimeMismatch
                 || clip.m_MuscleClip.m_Clip.m_StreamedClip.curveCount != 0
                 || clip.m_MuscleClip.m_Clip.m_DenseClip.m_CurveCount != 0
                 || (clip.m_MuscleClip.m_Clip.m_ConstantClip?.data.Length ?? 0) != 0)
             {
                 throw new InvalidDataException("Edited AnimationClip m_MuscleClip state failed read-back verification.");
+            }
+        }
+
+        if (clip.m_ClipBindingConstant != null)
+        {
+            var actualBindings = clip.m_ClipBindingConstant.genericBindings;
+            if (actualBindings.Length != settings.GenericBindings.Count)
+            {
+                throw new InvalidDataException(
+                    $"Edited AnimationClip GenericBinding count mismatch ({actualBindings.Length} vs {settings.GenericBindings.Count}).");
+            }
+            for (int i = 0; i < actualBindings.Length; i++)
+            {
+                var actual = actualBindings[i];
+                var exp = settings.GenericBindings[i];
+                if (actual.path != exp.PathHash
+                    || actual.attribute != exp.Attribute
+                    || actual.typeID != exp.TypeId
+                    || actual.customType != exp.CustomType
+                    || actual.isPPtrCurve != exp.IsPPtrCurve)
+                {
+                    throw new InvalidDataException(
+                        $"Edited AnimationClip GenericBinding[{i}] failed read-back verification (typeID={actual.typeID} vs {exp.TypeId}).");
+                }
             }
         }
 
@@ -2209,9 +2449,10 @@ public static class AnimationClipEditor
         VerifyVector3Curves(clip.m_ScaleCurves, expected.ScaleCurves, "Scale");
         VerifyFloatCurves(clip.m_FloatCurves, expected.FloatCurves);
 
-        if (clip.m_CompressedRotationCurves.Length != 0)
+        if (clip.m_CompressedRotationCurves.Length != settings.ExpectedCompressedRotationCurveCount)
         {
-            throw new InvalidDataException("Edited AnimationClip still contains compressed rotation curves.");
+            throw new InvalidDataException(
+                $"Edited AnimationClip compressed rotation curve count mismatch ({clip.m_CompressedRotationCurves.Length} vs {settings.ExpectedCompressedRotationCurveCount}).");
         }
 
         // Verify exact byte consumption for both binary AnimationClip parser and TypeTree reader
@@ -2345,7 +2586,7 @@ public static class AnimationClipEditor
         return false;
     }
 
-    private static bool IsPathId64Bit(List<TypeTreeNode> nodes, int start, int end)
+    private static bool IsPathId64Bit(List<TypeTreeNode> nodes, int start, int end, bool defaultValue = true)
     {
         for (int i = start + 1; i < end; i++)
         {
@@ -2354,7 +2595,7 @@ public static class AnimationClipEditor
                 return nodes[i].m_Type is "SInt64" or "long long" or "UInt64" or "unsigned long long";
             }
         }
-        return true;
+        return defaultValue;
     }
 
     private static void WriteZeroPrimitive(Stream outMs, TypeTreeNode node, bool isBigEndian)

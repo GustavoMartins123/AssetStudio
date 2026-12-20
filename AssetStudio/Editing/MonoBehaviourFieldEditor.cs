@@ -17,7 +17,8 @@ public sealed record MonoBehaviourEditResult(
 
 /// <summary>
 /// TypeTree-driven verified MonoBehaviour field editor supporting scalar, string, nested struct,
-/// and indexed array/vector fields across standalone SerializedFiles (formats 22/23/26/28) and UnityFS bundles.
+/// and indexed array/vector fields across standalone SerializedFiles (formats 2-3, 5-23, 26, 28)
+/// and UnityFS, UnityWeb, and UnityRaw bundles.
 /// </summary>
 public static class MonoBehaviourFieldEditor
 {
@@ -54,7 +55,24 @@ public static class MonoBehaviourFieldEditor
         long pathId,
         IReadOnlyList<MonoBehaviourFieldPatch> patches,
         string outputBundlePath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.None,
+        UnityFsCompressionMode compression,
+        TypeTree? externalTypeTree = null) =>
+        WriteBundleEditedCopy(
+            sourceBundlePath,
+            serializedEntryName,
+            pathId,
+            patches,
+            outputBundlePath,
+            (UnityFsCompressionMode?)compression,
+            externalTypeTree);
+
+    public static MonoBehaviourEditResult WriteBundleEditedCopy(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        IReadOnlyList<MonoBehaviourFieldPatch> patches,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression = null,
         TypeTree? externalTypeTree = null)
     {
         ValidatePatches(patches);
@@ -67,7 +85,7 @@ public static class MonoBehaviourFieldEditor
         var staging = Directory.CreateTempSubdirectory("AssetStudioMono-");
         try
         {
-            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+            var repack = BundleRepackDispatcher.RepackBundleStreaming(
                 sourceBundlePath,
                 outputBundlePath,
                 bundle =>

@@ -38,15 +38,39 @@ public static partial class MeshEditor
         VerifyReadBack(mesh, expected, proof);
     }
 
+    private static float[]? ReadMeshAttribute(Mesh mesh, VertexSemantic semantic) => semantic switch
+    {
+        VertexSemantic.Position => mesh.m_Vertices,
+        VertexSemantic.Normal => mesh.m_Normals,
+        VertexSemantic.Tangent => mesh.m_Tangents,
+        VertexSemantic.Color => mesh.m_Colors,
+        >= VertexSemantic.UV0 and <= VertexSemantic.UV7 => mesh.GetUV((int)(semantic - VertexSemantic.UV0)),
+        _ => throw new ArgumentOutOfRangeException(nameof(semantic))
+    };
+
     internal static void VerifyReadBack(Mesh mesh, MeshReplacementSpec expected, VertexWriteProof? proof)
     {
         if (proof == null) throw new InvalidDataException("No planned vertex layout to verify.");
+        var profile = mesh.reader != null
+            ? UnityFormatProfile.FromObjectReader(mesh.reader)
+            : CreateLayoutProfile(mesh.version);
         var layout = MeshVertexLayout.From(mesh);
         if (layout.VertexCount != expected.VertexCount || layout.StreamPath != proof.StreamPath
             || (layout.StreamSize == 0 ? layout.InlineDataSize : layout.StreamSize) != proof.Layout.InlineDataSize
             || !layout.Channels.SequenceEqual(proof.Layout.Channels)
             || !layout.Streams.SequenceEqual(proof.Layout.Streams))
             throw new InvalidDataException("Vertex channels, streams, resource path or payload length changed on read-back.");
+
+        if (profile.HasMeshCurrentChannels)
+        {
+            uint expectedCurrentChannels = 0;
+            foreach (var s in proof.Layout.Streams)
+            {
+                expectedCurrentChannels |= s.ChannelMask;
+            }
+            if (mesh.m_VertexData!.m_CurrentChannels != expectedCurrentChannels)
+                throw new InvalidDataException("Mesh m_CurrentChannels mask changed on read-back.");
+        }
 
         mesh.EnsureProcessed();
         if (mesh.m_VertexCount != expected.VertexCount || mesh.m_SubMeshes.Length != expected.SubMeshes.Length
@@ -58,7 +82,9 @@ public static partial class MeshEditor
             var sub = mesh.m_SubMeshes[i];
             var planned = expected.SubMeshes[i];
             if (sub.firstByte != checked(planned.FirstIndex * (expected.Use32BitIndices ? 4u : 2u))
-                || sub.indexCount != planned.IndexCount || sub.baseVertex != 0
+                || sub.indexCount != planned.IndexCount
+                || sub.baseVertex != 0
+                || (profile.HasMeshSubMeshTriangleCount && sub.triangleCount != planned.IndexCount / 3u)
                 || sub.firstVertex != planned.FirstVertex || sub.vertexCount != planned.VertexCount
                 || sub.topology != GfxPrimitiveType.Triangles || sub.localAABB == null
                 || !sub.localAABB.m_Center.Equals(planned.LocalAabbCenter)
@@ -66,30 +92,37 @@ public static partial class MeshEditor
                 throw new InvalidDataException($"Submesh {i} has incorrect ranges, topology or bounds.");
         }
 
-        for (int i = 0; i < 12; i++)
+        var schema = profile.MeshChannelSchema;
+        int geometryChannelCount = schema switch
         {
-            var actual = i switch
-            {
-                0 => mesh.m_Vertices, 1 => mesh.m_Normals, 2 => mesh.m_Tangents, 3 => mesh.m_Colors,
-                _ => mesh.GetUV(i - 4)
-            };
-            var values = Attribute(expected, i);
+            MeshChannelSchema.Channels6_4x => 6,
+            MeshChannelSchema.Channels8_5xTo2017 => 8,
+            MeshChannelSchema.Channels14_2018Plus => 12,
+            _ => throw new NotSupportedException($"Unsupported mesh channel schema '{schema}'.")
+        };
+
+        for (int i = 0; i < geometryChannelCount; i++)
+        {
+            var semantic = SemanticForChannel(schema, i);
+            var actual = ReadMeshAttribute(mesh, semantic);
+            var values = Attribute(expected, semantic);
             var channel = layout.Channels[i];
             if ((values == null) != (channel.Dimension == 0)
                 || (actual?.Length ?? 0) != checked(expected.VertexCount * channel.Dimension))
-                throw new InvalidDataException($"Unexpected attribute length for channel {i}.");
+                throw new InvalidDataException($"Unexpected attribute length for channel {i} ({semantic}).");
             if (values == null) continue;
-            int width = Width(i);
+            var canonicalFormat = MeshHelper.ToVertexFormat(channel.Format, mesh.version);
+            int width = Width(semantic);
             for (int vertex = 0; vertex < expected.VertexCount; vertex++)
             for (int k = 0; k < channel.Dimension; k++)
             {
-                float target = k < width ? StoredValue(values[vertex * width + k], (MeshHelper.VertexFormat)channel.Format) : 0;
+                float target = k < width ? StoredValue(values[vertex * width + k], canonicalFormat) : 0;
                 if (actual![vertex * channel.Dimension + k] != target)
-                    throw new InvalidDataException($"Channel {i} changed at vertex {vertex}, component {k}.");
+                    throw new InvalidDataException($"Channel {i} ({semantic}) changed at vertex {vertex}, component {k}.");
             }
         }
         if (!SHA256.HashData(mesh.m_VertexData!.m_DataSize).AsSpan().SequenceEqual(proof.Digest))
             throw new InvalidDataException("Packed vertex bytes differ from the write plan.");
-        VerifyDeformation(mesh, expected);
+        VerifyDeformation(mesh, expected, profile);
     }
 }

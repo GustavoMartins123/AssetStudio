@@ -73,13 +73,14 @@ internal sealed record MeshVertexLayout(
                 if (!occupied.Add((channel.Stream, offset)))
                     throw new InvalidDataException($"Vertex channel {channel.Index} overlaps a channel in stream {channel.Stream}.");
         }
+        uint streamAlign = version is { Length: > 0 } && version[0] < 5 ? 4u : 16u;
         ulong required = 0;
         foreach (var s in Streams)
         {
             if (s.Stride > byte.MaxValue)
                 throw new InvalidDataException($"Vertex stream {s.Index} stride {s.Stride} exceeds 255 bytes.");
             if (s.ByteSize == 0) continue;
-            if (s.Offset < required || s.Offset % 16 != 0)
+            if (s.Offset < required || s.Offset % streamAlign != 0)
                 throw new InvalidDataException($"Invalid vertex stream {s.Index} offset {s.Offset}.");
             required = checked((ulong)s.Offset + s.ByteSize);
         }
@@ -111,9 +112,10 @@ internal sealed class MeshResourceArchive
         _staged = workingEntries;
         foreach (var node in bundle.DirectoryNodes)
         {
-            if ((node.flags & 4) != 0) _serializedEntries.Add(node.path);
+            bool isSerialized = UnityFsEditEntries.IsSerializedNode(bundle, node);
+            if (isSerialized) _serializedEntries.Add(node.path);
             if (node.path == entry) continue;
-            if ((node.flags & 4) == 0)
+            if (!isSerialized)
             {
                 if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
                     _resources.Add(node.path, node);
@@ -184,9 +186,10 @@ internal sealed class MeshStreamingResourceArchive
         _stagedFiles = workingEntryFiles;
         foreach (var node in bundle.DirectoryNodes)
         {
-            if ((node.flags & 4) != 0) _serializedEntries.Add(node.path);
+            bool isSerialized = UnityFsEditEntries.IsSerializedNode(bundle, node);
+            if (isSerialized) _serializedEntries.Add(node.path);
             if (node.path == entry) continue;
-            if ((node.flags & 4) == 0)
+            if (!isSerialized)
             {
                 if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
                     && (removedResources == null || !removedResources.Contains(node.path)))
@@ -420,6 +423,7 @@ internal static class MeshResourceRepacker
                 }
             }
 
+            var profile = UnityFormatProfile.FromSerializedFile(context.SerializedFile);
             bool preserveOffsets = EditFormatCapabilities.UsesSharedTypeTrees(context.SerializedFile.header.m_Version);
             PackSidecarStreaming(
                 name,
@@ -435,6 +439,7 @@ internal static class MeshResourceRepacker
                 plan,
                 siblingMoves,
                 preserveOffsets,
+                profile.MaxStreamingInfoOffset,
                 stagingDirectory,
                 ref stageSeq);
         }
@@ -493,8 +498,10 @@ internal static class MeshResourceRepacker
                     CollectReferences(bytes, file, name, path, key, null, references, schemas);
                 }
             }
+            var profile = UnityFormatProfile.FromSerializedFile(context.SerializedFile);
             PackSidecar(name, path, previous, replacement, original, references, plan, siblingMoves,
-                preserveOffsets: EditFormatCapabilities.UsesSharedTypeTrees(context.SerializedFile.header.m_Version));
+                preserveOffsets: EditFormatCapabilities.UsesSharedTypeTrees(context.SerializedFile.header.m_Version),
+                maxOffset: profile.MaxStreamingInfoOffset);
         }
     }
 
@@ -521,6 +528,7 @@ internal static class MeshResourceRepacker
         MeshStreamingResourcePlan result,
         Dictionary<string, List<MeshResourceMove>> siblingPlans,
         bool preserveOffsets,
+        long maxOffset,
         string stagingDirectory,
         ref int stageSeq)
     {
@@ -574,7 +582,9 @@ internal static class MeshResourceRepacker
                     alignment: 16,
                     descriptorPath: path,
                     bundleEntryName: bundleEntryName,
-                    overwriteOutput: true));
+                    overwriteOutput: true,
+                    maxOffset: maxOffset),
+                maxOffset: maxOffset);
             result.Offset = checked((ulong)patchResult.Descriptor.Offset);
             result.Sidecars.Add(new StagedMeshSidecar(name, patchResult.OutputResourcePath, RemovesUnusedResource: false));
             return;
@@ -599,7 +609,9 @@ internal static class MeshResourceRepacker
                     alignment: 16,
                     descriptorPath: path,
                     bundleEntryName: bundleEntryName,
-                    overwriteOutput: true));
+                    overwriteOutput: true,
+                    maxOffset: maxOffset),
+                maxOffset: maxOffset);
             result.Offset = checked((ulong)patchResult.Descriptor.Offset);
             result.Sidecars.Add(new StagedMeshSidecar(name, patchResult.OutputResourcePath, RemovesUnusedResource: false));
             return;
@@ -617,6 +629,8 @@ internal static class MeshResourceRepacker
             {
                 var (offset, size) = group.Key;
                 long alignedCursor = SerializedFileObjectPatcher.Align64(cursor, 16);
+                if (alignedCursor > maxOffset)
+                    throw new OverflowException($"Compacted .resS offset ({alignedCursor}) exceeds maximum representable offset ({maxOffset}).");
                 long pad = alignedCursor - cursor;
                 if (pad > 0)
                 {
@@ -655,7 +669,9 @@ internal static class MeshResourceRepacker
                     alignment: 16,
                     descriptorPath: path,
                     bundleEntryName: bundleEntryName,
-                    overwriteOutput: true));
+                    overwriteOutput: true,
+                    maxOffset: maxOffset),
+                maxOffset: maxOffset);
             result.Offset = checked((ulong)patchResult.Descriptor.Offset);
             result.Sidecars.Add(new StagedMeshSidecar(name, patchResult.OutputResourcePath, RemovesUnusedResource: false));
         }
@@ -667,7 +683,7 @@ internal static class MeshResourceRepacker
 
     private static void PackSidecar(string name, string path, MeshVertexLayout? layout, byte[]? vertices,
         byte[]? original, List<Reference> references, MeshResourcePlan result,
-        Dictionary<string, List<MeshResourceMove>> siblingPlans, bool preserveOffsets)
+        Dictionary<string, List<MeshResourceMove>> siblingPlans, bool preserveOffsets, long maxOffset)
     {
         // Identical ranges can be shared. Keep a single copy, in original order.
         // A partial overlap is ambiguous and must not be silently reinterpreted.
@@ -694,6 +710,8 @@ internal static class MeshResourceRepacker
                 return;
             }
             long offset = SerializedFileObjectPatcher.Align64(original.LongLength, 16);
+            if (offset > maxOffset)
+                throw new OverflowException($"Mesh .resS offset ({offset}) exceeds maximum representable offset ({maxOffset}).");
             long size = checked(offset + vertices.Length);
             if (size > Array.MaxLength)
                 throw new NotSupportedException("Mesh resource cannot fit in a single byte array.");
@@ -705,7 +723,12 @@ internal static class MeshResourceRepacker
             return;
         }
         long start = vertices == null ? 0 : SerializedFileObjectPatcher.Align64(length, 16);
-        if (vertices != null) length = checked(start + vertices.Length);
+        if (vertices != null)
+        {
+            if (start > maxOffset)
+                throw new OverflowException($"Mesh .resS offset ({start}) exceeds maximum representable offset ({maxOffset}).");
+            length = checked(start + vertices.Length);
+        }
         if (length > Array.MaxLength)
             throw new NotSupportedException("Updated .resS sidecar exceeds the editing size limit.");
         if (length == 0)
@@ -720,6 +743,8 @@ internal static class MeshResourceRepacker
         {
             var (offset, size) = group.Key;
             cursor = checked((int)SerializedFileObjectPatcher.Align64(cursor, 16));
+            if (cursor > maxOffset)
+                throw new OverflowException($"Compacted .resS offset ({cursor}) exceeds maximum representable offset ({maxOffset}).");
             original!.AsSpan((int)offset, (int)size).CopyTo(bytesOut.AsSpan(cursor));
             if (cursor != offset)
             {

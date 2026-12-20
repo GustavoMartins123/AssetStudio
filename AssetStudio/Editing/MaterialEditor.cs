@@ -42,9 +42,9 @@ public sealed record MaterialEditResult(
 
 /// <summary>
 /// Verified Unity <see cref="Material"/> property, texture-PPtr, keyword, shader, and render-state
-/// editor for standalone SerializedFiles (formats 22/23/26/28) and UnityFS bundles (None/LZ4/LZ4HC),
-/// supporting both TypeTree-driven (preserving Material Variants and trailing fields) and stripped
-/// binary Unity 2019–7000 layouts with full read-back verification.
+/// editor for standalone SerializedFiles and UnityFS/UnityWeb/UnityRaw bundles, supporting both
+/// TypeTree-driven (preserving Material Variants and trailing fields) and stripped binary Unity
+/// 3.x-7000.x layouts with full read-back verification.
 /// </summary>
 public static class MaterialEditor
 {
@@ -80,8 +80,34 @@ public static class MaterialEditor
         string serializedEntryName,
         long pathId,
         MaterialEditSpec spec,
+        string outputBundlePath) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, spec, outputBundlePath, compression: null);
+
+    public static MaterialEditResult WriteBundleEditedCopy(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        MaterialEditSpec spec,
         string outputBundlePath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC)
+        UnityFsCompressionMode compression) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, spec, outputBundlePath, compression);
+
+    public static MaterialEditResult WriteBundleEditedCopy(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        MaterialEditSpec spec,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression) =>
+        WriteBundleEditedCopyCore(sourceBundlePath, serializedEntryName, pathId, spec, outputBundlePath, compression);
+
+    private static MaterialEditResult WriteBundleEditedCopyCore(
+        string sourceBundlePath,
+        string serializedEntryName,
+        long pathId,
+        MaterialEditSpec spec,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression)
     {
         ValidateSpec(spec);
         if (string.IsNullOrWhiteSpace(sourceBundlePath))
@@ -103,7 +129,7 @@ public static class MaterialEditor
         var staging = Directory.CreateTempSubdirectory("AssetStudioMat-");
         try
         {
-            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+            var repack = UnityFsEditEntries.RepackStreaming(
                 sourceBundlePath,
                 outputBundlePath,
                 bundle =>
@@ -114,11 +140,7 @@ public static class MaterialEditor
                     var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
                     string stagedOriginalCab = Path.Combine(runDir, "original.assets");
                     string stagedEditedCab = Path.Combine(runDir, "edited.assets");
-                    using (var entryStream = new SubStream(bundle.BlocksStream!, target.offset, target.size, leaveOpen: true))
-                    using (var cabFs = new FileStream(stagedOriginalCab, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
-                    {
-                        StreamCopyHelper.CopyPooled(entryStream, cabFs);
-                    }
+                    UnityFsEditEntries.ExtractEntryToFile(bundle, target, stagedOriginalCab);
 
                     patchedCount = PatchSerializedFile(stagedOriginalCab, stagedEditedCab, pathId, spec);
                     return new[] { UnityFsStreamEntryMutation.FromFile(serializedEntryName, stagedEditedCab) };
@@ -161,14 +183,15 @@ public static class MaterialEditor
             ClassIDType.Material,
             ctx =>
             {
-                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
+                var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
+                ValidateEndianness(profile);
                 byte[] objBytes = ctx.ReadTargetObjectBytes();
                 var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
                 var typeTree = ctx.TargetInfo.serializedType?.m_Type;
                 bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
                 return hasTypeTree
-                    ? RewriteMaterialByTypeTree(ctx.SerializedFile, localInfo, objBytes, typeTree!, spec, state, isBigEndian)
-                    : RewriteMaterialBinary(ctx.SerializedFile, objBytes, spec, state, isBigEndian);
+                    ? RewriteMaterialByTypeTree(ctx.SerializedFile, profile, localInfo, objBytes, typeTree!, spec, state)
+                    : RewriteMaterialBinary(ctx.SerializedFile, profile, objBytes, spec, state);
             },
             verifyEditedObject: verifiedCtx =>
             {
@@ -206,14 +229,15 @@ public static class MaterialEditor
             ClassIDType.Material,
             ctx =>
             {
-                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
+                var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
+                ValidateEndianness(profile);
                 byte[] objBytes = ctx.FileBytes.AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize)).ToArray();
                 var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
                 var typeTree = ctx.TargetInfo.serializedType?.m_Type;
                 bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
                 return hasTypeTree
-                    ? RewriteMaterialByTypeTree(ctx.SerializedFile, localInfo, objBytes, typeTree!, spec, state, isBigEndian)
-                    : RewriteMaterialBinary(ctx.SerializedFile, objBytes, spec, state, isBigEndian);
+                    ? RewriteMaterialByTypeTree(ctx.SerializedFile, profile, localInfo, objBytes, typeTree!, spec, state)
+                    : RewriteMaterialBinary(ctx.SerializedFile, profile, objBytes, spec, state);
             },
             verifyEditedObject: (verifiedCtx, _) =>
             {
@@ -227,14 +251,12 @@ public static class MaterialEditor
         return edited;
     }
 
-    private static bool ValidateEndianness(SerializedFile file)
+    private static void ValidateEndianness(UnityFormatProfile profile)
     {
-        bool isBigEndian = file.header.m_Endianess != 0;
-        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(file.header.m_Version))
+        if (profile.IsBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(profile.Format))
         {
-            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)file.header.m_Version} for Material editing.");
+            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)profile.Format} for Material editing.");
         }
-        return isBigEndian;
     }
 
     private static ObjectInfo CreateLocalObjectInfo(ObjectInfo target) => new()
@@ -280,13 +302,14 @@ public static class MaterialEditor
 
     private static byte[] RewriteMaterialByTypeTree(
         SerializedFile file,
+        UnityFormatProfile profile,
         ObjectInfo localInfo,
         byte[] objBytes,
         TypeTree typeTree,
         MaterialEditSpec spec,
-        EditTrackingState state,
-        bool isBigEndian)
+        EditTrackingState state)
     {
+        bool isBigEndian = profile.IsBigEndian;
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
@@ -331,9 +354,16 @@ public static class MaterialEditor
                     RewriteValidKeywordsArrayByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state, isBigEndian);
                     break;
 
-                case "m_ShaderKeywords" when editKeywords && node.m_Type == "string":
+                case "m_ShaderKeywords" when editKeywords:
                     sawKeywords = true;
-                    RewriteShaderKeywordsStringByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state, isBigEndian);
+                    if (node.m_Type == "string")
+                    {
+                        RewriteShaderKeywordsStringByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state, isBigEndian);
+                    }
+                    else
+                    {
+                        RewriteValidKeywordsArrayByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state, isBigEndian);
+                    }
                     break;
 
                 case "m_EnableInstancingVariants" when spec.EnableInstancingVariants.HasValue:
@@ -384,6 +414,10 @@ public static class MaterialEditor
         }
         if (editKeywords && !sawKeywords)
         {
+            if (profile.MaterialKeywordStyle == MaterialKeywordStyle.None)
+            {
+                throw new NotSupportedException($"Material shader keywords require Unity 4.1 or newer (file is Unity {file.unityVersion}).");
+            }
             throw new InvalidDataException("Material TypeTree does not contain 'm_ValidKeywords' or 'm_ShaderKeywords'.");
         }
         if (spec.EnableInstancingVariants.HasValue && !sawEnableInstancing)
@@ -396,6 +430,10 @@ public static class MaterialEditor
         }
         if (spec.CustomRenderQueue.HasValue && !sawCustomRenderQueue)
         {
+            if (!profile.HasMaterialCustomRenderQueue)
+            {
+                throw new NotSupportedException("Material 'm_CustomRenderQueue' requires Unity 4.3 or newer.");
+            }
             throw new InvalidDataException("Material TypeTree does not contain 'm_CustomRenderQueue'.");
         }
         if (editSavedProperties && !sawSavedProperties)
@@ -479,17 +517,18 @@ public static class MaterialEditor
     {
         var root = nodes[nodeIndex];
         int end = nextSibling[nodeIndex];
-        if (nodeIndex + 1 >= end || nodes[nodeIndex + 1].m_Type != "Array")
+        int arrayIndex = root.m_Type == "Array" ? nodeIndex : nodeIndex + 1;
+        if (arrayIndex >= end || nodes[arrayIndex].m_Type != "Array")
         {
-            throw new InvalidDataException("Invalid 'm_ValidKeywords' Array TypeTree layout.");
+            throw new InvalidDataException($"Invalid '{root.m_Name}' Array TypeTree layout.");
         }
 
-        var arrayNode = nodes[nodeIndex + 1];
+        var arrayNode = nodes[arrayIndex];
         bool align = (root.m_MetaFlag & 0x4000) != 0 || (arrayNode.m_MetaFlag & 0x4000) != 0;
-        int elemIndex = nodeIndex + 3;
+        int elemIndex = arrayIndex + 2;
         if (elemIndex >= end || nodes[elemIndex].m_Type != "string")
         {
-            throw new InvalidDataException("Invalid 'm_ValidKeywords' element TypeTree layout.");
+            throw new InvalidDataException($"Invalid '{root.m_Name}' element TypeTree layout.");
         }
 
         int count = reader.ReadInt32();
@@ -500,7 +539,7 @@ public static class MaterialEditor
             int tmp = elemIndex;
             if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref tmp, out string kw, depth: 2))
             {
-                throw new InvalidDataException("Failed to read 'm_ValidKeywords' string element.");
+                throw new InvalidDataException($"Failed to read '{root.m_Name}' string element.");
             }
             existing.Add(kw);
         }
@@ -510,11 +549,7 @@ public static class MaterialEditor
         }
 
         var updated = ApplyKeywordEdits(existing, spec, state);
-        EndianWriteHelper.WriteInt32(outMs, updated.Count, isBigEndian);
-        foreach (var kw in updated)
-        {
-            EndianWriteHelper.WriteAlignedString(outMs, kw, isBigEndian);
-        }
+        WriteStringArray(outMs, updated, isBigEndian);
         if (align)
         {
             EndianWriteHelper.WriteAlign4(outMs);
@@ -1255,23 +1290,34 @@ public static class MaterialEditor
 
     private static byte[] RewriteMaterialBinary(
         SerializedFile file,
+        UnityFormatProfile profile,
         byte[] objBytes,
         MaterialEditSpec spec,
-        EditTrackingState state,
-        bool isBigEndian)
+        EditTrackingState state)
     {
-        var version = file.version;
-        bool pathIdIs64 = file.header.m_Version >= SerializedFileFormatVersion.Unknown_14;
+        bool isBigEndian = profile.IsBigEndian;
+        bool pathIdIs64 = profile.HasPPtr64BitPathId;
 
         using var inMs = new ReadOnlyMemoryStream(objBytes);
         using var br = new EndianBinaryReader(inMs, isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian);
         using var outMs = new MemoryStream(objBytes.Length + 256);
 
-        // 1) m_Name (aligned string)
+        int editorPrefixSize = profile.GetEditorExtensionPrefixByteSize();
+        if (editorPrefixSize > 0)
+        {
+            if (objBytes.Length < editorPrefixSize)
+            {
+                throw new InvalidDataException($"Material payload ({objBytes.Length} bytes) is shorter than EditorExtension prefix ({editorPrefixSize} bytes).");
+            }
+            outMs.Write(objBytes, 0, editorPrefixSize);
+            inMs.Position = editorPrefixSize;
+        }
+
+        // m_Name (aligned string)
         string name = ReadAlignedStringChecked(br, inMs, objBytes.Length);
         EndianWriteHelper.WriteAlignedString(outMs, name, isBigEndian);
 
-        // 2) m_Shader (PPtr<Shader>)
+        // m_Shader (PPtr<Shader>)
         int origShaderFileId = br.ReadInt32();
         long origShaderPathId = pathIdIs64 ? br.ReadInt64() : br.ReadInt32();
         if (spec.ShaderPPtr.HasValue)
@@ -1288,52 +1334,61 @@ public static class MaterialEditor
             else EndianWriteHelper.WriteInt32(outMs, checked((int)origShaderPathId), isBigEndian);
         }
 
-        // 3) Keywords
+        // Shader keywords by Unity version layout
         bool editKeywords = (spec.AddValidKeywords is { Count: > 0 }) || (spec.RemoveValidKeywords is { Count: > 0 });
-        if (version[0] > 2021 || (version[0] == 2021 && version[1] >= 3))
+        switch (profile.MaterialKeywordStyle)
         {
-            var validKeywords = ReadStringArrayChecked(br, inMs, objBytes.Length);
-            var updatedValid = editKeywords ? ApplyKeywordEdits(validKeywords, spec, state) : validKeywords;
-            EndianWriteHelper.WriteInt32(outMs, updatedValid.Count, isBigEndian);
-            foreach (var kw in updatedValid)
-            {
-                EndianWriteHelper.WriteAlignedString(outMs, kw, isBigEndian);
-            }
+            case MaterialKeywordStyle.ValidInvalidArrays:
+                {
+                    var validKeywords = ReadStringArrayChecked(br, inMs, objBytes.Length);
+                    var updatedValid = editKeywords ? ApplyKeywordEdits(validKeywords, spec, state) : validKeywords;
+                    WriteStringArray(outMs, updatedValid, isBigEndian);
 
-            // Preserve m_InvalidKeywords verbatim
-            var invalidKeywords = ReadStringArrayChecked(br, inMs, objBytes.Length);
-            EndianWriteHelper.WriteInt32(outMs, invalidKeywords.Count, isBigEndian);
-            foreach (var kw in invalidKeywords)
-            {
-                EndianWriteHelper.WriteAlignedString(outMs, kw, isBigEndian);
-            }
-        }
-        else if (version[0] >= 5)
-        {
-            string rawKeywords = ReadAlignedStringChecked(br, inMs, objBytes.Length);
-            if (editKeywords)
-            {
-                var updated = ApplyKeywordEdits(SplitShaderKeywords(rawKeywords), spec, state);
-                EndianWriteHelper.WriteAlignedString(outMs, string.Join(" ", updated), isBigEndian);
-            }
-            else
-            {
-                EndianWriteHelper.WriteAlignedString(outMs, rawKeywords, isBigEndian);
-            }
-        }
-        else if (editKeywords)
-        {
-            throw new NotSupportedException($"Keyword editing is not supported for stripped Unity {file.unityVersion} Material layout.");
+                    // Preserve m_InvalidKeywords verbatim
+                    var invalidKeywords = ReadStringArrayChecked(br, inMs, objBytes.Length);
+                    WriteStringArray(outMs, invalidKeywords, isBigEndian);
+                    break;
+                }
+
+            case MaterialKeywordStyle.SingleString:
+                {
+                    string rawKeywords = ReadAlignedStringChecked(br, inMs, objBytes.Length);
+                    if (editKeywords)
+                    {
+                        var updated = ApplyKeywordEdits(SplitShaderKeywords(rawKeywords), spec, state);
+                        EndianWriteHelper.WriteAlignedString(outMs, string.Join(" ", updated), isBigEndian);
+                    }
+                    else
+                    {
+                        EndianWriteHelper.WriteAlignedString(outMs, rawKeywords, isBigEndian);
+                    }
+                    break;
+                }
+
+            case MaterialKeywordStyle.StringArray:
+                {
+                    var shaderKeywords = ReadStringArrayChecked(br, inMs, objBytes.Length);
+                    var updatedKeywords = editKeywords ? ApplyKeywordEdits(shaderKeywords, spec, state) : shaderKeywords;
+                    WriteStringArray(outMs, updatedKeywords, isBigEndian);
+                    break;
+                }
+
+            case MaterialKeywordStyle.None:
+                if (editKeywords)
+                {
+                    throw new NotSupportedException($"Material shader keyword editing requires Unity 4.1 or newer (file is Unity {file.unityVersion}).");
+                }
+                break;
         }
 
-        // 4) m_LightmapFlags (5.0+)
-        if (version[0] >= 5)
+        // m_LightmapFlags (5.0+)
+        if (profile.HasMaterialLightmapFlags)
         {
             EndianWriteHelper.WriteUInt32(outMs, br.ReadUInt32(), isBigEndian);
         }
 
-        // 5) m_EnableInstancingVariants (5.6+) + m_DoubleSidedGI (2017+) + align4
-        if (version[0] > 5 || (version[0] == 5 && version[1] >= 6))
+        // m_EnableInstancingVariants (5.6+) + m_DoubleSidedGI (2017+) + align4
+        if (profile.HasMaterialInstancingAndDisabledPasses)
         {
             byte origInstancing = br.ReadByte();
             if (spec.EnableInstancingVariants.HasValue)
@@ -1346,7 +1401,7 @@ public static class MaterialEditor
                 outMs.WriteByte(origInstancing);
             }
 
-            if (version[0] >= 2017)
+            if (profile.HasMaterialDoubleSidedGI)
             {
                 byte origDoubleSided = br.ReadByte();
                 if (spec.DoubleSidedGI.HasValue)
@@ -1372,8 +1427,8 @@ public static class MaterialEditor
             throw new NotSupportedException("Material instancing/GI flags require Unity 5.6 or newer.");
         }
 
-        // 6) m_CustomRenderQueue (4.3+)
-        if (version[0] > 4 || (version[0] == 4 && version[1] >= 3))
+        // m_CustomRenderQueue (4.3+)
+        if (profile.HasMaterialCustomRenderQueue)
         {
             int origQueue = br.ReadInt32();
             if (spec.CustomRenderQueue.HasValue)
@@ -1391,8 +1446,8 @@ public static class MaterialEditor
             throw new NotSupportedException("Material 'm_CustomRenderQueue' requires Unity 4.3 or newer.");
         }
 
-        // 7) stringTagMap (5.1+) — preserve verbatim
-        if (version[0] > 5 || (version[0] == 5 && version[1] >= 1))
+        // stringTagMap (5.1+) - preserve verbatim
+        if (profile.HasMaterialStringTagMap)
         {
             int tagCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 8);
             EndianWriteHelper.WriteInt32(outMs, tagCount, isBigEndian);
@@ -1403,19 +1458,14 @@ public static class MaterialEditor
             }
         }
 
-        // 8) disabledShaderPasses (5.6+) — preserve verbatim
-        if (version[0] > 5 || (version[0] == 5 && version[1] >= 6))
+        // disabledShaderPasses (5.6+) - preserve verbatim
+        if (profile.HasMaterialInstancingAndDisabledPasses)
         {
             var disabledPasses = ReadStringArrayChecked(br, inMs, objBytes.Length);
-            EndianWriteHelper.WriteInt32(outMs, disabledPasses.Count, isBigEndian);
-            foreach (var pass in disabledPasses)
-            {
-                EndianWriteHelper.WriteAlignedString(outMs, pass, isBigEndian);
-            }
+            WriteStringArray(outMs, disabledPasses, isBigEndian);
         }
 
-        // 9) m_SavedProperties (UnityPropertySheet)
-        // 9a) m_TexEnvs
+        // m_SavedProperties (UnityPropertySheet): m_TexEnvs
         int texEnvCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 20);
         var texEnvs = new List<TexEnvEntry>(texEnvCount);
         for (int i = 0; i < texEnvCount; i++)
@@ -1442,8 +1492,8 @@ public static class MaterialEditor
             EndianWriteHelper.WriteSingle(outMs, entry.Offset.Y, isBigEndian);
         }
 
-        // 9b) m_Ints (2021.1+)
-        if (version[0] >= 2021)
+        // m_Ints (2021.1+)
+        if (profile.HasMaterialInts)
         {
             int intsCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 8);
             var ints = new List<KeyValuePair<string, int>>(intsCount);
@@ -1467,7 +1517,7 @@ public static class MaterialEditor
             throw new NotSupportedException("Material 'm_SavedProperties.m_Ints' requires Unity 2021.1 or newer.");
         }
 
-        // 9c) m_Floats
+        // m_Floats
         int floatsCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 8);
         var floats = new List<KeyValuePair<string, float>>(floatsCount);
         for (int i = 0; i < floatsCount; i++)
@@ -1485,7 +1535,7 @@ public static class MaterialEditor
             EndianWriteHelper.WriteSingle(outMs, kv.Value, isBigEndian);
         }
 
-        // 9d) m_Colors
+        // m_Colors
         int colorsCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 20);
         var colors = new List<KeyValuePair<string, Color>>(colorsCount);
         for (int i = 0; i < colorsCount; i++)
@@ -1506,8 +1556,8 @@ public static class MaterialEditor
             EndianWriteHelper.WriteSingle(outMs, kv.Value.A, isBigEndian);
         }
 
-        // 10) m_BuildTextureStacks (2020.1+) — preserve verbatim
-        if (version[0] >= 2020)
+        // m_BuildTextureStacks (2020.1+) - preserve verbatim
+        if (profile.HasMaterialBuildTextureStacks)
         {
             int stackCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 8);
             EndianWriteHelper.WriteInt32(outMs, stackCount, isBigEndian);
@@ -1524,6 +1574,15 @@ public static class MaterialEditor
         }
 
         return outMs.ToArray();
+    }
+
+    private static void WriteStringArray(Stream outMs, IReadOnlyList<string> values, bool isBigEndian)
+    {
+        EndianWriteHelper.WriteInt32(outMs, values.Count, isBigEndian);
+        for (int i = 0; i < values.Count; i++)
+        {
+            EndianWriteHelper.WriteAlignedString(outMs, values[i], isBigEndian);
+        }
     }
 
     private static void ApplyTextureEdits(
@@ -1646,9 +1705,10 @@ public static class MaterialEditor
         MaterialEditSpec spec,
         EditTrackingState state)
     {
+        var profile = UnityFormatProfile.FromSerializedFile(file);
         var typeTree = localInfo.serializedType?.m_Type;
         bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
-        EndianType endian = file.header.m_Endianess != 0 ? EndianType.BigEndian : EndianType.LittleEndian;
+        EndianType endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
 
         using var ms = new ReadOnlyMemoryStream(objBytes);
         using var fr = FileReader.OpenPlain("verify.assets", ms);
@@ -1738,12 +1798,18 @@ public static class MaterialEditor
             }
         }
 
-        // 7) Verify valid keywords
+        // Verify valid keywords
         if (state.ExpectedValidKeywords != null)
         {
-            IReadOnlyList<string> actualKeywords;
+            if (!material.m_ValidKeywords.SequenceEqual(state.ExpectedValidKeywords, StringComparer.Ordinal))
+            {
+                throw new InvalidDataException(
+                    $"Edited Material valid keywords mismatch: read [{string.Join(", ", material.m_ValidKeywords)}], expected [{string.Join(", ", state.ExpectedValidKeywords)}].");
+            }
+
             if (parsedTree != null)
             {
+                IReadOnlyList<string> actualTreeKeywords;
                 if (parsedTree.Contains("m_ValidKeywords"))
                 {
                     var list = parsedTree["m_ValidKeywords"] as IList
@@ -1753,27 +1819,36 @@ public static class MaterialEditor
                     {
                         kwList.Add(Convert.ToString(item, CultureInfo.InvariantCulture) ?? string.Empty);
                     }
-                    actualKeywords = kwList;
+                    actualTreeKeywords = kwList;
                 }
                 else if (parsedTree.Contains("m_ShaderKeywords"))
                 {
-                    string raw = Convert.ToString(parsedTree["m_ShaderKeywords"], CultureInfo.InvariantCulture) ?? string.Empty;
-                    actualKeywords = SplitShaderKeywords(raw);
+                    object? rawObj = parsedTree["m_ShaderKeywords"];
+                    if (rawObj is IList kwArray)
+                    {
+                        var kwList = new List<string>(kwArray.Count);
+                        foreach (var item in kwArray)
+                        {
+                            kwList.Add(Convert.ToString(item, CultureInfo.InvariantCulture) ?? string.Empty);
+                        }
+                        actualTreeKeywords = kwList;
+                    }
+                    else
+                    {
+                        string raw = Convert.ToString(rawObj, CultureInfo.InvariantCulture) ?? string.Empty;
+                        actualTreeKeywords = SplitShaderKeywords(raw);
+                    }
                 }
                 else
                 {
                     throw new InvalidDataException("Edited Material TypeTree contains neither 'm_ValidKeywords' nor 'm_ShaderKeywords'.");
                 }
-            }
-            else
-            {
-                actualKeywords = material.m_ValidKeywords;
-            }
 
-            if (!actualKeywords.SequenceEqual(state.ExpectedValidKeywords, StringComparer.Ordinal))
-            {
-                throw new InvalidDataException(
-                    $"Edited Material valid keywords mismatch: read [{string.Join(", ", actualKeywords)}], expected [{string.Join(", ", state.ExpectedValidKeywords)}].");
+                if (!actualTreeKeywords.SequenceEqual(state.ExpectedValidKeywords, StringComparer.Ordinal))
+                {
+                    throw new InvalidDataException(
+                        $"Edited Material TypeTree valid keywords mismatch: read [{string.Join(", ", actualTreeKeywords)}], expected [{string.Join(", ", state.ExpectedValidKeywords)}].");
+                }
             }
         }
 

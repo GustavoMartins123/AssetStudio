@@ -16,13 +16,26 @@ public static class BundleTextAssetEditor
         WriteRepackedCopy(sourcePath, serializedFile, pathId, content, outputPath, UnityFsCompressionMode.None, cancellationToken);
 
     public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
-        ReadOnlySpan<byte> content, string outputPath, UnityFsCompressionMode compression = UnityFsCompressionMode.None)
+        ReadOnlySpan<byte> content, string outputPath, UnityFsCompressionMode compression)
+    {
+        return WriteRepackedCopy(sourcePath, serializedFile, pathId, (ReadOnlyMemory<byte>)content.ToArray(), outputPath, (UnityFsCompressionMode?)compression);
+    }
+
+    public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
+        ReadOnlySpan<byte> content, string outputPath, UnityFsCompressionMode? compression = null)
     {
         return WriteRepackedCopy(sourcePath, serializedFile, pathId, (ReadOnlyMemory<byte>)content.ToArray(), outputPath, compression);
     }
 
     public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
-        ReadOnlyMemory<byte> content, string outputPath, UnityFsCompressionMode compression = UnityFsCompressionMode.None,
+        ReadOnlyMemory<byte> content, string outputPath, UnityFsCompressionMode compression,
+        CancellationToken cancellationToken = default)
+    {
+        return WriteRepackedCopy(sourcePath, serializedFile, pathId, content, outputPath, (UnityFsCompressionMode?)compression, cancellationToken);
+    }
+
+    public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
+        ReadOnlyMemory<byte> content, string outputPath, UnityFsCompressionMode? compression = null,
         CancellationToken cancellationToken = default)
     {
         using var input = new ReadOnlyMemoryStream(content);
@@ -30,14 +43,21 @@ public static class BundleTextAssetEditor
     }
 
     public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
-        Stream content, string outputPath, UnityFsCompressionMode compression = UnityFsCompressionMode.None,
+        Stream content, string outputPath, UnityFsCompressionMode compression,
+        CancellationToken cancellationToken = default)
+    {
+        return WriteRepackedCopy(sourcePath, serializedFile, pathId, content, outputPath, (UnityFsCompressionMode?)compression, cancellationToken);
+    }
+
+    public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
+        Stream content, string outputPath, UnityFsCompressionMode? compression = null,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var staging = Directory.CreateTempSubdirectory("AssetStudioText-");
         try
         {
-            return UnityFsBundleRepacker.RepackBundleStreaming(sourcePath, outputPath, bundle =>
+            return BundleRepackDispatcher.RepackBundleStreaming(sourcePath, outputPath, bundle =>
             {
                 var target = UnityFsEditEntries.SerializedNode(bundle, serializedFile);
                 string original = Path.Combine(staging.FullName, "original.assets");
@@ -52,7 +72,7 @@ public static class BundleTextAssetEditor
         }
         finally
         {
-            staging.Delete(recursive: true);
+            try { staging.Delete(recursive: true); } catch { }
         }
     }
 }

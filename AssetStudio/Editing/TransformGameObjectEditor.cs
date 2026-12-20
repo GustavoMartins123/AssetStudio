@@ -40,9 +40,9 @@ public sealed record GameObjectEditResult(
 
 /// <summary>
 /// Verified binary editor for Unity <see cref="Transform"/>, <see cref="RectTransform"/>, and
-/// <see cref="GameObject"/> assets across standalone SerializedFiles (formats 22/23/26/28) and UnityFS
-/// bundles (None/LZ4/LZ4HC, plaintext or reversible encrypted profiles), with optional Addressables
-/// catalog update and mandatory read-back verification.
+/// <see cref="GameObject"/> assets across standalone SerializedFiles (formats 2-3, 5-23, 26, 28)
+/// and UnityFS, UnityWeb, and UnityRaw bundles (plaintext or reversible encrypted profiles), with
+/// optional Addressables catalog update and mandatory read-back verification.
 /// </summary>
 public static class TransformGameObjectEditor
 {
@@ -66,9 +66,10 @@ public static class TransformGameObjectEditor
                 $"PathID {objInfo.m_PathID} has class {(ClassIDType)objInfo.classID}, expected Transform or RectTransform.");
         }
 
-        bool isBigEndian = IsBigEndian(sourceFile);
-        int pptrSize = GetPPtrByteSize(sourceFile);
-        int offset = GetEditorExtensionPrefixByteSize(sourceFile, pptrSize);
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
+        bool isBigEndian = profile.IsBigEndian;
+        int pptrSize = profile.PPtrByteSize;
+        int offset = profile.GetEditorExtensionPrefixByteSize();
         offset += pptrSize; // Component.m_GameObject
 
         const int transformCoreBytes = 16 + 12 + 12; // m_LocalRotation + m_LocalPosition + m_LocalScale
@@ -125,9 +126,11 @@ public static class TransformGameObjectEditor
                 $"PathID {objInfo.m_PathID} has class {(ClassIDType)objInfo.classID}, expected GameObject.");
         }
 
-        bool isBigEndian = IsBigEndian(sourceFile);
-        int pptrSize = GetPPtrByteSize(sourceFile);
-        int pos = GetEditorExtensionPrefixByteSize(sourceFile, pptrSize);
+        var profile = UnityFormatProfile.FromSerializedFile(sourceFile);
+        bool isBigEndian = profile.IsBigEndian;
+        int pptrSize = profile.PPtrByteSize;
+        int pos = profile.GetEditorExtensionPrefixByteSize();
+        long alignBase = objInfo.byteStart & 3L;
 
         EnsureReadable(originalObjectBytes.Length, pos, 4, "GameObject m_Component count");
         int componentCount = ReadInt32(originalObjectBytes.AsSpan(pos, 4), isBigEndian);
@@ -137,7 +140,10 @@ public static class TransformGameObjectEditor
             throw new InvalidDataException($"Invalid negative GameObject m_Component count ({componentCount}).");
         }
 
-        int componentEntrySize = IsUnityBefore5_5(sourceFile.version) ? 4 + pptrSize : pptrSize;
+        bool hasComponentPair = profile.IsStrippedVersion
+            ? profile.Format < SerializedFileFormatVersion.RefactoredClassId
+            : profile.HasGameObjectComponentPair;
+        int componentEntrySize = hasComponentPair ? 4 + pptrSize : pptrSize;
         long componentsByteLength = (long)componentCount * componentEntrySize;
         if (componentsByteLength > originalObjectBytes.Length - pos)
         {
@@ -153,11 +159,11 @@ public static class TransformGameObjectEditor
         pos += 4;
 
         int tuanjieStart = pos;
-        if (sourceFile.IsTuanjie)
+        if (profile.IsTuanjie)
         {
             EnsureReadable(originalObjectBytes.Length, pos, 1, "GameObject Tuanjie m_HasEditorInfo");
             pos += 1;
-            int pad = (4 - (pos & 3)) & 3;
+            int pad = (int)((4L - ((alignBase + pos) & 3L)) & 3L);
             EnsureReadable(originalObjectBytes.Length, pos, pad, "GameObject Tuanjie alignment padding");
             pos += pad;
         }
@@ -174,7 +180,7 @@ public static class TransformGameObjectEditor
         pos += origNameByteLen;
         if (origNameByteLen > 0)
         {
-            int namePad = (4 - (pos & 3)) & 3;
+            int namePad = (int)((4L - ((alignBase + pos) & 3L)) & 3L);
             EnsureReadable(originalObjectBytes.Length, pos, namePad, "GameObject m_Name alignment padding");
             pos += namePad;
         }
@@ -214,7 +220,7 @@ public static class TransformGameObjectEditor
             if (newNameBytes.Length > 0)
             {
                 outMs.Write(newNameBytes);
-                while ((outMs.Position & 3) != 0)
+                while (((alignBase + outMs.Position) & 3L) != 0)
                 {
                     outMs.WriteByte(0);
                 }
@@ -262,7 +268,7 @@ public static class TransformGameObjectEditor
         long pathId,
         TransformEditSpec spec,
         string outputPath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null)
     {
         ValidateTransformSpec(spec);
@@ -272,7 +278,7 @@ public static class TransformGameObjectEditor
         UnityFsRepackResult repack;
         try
         {
-            repack = UnityFsBundleRepacker.RepackBundleStreaming(
+            repack = BundleRepackDispatcher.RepackBundleStreaming(
                 sourcePath,
                 outputPath,
                 bundle =>
@@ -319,7 +325,7 @@ public static class TransformGameObjectEditor
         long pathId,
         GameObjectEditSpec spec,
         string outputPath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null)
     {
         ValidateGameObjectSpec(spec);
@@ -329,7 +335,7 @@ public static class TransformGameObjectEditor
         UnityFsRepackResult repack;
         try
         {
-            repack = UnityFsBundleRepacker.RepackBundleStreaming(
+            repack = BundleRepackDispatcher.RepackBundleStreaming(
                 sourcePath,
                 outputPath,
                 bundle =>
@@ -620,57 +626,130 @@ public static class TransformGameObjectEditor
 
     private static void VerifyEditedTransform(SerializedObjectContext ctx, TransformEditSpec spec)
     {
+        var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
         using var ms = new ReadOnlyMemoryStream(ctx.FileBytes);
         using var fr = FileReader.OpenPlain("transform_verify.assets", ms);
-        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+        fr.Endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
 
         VerifyEditedTransform(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
     }
 
     private static void VerifyEditedTransform(SerializedFileStreamObjectContext ctx, TransformEditSpec spec)
     {
+        var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
         using var fr = ctx.SerializedFile.reader.Clone();
-        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+        fr.Endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
 
         VerifyEditedTransform(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
     }
 
     private static void VerifyEditedTransform(SerializedFile serializedFile, ObjectInfo targetInfo, FileReader fr, TransformEditSpec spec)
     {
-        var objReader = new ObjectReader(fr, serializedFile, targetInfo);
-        objReader.Reset();
-        Transform parsed = targetInfo.classID == (int)ClassIDType.RectTransform
-            ? new RectTransform(objReader)
-            : new Transform(objReader);
+        var profile = UnityFormatProfile.FromSerializedFile(serializedFile);
+        if (profile.Platform == BuildTarget.NoTarget && profile.VersionAtLeast(2018, 3))
+        {
+            var objReader = new ObjectReader(fr, serializedFile, targetInfo);
+            objReader.Position = checked(targetInfo.byteStart + profile.GetEditorExtensionPrefixByteSize() + profile.PPtrByteSize);
+            Quaternion rot = objReader.ReadQuaternion();
+            Vector3 pos = objReader.ReadVector3();
+            Vector3 scale = objReader.ReadVector3();
 
-        VerifyTransformMatchesSpec(parsed, spec, targetInfo.m_PathID);
+            if (spec.LocalRotation.HasValue)
+            {
+                var expectedRot = NormalizeRotationIfNonZero(spec.LocalRotation.Value);
+                if (!QuaternionBitEqual(rot, expectedRot))
+                {
+                    throw new InvalidDataException($"Edited Transform PathID {targetInfo.m_PathID} m_LocalRotation failed read-back verification.");
+                }
+            }
+            if (spec.LocalPosition.HasValue && !Vector3BitEqual(pos, spec.LocalPosition.Value))
+            {
+                throw new InvalidDataException($"Edited Transform PathID {targetInfo.m_PathID} m_LocalPosition failed read-back verification.");
+            }
+            if (spec.LocalScale.HasValue && !Vector3BitEqual(scale, spec.LocalScale.Value))
+            {
+                throw new InvalidDataException($"Edited Transform PathID {targetInfo.m_PathID} m_LocalScale failed read-back verification.");
+            }
+        }
+        else
+        {
+            var objReader = new ObjectReader(fr, serializedFile, targetInfo);
+            objReader.Reset();
+            Transform parsed = targetInfo.classID == (int)ClassIDType.RectTransform
+                ? new RectTransform(objReader)
+                : new Transform(objReader);
+
+            VerifyTransformMatchesSpec(parsed, spec, targetInfo.m_PathID);
+        }
+
         VerifyTypeTreeConsumptionIfPresent(serializedFile, targetInfo, fr);
     }
 
     private static void VerifyEditedGameObject(SerializedObjectContext ctx, GameObjectEditSpec spec)
     {
+        var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
         using var ms = new ReadOnlyMemoryStream(ctx.FileBytes);
         using var fr = FileReader.OpenPlain("gameobject_verify.assets", ms);
-        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+        fr.Endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
 
         VerifyEditedGameObject(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
     }
 
     private static void VerifyEditedGameObject(SerializedFileStreamObjectContext ctx, GameObjectEditSpec spec)
     {
+        var profile = UnityFormatProfile.FromSerializedFile(ctx.SerializedFile);
         using var fr = ctx.SerializedFile.reader.Clone();
-        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+        fr.Endian = profile.IsBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
 
         VerifyEditedGameObject(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
     }
 
     private static void VerifyEditedGameObject(SerializedFile serializedFile, ObjectInfo targetInfo, FileReader fr, GameObjectEditSpec spec)
     {
-        var objReader = new ObjectReader(fr, serializedFile, targetInfo);
-        objReader.Reset();
-        var parsed = new GameObject(objReader);
+        var profile = UnityFormatProfile.FromSerializedFile(serializedFile);
+        if (profile.Platform == BuildTarget.NoTarget && profile.VersionAtLeast(2018, 3))
+        {
+            var objReader = new ObjectReader(fr, serializedFile, targetInfo);
+            objReader.Position = checked(targetInfo.byteStart + profile.GetEditorExtensionPrefixByteSize());
+            int compCount = objReader.ReadInt32();
+            objReader.CheckArrayLength(compCount);
+            bool hasComponentPair = profile.IsStrippedVersion
+                ? profile.Format < SerializedFileFormatVersion.RefactoredClassId
+                : profile.HasGameObjectComponentPair;
+            int entrySize = hasComponentPair ? 4 + profile.PPtrByteSize : profile.PPtrByteSize;
+            objReader.Position = checked(objReader.Position + (long)compCount * entrySize);
+            int layer = objReader.ReadInt32();
+            if (profile.IsTuanjie)
+            {
+                _ = objReader.ReadBoolean();
+                objReader.AlignStream();
+            }
+            string name = objReader.ReadAlignedString();
+            _ = objReader.ReadUInt16();
+            bool isActive = objReader.ReadBoolean();
 
-        VerifyGameObjectMatchesSpec(parsed, spec, targetInfo.m_PathID);
+            if (spec.IsActive.HasValue && isActive != spec.IsActive.Value)
+            {
+                throw new InvalidDataException($"Edited GameObject PathID {targetInfo.m_PathID} m_IsActive failed read-back verification.");
+            }
+            if (spec.Layer.HasValue && layer != spec.Layer.Value)
+            {
+                throw new InvalidDataException($"Edited GameObject PathID {targetInfo.m_PathID} m_Layer failed read-back verification.");
+            }
+            if (spec.Name != null && !string.Equals(name, spec.Name, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"Edited GameObject PathID {targetInfo.m_PathID} m_Name failed read-back verification.");
+            }
+        }
+        else
+        {
+            var objReader = new ObjectReader(fr, serializedFile, targetInfo);
+            objReader.Reset();
+            var parsed = new GameObject(objReader);
+
+            VerifyGameObjectMatchesSpec(parsed, spec, targetInfo.m_PathID);
+        }
+
         VerifyTypeTreeConsumptionIfPresent(serializedFile, targetInfo, fr);
     }
 
@@ -695,7 +774,7 @@ public static class TransformGameObjectEditor
     {
         if (string.IsNullOrWhiteSpace(serializedEntryName))
         {
-            var serializedNodes = bundle.DirectoryNodes.Where(static n => (n.flags & 4) != 0).ToList();
+            var serializedNodes = bundle.DirectoryNodes.Where(n => UnityFsEditEntries.IsSerializedNode(bundle, n)).ToList();
             if (serializedNodes.Count == 1)
             {
                 return serializedNodes[0];
@@ -705,14 +784,7 @@ public static class TransformGameObjectEditor
                 $"Bundle contains {serializedNodes.Count} serialized entries; specify an explicit serializedEntryName.");
         }
 
-        string trimmed = serializedEntryName.Trim();
-        var target = bundle.DirectoryNodes.SingleOrDefault(n => string.Equals(n.path, trimmed, StringComparison.Ordinal))
-            ?? throw new InvalidDataException($"No UnityFS entry named '{trimmed}'.");
-        if ((target.flags & 4) == 0)
-        {
-            throw new InvalidDataException($"UnityFS entry '{trimmed}' is not marked as serialized.");
-        }
-        return target;
+        return UnityFsEditEntries.SerializedNode(bundle, serializedEntryName.Trim());
     }
 
     private static AddressablesCatalogUpdateResult? TryUpdateCatalogOrRollback(string outputBundlePath, string? catalogPath)
@@ -780,22 +852,6 @@ public static class TransformGameObjectEditor
         sourcePath = Path.GetFullPath(sourcePath);
         outputPath = Path.GetFullPath(outputPath);
     }
-
-    private static bool IsBigEndian(SerializedFile sourceFile) =>
-        sourceFile.header.m_Version >= SerializedFileFormatVersion.Unknown_9
-            ? sourceFile.header.m_Endianess != 0
-            : (sourceFile.reader?.Endian == EndianType.BigEndian);
-
-    private static int GetPPtrByteSize(SerializedFile sourceFile) =>
-        sourceFile.header.m_Version < SerializedFileFormatVersion.Unknown_14 ? 8 : 12;
-
-    private static int GetEditorExtensionPrefixByteSize(SerializedFile sourceFile, int pptrSize) =>
-        sourceFile.m_TargetPlatform == BuildTarget.NoTarget
-            ? 4 + pptrSize + pptrSize
-            : 0;
-
-    private static bool IsUnityBefore5_5(int[]? version) =>
-        version is { Length: >= 2 } && (version[0] < 5 || (version[0] == 5 && version[1] < 5));
 
     private static void EnsureReadable(int length, int offset, int count, string fieldName)
     {

@@ -106,8 +106,8 @@ public sealed record BatchEditResult(
 
 /// <summary>
 /// Verified multi-asset batch editing engine that applies heterogeneous asset edits across a
-/// standalone Unity SerializedFile (formats 22/23/26/28) or UnityFS bundle (plaintext or encrypted with
-/// a reversible <see cref="DecryptionProfile"/>) in a single repack/re-encryption pass.
+/// legacy or modern standalone Unity SerializedFile or UnityFS/UnityWeb/UnityRaw bundle (plaintext or encrypted
+/// with a reversible <see cref="DecryptionProfile"/>) in a single repack/re-encryption pass.
 /// </summary>
 public static class BatchAssetEditor
 {
@@ -348,7 +348,20 @@ public static class BatchAssetEditor
         string sourceBundlePath,
         IReadOnlyList<BatchEditOperation> operations,
         string outputBundlePath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode compression,
+        CancellationToken cancellationToken = default) =>
+        WriteBundleBatchEditedCopy(
+            sourceBundlePath,
+            operations,
+            outputBundlePath,
+            (UnityFsCompressionMode?)compression,
+            cancellationToken);
+
+    public static BatchEditResult WriteBundleBatchEditedCopy(
+        string sourceBundlePath,
+        IReadOnlyList<BatchEditOperation> operations,
+        string outputBundlePath,
+        UnityFsCompressionMode? compression = null,
         CancellationToken cancellationToken = default)
     {
         ValidateOperations(operations);
@@ -393,7 +406,7 @@ public static class BatchAssetEditor
                     foreach (var node in bundle.DirectoryNodes)
                     {
                         nodesByPath[node.path] = node;
-                        if ((node.flags & 4) != 0)
+                        if (UnityFsEditEntries.IsSerializedNode(bundle, node))
                         {
                             serializedNodes.Add(node);
                         }
@@ -430,9 +443,9 @@ public static class BatchAssetEditor
                         {
                             throw new InvalidDataException($"No UnityFS entry named '{trimmed}'.");
                         }
-                        if ((target.flags & 4) == 0)
+                        if (!UnityFsEditEntries.IsSerializedNode(bundle, target))
                         {
-                            throw new InvalidDataException($"UnityFS entry '{trimmed}' is not marked as serialized.");
+                            throw new InvalidDataException($"Bundle entry '{trimmed}' is not marked as serialized.");
                         }
                         return target.path;
                     }
@@ -823,13 +836,19 @@ public static class BatchAssetEditor
                         storeSidecarFile(resourceName, updatedResourcePath);
                     }
 
+                    string audioSummary = audioOp.Spec.SupportsUnity5Plus
+                        ? string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"{audioOp.Spec.Channels}ch {audioOp.Spec.Frequency} Hz {audioOp.Spec.LengthSeconds:F2}s ({audioOp.Spec.CompressionFormat}), streamed={wroteStreamed}")
+                        : string.Create(
+                            CultureInfo.InvariantCulture,
+                            $"legacy {audioOp.Spec.LegacyPayloadLength:N0} byte(s) ({audioOp.Spec.LegacySoundType?.ToString() ?? "auto"}), streamed={wroteStreamed}");
+
                     summary = new BatchOperationSummary(
                         "AudioClip",
                         bundleEntryName,
                         audioOp.PathId,
-                        string.Create(
-                            CultureInfo.InvariantCulture,
-                            $"{audioOp.Spec.Channels}ch {audioOp.Spec.Frequency} Hz {audioOp.Spec.LengthSeconds:F2}s ({audioOp.Spec.CompressionFormat}), streamed={wroteStreamed}"));
+                        audioSummary);
                     verification = new VerificationTarget(bundleEntryName, audioOp, ExpectedStreamed: wroteStreamed);
                     return;
                 }
@@ -958,10 +977,14 @@ public static class BatchAssetEditor
                     {
                         var tex = sf.Objects.OfType<Texture2D>().SingleOrDefault(t => t.m_PathID == pathId)
                             ?? throw new InvalidDataException($"Edited Texture2D PathID {pathId} not found during batch read-back verification.");
+                        var texProfile = UnityFormatProfile.FromSerializedFile(sf);
+                        bool mipMatches = texProfile.HasTextureMipCount
+                            ? tex.m_MipCount == texOp.Spec.MipCount
+                            : tex.m_MipMap == (texOp.Spec.MipCount > 1);
                         if (tex.m_Width != texOp.Spec.Width
                             || tex.m_Height != texOp.Spec.Height
                             || tex.m_TextureFormat != texOp.Spec.Format
-                            || tex.m_MipCount != texOp.Spec.MipCount)
+                            || !mipMatches)
                         {
                             throw new InvalidDataException($"Edited Texture2D PathID {pathId} header metadata failed batch read-back verification.");
                         }
@@ -985,7 +1008,17 @@ public static class BatchAssetEditor
                     {
                         var clip = sf.Objects.OfType<AudioClip>().SingleOrDefault(a => a.m_PathID == pathId)
                             ?? throw new InvalidDataException($"Edited AudioClip PathID {pathId} not found during batch read-back verification.");
-                        if (clip.m_Channels != audioOp.Spec.Channels
+                        bool isLegacyAudio = clip.version is { Length: > 0 } && clip.version[0] < 5;
+                        if (isLegacyAudio)
+                        {
+                            if (clip.m_Size != audioOp.Spec.LegacyPayloadLength
+                                || (audioOp.Spec.LegacySoundType.HasValue && clip.m_Type != audioOp.Spec.LegacySoundType.Value)
+                                || (audioOp.Spec.LegacyAudioFormat.HasValue && clip.m_Format != audioOp.Spec.LegacyAudioFormat.Value))
+                            {
+                                throw new InvalidDataException($"Edited AudioClip PathID {pathId} legacy metadata failed batch read-back verification.");
+                            }
+                        }
+                        else if (clip.m_Channels != audioOp.Spec.Channels
                             || clip.m_Frequency != audioOp.Spec.Frequency
                             || clip.m_BitsPerSample != audioOp.Spec.BitsPerSample
                             || MathF.Abs(clip.m_Length - audioOp.Spec.LengthSeconds) > 1e-4f
@@ -999,7 +1032,9 @@ public static class BatchAssetEditor
                             throw new InvalidDataException(
                                 $"Edited AudioClip PathID {pathId} streaming state mismatch (expected streamed={target.ExpectedStreamed.Value}, actual={actualStreamed}).");
                         }
-                        using var expectedAudio = audioOp.Spec.OpenPayloadStream();
+                        using var expectedAudio = isLegacyAudio
+                            ? audioOp.Spec.OpenLegacyPayloadStream()
+                            : audioOp.Spec.OpenPayloadStream();
                         if (!ResourceMatchesStream(clip.m_AudioData, expectedAudio))
                         {
                             throw new InvalidDataException($"Edited AudioClip PathID {pathId} payload bytes failed batch read-back verification.");
