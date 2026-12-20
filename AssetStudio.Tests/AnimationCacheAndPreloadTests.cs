@@ -604,13 +604,7 @@ public sealed class AnimationCacheAndPreloadTests
         mesh.m_BindPose = new Matrix4x4[boneCount];
         for (var i = 0; i < boneCount; i++)
         {
-            mesh.m_BindPose[i] = new Matrix4x4(new float[]
-            {
-                1f, 0f, 0f, 0f,
-                0f, 1f, 0f, -i * 0.1f,
-                0f, 0f, 1f, 0f,
-                0f, 0f, 0f, 1f
-            });
+            mesh.m_BindPose[i] = Matrix4x4.Translate(new Vector3(0f, -i * 0.1f, 0f));
         }
 
         mesh.m_Skin = new BoneWeights4[vertexCount];

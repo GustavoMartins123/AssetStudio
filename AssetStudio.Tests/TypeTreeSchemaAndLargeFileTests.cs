@@ -105,6 +105,90 @@ namespace AssetStudio.Tests
             Assert.Empty(selfDiff.ModifiedFields);
         }
 
+        [Fact]
+        public void ResolveReferencedType_NamedRefTypes_UsesExternalResolverOnlyWhenEmbeddedTreeIsNullAndFailsClosedOnMissing()
+        {
+            var sfBytes = BuildFormat22SerializedFile("6000.5.10f1", Array.Empty<(long, int, byte[])>());
+            using var ms = new MemoryStream(sfBytes, writable: false);
+            using var reader = new FileReader("ref_types_test.assets", ms);
+            var sf = new SerializedFile(reader, new AssetsManager());
+
+            var embeddedTree = BuildTypeTree(
+                (0, "EmbeddedNode", "Base", -1, 0, 0),
+                (1, "int", "value", 4, 0, 0));
+            var externalTree = BuildTypeTree(
+                (0, "ExtractedNode", "Base", -1, 0, 0),
+                (1, "int", "value", 4, 0, 0));
+
+            byte[] scriptId = Convert.FromHexString("0102030405060708090A0B0C0D0E0F10");
+            byte[] oldHash = Convert.FromHexString("1112131415161718191A1B1C1D1E1F20");
+            byte[] typeTreeHash = Convert.FromHexString("2122232425262728292A2B2C2D2E2F30");
+
+            var embeddedEntry = new SerializedType
+            {
+                classID = 114,
+                m_ScriptTypeIndex = 0,
+                m_Type = embeddedTree,
+                m_KlassName = "EmbeddedNode",
+                m_NameSpace = "Demo",
+                m_AsmName = "Demo.dll"
+            };
+            var extractedNullTreeEntry = new SerializedType
+            {
+                classID = 114,
+                m_ScriptTypeIndex = 1,
+                m_Type = null,
+                m_ScriptID = scriptId,
+                m_OldTypeHash = oldHash,
+                m_TypeTreeHash = typeTreeHash,
+                m_KlassName = "ExtractedNode",
+                m_NameSpace = "Demo",
+                m_AsmName = "Demo.dll"
+            };
+            sf.m_RefTypes = new List<SerializedType> { embeddedEntry, extractedNullTreeEntry };
+
+            // 1. Embedded TypeTree present: returns exact entry without invoking externalResolver.
+            bool resolverCalled = false;
+            var resolvedEmbedded = TypeTreeHelper.ResolveReferencedType(
+                sf, "EmbeddedNode", "Demo", "Demo.dll",
+                (_, _, _) => { resolverCalled = true; return externalTree; });
+            Assert.Same(embeddedEntry, resolvedEmbedded);
+            Assert.False(resolverCalled);
+
+            // 2. Named entry with null m_Type (Unity 6000.5+ ExtractableTypeTree): resolves via externalResolver and preserves metadata.
+            resolverCalled = false;
+            var resolvedExtracted = TypeTreeHelper.ResolveReferencedType(
+                sf, "ExtractedNode", "Demo", "Demo.dll",
+                (_, _, _) => { resolverCalled = true; return externalTree; });
+            Assert.True(resolverCalled);
+            Assert.NotNull(resolvedExtracted);
+            Assert.Same(externalTree, resolvedExtracted!.m_Type);
+            Assert.Equal(114, resolvedExtracted.classID);
+            Assert.Equal((short)1, resolvedExtracted.m_ScriptTypeIndex);
+            Assert.Equal(scriptId, resolvedExtracted.m_ScriptID);
+            Assert.Equal(oldHash, resolvedExtracted.m_OldTypeHash);
+            Assert.Equal(typeTreeHash, resolvedExtracted.m_TypeTreeHash);
+            Assert.Equal("ExtractedNode", resolvedExtracted.m_KlassName);
+            Assert.Equal("Demo", resolvedExtracted.m_NameSpace);
+            Assert.Equal("Demo.dll", resolvedExtracted.m_AsmName);
+            Assert.Null(extractedNullTreeEntry.m_Type);
+
+            // 3. Named entry with null m_Type when externalResolver returns null: returns exact entry unchanged.
+            var resolvedUnresolved = TypeTreeHelper.ResolveReferencedType(
+                sf, "ExtractedNode", "Demo", "Demo.dll",
+                (_, _, _) => null);
+            Assert.Same(extractedNullTreeEntry, resolvedUnresolved);
+            Assert.Null(resolvedUnresolved!.m_Type);
+
+            // 4. Absent type while hasScriptNames is true: fails closed by returning null without invoking externalResolver.
+            resolverCalled = false;
+            var resolvedMissing = TypeTreeHelper.ResolveReferencedType(
+                sf, "MissingNode", "Demo", "Demo.dll",
+                (_, _, _) => { resolverCalled = true; return externalTree; });
+            Assert.Null(resolvedMissing);
+            Assert.False(resolverCalled);
+        }
+
         [Theory]
         [InlineData("5.6/fixture/StandaloneWindows64/lz4/fixture")]
         [InlineData("2017.4/fixture/StandaloneWindows64/lz4/fixture")]

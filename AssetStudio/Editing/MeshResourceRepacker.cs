@@ -313,7 +313,9 @@ internal static class MeshResourceRepacker
                     throw new InvalidDataException($"Cannot relocate nested StreamingInfo in PathID {info.m_PathID}.");
                 continue;
             }
-            StreamingInfo? stream = (ClassIDType)info.classID switch
+            var classId = (ClassIDType)info.classID;
+            if (IsBuiltInNonStreamingResSClass(classId)) continue;
+            StreamingInfo? stream = classId switch
             {
                 ClassIDType.Texture2D or ClassIDType.Cubemap => new Texture2D(reader).m_StreamData,
                 ClassIDType.Texture2DArray or ClassIDType.CubemapArray => new Texture2DArray(reader).m_StreamData,
@@ -327,6 +329,40 @@ internal static class MeshResourceRepacker
             AddReference(stream, info, file, data, entry, path, sibling, output);
         }
     }
+
+    private static bool IsBuiltInNonStreamingResSClass(ClassIDType classId) => classId is
+        ClassIDType.TextAsset
+        or ClassIDType.AssetBundle
+        or ClassIDType.AssetBundleManifest
+        or ClassIDType.ResourceManager
+        or ClassIDType.PreloadData
+        or ClassIDType.GameObject
+        or ClassIDType.Transform
+        or ClassIDType.RectTransform
+        or ClassIDType.Material
+        or ClassIDType.Shader
+        or ClassIDType.ComputeShader
+        or ClassIDType.MonoScript
+        or ClassIDType.MeshFilter
+        or ClassIDType.MeshRenderer
+        or ClassIDType.SkinnedMeshRenderer
+        or ClassIDType.PrefabInstance
+        or ClassIDType.Animator
+        or ClassIDType.AnimatorController
+        or ClassIDType.Avatar
+        or ClassIDType.Sprite
+        or ClassIDType.Font
+        or ClassIDType.PlayerSettings
+        or ClassIDType.BuildSettings
+        or ClassIDType.LightmapSettings
+        or ClassIDType.RenderSettings
+        or ClassIDType.TagManager
+        or ClassIDType.GraphicsSettings
+        or ClassIDType.QualitySettings
+        or ClassIDType.PhysicsManager
+        or ClassIDType.InputManager
+        or ClassIDType.AudioClip
+        or ClassIDType.VideoClip;
 
     private static void AddReference(StreamingInfo stream, ObjectInfo owner, SerializedFile file, ReadOnlySpan<byte> data,
         string entry, string path, string? sibling, List<Reference> output)

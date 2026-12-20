@@ -750,16 +750,39 @@ namespace AssetStudio
 
         // Unity serializes the e00, e01, ... fields of m_BindPose row by row.
         // Matrix4x4 stores columns contiguously, so a bulk read needs a transpose.
-        private static Matrix4x4[] ReadBindPoses(ObjectReader reader)
+        private static void TransposeBindPosesInPlace(Matrix4x4[]? poses)
         {
-            var poses = reader.ReadMatrixArray();
+            if (poses == null || poses.Length == 0)
+            {
+                return;
+            }
+
             foreach (ref var pose in poses.AsSpan())
             {
                 for (int row = 0; row < 4; row++)
                 for (int column = row + 1; column < 4; column++)
                     (pose[row, column], pose[column, row]) = (pose[column, row], pose[row, column]);
             }
+        }
+
+        private static Matrix4x4[] ReadBindPoses(ObjectReader reader)
+        {
+            var poses = reader.ReadMatrixArray();
+            TransposeBindPosesInPlace(poses);
             return poses;
+        }
+
+        /// <summary>
+        /// Converts a canonical Unity column-vector bind-pose matrix (translation in M03/M13/M23)
+        /// to a row-vector <see cref="System.Numerics.Matrix4x4"/> (translation in M41/M42/M43).
+        /// </summary>
+        public static System.Numerics.Matrix4x4 BindPoseToRowVectorNumerics(Matrix4x4 pose)
+        {
+            return new System.Numerics.Matrix4x4(
+                pose.M00, pose.M10, pose.M20, pose.M30,
+                pose.M01, pose.M11, pose.M21, pose.M31,
+                pose.M02, pose.M12, pose.M22, pose.M32,
+                pose.M03, pose.M13, pose.M23, pose.M33);
         }
 
         public Mesh(ObjectReader reader) : base(reader)
@@ -1134,6 +1157,7 @@ namespace AssetStudio
                         break;
                     case "m_BindPose":
                         m_BindPose = TypeTreeLayoutHelper.ReadMatrix4x4Array(nodes, nextSibling, reader, ref i);
+                        TransposeBindPosesInPlace(m_BindPose);
                         break;
                     case "m_BoneNameHashes":
                         m_BoneNameHashes = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref i);
@@ -2213,7 +2237,8 @@ namespace AssetStudio
             // Unity 2020+ stores variable influences in an offset table followed
             // by packed UNorm16-weight/UInt16-joint words. This table remains
             // authoritative when the GPU stream also contains four top slots.
-            if (!TryApplyVariableBoneCountWeights() && hasBlendIndices && !hasBlendWeights && m_Skin != null)
+            bool hasLegacyVariableBoneIndices = hasBlendIndices && !hasBlendWeights && blendIndicesDim == 2 && m_Skin != null;
+            if (!TryApplyVariableBoneCountWeights(hasLegacyVariableBoneIndices) && hasBlendIndices && !hasBlendWeights && m_Skin != null)
             {
                 if (blendIndicesDim == 2 && m_VariableBoneCountWeights != null && m_VariableBoneCountWeights.Length > 0)
                 {
@@ -2275,24 +2300,38 @@ namespace AssetStudio
             }
         }
 
-        private bool TryApplyVariableBoneCountWeights()
+        private bool TryApplyVariableBoneCountWeights(bool allowLegacyFallback)
         {
-            if (m_VariableBoneCountWeights == null
-                || m_VariableBoneCountWeights.Length < checked(m_VertexCount + 1)
-                || m_VariableBoneCountWeights[0] != checked((uint)m_VertexCount + 1u))
+            if (m_VertexCount <= 0
+                || m_VariableBoneCountWeights == null
+                || (long)m_VariableBoneCountWeights.Length < (long)m_VertexCount + 1L)
             {
                 return false;
             }
 
-            uint dataStart = m_VariableBoneCountWeights[0];
-            uint tableEnd = m_VariableBoneCountWeights[m_VertexCount];
-            if (dataStart < checked((uint)m_VertexCount + 1u)
-                || tableEnd > m_VariableBoneCountWeights.Length
-                || tableEnd < dataStart)
+            uint dataStart = (uint)m_VertexCount + 1u;
+            if (m_VariableBoneCountWeights[0] != dataStart)
             {
-                throw new InvalidDataException("Variable bone-weight offset table exceeds its payload.");
+                return false;
             }
-            if (m_Skin == null)
+
+            uint tableLength = (uint)m_VariableBoneCountWeights.Length;
+            uint prev = dataStart;
+            for (int vertex = 0; vertex < m_VertexCount; vertex++)
+            {
+                uint next = m_VariableBoneCountWeights[vertex + 1];
+                if (next < prev || next > tableLength)
+                {
+                    if (allowLegacyFallback)
+                    {
+                        return false;
+                    }
+                    throw new InvalidDataException($"Variable bone-weight range [{prev}, {next}) is invalid.");
+                }
+                prev = next;
+            }
+
+            if (m_Skin == null || m_Skin.Length < m_VertexCount)
             {
                 InitMSkin();
             }
@@ -2301,11 +2340,6 @@ namespace AssetStudio
             {
                 uint start = m_VariableBoneCountWeights[vertex];
                 uint end = m_VariableBoneCountWeights[vertex + 1];
-                if (start < dataStart || end < start || end > m_VariableBoneCountWeights.Length)
-                {
-                    throw new InvalidDataException($"Variable bone-weight range [{start}, {end}) is invalid.");
-                }
-
                 int count = checked((int)(end - start));
                 int slotCount = Math.Max(4, count);
                 var indices = new int[slotCount];
@@ -2316,6 +2350,7 @@ namespace AssetStudio
                     indices[i] = (int)(packed & 0xFFFFu);
                     weights[i] = (packed >> 16) / 65535f;
                 }
+                m_Skin[vertex] ??= new BoneWeights4();
                 m_Skin[vertex].boneIndex = indices;
                 m_Skin[vertex].weight = weights;
             }
@@ -2443,6 +2478,7 @@ namespace AssetStudio
                         Array.Copy(m_BindPoses_Unpacked, i * 16, buffer, 0, 16);
                         m_BindPose[i] = new Matrix4x4(buffer);
                     }
+                    TransposeBindPosesInPlace(m_BindPose);
                 }
             }
             //Normal

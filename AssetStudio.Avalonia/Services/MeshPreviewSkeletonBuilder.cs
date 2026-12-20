@@ -1049,13 +1049,18 @@ internal static class MeshPreviewSkeletonBuilder
             Array.Fill(deformChainMask, true);
         }
     }
+    public static global::OpenTK.Mathematics.Matrix4 BindPoseToOpenTkMatrix(AssetStudio.Matrix4x4 bindPose)
+    {
+        return new global::OpenTK.Mathematics.Matrix4(
+            bindPose.M00, bindPose.M10, bindPose.M20, bindPose.M30,
+            bindPose.M01, bindPose.M11, bindPose.M21, bindPose.M31,
+            bindPose.M02, bindPose.M12, bindPose.M22, bindPose.M32,
+            bindPose.M03, bindPose.M13, bindPose.M23, bindPose.M33);
+    }
+
     public static global::OpenTK.Mathematics.Vector3 GetBindPosePosition(AssetStudio.Matrix4x4 bindPose)
     {
-        var otkMat = new global::OpenTK.Mathematics.Matrix4(
-            bindPose.M00, bindPose.M01, bindPose.M02, bindPose.M03,
-            bindPose.M10, bindPose.M11, bindPose.M12, bindPose.M13,
-            bindPose.M20, bindPose.M21, bindPose.M22, bindPose.M23,
-            bindPose.M30, bindPose.M31, bindPose.M32, bindPose.M33);
+        var otkMat = BindPoseToOpenTkMatrix(bindPose);
         try
         {
             return otkMat.Inverted().ExtractTranslation();
@@ -1075,12 +1080,7 @@ internal static class MeshPreviewSkeletonBuilder
         restBonePositions = new global::OpenTK.Mathematics.Vector3[boneCount];
         for (var i = 0; i < boneCount; i++)
         {
-            var bp = bindPoses[i];
-            var otkMat = new global::OpenTK.Mathematics.Matrix4(
-                bp.M00, bp.M01, bp.M02, bp.M03,
-                bp.M10, bp.M11, bp.M12, bp.M13,
-                bp.M20, bp.M21, bp.M22, bp.M23,
-                bp.M30, bp.M31, bp.M32, bp.M33);
+            var otkMat = BindPoseToOpenTkMatrix(bindPoses[i]);
             try
             {
                 bindPoseInverses[i] = otkMat.Inverted();

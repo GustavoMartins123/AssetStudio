@@ -2995,8 +2995,7 @@ namespace AssetStudio
                         {
                             bone.Path = GetTransformPath(m_Transform);
                         }
-                        var convert = Matrix4x4.Scale(new Vector3(-1, 1, 1));
-                        bone.Matrix = convert * mesh.m_BindPose[i] * convert;
+                        bone.Matrix = ImportedBindPose(mesh.m_BindPose[i]);
                         iMesh.BoneList.Add(bone);
                     }
                 }
@@ -3012,8 +3011,7 @@ namespace AssetStudio
                         {
                             bone.Path = resolvedBonePath;
                         }
-                        var convert = Matrix4x4.Scale(new Vector3(-1, 1, 1));
-                        bone.Matrix = convert * mesh.m_BindPose[i] * convert;
+                        bone.Matrix = ImportedBindPose(mesh.m_BindPose[i]);
                         iMesh.BoneList.Add(bone);
                     }
                 }
@@ -4087,7 +4085,6 @@ namespace AssetStudio
                     && (iMesh.BoneList == null || iMesh.BoneList.Count == 0))
                 {
                     int boneCount = mesh.m_BindPose.Length;
-                    var convertMat = Matrix4x4.Scale(new Vector3(-1f, 1f, 1f));
                     iMesh.BoneList = new List<ImportedBone>(boneCount);
                     for (int b = 0; b < boneCount; b++)
                     {
@@ -4096,7 +4093,7 @@ namespace AssetStudio
                         iMesh.BoneList.Add(new ImportedBone
                         {
                             Path = boneFrame.Path,
-                            Matrix = convertMat * mesh.m_BindPose[b] * convertMat
+                            Matrix = ImportedBindPose(mesh.m_BindPose[b])
                         });
                     }
                 }
@@ -5220,7 +5217,6 @@ namespace AssetStudio
                     }
                 }
 
-                var convert = Matrix4x4.Scale(new Vector3(-1, 1, 1));
                 if (boneType == 1 && sMesh?.m_Bones != null)
                 {
                     var boneCount = sMesh.m_Bones.Length;
@@ -5232,7 +5228,7 @@ namespace AssetStudio
                         {
                             bone.Path = GetTransformPath(boneTransform);
                         }
-                        bone.Matrix = convert * mesh.m_BindPose[b] * convert;
+                        bone.Matrix = ImportedBindPose(mesh.m_BindPose[b]);
                         iMesh.BoneList.Add(bone);
                     }
                 }
@@ -5245,7 +5241,7 @@ namespace AssetStudio
                         var bone = new ImportedBone
                         {
                             Path = TryResolveBonePathFromHash(mesh.m_BoneNameHashes[b], out var resolvedBonePath) ? resolvedBonePath : null,
-                            Matrix = convert * mesh.m_BindPose[b] * convert
+                            Matrix = ImportedBindPose(mesh.m_BindPose[b])
                         };
                         iMesh.BoneList.Add(bone);
                     }
@@ -5285,7 +5281,7 @@ namespace AssetStudio
                         iMesh.BoneList.Add(new ImportedBone
                         {
                             Path = existingBone.Path,
-                            Matrix = convert * bp * convert
+                            Matrix = ImportedBindPose(bp)
                         });
                     }
                 }
@@ -5390,14 +5386,25 @@ namespace AssetStudio
             return false;
         }
 
+        // Mesh holds Unity column-vector matrices. ImportedBone is consumed by
+        // the exporters as a row-vector matrix in the reflected glTF/FBX basis.
+        private static Matrix4x4 ImportedBindPose(Matrix4x4 pose)
+        {
+            var row = new Matrix4x4();
+            for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                row[i, j] = (i == 0) != (j == 0) ? -pose[j, i] : pose[j, i];
+            return row;
+        }
+
         private static (Vector3 Translation, Quaternion Rotation, Vector3 Scale) ExtractUnityRestTrsFromBindPose(Matrix4x4 bp)
         {
-            // Direct index mapping matches AssetStudio.Matrix4x4 storage (row 3 = translation) to System.Numerics row-vector layout.
+            // This method returns Unity-space TRS. CreateFrame applies the basis change.
             var bindNumerics = new System.Numerics.Matrix4x4(
-                bp.M00, bp.M01, bp.M02, bp.M03,
-                bp.M10, bp.M11, bp.M12, bp.M13,
-                bp.M20, bp.M21, bp.M22, bp.M23,
-                bp.M30, bp.M31, bp.M32, bp.M33);
+                bp.M00, bp.M10, bp.M20, bp.M30,
+                bp.M01, bp.M11, bp.M21, bp.M31,
+                bp.M02, bp.M12, bp.M22, bp.M32,
+                bp.M03, bp.M13, bp.M23, bp.M33);
 
             if (System.Numerics.Matrix4x4.Invert(bindNumerics, out var restWorld))
             {

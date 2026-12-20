@@ -343,6 +343,97 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void Mesh_TryApplyVariableBoneCountWeights_HandlesEmptySkinAndLegacyPairBoneIndexCollision()
+        {
+            // (a) Non-null empty m_Skin with valid Unity 2020+ offset-table m_VariableBoneCountWeights
+            var emptySkinMesh = CreateUninitializedMesh(new[] { 2022, 3, 0 });
+            var vdEmpty = new VertexData();
+            vdEmpty.m_VertexCount = 2;
+            vdEmpty.m_Channels = new ChannelInfo[14];
+            for (int i = 0; i < 14; i++) vdEmpty.m_Channels[i] = new ChannelInfo();
+            vdEmpty.m_Channels[0] = new ChannelInfo { stream = 0, offset = 0, format = 0, dimension = 3 };
+            vdEmpty.m_Streams = new[]
+            {
+                new StreamInfo { channelMask = 1u << 0, offset = 0, stride = 12 }
+            };
+            vdEmpty.m_DataSize = new byte[24];
+            emptySkinMesh.m_Skin = Array.Empty<BoneWeights4>();
+            emptySkinMesh.m_VariableBoneCountWeights = new uint[]
+            {
+                3u, 4u, 6u,
+                (0xFFFFu << 16) | 2u,
+                (0x8000u << 16) | 1u,
+                (0x7FFFu << 16) | 3u
+            };
+            SetPrivateField(emptySkinMesh, "m_VertexData", vdEmpty);
+            emptySkinMesh.m_SubMeshes = Array.Empty<SubMesh>();
+            InvokePrivateMethod(emptySkinMesh, "ReadVertexData");
+
+            Assert.NotNull(emptySkinMesh.m_Skin);
+            Assert.Equal(2, emptySkinMesh.m_Skin!.Length);
+            Assert.Equal(2, emptySkinMesh.m_Skin[0].boneIndex[0]);
+            Assert.Equal(1.0f, emptySkinMesh.m_Skin[0].weight[0], 5);
+            Assert.Equal(1, emptySkinMesh.m_Skin[1].boneIndex[0]);
+            Assert.Equal(3, emptySkinMesh.m_Skin[1].boneIndex[1]);
+            Assert.Equal(0x8000 / 65535f, emptySkinMesh.m_Skin[1].weight[0], 5);
+            Assert.Equal(0x7FFF / 65535f, emptySkinMesh.m_Skin[1].weight[1], 5);
+
+            // (b) Legacy pair-format table where vertex 0 happens to have boneIdx == m_VertexCount + 1
+            var legacyMesh = CreateUninitializedMesh(new[] { 2019, 4, 0 });
+            var vdLegacy = new VertexData();
+            vdLegacy.m_VertexCount = 1;
+            vdLegacy.m_Channels = new ChannelInfo[14];
+            for (int i = 0; i < 14; i++) vdLegacy.m_Channels[i] = new ChannelInfo();
+            vdLegacy.m_Channels[0] = new ChannelInfo { stream = 0, offset = 0, format = 0, dimension = 3 };
+            vdLegacy.m_Channels[13] = new ChannelInfo { stream = 0, offset = 12, format = (byte)MeshHelper.VertexFormat.UInt32, dimension = 2 };
+            vdLegacy.m_Streams = new[]
+            {
+                new StreamInfo { channelMask = (1u << 0) | (1u << 13), offset = 0, stride = 20 }
+            };
+            vdLegacy.m_DataSize = new byte[20];
+            Buffer.BlockCopy(BitConverter.GetBytes(0u), 0, vdLegacy.m_DataSize, 12, 4);
+            Buffer.BlockCopy(BitConverter.GetBytes(6u), 0, vdLegacy.m_DataSize, 16, 4);
+
+            float[] expectedWeights = { 0.30f, 0.25f, 0.15f, 0.12f, 0.10f, 0.08f };
+            legacyMesh.m_VariableBoneCountWeights = new uint[12];
+            for (int k = 0; k < 6; k++)
+            {
+                legacyMesh.m_VariableBoneCountWeights[k * 2] = (uint)(k + 2); // vertex 0 boneIdx == m_VertexCount + 1 == 2
+                legacyMesh.m_VariableBoneCountWeights[k * 2 + 1] = BitConverter.SingleToUInt32Bits(expectedWeights[k]);
+            }
+            SetPrivateField(legacyMesh, "m_VertexData", vdLegacy);
+            legacyMesh.m_SubMeshes = Array.Empty<SubMesh>();
+            InvokePrivateMethod(legacyMesh, "ReadVertexData");
+
+            Assert.NotNull(legacyMesh.m_Skin);
+            Assert.Single(legacyMesh.m_Skin!);
+            Assert.Equal(6, legacyMesh.m_Skin![0].boneIndex.Length);
+            for (int k = 0; k < 6; k++)
+            {
+                Assert.Equal(k + 2, legacyMesh.m_Skin[0].boneIndex[k]);
+                Assert.Equal(expectedWeights[k], legacyMesh.m_Skin[0].weight[k], 5);
+            }
+
+            // (c) Genuinely corrupt Unity 2020+ offset table (no legacy blend-index channel) still throws InvalidDataException
+            var corruptMesh = CreateUninitializedMesh(new[] { 2022, 3, 0 });
+            var vdCorrupt = new VertexData();
+            vdCorrupt.m_VertexCount = 2;
+            vdCorrupt.m_Channels = new ChannelInfo[14];
+            for (int i = 0; i < 14; i++) vdCorrupt.m_Channels[i] = new ChannelInfo();
+            vdCorrupt.m_Channels[0] = new ChannelInfo { stream = 0, offset = 0, format = 0, dimension = 3 };
+            vdCorrupt.m_Streams = new[]
+            {
+                new StreamInfo { channelMask = 1u << 0, offset = 0, stride = 12 }
+            };
+            vdCorrupt.m_DataSize = new byte[24];
+            corruptMesh.m_VariableBoneCountWeights = new uint[] { 3u, 99u, 100u };
+            SetPrivateField(corruptMesh, "m_VertexData", vdCorrupt);
+            corruptMesh.m_SubMeshes = Array.Empty<SubMesh>();
+            var ex = Assert.Throws<TargetInvocationException>(() => InvokePrivateMethod(corruptMesh, "ReadVertexData"));
+            Assert.IsType<InvalidDataException>(ex.InnerException);
+        }
+
+        [Fact]
         public void TangentHandedness_4DUvStride_DuplicateBoneSlotMerge_AndVariableWeightsInFbx()
         {
             var mesh = CreateUninitializedMesh(new[] { 2022, 3, 0 });

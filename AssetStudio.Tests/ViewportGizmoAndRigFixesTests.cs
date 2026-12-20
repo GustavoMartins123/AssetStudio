@@ -1,10 +1,12 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using AssetStudio;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
@@ -353,22 +355,90 @@ namespace AssetStudio.Tests
             mesh.m_BoneNameHashes = new[] { 0x11111111u, 0x22222222u };
 
             // BindPose is inverse(boneRestWorld): bone0 at (0, -0.5, 0), bone1 at (0, +0.5, 0)
-            var bp0 = new Matrix4x4(new float[]
-            {
-                1, 0, 0, 0,
-                0, 1, 0, 0.5f,
-                0, 0, 1, 0,
-                0, 0, 0, 1
-            });
-            var bp1 = new Matrix4x4(new float[]
-            {
-                1, 0, 0, 0,
-                0, 1, 0, -0.5f,
-                0, 0, 1, 0,
-                0, 0, 0, 1
-            });
+            var bp0 = AssetStudio.Matrix4x4.Translate(new AssetStudio.Vector3(0f, 0.5f, 0f));
+            var bp1 = AssetStudio.Matrix4x4.Translate(new AssetStudio.Vector3(0f, -0.5f, 0f));
             mesh.m_BindPose = new[] { bp0, bp1 };
             return mesh;
+        }
+
+        [Fact]
+        public void RealFixture60005_BindPosePositionAndGltfExportIbm_MatchCanonicalColumnVectorLayout()
+        {
+            using var manager = new AssetsManager();
+            manager.LoadFiles(UnityFixtureCorpus.File("6000.5/fixture/StandaloneWindows64/lz4/fixture"));
+
+            var skinnedMesh = manager.assetsFileList
+                .SelectMany(sf => sf.Objects.OfType<Mesh>())
+                .Single(m => m.m_Name == "fixture_skinned");
+            skinnedMesh.EnsureProcessed();
+
+            Assert.NotNull(skinnedMesh.m_BindPose);
+            Assert.Equal(2, skinnedMesh.m_BindPose!.Length);
+            Assert.Equal(-0.5f, skinnedMesh.m_BindPose[1].M03, 5);
+            Assert.Equal(0f, skinnedMesh.m_BindPose[1].M30, 5);
+
+            var bone1Pos = MeshPreviewSkeletonBuilder.GetBindPosePosition(skinnedMesh.m_BindPose[1]);
+            Assert.Equal(0.5f, bone1Pos.X, 4);
+            Assert.Equal(0f, bone1Pos.Y, 4);
+            Assert.Equal(0f, bone1Pos.Z, 4);
+
+            var bindPoseInverses = MeshPreviewSkeletonBuilder.BuildBindPoseInverses(skinnedMesh.m_BindPose, 2, out var restPositions);
+            Assert.Equal(2, bindPoseInverses.Length);
+            Assert.Equal(0.5f, restPositions[1].X, 4);
+            Assert.Equal(0f, restPositions[1].Y, 4);
+            Assert.Equal(0f, restPositions[1].Z, 4);
+
+            var rootGo = manager.assetsFileList
+                .SelectMany(sf => sf.Objects.OfType<GameObject>())
+                .Single(go => go.m_Name == "FixtureRoot");
+
+            var tmpDir = Path.Combine(Path.GetTempPath(), "as_fixture_bindpose_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpDir);
+            try
+            {
+                using var conv = new ModelConverter(rootGo, ImageFormat.Png);
+                var glbPath = Path.Combine(tmpDir, "fixture.glb");
+                ModelExporter.ExportGltf(glbPath, conv, binary: true, skins: true, animation: false, blendShape: false, scaleFactor: 1f);
+
+                byte[] glb = File.ReadAllBytes(glbPath);
+                int jsonLength = BinaryPrimitives.ReadInt32LittleEndian(glb.AsSpan(12, 4));
+                using var doc = JsonDocument.Parse(glb.AsMemory(20, jsonLength));
+                var root = doc.RootElement;
+                var nodes = root.GetProperty("nodes");
+                var skin = root.GetProperty("skins")[0];
+                var joints = skin.GetProperty("joints");
+
+                int bone1JointIndex = -1;
+                for (int j = 0; j < joints.GetArrayLength(); j++)
+                {
+                    int nodeIdx = joints[j].GetInt32();
+                    if (nodes[nodeIdx].TryGetProperty("name", out var nameEl) && nameEl.GetString() == "bone1")
+                    {
+                        bone1JointIndex = j;
+                        break;
+                    }
+                }
+                Assert.True(bone1JointIndex >= 0, "Expected 'bone1' in exported glTF skin joints.");
+
+                var ibmAccessor = root.GetProperty("accessors")[skin.GetProperty("inverseBindMatrices").GetInt32()];
+                var ibmView = root.GetProperty("bufferViews")[ibmAccessor.GetProperty("bufferView").GetInt32()];
+                int viewOffset = ibmView.TryGetProperty("byteOffset", out var vo) ? vo.GetInt32() : 0;
+                int accessorOffset = ibmAccessor.TryGetProperty("byteOffset", out var ao) ? ao.GetInt32() : 0;
+                int binChunkDataStart = 28 + jsonLength;
+                int matStart = binChunkDataStart + viewOffset + accessorOffset + bone1JointIndex * 64;
+
+                float tx = BinaryPrimitives.ReadSingleLittleEndian(glb.AsSpan(matStart + 12 * 4, 4));
+                float ty = BinaryPrimitives.ReadSingleLittleEndian(glb.AsSpan(matStart + 13 * 4, 4));
+                float tz = BinaryPrimitives.ReadSingleLittleEndian(glb.AsSpan(matStart + 14 * 4, 4));
+                Assert.True(MathF.Abs(tx) > 0.1f, $"Expected non-zero glTF IBM X translation for bone1, got ({tx}, {ty}, {tz}).");
+                Assert.Equal(0.5f, tx, 4);
+                Assert.Equal(0f, ty, 4);
+                Assert.Equal(0f, tz, 4);
+            }
+            finally
+            {
+                try { Directory.Delete(tmpDir, recursive: true); } catch { }
+            }
         }
     }
 }

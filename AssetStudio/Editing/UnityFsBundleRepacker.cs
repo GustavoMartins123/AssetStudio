@@ -435,9 +435,28 @@ public static class UnityFsBundleRepacker
 
         long virtualPos = 0;
         long prevOrigEnd = 0;
+        bool prevRemoved = false;
         foreach (var node in orderedExisting)
         {
-            if (node.offset > prevOrigEnd)
+            if (mutationMap.Remove(node.path, out var mut) && mut.RemovesUnusedResource)
+            {
+                if ((node.flags & 4) != 0 || !node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Cannot remove non-resource entry '{node.path}'.");
+                prevOrigEnd = node.offset + node.size;
+                prevRemoved = true;
+                continue;
+            }
+
+            if (prevRemoved)
+            {
+                if (virtualPos % 16 != 0 && node.offset % 16 == 0)
+                {
+                    int pad = (int)(16 - (virtualPos % 16));
+                    segments.Add(PayloadSegment.FromZeroPad(pad));
+                    virtualPos = checked(virtualPos + pad);
+                }
+            }
+            else if (node.offset > prevOrigEnd)
             {
                 long gap = node.offset - prevOrigEnd;
                 segments.Add(PayloadSegment.FromSource(prevOrigEnd, gap, nodePath: null));
@@ -451,15 +470,8 @@ public static class UnityFsBundleRepacker
             }
 
             long newOffset = virtualPos;
-            if (mutationMap.Remove(node.path, out var mut))
+            if (mut != null)
             {
-                if (mut.RemovesUnusedResource)
-                {
-                    if ((node.flags & 4) != 0 || !node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidDataException($"Cannot remove non-resource entry '{node.path}'.");
-                    prevOrigEnd = node.offset + node.size;
-                    continue;
-                }
                 segments.Add(PayloadSegment.FromMutation(mut, node.path));
                 virtualPos = checked(virtualPos + mut.ByteLength);
                 updatedNodeByPath[node.path] = new PlannedNode(node.path, node.flags, newOffset, mut.ByteLength);
@@ -472,6 +484,7 @@ public static class UnityFsBundleRepacker
             }
 
             prevOrigEnd = node.offset + node.size;
+            prevRemoved = false;
         }
 
         if (prevOrigEnd < originalPayloadLength)

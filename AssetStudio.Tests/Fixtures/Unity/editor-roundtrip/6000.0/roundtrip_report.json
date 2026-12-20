@@ -1,4 +1,5 @@
 {
+    "effectiveRenderPipeline": "BuiltIn",
     "scriptGuid": "aa3bd0f17af594c883bbc6fec3624dd2",
     "prefabGuid": "4eb6d39639c5358e1a8db485ee2056e4",
     "missingScripts": 0,
@@ -41,5 +42,13 @@
     "sceneSmrRootBoneName": "Bone_Pelvis",
     "prefabLoaded": true,
     "prefabSmrBindposeCount": 2,
-    "prefabSmrBoneCount": 2
+    "prefabSmrBoneCount": 2,
+    "uiCanvasCount": 0,
+    "tmpComponentCount": 0,
+    "uiToolkitAssetCount": 0,
+    "uxmlLoadedCount": 0,
+    "ussLoadedCount": 0,
+    "recoveredScriptsCount": 0,
+    "approximateScriptsCount": 0,
+    "structuralStubScriptsCount": 0
 }

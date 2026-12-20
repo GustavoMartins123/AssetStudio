@@ -439,6 +439,169 @@ namespace AssetStudio.Tests
             }
         }
 
+        [Fact]
+        public void Mesh_ReadFromTypeTree_BindPoseMatchesBinaryReadBindPoses()
+        {
+            var tree = BuildCustomMeshTypeTree();
+            Assert.True(TypeTreeLayoutHelper.HasCustomMeshLayout(tree));
+
+            // Unity serializes Matrix4x4f in row-major order: e00, e01, e02, e03, e10, ...
+            float[] pose0RowMajor =
+            [
+                1f, 0f, 0f, 0f,
+                0f, 1f, 0f, 0f,
+                0f, 0f, 1f, 0f,
+                0f, 0f, 0f, 1f
+            ];
+            float[] pose1RowMajor =
+            [
+                0f, -1f, 0f, -1.25f,
+                1f,  0f, 0f,  2.50f,
+                0f,  0f, 1f, -3.75f,
+                0f,  0f, 0f,  1.00f
+            ];
+
+            byte[] BuildMeshPayload(bool customFork)
+            {
+                const int vertexCount = 3;
+                const int indexCount = 3;
+                byte[] vertexBytes = new byte[vertexCount * 12];
+                byte[] indexBytes = new byte[indexCount * 4];
+                for (int t = 0; t < indexCount; t++)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(indexBytes.AsSpan(t * 4, 4), (uint)t);
+                }
+
+                using var ms = new MemoryStream();
+                using var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+
+                WriteAlignedString(bw, ms, customFork ? "CustomFork_BindPoseMesh" : "Stock_BindPoseMesh");
+
+                bw.Write(1);
+                bw.Write(0u);
+                bw.Write((uint)indexCount);
+                bw.Write(0);
+                bw.Write(0u);
+                bw.Write(0u);
+                bw.Write((uint)vertexCount);
+                WriteAABB(bw, new Vector3(0, 0, 0), new Vector3(1, 1, 1));
+
+                bw.Write(0); bw.Write(0); bw.Write(0); bw.Write(0);
+
+                bw.Write(2);
+                foreach (float f in pose0RowMajor) bw.Write(f);
+                foreach (float f in pose1RowMajor) bw.Write(f);
+
+                bw.Write(2);
+                bw.Write(0x11111111u);
+                bw.Write(0x22222222u);
+                bw.Write(0x11111111u);
+                bw.Write(0);
+                bw.Write(0);
+
+                bw.Write((byte)0);
+                bw.Write((byte)1);
+                bw.Write((byte)1);
+                bw.Write((byte)1);
+                if (customFork)
+                {
+                    bw.Write((byte)0);
+                    bw.Write((byte)0);
+                    bw.Write((byte)0);
+                }
+                Align4(bw, ms);
+
+                bw.Write(1);
+                bw.Write(indexBytes.Length);
+                bw.Write(indexBytes);
+                Align4(bw, ms);
+
+                bw.Write((uint)vertexCount);
+                bw.Write(1);
+                bw.Write((byte)0); bw.Write((byte)0); bw.Write((byte)0); bw.Write((byte)3);
+                bw.Write(vertexBytes.Length);
+                bw.Write(vertexBytes);
+                Align4(bw, ms);
+
+                WriteEmptyCompressedMesh(bw, ms);
+                WriteAABB(bw, new Vector3(0, 0, 0), new Vector3(1, 1, 1));
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(0);
+                bw.Write(1.0f);
+                bw.Write(1.0f);
+                if (customFork)
+                {
+                    bw.Write(1.0f);
+                }
+                bw.Write(0UL);
+                bw.Write(0u);
+                WriteAlignedString(bw, ms, "");
+                if (customFork)
+                {
+                    bw.Write(4u);
+                }
+
+                bw.Flush();
+                return ms.ToArray();
+            }
+
+            byte[] customFileBytes = BuildSerializedFileV22(
+                "2021.3.34f5",
+                enableTypeTree: true,
+                types: [(43, Enumerable.Range(0x71, 16).Select(i => (byte)i).ToArray(), tree)],
+                objects: [(10L, 0, BuildMeshPayload(customFork: true))]);
+
+            byte[] stockFileBytes = BuildSerializedFileV22(
+                "2021.3.34f5",
+                enableTypeTree: false,
+                types: [(43, Enumerable.Range(0x81, 16).Select(i => (byte)i).ToArray(), null)],
+                objects: [(20L, 0, BuildMeshPayload(customFork: false))]);
+
+            var manager = new AssetsManager();
+            try
+            {
+                var customSf = LoadSerializedFileFromMemory(manager, "custom_bindpose.assets", customFileBytes);
+                var customMesh = new Mesh(new ObjectReader(customSf.reader, customSf, customSf.m_Objects[0]));
+
+                var stockSf = LoadSerializedFileFromMemory(manager, "stock_bindpose.assets", stockFileBytes);
+                var stockMesh = new Mesh(new ObjectReader(stockSf.reader, stockSf, stockSf.m_Objects[0]));
+
+                Assert.NotNull(customMesh.m_BindPose);
+                Assert.NotNull(stockMesh.m_BindPose);
+                Assert.Equal(2, customMesh.m_BindPose!.Length);
+                Assert.Equal(2, stockMesh.m_BindPose!.Length);
+
+                for (int p = 0; p < 2; p++)
+                {
+                    for (int r = 0; r < 4; r++)
+                    {
+                        for (int c = 0; c < 4; c++)
+                        {
+                            Assert.Equal(stockMesh.m_BindPose[p][r, c], customMesh.m_BindPose[p][r, c]);
+                        }
+                    }
+                }
+
+                var bp1 = customMesh.m_BindPose[1];
+                Assert.Equal(-1.25f, bp1.M03);
+                Assert.Equal(2.50f, bp1.M13);
+                Assert.Equal(-3.75f, bp1.M23);
+                Assert.Equal(0f, bp1.M30);
+                Assert.Equal(0f, bp1.M31);
+                Assert.Equal(0f, bp1.M32);
+                Assert.Equal(-1f, bp1.M01);
+                Assert.Equal(1f, bp1.M10);
+
+                var rowNumerics = Mesh.BindPoseToRowVectorNumerics(bp1);
+                Assert.Equal(new System.Numerics.Vector3(-1.25f, 2.50f, -3.75f), rowNumerics.Translation);
+            }
+            finally
+            {
+                manager.Clear();
+            }
+        }
+
         #endregion
 
         #region Shader Custom Layout

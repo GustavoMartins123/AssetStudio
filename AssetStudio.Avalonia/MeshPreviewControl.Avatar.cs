@@ -668,12 +668,7 @@ namespace AssetStudio.Avalonia
                         : b;
                     if (skeletonWorldMatrices != null && skelIdx >= 0 && skelIdx < skeletonWorldMatrices.Length)
                     {
-                        var bp = bindPoses[b];
-                        var otkMat = new Matrix4(
-                            bp.M00, bp.M01, bp.M02, bp.M03,
-                            bp.M10, bp.M11, bp.M12, bp.M13,
-                            bp.M20, bp.M21, bp.M22, bp.M23,
-                            bp.M30, bp.M31, bp.M32, bp.M33);
+                        var otkMat = Services.MeshPreviewSkeletonBuilder.BindPoseToOpenTkMatrix(bindPoses[b]);
                         var skinMat = otkMat * skeletonWorldMatrices[skelIdx];
                         skinningMatrices[b] = skinMat;
                         if (normalMatrices != null)
@@ -1002,12 +997,7 @@ namespace AssetStudio.Avalonia
                             : b;
                         if (frameSkeletonWorldMatrices != null && skelIdx >= 0 && skelIdx < frameSkeletonWorldMatrices.Length)
                         {
-                            var bp = bindPoses[b];
-                            var otkMat = new Matrix4(
-                                bp.M00, bp.M01, bp.M02, bp.M03,
-                                bp.M10, bp.M11, bp.M12, bp.M13,
-                                bp.M20, bp.M21, bp.M22, bp.M23,
-                                bp.M30, bp.M31, bp.M32, bp.M33);
+                            var otkMat = Services.MeshPreviewSkeletonBuilder.BindPoseToOpenTkMatrix(bindPoses[b]);
                             normalMatrices[b] = ComputeNormalMatrix(otkMat * frameSkeletonWorldMatrices[skelIdx]);
                         }
                         else
@@ -2053,12 +2043,7 @@ namespace AssetStudio.Avalonia
             {
                 if (b < mesh.m_BindPose.Length)
                 {
-                    var bp = mesh.m_BindPose[b];
-                    var otkMat = new Matrix4(
-                        bp.M00, bp.M01, bp.M02, bp.M03,
-                        bp.M10, bp.M11, bp.M12, bp.M13,
-                        bp.M20, bp.M21, bp.M22, bp.M23,
-                        bp.M30, bp.M31, bp.M32, bp.M33);
+                    var otkMat = Services.MeshPreviewSkeletonBuilder.BindPoseToOpenTkMatrix(mesh.m_BindPose[b]);
                     normalMatrices[b] = ComputeNormalMatrix(otkMat * frameMatrices[b]);
                 }
                 else
@@ -2219,12 +2204,7 @@ namespace AssetStudio.Avalonia
             {
                 if (b < mesh.m_BindPose!.Length)
                 {
-                    var bp = mesh.m_BindPose[b];
-                    var otkMat = new Matrix4(
-                        bp.M00, bp.M01, bp.M02, bp.M03,
-                        bp.M10, bp.M11, bp.M12, bp.M13,
-                        bp.M20, bp.M21, bp.M22, bp.M23,
-                        bp.M30, bp.M31, bp.M32, bp.M33);
+                    var otkMat = Services.MeshPreviewSkeletonBuilder.BindPoseToOpenTkMatrix(mesh.m_BindPose[b]);
                     var skinMat = otkMat * frameMatrices[b];
                     skinningMatrices[b] = skinMat;
                     if (normalMatrices != null)

@@ -810,10 +810,10 @@ namespace AssetStudio.Tests
         {
             static AssetStudio.Matrix4x4 ToAssetMatrix(OpenTK.Mathematics.Matrix4 m) => new AssetStudio.Matrix4x4
             {
-                M00 = m.M11, M01 = m.M12, M02 = m.M13, M03 = m.M14,
-                M10 = m.M21, M11 = m.M22, M12 = m.M23, M13 = m.M24,
-                M20 = m.M31, M21 = m.M32, M22 = m.M33, M23 = m.M34,
-                M30 = m.M41, M31 = m.M42, M32 = m.M43, M33 = m.M44
+                M00 = m.M11, M01 = m.M21, M02 = m.M31, M03 = m.M41,
+                M10 = m.M12, M11 = m.M22, M12 = m.M32, M13 = m.M42,
+                M20 = m.M13, M21 = m.M23, M22 = m.M33, M23 = m.M43,
+                M30 = m.M14, M31 = m.M24, M32 = m.M34, M33 = m.M44
             };
 
             // Avatar hierarchy:
@@ -1053,10 +1053,10 @@ namespace AssetStudio.Tests
         {
             static AssetStudio.Matrix4x4 ToAssetMatrix(OpenTK.Mathematics.Matrix4 m) => new AssetStudio.Matrix4x4
             {
-                M00 = m.M11, M01 = m.M12, M02 = m.M13, M03 = m.M14,
-                M10 = m.M21, M11 = m.M22, M12 = m.M23, M13 = m.M24,
-                M20 = m.M31, M21 = m.M32, M22 = m.M33, M23 = m.M34,
-                M30 = m.M41, M31 = m.M42, M32 = m.M43, M33 = m.M44
+                M00 = m.M11, M01 = m.M21, M02 = m.M31, M03 = m.M41,
+                M10 = m.M12, M11 = m.M22, M12 = m.M32, M13 = m.M42,
+                M20 = m.M13, M21 = m.M23, M22 = m.M33, M23 = m.M43,
+                M30 = m.M14, M31 = m.M24, M32 = m.M34, M33 = m.M44
             };
 
             // Build a 2-submesh skinned mesh with explicit UVs, normals, colors, and 1 bone
@@ -1426,10 +1426,10 @@ namespace AssetStudio.Tests
             // 5. PrepareAnimatedAvatarGLData synthesizes rest-pose normals and skins them when m_Normals == null
             static AssetStudio.Matrix4x4 ToAssetMat(OpenTK.Mathematics.Matrix4 m) => new AssetStudio.Matrix4x4
             {
-                M00 = m.M11, M01 = m.M12, M02 = m.M13, M03 = m.M14,
-                M10 = m.M21, M11 = m.M22, M12 = m.M23, M13 = m.M24,
-                M20 = m.M31, M21 = m.M32, M22 = m.M33, M23 = m.M34,
-                M30 = m.M41, M31 = m.M42, M32 = m.M43, M33 = m.M44
+                M00 = m.M11, M01 = m.M21, M02 = m.M31, M03 = m.M41,
+                M10 = m.M12, M11 = m.M22, M12 = m.M32, M13 = m.M42,
+                M20 = m.M13, M21 = m.M23, M22 = m.M33, M23 = m.M43,
+                M30 = m.M14, M31 = m.M24, M32 = m.M34, M33 = m.M44
             };
 
             var noNormMesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));

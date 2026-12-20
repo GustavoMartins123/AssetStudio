@@ -30,7 +30,8 @@ namespace AssetStudio.Tests
             PlayerMono,
             Sprites,
             HdrTerrain,
-            Video
+            Video,
+            MeshStreaming
         }
 
         public sealed record RepositoryFixtureCase(
@@ -97,6 +98,8 @@ namespace AssetStudio.Tests
             new("Unity", "6000.5/player-mono/sharedassets0.assets", null, "6000.5.10f1", EngineVariant.Unity, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Supported, FixtureCategory.PlayerMono),
             new("Unity", "6000.5/StandaloneWindows64/sprites", null, "6000.5.10f1", EngineVariant.Unity, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Supported, FixtureCategory.Sprites),
             new("Unity", "6000.5/Android/sprites", null, "6000.5.10f1", EngineVariant.Unity, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.Android, FeatureSupportStatus.Supported, FixtureCategory.Sprites),
+            new("Unity", "6000.5/mesh-streaming/stream.bundle", null, "6000.5.10f1", EngineVariant.Unity, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Supported, FixtureCategory.MeshStreaming),
+            new("Unity", "6000.5/mesh-streaming/sharedassets0.assets", null, "6000.5.10f1", EngineVariant.Unity, EngineGeneration.Unity6000_5, SerializedFileFormatVersion.ExtractableTypeTree, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Supported, FixtureCategory.MeshStreaming),
 
             // Unity 6000.7 (format 26 SharedTypeTrees)
             new("Unity", "6000.7/fixture/StandaloneWindows64/lz4/fixture", null, "6000.7.1f1", EngineVariant.Unity, EngineGeneration.Unity6000_7, SerializedFileFormatVersion.SharedTypeTreesFormat26, BuildTarget.StandaloneWindows64, FeatureSupportStatus.Supported, FixtureCategory.PrimaryBundle),
@@ -173,8 +176,10 @@ namespace AssetStudio.Tests
                 AllLoadableRepositoryFixtures.Select(c => $"{c.RootArea}/{c.RelativePath}"),
                 StringComparer.OrdinalIgnoreCase);
 
-            // Companion data/truth/metadata files and intentionally encrypted UnityCN rejection fixture
+            // Companion data/truth/metadata files, intentionally encrypted UnityCN rejection fixture,
+            // and dedicated interop suite fixtures covered outside the generic matrix.
             covered.Add("Tuanjie/2022.3.62t19/protected/fixture");
+            covered.Add("Unity/6000.5/animated-mesh/sail.bundle");
 
             var uncovered = new List<string>();
             foreach (var file in Directory.EnumerateFiles(fixturesRoot, "*", SearchOption.AllDirectories))
@@ -187,7 +192,8 @@ namespace AssetStudio.Tests
                     || rel.EndsWith(".resource", StringComparison.OrdinalIgnoreCase)
                     || rel.EndsWith("typetrees.bin", StringComparison.OrdinalIgnoreCase)
                     || rel.EndsWith(".json", StringComparison.OrdinalIgnoreCase)
-                    || rel.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+                    || rel.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
+                    || rel.EndsWith(".manifest", StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
                 }
@@ -586,6 +592,23 @@ namespace AssetStudio.Tests
                         var video = Assert.Single(sf.Objects.OfType<VideoClip>());
                         byte[] extracted = video.m_VideoData.GetData();
                         Assert.Equal(File.ReadAllBytes(UnityFixtureCorpus.File("6000.5/fixture/Truth/fixture_video.webm")), extracted);
+                        break;
+                    }
+                case FixtureCategory.MeshStreaming:
+                    {
+                        var meshes = sf.Objects.OfType<Mesh>().ToList();
+                        Assert.NotEmpty(meshes);
+                        var wave = Assert.Single(meshes, m => m.m_Name == "wave");
+                        Assert.NotNull(wave.m_StreamData);
+                        Assert.True(wave.m_StreamData!.size > 0);
+                        var weighted = Assert.Single(meshes, m => m.m_Name == "weighted");
+                        Assert.NotNull(weighted.m_VariableBoneCountWeights);
+                        Assert.NotEmpty(weighted.m_VariableBoneCountWeights!);
+                        foreach (var m in meshes)
+                        {
+                            m.EnsureProcessed();
+                            Assert.True(m.m_VertexCount > 0);
+                        }
                         break;
                     }
             }

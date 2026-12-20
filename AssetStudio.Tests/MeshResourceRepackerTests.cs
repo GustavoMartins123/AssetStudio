@@ -266,4 +266,177 @@ public sealed class MeshResourceRepackerTests
         }
         finally { dir.Delete(true); }
     }
+
+    [Theory]
+    [InlineData(ClassIDType.AssetBundle, false)]
+    [InlineData(ClassIDType.GameObject, false)]
+    [InlineData(ClassIDType.MonoBehaviour, true)]
+    public void StrippedNonStreamingBuiltInClassesAreSkippedWhileMonoBehaviourFailsClosed(ClassIDType classId, bool shouldThrow)
+    {
+        const string sibling = "CAB-0f99854a950d1b101c1d0e1168faa2bd";
+        var dir = Directory.CreateTempSubdirectory("mesh-ress-cls-");
+        try
+        {
+            string source = Path.Combine(dir.FullName, "source.bundle");
+            string output = Path.Combine(dir.FullName, "output.bundle");
+            byte[] siblingFile = BuildStrippedLiteralMentionFile(classId, Resource);
+            UnityFsBundleRepacker.RepackBundle(Fixture("stream.bundle"), source, (_, _) =>
+                [new(sibling, siblingFile, 4u)]);
+
+            if (shouldThrow)
+            {
+                Assert.Throws<InvalidDataException>(() =>
+                    MeshEditor.WriteBundleEditedCopy(source, Cab, Wave, Triangle(true), output));
+                Assert.False(File.Exists(output));
+                return;
+            }
+
+            MeshEditor.WriteBundleEditedCopy(source, Cab, Wave, Triangle(true), output);
+            Assert.True(File.Exists(output));
+            using var reader = new FileReader(output);
+            using var bundle = new BundleFile(reader, UnityFsBundleRepacker.SizeLimit);
+            Assert.Equal(siblingFile, GetEntry(bundle, UnityFsBundleRepacker.GetBundlePayload(bundle), sibling).ToArray());
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Fact]
+    public void RemoveUnusedResource_DropsPreAndPostNodeGapsAndPreservesAlignment()
+    {
+        var dir = Directory.CreateTempSubdirectory("mesh-ress-gap-");
+        try
+        {
+            byte[] unalignedCab = Enumerable.Range(0, 101).Select(i => (byte)(i + 1)).ToArray();
+            byte[] alignedCab = Enumerable.Range(0, 112).Select(i => (byte)(i + 1)).ToArray();
+            byte[] midResS = Enumerable.Range(0, 25).Select(i => (byte)(0x80 + i)).ToArray();
+            byte[] tailBin = Enumerable.Range(0, 32).Select(i => (byte)(0xC0 + i)).ToArray();
+
+            // 1. Tail removal: unaligned CAB (101B) + 11B alignment gap + trailing.resS (25B) -> removing trailing.resS must leave exact 101B payload.
+            string tailInput = Path.Combine(dir.FullName, "tail-in.bundle");
+            string tailOutput = Path.Combine(dir.FullName, "tail-out.bundle");
+            UnityFsBundleRepacker.RepackBundle(Fixture("stream.bundle"), tailInput, (_, _) =>
+            [
+                new(Cab, unalignedCab),
+                UnityFsEntryMutation.RemoveUnusedResource(Resource),
+                new("trailing.resS", midResS, 0u)
+            ]);
+            var tailRepack = UnityFsBundleRepacker.RepackBundle(tailInput, tailOutput, (_, _) =>
+                [UnityFsEntryMutation.RemoveUnusedResource("trailing.resS")]);
+            Assert.Equal(unalignedCab.Length, tailRepack.UncompressedPayloadSize);
+            using (var reader = new FileReader(tailOutput))
+            using (var bundle = new BundleFile(reader, UnityFsBundleRepacker.SizeLimit))
+            {
+                var node = Assert.Single(bundle.DirectoryNodes);
+                Assert.Equal(Cab, node.path);
+                Assert.Equal(0, node.offset);
+                Assert.Equal(unalignedCab.Length, node.size);
+                Assert.Equal(unalignedCab, UnityFsBundleRepacker.GetBundlePayload(bundle).ToArray());
+            }
+
+            // 2. Middle removal: aligned CAB (112B) + middle.resS (25B) + 7B gap + tail.bin (32B at 144) -> removing middle.resS must place tail.bin at 112 with zero orphan gap bytes.
+            string midInput = Path.Combine(dir.FullName, "mid-in.bundle");
+            string midOutput = Path.Combine(dir.FullName, "mid-out.bundle");
+            UnityFsBundleRepacker.RepackBundle(Fixture("stream.bundle"), midInput, (_, _) =>
+            [
+                new(Cab, alignedCab),
+                UnityFsEntryMutation.RemoveUnusedResource(Resource),
+                new("middle.resS", midResS, 0u),
+                new("tail.bin", tailBin, 0u)
+            ]);
+            var midRepack = UnityFsBundleRepacker.RepackBundle(midInput, midOutput, (_, _) =>
+                [UnityFsEntryMutation.RemoveUnusedResource("middle.resS")]);
+            Assert.Equal(alignedCab.Length + tailBin.Length, midRepack.UncompressedPayloadSize);
+            using (var reader = new FileReader(midOutput))
+            using (var bundle = new BundleFile(reader, UnityFsBundleRepacker.SizeLimit))
+            {
+                Assert.Equal(2, bundle.DirectoryNodes.Count);
+                var payload = UnityFsBundleRepacker.GetBundlePayload(bundle);
+                var cabNode = Assert.Single(bundle.DirectoryNodes, n => n.path == Cab);
+                var tailNode = Assert.Single(bundle.DirectoryNodes, n => n.path == "tail.bin");
+                Assert.Equal(0, cabNode.offset);
+                Assert.Equal(alignedCab.Length, tailNode.offset);
+                Assert.Equal(0, tailNode.offset % 16);
+                Assert.Equal(alignedCab, GetEntry(bundle, payload, Cab).ToArray());
+                Assert.Equal(tailBin, GetEntry(bundle, payload, "tail.bin").ToArray());
+            }
+        }
+        finally { dir.Delete(true); }
+    }
+
+    private static byte[] BuildStrippedLiteralMentionFile(ClassIDType classId, string resourceName)
+    {
+        byte[] payload;
+        using (var body = new MemoryStream())
+        using (var bw = new BinaryWriter(body, Encoding.UTF8, leaveOpen: true))
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(resourceName);
+            void WriteAlignedString()
+            {
+                bw.Write(utf8.Length);
+                bw.Write(utf8);
+                while ((body.Position & 3) != 0) bw.Write((byte)0);
+            }
+
+            switch (classId)
+            {
+                case ClassIDType.AssetBundle:
+                    WriteAlignedString(); // m_Name
+                    bw.Write(0); // m_PreloadTable
+                    bw.Write(0); // m_Container
+                    break;
+                case ClassIDType.GameObject:
+                    bw.Write(0); // m_Component
+                    bw.Write(0); // m_Layer
+                    WriteAlignedString(); // m_Name
+                    bw.Write((ushort)0); // m_Tag
+                    bw.Write(true); // m_IsActive
+                    break;
+                default:
+                    WriteAlignedString();
+                    break;
+            }
+            bw.Flush();
+            payload = body.ToArray();
+        }
+
+        const int headerSize = 48;
+        using var ms = new MemoryStream();
+        using var writer = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true);
+        writer.Write(new byte[headerSize]);
+        writer.Write(Encoding.ASCII.GetBytes("2022.3.20f1\0"));
+        writer.Write((int)BuildTarget.StandaloneWindows64);
+        writer.Write(false); // no TypeTrees
+        writer.Write(1); // type count
+        writer.Write((int)classId);
+        writer.Write(false); // stripped
+        writer.Write((short)-1); // script type index
+        if (classId == ClassIDType.MonoBehaviour)
+            writer.Write(new byte[16]); // m_ScriptID (required for MonoBehaviour)
+        writer.Write(new byte[16]); // m_OldTypeHash
+
+        writer.Write(1); // object count
+        while (ms.Position % 4 != 0) writer.Write((byte)0);
+        writer.Write(1L); // m_PathID
+        writer.Write(0L); // byteStart
+        writer.Write((uint)payload.Length);
+        writer.Write(0); // type index
+
+        writer.Write(0); // script types
+        writer.Write(0); // externals
+        writer.Write(0); // ref types
+        writer.Write((byte)0); // user information
+        uint metadataSize = (uint)(ms.Position - headerSize);
+        while (ms.Position % 16 != 0) writer.Write((byte)0);
+        long dataOffset = ms.Position;
+        writer.Write(payload);
+        while ((ms.Position - dataOffset) % 8 != 0) writer.Write((byte)0);
+        writer.Flush();
+
+        var bytes = ms.ToArray();
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8), 22);
+        BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(20), metadataSize);
+        BinaryPrimitives.WriteInt64BigEndian(bytes.AsSpan(24), bytes.Length);
+        BinaryPrimitives.WriteInt64BigEndian(bytes.AsSpan(32), dataOffset);
+        return bytes;
+    }
 }

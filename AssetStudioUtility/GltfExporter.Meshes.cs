@@ -1,5 +1,6 @@
 using SkiaSharp;
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
@@ -1402,62 +1403,107 @@ namespace AssetStudio
                     throw new InvalidDataException($"GLB JOINTS_# uses UNSIGNED_SHORT and cannot represent {boneCount} bones.");
                 }
 
-                var influencesByVertex = new List<NormalizedBoneInfluence>[vertexCount];
-                int maxInfluenceCount = 0;
-                for (int i = 0; i < vertexCount; i++)
-                {
-                    var vert = mesh.VertexList[i];
-                    var influences = ExtractNormalizedInfluences(vert.BoneIndices, vert.Weights, boneCount);
-                    if (influences.Count == 0)
-                    {
-                        throw new InvalidDataException($"Skinned vertex {i} has no valid bone influences.");
-                    }
+                const int StackInfluenceCapacity = 32;
+                Span<ushort> stackJoints = stackalloc ushort[StackInfluenceCapacity];
+                Span<float> stackWeights = stackalloc float[StackInfluenceCapacity];
+                ushort[]? rentedScratchJoints = null;
+                float[]? rentedScratchWeights = null;
 
-                    influencesByVertex[i] = influences;
-                    maxInfluenceCount = Math.Max(maxInfluenceCount, influences.Count);
-                }
+                var jointsSets = new List<ushort[]>(1);
+                var weightsSets = new List<System.Numerics.Vector4[]>(1);
+                int jointArrayLen = checked(vertexCount * 4);
 
-                // glTF permits more than one JOINTS_n/WEIGHTS_n set. Preserve
-                // every normalized influence and pad only the final set.
-                int influenceSetCount = checked((maxInfluenceCount + 3) / 4);
-                for (int set = 0; set < influenceSetCount; set++)
+                try
                 {
-                    var jointsData = new ushort[vertexCount * 4];
-                    var weightsData = new System.Numerics.Vector4[vertexCount];
+                    EnsureInfluenceSetCapacity(1, jointArrayLen, vertexCount, jointsSets, weightsSets);
+
                     for (int i = 0; i < vertexCount; i++)
                     {
-                        var influences = influencesByVertex[i];
-                        int first = set * 4;
+                        var vert = mesh.VertexList[i];
+                        int requiredScratch = Math.Max(1, Math.Min(boneCount, vert.BoneIndices?.Length ?? 0));
+                        scoped Span<ushort> activeJoints = stackJoints;
+                        scoped Span<float> activeWeights = stackWeights;
+                        if (requiredScratch > StackInfluenceCapacity)
+                        {
+                            if (rentedScratchJoints == null || rentedScratchJoints.Length < requiredScratch)
+                            {
+                                if (rentedScratchJoints != null) ArrayPool<ushort>.Shared.Return(rentedScratchJoints);
+                                if (rentedScratchWeights != null) ArrayPool<float>.Shared.Return(rentedScratchWeights);
+                                rentedScratchJoints = ArrayPool<ushort>.Shared.Rent(requiredScratch);
+                                rentedScratchWeights = ArrayPool<float>.Shared.Rent(requiredScratch);
+                            }
+                            activeJoints = rentedScratchJoints;
+                            activeWeights = rentedScratchWeights;
+                        }
+
+                        int influenceCount = ExtractNormalizedInfluences(
+                            vert.BoneIndices,
+                            vert.Weights,
+                            boneCount,
+                            activeJoints,
+                            activeWeights);
+
+                        int neededSets = Math.Max(1, checked((influenceCount + 3) / 4));
+                        if (neededSets > jointsSets.Count)
+                        {
+                            EnsureInfluenceSetCapacity(neededSets, jointArrayLen, vertexCount, jointsSets, weightsSets);
+                        }
+
                         int jOff = i * 4;
-                        float w0 = 0f;
-                        float w1 = 0f;
-                        float w2 = 0f;
-                        float w3 = 0f;
-                        if (first < influences.Count)
+                        for (int set = 0; set < neededSets; set++)
                         {
-                            jointsData[jOff] = checked((ushort)influences[first].BoneIndex);
-                            w0 = influences[first].Weight;
+                            int first = set * 4;
+                            ushort[] jointsData = jointsSets[set];
+                            System.Numerics.Vector4[] weightsData = weightsSets[set];
+
+                            jointsData[jOff] = activeJoints[first];
+                            float w0 = activeWeights[first];
+                            float w1 = 0f;
+                            float w2 = 0f;
+                            float w3 = 0f;
+                            if (first + 1 < influenceCount)
+                            {
+                                jointsData[jOff + 1] = activeJoints[first + 1];
+                                w1 = activeWeights[first + 1];
+                            }
+                            if (first + 2 < influenceCount)
+                            {
+                                jointsData[jOff + 2] = activeJoints[first + 2];
+                                w2 = activeWeights[first + 2];
+                            }
+                            if (first + 3 < influenceCount)
+                            {
+                                jointsData[jOff + 3] = activeJoints[first + 3];
+                                w3 = activeWeights[first + 3];
+                            }
+                            weightsData[i] = new System.Numerics.Vector4(w0, w1, w2, w3);
                         }
-                        if (first + 1 < influences.Count)
-                        {
-                            jointsData[jOff + 1] = checked((ushort)influences[first + 1].BoneIndex);
-                            w1 = influences[first + 1].Weight;
-                        }
-                        if (first + 2 < influences.Count)
-                        {
-                            jointsData[jOff + 2] = checked((ushort)influences[first + 2].BoneIndex);
-                            w2 = influences[first + 2].Weight;
-                        }
-                        if (first + 3 < influences.Count)
-                        {
-                            jointsData[jOff + 3] = checked((ushort)influences[first + 3].BoneIndex);
-                            w3 = influences[first + 3].Weight;
-                        }
-                        weightsData[i] = new System.Numerics.Vector4(w0, w1, w2, w3);
                     }
 
-                    sharedAttributes[$"JOINTS_{set}"] = _buffer.AddUShort4Accessor(jointsData, target: TargetArrayBuffer);
-                    sharedAttributes[$"WEIGHTS_{set}"] = _buffer.AddVec4Accessor(weightsData, target: TargetArrayBuffer);
+                    // glTF permits more than one JOINTS_n/WEIGHTS_n set. Preserve
+                    // every normalized influence and pad only the final set.
+                    for (int set = 0; set < jointsSets.Count; set++)
+                    {
+                        sharedAttributes[$"JOINTS_{set}"] = _buffer.AddUShort4Accessor(
+                            jointsSets[set].AsSpan(0, jointArrayLen),
+                            target: TargetArrayBuffer);
+                        sharedAttributes[$"WEIGHTS_{set}"] = _buffer.AddVec4Accessor(
+                            weightsSets[set].AsSpan(0, vertexCount),
+                            target: TargetArrayBuffer);
+                    }
+                }
+                finally
+                {
+                    if (rentedScratchJoints != null) ArrayPool<ushort>.Shared.Return(rentedScratchJoints);
+                    if (rentedScratchWeights != null) ArrayPool<float>.Shared.Return(rentedScratchWeights);
+                    for (int set = 0; set < jointsSets.Count; set++)
+                    {
+                        ArrayPool<ushort>.Shared.Return(jointsSets[set]);
+                    }
+                    for (int set = 0; set < weightsSets.Count; set++)
+                    {
+                        ArrayPool<System.Numerics.Vector4>.Shared.Return(weightsSets[set]);
+                    }
                 }
             }
 
@@ -1748,81 +1794,165 @@ namespace AssetStudio
             return upper;
         }
 
-        private readonly struct NormalizedBoneInfluence
+        private static void EnsureInfluenceSetCapacity(
+            int requiredSets,
+            int jointArrayLen,
+            int vertexCount,
+            List<ushort[]> jointsSets,
+            List<System.Numerics.Vector4[]> weightsSets)
         {
-            public readonly int BoneIndex;
-            public readonly float Weight;
-
-            public NormalizedBoneInfluence(int boneIndex, float weight)
+            while (jointsSets.Count < requiredSets)
             {
-                BoneIndex = boneIndex;
-                Weight = weight;
+                var joints = ArrayPool<ushort>.Shared.Rent(jointArrayLen);
+                Array.Clear(joints, 0, jointArrayLen);
+                jointsSets.Add(joints);
+
+                var weights = ArrayPool<System.Numerics.Vector4>.Shared.Rent(vertexCount);
+                Array.Clear(weights, 0, vertexCount);
+                weightsSets.Add(weights);
             }
         }
 
-        private static List<NormalizedBoneInfluence> ExtractNormalizedInfluences(
+        private static int ExtractNormalizedInfluences(
             int[]? boneIndices,
             float[]? weights,
-            int boneCount)
+            int boneCount,
+            scoped Span<ushort> outJoints,
+            scoped Span<float> outWeights)
         {
-            var merged = new Dictionary<int, float>();
+            if (boneIndices == null && weights == null)
+            {
+                outJoints[0] = 0;
+                outWeights[0] = 1f;
+                return 1;
+            }
 
             if (boneIndices == null || weights == null || boneIndices.Length != weights.Length)
             {
                 throw new InvalidDataException("Skinned vertex bone indices and weights must be present with matching lengths.");
             }
 
+            int count = 0;
             for (int k = 0; k < boneIndices.Length; k++)
             {
-                int bi = boneIndices[k];
                 float w = weights[k];
-                if (bi < 0 || bi >= boneCount || bi > ushort.MaxValue)
-                {
-                    throw new InvalidDataException($"Skinned vertex references bone {bi}, outside the GLB joint range.");
-                }
                 if (!float.IsFinite(w) || w < 0f)
                 {
                     throw new InvalidDataException($"Skinned vertex has invalid bone weight {w.ToString(CultureInfo.InvariantCulture)}.");
                 }
-                if (w == 0f) continue;
-                merged[bi] = merged.TryGetValue(bi, out float previous) ? previous + w : w;
-            }
-
-            var ordered = merged
-                .Where(pair => pair.Value > 0f && float.IsFinite(pair.Value))
-                .OrderByDescending(pair => pair.Value)
-                .ThenBy(pair => pair.Key)
-                .ToList();
-            double sum = ordered.Sum(pair => (double)pair.Value);
-            if (ordered.Count == 0 || !double.IsFinite(sum) || sum <= 1e-8)
-            {
-                return new List<NormalizedBoneInfluence>();
-            }
-
-            var result = new List<NormalizedBoneInfluence>(ordered.Count);
-            for (int i = 0; i < ordered.Count; i++)
-            {
-                float normalized = (float)(ordered[i].Value / sum);
-                if (normalized > 0f && float.IsFinite(normalized))
+                if (w == 0f)
                 {
-                    result.Add(new NormalizedBoneInfluence(ordered[i].Key, normalized));
+                    continue;
+                }
+
+                int bi = boneIndices[k];
+                if (bi < 0 || bi >= boneCount || bi > ushort.MaxValue)
+                {
+                    throw new InvalidDataException($"Skinned vertex references bone {bi}, outside the GLB joint range.");
+                }
+
+                ushort joint = (ushort)bi;
+                int existingSlot = -1;
+                for (int s = 0; s < count; s++)
+                {
+                    if (outJoints[s] == joint)
+                    {
+                        existingSlot = s;
+                        break;
+                    }
+                }
+
+                if (existingSlot >= 0)
+                {
+                    float mergedWeight = outWeights[existingSlot] + w;
+                    if (!float.IsFinite(mergedWeight))
+                    {
+                        throw new InvalidDataException($"Skinned vertex has non-finite merged bone weight for bone {bi}.");
+                    }
+                    outWeights[existingSlot] = mergedWeight;
+                }
+                else
+                {
+                    outJoints[count] = joint;
+                    outWeights[count] = w;
+                    count++;
                 }
             }
 
-            if (result.Count == 0)
+            if (count == 0)
             {
-                return result;
+                outJoints[0] = 0;
+                outWeights[0] = 1f;
+                return 1;
             }
 
-            float total = result.Sum(influence => influence.Weight);
+            // Sort descending by weight, breaking ties by ascending bone index.
+            for (int i = 1; i < count; i++)
+            {
+                ushort keyJoint = outJoints[i];
+                float keyWeight = outWeights[i];
+                int j = i - 1;
+                while (j >= 0 && (outWeights[j] < keyWeight || (outWeights[j] == keyWeight && outJoints[j] > keyJoint)))
+                {
+                    outJoints[j + 1] = outJoints[j];
+                    outWeights[j + 1] = outWeights[j];
+                    j--;
+                }
+                outJoints[j + 1] = keyJoint;
+                outWeights[j + 1] = keyWeight;
+            }
+
+            double sum = 0.0;
+            for (int i = 0; i < count; i++)
+            {
+                sum += outWeights[i];
+            }
+
+            if (!double.IsFinite(sum) || sum <= 1e-8)
+            {
+                outJoints[0] = 0;
+                outWeights[0] = 1f;
+                return 1;
+            }
+
+            int normalizedCount = 0;
+            float total = 0f;
+            for (int i = 0; i < count; i++)
+            {
+                float normalized = (float)(outWeights[i] / sum);
+                if (normalized > 0f && float.IsFinite(normalized))
+                {
+                    outJoints[normalizedCount] = outJoints[i];
+                    outWeights[normalizedCount] = normalized;
+                    total += normalized;
+                    normalizedCount++;
+                }
+            }
+
+            if (normalizedCount == 0 || !float.IsFinite(total) || total <= 0f)
+            {
+                outJoints[0] = 0;
+                outWeights[0] = 1f;
+                return 1;
+            }
+
             float correction = 1f - total;
             if (correction != 0f)
             {
-                var first = result[0];
-                result[0] = new NormalizedBoneInfluence(first.BoneIndex, Math.Max(0f, first.Weight + correction));
+                float adjusted = outWeights[0] + correction;
+                if (adjusted > 0f && float.IsFinite(adjusted))
+                {
+                    outWeights[0] = adjusted;
+                }
+                else
+                {
+                    outJoints[0] = 0;
+                    outWeights[0] = 1f;
+                    return 1;
+                }
             }
 
-            return result;
+            return normalizedCount;
         }
 
         private static bool TryResolveFaceIndices(ImportedFace? face, int baseVertex, int vertexCount, out int i0, out int i1, out int i2)

@@ -254,6 +254,300 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void GltfExporter_SkinnedVertexWithAllZeroWeights_FallsBackToJointZeroWeightOne()
+        {
+            var tempDir = CreateTempDirectory("GltfZeroWeightFallback");
+            try
+            {
+                string outPath = Path.Combine(tempDir, "zero-weight-fallback.glb");
+                var model = BuildSyntheticSkinnedTriangle(
+                    boneCount: 2,
+                    new (int[]? BoneIndices, float[]? Weights)[]
+                    {
+                        (new[] { 0, 1, 0, 0 }, new[] { 0.75f, 0.25f, 0f, 0f }),
+                        (new[] { 1, 0, 0, 0 }, new[] { 0f, 0f, 0f, 0f }),
+                        (null, null)
+                    });
+
+                ModelExporter.ExportGltf(outPath, model, binary: true, skins: true, animation: false, blendShape: false);
+
+                var doc = ValidateGltfOrGlbFile(outPath, expectBinary: true);
+                var attrs = doc.RootElement.GetProperty("meshes")[0]
+                    .GetProperty("primitives")[0].GetProperty("attributes");
+                Assert.True(attrs.TryGetProperty("JOINTS_0", out var joints0Prop));
+                Assert.True(attrs.TryGetProperty("WEIGHTS_0", out var weights0Prop));
+                Assert.False(attrs.TryGetProperty("JOINTS_1", out _));
+
+                var joints0 = ReadUShort4Accessor(doc, joints0Prop.GetInt32());
+                var weights0 = ReadVec4Accessor(doc, weights0Prop.GetInt32());
+
+                Assert.Equal(new ushort[] { 0, 1, 0, 0 }, joints0[0..4]);
+                Assert.Equal(0.75f, weights0[0].X, 5);
+                Assert.Equal(0.25f, weights0[0].Y, 5);
+                Assert.Equal(0f, weights0[0].Z, 5);
+                Assert.Equal(0f, weights0[0].W, 5);
+
+                for (int v = 1; v <= 2; v++)
+                {
+                    Assert.Equal(new ushort[] { 0, 0, 0, 0 }, joints0[(v * 4)..(v * 4 + 4)]);
+                    Assert.Equal(1f, weights0[v].X, 5);
+                    Assert.Equal(0f, weights0[v].Y, 5);
+                    Assert.Equal(0f, weights0[v].Z, 5);
+                    Assert.Equal(0f, weights0[v].W, 5);
+                }
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        [Fact]
+        public void GltfExporter_SkinnedZeroWeightSentinelBoneIndex_SucceedsWhilePositiveWeightInvalidBoneThrows()
+        {
+            var tempDir = CreateTempDirectory("GltfSentinelBone");
+            try
+            {
+                string validPath = Path.Combine(tempDir, "zero-weight-sentinel.glb");
+                var validModel = BuildSyntheticSkinnedTriangle(
+                    boneCount: 2,
+                    new (int[]? BoneIndices, float[]? Weights)[]
+                    {
+                        (new[] { 1, -1, 999, -42 }, new[] { 1f, 0f, 0f, 0f }),
+                        (new[] { -1, 0, -1, 1 }, new[] { 0f, 0.25f, 0f, 0.75f }),
+                        (new[] { -1, -1, -1, -1 }, new[] { 0f, 0f, 0f, 0f })
+                    });
+
+                ModelExporter.ExportGltf(validPath, validModel, binary: true, skins: true, animation: false, blendShape: false);
+
+                var doc = ValidateGltfOrGlbFile(validPath, expectBinary: true);
+                var attrs = doc.RootElement.GetProperty("meshes")[0]
+                    .GetProperty("primitives")[0].GetProperty("attributes");
+                var joints0 = ReadUShort4Accessor(doc, attrs.GetProperty("JOINTS_0").GetInt32());
+                var weights0 = ReadVec4Accessor(doc, attrs.GetProperty("WEIGHTS_0").GetInt32());
+
+                Assert.Equal(new ushort[] { 1, 0, 0, 0 }, joints0[0..4]);
+                Assert.Equal(1f, weights0[0].X, 5);
+                Assert.Equal(new ushort[] { 1, 0, 0, 0 }, joints0[4..8]);
+                Assert.Equal(0.75f, weights0[1].X, 5);
+                Assert.Equal(0.25f, weights0[1].Y, 5);
+                Assert.Equal(new ushort[] { 0, 0, 0, 0 }, joints0[8..12]);
+                Assert.Equal(1f, weights0[2].X, 5);
+
+                var negativeBoneModel = BuildSyntheticSkinnedTriangle(
+                    boneCount: 2,
+                    new (int[]? BoneIndices, float[]? Weights)[]
+                    {
+                        (new[] { -1, 0 }, new[] { 0.5f, 0.5f }),
+                        (new[] { 0, 1 }, new[] { 1f, 0f }),
+                        (new[] { 0, 1 }, new[] { 1f, 0f })
+                    });
+                Assert.Throws<InvalidDataException>(() => ModelExporter.ExportGltf(
+                    Path.Combine(tempDir, "invalid-neg.glb"),
+                    negativeBoneModel,
+                    binary: true,
+                    skins: true,
+                    animation: false,
+                    blendShape: false));
+
+                var outOfRangeBoneModel = BuildSyntheticSkinnedTriangle(
+                    boneCount: 2,
+                    new (int[]? BoneIndices, float[]? Weights)[]
+                    {
+                        (new[] { 2, 0 }, new[] { 0.5f, 0.5f }),
+                        (new[] { 0, 1 }, new[] { 1f, 0f }),
+                        (new[] { 0, 1 }, new[] { 1f, 0f })
+                    });
+                Assert.Throws<InvalidDataException>(() => ModelExporter.ExportGltf(
+                    Path.Combine(tempDir, "invalid-oor.glb"),
+                    outOfRangeBoneModel,
+                    binary: true,
+                    skins: true,
+                    animation: false,
+                    blendShape: false));
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        [Fact]
+        public void GltfExporter_MultiJointSetWithDuplicateBonesAndTieBreaking_ExportsDeterministicNormalizedSets()
+        {
+            var tempDir = CreateTempDirectory("GltfMultiSetDupes");
+            try
+            {
+                string outPath = Path.Combine(tempDir, "multi-set-dupes.glb");
+                var model = BuildSyntheticSkinnedTriangle(
+                    boneCount: 8,
+                    new (int[]? BoneIndices, float[]? Weights)[]
+                    {
+                        // Merged weights: bone2=0.5, bone5=0.5, bone0=0.25, bone3=0.25, bone1=0.125, bone7=0.125 (sum=1.75)
+                        (new[] { 5, 2, 5, 0, 7, 3, 2, 1 }, new[] { 0.125f, 0.25f, 0.375f, 0.25f, 0.125f, 0.25f, 0.25f, 0.125f }),
+                        (new[] { 0, 1 }, new[] { 0.6f, 0.4f }),
+                        (new[] { 3, 2 }, new[] { 0.7f, 0.3f })
+                    });
+
+                ModelExporter.ExportGltf(outPath, model, binary: true, skins: true, animation: false, blendShape: false);
+
+                var doc = ValidateGltfOrGlbFile(outPath, expectBinary: true);
+                var attrs = doc.RootElement.GetProperty("meshes")[0]
+                    .GetProperty("primitives")[0].GetProperty("attributes");
+                Assert.True(attrs.TryGetProperty("JOINTS_0", out var joints0Prop));
+                Assert.True(attrs.TryGetProperty("WEIGHTS_0", out var weights0Prop));
+                Assert.True(attrs.TryGetProperty("JOINTS_1", out var joints1Prop));
+                Assert.True(attrs.TryGetProperty("WEIGHTS_1", out var weights1Prop));
+                Assert.False(attrs.TryGetProperty("JOINTS_2", out _));
+
+                var joints0 = ReadUShort4Accessor(doc, joints0Prop.GetInt32());
+                var weights0 = ReadVec4Accessor(doc, weights0Prop.GetInt32());
+                var joints1 = ReadUShort4Accessor(doc, joints1Prop.GetInt32());
+                var weights1 = ReadVec4Accessor(doc, weights1Prop.GetInt32());
+
+                Assert.Equal(new ushort[] { 2, 5, 0, 3 }, joints0[0..4]);
+                Assert.Equal(new ushort[] { 1, 7, 0, 0 }, joints1[0..4]);
+
+                Assert.Equal(0.5f / 1.75f, weights0[0].X, 5);
+                Assert.Equal(0.5f / 1.75f, weights0[0].Y, 5);
+                Assert.Equal(0.25f / 1.75f, weights0[0].Z, 5);
+                Assert.Equal(0.25f / 1.75f, weights0[0].W, 5);
+                Assert.Equal(0.125f / 1.75f, weights1[0].X, 5);
+                Assert.Equal(0.125f / 1.75f, weights1[0].Y, 5);
+                Assert.Equal(0f, weights1[0].Z, 5);
+                Assert.Equal(0f, weights1[0].W, 5);
+
+                float v0Sum = weights0[0].X + weights0[0].Y + weights0[0].Z + weights0[0].W
+                    + weights1[0].X + weights1[0].Y + weights1[0].Z + weights1[0].W;
+                Assert.InRange(v0Sum, 0.9999f, 1.0001f);
+
+                for (int v = 1; v <= 2; v++)
+                {
+                    Assert.Equal(new ushort[] { 0, 0, 0, 0 }, joints1[(v * 4)..(v * 4 + 4)]);
+                    Assert.Equal(System.Numerics.Vector4.Zero, weights1[v]);
+                }
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        [Fact]
+        public void GltfExporter_MoreThan32UniqueBoneInfluences_SpillsToPooledScratchCleanly()
+        {
+            var tempDir = CreateTempDirectory("GltfSpill36Bones");
+            try
+            {
+                const int boneCount = 36;
+                var indices = Enumerable.Range(0, boneCount).Reverse().ToArray();
+                var weights = Enumerable.Range(0, boneCount).Select(i => (float)(i + 1)).ToArray();
+
+                string outPath = Path.Combine(tempDir, "spill-36.glb");
+                var model = BuildSyntheticSkinnedTriangle(
+                    boneCount,
+                    new (int[]? BoneIndices, float[]? Weights)[]
+                    {
+                        (indices, weights),
+                        (new[] { 0 }, new[] { 1f }),
+                        (new[] { 0 }, new[] { 1f })
+                    });
+
+                ModelExporter.ExportGltf(outPath, model, binary: true, skins: true, animation: false, blendShape: false);
+
+                var doc = ValidateGltfOrGlbFile(outPath, expectBinary: true);
+                var attrs = doc.RootElement.GetProperty("meshes")[0]
+                    .GetProperty("primitives")[0].GetProperty("attributes");
+                Assert.True(attrs.TryGetProperty("JOINTS_8", out _));
+                Assert.False(attrs.TryGetProperty("JOINTS_9", out _));
+
+                float sum = 0f;
+                for (int set = 0; set < 9; set++)
+                {
+                    var jSet = ReadUShort4Accessor(doc, attrs.GetProperty($"JOINTS_{set}").GetInt32());
+                    var wSet = ReadVec4Accessor(doc, attrs.GetProperty($"WEIGHTS_{set}").GetInt32());
+                    for (int slot = 0; slot < 4; slot++)
+                    {
+                        Assert.Equal((ushort)(set * 4 + slot), jSet[slot]);
+                    }
+                    sum += wSet[0].X + wSet[0].Y + wSet[0].Z + wSet[0].W;
+                }
+                Assert.InRange(sum, 0.999f, 1.001f);
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        private static SimpleImported BuildSyntheticSkinnedTriangle(
+            int boneCount,
+            (int[]? BoneIndices, float[]? Weights)[] vertexInfluences)
+        {
+            var root = new ImportedFrame
+            {
+                Name = "SkinRoot",
+                LocalPosition = Vector3.Zero,
+                LocalRotation = Vector3.Zero,
+                LocalScale = Vector3.One
+            };
+            for (int i = 0; i < boneCount; i++)
+            {
+                root.AddChild(new ImportedFrame
+                {
+                    Name = $"Bone{i}",
+                    LocalPosition = Vector3.Zero,
+                    LocalRotation = Vector3.Zero,
+                    LocalScale = Vector3.One
+                });
+            }
+
+            var positions = new[]
+            {
+                new Vector3(0, 0, 0),
+                new Vector3(1, 0, 0),
+                new Vector3(0, 1, 0)
+            };
+            var verts = new List<ImportedVertex>(3);
+            for (int i = 0; i < 3; i++)
+            {
+                verts.Add(new ImportedVertex
+                {
+                    Vertex = positions[i],
+                    Normal = new Vector3(0, 0, 1),
+                    BoneIndices = vertexInfluences[i].BoneIndices!,
+                    Weights = vertexInfluences[i].Weights!
+                });
+            }
+
+            var mesh = new ImportedMesh
+            {
+                Path = "SkinRoot",
+                hasNormal = true,
+                VertexList = verts,
+                SubmeshList = new List<ImportedSubmesh>
+                {
+                    new ImportedSubmesh
+                    {
+                        Material = "Default",
+                        FaceList = new List<ImportedFace>
+                        {
+                            new ImportedFace { VertexIndices = new[] { 0, 1, 2 } }
+                        }
+                    }
+                },
+                BoneList = Enumerable.Range(0, boneCount)
+                    .Select(i => new ImportedBone
+                    {
+                        Path = $"SkinRoot/Bone{i}",
+                        Matrix = NumericsRowToAssetStudioMatrix(System.Numerics.Matrix4x4.Identity)
+                    })
+                    .ToList()
+            };
+            return new SimpleImported(root) { MeshList = { mesh } };
+        }
+
+        [Fact]
         public void GltfExporter_CombineMeshes_MergesMultiMeshModelCleanlyIntoValidGlb()
         {
             var tempDir = CreateTempDirectory("GltfCombine");

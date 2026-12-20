@@ -983,7 +983,7 @@ namespace AssetStudio
                     useBindPoseFallback = true;
                     for (int j = 0; j < bestBoneCount; j++)
                     {
-                        var bp = ToNumericsMatrix(fallbackMesh.m_BindPose[j]);
+                        var bp = Mesh.BindPoseToRowVectorNumerics(fallbackMesh.m_BindPose[j]);
                         bindPoseInverses[j] = bp;
                         bindPoses[j] = System.Numerics.Matrix4x4.Invert(bp, out var inv)
                             ? inv

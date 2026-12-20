@@ -601,11 +601,8 @@ internal sealed class Scene3DSkinBinding : IDisposable
             positions, normals, tangents, hasSkin ? skin! : Array.Empty<BoneWeights4>(), blendShapes);
     }
 
-    internal static Matrix4x4 FromUnityMatrix(AssetStudio.Matrix4x4 m) => new(
-        m.M00, m.M10, m.M20, m.M30,
-        m.M01, m.M11, m.M21, m.M31,
-        m.M02, m.M12, m.M22, m.M32,
-        m.M03, m.M13, m.M23, m.M33);
+    internal static Matrix4x4 FromUnityMatrix(AssetStudio.Matrix4x4 m) =>
+        Mesh.BindPoseToRowVectorNumerics(m);
 
     public (float[] Positions, float[]? Normals) Deform(Matrix4x4[] nodeWorld, float time)
     {

@@ -185,7 +185,28 @@ namespace AssetStudio
                         throw new InvalidDataException($"Ambiguous managed type ({nsName}.{className}, {asmName}).");
                     exact = type;
                 }
-                if (hasScriptNames) return exact;
+                if (hasScriptNames)
+                {
+                    if (exact == null || exact.m_Type != null) return exact;
+                    var external = externalResolver?.Invoke(className, nsName, asmName);
+                    return external == null
+                        ? exact
+                        : new SerializedType
+                        {
+                            classID = exact.classID,
+                            m_IsStrippedType = exact.m_IsStrippedType,
+                            m_ScriptTypeIndex = exact.m_ScriptTypeIndex,
+                            m_Type = external,
+                            HasEmbeddedTypeTree = exact.HasEmbeddedTypeTree,
+                            m_ScriptID = exact.m_ScriptID,
+                            m_OldTypeHash = exact.m_OldTypeHash,
+                            m_TypeTreeHash = exact.m_TypeTreeHash,
+                            m_TypeDependencies = exact.m_TypeDependencies,
+                            m_KlassName = exact.m_KlassName,
+                            m_NameSpace = exact.m_NameSpace,
+                            m_AsmName = exact.m_AsmName
+                        };
+                }
             }
 
             // Stripped builds can retain anonymous ref-type hashes. Only the
