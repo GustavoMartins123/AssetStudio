@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 using Xunit;
@@ -335,5 +336,91 @@ public sealed partial class ManagedReferenceEditorRegressionTests
         Assert.Equal(-3.5f, data2["negInf"]);
         Assert.Equal(4.25d, data2["dNan"]);
         Assert.Equal(5.25d, data2["dInf"]);
+    }
+
+    [Theory]
+    [InlineData("2019.4/fixture/StandaloneWindows64/lz4/fixture")]
+    [InlineData("2020.3/fixture/StandaloneWindows64/lz4/fixture")]
+    public void RealLegacyUnity20194And20203_RegistryV1PositionalNullSlot_ResolvesInspectsAndEditsCleanly(string relativeFixture)
+    {
+        using var temp = new TempTestDir("as-managed-v1-nullslot-");
+        string source = Path.Combine(temp.Root, "fixture");
+        File.Copy(UnityFixtureCorpus.File(relativeFixture), source, overwrite: true);
+
+        using var am = new AssetsManager { AutoLoadExternalDependencies = false };
+        am.LoadFiles(source);
+        var sf = Assert.Single(am.assetsFileList);
+        var mono = sf.Objects.OfType<MonoBehaviour>().Single(mb =>
+        {
+            var t = mb.ToType();
+            return t != null && t.Contains("intValue") && t.Contains("shapes") && t.Contains("references");
+        });
+        var parsed = mono.ToType()!;
+        var layout = ManagedReferenceEditLayout.Resolve(sf, mono.serializedType!.m_Type!, parsed)!;
+
+        Assert.Equal(1, layout.Version);
+        Assert.False(layout.HasCycles);
+        Assert.Equal(new long[] { 0, 1, 2 }, layout.Entries.Select(e => e.Rid).OrderBy(static r => r));
+        Assert.Contains(3L, layout.NullSlotRids);
+        Assert.True(layout.IsNullRid(3L));
+        Assert.True(layout.IsNullRid(-2L));
+        Assert.False(layout.IsNullRid(0L));
+        Assert.Contains(layout.Links, l => l.SourceRid == null && l.FieldPath == "shapes[2]" && l.TargetRid == 3L);
+
+        // Graph ViewModel binds positional null slot cleanly without marking the field dirty or navigable
+        var graph = new ManagedReferenceGraphViewModel(layout, layout, null);
+        Assert.False(graph.Modified);
+        var nullLinkField = graph.Nodes[0].Fields.Single(f => f.Path == "shapes[2]");
+        Assert.NotNull(nullLinkField.Target);
+        Assert.Equal(3L, nullLinkField.Target!.Rid);
+        Assert.True(nullLinkField.Target.IsNull);
+        Assert.False(nullLinkField.Modified);
+        Assert.False(nullLinkField.FollowCommand!.CanExecute());
+
+        // Workbench loads fields and managed graph with zero errors
+        using (var vm = new StructuredEditWorkbenchViewModel(initialContainerFilePath: source,
+            journalDirectoryPath: Path.Combine(temp.Root, "journals")))
+        {
+            Assert.True(vm.ProbeContainer(), vm.StatusMessage);
+            vm.SelectedObject = vm.EditableObjects.Single(o => o.PathId == mono.m_PathID);
+            Assert.Equal(string.Empty, vm.EditorValidationSummary);
+            Assert.NotNull(vm.ManagedGraph);
+            Assert.NotEmpty(vm.EditableFields);
+            Assert.False(vm.ManagedGraph!.Modified);
+        }
+
+        // Inspector marks the MonoBehaviour editable instead of failing with MANAGED_REFERENCE_UNSUPPORTED
+        var inspectorDoc = StructuredInspectorService.Build(mono, source);
+        Assert.True(inspectorDoc.EditableFieldCount > 0);
+
+        // Removing the referenced positional null slot without rewiring shapes[2] must still fail closed
+        using var sfBytes = new MemoryStream();
+        sf.reader.BaseStream.Position = 0;
+        sf.reader.BaseStream.CopyTo(sfBytes);
+        byte[] rawSf = sfBytes.ToArray();
+
+        Assert.Throws<InvalidDataException>(() =>
+            MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+                rawSf,
+                mono.m_PathID,
+                new ManagedReferenceEditSpec(new[] { new ManagedReferenceRecordEdit(3L, Remove: true) })));
+
+        // Atomically rewiring shapes[2] to -2 and removing tail null slot 3 succeeds and verifies
+        byte[] compacted = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            rawSf,
+            mono.m_PathID,
+            new ManagedReferenceEditSpec(
+                new[] { new ManagedReferenceRecordEdit(3L, Remove: true) },
+                new[] { new ManagedReferenceHostLinkEdit("shapes[2]", -2L) }));
+        using var verifyMs = new ReadOnlyMemoryStream(compacted);
+        using var verifyFr = FileReader.OpenPlain(sf.fileName, verifyMs);
+        var verifySf = new SerializedFile(verifyFr, new AssetsManager { AutoLoadExternalDependencies = false });
+        var verifyInfo = verifySf.ObjectInfoDic[mono.m_PathID];
+        var verifyReader = new ObjectReader(verifyFr, verifySf, verifyInfo);
+        verifyReader.Reset();
+        var verifyParsed = TypeTreeHelper.ReadType(verifyInfo.serializedType!.m_Type!, verifyReader);
+        var verifyLayout = ManagedReferenceEditLayout.Resolve(verifySf, verifyInfo.serializedType!.m_Type!, verifyParsed)!;
+        Assert.Empty(verifyLayout.NullSlotRids);
+        Assert.Contains(verifyLayout.Links, l => l.SourceRid == null && l.FieldPath == "shapes[2]" && l.TargetRid == -2L);
     }
 }

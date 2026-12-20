@@ -2376,5 +2376,1084 @@ namespace AssetStudio.Tests
             {
             }
         }
+
+        // Objective 22: Legacy SerializedFile & Bundle seeded fuzzing across readers and editors/repackers
+
+        [Fact]
+        public void LegacySerializedFile_SeededFuzzingAndTargetedCorruptions_ReadersAndPatcherFailClosedAndPreserveSourceSha256()
+        {
+            string tempDir = CreateTempDir("legacy_sf_fuzz");
+            try
+            {
+                byte[] fmt8Seed = BuildLegacyFormat8MetaAtEndSerializedFile(
+                    new[]
+                    {
+                        (1, "LegacyDocA", "format8 payload alpha", "assets/a.txt"),
+                        (2, "LegacyDocB", "format8 payload beta", "assets/b.txt")
+                    },
+                    includeExternal: true);
+                byte[] fmt11Seed = BuildLegacyFormat11RecursiveSerializedFile(10, "Fmt11Doc", "format11 payload");
+                byte[] fmt15Seed = BuildLegacyFormat15BlobSerializedFile(20L, "Fmt15Doc", "format15 payload");
+                byte[] fmt17Real56 = ExtractFirstSerializedFileFromBundle("5.6/fixture/StandaloneWindows64/lz4/fixture");
+                byte[] fmt17BeSeed = BuildLegacyFormat17BigEndianSerializedFile(30L, "Fmt17BeDoc", "format17 big-endian payload");
+
+                // Sanity-check all 5 valid seeds open cleanly before mutating
+                long real56TextPathId;
+                AssertLegacySerializedFileOpensCleanly(fmt8Seed, "fmt8_seed", out _);
+                AssertLegacySerializedFileOpensCleanly(fmt11Seed, "fmt11_seed", out _);
+                AssertLegacySerializedFileOpensCleanly(fmt15Seed, "fmt15_seed", out _);
+                AssertLegacySerializedFileOpensCleanly(fmt17Real56, "fmt17_real_56", out real56TextPathId);
+                AssertLegacySerializedFileOpensCleanly(fmt17BeSeed, "fmt17_be_seed", out _);
+
+                int caseIndex = 0;
+
+                // 1) Targeted legacy corruptions that must fail closed without touching source SHA-256
+                var targetedCases = new List<(string Label, byte[] Bytes, long TargetPathId, bool RequireEditorFailure)>
+                {
+                    ("trunc_0", Array.Empty<byte>(), 1L, true),
+                    ("trunc_4", fmt8Seed.AsSpan(0, 4).ToArray(), 1L, true),
+                    ("trunc_12", fmt8Seed.AsSpan(0, 12).ToArray(), 1L, true),
+                    ("trunc_15", fmt8Seed.AsSpan(0, 15).ToArray(), 1L, true),
+                    ("trunc_19_fmt15", fmt15Seed.AsSpan(0, 19).ToArray(), 20L, true),
+
+                    // Format < 9 metadata-at-end corruptions
+                    ("fmt8_meta_gt_filesize", WithBeUInt32(fmt8Seed, 0, (uint)fmt8Seed.Length + 64u), 1L, true),
+                    ("fmt8_meta_zero", WithBeUInt32(fmt8Seed, 0, 0u), 1L, true),
+                    ("fmt8_filesize_too_large", WithBeUInt32(fmt8Seed, 4, (uint)fmt8Seed.Length + 4096u), 1L, true),
+                    ("fmt8_filesize_too_small", WithBeUInt32(fmt8Seed, 4, (uint)fmt8Seed.Length - 8u), 1L, true),
+                    ("fmt8_bad_trailing_endian", CorruptFormat8TrailingEndian(fmt8Seed, 0x05), 1L, true),
+                    ("fmt8_data_overlaps_meta", WithBeUInt32(fmt8Seed, 12, (uint)fmt8Seed.Length - 2u), 1L, true),
+                    ("fmt8_truncated_trailing_meta", fmt8Seed.AsSpan(0, fmt8Seed.Length - 12).ToArray(), 1L, true),
+
+                    // Incomplete / cyclic / overly-deep recursive TypeTrees (formats 8 & 11)
+                    ("fmt8_recursive_depth_70", BuildLegacyFormat8WithRecursiveDepth(70), 1L, true),
+                    ("fmt11_recursive_huge_children", BuildLegacyFormat11WithCorruptRecursiveChildren(1_000_000), 10L, true),
+                    ("fmt11_recursive_truncated_node", fmt11Seed.AsSpan(0, 56).ToArray(), 10L, true),
+
+                    // Incomplete / corrupt blob TypeTrees (formats 15 & 17)
+                    ("fmt15_blob_huge_node_count", BuildLegacyFormat15WithCorruptBlobHeader(1_000_000, 32), 20L, true),
+                    ("fmt15_blob_negative_stringbuf", BuildLegacyFormat15WithCorruptBlobHeader(1, -1), 20L, true),
+                    ("fmt15_blob_oob_string_offset", BuildLegacyFormat15WithOobStringOffset(), 20L, true),
+                    ("fmt17_be_invalid_type_index", BuildLegacyFormat17BeWithInvalidTypeIndex(), 30L, true),
+
+                    // Invalid offsets, impossible sizes, broken references
+                    ("fmt15_object_offset_oob", BuildLegacyFormat15WithBadObjectEntry(0x7FFF_0000u, 32u, 1), 20L, true),
+                    ("fmt15_object_size_overflow", BuildLegacyFormat15WithBadObjectEntry(0u, 0xFFFF_FF00u, 1), 20L, true),
+                    ("fmt15_huge_object_count", BuildLegacyFormat15WithBadObjectEntry(0u, 32u, int.MaxValue), 20L, true),
+                    ("fmt8_broken_external_count", BuildLegacyFormat8WithBrokenExternals(500), 1L, true),
+
+                    // Corrupt arrays inside TextAsset payload (reader + TextAssetEditor fail closed)
+                    ("fmt15_corrupt_array_neg_len", BuildLegacyFormat15WithCorruptScriptLength(-1), 20L, true),
+                    ("fmt15_corrupt_array_huge_len", BuildLegacyFormat15WithCorruptScriptLength(int.MaxValue), 20L, true),
+                    ("fmt15_corrupt_array_truncated", BuildLegacyFormat15WithCorruptScriptLength(8192), 20L, true),
+                };
+
+                foreach (var (label, bytes, targetPathId, requireFailure) in targetedCases)
+                {
+                    ExerciseLegacySerializedFileReaderAndEditor(
+                        bytes,
+                        label,
+                        targetPathId,
+                        tempDir,
+                        caseIndex++,
+                        requireEditorFailure: requireFailure);
+                }
+
+                // 2) Seeded deterministic truncations & mutations across all 5 legacy seeds
+                var seeds = new (string Label, byte[] Bytes, long TargetPathId)[]
+                {
+                    ("fmt8", fmt8Seed, 1L),
+                    ("fmt11", fmt11Seed, 10L),
+                    ("fmt15", fmt15Seed, 20L),
+                    ("fmt17_real56", fmt17Real56, real56TextPathId),
+                    ("fmt17_be", fmt17BeSeed, 30L)
+                };
+
+                var rng = new SeededRng(0x1E6A_C701UL);
+                int seededRuns = 0;
+
+                foreach (var (label, seedBytes, targetPathId) in seeds)
+                {
+                    bool isLarge = label == "fmt17_real56";
+                    int truncCount = 8;
+                    int mutCount = isLarge ? 24 : 32;
+
+                    for (int t = 0; t < truncCount; t++)
+                    {
+                        int cutLen = t < 4
+                            ? Math.Min(seedBytes.Length - 1, 2 + t * 6)
+                            : rng.NextInt(1, Math.Min(seedBytes.Length, 4096));
+                        byte[] truncated = seedBytes.AsSpan(0, cutLen).ToArray();
+                        ExerciseLegacySerializedFileReaderAndEditor(
+                            truncated,
+                            $"{label}:trunc#{t}",
+                            targetPathId,
+                            tempDir,
+                            caseIndex++,
+                            requireEditorFailure: false);
+                        seededRuns++;
+                    }
+
+                    for (int m = 0; m < mutCount; m++)
+                    {
+                        int focusWindow = Math.Min(seedBytes.Length, isLarge ? 4096 : seedBytes.Length);
+                        byte[] mutated = MutateBuffer(seedBytes, rng, bigEndianBias: label == "fmt17_be" || m % 3 == 0, maxOffsetExclusive: focusWindow);
+                        ExerciseLegacySerializedFileReaderAndEditor(
+                            mutated,
+                            $"{label}:mut#{m}",
+                            targetPathId,
+                            tempDir,
+                            caseIndex++,
+                            requireEditorFailure: false);
+                        seededRuns++;
+                    }
+                }
+
+                Assert.True(seededRuns >= 180, $"Expected >= 180 legacy SerializedFile fuzz cases, ran {seededRuns}.");
+                Assert.Empty(Directory.EnumerateFiles(tempDir, "*.tmp", SearchOption.AllDirectories));
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        [Fact]
+        public void LegacyBundles_SeededFuzzingAndTargetedCorruptions_ReadersAndRepackersFailClosedAndPreserveSourceSha256()
+        {
+            string tempDir = CreateTempDir("legacy_bundle_fuzz");
+            try
+            {
+                byte[] innerSf = BuildLegacyFormat15BlobSerializedFile(20L, "BundleDoc", "legacy bundle fuzz seed");
+                byte[] unityRawV3Seed = BuildValidLegacyBundle("UnityRaw", version: 3u, "CAB-raw3", innerSf);
+                byte[] unityWebV3Seed = BuildValidLegacyBundle("UnityWeb", version: 3u, "CAB-web3", innerSf);
+                byte[] unityWebV4Seed = BuildValidLegacyBundle("UnityWeb", version: 4u, "CAB-web4", innerSf);
+                byte[] unityFsV6Lz4 = File.ReadAllBytes(UnityFixtureCorpus.File("5.6/fixture/StandaloneWindows64/lz4/fixture"));
+                byte[] unityFsV6Lzma = File.ReadAllBytes(UnityFixtureCorpus.File("5.6/fixture/StandaloneWindows64/lzma/fixture"));
+
+                // Sanity-check all 5 valid bundle seeds open cleanly
+                AssertLegacyBundleOpensCleanly(unityRawV3Seed, "raw_v3_seed");
+                AssertLegacyBundleOpensCleanly(unityWebV3Seed, "web_v3_seed");
+                AssertLegacyBundleOpensCleanly(unityWebV4Seed, "web_v4_seed");
+                AssertLegacyBundleOpensCleanly(unityFsV6Lz4, "v6_lz4_seed");
+                AssertLegacyBundleOpensCleanly(unityFsV6Lzma, "v6_lzma_seed");
+
+                int caseIndex = 0;
+
+                // 1) Targeted legacy & UnityFS v6 bundle corruptions
+                var targetedCases = new List<(string Label, byte[] Bytes, bool IsLegacyWebOrRaw, AssetStudio.Editing.UnityFsCompressionMode? RequestedCompression)>
+                {
+                    ("raw_trunc_1", unityRawV3Seed.AsSpan(0, 1).ToArray(), true, null),
+                    ("raw_trunc_13", unityRawV3Seed.AsSpan(0, 13).ToArray(), true, null),
+                    ("raw_trunc_32", unityRawV3Seed.AsSpan(0, 32).ToArray(), true, null),
+                    ("web_trunc_24", unityWebV3Seed.AsSpan(0, 24).ToArray(), true, null),
+                    ("v6_trunc_24", unityFsV6Lz4.AsSpan(0, 24).ToArray(), false, null),
+
+                    ("raw_header_too_small", BuildCorruptLegacyHeaderBundle("UnityRaw", headerSizeOverride: 12u, compressedSizeOverride: null, levelCount: 1, innerSf), true, null),
+                    ("raw_header_past_eof", BuildCorruptLegacyHeaderBundle("UnityRaw", headerSizeOverride: 0x0010_0000u, compressedSizeOverride: null, levelCount: 1, innerSf), true, null),
+                    ("raw_size_mismatch", BuildCorruptLegacyHeaderBundle("UnityRaw", headerSizeOverride: null, compressedSizeOverride: 16u, levelCount: 1, innerSf), true, null),
+                    ("raw_trailing_garbage", Concat(unityRawV3Seed, new byte[16]), true, null),
+                    ("raw_multi_level_2", BuildCorruptLegacyHeaderBundle("UnityRaw", headerSizeOverride: null, compressedSizeOverride: null, levelCount: 2, innerSf), true, null),
+
+                    ("raw_dir_neg_count", BuildLegacyRawWithCorruptDirectory(-1, 0u, 16u), true, null),
+                    ("raw_dir_huge_count", BuildLegacyRawWithCorruptDirectory(0x7FFF_FFFF, 0u, 16u), true, null),
+                    ("raw_dir_offset_overlaps_table", BuildLegacyRawWithCorruptDirectory(1, 4u, 16u), true, null),
+                    ("raw_dir_size_oob", BuildLegacyRawWithCorruptDirectory(1, 32u, 0x1000_0000u), true, null),
+
+                    ("web_corrupt_lzma_props", CorruptLegacyWebLzmaPayload(unityWebV3Seed, bombSize: null), true, null),
+                    ("web_lzma_bomb_1gb", CorruptLegacyWebLzmaPayload(unityWebV3Seed, bombSize: 1024L * 1024L * 1024L), true, null),
+                    ("web_truncated_lzma", unityWebV3Seed.AsSpan(0, unityWebV3Seed.Length - 24).ToArray(), true, null),
+
+                    // Wrong requested output codec on valid legacy bundles must fail closed with NotSupportedException
+                    ("raw_wrong_codec_lzma", unityRawV3Seed, true, AssetStudio.Editing.UnityFsCompressionMode.Lzma),
+                    ("web_wrong_codec_none", unityWebV3Seed, true, AssetStudio.Editing.UnityFsCompressionMode.None),
+
+                    // Malformed UnityFS v6 bundles
+                    ("v6_lzham_header", BuildUnityFsV6RawHeader(80, 32, 64, ArchiveFlags.BlocksAndDirectoryInfoCombined | (ArchiveFlags)CompressionType.Lzham, CreateDeterministicBytes(32, 7)), false, null),
+                    ("v6_corrupt_blocksinfo_lz4", BuildUnityFsV6RawHeader(80, 32, 256, ArchiveFlags.BlocksAndDirectoryInfoCombined | (ArchiveFlags)CompressionType.Lz4, CreateDeterministicBytes(32, 9)), false, null),
+                    ("v6_corrupt_lz4_block", BuildSingleBlockBundle(512u, 24u, (StorageBlockFlags)CompressionType.Lz4, CreateDeterministicBytes(24, 11)), false, null),
+                };
+
+                foreach (var (label, bytes, isLegacy, reqComp) in targetedCases)
+                {
+                    ExerciseLegacyBundleReaderAndRepackers(
+                        bytes,
+                        label,
+                        isLegacy,
+                        reqComp,
+                        tempDir,
+                        caseIndex++,
+                        requireRepackFailure: true);
+                }
+
+                // 2) Seeded deterministic truncations & mutations across all 5 legacy bundle seeds
+                var seeds = new (string Label, byte[] Bytes, bool IsLegacyWebOrRaw)[]
+                {
+                    ("raw_v3", unityRawV3Seed, true),
+                    ("web_v3", unityWebV3Seed, true),
+                    ("web_v4", unityWebV4Seed, true),
+                    ("v6_lz4", unityFsV6Lz4, false),
+                    ("v6_lzma", unityFsV6Lzma, false)
+                };
+
+                var rng = new SeededRng(0x1E6A_B00DUL);
+                int seededRuns = 0;
+
+                foreach (var (label, seedBytes, isLegacy) in seeds)
+                {
+                    bool isLarge = !isLegacy;
+                    int truncCount = 6;
+                    int mutCount = isLarge ? 18 : 26;
+
+                    for (int t = 0; t < truncCount; t++)
+                    {
+                        int cutLen = t < 3
+                            ? Math.Min(seedBytes.Length - 1, 4 + t * 12)
+                            : rng.NextInt(1, Math.Min(seedBytes.Length, 4096));
+                        byte[] truncated = seedBytes.AsSpan(0, cutLen).ToArray();
+                        ExerciseLegacyBundleReaderAndRepackers(
+                            truncated,
+                            $"{label}:trunc#{t}",
+                            isLegacy,
+                            requestedCompression: null,
+                            tempDir,
+                            caseIndex++,
+                            requireRepackFailure: false);
+                        seededRuns++;
+                    }
+
+                    for (int m = 0; m < mutCount; m++)
+                    {
+                        int focusWindow = Math.Min(seedBytes.Length, isLarge ? 2048 : seedBytes.Length);
+                        byte[] mutated = MutateBuffer(seedBytes, rng, bigEndianBias: true, maxOffsetExclusive: focusWindow);
+                        ExerciseLegacyBundleReaderAndRepackers(
+                            mutated,
+                            $"{label}:mut#{m}",
+                            isLegacy,
+                            requestedCompression: null,
+                            tempDir,
+                            caseIndex++,
+                            requireRepackFailure: false);
+                        seededRuns++;
+                    }
+                }
+
+                Assert.True(seededRuns >= 140, $"Expected >= 140 legacy bundle fuzz cases, ran {seededRuns}.");
+                Assert.Empty(Directory.EnumerateFiles(tempDir, "*.tmp", SearchOption.AllDirectories));
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        private static void AssertControlledLegacyException(Exception ex, string context)
+        {
+            Assert.True(
+                ex is InvalidDataException
+                    or EndOfStreamException
+                    or IOException
+                    or NotSupportedException
+                    or InvalidOperationException
+                    or OverflowException,
+                $"Uncontrolled exception in '{context}': {ex.GetType().FullName}: {ex.Message}\n{ex.StackTrace}");
+        }
+
+        private static void AssertLegacySerializedFileOpensCleanly(byte[] bytes, string label, out long firstTextAssetPathId)
+        {
+            using var ms = new MemoryStream(bytes, writable: false);
+            using var fr = FileReader.OpenPlain(label + ".assets", ms);
+            Assert.Equal(FileType.AssetsFile, fr.FileType);
+            var sf = new SerializedFile(fr, new AssetsManager { LazyLoading = true });
+            Assert.NotEmpty(sf.m_Objects);
+            ObjectInfo textInfo = sf.m_Objects.First(o => o.classID == (int)ClassIDType.TextAsset);
+            firstTextAssetPathId = textInfo.m_PathID;
+        }
+
+        private static void AssertLegacyBundleOpensCleanly(byte[] bytes, string label)
+        {
+            using var ms = new MemoryStream(bytes, writable: false);
+            using var fr = FileReader.OpenPlain(label + ".bundle", ms);
+            Assert.Equal(FileType.BundleFile, fr.FileType);
+            using var bundle = new BundleFile(fr);
+            Assert.NotEmpty(bundle.fileList);
+        }
+
+        private static void ExerciseLegacySerializedFileReaderAndEditor(
+            byte[] mutated,
+            string label,
+            long targetPathId,
+            string tempDir,
+            int caseIndex,
+            bool requireEditorFailure)
+        {
+            // 1. Reader & TypeTree check with allocation budget
+            ExerciseSerializedFileMutation(mutated, label);
+
+            // 2. Patcher & TextAssetEditor check on disk, verifying source SHA-256 is NEVER modified
+            string srcPath = Path.Combine(tempDir, $"sf_{caseIndex}.assets");
+            string patchOut = Path.Combine(tempDir, $"sf_{caseIndex}_patched.assets");
+            string textOut = Path.Combine(tempDir, $"sf_{caseIndex}_text.assets");
+            File.WriteAllBytes(srcPath, mutated);
+            string shaBefore = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(mutated));
+
+            Exception? textEditorEx = null;
+            Exception? patcherEx = null;
+            try
+            {
+                try
+                {
+                    AssetStudio.Editing.TextAssetEditor.WriteEditedCopy(
+                        srcPath,
+                        targetPathId,
+                        Encoding.UTF8.GetBytes("replacement"),
+                        textOut);
+                }
+                catch (Exception ex)
+                {
+                    textEditorEx = ex;
+                    AssertControlledLegacyException(ex, $"{label}:TextAssetEditor");
+                }
+
+                try
+                {
+                    AssetStudio.Editing.SerializedFileObjectPatcher.PatchSingleObjectFile(
+                        srcPath,
+                        patchOut,
+                        targetPathId,
+                        ClassIDType.TextAsset,
+                        _ => EncodeTextAssetBlob("Patched", "replacement"),
+                        allowBigEndian: true);
+                }
+                catch (Exception ex)
+                {
+                    patcherEx = ex;
+                    AssertControlledLegacyException(ex, $"{label}:SerializedFileObjectPatcher");
+                }
+
+                if (requireEditorFailure)
+                {
+                    Assert.NotNull(textEditorEx);
+                    Assert.False(File.Exists(textOut), $"Expected TextAssetEditor not to produce output for '{label}'.");
+                    if (!label.Contains("corrupt_array", StringComparison.Ordinal))
+                    {
+                        Assert.NotNull(patcherEx);
+                        Assert.False(File.Exists(patchOut), $"Expected PatchSingleObjectFile not to produce output for '{label}'.");
+                    }
+                }
+
+                string shaAfter = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(srcPath)));
+                Assert.Equal(shaBefore, shaAfter);
+            }
+            finally
+            {
+                try { if (File.Exists(srcPath)) File.Delete(srcPath); } catch { }
+                try { if (File.Exists(patchOut)) File.Delete(patchOut); } catch { }
+                try { if (File.Exists(textOut)) File.Delete(textOut); } catch { }
+            }
+        }
+
+        private static void ExerciseLegacyBundleReaderAndRepackers(
+            byte[] mutated,
+            string label,
+            bool isLegacyWebOrRaw,
+            AssetStudio.Editing.UnityFsCompressionMode? requestedCompression,
+            string tempDir,
+            int caseIndex,
+            bool requireRepackFailure)
+        {
+            // 1. Reader check with bounded allocation
+            long allocBefore = GC.GetTotalAllocatedBytes(precise: true);
+            try
+            {
+                using var ms = new MemoryStream(mutated, writable: false);
+                using var fr = FileReader.OpenPlain(label + ".bundle", ms);
+                if (fr.FileType == FileType.BundleFile)
+                {
+                    using var bundle = new BundleFile(fr, decompressionCache: null, allowParallelDecompression: false);
+                    Span<byte> probe = stackalloc byte[32];
+                    foreach (var f in bundle.fileList)
+                    {
+                        if (f?.stream != null && f.stream.CanRead)
+                        {
+                            f.stream.Position = 0;
+                            _ = f.stream.Read(probe);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AssertControlledLegacyException(ex, $"{label}:Reader");
+            }
+            long allocDelta = GC.GetTotalAllocatedBytes(precise: true) - allocBefore;
+            Assert.True(
+                allocDelta < MaxSingleIterationAllocationBytes,
+                $"Legacy bundle mutation '{label}' allocated {allocDelta:N0} bytes.");
+
+            // 2. Repackers check on disk, verifying source SHA-256 is NEVER modified
+            string srcPath = Path.Combine(tempDir, $"bnd_{caseIndex}.bundle");
+            string outDirect = Path.Combine(tempDir, $"bnd_{caseIndex}_direct.bundle");
+            string outDispatch = Path.Combine(tempDir, $"bnd_{caseIndex}_dispatch.bundle");
+            File.WriteAllBytes(srcPath, mutated);
+            string shaBefore = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(mutated));
+
+            Exception? directEx = null;
+            Exception? dispatchEx = null;
+            try
+            {
+                byte[] dummyReplacement = Encoding.UTF8.GetBytes("repack-fuzz-payload");
+                try
+                {
+                    if (isLegacyWebOrRaw)
+                    {
+                        AssetStudio.Editing.LegacyBundleRepacker.RepackBundleStreaming(
+                            srcPath,
+                            outDirect,
+                            bundle =>
+                            {
+                                string path = bundle.DirectoryNodes.Count > 0 ? bundle.DirectoryNodes[0].path : "CAB-missing";
+                                return new[] { AssetStudio.Editing.UnityFsStreamEntryMutation.FromBytes(path, dummyReplacement) };
+                            },
+                            compression: requestedCompression);
+                    }
+                    else
+                    {
+                        AssetStudio.Editing.UnityFsBundleRepacker.RepackBundleStreaming(
+                            srcPath,
+                            outDirect,
+                            bundle =>
+                            {
+                                string path = bundle.DirectoryNodes.Count > 0 ? bundle.DirectoryNodes[0].path : "CAB-missing";
+                                return new[] { AssetStudio.Editing.UnityFsStreamEntryMutation.FromBytes(path, dummyReplacement) };
+                            },
+                            compression: requestedCompression ?? AssetStudio.Editing.UnityFsCompressionMode.None);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    directEx = ex;
+                    AssertControlledLegacyException(ex, $"{label}:DirectRepacker");
+                }
+
+                try
+                {
+                    AssetStudio.Editing.BundleRepackDispatcher.RepackBundleStreaming(
+                        srcPath,
+                        outDispatch,
+                        bundle =>
+                        {
+                            string path = bundle.DirectoryNodes.Count > 0 ? bundle.DirectoryNodes[0].path : "CAB-missing";
+                            return new[] { AssetStudio.Editing.UnityFsStreamEntryMutation.FromBytes(path, dummyReplacement) };
+                        },
+                        compression: requestedCompression);
+                }
+                catch (Exception ex)
+                {
+                    dispatchEx = ex;
+                    AssertControlledLegacyException(ex, $"{label}:Dispatcher");
+                }
+
+                if (requireRepackFailure)
+                {
+                    Assert.NotNull(directEx);
+                    Assert.NotNull(dispatchEx);
+                    Assert.False(File.Exists(outDirect), $"Expected direct repacker not to write output for '{label}'.");
+                    Assert.False(File.Exists(outDispatch), $"Expected dispatcher not to write output for '{label}'.");
+                }
+
+                string shaAfter = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(srcPath)));
+                Assert.Equal(shaBefore, shaAfter);
+            }
+            finally
+            {
+                try { if (File.Exists(srcPath)) File.Delete(srcPath); } catch { }
+                try { if (File.Exists(outDirect)) File.Delete(outDirect); } catch { }
+                try { if (File.Exists(outDispatch)) File.Delete(outDispatch); } catch { }
+            }
+        }
+
+        private static byte[] WithBeUInt32(byte[] source, int offset, uint value)
+        {
+            byte[] copy = (byte[])source.Clone();
+            BinaryPrimitives.WriteUInt32BigEndian(copy.AsSpan(offset, 4), value);
+            return copy;
+        }
+
+        private static byte[] CorruptFormat8TrailingEndian(byte[] fmt8Bytes, byte badEndian)
+        {
+            byte[] copy = (byte[])fmt8Bytes.Clone();
+            uint metaSize = BinaryPrimitives.ReadUInt32BigEndian(copy.AsSpan(0, 4));
+            uint fileSize = BinaryPrimitives.ReadUInt32BigEndian(copy.AsSpan(4, 4));
+            int metaStart = checked((int)(fileSize - metaSize));
+            copy[metaStart] = badEndian;
+            return copy;
+        }
+
+        private static byte[] EncodeLegacyTextAssetBlob(string name, string script, string pathName, bool bigEndian)
+        {
+            using var ms = new MemoryStream();
+            WriteAlignedStringEndian(ms, name, bigEndian);
+            WriteAlignedStringEndian(ms, script, bigEndian);
+            WriteAlignedStringEndian(ms, pathName, bigEndian);
+            return ms.ToArray();
+        }
+
+        private static void WriteAlignedStringEndian(Stream s, string value, bool bigEndian)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(value);
+            if (bigEndian) WriteInt32BE(s, bytes.Length);
+            else WriteInt32LE(s, bytes.Length);
+            s.Write(bytes);
+            while (s.Position % 4 != 0) s.WriteByte(0);
+        }
+
+        private static void WriteLegacyRecursiveNode(
+            Stream s,
+            string type,
+            string name,
+            int byteSize,
+            int index,
+            int typeFlags,
+            int version,
+            int metaFlag,
+            Action<Stream>[] children)
+        {
+            WriteNullTerminatedUtf8(s, type);
+            WriteNullTerminatedUtf8(s, name);
+            WriteInt32LE(s, byteSize);
+            WriteInt32LE(s, index);
+            WriteInt32LE(s, typeFlags);
+            WriteInt32LE(s, version);
+            WriteInt32LE(s, metaFlag);
+            WriteInt32LE(s, children.Length);
+            foreach (var child in children)
+            {
+                child(s);
+            }
+        }
+
+        private static void WriteLegacyTextAssetRecursiveTree(Stream s)
+        {
+            Action<Stream> WriteStringField(string fieldName, int baseIdx) => dst =>
+            {
+                WriteLegacyRecursiveNode(dst, "string", fieldName, -1, baseIdx, 0, 1, 0x8000, new Action<Stream>[]
+                {
+                    arr => WriteLegacyRecursiveNode(arr, "Array", "Array", -1, baseIdx + 1, 1, 1, 0x4000, new Action<Stream>[]
+                    {
+                        sz => WriteLegacyRecursiveNode(sz, "int", "size", 4, baseIdx + 2, 0, 1, 0, Array.Empty<Action<Stream>>()),
+                        dt => WriteLegacyRecursiveNode(dt, "char", "data", 1, baseIdx + 3, 0, 1, 0, Array.Empty<Action<Stream>>())
+                    })
+                });
+            };
+
+            WriteLegacyRecursiveNode(s, "TextAsset", "Base", -1, 0, 0, 1, 0x8000, new[]
+            {
+                WriteStringField("m_Name", 1),
+                WriteStringField("m_Script", 5),
+                WriteStringField("m_PathName", 9)
+            });
+        }
+
+        private static byte[] BuildLegacyFormat8MetaAtEndSerializedFile(
+            (int PathId, string Name, string Script, string PathName)[] assets,
+            bool includeExternal)
+        {
+            const uint dataOffset = 16u;
+            using var dataMs = new MemoryStream();
+            var objEntries = new List<(int PathId, uint Offset, uint Size)>(assets.Length);
+            foreach (var asset in assets)
+            {
+                uint relOffset = (uint)dataMs.Position;
+                byte[] blob = EncodeLegacyTextAssetBlob(asset.Name, asset.Script, asset.PathName, bigEndian: false);
+                dataMs.Write(blob);
+                while (dataMs.Position % 4 != 0) dataMs.WriteByte(0);
+                objEntries.Add((asset.PathId, relOffset, (uint)blob.Length));
+            }
+            byte[] dataRegion = dataMs.ToArray();
+
+            using var metaMs = new MemoryStream();
+            metaMs.WriteByte(0); // m_FileEndianess = LE
+            WriteNullTerminatedUtf8(metaMs, "3.5.7f6");
+            WriteInt32LE(metaMs, (int)BuildTarget.StandaloneWindows64);
+            WriteInt32LE(metaMs, 1); // typeCount
+            WriteInt32LE(metaMs, (int)ClassIDType.TextAsset);
+            WriteLegacyTextAssetRecursiveTree(metaMs);
+            WriteInt32LE(metaMs, 0); // bigIDEnabled
+            WriteInt32LE(metaMs, objEntries.Count);
+            foreach (var e in objEntries)
+            {
+                WriteInt32LE(metaMs, e.PathId);
+                WriteUInt32LE(metaMs, e.Offset);
+                WriteUInt32LE(metaMs, e.Size);
+                WriteInt32LE(metaMs, (int)ClassIDType.TextAsset);
+                WriteUInt16LE(metaMs, (ushort)ClassIDType.TextAsset);
+                WriteUInt16LE(metaMs, 0); // isDestroyed
+            }
+            if (includeExternal)
+            {
+                WriteInt32LE(metaMs, 1);
+                metaMs.WriteByte(0); // tempEmpty
+                metaMs.Write(Guid.Empty.ToByteArray());
+                WriteInt32LE(metaMs, 0);
+                WriteNullTerminatedUtf8(metaMs, "dep.assets");
+            }
+            else
+            {
+                WriteInt32LE(metaMs, 0);
+            }
+            metaMs.WriteByte(0); // userInformation
+            byte[] metaRegion = metaMs.ToArray();
+
+            uint totalFileSize = dataOffset + (uint)dataRegion.Length + (uint)metaRegion.Length;
+            using var fileMs = new MemoryStream(checked((int)totalFileSize));
+            WriteUInt32BE(fileMs, (uint)metaRegion.Length);
+            WriteUInt32BE(fileMs, totalFileSize);
+            WriteUInt32BE(fileMs, 8u);
+            WriteUInt32BE(fileMs, dataOffset);
+            fileMs.Write(dataRegion);
+            fileMs.Write(metaRegion);
+            return fileMs.ToArray();
+        }
+
+        private static byte[] BuildLegacyFormat8WithRecursiveDepth(int depth)
+        {
+            const uint dataOffset = 16u;
+            byte[] blob = EncodeLegacyTextAssetBlob("Deep", "x", string.Empty, bigEndian: false);
+            using var metaMs = new MemoryStream();
+            metaMs.WriteByte(0); // LE
+            WriteNullTerminatedUtf8(metaMs, "3.5.7f6");
+            WriteInt32LE(metaMs, (int)BuildTarget.StandaloneWindows64);
+            WriteInt32LE(metaMs, 1);
+            WriteInt32LE(metaMs, (int)ClassIDType.TextAsset);
+            for (int level = 0; level <= depth; level++)
+            {
+                WriteNullTerminatedUtf8(metaMs, "Node");
+                WriteNullTerminatedUtf8(metaMs, $"n{level}");
+                WriteInt32LE(metaMs, -1);
+                WriteInt32LE(metaMs, level);
+                WriteInt32LE(metaMs, 0);
+                WriteInt32LE(metaMs, 1);
+                WriteInt32LE(metaMs, 0);
+                WriteInt32LE(metaMs, level < depth ? 1 : 0);
+            }
+            WriteInt32LE(metaMs, 0); // bigIDEnabled
+            WriteInt32LE(metaMs, 0); // objectCount
+            WriteInt32LE(metaMs, 0); // externals
+            metaMs.WriteByte(0);
+            byte[] metaRegion = metaMs.ToArray();
+
+            uint totalSize = dataOffset + (uint)blob.Length + (uint)metaRegion.Length;
+            using var fileMs = new MemoryStream();
+            WriteUInt32BE(fileMs, (uint)metaRegion.Length);
+            WriteUInt32BE(fileMs, totalSize);
+            WriteUInt32BE(fileMs, 8u);
+            WriteUInt32BE(fileMs, dataOffset);
+            fileMs.Write(blob);
+            fileMs.Write(metaRegion);
+            return fileMs.ToArray();
+        }
+
+        private static byte[] BuildLegacyFormat8WithBrokenExternals(int fakeExternalCount)
+        {
+            const uint dataOffset = 16u;
+            byte[] blob = EncodeLegacyTextAssetBlob("BrokenExt", "x", string.Empty, bigEndian: false);
+            using var metaMs = new MemoryStream();
+            metaMs.WriteByte(0);
+            WriteNullTerminatedUtf8(metaMs, "3.5.7f6");
+            WriteInt32LE(metaMs, (int)BuildTarget.StandaloneWindows64);
+            WriteInt32LE(metaMs, 1);
+            WriteInt32LE(metaMs, (int)ClassIDType.TextAsset);
+            WriteLegacyTextAssetRecursiveTree(metaMs);
+            WriteInt32LE(metaMs, 0); // bigIDEnabled
+            WriteInt32LE(metaMs, 0); // objects
+            WriteInt32LE(metaMs, fakeExternalCount); // claims 500 externals with 0 bytes left
+            byte[] metaRegion = metaMs.ToArray();
+
+            uint totalSize = dataOffset + (uint)blob.Length + (uint)metaRegion.Length;
+            using var fileMs = new MemoryStream();
+            WriteUInt32BE(fileMs, (uint)metaRegion.Length);
+            WriteUInt32BE(fileMs, totalSize);
+            WriteUInt32BE(fileMs, 8u);
+            WriteUInt32BE(fileMs, dataOffset);
+            fileMs.Write(blob);
+            fileMs.Write(metaRegion);
+            return fileMs.ToArray();
+        }
+
+        private static byte[] BuildLegacyFormat11RecursiveSerializedFile(int pathId, string name, string script)
+        {
+            const int headerSize = 20;
+            byte[] blob = EncodeLegacyTextAssetBlob(name, script, "assets/doc.txt", bigEndian: false);
+            using var ms = new MemoryStream();
+            ms.Write(new byte[headerSize]);
+            WriteNullTerminatedUtf8(ms, "4.7.2f1");
+            WriteInt32LE(ms, (int)BuildTarget.StandaloneWindows64);
+            WriteInt32LE(ms, 1); // typeCount
+            WriteInt32LE(ms, (int)ClassIDType.TextAsset);
+            WriteLegacyTextAssetRecursiveTree(ms);
+            WriteInt32LE(ms, 0); // bigIDEnabled
+            WriteInt32LE(ms, 1); // objectCount
+            WriteInt32LE(ms, pathId);
+            WriteUInt32LE(ms, 0u);
+            WriteUInt32LE(ms, (uint)blob.Length);
+            WriteInt32LE(ms, (int)ClassIDType.TextAsset);
+            WriteUInt16LE(ms, (ushort)ClassIDType.TextAsset);
+            WriteInt16LE(ms, -1); // scriptTypeIndex
+            WriteInt32LE(ms, 0);  // scriptTypes
+            WriteInt32LE(ms, 0);  // externals
+            ms.WriteByte(0);      // userInformation
+
+            uint metaSize = (uint)(ms.Position - headerSize);
+            while (ms.Position % 16 != 0) ms.WriteByte(0);
+            uint dataOffset = (uint)ms.Position;
+            ms.Write(blob);
+
+            byte[] bytes = ms.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0, 4), metaSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(4, 4), (uint)bytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8, 4), 11u);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(12, 4), dataOffset);
+            bytes[16] = 0;
+            return bytes;
+        }
+
+        private static byte[] BuildLegacyFormat11WithCorruptRecursiveChildren(int fakeChildrenCount)
+        {
+            const int headerSize = 20;
+            using var ms = new MemoryStream();
+            ms.Write(new byte[headerSize]);
+            WriteNullTerminatedUtf8(ms, "4.7.2f1");
+            WriteInt32LE(ms, (int)BuildTarget.StandaloneWindows64);
+            WriteInt32LE(ms, 1);
+            WriteInt32LE(ms, (int)ClassIDType.TextAsset);
+            WriteNullTerminatedUtf8(ms, "TextAsset");
+            WriteNullTerminatedUtf8(ms, "Base");
+            WriteInt32LE(ms, -1);
+            WriteInt32LE(ms, 0);
+            WriteInt32LE(ms, 0);
+            WriteInt32LE(ms, 1);
+            WriteInt32LE(ms, 0);
+            WriteInt32LE(ms, fakeChildrenCount);
+            uint metaSize = (uint)(ms.Position - headerSize);
+            while (ms.Position % 16 != 0) ms.WriteByte(0);
+            uint dataOffset = (uint)ms.Position;
+            ms.Write(new byte[16]);
+
+            byte[] bytes = ms.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0, 4), metaSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(4, 4), (uint)bytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8, 4), 11u);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(12, 4), dataOffset);
+            bytes[16] = 0;
+            return bytes;
+        }
+
+        private static byte[] BuildLegacyFormat15BlobSerializedFile(long pathId, string name, string script)
+        {
+            byte[] blob = EncodeLegacyTextAssetBlob(name, script, string.Empty, bigEndian: false);
+            return BuildLegacyFormat15Core(pathId, blob, 0u, (uint)blob.Length, declaredObjectCount: 1, corruptNodeCount: null, corruptStringBufLen: null, oobStringOffset: false);
+        }
+
+        private static byte[] BuildLegacyFormat15WithCorruptBlobHeader(int nodeCount, int stringBufLen)
+        {
+            byte[] blob = EncodeLegacyTextAssetBlob("BadBlob", "x", string.Empty, bigEndian: false);
+            return BuildLegacyFormat15Core(20L, blob, 0u, (uint)blob.Length, declaredObjectCount: 1, corruptNodeCount: nodeCount, corruptStringBufLen: stringBufLen, oobStringOffset: false);
+        }
+
+        private static byte[] BuildLegacyFormat15WithOobStringOffset()
+        {
+            byte[] blob = EncodeLegacyTextAssetBlob("BadStr", "x", string.Empty, bigEndian: false);
+            return BuildLegacyFormat15Core(20L, blob, 0u, (uint)blob.Length, declaredObjectCount: 1, corruptNodeCount: null, corruptStringBufLen: null, oobStringOffset: true);
+        }
+
+        private static byte[] BuildLegacyFormat15WithBadObjectEntry(uint byteStart, uint byteSize, int objectCount)
+        {
+            byte[] blob = EncodeLegacyTextAssetBlob("BadObj", "x", string.Empty, bigEndian: false);
+            return BuildLegacyFormat15Core(20L, blob, byteStart, byteSize, declaredObjectCount: objectCount, corruptNodeCount: null, corruptStringBufLen: null, oobStringOffset: false);
+        }
+
+        private static byte[] BuildLegacyFormat15WithCorruptScriptLength(int badScriptLength)
+        {
+            using var objMs = new MemoryStream();
+            WriteAlignedStringLE(objMs, "BadArr");
+            WriteInt32LE(objMs, badScriptLength);
+            objMs.Write(new byte[8]);
+            byte[] blob = objMs.ToArray();
+            return BuildLegacyFormat15Core(20L, blob, 0u, (uint)blob.Length, declaredObjectCount: 1, corruptNodeCount: null, corruptStringBufLen: null, oobStringOffset: false);
+        }
+
+        private static byte[] BuildLegacyFormat15Core(
+            long pathId,
+            byte[] objBlob,
+            uint objOffset,
+            uint objSize,
+            int declaredObjectCount,
+            int? corruptNodeCount,
+            int? corruptStringBufLen,
+            bool oobStringOffset)
+        {
+            const int headerSize = 20;
+            var (nodeBytes, stringBuf, nodeCount) = BuildInlineTextAssetTypeTreeBlob(hasRefTypeHash: false);
+            if (oobStringOffset && nodeBytes.Length >= 12)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(nodeBytes.AsSpan(4, 4), 0x00FF_0000u);
+            }
+
+            using var ms = new MemoryStream();
+            ms.Write(new byte[headerSize]);
+            WriteNullTerminatedUtf8(ms, "5.3.8f1");
+            WriteInt32LE(ms, (int)BuildTarget.StandaloneWindows64);
+            ms.WriteByte(1); // m_EnableTypeTree
+            WriteInt32LE(ms, 1); // typeCount
+            WriteInt32LE(ms, (int)ClassIDType.TextAsset);
+            ms.Write(new byte[16]); // m_OldTypeHash
+            WriteInt32LE(ms, corruptNodeCount ?? nodeCount);
+            WriteInt32LE(ms, corruptStringBufLen ?? stringBuf.Length);
+            ms.Write(nodeBytes);
+            ms.Write(stringBuf);
+
+            WriteInt32LE(ms, declaredObjectCount);
+            while (ms.Position % 4 != 0) ms.WriteByte(0);
+            WriteInt64LE(ms, pathId);
+            WriteUInt32LE(ms, objOffset);
+            WriteUInt32LE(ms, objSize);
+            WriteInt32LE(ms, (int)ClassIDType.TextAsset);
+            WriteUInt16LE(ms, (ushort)ClassIDType.TextAsset);
+            WriteInt16LE(ms, -1); // scriptTypeIndex
+            ms.WriteByte(0);      // stripped
+
+            WriteInt32LE(ms, 0);  // scriptTypes
+            WriteInt32LE(ms, 0);  // externals
+            ms.WriteByte(0);      // userInformation
+
+            uint metaSize = (uint)(ms.Position - headerSize);
+            while (ms.Position % 16 != 0) ms.WriteByte(0);
+            uint dataOffset = (uint)ms.Position;
+            ms.Write(objBlob);
+
+            byte[] bytes = ms.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0, 4), metaSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(4, 4), (uint)bytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8, 4), 15u);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(12, 4), dataOffset);
+            bytes[16] = 0;
+            return bytes;
+        }
+
+        private static byte[] BuildLegacyFormat17BigEndianSerializedFile(long pathId, string name, string script, int typeIndex = 0)
+        {
+            const int headerSize = 20;
+            byte[] objBlob = EncodeLegacyTextAssetBlob(name, script, string.Empty, bigEndian: true);
+
+            using var ms = new MemoryStream();
+            ms.Write(new byte[headerSize]);
+            WriteNullTerminatedUtf8(ms, "5.6.7f1");
+            WriteInt32BE(ms, (int)BuildTarget.PS3);
+            ms.WriteByte(0); // m_EnableTypeTree = false
+            WriteInt32BE(ms, 1); // typeCount
+            WriteInt32BE(ms, (int)ClassIDType.TextAsset);
+            ms.WriteByte(0); // m_IsStrippedType
+            WriteInt16BE(ms, -1); // m_ScriptTypeIndex
+            ms.Write(new byte[16]); // m_OldTypeHash
+
+            WriteInt32BE(ms, 1); // objectCount
+            while (ms.Position % 4 != 0) ms.WriteByte(0);
+            WriteInt64BE(ms, pathId);
+            WriteUInt32BE(ms, 0u);
+            WriteUInt32BE(ms, (uint)objBlob.Length);
+            WriteInt32BE(ms, typeIndex);
+
+            WriteInt32BE(ms, 0); // scriptTypes
+            WriteInt32BE(ms, 0); // externals
+            ms.WriteByte(0);     // userInformation
+
+            uint metaSize = (uint)(ms.Position - headerSize);
+            while (ms.Position % 16 != 0) ms.WriteByte(0);
+            uint dataOffset = (uint)ms.Position;
+            ms.Write(objBlob);
+
+            byte[] bytes = ms.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0, 4), metaSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(4, 4), (uint)bytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8, 4), 17u);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(12, 4), dataOffset);
+            bytes[16] = 1; // BigEndian
+            return bytes;
+        }
+
+        private static byte[] BuildLegacyFormat17BeWithInvalidTypeIndex()
+            => BuildLegacyFormat17BigEndianSerializedFile(30L, "BadTypeIdx", "x", typeIndex: 999);
+
+        private static byte[] BuildValidLegacyBundle(string signature, uint version, string entryPath, byte[] entryPayload)
+        {
+            int dirTableLen = 4 + Encoding.UTF8.GetByteCount(entryPath) + 1 + 8;
+            int firstOffset = (dirTableLen + 3) & ~3;
+
+            using var uncompMs = new MemoryStream();
+            WriteInt32BE(uncompMs, 1);
+            WriteNullTerminatedUtf8(uncompMs, entryPath);
+            WriteUInt32BE(uncompMs, (uint)firstOffset);
+            WriteUInt32BE(uncompMs, (uint)entryPayload.Length);
+            while (uncompMs.Position < firstOffset) uncompMs.WriteByte(0);
+            uncompMs.Write(entryPayload);
+            byte[] uncompBytes = uncompMs.ToArray();
+
+            byte[] storedBytes;
+            if (string.Equals(signature, "UnityWeb", StringComparison.Ordinal))
+            {
+                using var inMs = new MemoryStream(uncompBytes, writable: false);
+                using var outMs = new MemoryStream();
+                SevenZipHelper.StreamCompressAlone(inMs, outMs, uncompBytes.Length);
+                storedBytes = outMs.ToArray();
+            }
+            else
+            {
+                storedBytes = uncompBytes;
+            }
+
+            using var ms = new MemoryStream();
+            WriteNullTerminatedUtf8(ms, signature);
+            WriteUInt32BE(ms, version);
+            WriteNullTerminatedUtf8(ms, "3.x.x");
+            WriteNullTerminatedUtf8(ms, "5.3.8f1");
+            if (version >= 4)
+            {
+                byte[] md5 = System.Security.Cryptography.MD5.HashData(storedBytes);
+                ms.Write(md5, 0, 16);
+                WriteUInt32BE(ms, 0u);
+            }
+            long minStreamPos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            long hdrSizePos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            WriteUInt32BE(ms, 1u);
+            WriteInt32BE(ms, 1);
+            WriteUInt32BE(ms, (uint)storedBytes.Length);
+            WriteUInt32BE(ms, (uint)uncompBytes.Length);
+            long completeSizePos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            WriteUInt32BE(ms, (uint)firstOffset);
+            uint headerSize = (uint)ms.Position;
+            ms.Write(storedBytes);
+
+            byte[] bytes = ms.ToArray();
+            uint completeSize = (uint)bytes.Length;
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)minStreamPos, 4), completeSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)hdrSizePos, 4), headerSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)completeSizePos, 4), completeSize);
+            return bytes;
+        }
+
+        private static byte[] BuildCorruptLegacyHeaderBundle(
+            string signature,
+            uint? headerSizeOverride,
+            uint? compressedSizeOverride,
+            int levelCount,
+            byte[] entryPayload)
+        {
+            byte[] valid = BuildValidLegacyBundle(signature, 3u, "CAB-corrupt", entryPayload);
+            if (levelCount == 1 && !headerSizeOverride.HasValue && !compressedSizeOverride.HasValue)
+            {
+                return valid;
+            }
+
+            using var payloadMs = new MemoryStream();
+            WriteInt32BE(payloadMs, 1);
+            WriteNullTerminatedUtf8(payloadMs, "CAB-corrupt");
+            int dirLen = 4 + Encoding.UTF8.GetByteCount("CAB-corrupt") + 1 + 8;
+            int firstOffset = (dirLen + 3) & ~3;
+            WriteUInt32BE(payloadMs, (uint)firstOffset);
+            WriteUInt32BE(payloadMs, (uint)entryPayload.Length);
+            while (payloadMs.Position < firstOffset) payloadMs.WriteByte(0);
+            payloadMs.Write(entryPayload);
+            byte[] rawPayload = payloadMs.ToArray();
+
+            using var ms = new MemoryStream();
+            WriteNullTerminatedUtf8(ms, signature);
+            WriteUInt32BE(ms, 3u);
+            WriteNullTerminatedUtf8(ms, "3.x.x");
+            WriteNullTerminatedUtf8(ms, "5.3.8f1");
+            long minPos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            long hdrPos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            WriteUInt32BE(ms, 1u);
+            WriteInt32BE(ms, levelCount);
+            for (int l = 0; l < levelCount; l++)
+            {
+                WriteUInt32BE(ms, compressedSizeOverride ?? (uint)rawPayload.Length);
+                WriteUInt32BE(ms, (uint)rawPayload.Length);
+            }
+            long completePos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            WriteUInt32BE(ms, (uint)firstOffset);
+            uint computedHeader = (uint)ms.Position;
+            ms.Write(rawPayload);
+
+            byte[] bytes = ms.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)minPos, 4), (uint)bytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)hdrPos, 4), headerSizeOverride ?? computedHeader);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)completePos, 4), (uint)bytes.Length);
+            return bytes;
+        }
+
+        private static byte[] BuildLegacyRawWithCorruptDirectory(int fileCount, uint nodeOffset, uint nodeSize)
+        {
+            using var payloadMs = new MemoryStream();
+            WriteInt32BE(payloadMs, fileCount);
+            WriteNullTerminatedUtf8(payloadMs, "CAB-bad");
+            WriteUInt32BE(payloadMs, nodeOffset);
+            WriteUInt32BE(payloadMs, nodeSize);
+            payloadMs.Write(new byte[32]);
+            byte[] rawPayload = payloadMs.ToArray();
+
+            using var ms = new MemoryStream();
+            WriteNullTerminatedUtf8(ms, "UnityRaw");
+            WriteUInt32BE(ms, 3u);
+            WriteNullTerminatedUtf8(ms, "3.x.x");
+            WriteNullTerminatedUtf8(ms, "5.3.8f1");
+            long minPos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            long hdrPos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            WriteUInt32BE(ms, 1u);
+            WriteInt32BE(ms, 1);
+            WriteUInt32BE(ms, (uint)rawPayload.Length);
+            WriteUInt32BE(ms, (uint)rawPayload.Length);
+            long completePos = ms.Position;
+            WriteUInt32BE(ms, 0u);
+            WriteUInt32BE(ms, 24u);
+            uint headerSize = (uint)ms.Position;
+            ms.Write(rawPayload);
+
+            byte[] bytes = ms.ToArray();
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)minPos, 4), (uint)bytes.Length);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)hdrPos, 4), headerSize);
+            BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)completePos, 4), (uint)bytes.Length);
+            return bytes;
+        }
+
+        private static byte[] CorruptLegacyWebLzmaPayload(byte[] validWebV3, long? bombSize)
+        {
+            byte[] copy = (byte[])validWebV3.Clone();
+            // Locate headerSize by reading the v3 header layout
+            int pos = "UnityWeb\0".Length + 4 + "3.x.x\0".Length + "5.3.8f1\0".Length + 4;
+            int headerSize = (int)BinaryPrimitives.ReadUInt32BigEndian(copy.AsSpan(pos, 4));
+            if (bombSize.HasValue && headerSize + 13 <= copy.Length)
+            {
+                BinaryPrimitives.WriteInt64LittleEndian(copy.AsSpan(headerSize + 5, 8), bombSize.Value);
+            }
+            else if (headerSize + 5 <= copy.Length)
+            {
+                copy[headerSize] = 0xFF; // invalid LZMA lc/lp/pb properties byte (> 224)
+                copy[headerSize + 1] = 0xFF;
+            }
+            return copy;
+        }
+
+        private static void WriteInt16BE(Stream s, short v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteInt16BigEndian(b, v); s.Write(b); }
+        private static void WriteInt16LE(Stream s, short v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteInt16LittleEndian(b, v); s.Write(b); }
+        private static void WriteUInt16LE(Stream s, ushort v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16LittleEndian(b, v); s.Write(b); }
     }
 }

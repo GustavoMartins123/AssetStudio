@@ -1191,12 +1191,12 @@ public sealed class StructuredEditRoundTripTests
     {
         var reg = AssetEditCapabilityRegistry.Default;
 
-        // Legacy formats remain read-only. SharedTypeTrees requires a matching engine generation.
+        // Legacy formats (fmt 17/21) are now supported; unsupported formats and mismatched SharedTypeTrees remain ReadOnly.
         var fmt17 = reg.Assess(ClassIDType.TextAsset, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, true, ContainerCompressionKind.Lz4, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ReplaceTextAsset);
-        Assert.Equal(EditSupportLevel.ReadOnly, fmt17.SupportLevel);
+        Assert.Equal(EditSupportLevel.Supported, fmt17.SupportLevel);
 
         var fmt21 = reg.Assess(ClassIDType.Material, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, true, ContainerCompressionKind.Lz4, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ModifyMaterialProperty);
-        Assert.Equal(EditSupportLevel.ReadOnly, fmt21.SupportLevel);
+        Assert.Equal(EditSupportLevel.Supported, fmt21.SupportLevel);
 
         var fmt28 = reg.Assess(ClassIDType.TextAsset, "7000.0.0a22", SerializedFileFormatVersion.SharedTypeTrees, true, ContainerCompressionKind.Lz4, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ReplaceTextAsset);
         Assert.Equal(EditSupportLevel.Supported, fmt28.SupportLevel);
@@ -1219,12 +1219,15 @@ public sealed class StructuredEditRoundTripTests
             Assert.NotEmpty(res.Reason);
         }
 
-        // Unsupported storage kinds (streaming-only, read-only encrypted, legacy web/raw, webfile)
+        // Single-level legacy UnityWeb/UnityRaw is supported; multi-level legacy and unsupported storage kinds remain ReadOnly
+        var validLegacyRaw = reg.Assess(ClassIDType.TextAsset, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, true, ContainerCompressionKind.None, ContainerStorageKind.LegacyUnityWebOrRaw, AssetEditCommandKind.ReplaceTextAsset);
+        Assert.Equal(EditSupportLevel.Supported, validLegacyRaw.SupportLevel);
+        Assert.Equal(EditSupportLevel.ReadOnly, reg.Assess(validLegacyRaw.Query with { IsMultiLevelLegacyBundle = true }).SupportLevel);
+
         foreach (var badStorage in new[]
         {
             ContainerStorageKind.StreamingOnly,
             ContainerStorageKind.EncryptedUnityFsReadOnly,
-            ContainerStorageKind.LegacyUnityWebOrRaw,
             ContainerStorageKind.WebFile,
             ContainerStorageKind.ArchiveContainer,
             ContainerStorageKind.Unknown
@@ -1234,7 +1237,7 @@ public sealed class StructuredEditRoundTripTests
             Assert.Equal(EditSupportLevel.ReadOnly, res.SupportLevel);
         }
 
-        // Big-endian edits are supported on formats 22/23/26/28 across specialized editors; legacy formats remain ReadOnly
+        // Big-endian edits are supported across legacy and modern formats for specialized editors
         var bigEndianText = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ReplaceTextAsset, isLittleEndian: false);
         Assert.Equal(EditSupportLevel.Supported, bigEndianText.SupportLevel);
 
@@ -1242,10 +1245,10 @@ public sealed class StructuredEditRoundTripTests
         Assert.Equal(EditSupportLevel.Supported, bigEndianTransformSupported.SupportLevel);
 
         var bigEndianLegacy17 = reg.Assess(ClassIDType.Transform, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ModifyTransform, isLittleEndian: false);
-        Assert.Equal(EditSupportLevel.ReadOnly, bigEndianLegacy17.SupportLevel);
+        Assert.Equal(EditSupportLevel.Supported, bigEndianLegacy17.SupportLevel);
 
         var bigEndianLegacy21 = reg.Assess(ClassIDType.Transform, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ModifyTransform, isLittleEndian: false);
-        Assert.Equal(EditSupportLevel.ReadOnly, bigEndianLegacy21.SupportLevel);
+        Assert.Equal(EditSupportLevel.Supported, bigEndianLegacy21.SupportLevel);
 
         var noTarget = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ReplaceTextAsset, targetPlatform: BuildTarget.NoTarget);
         Assert.Equal(EditSupportLevel.ReadOnly, noTarget.SupportLevel);
@@ -1259,10 +1262,10 @@ public sealed class StructuredEditRoundTripTests
         var zeroOffsetOverflow = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ReplaceTextAsset, objectByteOffset: 0, objectByteSize: 8192, containerByteLength: 4096);
         Assert.Equal(EditSupportLevel.ReadOnly, zeroOffsetOverflow.SupportLevel);
 
-        // Real Unity 5.6 bundle object mutation refused BEFORE write
+        // Real Unity 5.6 bundle object mutation is now supported and writes a verified copy
         using var temp = new TempTestDir("as-rt-fmt17-");
         string legacyBundle = CopyFixtureToTemp("5.6/fixture/StandaloneWindows64/lz4/fixture", temp.Root, "legacy56.bundle");
-        string outLegacy = Path.Combine(temp.Root, "should_not_write.bundle");
+        string outLegacy = Path.Combine(temp.Root, "edited_legacy56.bundle");
 
         AssetEditCommand legacyCmd;
         using (var am = CreateIsolatedManager())
@@ -1270,15 +1273,15 @@ public sealed class StructuredEditRoundTripTests
             am.LoadFiles(legacyBundle);
             var sf = Assert.Single(am.assetsFileList);
             var ta = sf.Objects.OfType<TextAsset>().First();
-            legacyCmd = AssetEditCommand.CreateReplaceTextAsset(ta, "blocked legacy edit", containerFilePath: legacyBundle);
+            legacyCmd = AssetEditCommand.CreateReplaceTextAsset(ta, "supported legacy edit", containerFilePath: legacyBundle);
             var val = legacyCmd.Validate(ta, sf);
-            Assert.False(val.IsValid);
-            Assert.Equal(EditSupportLevel.ReadOnly, val.SupportLevel);
+            Assert.True(val.IsValid, val.ToSummaryString());
+            Assert.Equal(EditSupportLevel.Supported, val.SupportLevel);
         }
 
-        Assert.Throws<InvalidOperationException>(() =>
-            EditRoundTripVerifier.WritePatchedContainerCopy(legacyBundle, outLegacy, new[] { legacyCmd }));
-        Assert.False(File.Exists(outLegacy));
+        var legacyPatch = EditRoundTripVerifier.WritePatchedContainerCopy(legacyBundle, outLegacy, new[] { legacyCmd });
+        Assert.Equal(1, legacyPatch.AppliedCommandCount);
+        Assert.True(File.Exists(outLegacy));
 
         // Split archive file probe returns SplitArchive -> ReadOnly
         string splitFile = Path.Combine(temp.Root, "level0.split0");

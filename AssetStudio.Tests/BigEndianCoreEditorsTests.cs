@@ -675,8 +675,8 @@ public sealed class BigEndianCoreEditorsTests
             true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile,
             commandKind: null, isLittleEndian: false).SupportLevel);
 
-        // Unsupported legacy format must still be refused for BE
-        var legacyBe = reg.Assess(
+        // Supported legacy format (format 17) is editable in BE, while unsupported legacy formats (formats 1 and 4) remain ReadOnly
+        var legacySupportedBe = reg.Assess(
             ClassIDType.Transform,
             "5.6.7f1",
             SerializedFileFormatVersion.RefactorTypeData,
@@ -685,7 +685,21 @@ public sealed class BigEndianCoreEditorsTests
             ContainerStorageKind.StandaloneSerializedFile,
             AssetEditCommandKind.ModifyTransform,
             isLittleEndian: false);
-        Assert.Equal(EditSupportLevel.ReadOnly, legacyBe.SupportLevel);
+        Assert.Equal(EditSupportLevel.Supported, legacySupportedBe.SupportLevel);
+
+        foreach (var unsupportedFormat in new[] { SerializedFileFormatVersion.Unsupported, (SerializedFileFormatVersion)4 })
+        {
+            var legacyUnsupportedBe = reg.Assess(
+                ClassIDType.Transform,
+                "2.0.0f1",
+                unsupportedFormat,
+                hasTypeTrees: true,
+                ContainerCompressionKind.None,
+                ContainerStorageKind.StandaloneSerializedFile,
+                AssetEditCommandKind.ModifyTransform,
+                isLittleEndian: false);
+            Assert.Equal(EditSupportLevel.ReadOnly, legacyUnsupportedBe.SupportLevel);
+        }
     }
 
     private static void VerifyBigEndianSceneFile(

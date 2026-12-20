@@ -370,4 +370,374 @@ public sealed class MemoryLessLongStressTests
         }
         return WwiseWemParser.BuildPcm16Wav(samples, sampleRate, channels);
     }
+
+    // Objective 21: Legacy streaming edit/repack stress cycles (heap, temp files, handle leaks)
+
+    [Fact]
+    public void RepeatedLegacyStreamingEditAndRepackCycles_MaintainsBoundedMemoryZeroTempAndHandleLeaks()
+    {
+        string fixture56Lz4 = UnityFixtureCorpus.File("5.6/fixture/StandaloneWindows64/lz4/fixture");
+        string fixture56Lzma = UnityFixtureCorpus.File("5.6/fixture/StandaloneWindows64/lzma/fixture");
+        string fixture20194 = UnityFixtureCorpus.File("2019.4/fixture/StandaloneWindows64/lz4/fixture");
+
+        (string entry56Lz4, long pathId56Lz4) = DiscoverFirstTextAsset(fixture56Lz4);
+        (string entry56Lzma, long pathId56Lzma) = DiscoverFirstTextAsset(fixture56Lzma);
+        (string entry20194, long pathId20194) = DiscoverFirstTextAsset(fixture20194);
+
+        byte[] syntheticFmt17Sf = BuildStressLegacyFormat17SerializedFile();
+        byte[] syntheticRawV3 = BuildStressLegacyBundleV3("UnityRaw", "CAB-stress-raw", syntheticFmt17Sf);
+        byte[] syntheticWebV3 = BuildStressLegacyBundleV3("UnityWeb", "CAB-stress-web", syntheticFmt17Sf);
+        byte[] syntheticFmt8MetaAtEnd = BuildStressFormat8MetaAtEndSerializedFile();
+
+        string tempRoot = Directory.CreateTempSubdirectory("AssetStudio_LegacyStress_").FullName;
+        try
+        {
+            // Warm up JIT, ArrayPool buffers, and LZMA encoder tables before measuring steady-state drift.
+            RunSingleLegacyEditRepackCycle(
+                Path.Combine(tempRoot, "warm"),
+                cycleIndex: -1,
+                fixture56Lz4, entry56Lz4, pathId56Lz4,
+                fixture56Lzma, entry56Lzma, pathId56Lzma,
+                fixture20194, entry20194, pathId20194,
+                syntheticRawV3, syntheticWebV3, syntheticFmt8MetaAtEnd);
+
+            ForceFullGc();
+            long baselineHeap = GC.GetTotalMemory(forceFullCollection: true);
+            int baselineHandles = GetProcessHandleCount();
+
+            const int stressCycles = 6;
+            for (int cycle = 0; cycle < stressCycles; cycle++)
+            {
+                string cycleDir = Path.Combine(tempRoot, $"cycle_{cycle:D2}");
+                RunSingleLegacyEditRepackCycle(
+                    cycleDir,
+                    cycle,
+                    fixture56Lz4, entry56Lz4, pathId56Lz4,
+                    fixture56Lzma, entry56Lzma, pathId56Lzma,
+                    fixture20194, entry20194, pathId20194,
+                    syntheticRawV3, syntheticWebV3, syntheticFmt8MetaAtEnd);
+
+                // Immediate recursive delete proves zero open OS file handles on both sources and outputs.
+                Assert.False(Directory.Exists(cycleDir));
+            }
+
+            ForceFullGc();
+            long finalHeap = GC.GetTotalMemory(forceFullCollection: true);
+            int finalHandles = GetProcessHandleCount();
+
+            long heapDeltaBytes = finalHeap - baselineHeap;
+            int handleDelta = finalHandles - baselineHandles;
+
+            _output.WriteLine(
+                $"6-cycle legacy streaming edit/repack stress (36 edits across 5.6 LZ4HC, 5.6 LZMA, 2019.4, UnityRaw v3, UnityWeb v3, fmt 8): " +
+                $"baselineHeap={baselineHeap / 1024.0:F1} KiB, finalHeap={finalHeap / 1024.0:F1} KiB (delta={heapDeltaBytes / 1024.0:F1} KiB), " +
+                $"handles {baselineHandles} -> {finalHandles} (delta={handleDelta})");
+
+            Assert.True(
+                heapDeltaBytes < 24L * 1024L * 1024L,
+                $"Managed heap grew unexpectedly across {stressCycles} legacy edit/repack cycles: delta={heapDeltaBytes / 1048576.0:F2} MiB.");
+
+            if (baselineHandles > 0 && finalHandles > 0)
+            {
+                Assert.True(
+                    handleDelta <= 24,
+                    $"OS handle count increased across {stressCycles} legacy edit/repack cycles (baseline={baselineHandles}, final={finalHandles}, delta={handleDelta}).");
+            }
+        }
+        finally
+        {
+            try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    private static void RunSingleLegacyEditRepackCycle(
+        string cycleDir,
+        int cycleIndex,
+        string fixture56Lz4, string entry56Lz4, long pathId56Lz4,
+        string fixture56Lzma, string entry56Lzma, long pathId56Lzma,
+        string fixture20194, string entry20194, long pathId20194,
+        byte[] syntheticRawV3,
+        byte[] syntheticWebV3,
+        byte[] syntheticFmt8MetaAtEnd)
+    {
+        Directory.CreateDirectory(cycleDir);
+
+        string src56Lz4 = Path.Combine(cycleDir, "src_56_lz4.bundle");
+        string out56Lz4 = Path.Combine(cycleDir, "out_56_lz4.bundle");
+        string src56Lzma = Path.Combine(cycleDir, "src_56_lzma.bundle");
+        string out56Lzma = Path.Combine(cycleDir, "out_56_lzma.bundle");
+        string src20194 = Path.Combine(cycleDir, "src_2019_4.bundle");
+        string out20194 = Path.Combine(cycleDir, "out_2019_4.bundle");
+        string srcRawV3 = Path.Combine(cycleDir, "src_raw_v3.bundle");
+        string outRawV3 = Path.Combine(cycleDir, "out_raw_v3.bundle");
+        string srcWebV3 = Path.Combine(cycleDir, "src_web_v3.bundle");
+        string outWebV3 = Path.Combine(cycleDir, "out_web_v3.bundle");
+        string srcFmt8 = Path.Combine(cycleDir, "src_fmt8.assets");
+        string outFmt8 = Path.Combine(cycleDir, "out_fmt8.assets");
+
+        File.Copy(fixture56Lz4, src56Lz4);
+        File.Copy(fixture56Lzma, src56Lzma);
+        File.Copy(fixture20194, src20194);
+        File.WriteAllBytes(srcRawV3, syntheticRawV3);
+        File.WriteAllBytes(srcWebV3, syntheticWebV3);
+        File.WriteAllBytes(srcFmt8, syntheticFmt8MetaAtEnd);
+
+        string payloadText = $"legacy-stress-cycle-{cycleIndex}-" + new string((char)('A' + ((cycleIndex + 1) % 26)), 96);
+        byte[] payloadBytes = Encoding.UTF8.GetBytes(payloadText);
+
+        // 1. Real Unity 5.6 LZ4HC
+        AssetStudio.Editing.BundleTextAssetEditor.WriteRepackedCopy(
+            src56Lz4, entry56Lz4, pathId56Lz4, payloadBytes, out56Lz4, AssetStudio.Editing.UnityFsCompressionMode.Lz4HC);
+        VerifyTextAssetPayload(out56Lz4, pathId56Lz4, payloadText, siblingPathId: null, expectedSiblingText: null);
+
+        // 2. Real Unity 5.6 LZMA
+        AssetStudio.Editing.BundleTextAssetEditor.WriteRepackedCopy(
+            src56Lzma, entry56Lzma, pathId56Lzma, payloadBytes, out56Lzma, AssetStudio.Editing.UnityFsCompressionMode.Lzma);
+        VerifyTextAssetPayload(out56Lzma, pathId56Lzma, payloadText, siblingPathId: null, expectedSiblingText: null);
+
+        // 3. Real Unity 2019.4
+        AssetStudio.Editing.BundleTextAssetEditor.WriteRepackedCopy(
+            src20194, entry20194, pathId20194, payloadBytes, out20194, AssetStudio.Editing.UnityFsCompressionMode.Lz4);
+        VerifyTextAssetPayload(out20194, pathId20194, payloadText, siblingPathId: null, expectedSiblingText: null);
+
+        // 4. Synthetic UnityRaw v3
+        AssetStudio.Editing.BundleTextAssetEditor.WriteRepackedCopy(
+            srcRawV3, "CAB-stress-raw", 101L, payloadBytes, outRawV3, AssetStudio.Editing.UnityFsCompressionMode.None);
+        VerifyTextAssetPayload(outRawV3, 101L, payloadText, siblingPathId: 102L, expectedSiblingText: "sibling-untouched-17");
+
+        // 5. Synthetic UnityWeb v3 (LZMA-alone)
+        AssetStudio.Editing.BundleTextAssetEditor.WriteRepackedCopy(
+            srcWebV3, "CAB-stress-web", 101L, payloadBytes, outWebV3, AssetStudio.Editing.UnityFsCompressionMode.Lzma);
+        VerifyTextAssetPayload(outWebV3, 101L, payloadText, siblingPathId: 102L, expectedSiblingText: "sibling-untouched-17");
+
+        // 6. Synthetic < 9 (Format 8) metadata-at-end SerializedFile
+        AssetStudio.Editing.TextAssetEditor.WriteEditedCopy(srcFmt8, 1L, payloadBytes, outFmt8);
+        VerifyTextAssetPayload(outFmt8, 1L, payloadText, siblingPathId: 2L, expectedSiblingText: "sibling-untouched-8");
+
+        // Zero temp/staging file leaks inside cycle directory
+        Assert.Empty(Directory.EnumerateFiles(cycleDir, "*.tmp", SearchOption.AllDirectories));
+        Assert.Equal(12, Directory.EnumerateFiles(cycleDir, "*", SearchOption.AllDirectories).Count());
+
+        // Immediate delete of every source and output file proves zero open OS handle leaks
+        Directory.Delete(cycleDir, recursive: true);
+    }
+
+    private static (string EntryName, long PathId) DiscoverFirstTextAsset(string bundlePath)
+    {
+        using var mgr = new AssetsManager { LazyLoading = false, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false };
+        mgr.LoadFiles(bundlePath);
+        SerializedFile sf = Assert.Single(mgr.assetsFileList);
+        TextAsset ta = sf.Objects.OfType<TextAsset>().First();
+        return (sf.fileName, ta.m_PathID);
+    }
+
+    private static void VerifyTextAssetPayload(
+        string containerPath,
+        long editedPathId,
+        string expectedText,
+        long? siblingPathId,
+        string? expectedSiblingText)
+    {
+        using var mgr = new AssetsManager { LazyLoading = false, AutoLoadCatalogDependencies = false, AutoLoadExternalDependencies = false };
+        mgr.LoadFiles(containerPath);
+        SerializedFile sf = Assert.Single(mgr.assetsFileList);
+        TextAsset edited = Assert.Single(sf.Objects.OfType<TextAsset>(), t => t.m_PathID == editedPathId);
+        Assert.Equal(expectedText, Encoding.UTF8.GetString(edited.m_Script));
+
+        if (siblingPathId.HasValue && expectedSiblingText != null)
+        {
+            TextAsset sibling = Assert.Single(sf.Objects.OfType<TextAsset>(), t => t.m_PathID == siblingPathId.Value);
+            Assert.Equal(expectedSiblingText, Encoding.UTF8.GetString(sibling.m_Script));
+        }
+
+        mgr.Clear();
+    }
+
+    private static byte[] EncodeLegacyStressTextAsset(string name, string script, string pathName)
+    {
+        using var ms = new MemoryStream();
+        WriteStressAlignedStringLE(ms, name);
+        WriteStressAlignedStringLE(ms, script);
+        WriteStressAlignedStringLE(ms, pathName);
+        return ms.ToArray();
+    }
+
+    private static byte[] BuildStressLegacyFormat17SerializedFile()
+    {
+        const int headerSize = 20;
+        byte[] obj1 = EncodeLegacyStressTextAsset("StressPrimary", "initial-17", "assets/p.txt");
+        byte[] obj2 = EncodeLegacyStressTextAsset("StressSibling", "sibling-untouched-17", "assets/s.txt");
+        uint obj2RelOffset = (uint)((obj1.Length + 7) & ~7);
+
+        using var ms = new MemoryStream();
+        ms.Write(new byte[headerSize]);
+        WriteStressNullUtf8(ms, "5.6.7f1");
+        WriteStressInt32LE(ms, (int)BuildTarget.StandaloneWindows64);
+        ms.WriteByte(0); // no TypeTrees
+        WriteStressInt32LE(ms, 1); // typeCount
+        WriteStressInt32LE(ms, (int)ClassIDType.TextAsset);
+        ms.WriteByte(0); // stripped
+        WriteStressInt16LE(ms, -1); // scriptTypeIndex
+        ms.Write(new byte[16]); // oldTypeHash
+
+        WriteStressInt32LE(ms, 2); // objectCount
+        while (ms.Position % 4 != 0) ms.WriteByte(0);
+        WriteStressInt64LE(ms, 101L);
+        WriteStressUInt32LE(ms, 0u);
+        WriteStressUInt32LE(ms, (uint)obj1.Length);
+        WriteStressInt32LE(ms, 0);
+
+        while (ms.Position % 4 != 0) ms.WriteByte(0);
+        WriteStressInt64LE(ms, 102L);
+        WriteStressUInt32LE(ms, obj2RelOffset);
+        WriteStressUInt32LE(ms, (uint)obj2.Length);
+        WriteStressInt32LE(ms, 0);
+
+        WriteStressInt32LE(ms, 0); // scriptTypes
+        WriteStressInt32LE(ms, 0); // externals
+        ms.WriteByte(0);           // userInformation
+
+        uint metaSize = (uint)(ms.Position - headerSize);
+        while (ms.Position % 16 != 0) ms.WriteByte(0);
+        uint dataOffset = (uint)ms.Position;
+        ms.Write(obj1);
+        while ((ms.Position - dataOffset) % 8 != 0) ms.WriteByte(0);
+        ms.Write(obj2);
+
+        byte[] bytes = ms.ToArray();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(0, 4), metaSize);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(4, 4), (uint)bytes.Length);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(8, 4), 17u);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(12, 4), dataOffset);
+        bytes[16] = 0;
+        return bytes;
+    }
+
+    private static byte[] BuildStressLegacyBundleV3(string signature, string entryPath, byte[] entryPayload)
+    {
+        int dirLen = 4 + Encoding.UTF8.GetByteCount(entryPath) + 1 + 8;
+        int firstOffset = (dirLen + 3) & ~3;
+
+        using var payloadMs = new MemoryStream();
+        WriteStressInt32BE(payloadMs, 1);
+        WriteStressNullUtf8(payloadMs, entryPath);
+        WriteStressUInt32BE(payloadMs, (uint)firstOffset);
+        WriteStressUInt32BE(payloadMs, (uint)entryPayload.Length);
+        while (payloadMs.Position < firstOffset) payloadMs.WriteByte(0);
+        payloadMs.Write(entryPayload);
+        byte[] uncompressed = payloadMs.ToArray();
+
+        byte[] stored;
+        if (string.Equals(signature, "UnityWeb", StringComparison.Ordinal))
+        {
+            using var inMs = new MemoryStream(uncompressed, writable: false);
+            using var outMs = new MemoryStream();
+            SevenZipHelper.StreamCompressAlone(inMs, outMs, uncompressed.Length);
+            stored = outMs.ToArray();
+        }
+        else
+        {
+            stored = uncompressed;
+        }
+
+        using var ms = new MemoryStream();
+        WriteStressNullUtf8(ms, signature);
+        WriteStressUInt32BE(ms, 3u);
+        WriteStressNullUtf8(ms, "3.x.x");
+        WriteStressNullUtf8(ms, "5.6.7f1");
+        long minPos = ms.Position;
+        WriteStressUInt32BE(ms, 0u);
+        long hdrPos = ms.Position;
+        WriteStressUInt32BE(ms, 0u);
+        WriteStressUInt32BE(ms, 1u);
+        WriteStressInt32BE(ms, 1);
+        WriteStressUInt32BE(ms, (uint)stored.Length);
+        WriteStressUInt32BE(ms, (uint)uncompressed.Length);
+        long completePos = ms.Position;
+        WriteStressUInt32BE(ms, 0u);
+        WriteStressUInt32BE(ms, (uint)firstOffset);
+        uint headerSize = (uint)ms.Position;
+        ms.Write(stored);
+
+        byte[] bytes = ms.ToArray();
+        uint completeSize = (uint)bytes.Length;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)minPos, 4), completeSize);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)hdrPos, 4), headerSize);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan((int)completePos, 4), completeSize);
+        return bytes;
+    }
+
+    private static byte[] BuildStressFormat8MetaAtEndSerializedFile()
+    {
+        const uint dataOffset = 16u;
+        byte[] obj1 = EncodeLegacyStressTextAsset("Fmt8Primary", "initial-8", "assets/fmt8_a.txt");
+        byte[] obj2 = EncodeLegacyStressTextAsset("Fmt8Sibling", "sibling-untouched-8", "assets/fmt8_b.txt");
+
+        using var dataMs = new MemoryStream();
+        dataMs.Write(obj1);
+        while (dataMs.Position % 4 != 0) dataMs.WriteByte(0);
+        uint obj2RelOffset = (uint)dataMs.Position;
+        dataMs.Write(obj2);
+        while (dataMs.Position % 4 != 0) dataMs.WriteByte(0);
+        byte[] dataRegion = dataMs.ToArray();
+
+        using var metaMs = new MemoryStream();
+        metaMs.WriteByte(0); // LE
+        WriteStressNullUtf8(metaMs, "3.5.7f6");
+        WriteStressInt32LE(metaMs, (int)BuildTarget.StandaloneWindows64);
+        WriteStressInt32LE(metaMs, 0); // typeCount = 0 (legacy without embedded TypeTree entries)
+        WriteStressInt32LE(metaMs, 0); // bigIDEnabled
+        WriteStressInt32LE(metaMs, 2); // objectCount
+        // Object 1
+        WriteStressInt32LE(metaMs, 1);
+        WriteStressUInt32LE(metaMs, 0u);
+        WriteStressUInt32LE(metaMs, (uint)obj1.Length);
+        WriteStressInt32LE(metaMs, (int)ClassIDType.TextAsset);
+        WriteStressUInt16LE(metaMs, (ushort)ClassIDType.TextAsset);
+        WriteStressUInt16LE(metaMs, 0);
+        // Object 2
+        WriteStressInt32LE(metaMs, 2);
+        WriteStressUInt32LE(metaMs, obj2RelOffset);
+        WriteStressUInt32LE(metaMs, (uint)obj2.Length);
+        WriteStressInt32LE(metaMs, (int)ClassIDType.TextAsset);
+        WriteStressUInt16LE(metaMs, (ushort)ClassIDType.TextAsset);
+        WriteStressUInt16LE(metaMs, 0);
+
+        WriteStressInt32LE(metaMs, 0); // externals
+        metaMs.WriteByte(0);           // userInformation
+        byte[] metaRegion = metaMs.ToArray();
+
+        uint totalSize = dataOffset + (uint)dataRegion.Length + (uint)metaRegion.Length;
+        using var fileMs = new MemoryStream(checked((int)totalSize));
+        WriteStressUInt32BE(fileMs, (uint)metaRegion.Length);
+        WriteStressUInt32BE(fileMs, totalSize);
+        WriteStressUInt32BE(fileMs, 8u);
+        WriteStressUInt32BE(fileMs, dataOffset);
+        fileMs.Write(dataRegion);
+        fileMs.Write(metaRegion);
+        return fileMs.ToArray();
+    }
+
+    private static void WriteStressNullUtf8(Stream s, string value)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(value);
+        s.Write(bytes);
+        s.WriteByte(0);
+    }
+
+    private static void WriteStressAlignedStringLE(Stream s, string value)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(value);
+        WriteStressInt32LE(s, bytes.Length);
+        s.Write(bytes);
+        while (s.Position % 4 != 0) s.WriteByte(0);
+    }
+
+    private static void WriteStressInt16LE(Stream s, short v) { Span<byte> b = stackalloc byte[2]; System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(b, v); s.Write(b); }
+    private static void WriteStressUInt16LE(Stream s, ushort v) { Span<byte> b = stackalloc byte[2]; System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(b, v); s.Write(b); }
+    private static void WriteStressInt32LE(Stream s, int v) { Span<byte> b = stackalloc byte[4]; System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(b, v); s.Write(b); }
+    private static void WriteStressUInt32LE(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(b, v); s.Write(b); }
+    private static void WriteStressInt64LE(Stream s, long v) { Span<byte> b = stackalloc byte[8]; System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(b, v); s.Write(b); }
+    private static void WriteStressInt32BE(Stream s, int v) { Span<byte> b = stackalloc byte[4]; System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(b, v); s.Write(b); }
+    private static void WriteStressUInt32BE(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(b, v); s.Write(b); }
 }

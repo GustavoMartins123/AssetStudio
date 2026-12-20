@@ -33,7 +33,7 @@ The read commands accept a file or folder. The editing command takes a single fi
 | --- | --- |
 | `scan <path> [--format text\|json\|jsonl\|csv]` | Lists the files AssetStudio recognizes: bundles, serialized files, resource files, encrypted files. Nothing is decompressed. |
 | `list <path> [--type <ClassID>] [--filter <text>] [--format text\|json\|jsonl\|csv]` | Lists the assets inside the files. `--type` takes a class name or number (`Texture2D`, `28`). `--filter` matches part of the asset name, container path or serialized file name, ignoring case. |
-| `inspect <path> --path-id <id> [--file <serialized file name>] [--format text\|json]` | Shows one asset: source file, container path, byte range, Unity version and its TypeTree dump. |
+| `inspect <path> --path-id <id> [--file <serialized file name>] [--format text\|json]` | Shows one asset: source file, container path, byte range, Unity version, `serializedFormatVersion` (`FormatVer`), `endianness`, `editCapability` (`supportLevel`, `canWrite`, `reason`), and its TypeTree dump. |
 | `export <path> --output <dir> [options]` | Converts and writes assets (see below). |
 | `export-scene <input> --output <dir-or-file> [options]` | Unified headless scene, prefab, additive multi-scene, Prefab Variant, UI Canvas, ParticleSystem, `PlayableDirector`/`TimelineAsset`, native/mesh `Terrain`, `.glb`/`.gltf`/`.fbx`/`.unity`/`.prefab`/`.unitypackage` exporter (`--mode`, `--additive-scene`, `--terrain-mode mesh\|native`, `--render-pipeline builtin\|auto\|urp\|hdrp`, `--script-recovery-mode`, `--no-timelines`, `--no-prefab-variants`, `--verify-unity-editor`, `--format text\|json`). |
 | `unity-roundtrip <unity-project-dir> [options]` | Verifies an exported Unity project via Unity Editor batchmode or offline integrity audit (`--unity-editor-exe`, `--report`, `--require-editor`, `--format text\|json`). |
@@ -51,20 +51,20 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `middleware-inspect <file> [key options] [--format text\|json]` | Inspects a middleware bank, `.cpk` archive, or `.usm` video container, printing streams, cues/events, Unity project associations, metadata, and diagnostics. |
 | `middleware-export <file-or-dir> -o <dir> [--stream <id>] [--raw] [--decode-audio] [key options] [--no-metadata] [--no-recursive] [--format text\|json]` | Exports decoded WAV/OGG audio, raw payloads, CRIWARE `.cpk` archive entries (with CRILAYLA/XOR support and path confinement), or elementary streams. `--decode-audio` decodes Wwise Opus (`0x3039`/`0x3040`/`0x3041`), Wwise XMA/XMA2 (`0x0165`/`0x0166`), and USM `@SFA` audio directly to PCM16 WAV. |
 | `middleware-demux <file> -o <dir> [--track <id>] [--decode-audio] [key options] [--no-metadata] [--format text\|json\|ndjson]` | Demuxes elementary video, audio, subtitle, and alpha tracks from CRIWARE Sofdec (`.usm`) containers (with optional encrypted HCA `@SFA` audio decoding to PCM16 WAV). |
-| `deps \| impact \| snapshot \| compare\|diff` | Structured dependency graph analysis, change impact analysis, build snapshots, and baseline-vs-target build comparison (`--format summary\|json\|jsonl\|ndjson\|csv`). |
+| `deps \| impact \| snapshot \| compare\|diff` | Structured dependency graph analysis, change impact analysis, build snapshots, and baseline-vs-target build comparison (`--format summary\|json\|jsonl\|ndjson\|csv`), with semantic diff filtering via `compare\|diff --change-kind modified\|relocated\|repacked\|compression-only\|metadata-only\|unchanged` (plus `added`, `removed`, `renamed`, `moved`, `repackaged`). |
 | `plugins <list\|inspect\|verify\|conformance\|enable\|disable\|run\|invoke>` | Manages, verifies, and runs `AssetStudio.Sdk` extensions (in-process or isolated out-of-process worker). |
 | `profiles <list\|inspect\|validate\|test>` | Lists, inspects, validates, and tests declarative `DecryptionProfile` JSON files against target files. |
 | `recipe <validate\|run> <recipe.json> [options]` | Validates and runs multi-step headless automation recipes with dry-run and resume manifests. |
-| `tx-probe \| tx-repack \| tx-edit-field \| tx-edit-transform \| tx-verify \| tx-recover` | Journaled transactional editing, verification, and crash-recovery commands. |
+| `tx-probe \| tx-repack \| tx-edit-field \| tx-edit-transform \| tx-verify \| tx-recover` | Structured 11-dimension container capability probing (`tx-probe <file> [--format text\|json]`), journaled transactional editing (`--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd`), independent round-trip verification (`tx-verify`), and WAL crash recovery (`tx-recover`). |
 | `diagnostics-report [--input <logFile>] --output <outFile> [--format json\|text]` | Generates redacted diagnostic reports for troubleshooting and bug triage. |
-| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>] [--compression none\|lz4\|lz4hc\|zstd] [--catalog <catalog.json\|catalog.bin>] [--bundle-name <name>]` | Writes a verified TextAsset copy and an exact `.bak` of the source. Reversible decryption profiles support streaming re-encryption. |
-| `edit-texture <input> <path-id> <image-file> <new-output-directory> [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with optional UnityFS LZ4/LZ4HC repacking and Addressables catalog update (`v0.21.1`). |
-| `edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields (supports embedded or external `--type-tree` schemas; `v0.21.1`–`v0.22.0`). |
-| `edit-mesh <input> <path-id> <glb-or-gltf-file> <new-output-directory> [options]` | Reimports an edited `.glb` / `.gltf` into a verified `Mesh` copy preserving Unity coordinates and submeshes (`v0.21.1`). |
-| `edit-material <input> <path-id> <new-output-directory> [--patch-json <file> \| --color \| --float \| --int \| --texture \| ...]` | Edits `Material` colors, floats, ints, texture PPtrs, shader, render queue, and keywords into a verified copy (`v0.22.0`). |
-| `edit-audio <input> <path-id> <replacement-wav-or-fsb5> <new-output-directory> [options]` | Replaces an `AudioClip` payload from WAV or FSB5 (inline or streamed `.resource`) into a verified copy (`v0.22.0`). |
-| `edit-animation <input> <path-id> <replacement-anim-yaml> <new-output-directory> [options]` | Replaces an `AnimationClip` curve set from a Unity `.anim` YAML file into a verified copy (`v0.22.0`). |
-| `edit-batch <input> <batch-spec.json> <new-output-directory> [options]` | Applies multiple edits to a verified copy of one bundle or serialized file. A `transform` or `recttransform` operation accepts `localPosition` and `localScale` as three numbers and `localRotation` as a quaternion array in x, y, z, w order. A `gameobject` operation accepts `isActive`, `layer` and `newName`. |
+| `edit-text <input> [<path-id> \| --path-id <id> \| --name <text-asset-name>] <replacement-file> <new-output-directory> [--entry <serialized-entry>] [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [--catalog <catalog.json\|catalog.bin>] [--bundle-name <name>]` | Writes a verified TextAsset copy and an exact `.bak` of the source across legacy and modern serialized files, `UnityFS v6–v9`, `UnityWeb`/`UnityRaw`, and `.splitN`. `--name` resolves by exact or stem match; `--entry` is auto-resolved when unique. Preserves source codec by default (`preserve`). Reversible decryption profiles support streaming re-encryption. |
+| `edit-texture <input> <path-id> <image-file> <new-output-directory> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with source-preserving or explicit bundle repacking and Addressables catalog update (`v0.21.1`). |
+| `edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields (supports embedded or external `--type-tree` schemas; `v0.21.1`–`v0.22.0`). |
+| `edit-mesh <input> <path-id> <glb-or-gltf-file> <new-output-directory> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Reimports an edited `.glb` / `.gltf` into a verified `Mesh` copy preserving Unity coordinates, versioned vertex layouts (`3.5`–`7000.0`), and submeshes (`v0.21.1`). |
+| `edit-material <input> <path-id> <new-output-directory> [--patch-json <file> \| --color \| --float \| --int \| --texture \| ...] [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd]` | Edits `Material` colors, floats, ints, texture PPtrs, shader, render queue, and versioned keywords into a verified copy (`v0.22.0`). |
+| `edit-audio <input> <path-id> <replacement-wav-or-fsb5> <new-output-directory> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Replaces an `AudioClip` payload from WAV or FSB5 (inline or streamed `.resource` / legacy `.resS`) into a verified copy (`v0.22.0`). |
+| `edit-animation <input> <path-id> <replacement-anim-yaml> <new-output-directory> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Replaces an `AnimationClip` curve set from a Unity `.anim` YAML file into a verified copy (`v0.22.0`). |
+| `edit-batch <input> <batch-spec.json> <new-output-directory> [--compression preserve\|none\|lzma\|lz4\|lz4hc\|zstd] [options]` | Applies multiple edits to a verified copy of one bundle or serialized file. A `transform` or `recttransform` operation accepts `localPosition` and `localScale` as three numbers and `localRotation` as a quaternion array in x, y, z, w order. A `gameobject` operation accepts `isActive`, `layer` and `newName`. |
 | `update-catalog <catalog> <edited-bundle> <new-output-directory>` | Updates Addressables `catalog.json` / `catalog.bin` CRC and bundle size entries for an edited bundle copy (`v0.21.1`). |
 | `mod-pack <original-root> <modified-root> <output.asmod> --id <id> --name <name> [options]` | Packages only changed/added files between original and modified folders into a non-destructive `.asmod` archive with SHA-256 hashes (`v0.22.0`). |
 | `mod-validate <package> <target-game-root> [--format text\|json]` | Checks whether a `.asmod` package matches the target game's original SHA-256 hashes before applying (`v0.22.0`). |
@@ -80,14 +80,16 @@ The read commands accept a file or folder. The editing command takes a single fi
 
 ### Examples
 
-To change a TextAsset in a standalone player file, supply its numeric PathID,
-the file containing the replacement bytes, and a new output directory. For a
-UnityFS bundle, also supply the exact directory entry containing the serialized
-file.
+To change a TextAsset in a standalone player file or bundle, supply its numeric
+PathID (positional or `--path-id <id>`) or its asset name (`--name <name>`), the
+replacement file, and a new output directory. When a bundle has multiple
+serialized entries, pass `--entry <serialized-entry>` (optional when the target
+resolves uniquely).
 
 ```text
 AssetStudio.CLI edit-text data.assets 42 replacement.txt edited
-AssetStudio.CLI edit-text input.bundle 42 replacement.txt edited-bundle --entry CAB-example
+AssetStudio.CLI edit-text input.bundle --path-id 42 replacement.txt edited-bundle --entry CAB-example
+AssetStudio.CLI edit-text input.bundle --name notes replacement.txt edited-by-name --compression preserve
 ```
 
 The destination must be new. The command stages a byte-for-byte backup and an
@@ -98,29 +100,58 @@ identify its bundle entry.
 
 Specialized editors (`TextAsset`, `Material`, `MonoBehaviour`, `ManagedReference`,
 `Transform`/`RectTransform`, `GameObject`, `AnimationClip`, `AudioClip`, `Mesh`,
-and `Texture2D`) support both little-endian and big-endian serialized formats 22,
-23, 26 (`6000.7`), and 28 (`7000.0`); big-endian `Texture2D` pixel replacement
-allows byte-ordered and block-compressed formats and fails closed on multi-byte
-texel formats. UnityFS versions 6–9 support uncompressed, LZ4, LZ4HC, and native
-`.NET 11` Zstd blocks (`--compression none|lz4|lz4hc|zstd`, default `none` for
-`edit-text` and `lz4hc` for other `edit-*` commands). Plain files, bundles,
-streamed sidecars (`.resS`/`.resource` via `ExternalResourceStreamPatcher`),
-transactional commits (`StagedContainerPatch`), batch operations, and reversible
-bundle encryption (`SymmetricBundleEncryptor.TryEncryptStream`) stream end-to-end
+and `Texture2D`) support both little-endian and big-endian serialized formats
+across legacy (`2, 3, 5..21`) and modern (`22, 23, 26`, `28`) builds; big-endian
+`Texture2D` pixel replacement allows byte-ordered and block-compressed formats
+and fails closed on multi-byte texel formats. All `edit-*` and `tx-*` commands
+accept `--compression preserve|none|lzma|lz4|lz4hc|zstd` and default to
+`preserve`, keeping the source container's signature, format version, and codec
+without silent upgrades (`UnityFS v6–v9` and v6 `UnityWeb`/`UnityRaw` support
+all five codecs; `UnityRaw` v1–v4 accepts `none` only; `UnityWeb` v1–v4 accepts
+`lzma` only; incompatible requests fail closed). Plain files, bundles, streamed
+sidecars (`.resS`/`.resource` via `ExternalResourceStreamPatcher`), transactional
+commits (`StagedContainerPatch`), batch operations, and reversible bundle
+encryption (`SymmetricBundleEncryptor.TryEncryptStream`) stream end-to-end
 through staging files without full-container `byte[]` buffering. Unity stores the
 TextAsset byte count as a signed 32-bit integer and the object size as an unsigned
-32-bit integer.
+32-bit integer; formats `< 22` and `UnityWeb`/`UnityRaw` v1–v4 enforce checked
+32-bit unsigned file/offset limits (`<= 4 GiB - 1`).
 
-To reproduce the two Editor fixture edits, run these commands from the repository
-root with a replacement file and two unused destination paths. Use `list --json`
-on each output to inspect the reopened objects.
+To reproduce legacy and modern Editor fixture edits from the repository root,
+probe capabilities with `tx-probe`, run `edit-text` with `--name` or `--path-id`,
+and compare outputs semantically with `compare`/`diff`:
 
 ```text
+# Probe container and 11-dimension per-SerializedFile capability matrix (JSON or text)
+AssetStudio.CLI tx-probe AssetStudio.Tests/Fixtures/Unity/5.6/fixture/StandaloneWindows64/lzma/fixture --format json
+AssetStudio.CLI tx-probe AssetStudio.Tests/Fixtures/Unity/2019.4/player-mono/sharedassets0.assets --format text
+
+# Legacy fixtures (Unity 5.6 UnityFS v6 LZ4/LZMA, 2019.4 UnityFS v7, and standalone sharedassets0.assets)
+AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/5.6/fixture/StandaloneWindows64/lz4/fixture --name notes replacement.txt edited-56-lz4 --compression preserve
+AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/5.6/fixture/StandaloneWindows64/lzma/fixture --name notes replacement.txt edited-56-lzma --compression preserve
+AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/2019.4/fixture/StandaloneWindows64/lz4/fixture --name notes replacement.txt edited-2019 --compression preserve
+AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/2019.4/player-mono/sharedassets0.assets --name notes replacement.txt edited-2019-standalone
+
+# Modern UnityFS v9 fixtures (Unity 6000.7 format 26 & Unity 7000.0 format 28)
 AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture -3065419377853565065 replacement.txt edited-6000 --entry CAB-5976fa93cd5840156543c9067460ab4e --compression lz4
 AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture 6303944943797351950 replacement.txt edited-7000 --entry CAB-5976fa93cd5840156543c9067460ab4e --compression lz4hc
 AssetStudio.CLI list edited-6000/fixture --json
 AssetStudio.CLI list edited-7000/fixture --json
+
+# Semantic comparison filtering real edits vs offset shifts, repacks, codec changes, or metadata changes
+AssetStudio.CLI compare --baseline AssetStudio.Tests/Fixtures/Unity/5.6/fixture/StandaloneWindows64/lz4/fixture --target edited-56-lz4/fixture --content-hashes --change-kind modified,relocated --format json
+AssetStudio.CLI diff --baseline build-a --target build-b --content-hashes --change-kind modified,relocated,repacked,compression-only,metadata-only,unchanged --format summary
 ```
+
+`tx-probe --format json` emits the full capability payload: `storageKind`,
+`compressionKind`, `supportedOutputCompressions`, `bundleSignature`,
+`bundleFormatVersion`, `bundleUnityVersion`, `bundleUnityRevision`,
+`isLegacyContainer`, `isMultiLevelLegacyBundle`, `reEncryptProfileId`,
+`isWritableContainer`, `canNoOpRepack`, `diagnosticReason`, and
+`serializedFiles[]` (each reporting `unityVersion`, `formatVersion`,
+`targetPlatform`, `isLittleEndian`, `endianness`, `hasTypeTrees`,
+`hasEmbeddedTypeTrees`, `hasExternalOrLearnedSchemas`, `hasExternalResources`,
+per-surface support levels, and per-class `classCapabilities[]`).
 
 ```text
 $ AssetStudio.CLI scan fixture
@@ -140,10 +171,18 @@ SourceFile:   CAB-5976fa93cd5840156543c9067460ab4e
 Container:    assets/fixture/text/notes.txt
 ByteRange:    259744..259820 (76 bytes)
 UnityVersion: 6000.5.10f1
+FormatVer:    23
+Endianness:   LittleEndian
+EditSupport:  Supported (...)
 HasTypeTree:  True
 --- TypeTree Dump ---
 ...
 ```
+
+In `--format json`, `inspect` includes `serializedFormatVersion`, `endianness`,
+and `editCapability` (`{"supportLevel": ..., "canWrite": ..., "reason": ...}`)
+alongside `pathId`, `name`, `type`, `classId`, `sourceFile`, `container`,
+`byteStart`, `byteSize`, `unityVersion`, `hasTypeTree`, and `typeTreeDump`.
 
 `--format json` prints one JSON document (`{"count": ..., "assets": [...]}` for `list`). `--format jsonl` prints one JSON object per line. `--format csv` prints a header row and one row per item. The `list` fields are `pathId`, `type`, `classId`, `name`, `container`, `sourceFile`, `byteSize` and `unityVersion`.
 
@@ -177,7 +216,7 @@ The mipmap, HDR, atlas, raw, dump, scene, prefab and bundle modes call the same 
 
 All five hierarchy modes accept repeated `--material` and `--texture` pairs. Each output includes the selected assets, even when the hierarchy has no reference to them. Use `--dependency` to add a loaded serialized file to dependency resolution. Supply a folder as the input when the selection spans multiple bundles. The file name is the serialized name shown by `list`.
 
-In Avalonia, select assets in the asset list and choose **Export ? Export object with options...**. Choose the primary object, mode, additional assets and serialized dependencies. **File ? Extract bundle...** extracts the entries to the chosen directory.
+In Avalonia, select assets in the asset list and choose **Export → Export object with options...**. Choose the primary object, mode, additional assets and serialized dependencies. **File → Extract bundle...** extracts the entries to the chosen directory.
 
 Export defaults to the types shown in the GUI's exportable asset list. Use `--type` to limit the selection or `--type all` to select every supported type. Type names are case-insensitive.
 
