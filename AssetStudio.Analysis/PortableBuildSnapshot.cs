@@ -1,8 +1,10 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -30,6 +32,7 @@ namespace AssetStudio.Analysis
         public string FileSha256 { get; init; } = string.Empty;
         public string UnityVersion { get; init; } = string.Empty;
         public uint FormatVersion { get; init; }
+        public uint? BundleFormatVersion { get; init; }
         public string ContainerKind { get; init; } = string.Empty;
         public int ObjectCount { get; init; }
         public bool? HasTypeTrees { get; init; }
@@ -45,8 +48,12 @@ namespace AssetStudio.Analysis
         public string Name { get; init; } = string.Empty;
         public string ContainerPath { get; init; } = string.Empty;
         public long ByteSize { get; init; }
+        public long? ByteStart { get; init; }
+        public long? ExternalStreamOffset { get; init; }
+        public string? ExternalStreamPath { get; init; }
         public string StructuralFingerprint { get; init; } = string.Empty;
         public string? ContentHash { get; init; }
+        public string? SemanticPayloadHash { get; init; }
         public IReadOnlyList<PortableSnapshotExternalResource> ExternalResources { get; init; } =
             Array.Empty<PortableSnapshotExternalResource>();
     }
@@ -138,6 +145,7 @@ namespace AssetStudio.Analysis
 
         private const int Sha256BufferSize = 128 * 1024;
         private const int MaxProbeBlocksInfoBytes = 32 * 1024 * 1024;
+        private const int MaxSemanticObjectBufferBytes = 16 * 1024 * 1024;
 
         private static readonly JsonSerializerOptions JsonOptions = new()
         {
@@ -324,6 +332,7 @@ namespace AssetStudio.Analysis
                 string fileSha256 = string.Empty;
                 string containerKind = "SerializedFile";
                 string? compressionKind = null;
+                uint? bundleFormatVersion = null;
 
                 if (fileExists)
                 {
@@ -332,7 +341,11 @@ namespace AssetStudio.Analysis
                     fileSha256 = options.IncludeContentHashes
                         ? ComputeFileSha256(sourcePath, cancellationToken)
                         : string.Empty;
-                    ProbeContainerMetadata(sourcePath, fileSize, out containerKind, out compressionKind, out _, out _);
+                    ProbeContainerMetadata(sourcePath, fileSize, out containerKind, out compressionKind, out var probedBundleVersion, out _);
+                    if (probedBundleVersion != 0)
+                    {
+                        bundleFormatVersion = probedBundleVersion;
+                    }
                 }
                 else
                 {
@@ -361,6 +374,7 @@ namespace AssetStudio.Analysis
                     FileSha256 = fileSha256,
                     UnityVersion = unityVersion,
                     FormatVersion = formatVersion,
+                    BundleFormatVersion = bundleFormatVersion,
                     ContainerKind = containerKind,
                     ObjectCount = fileAssets.Count,
                     HasTypeTrees = hasTypeTrees,
@@ -675,6 +689,21 @@ namespace AssetStudio.Analysis
                     errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has negative ByteSize ({asset.ByteSize}).");
                 }
 
+                if (asset.ByteStart.HasValue && asset.ByteStart.Value < 0)
+                {
+                    errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has negative ByteStart ({asset.ByteStart.Value}).");
+                }
+
+                if (asset.ExternalStreamOffset.HasValue && asset.ExternalStreamOffset.Value < 0)
+                {
+                    errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has negative ExternalStreamOffset ({asset.ExternalStreamOffset.Value}).");
+                }
+
+                if (!string.IsNullOrEmpty(asset.ExternalStreamPath) && ContainsForbiddenAbsoluteOrTraversalMarkers(asset.ExternalStreamPath))
+                {
+                    errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has non-portable ExternalStreamPath '{asset.ExternalStreamPath}'.");
+                }
+
                 if (string.IsNullOrWhiteSpace(asset.StructuralFingerprint))
                 {
                     errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) is missing StructuralFingerprint.");
@@ -688,6 +717,16 @@ namespace AssetStudio.Analysis
                 if (asset.ContentHash != null && !IsValidSha256Hex(asset.ContentHash))
                 {
                     errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has invalid ContentHash '{asset.ContentHash}'.");
+                }
+
+                if (!snapshot.IncludesContentHashes && asset.SemanticPayloadHash != null)
+                {
+                    errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) contains SemanticPayloadHash when IncludesContentHashes is false.");
+                }
+
+                if (asset.SemanticPayloadHash != null && !IsValidSha256Hex(asset.SemanticPayloadHash))
+                {
+                    errors.Add($"Asset entry '{asset.RelativeFilePath}' (PathId={asset.PathId}) has invalid SemanticPayloadHash '{asset.SemanticPayloadHash}'.");
                 }
 
                 if (asset.ExternalResources == null)
@@ -973,6 +1012,11 @@ namespace AssetStudio.Analysis
                 AppendField(hash, f.ObjectCount.ToString(CultureInfo.InvariantCulture));
                 AppendField(hash, f.HasTypeTrees.HasValue ? (f.HasTypeTrees.Value ? "1" : "0") : "");
                 AppendField(hash, f.CompressionKind ?? string.Empty);
+                if (f.BundleFormatVersion.HasValue)
+                {
+                    AppendField(hash, "BFV");
+                    AppendField(hash, f.BundleFormatVersion.Value.ToString(CultureInfo.InvariantCulture));
+                }
             }
 
             AppendField(hash, sortedAssets.Count.ToString(CultureInfo.InvariantCulture));
@@ -1032,6 +1076,26 @@ namespace AssetStudio.Analysis
                         AppendField(hash, interval.Sha256);
                     }
                 }
+                if (a.ByteStart.HasValue)
+                {
+                    AppendField(hash, "BS");
+                    AppendField(hash, a.ByteStart.Value.ToString(CultureInfo.InvariantCulture));
+                }
+                if (a.ExternalStreamOffset.HasValue)
+                {
+                    AppendField(hash, "ESO");
+                    AppendField(hash, a.ExternalStreamOffset.Value.ToString(CultureInfo.InvariantCulture));
+                }
+                if (!string.IsNullOrEmpty(a.ExternalStreamPath))
+                {
+                    AppendField(hash, "ESP");
+                    AppendField(hash, a.ExternalStreamPath);
+                }
+                if (!string.IsNullOrEmpty(a.SemanticPayloadHash))
+                {
+                    AppendField(hash, "SPH");
+                    AppendField(hash, a.SemanticPayloadHash);
+                }
             }
 
             return Convert.ToHexStringLower(hash.GetHashAndReset());
@@ -1088,6 +1152,10 @@ namespace AssetStudio.Analysis
                 containerKind = MapContainerKind(scanInfo);
             }
 
+            uint? bundleFormatVersion = bundleVersion != 0
+                ? bundleVersion
+                : (scanInfo.BundleVersion != 0 ? scanInfo.BundleVersion : null);
+
             if (scanInfo.Kind == ProjectFileKind.ResourceFile || scanInfo.Kind == ProjectFileKind.Encrypted)
             {
                 var nonContainerEntry = new PortableSnapshotFileEntry
@@ -1096,7 +1164,8 @@ namespace AssetStudio.Analysis
                     FileSize = scanInfo.Size,
                     FileSha256 = fileSha256,
                     UnityVersion = bundleUnityVersion ?? scanInfo.BundleUnityVersion ?? string.Empty,
-                    FormatVersion = bundleVersion != 0 ? bundleVersion : scanInfo.BundleVersion,
+                    FormatVersion = bundleFormatVersion ?? 0u,
+                    BundleFormatVersion = bundleFormatVersion,
                     ContainerKind = containerKind,
                     ObjectCount = 0,
                     HasTypeTrees = null,
@@ -1107,7 +1176,7 @@ namespace AssetStudio.Analysis
 
             var fileAssets = new List<PortableSnapshotAssetEntry>();
             string unityVersion = bundleUnityVersion ?? scanInfo.BundleUnityVersion ?? string.Empty;
-            uint formatVersion = bundleVersion != 0 ? bundleVersion : scanInfo.BundleVersion;
+            uint formatVersion = bundleFormatVersion ?? 0u;
             bool? hasTypeTrees = null;
 
             using var manager = CreateSnapshotManager(lazyLoading: true);
@@ -1148,6 +1217,7 @@ namespace AssetStudio.Analysis
                 FileSha256 = fileSha256,
                 UnityVersion = unityVersion,
                 FormatVersion = formatVersion,
+                BundleFormatVersion = bundleFormatVersion,
                 ContainerKind = containerKind,
                 ObjectCount = fileAssets.Count,
                 HasTypeTrees = hasTypeTrees,
@@ -1211,18 +1281,23 @@ namespace AssetStudio.Analysis
                     containerPath ??= string.Empty;
 
                     var structuralFingerprint = ComputeStructuralFingerprint(type, info, parsedObj);
+                    var hasExternalResource = TryGetExternalStreamedResourceInfo(
+                        sf,
+                        parsedObj,
+                        out var resourceReader,
+                        out var externalSourcePath,
+                        out var externalOffset,
+                        out var externalSize);
+                    long? externalStreamOffset = hasExternalResource ? externalOffset : null;
+                    string? externalStreamPath = hasExternalResource
+                        ? ResolvePortableExternalStreamPath(rootDirectory, relativeFilePath, externalSourcePath)
+                        : null;
                     string? contentHash = null;
+                    string? semanticPayloadHash = null;
                     IReadOnlyList<PortableSnapshotExternalResource> externalResources =
                         Array.Empty<PortableSnapshotExternalResource>();
                     if (includeContentHashes)
                     {
-                        var hasExternalResource = TryGetExternalStreamedResourceInfo(
-                            sf,
-                            parsedObj,
-                            out var resourceReader,
-                            out _,
-                            out _,
-                            out _);
                         var externalResource = TryCreateExternalResourceSignature(
                             sf,
                             parsedObj,
@@ -1232,10 +1307,25 @@ namespace AssetStudio.Analysis
                         if (externalResource != null)
                         {
                             externalResources = new[] { externalResource };
+                            externalStreamPath = externalResource.RelativePath;
                         }
-                        contentHash = hasExternalResource && resourceReader == null
-                            ? null
-                            : ComputeAssetContentHash(localReader, sf, info, type, parsedObj, cancellationToken);
+                        if (!hasExternalResource || resourceReader != null)
+                        {
+                            ComputeAssetContentAndSemanticHashes(
+                                localReader,
+                                sf,
+                                info,
+                                type,
+                                parsedObj,
+                                hasExternalResource,
+                                resourceReader,
+                                externalSourcePath,
+                                externalOffset,
+                                externalSize,
+                                cancellationToken,
+                                out contentHash,
+                                out semanticPayloadHash);
+                        }
                     }
 
                     results.Add(new PortableSnapshotAssetEntry
@@ -1247,8 +1337,12 @@ namespace AssetStudio.Analysis
                         Name = name,
                         ContainerPath = containerPath,
                         ByteSize = info.byteSize,
+                        ByteStart = info.byteStart,
+                        ExternalStreamOffset = externalStreamOffset,
+                        ExternalStreamPath = externalStreamPath,
                         StructuralFingerprint = structuralFingerprint,
                         ContentHash = contentHash,
+                        SemanticPayloadHash = semanticPayloadHash,
                         ExternalResources = externalResources
                     });
                 }
@@ -1644,92 +1738,364 @@ namespace AssetStudio.Analysis
             }
         }
 
-        private static string? ComputeAssetContentHash(
+        private static void ComputeAssetContentAndSemanticHashes(
             FileReader localReader,
             SerializedFile sf,
             ObjectInfo info,
             ClassIDType type,
             Object? parsedObj,
-            CancellationToken cancellationToken)
+            bool hasExternalResource,
+            ResourceReader? resourceReader,
+            string externalSourcePath,
+            long externalOffset,
+            long externalSize,
+            CancellationToken cancellationToken,
+            out string? contentHash,
+            out string? semanticPayloadHash)
         {
+            contentHash = null;
+            semanticPayloadHash = null;
+
             // Without a decoded streaming asset, its serialized bytes alone cannot prove content identity.
             if (info.byteSize > 0 && parsedObj == null && MayHaveExternalStreamedResource(type, sf))
             {
-                return null;
+                return;
+            }
+
+            if (hasExternalResource && resourceReader == null)
+            {
+                return;
             }
 
             try
             {
                 using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                AppendField(hash, "content-v1");
-
-                // Hash exact raw serialized object bytes.
-                int size = checked((int)info.byteSize);
-                if (info.byteStart < 0 || info.byteStart + size > localReader.BaseStream.Length)
-                {
-                    throw new InvalidDataException("Serialized data lies outside the source file.");
-                }
-
-                localReader.Position = info.byteStart;
-                var buffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
+                IncrementalHash? semanticHash = null;
                 try
                 {
-                    int remaining = size;
-                    while (remaining > 0)
+                    AppendField(hash, "content-v1");
+
+                    // Hash exact raw serialized object bytes.
+                    int size = checked((int)info.byteSize);
+                    if (info.byteStart < 0 || info.byteStart + size > localReader.BaseStream.Length)
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        int chunk = Math.Min(remaining, buffer.Length);
-                        localReader.BaseStream.ReadExactly(buffer.AsSpan(0, chunk));
-                        hash.AppendData(buffer, 0, chunk);
-                        remaining -= chunk;
+                        throw new InvalidDataException("Serialized data lies outside the source file.");
                     }
 
-                    var hasExternalResource = TryGetExternalStreamedResourceInfo(
-                        sf,
-                        parsedObj,
-                        out var resourceReader,
-                        out _,
-                        out _,
-                        out _);
-                    if (hasExternalResource)
+                    localReader.Position = info.byteStart;
+                    if (hasExternalResource && size > 0 && size <= MaxSemanticObjectBufferBytes)
                     {
-                        if (resourceReader == null)
-                        {
-                            return null;
-                        }
-
+                        var objectBuffer = ArrayPool<byte>.Shared.Rent(size);
                         try
                         {
-                            using var resource = resourceReader.OpenReadSession();
+                            cancellationToken.ThrowIfCancellationRequested();
+                            localReader.BaseStream.ReadExactly(objectBuffer.AsSpan(0, size));
+                            hash.AppendData(objectBuffer, 0, size);
+
+                            if (TryLocateExternalStreamMetadataSpan(
+                                    objectBuffer.AsSpan(0, size),
+                                    sf,
+                                    parsedObj,
+                                    externalSourcePath,
+                                    externalOffset,
+                                    externalSize,
+                                    out int spanStart,
+                                    out int spanEnd))
+                            {
+                                semanticHash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                                AppendField(semanticHash, "semantic-v1");
+                                AppendField(semanticHash, ((int)type).ToString(CultureInfo.InvariantCulture));
+                                AppendRawSpan(semanticHash, objectBuffer.AsSpan(0, spanStart));
+                                AppendField(semanticHash, externalSize.ToString(CultureInfo.InvariantCulture));
+                                AppendRawSpan(semanticHash, objectBuffer.AsSpan(spanEnd, size - spanEnd));
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(objectBuffer);
+                        }
+                    }
+                    else
+                    {
+                        var buffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
+                        try
+                        {
+                            int remaining = size;
+                            while (remaining > 0)
+                            {
+                                cancellationToken.ThrowIfCancellationRequested();
+                                int chunk = Math.Min(remaining, buffer.Length);
+                                localReader.BaseStream.ReadExactly(buffer.AsSpan(0, chunk));
+                                hash.AppendData(buffer, 0, chunk);
+                                remaining -= chunk;
+                            }
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(buffer);
+                        }
+                    }
+
+                    if (hasExternalResource)
+                    {
+                        var streamBuffer = ArrayPool<byte>.Shared.Rent(Sha256BufferSize);
+                        try
+                        {
+                            using var resource = resourceReader!.OpenReadSession();
                             AppendField(hash, "stream-v1");
                             AppendField(hash, resource.Size.ToString(CultureInfo.InvariantCulture));
+                            if (semanticHash != null)
+                            {
+                                AppendField(semanticHash, "stream-v1");
+                                AppendField(semanticHash, resource.Size.ToString(CultureInfo.InvariantCulture));
+                            }
+
                             for (long offset = 0; offset < resource.Size;)
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
-                                int chunk = (int)Math.Min(resource.Size - offset, buffer.Length);
-                                resource.ReadSegment(offset, buffer, 0, chunk);
-                                hash.AppendData(buffer, 0, chunk);
+                                int chunk = (int)Math.Min(resource.Size - offset, streamBuffer.Length);
+                                resource.ReadSegment(offset, streamBuffer, 0, chunk);
+                                hash.AppendData(streamBuffer, 0, chunk);
+                                semanticHash?.AppendData(streamBuffer, 0, chunk);
                                 offset += chunk;
                             }
                         }
                         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or IOException or InvalidDataException or UnauthorizedAccessException)
                         {
                             // External streamed resource (.resS / .resource) is missing, truncated, or unreadable:
-                            // omit ContentHash so comparison marks this asset unverified instead of hashing header-only bytes.
-                            return null;
+                            // omit ContentHash and SemanticPayloadHash so comparison marks this asset unverified.
+                            return;
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(streamBuffer);
                         }
                     }
+
+                    contentHash = Convert.ToHexStringLower(hash.GetHashAndReset());
+                    semanticPayloadHash = semanticHash != null
+                        ? Convert.ToHexStringLower(semanticHash.GetHashAndReset())
+                        : null;
                 }
                 finally
                 {
-                    ArrayPool<byte>.Shared.Return(buffer);
+                    semanticHash?.Dispose();
                 }
-
-                return Convert.ToHexStringLower(hash.GetHashAndReset());
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or OverflowException)
             {
                 throw new InvalidDataException($"Could not hash asset {info.m_PathID} in '{sf.fileName}': {ex.Message}", ex);
+            }
+        }
+
+        private static bool TryLocateExternalStreamMetadataSpan(
+            ReadOnlySpan<byte> rawBytes,
+            SerializedFile sf,
+            Object? parsedObj,
+            string externalSourcePath,
+            long externalOffset,
+            long externalSize,
+            out int spanStart,
+            out int spanEnd)
+        {
+            spanStart = 0;
+            spanEnd = 0;
+            if (rawBytes.IsEmpty || externalOffset < 0 || externalSize <= 0)
+            {
+                return false;
+            }
+
+            bool isBigEndian = sf.reader.Endian == EndianType.BigEndian;
+
+            if (parsedObj is AudioClip && sf.version != null && sf.version.Length > 0 && sf.version[0] < 5)
+            {
+                if (rawBytes.Length >= 8
+                    && externalOffset <= uint.MaxValue
+                    && externalSize <= int.MaxValue
+                    && ReadInt32Endian(rawBytes.Slice(rawBytes.Length - 8, 4), isBigEndian) == (int)externalSize
+                    && ReadUInt32Endian(rawBytes.Slice(rawBytes.Length - 4, 4), isBigEndian) == (uint)externalOffset)
+                {
+                    spanStart = rawBytes.Length - 4;
+                    spanEnd = rawBytes.Length;
+                    return true;
+                }
+
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(externalSourcePath))
+            {
+                return false;
+            }
+
+            byte[] pathUtf8 = Encoding.UTF8.GetBytes(externalSourcePath);
+            int alignPad = (4 - (pathUtf8.Length & 3)) & 3;
+
+            if (parsedObj is AudioClip or VideoClip)
+            {
+                int alignedPathLen = pathUtf8.Length + alignPad;
+                int structLen = 4 + alignedPathLen + 8 + 8;
+                if (structLen > rawBytes.Length)
+                {
+                    return false;
+                }
+
+                for (int idx = rawBytes.Length - structLen; idx >= 0; idx--)
+                {
+                    if (ReadInt32Endian(rawBytes.Slice(idx, 4), isBigEndian) == pathUtf8.Length
+                        && rawBytes.Slice(idx + 4, pathUtf8.Length).SequenceEqual(pathUtf8)
+                        && ReadInt64Endian(rawBytes.Slice(idx + 4 + alignedPathLen, 8), isBigEndian) == externalOffset
+                        && ReadInt64Endian(rawBytes.Slice(idx + 4 + alignedPathLen + 8, 8), isBigEndian) == externalSize)
+                    {
+                        spanStart = idx;
+                        spanEnd = idx + structLen;
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            bool primary64Bit = sf.version != null && sf.version.Length > 0 && sf.version[0] >= 2020;
+            if (TryFindStreamingInfoSpan(rawBytes, pathUtf8, alignPad, externalOffset, externalSize, isBigEndian, primary64Bit, out spanStart, out spanEnd))
+            {
+                return true;
+            }
+
+            return TryFindStreamingInfoSpan(rawBytes, pathUtf8, alignPad, externalOffset, externalSize, isBigEndian, !primary64Bit, out spanStart, out spanEnd);
+        }
+
+        private static bool TryFindStreamingInfoSpan(
+            ReadOnlySpan<byte> rawBytes,
+            ReadOnlySpan<byte> pathUtf8,
+            int alignPad,
+            long externalOffset,
+            long externalSize,
+            bool isBigEndian,
+            bool offsetIs64Bit,
+            out int spanStart,
+            out int spanEnd)
+        {
+            spanStart = 0;
+            spanEnd = 0;
+
+            if (externalSize > uint.MaxValue || (!offsetIs64Bit && externalOffset > uint.MaxValue))
+            {
+                return false;
+            }
+
+            int offsetLen = offsetIs64Bit ? 8 : 4;
+            int minLen = offsetLen + 4 + 4 + pathUtf8.Length;
+            if (minLen > rawBytes.Length)
+            {
+                return false;
+            }
+
+            for (int idx = rawBytes.Length - minLen; idx >= 0; idx--)
+            {
+                bool offsetMatches = offsetIs64Bit
+                    ? ReadInt64Endian(rawBytes.Slice(idx, 8), isBigEndian) == externalOffset
+                    : ReadUInt32Endian(rawBytes.Slice(idx, 4), isBigEndian) == (uint)externalOffset;
+                if (!offsetMatches)
+                {
+                    continue;
+                }
+
+                if (ReadUInt32Endian(rawBytes.Slice(idx + offsetLen, 4), isBigEndian) != (uint)externalSize)
+                {
+                    continue;
+                }
+
+                if (ReadInt32Endian(rawBytes.Slice(idx + offsetLen + 4, 4), isBigEndian) != pathUtf8.Length)
+                {
+                    continue;
+                }
+
+                if (!rawBytes.Slice(idx + offsetLen + 8, pathUtf8.Length).SequenceEqual(pathUtf8))
+                {
+                    continue;
+                }
+
+                spanStart = idx;
+                int pathEnd = idx + offsetLen + 8 + pathUtf8.Length;
+                spanEnd = Math.Min(rawBytes.Length, pathEnd + alignPad);
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string? ResolvePortableExternalStreamPath(
+            string rootDirectory,
+            string serializedRelativePath,
+            string sourcePath)
+        {
+            if (string.IsNullOrWhiteSpace(sourcePath))
+            {
+                return null;
+            }
+
+            if (TryResolveExternalResourceRelativePath(
+                    rootDirectory,
+                    serializedRelativePath,
+                    sourcePath,
+                    out var resolvedRelative))
+            {
+                return resolvedRelative;
+            }
+
+            var normalized = sourcePath.Trim().Replace('\\', '/');
+            const string archivePrefix = "archive:/";
+            if (normalized.StartsWith(archivePrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = normalized.Substring(archivePrefix.Length);
+            }
+
+            if (Path.IsPathRooted(sourcePath))
+            {
+                try
+                {
+                    return NormalizeRelativePath(rootDirectory, sourcePath);
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidDataException)
+                {
+                    normalized = Path.GetFileName(normalized);
+                }
+            }
+
+            normalized = normalized.TrimStart('/');
+            if (string.IsNullOrEmpty(normalized))
+            {
+                return null;
+            }
+
+            if (ContainsForbiddenAbsoluteOrTraversalMarkers(normalized))
+            {
+                normalized = Path.GetFileName(normalized);
+            }
+
+            return string.IsNullOrEmpty(normalized) || ContainsForbiddenAbsoluteOrTraversalMarkers(normalized)
+                ? null
+                : normalized;
+        }
+
+        private static int ReadInt32Endian(ReadOnlySpan<byte> span, bool isBigEndian) =>
+            isBigEndian ? BinaryPrimitives.ReadInt32BigEndian(span) : BinaryPrimitives.ReadInt32LittleEndian(span);
+
+        private static uint ReadUInt32Endian(ReadOnlySpan<byte> span, bool isBigEndian) =>
+            isBigEndian ? BinaryPrimitives.ReadUInt32BigEndian(span) : BinaryPrimitives.ReadUInt32LittleEndian(span);
+
+        private static long ReadInt64Endian(ReadOnlySpan<byte> span, bool isBigEndian) =>
+            isBigEndian ? BinaryPrimitives.ReadInt64BigEndian(span) : BinaryPrimitives.ReadInt64LittleEndian(span);
+
+        private static void AppendRawSpan(IncrementalHash hash, ReadOnlySpan<byte> data)
+        {
+            Span<byte> lenPrefix = stackalloc byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(lenPrefix, data.Length);
+            hash.AppendData(lenPrefix);
+            if (!data.IsEmpty)
+            {
+                hash.AppendData(data);
             }
         }
 
@@ -2028,21 +2394,35 @@ namespace AssetStudio.Analysis
                         bundleVersion = reader.ReadUInt32();
                         _ = reader.ReadStringToNull(); // unityVersion (usually 5.x.x)
                         bundleUnityVersion = reader.ReadStringToNull(); // unityRevision
-                        compressionKind = TryProbeUnityFsStorageCompression(reader, bundleVersion);
+                        compressionKind = TryProbeUnityFsStorageCompression(reader, signature, bundleVersion);
                     }
                     else if (signature == "UnityWeb")
                     {
                         bundleVersion = reader.ReadUInt32();
                         _ = reader.ReadStringToNull();
                         bundleUnityVersion = reader.ReadStringToNull();
-                        compressionKind = "LZMA";
+                        compressionKind = bundleVersion == 6
+                            ? TryProbeUnityFsStorageCompression(reader, signature, bundleVersion) ?? "LZMA"
+                            : "LZMA";
                     }
                     else if (signature == "UnityRaw")
                     {
                         bundleVersion = reader.ReadUInt32();
                         _ = reader.ReadStringToNull();
                         bundleUnityVersion = reader.ReadStringToNull();
-                        compressionKind = "None";
+                        compressionKind = bundleVersion == 6
+                            ? TryProbeUnityFsStorageCompression(reader, signature, bundleVersion) ?? "None"
+                            : "None";
+                    }
+                    else if (signature == "TuanjieWeb" || signature == "UnityArchive")
+                    {
+                        bundleVersion = reader.ReadUInt32();
+                        _ = reader.ReadStringToNull();
+                        bundleUnityVersion = reader.ReadStringToNull();
+                        if (bundleVersion == 6)
+                        {
+                            compressionKind = TryProbeUnityFsStorageCompression(reader, signature, bundleVersion);
+                        }
                     }
                 }
                 else if (reader.FileType == FileType.AssetsFile)
@@ -2080,46 +2460,62 @@ namespace AssetStudio.Analysis
             }
         }
 
-        private static string? TryProbeUnityFsStorageCompression(FileReader reader, uint bundleVersion)
+        private static string? TryProbeUnityFsStorageCompression(FileReader reader, string signature, uint bundleVersion)
         {
             try
             {
-                _ = reader.ReadInt64(); // size
+                long bundleSize = reader.ReadInt64();
                 uint compressedBlocksInfoSize = reader.ReadUInt32();
                 uint uncompressedBlocksInfoSize = reader.ReadUInt32();
                 var flags = (ArchiveFlags)reader.ReadUInt32();
+                if (!string.Equals(signature, "UnityFS", StringComparison.Ordinal))
+                {
+                    _ = reader.ReadByte();
+                }
 
                 if (bundleVersion >= 7)
                 {
                     reader.AlignStream(16);
                 }
 
+                var headerCompression = (CompressionType)(flags & ArchiveFlags.CompressionTypeMask);
                 if (compressedBlocksInfoSize == 0
                     || uncompressedBlocksInfoSize == 0
                     || compressedBlocksInfoSize > MaxProbeBlocksInfoBytes
                     || uncompressedBlocksInfoSize > MaxProbeBlocksInfoBytes
                     || compressedBlocksInfoSize > reader.BaseStream.Length)
                 {
-                    return FormatCompressionType((CompressionType)(flags & ArchiveFlags.CompressionTypeMask));
+                    return FormatCompressionType(headerCompression, zstdCodecId: null);
                 }
 
                 byte[] blocksInfoBytes;
                 if ((flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
                 {
-                    reader.Position = reader.BaseStream.Length - compressedBlocksInfoSize;
+                    long endPos = bundleSize > 0 && bundleSize <= reader.BaseStream.Length
+                        ? bundleSize
+                        : reader.BaseStream.Length;
+                    if (compressedBlocksInfoSize > endPos)
+                    {
+                        return FormatCompressionType(headerCompression, zstdCodecId: null);
+                    }
+
+                    reader.Position = endPos - compressedBlocksInfoSize;
                     blocksInfoBytes = reader.ReadBytes((int)compressedBlocksInfoSize);
                 }
                 else
                 {
                     if (compressedBlocksInfoSize > reader.BaseStream.Length - reader.Position)
                     {
-                        return FormatCompressionType((CompressionType)(flags & ArchiveFlags.CompressionTypeMask));
+                        return FormatCompressionType(headerCompression, zstdCodecId: null);
                     }
 
                     blocksInfoBytes = reader.ReadBytes((int)compressedBlocksInfoSize);
                 }
 
-                var headerCompression = (CompressionType)(flags & ArchiveFlags.CompressionTypeMask);
+                int? detectedZstdCodecId = headerCompression is not (CompressionType.None or CompressionType.Lz4 or CompressionType.Lz4HC or CompressionType.Lzma)
+                    && ((int)headerCompression == 5 || ZstdBlockCompressionProvider.IsZstdFrame(blocksInfoBytes))
+                        ? (int)headerCompression
+                        : null;
                 byte[] uncompressedBlocksInfo;
                 switch (headerCompression)
                 {
@@ -2132,7 +2528,7 @@ namespace AssetStudio.Analysis
                         int decoded = LZ4Codec.Decode(blocksInfoBytes, uncompressedBlocksInfo);
                         if (decoded != uncompressedBlocksInfoSize)
                         {
-                            return FormatCompressionType(headerCompression);
+                            return FormatCompressionType(headerCompression, detectedZstdCodecId);
                         }
                         break;
                     case CompressionType.Lzma:
@@ -2144,7 +2540,16 @@ namespace AssetStudio.Analysis
                         }
                         break;
                     default:
-                        return FormatCompressionType(headerCompression);
+                        if (detectedZstdCodecId.HasValue)
+                        {
+                            uncompressedBlocksInfo = new byte[uncompressedBlocksInfoSize];
+                            if (!TryDecompressZstdBlocksInfo(blocksInfoBytes, uncompressedBlocksInfo))
+                            {
+                                return FormatCompressionType(headerCompression, detectedZstdCodecId);
+                            }
+                            break;
+                        }
+                        return FormatCompressionType(headerCompression, detectedZstdCodecId);
                 }
 
                 int entrySize = bundleVersion == 9 ? 18 : 10;
@@ -2152,14 +2557,14 @@ namespace AssetStudio.Analysis
                 using var br = new EndianBinaryReader(ms);
                 if (ms.Length < 20)
                 {
-                    return FormatCompressionType(headerCompression);
+                    return FormatCompressionType(headerCompression, detectedZstdCodecId);
                 }
 
                 _ = br.ReadBytes(16); // UncompressedDataHash
                 int blockCount = br.ReadInt32();
                 if (blockCount <= 0 || (long)blockCount * entrySize > ms.Length - ms.Position)
                 {
-                    return FormatCompressionType(headerCompression);
+                    return FormatCompressionType(headerCompression, detectedZstdCodecId);
                 }
 
                 var observed = new HashSet<string>(StringComparer.Ordinal);
@@ -2174,7 +2579,7 @@ namespace AssetStudio.Analysis
                     }
 
                     var blockCompression = (CompressionType)(blockFlags & StorageBlockFlags.CompressionTypeMask);
-                    observed.Add(FormatCompressionType(blockCompression));
+                    observed.Add(FormatCompressionType(blockCompression, detectedZstdCodecId));
                 }
 
                 if (observed.Count == 1)
@@ -2196,15 +2601,80 @@ namespace AssetStudio.Analysis
             }
         }
 
-        private static string FormatCompressionType(CompressionType compression) => compression switch
+        private static bool TryDecompressZstdBlocksInfo(ReadOnlySpan<byte> compressed, Span<byte> destination)
         {
-            CompressionType.None => "None",
-            CompressionType.Lzma => "LZMA",
-            CompressionType.Lz4 => "LZ4",
-            CompressionType.Lz4HC => "LZ4HC",
-            CompressionType.Lzham => "LZHAM",
-            _ => $"Custom({(int)compression})"
-        };
+            if (!ZstdBlockCompressionProvider.IsZstdFrame(compressed))
+            {
+                return false;
+            }
+
+            try
+            {
+                using var decoder = new ZstandardDecoder();
+                int srcOffset = 0;
+                int dstOffset = 0;
+                while (true)
+                {
+                    var status = decoder.Decompress(
+                        compressed.Slice(srcOffset),
+                        destination.Slice(dstOffset),
+                        out int consumed,
+                        out int written);
+                    srcOffset += consumed;
+                    dstOffset += written;
+
+                    if (status == OperationStatus.Done)
+                    {
+                        if (srcOffset < compressed.Length)
+                        {
+                            if (consumed == 0)
+                            {
+                                return false;
+                            }
+                            decoder.Reset();
+                            continue;
+                        }
+
+                        return dstOffset == destination.Length;
+                    }
+
+                    if (status == OperationStatus.DestinationTooSmall)
+                    {
+                        if (dstOffset >= destination.Length || (consumed == 0 && written == 0))
+                        {
+                            return false;
+                        }
+
+                        continue;
+                    }
+
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string FormatCompressionType(CompressionType compression, int? zstdCodecId = null)
+        {
+            int raw = (int)compression;
+            if (raw == 5 || (zstdCodecId.HasValue && raw == zstdCodecId.Value))
+            {
+                return "Zstd";
+            }
+
+            return compression switch
+            {
+                CompressionType.None => "None",
+                CompressionType.Lzma => "LZMA",
+                CompressionType.Lz4 => "LZ4",
+                CompressionType.Lz4HC => "LZ4HC",
+                CompressionType.Lzham => "LZHAM",
+                _ => $"Custom({raw})"
+            };
+        }
 
         private static string MapContainerKind(ScannedFileInfo scanInfo)
         {

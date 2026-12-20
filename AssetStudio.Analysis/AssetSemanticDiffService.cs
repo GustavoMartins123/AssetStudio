@@ -311,6 +311,7 @@ namespace AssetStudio.Analysis
         public string TypeName { get; init; } = string.Empty;
         public string Name { get; init; } = string.Empty;
         public SnapshotAssetChangeKind SnapshotChangeKind { get; init; }
+        public SnapshotSemanticChangeKind SemanticChangeKind { get; init; }
         public bool IsSemanticallyModified { get; init; }
         public StructuralDiffResult? StructuralDiff { get; init; }
         public TextualDiffResult? TextualDiff { get; init; }
@@ -342,6 +343,10 @@ namespace AssetStudio.Analysis
         public IReadOnlyList<AssetPairSemanticDiff> AssetDiffs { get; init; } = Array.Empty<AssetPairSemanticDiff>();
         public int SemanticallyModifiedCount { get; init; }
         public int RepackagedIdenticalCount { get; init; }
+        public int RelocatedCount { get; init; }
+        public int RepackedCount { get; init; }
+        public int CompressionOnlyCount { get; init; }
+        public int MetadataOnlyCount { get; init; }
         public int UnchangedCount { get; init; }
         public int AddedCount { get; init; }
         public int RemovedCount { get; init; }
@@ -3135,6 +3140,21 @@ namespace AssetStudio.Analysis
                 name = GetObjectDisplayName(baseline);
             }
 
+            var semanticKind = semanticallyModified
+                ? SnapshotSemanticChangeKind.Modified
+                : snapshotChangeKind switch
+                {
+                    SnapshotAssetChangeKind.Relocated => SnapshotSemanticChangeKind.Relocated,
+                    SnapshotAssetChangeKind.CompressionOnly => SnapshotSemanticChangeKind.CompressionOnly,
+                    SnapshotAssetChangeKind.MetadataOnly => SnapshotSemanticChangeKind.MetadataOnly,
+                    SnapshotAssetChangeKind.Repackaged => SnapshotSemanticChangeKind.Repacked,
+                    SnapshotAssetChangeKind.Moved => SnapshotSemanticChangeKind.Moved,
+                    SnapshotAssetChangeKind.Renamed => SnapshotSemanticChangeKind.Renamed,
+                    SnapshotAssetChangeKind.Added => SnapshotSemanticChangeKind.Added,
+                    SnapshotAssetChangeKind.Removed => SnapshotSemanticChangeKind.Removed,
+                    _ => SnapshotSemanticChangeKind.Unchanged
+                };
+
             return new AssetPairSemanticDiff
             {
                 BaselineRelativePath = SanitizeReportLabel(baselineRelativePath),
@@ -3146,6 +3166,7 @@ namespace AssetStudio.Analysis
                 TypeName = AssetItem.GetCachedTypeString(target.type),
                 Name = string.IsNullOrEmpty(name) ? $"{target.type} ({target.m_PathID})" : name,
                 SnapshotChangeKind = snapshotChangeKind,
+                SemanticChangeKind = semanticKind,
                 IsSemanticallyModified = semanticallyModified,
                 StructuralDiff = structural,
                 TextualDiff = textual,
@@ -3209,6 +3230,10 @@ namespace AssetStudio.Analysis
             var assetDiffs = new List<AssetPairSemanticDiff>();
             int semanticallyModified = 0;
             int repackagedIdentical = 0;
+            int relocated = 0;
+            int repacked = 0;
+            int compressionOnly = 0;
+            int metadataOnly = 0;
             int unchanged = 0;
 
             var modifiedByFiles = new List<SnapshotAssetDiffEntry>();
@@ -3219,7 +3244,63 @@ namespace AssetStudio.Analysis
                 {
                     case SnapshotAssetChangeKind.Repackaged:
                         repackagedIdentical++;
-                        assetDiffs.Add(CreateUnmodifiedPairSummary(entry, "Repackaged with identical content hash (no semantic modification)."));
+                        string repackSummary;
+                        switch (entry.SemanticChangeKind)
+                        {
+                            case SnapshotSemanticChangeKind.CompressionOnly:
+                                compressionOnly++;
+                                repackSummary = string.IsNullOrWhiteSpace(entry.Reason)
+                                    ? "Compression changed only (no semantic modification)."
+                                    : $"{entry.Reason} (no semantic modification).";
+                                break;
+                            case SnapshotSemanticChangeKind.Relocated:
+                                relocated++;
+                                repackSummary = string.IsNullOrWhiteSpace(entry.Reason)
+                                    ? "Relocated across repacked container (no semantic modification)."
+                                    : $"{entry.Reason} (no semantic modification).";
+                                break;
+                            case SnapshotSemanticChangeKind.MetadataOnly:
+                                metadataOnly++;
+                                repackSummary = string.IsNullOrWhiteSpace(entry.Reason)
+                                    ? "Metadata changed only (no semantic modification)."
+                                    : $"{entry.Reason} (no semantic modification).";
+                                break;
+                            default:
+                                repacked++;
+                                repackSummary = "Repackaged with identical content hash (no semantic modification).";
+                                break;
+                        }
+                        assetDiffs.Add(CreateUnmodifiedPairSummary(entry, repackSummary));
+                        break;
+
+                    case SnapshotAssetChangeKind.Relocated:
+                        repackagedIdentical++;
+                        relocated++;
+                        assetDiffs.Add(CreateUnmodifiedPairSummary(
+                            entry,
+                            string.IsNullOrWhiteSpace(entry.Reason)
+                                ? "Relocated with identical payload (no semantic modification)."
+                                : $"{entry.Reason} (no semantic modification)."));
+                        break;
+
+                    case SnapshotAssetChangeKind.CompressionOnly:
+                        repackagedIdentical++;
+                        compressionOnly++;
+                        assetDiffs.Add(CreateUnmodifiedPairSummary(
+                            entry,
+                            string.IsNullOrWhiteSpace(entry.Reason)
+                                ? "Compression changed only (no semantic modification)."
+                                : $"{entry.Reason} (no semantic modification)."));
+                        break;
+
+                    case SnapshotAssetChangeKind.MetadataOnly:
+                        repackagedIdentical++;
+                        metadataOnly++;
+                        assetDiffs.Add(CreateUnmodifiedPairSummary(
+                            entry,
+                            string.IsNullOrWhiteSpace(entry.Reason)
+                                ? "Metadata changed only (no semantic modification)."
+                                : $"{entry.Reason} (no semantic modification)."));
                         break;
 
                     case SnapshotAssetChangeKind.UnchangedContentVerified:
@@ -3352,6 +3433,10 @@ namespace AssetStudio.Analysis
                 AssetDiffs = assetDiffs,
                 SemanticallyModifiedCount = semanticallyModified,
                 RepackagedIdenticalCount = repackagedIdentical,
+                RelocatedCount = relocated,
+                RepackedCount = repacked,
+                CompressionOnlyCount = compressionOnly,
+                MetadataOnlyCount = metadataOnly,
                 UnchangedCount = unchanged,
                 AddedCount = comparison.AddedCount,
                 RemovedCount = comparison.RemovedCount
@@ -3456,6 +3541,7 @@ namespace AssetStudio.Analysis
                 TypeName = AssetItem.GetCachedTypeString(eff.Type),
                 Name = string.IsNullOrWhiteSpace(eff.Name) ? $"{eff.Type} ({eff.PathId})" : eff.Name,
                 SnapshotChangeKind = entry.ChangeKind,
+                SemanticChangeKind = entry.SemanticChangeKind,
                 IsSemanticallyModified = false,
                 Summary = summary
             };
@@ -3475,6 +3561,9 @@ namespace AssetStudio.Analysis
                 TypeName = AssetItem.GetCachedTypeString(eff.Type),
                 Name = string.IsNullOrWhiteSpace(eff.Name) ? $"{eff.Type} ({eff.PathId})" : eff.Name,
                 SnapshotChangeKind = entry.ChangeKind,
+                SemanticChangeKind = entry.SemanticChangeKind == SnapshotSemanticChangeKind.Unchanged
+                    ? SnapshotSemanticChangeKind.Modified
+                    : entry.SemanticChangeKind,
                 IsSemanticallyModified = true,
                 Summary = entry.Reason
             };
@@ -3501,7 +3590,7 @@ namespace AssetStudio.Analysis
         {
             ArgumentNullException.ThrowIfNull(report);
             var sb = new StringBuilder(2048);
-            sb.AppendLine("Category,ChangeKind,SemanticallyModified,Type,Name,BaselineFile,TargetFile,BaselinePathID,TargetPathID,Detail");
+            sb.AppendLine("Category,ChangeKind,SemanticallyModified,Type,Name,BaselineFile,TargetFile,BaselinePathID,TargetPathID,Detail,SemanticChangeKind");
 
             for (int i = 0; i < report.AssetDiffs.Count; i++)
             {
@@ -3517,7 +3606,8 @@ namespace AssetStudio.Analysis
                     a.TargetRelativePath,
                     a.BaselinePathId.ToString(CultureInfo.InvariantCulture),
                     a.TargetPathId.ToString(CultureInfo.InvariantCulture),
-                    a.Summary);
+                    a.Summary,
+                    a.SemanticChangeKind.ToString());
             }
 
             if (report.ReferenceGraphDiff != null)
@@ -3536,7 +3626,8 @@ namespace AssetStudio.Analysis
                         d.TargetTargetKey ?? string.Empty,
                         string.Empty,
                         string.Empty,
-                        d.Detail);
+                        d.Detail,
+                        d.ChangeKind.ToString());
                 }
             }
 
@@ -3566,6 +3657,10 @@ namespace AssetStudio.Analysis
             sb.AppendLine("| --- | ---: |");
             sb.AppendLine($"| Semantically Modified | {report.SemanticallyModifiedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
             sb.AppendLine($"| Repackaged / Identical Content | {report.RepackagedIdenticalCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            sb.AppendLine($"| Relocated | {report.RelocatedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            sb.AppendLine($"| Repacked | {report.RepackedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            sb.AppendLine($"| Compression Only | {report.CompressionOnlyCount.ToString("N0", CultureInfo.InvariantCulture)} |");
+            sb.AppendLine($"| Metadata Only | {report.MetadataOnlyCount.ToString("N0", CultureInfo.InvariantCulture)} |");
             sb.AppendLine($"| Unchanged | {report.UnchangedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
             sb.AppendLine($"| Added | {report.AddedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
             sb.AppendLine($"| Removed | {report.RemovedCount.ToString("N0", CultureInfo.InvariantCulture)} |");
@@ -3588,13 +3683,13 @@ namespace AssetStudio.Analysis
                 sb.AppendLine();
                 sb.AppendLine("## Asset Semantic Deltas");
                 sb.AppendLine();
-                sb.AppendLine("| Change | Semantic | Type | Name | Target File | PathID | Summary |");
-                sb.AppendLine("| --- | --- | --- | --- | --- | ---: | --- |");
+                sb.AppendLine("| Change | Classification | Semantic | Type | Name | Target File | PathID | Summary |");
+                sb.AppendLine("| --- | --- | --- | --- | --- | --- | ---: | --- |");
                 for (int i = 0; i < report.AssetDiffs.Count; i++)
                 {
                     var a = report.AssetDiffs[i];
                     sb.AppendLine(
-                        $"| {a.SnapshotChangeKind} | {(a.IsSemanticallyModified ? "Modified" : "Identical")} | {EscapeMd(a.TypeName)} | {EscapeMd(a.Name)} | {EscapeMd(a.TargetRelativePath)} | {a.TargetPathId.ToString(CultureInfo.InvariantCulture)} | {EscapeMd(a.Summary)} |");
+                        $"| {a.SnapshotChangeKind} | {a.SemanticChangeKind} | {(a.IsSemanticallyModified ? "Modified" : "Identical")} | {EscapeMd(a.TypeName)} | {EscapeMd(a.Name)} | {EscapeMd(a.TargetRelativePath)} | {a.TargetPathId.ToString(CultureInfo.InvariantCulture)} | {EscapeMd(a.Summary)} |");
                 }
             }
 

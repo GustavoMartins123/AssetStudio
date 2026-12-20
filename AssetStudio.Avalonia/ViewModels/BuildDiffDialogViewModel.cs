@@ -34,9 +34,14 @@ namespace AssetStudio.Avalonia.ViewModels
             "Added",
             "Removed",
             "Modified",
+            "Relocated",
+            "Repacked",
+            "CompressionOnly",
+            "MetadataOnly",
             "Moved",
             "Renamed",
-            "Repackaged"
+            "Repackaged",
+            "Unchanged"
         };
 
         private static readonly string[] ViewModeChoices =
@@ -66,6 +71,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _isRunning;
         private string _statusText = "Select the baseline and target builds or snapshots.";
         private string _summaryBadgeText = "No diff run yet";
+        private string _semanticBreakdownText = string.Empty;
         private string _diagnosticBannerText = string.Empty;
         private SnapshotBuildComparisonReport? _currentReport;
         private BuildDiffResultRow? _selectedResult;
@@ -112,6 +118,15 @@ namespace AssetStudio.Avalonia.ViewModels
         public SnapshotBuildComparisonReport? CurrentReport => _currentReport;
 
         public bool HasReport => _currentReport != null;
+
+        public bool HasSemanticBreakdown => _currentReport != null;
+
+        public int ModifiedCount => _currentReport?.ModifiedCount ?? 0;
+        public int RelocatedCount => _currentReport?.RelocatedCount ?? 0;
+        public int RepackedCount => _currentReport?.RepackedCount ?? 0;
+        public int CompressionOnlyCount => _currentReport?.CompressionOnlyCount ?? 0;
+        public int MetadataOnlyCount => _currentReport?.MetadataOnlyCount ?? 0;
+        public int UnchangedCount => _currentReport?.UnchangedCount ?? 0;
 
         public bool HasDiagnosticBanner => !string.IsNullOrWhiteSpace(_diagnosticBannerText);
 
@@ -175,7 +190,17 @@ namespace AssetStudio.Avalonia.ViewModels
             get => ChangeFilterChoices[_selectedChangeFilterIndex];
             set
             {
-                var idx = Array.FindIndex(ChangeFilterChoices, c => string.Equals(c, value, StringComparison.OrdinalIgnoreCase));
+                var normalized = (value ?? string.Empty).Trim();
+                if (string.Equals(normalized, "compression-only", StringComparison.OrdinalIgnoreCase))
+                {
+                    normalized = "CompressionOnly";
+                }
+                else if (string.Equals(normalized, "metadata-only", StringComparison.OrdinalIgnoreCase))
+                {
+                    normalized = "MetadataOnly";
+                }
+
+                var idx = Array.FindIndex(ChangeFilterChoices, c => string.Equals(c, normalized, StringComparison.OrdinalIgnoreCase));
                 if (idx >= 0)
                 {
                     SelectedChangeFilterIndex = idx;
@@ -247,6 +272,12 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             get => _summaryBadgeText;
             private set => SetProperty(ref _summaryBadgeText, value);
+        }
+
+        public string SemanticBreakdownText
+        {
+            get => _semanticBreakdownText;
+            private set => SetProperty(ref _semanticBreakdownText, value);
         }
 
         public string DiagnosticBannerText
@@ -468,16 +499,30 @@ namespace AssetStudio.Avalonia.ViewModels
             _currentReport = report;
             OnPropertyChanged(nameof(CurrentReport));
             OnPropertyChanged(nameof(HasReport));
+            OnPropertyChanged(nameof(HasSemanticBreakdown));
+            OnPropertyChanged(nameof(ModifiedCount));
+            OnPropertyChanged(nameof(RelocatedCount));
+            OnPropertyChanged(nameof(RepackedCount));
+            OnPropertyChanged(nameof(CompressionOnlyCount));
+            OnPropertyChanged(nameof(MetadataOnlyCount));
+            OnPropertyChanged(nameof(UnchangedCount));
             if (report == null)
             {
                 DiagnosticBannerText = string.Empty;
+                SemanticBreakdownText = string.Empty;
                 SummaryBadgeText = "No diff run yet";
             }
             else
             {
                 DiagnosticBannerText = $"Unchanged assets: {report.UnchangedContentVerifiedCount:N0} verified by hash, "
                     + $"{report.UnchangedMetadataOnlyCount:N0} matched by metadata. File comparisons use SHA-256 where available.";
-                var fileSummary = $"Files: +{report.AddedFilesCount:N0} / -{report.RemovedFilesCount:N0} / ~{report.ModifiedFilesCount:N0} / ={report.UnchangedFilesCount:N0}";
+                SemanticBreakdownText = $"Semantic: {report.ModifiedCount:N0} Modified  |  {report.RelocatedCount:N0} Relocated  |  "
+                    + $"{report.RepackedCount:N0} Repacked  |  {report.CompressionOnlyCount:N0} CompressionOnly  |  "
+                    + $"{report.MetadataOnlyCount:N0} MetadataOnly  |  {report.UnchangedCount:N0} Unchanged";
+                var extraFiles = report.RepackedFilesCount + report.CompressionOnlyFilesCount + report.MetadataOnlyFilesCount > 0
+                    ? $" (Repacked {report.RepackedFilesCount:N0}, CompOnly {report.CompressionOnlyFilesCount:N0}, MetaOnly {report.MetadataOnlyFilesCount:N0})"
+                    : string.Empty;
+                var fileSummary = $"Files: +{report.AddedFilesCount:N0} / -{report.RemovedFilesCount:N0} / ~{report.ModifiedFilesCount:N0} / ={report.UnchangedFilesCount:N0}{extraFiles}";
                 SummaryBadgeText = report.AssetDiffs.Count == 0
                     ? fileSummary
                     : $"Assets: +{report.AddedCount:N0} Added  -{report.RemovedCount:N0} Removed  ~{report.ModifiedCount:N0} Modified  "
@@ -508,10 +553,9 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 foreach (var diff in _currentReport.AssetDiffs)
                 {
-                    var kind = diff.ChangeKind.ToString();
                     var unchanged = diff.ChangeKind is SnapshotAssetChangeKind.UnchangedContentVerified
                         or SnapshotAssetChangeKind.UnchangedMetadataOnly;
-                    if (!MatchesChangeFilter(kind, unchanged))
+                    if (!MatchesAssetChangeFilter(diff, unchanged))
                     {
                         continue;
                     }
@@ -524,6 +568,8 @@ namespace AssetStudio.Avalonia.ViewModels
                     };
                     var detail = $"{confidence}. {diff.Reason}";
                     if (needle.Length > 0 && !Contains(detail, needle)
+                        && !Contains(diff.ChangeKind.ToString(), needle)
+                        && !Contains(diff.SemanticChangeKind.ToString(), needle)
                         && !MatchesAssetSearch(diff.BaselineAsset, needle)
                         && !MatchesAssetSearch(diff.TargetAsset, needle))
                     {
@@ -533,7 +579,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     var asset = (diff.TargetAsset ?? diff.BaselineAsset)!;
                     FilteredResults.Add(new BuildDiffResultRow
                     {
-                        ChangeBadge = FormatChangeBadge(kind),
+                        ChangeBadge = FormatAssetChangeBadge(diff),
                         TypeName = asset.Type.ToString(),
                         NameOrPath = asset.Name,
                         SourceFile = string.Equals(asset.RelativeFilePath, asset.SerializedFileName, StringComparison.Ordinal)
@@ -549,8 +595,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 foreach (var diff in _currentReport.FileDiffs)
                 {
-                    var kind = diff.ChangeKind.ToString();
-                    if (!MatchesChangeFilter(kind, diff.ChangeKind == SnapshotFileChangeKind.Unchanged))
+                    if (!MatchesFileChangeFilter(diff))
                     {
                         continue;
                     }
@@ -564,14 +609,16 @@ namespace AssetStudio.Avalonia.ViewModels
                     var detail = $"{confidence}. {diff.Reason}";
                     var fileKind = (diff.TargetFile ?? diff.BaselineFile)!.ContainerKind;
                     if (needle.Length > 0 && !Contains(diff.RelativePath, needle)
-                        && !Contains(fileKind, needle) && !Contains(detail, needle))
+                        && !Contains(fileKind, needle)
+                        && !Contains(diff.ChangeKind.ToString(), needle)
+                        && !Contains(detail, needle))
                     {
                         continue;
                     }
 
                     FilteredResults.Add(new BuildDiffResultRow
                     {
-                        ChangeBadge = FormatChangeBadge(kind),
+                        ChangeBadge = FormatChangeBadge(diff.ChangeKind.ToString()),
                         TypeName = fileKind,
                         NameOrPath = diff.RelativePath,
                         SourceFile = Path.GetFileName(diff.RelativePath),
@@ -584,9 +631,53 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(HasNoResults));
         }
 
-        private bool MatchesChangeFilter(string changeKind, bool unchanged) => _selectedChangeFilterIndex == 0
-            ? !_hideUnchanged || !unchanged
-            : string.Equals(changeKind, SelectedChangeFilter, StringComparison.Ordinal);
+        private bool MatchesAssetChangeFilter(SnapshotAssetDiffEntry diff, bool unchanged)
+        {
+            if (_selectedChangeFilterIndex == 0)
+            {
+                return !_hideUnchanged || !unchanged;
+            }
+
+            return SelectedChangeFilter switch
+            {
+                "Unchanged" => unchanged,
+                "Relocated" => diff.ChangeKind == SnapshotAssetChangeKind.Relocated
+                    || diff.SemanticChangeKind == SnapshotSemanticChangeKind.Relocated,
+                "Repacked" => diff.SemanticChangeKind == SnapshotSemanticChangeKind.Repacked,
+                "CompressionOnly" => diff.ChangeKind == SnapshotAssetChangeKind.CompressionOnly
+                    || diff.SemanticChangeKind == SnapshotSemanticChangeKind.CompressionOnly,
+                "MetadataOnly" => diff.ChangeKind == SnapshotAssetChangeKind.MetadataOnly
+                    || diff.SemanticChangeKind == SnapshotSemanticChangeKind.MetadataOnly,
+                "Repackaged" => diff.ChangeKind == SnapshotAssetChangeKind.Repackaged,
+                _ => string.Equals(diff.ChangeKind.ToString(), SelectedChangeFilter, StringComparison.Ordinal)
+            };
+        }
+
+        private bool MatchesFileChangeFilter(SnapshotFileDiffEntry diff)
+        {
+            if (_selectedChangeFilterIndex == 0)
+            {
+                return !_hideUnchanged || diff.ChangeKind != SnapshotFileChangeKind.Unchanged;
+            }
+
+            return SelectedChangeFilter switch
+            {
+                "Unchanged" => diff.ChangeKind == SnapshotFileChangeKind.Unchanged,
+                "Repacked" or "Repackaged" => diff.ChangeKind == SnapshotFileChangeKind.Repacked,
+                "CompressionOnly" => diff.ChangeKind == SnapshotFileChangeKind.CompressionOnly,
+                "MetadataOnly" => diff.ChangeKind == SnapshotFileChangeKind.MetadataOnly,
+                _ => string.Equals(diff.ChangeKind.ToString(), SelectedChangeFilter, StringComparison.Ordinal)
+            };
+        }
+
+        private static string FormatAssetChangeBadge(SnapshotAssetDiffEntry diff) => diff.SemanticChangeKind switch
+        {
+            SnapshotSemanticChangeKind.Relocated => "⇄ Relocated",
+            SnapshotSemanticChangeKind.CompressionOnly => "CompressionOnly",
+            SnapshotSemanticChangeKind.MetadataOnly => "MetadataOnly",
+            SnapshotSemanticChangeKind.Repacked => "Repacked",
+            _ => FormatChangeBadge(diff.ChangeKind.ToString())
+        };
 
         private static bool MatchesAssetSearch(PortableSnapshotAssetEntry? asset, string needle) =>
             asset != null
@@ -607,7 +698,11 @@ namespace AssetStudio.Avalonia.ViewModels
             "Modified" => "~ Modified",
             "Moved" => "→ Moved",
             "Renamed" => "Renamed",
+            "Relocated" => "⇄ Relocated",
+            "Repacked" => "Repacked",
             "Repackaged" => "Repackaged",
+            "CompressionOnly" => "CompressionOnly",
+            "MetadataOnly" => "MetadataOnly",
             "UnchangedContentVerified" => "= Verified",
             "UnchangedMetadataOnly" => "= Metadata",
             _ => "= Unchanged"

@@ -20,7 +20,10 @@ namespace AssetStudio.Analysis
         Removed = 4,
         Renamed = 5,
         Moved = 6,
-        Repackaged = 7
+        Repackaged = 7,
+        Relocated = 8,
+        CompressionOnly = 9,
+        MetadataOnly = 10
     }
 
     public enum SnapshotFileChangeKind
@@ -28,7 +31,24 @@ namespace AssetStudio.Analysis
         Unchanged = 0,
         Added = 1,
         Removed = 2,
-        Modified = 3
+        Modified = 3,
+        Repacked = 4,
+        CompressionOnly = 5,
+        MetadataOnly = 6
+    }
+
+    public enum SnapshotSemanticChangeKind
+    {
+        Unchanged = 0,
+        Modified = 1,
+        Added = 2,
+        Removed = 3,
+        Renamed = 4,
+        Moved = 5,
+        Relocated = 6,
+        Repacked = 7,
+        CompressionOnly = 8,
+        MetadataOnly = 9
     }
 
     public enum SnapshotMatchConfidence
@@ -49,6 +69,7 @@ namespace AssetStudio.Analysis
     {
         public string RelativePath { get; init; } = string.Empty;
         public SnapshotFileChangeKind ChangeKind { get; init; }
+        public SnapshotSemanticChangeKind SemanticChangeKind { get; init; }
         public SnapshotFileComparisonConfidence Confidence { get; init; }
         public bool ContentVerified { get; init; }
         public PortableSnapshotFileEntry? BaselineFile { get; init; }
@@ -61,6 +82,7 @@ namespace AssetStudio.Analysis
     public sealed class SnapshotAssetDiffEntry
     {
         public SnapshotAssetChangeKind ChangeKind { get; init; }
+        public SnapshotSemanticChangeKind SemanticChangeKind { get; init; }
         public SnapshotMatchConfidence Confidence { get; init; }
         public bool ContentVerified { get; init; }
         public PortableSnapshotAssetEntry? BaselineAsset { get; init; }
@@ -96,22 +118,38 @@ namespace AssetStudio.Analysis
         public int RemovedFilesCount { get; init; }
         public int ModifiedFilesCount { get; init; }
         public int UnchangedFilesCount { get; init; }
+        public int RepackedFilesCount { get; init; }
+        public int CompressionOnlyFilesCount { get; init; }
+        public int MetadataOnlyFilesCount { get; init; }
 
         public int UnchangedContentVerifiedCount { get; init; }
         public int UnchangedMetadataOnlyCount { get; init; }
+        public int UnchangedCount => UnchangedContentVerifiedCount + UnchangedMetadataOnlyCount;
         public int ModifiedCount { get; init; }
         public int AddedCount { get; init; }
         public int RemovedCount { get; init; }
         public int RenamedCount { get; init; }
         public int MovedCount { get; init; }
         public int RepackagedCount { get; init; }
+        public int RelocatedCount { get; init; }
+        public int RepackedCount { get; init; }
+        public int CompressionOnlyCount { get; init; }
+        public int MetadataOnlyCount { get; init; }
 
         public IReadOnlyDictionary<SnapshotAssetChangeKind, int> CountsByChangeKind { get; init; }
             = new Dictionary<SnapshotAssetChangeKind, int>();
 
+        public IReadOnlyDictionary<SnapshotSemanticChangeKind, int> CountsBySemanticChangeKind { get; init; }
+            = new Dictionary<SnapshotSemanticChangeKind, int>();
+
         public int GetCount(SnapshotAssetChangeKind kind)
         {
             return CountsByChangeKind.TryGetValue(kind, out var count) ? count : 0;
+        }
+
+        public int GetSemanticCount(SnapshotSemanticChangeKind kind)
+        {
+            return CountsBySemanticChangeKind.TryGetValue(kind, out var count) ? count : 0;
         }
 
         public string ToSummaryString()
@@ -124,7 +162,7 @@ namespace AssetStudio.Analysis
             {
                 sb.AppendLine($"Content scope: {ContentScopeNote}");
             }
-            sb.AppendLine($"Files: +{AddedFilesCount} added, -{RemovedFilesCount} removed, ~{ModifiedFilesCount} modified, ={UnchangedFilesCount} unchanged");
+            sb.AppendLine($"Files: +{AddedFilesCount} added, -{RemovedFilesCount} removed, ~{ModifiedFilesCount} modified, ={UnchangedFilesCount} unchanged (repacked={RepackedFilesCount}, compressionOnly={CompressionOnlyFilesCount}, metadataOnly={MetadataOnlyFilesCount})");
             sb.AppendLine("Assets:");
             sb.AppendLine($"  UnchangedContentVerified: {UnchangedContentVerifiedCount}");
             sb.AppendLine($"  UnchangedMetadataOnly: {UnchangedMetadataOnlyCount}");
@@ -134,6 +172,10 @@ namespace AssetStudio.Analysis
             sb.AppendLine($"  Renamed: {RenamedCount}");
             sb.AppendLine($"  Moved: {MovedCount}");
             sb.AppendLine($"  Repackaged: {RepackagedCount}");
+            sb.AppendLine($"  Relocated: {RelocatedCount}");
+            sb.AppendLine($"  Repacked: {RepackedCount}");
+            sb.AppendLine($"  CompressionOnly: {CompressionOnlyCount}");
+            sb.AppendLine($"  MetadataOnly: {MetadataOnlyCount}");
             return sb.ToString();
         }
 
@@ -223,8 +265,20 @@ namespace AssetStudio.Analysis
             var baselineFilesByPath = baseline.Files.ToDictionary(static f => f.RelativePath, StringComparer.Ordinal);
             var targetFilesByPath = target.Files.ToDictionary(static f => f.RelativePath, StringComparer.Ordinal);
 
-            var fileDiffs = CompareFiles(baselineFilesByPath, targetFilesByPath, cancellationToken, out var fileCounts);
             var assetDiffs = CompareAssets(baseline, target, baselineFilesByPath, targetFilesByPath, cancellationToken);
+            var fileDiffs = CompareFiles(
+                baselineFilesByPath,
+                targetFilesByPath,
+                assetDiffs,
+                cancellationToken,
+                out var fileCounts,
+                out var filesWithContentOrMembershipChanges);
+            RefineAssetDiffsWithFileContext(
+                assetDiffs,
+                baselineFilesByPath,
+                targetFilesByPath,
+                filesWithContentOrMembershipChanges,
+                cancellationToken);
 
             var countsByKind = new Dictionary<SnapshotAssetChangeKind, int>
             {
@@ -235,7 +289,24 @@ namespace AssetStudio.Analysis
                 [SnapshotAssetChangeKind.Removed] = 0,
                 [SnapshotAssetChangeKind.Renamed] = 0,
                 [SnapshotAssetChangeKind.Moved] = 0,
-                [SnapshotAssetChangeKind.Repackaged] = 0
+                [SnapshotAssetChangeKind.Repackaged] = 0,
+                [SnapshotAssetChangeKind.Relocated] = 0,
+                [SnapshotAssetChangeKind.CompressionOnly] = 0,
+                [SnapshotAssetChangeKind.MetadataOnly] = 0
+            };
+
+            var countsBySemantic = new Dictionary<SnapshotSemanticChangeKind, int>
+            {
+                [SnapshotSemanticChangeKind.Unchanged] = 0,
+                [SnapshotSemanticChangeKind.Modified] = 0,
+                [SnapshotSemanticChangeKind.Added] = 0,
+                [SnapshotSemanticChangeKind.Removed] = 0,
+                [SnapshotSemanticChangeKind.Renamed] = 0,
+                [SnapshotSemanticChangeKind.Moved] = 0,
+                [SnapshotSemanticChangeKind.Relocated] = 0,
+                [SnapshotSemanticChangeKind.Repacked] = 0,
+                [SnapshotSemanticChangeKind.CompressionOnly] = 0,
+                [SnapshotSemanticChangeKind.MetadataOnly] = 0
             };
 
             int verifiedAssetsCount = 0;
@@ -245,6 +316,7 @@ namespace AssetStudio.Analysis
                 cancellationToken.ThrowIfCancellationRequested();
                 var entry = assetDiffs[i];
                 countsByKind[entry.ChangeKind]++;
+                countsBySemantic[entry.SemanticChangeKind]++;
                 if (entry.BaselineAsset != null && entry.TargetAsset != null)
                 {
                     if (entry.ContentVerified)
@@ -304,6 +376,9 @@ namespace AssetStudio.Analysis
                 RemovedFilesCount = fileCounts.Removed,
                 ModifiedFilesCount = fileCounts.Modified,
                 UnchangedFilesCount = fileCounts.Unchanged,
+                RepackedFilesCount = fileCounts.Repacked,
+                CompressionOnlyFilesCount = fileCounts.CompressionOnly,
+                MetadataOnlyFilesCount = fileCounts.MetadataOnly,
                 UnchangedContentVerifiedCount = countsByKind[SnapshotAssetChangeKind.UnchangedContentVerified],
                 UnchangedMetadataOnlyCount = countsByKind[SnapshotAssetChangeKind.UnchangedMetadataOnly],
                 ModifiedCount = countsByKind[SnapshotAssetChangeKind.Modified],
@@ -312,7 +387,12 @@ namespace AssetStudio.Analysis
                 RenamedCount = countsByKind[SnapshotAssetChangeKind.Renamed],
                 MovedCount = countsByKind[SnapshotAssetChangeKind.Moved],
                 RepackagedCount = countsByKind[SnapshotAssetChangeKind.Repackaged],
-                CountsByChangeKind = countsByKind
+                RelocatedCount = countsBySemantic[SnapshotSemanticChangeKind.Relocated],
+                RepackedCount = countsBySemantic[SnapshotSemanticChangeKind.Repacked],
+                CompressionOnlyCount = countsBySemantic[SnapshotSemanticChangeKind.CompressionOnly],
+                MetadataOnlyCount = countsBySemantic[SnapshotSemanticChangeKind.MetadataOnly],
+                CountsByChangeKind = countsByKind,
+                CountsBySemanticChangeKind = countsBySemantic
             };
         }
 
@@ -353,11 +433,65 @@ namespace AssetStudio.Analysis
         private static List<SnapshotFileDiffEntry> CompareFiles(
             Dictionary<string, PortableSnapshotFileEntry> baselineFiles,
             Dictionary<string, PortableSnapshotFileEntry> targetFiles,
+            IReadOnlyList<SnapshotAssetDiffEntry> assetDiffs,
             CancellationToken cancellationToken,
-            out FileCounts counts)
+            out FileCounts counts,
+            out HashSet<string> filesWithContentOrMembershipChanges)
         {
             counts = default;
+            filesWithContentOrMembershipChanges = new HashSet<string>(StringComparer.Ordinal);
             var diffs = new List<SnapshotFileDiffEntry>(baselineFiles.Count + targetFiles.Count);
+
+            var fileAssetStats = new Dictionary<string, FileAssetDiffSummary>(StringComparer.Ordinal);
+            for (int i = 0; i < assetDiffs.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var d = assetDiffs[i];
+                string? bPath = d.BaselineAsset?.RelativeFilePath;
+                string? tPath = d.TargetAsset?.RelativeFilePath;
+
+                bool isContentOrMembershipChange = d.ChangeKind is SnapshotAssetChangeKind.Added
+                    or SnapshotAssetChangeKind.Removed
+                    or SnapshotAssetChangeKind.Modified
+                    or SnapshotAssetChangeKind.Renamed
+                    or SnapshotAssetChangeKind.Moved;
+                bool isRelocated = d.BaselineAsset != null && d.TargetAsset != null
+                    && IsRelocatedPair(d.BaselineAsset, d.TargetAsset);
+
+                if (!string.IsNullOrEmpty(bPath) && string.Equals(bPath, tPath, StringComparison.Ordinal))
+                {
+                    fileAssetStats.TryGetValue(bPath, out var summary);
+                    summary.MatchedCount++;
+                    if (isContentOrMembershipChange)
+                    {
+                        summary.HasContentOrMembershipChanges = true;
+                    }
+                    if (!d.ContentVerified)
+                    {
+                        summary.HasUnverifiedAssets = true;
+                    }
+                    if (isRelocated)
+                    {
+                        summary.HasRelocatedAssets = true;
+                    }
+                    fileAssetStats[bPath] = summary;
+                }
+                else
+                {
+                    if (!string.IsNullOrEmpty(bPath))
+                    {
+                        fileAssetStats.TryGetValue(bPath, out var bSummary);
+                        bSummary.HasContentOrMembershipChanges = true;
+                        fileAssetStats[bPath] = bSummary;
+                    }
+                    if (!string.IsNullOrEmpty(tPath))
+                    {
+                        fileAssetStats.TryGetValue(tPath, out var tSummary);
+                        tSummary.HasContentOrMembershipChanges = true;
+                        fileAssetStats[tPath] = tSummary;
+                    }
+                }
+            }
 
             foreach (var (path, bFile) in baselineFiles)
             {
@@ -369,6 +503,7 @@ namespace AssetStudio.Analysis
                     {
                         RelativePath = path,
                         ChangeKind = SnapshotFileChangeKind.Removed,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Removed,
                         Confidence = SnapshotFileComparisonConfidence.FilePresence,
                         BaselineFile = bFile,
                         TargetFile = null,
@@ -382,34 +517,109 @@ namespace AssetStudio.Analysis
                 var confidence = hasBothHashes
                     ? SnapshotFileComparisonConfidence.Sha256
                     : SnapshotFileComparisonConfidence.MetadataOnly;
-                var changed = new List<string>(8);
+                var changed = new List<string>(9);
                 if (bFile.FileSize != tFile.FileSize) changed.Add("FileSize");
                 if (hasBothHashes && !string.Equals(bFile.FileSha256, tFile.FileSha256, StringComparison.Ordinal)) changed.Add("FileSha256");
                 if (!string.Equals(bFile.UnityVersion, tFile.UnityVersion, StringComparison.Ordinal)) changed.Add("UnityVersion");
                 if (bFile.FormatVersion != tFile.FormatVersion) changed.Add("FormatVersion");
+                if (bFile.BundleFormatVersion.HasValue && tFile.BundleFormatVersion.HasValue
+                    && bFile.BundleFormatVersion.Value != tFile.BundleFormatVersion.Value)
+                {
+                    changed.Add("BundleFormatVersion");
+                }
                 if (!string.Equals(bFile.ContainerKind, tFile.ContainerKind, StringComparison.Ordinal)) changed.Add("ContainerKind");
                 if (bFile.ObjectCount != tFile.ObjectCount) changed.Add("ObjectCount");
                 if (bFile.HasTypeTrees.HasValue && tFile.HasTypeTrees.HasValue && bFile.HasTypeTrees != tFile.HasTypeTrees) changed.Add("HasTypeTrees");
                 if (!string.IsNullOrEmpty(bFile.CompressionKind) && !string.IsNullOrEmpty(tFile.CompressionKind)
-                    && !string.Equals(bFile.CompressionKind, tFile.CompressionKind, StringComparison.Ordinal))
+                    && !string.Equals(bFile.CompressionKind, tFile.CompressionKind, StringComparison.OrdinalIgnoreCase))
                 {
                     changed.Add("CompressionKind");
                 }
 
+                fileAssetStats.TryGetValue(path, out var stats);
+                bool hasAssetContentChanges = stats.HasContentOrMembershipChanges
+                    || stats.HasUnverifiedAssets
+                    || stats.MatchedCount == 0
+                    || bFile.ObjectCount != tFile.ObjectCount;
+                if (hasAssetContentChanges)
+                {
+                    filesWithContentOrMembershipChanges.Add(path);
+                }
+
                 if (changed.Count > 0)
                 {
-                    counts.Modified++;
-                    diffs.Add(new SnapshotFileDiffEntry
+                    if (hasAssetContentChanges)
                     {
-                        RelativePath = path,
-                        ChangeKind = SnapshotFileChangeKind.Modified,
-                        Confidence = confidence,
-                        ContentVerified = hasBothHashes,
-                        BaselineFile = bFile,
-                        TargetFile = tFile,
-                        ChangedFields = changed,
-                        Reason = "Modified fields: " + string.Join(", ", changed)
-                    });
+                        counts.Modified++;
+                        diffs.Add(new SnapshotFileDiffEntry
+                        {
+                            RelativePath = path,
+                            ChangeKind = SnapshotFileChangeKind.Modified,
+                            SemanticChangeKind = SnapshotSemanticChangeKind.Modified,
+                            Confidence = confidence,
+                            ContentVerified = hasBothHashes,
+                            BaselineFile = bFile,
+                            TargetFile = tFile,
+                            ChangedFields = changed,
+                            Reason = "Modified fields: " + string.Join(", ", changed)
+                        });
+                    }
+                    else
+                    {
+                        bool compressionChanged = changed.Contains("CompressionKind");
+                        bool containerChanged = changed.Contains("ContainerKind");
+                        var metaFields = changed.Where(IsFileMetadataField).ToList();
+                        bool metaChanged = metaFields.Count > 0;
+
+                        if (compressionChanged && !containerChanged && !metaChanged && !stats.HasRelocatedAssets)
+                        {
+                            counts.CompressionOnly++;
+                            diffs.Add(new SnapshotFileDiffEntry
+                            {
+                                RelativePath = path,
+                                ChangeKind = SnapshotFileChangeKind.CompressionOnly,
+                                SemanticChangeKind = SnapshotSemanticChangeKind.CompressionOnly,
+                                Confidence = confidence,
+                                ContentVerified = hasBothHashes,
+                                BaselineFile = bFile,
+                                TargetFile = tFile,
+                                ChangedFields = changed,
+                                Reason = $"Compression changed only ({bFile.CompressionKind} -> {tFile.CompressionKind}); uncompressed asset payloads identical"
+                            });
+                        }
+                        else if (metaChanged && !compressionChanged && !containerChanged)
+                        {
+                            counts.MetadataOnly++;
+                            diffs.Add(new SnapshotFileDiffEntry
+                            {
+                                RelativePath = path,
+                                ChangeKind = SnapshotFileChangeKind.MetadataOnly,
+                                SemanticChangeKind = SnapshotSemanticChangeKind.MetadataOnly,
+                                Confidence = confidence,
+                                ContentVerified = hasBothHashes,
+                                BaselineFile = bFile,
+                                TargetFile = tFile,
+                                ChangedFields = changed,
+                                Reason = "Metadata changed only (" + string.Join(", ", metaFields) + "); asset payloads and compression identical"
+                            });
+                        }
+                        else
+                        {
+                            counts.Repacked++;
+                            diffs.Add(new SnapshotFileDiffEntry
+                            {
+                                RelativePath = path,
+                                ChangeKind = SnapshotFileChangeKind.Repacked,
+                                SemanticChangeKind = SnapshotSemanticChangeKind.Repacked,
+                                Confidence = confidence,
+                                ContentVerified = hasBothHashes,
+                                BaselineFile = bFile,
+                                TargetFile = tFile,
+                                ChangedFields = changed,
+                                Reason = "Container repacked with identical asset payloads (" + string.Join(", ", changed) + ")"
+                            });
+                        }
+                    }
                 }
                 else
                 {
@@ -418,6 +628,7 @@ namespace AssetStudio.Analysis
                     {
                         RelativePath = path,
                         ChangeKind = SnapshotFileChangeKind.Unchanged,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Unchanged,
                         Confidence = confidence,
                         ContentVerified = hasBothHashes,
                         BaselineFile = bFile,
@@ -443,6 +654,7 @@ namespace AssetStudio.Analysis
                 {
                     RelativePath = path,
                     ChangeKind = SnapshotFileChangeKind.Added,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Added,
                     Confidence = SnapshotFileComparisonConfidence.FilePresence,
                     BaselineFile = null,
                     TargetFile = tFile,
@@ -459,6 +671,93 @@ namespace AssetStudio.Analysis
             });
 
             return diffs;
+        }
+
+        private static void RefineAssetDiffsWithFileContext(
+            List<SnapshotAssetDiffEntry> assetDiffs,
+            Dictionary<string, PortableSnapshotFileEntry> baselineFiles,
+            Dictionary<string, PortableSnapshotFileEntry> targetFiles,
+            HashSet<string> filesWithContentOrMembershipChanges,
+            CancellationToken cancellationToken)
+        {
+            bool anyChangeKindUpdated = false;
+            for (int i = 0; i < assetDiffs.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var entry = assetDiffs[i];
+                if (entry.BaselineAsset == null || entry.TargetAsset == null)
+                {
+                    continue;
+                }
+
+                var path = entry.TargetAsset.RelativeFilePath;
+                if (!string.Equals(entry.BaselineAsset.RelativeFilePath, path, StringComparison.Ordinal)
+                    || !filesWithContentOrMembershipChanges.Contains(path))
+                {
+                    continue;
+                }
+
+                if (entry.SemanticChangeKind == SnapshotSemanticChangeKind.CompressionOnly)
+                {
+                    assetDiffs[i] = new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = entry.ChangeKind,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Repacked,
+                        Confidence = entry.Confidence,
+                        ContentVerified = entry.ContentVerified,
+                        BaselineAsset = entry.BaselineAsset,
+                        TargetAsset = entry.TargetAsset,
+                        ChangedFields = entry.ChangedFields,
+                        Reason = $"Identical content hash across repacked container ({string.Join(", ", entry.ChangedFields)})"
+                    };
+                }
+                else if (entry.ChangeKind == SnapshotAssetChangeKind.MetadataOnly)
+                {
+                    bool isBundle = baselineFiles.TryGetValue(path, out var bFile)
+                        && targetFiles.TryGetValue(path, out var tFile)
+                        && IsBundleContainerKind(bFile.ContainerKind)
+                        && IsBundleContainerKind(tFile.ContainerKind);
+                    bool isRelocated = IsRelocatedPair(entry.BaselineAsset, entry.TargetAsset);
+
+                    if (isBundle)
+                    {
+                        anyChangeKindUpdated = true;
+                        assetDiffs[i] = new SnapshotAssetDiffEntry
+                        {
+                            ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                            SemanticChangeKind = isRelocated ? SnapshotSemanticChangeKind.Relocated : SnapshotSemanticChangeKind.Repacked,
+                            Confidence = entry.Confidence,
+                            ContentVerified = entry.ContentVerified,
+                            BaselineAsset = entry.BaselineAsset,
+                            TargetAsset = entry.TargetAsset,
+                            ChangedFields = entry.ChangedFields,
+                            Reason = isRelocated
+                                ? $"Relocated across repacked container ({string.Join(", ", entry.ChangedFields)})"
+                                : $"Identical content hash across repacked container ({string.Join(", ", entry.ChangedFields)})"
+                        };
+                    }
+                    else if (isRelocated)
+                    {
+                        anyChangeKindUpdated = true;
+                        assetDiffs[i] = new SnapshotAssetDiffEntry
+                        {
+                            ChangeKind = SnapshotAssetChangeKind.Relocated,
+                            SemanticChangeKind = SnapshotSemanticChangeKind.Relocated,
+                            Confidence = entry.Confidence,
+                            ContentVerified = entry.ContentVerified,
+                            BaselineAsset = entry.BaselineAsset,
+                            TargetAsset = entry.TargetAsset,
+                            ChangedFields = entry.ChangedFields,
+                            Reason = BuildRelocationReason(entry.BaselineAsset, entry.TargetAsset, viaExternalSemanticHash: false)
+                        };
+                    }
+                }
+            }
+
+            if (anyChangeKindUpdated)
+            {
+                assetDiffs.Sort(CompareAssetDiffEntries);
+            }
         }
 
         private static List<SnapshotAssetDiffEntry> CompareAssets(
@@ -681,6 +980,47 @@ namespace AssetStudio.Analysis
                 }
             }
 
+            // Step 2b: Match remaining unmatched streamed assets by exact SemanticPayloadHash
+            // so assets whose PathId and external stream offset both shifted are still recognized.
+            var unmatchedBaseBySemantic = new Dictionary<(ClassIDType Type, string SemanticPayloadHash), List<int>>();
+            var unmatchedTargetBySemantic = new Dictionary<(ClassIDType Type, string SemanticPayloadHash), List<int>>();
+
+            for (int bi = 0; bi < baselineAssets.Count; bi++)
+            {
+                if (baselineMatched[bi]) continue;
+                var b = baselineAssets[bi];
+                if (!string.IsNullOrEmpty(b.SemanticPayloadHash))
+                {
+                    AddToGroup(unmatchedBaseBySemantic, (b.Type, b.SemanticPayloadHash), bi);
+                }
+            }
+            for (int ti = 0; ti < targetAssets.Count; ti++)
+            {
+                if (targetMatched[ti]) continue;
+                var t = targetAssets[ti];
+                if (!string.IsNullOrEmpty(t.SemanticPayloadHash))
+                {
+                    AddToGroup(unmatchedTargetBySemantic, (t.Type, t.SemanticPayloadHash), ti);
+                }
+            }
+
+            foreach (var (key, baseIndices) in unmatchedBaseBySemantic)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!unmatchedTargetBySemantic.TryGetValue(key, out var targetIndices))
+                {
+                    continue;
+                }
+
+                var pairs = PairByBestAffinity(baselineAssets, targetAssets, baseIndices, targetIndices, cancellationToken);
+                foreach (var (bi, ti) in pairs)
+                {
+                    baselineMatched[bi] = true;
+                    targetMatched[ti] = true;
+                    results.Add(ClassifyContentHashMatch(baselineAssets[bi], targetAssets[ti], baselineFiles, targetFiles));
+                }
+            }
+
             // -----------------------------------------------------------------
             // Step 3: Match remaining unmatched assets of same Type by UNIQUE StructuralFingerprint
             //         (Confidence = StructuralFingerprintOnly) -> Renamed or Moved.
@@ -733,6 +1073,7 @@ namespace AssetStudio.Analysis
                 results.Add(new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Removed,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Removed,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
                     BaselineAsset = b,
                     TargetAsset = null,
@@ -749,6 +1090,7 @@ namespace AssetStudio.Analysis
                 results.Add(new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Added,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Added,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
                     BaselineAsset = null,
                     TargetAsset = t,
@@ -787,10 +1129,26 @@ namespace AssetStudio.Analysis
             bool matchedByContainer)
         {
             var changedFields = CollectAssetFieldChanges(baseline, target);
-            var packagingChanges = DetectPackagingChanges(baseline, target, baselineFiles, targetFiles);
+            var fileDiff = InspectFileLevelChanges(baseline, target, baselineFiles, targetFiles);
+            var packagingChanges = fileDiff.LegacyPackagingChanges;
+
             var bothHaveContentHash = !string.IsNullOrEmpty(baseline.ContentHash) && !string.IsNullOrEmpty(target.ContentHash);
             var contentEqual = bothHaveContentHash && string.Equals(baseline.ContentHash, target.ContentHash, StringComparison.Ordinal);
             var contentDifferent = bothHaveContentHash && !contentEqual;
+
+            var bothHaveSemanticHash = !string.IsNullOrEmpty(baseline.SemanticPayloadHash) && !string.IsNullOrEmpty(target.SemanticPayloadHash);
+            var semanticEqual = bothHaveSemanticHash && string.Equals(baseline.SemanticPayloadHash, target.SemanticPayloadHash, StringComparison.Ordinal);
+
+            var byteStartMoved = baseline.ByteStart.HasValue && target.ByteStart.HasValue && baseline.ByteStart.Value != target.ByteStart.Value;
+            var externalOffsetMoved = baseline.ExternalStreamOffset.HasValue && target.ExternalStreamOffset.HasValue
+                && baseline.ExternalStreamOffset.Value != target.ExternalStreamOffset.Value;
+            var externalPathChanged = !string.IsNullOrEmpty(baseline.ExternalStreamPath) && !string.IsNullOrEmpty(target.ExternalStreamPath)
+                && !string.Equals(baseline.ExternalStreamPath, target.ExternalStreamPath, StringComparison.Ordinal);
+            var externalStreamMoved = externalOffsetMoved || externalPathChanged;
+            var isRelocated = byteStartMoved || externalStreamMoved;
+
+            var semanticPayloadIdenticalViaExternalRelocation = contentDifferent && semanticEqual && externalStreamMoved;
+            var payloadVerifiedIdentical = contentEqual || semanticPayloadIdenticalViaExternalRelocation;
 
             var fileChanged = !string.Equals(baseline.RelativeFilePath, target.RelativeFilePath, StringComparison.Ordinal);
             var containerChanged = !string.Equals(baseline.ContainerPath, target.ContainerPath, StringComparison.Ordinal);
@@ -798,11 +1156,12 @@ namespace AssetStudio.Analysis
             var structuralChanged = !string.Equals(baseline.StructuralFingerprint, target.StructuralFingerprint, StringComparison.Ordinal);
             var sizeChanged = baseline.ByteSize != target.ByteSize;
 
-            if (contentDifferent)
+            if (contentDifferent && !semanticPayloadIdenticalViaExternalRelocation)
             {
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Modified,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Modified,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
                     ContentVerified = true,
                     BaselineAsset = baseline,
@@ -814,27 +1173,29 @@ namespace AssetStudio.Analysis
                 };
             }
 
-            if (contentEqual)
+            if (payloadVerifiedIdentical)
             {
-                if (packagingChanges.Count > 0)
-                {
-                    return new SnapshotAssetDiffEntry
-                    {
-                        ChangeKind = SnapshotAssetChangeKind.Repackaged,
-                        Confidence = SnapshotMatchConfidence.ProvenContentHash,
-                        ContentVerified = true,
-                        BaselineAsset = baseline,
-                        TargetAsset = target,
-                        ChangedFields = MergeFields(changedFields, packagingChanges),
-                        Reason = $"Identical content hash across repackaged container ({string.Join(", ", packagingChanges)})"
-                    };
-                }
-
                 if (fileChanged || containerChanged)
                 {
+                    if (packagingChanges.Count > 0)
+                    {
+                        return new SnapshotAssetDiffEntry
+                        {
+                            ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                            SemanticChangeKind = SnapshotSemanticChangeKind.Repacked,
+                            Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                            ContentVerified = true,
+                            BaselineAsset = baseline,
+                            TargetAsset = target,
+                            ChangedFields = MergeFields(changedFields, packagingChanges),
+                            Reason = $"Identical content hash across repackaged container ({string.Join(", ", packagingChanges)})"
+                        };
+                    }
+
                     return new SnapshotAssetDiffEntry
                     {
                         ChangeKind = SnapshotAssetChangeKind.Moved,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Moved,
                         Confidence = matchedByContainer ? SnapshotMatchConfidence.ProvenContentHash : SnapshotMatchConfidence.ExactIdentity,
                         ContentVerified = true,
                         BaselineAsset = baseline,
@@ -846,9 +1207,25 @@ namespace AssetStudio.Analysis
 
                 if (nameChanged)
                 {
+                    if (packagingChanges.Count > 0)
+                    {
+                        return new SnapshotAssetDiffEntry
+                        {
+                            ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                            SemanticChangeKind = SnapshotSemanticChangeKind.Repacked,
+                            Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                            ContentVerified = true,
+                            BaselineAsset = baseline,
+                            TargetAsset = target,
+                            ChangedFields = MergeFields(changedFields, packagingChanges),
+                            Reason = $"Identical content hash across repackaged container ({string.Join(", ", packagingChanges)})"
+                        };
+                    }
+
                     return new SnapshotAssetDiffEntry
                     {
                         ChangeKind = SnapshotAssetChangeKind.Renamed,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Renamed,
                         Confidence = SnapshotMatchConfidence.ExactIdentity,
                         ContentVerified = true,
                         BaselineAsset = baseline,
@@ -858,11 +1235,12 @@ namespace AssetStudio.Analysis
                     };
                 }
 
-                if (structuralChanged || sizeChanged)
+                if (structuralChanged || (sizeChanged && !semanticPayloadIdenticalViaExternalRelocation))
                 {
                     return new SnapshotAssetDiffEntry
                     {
                         ChangeKind = SnapshotAssetChangeKind.Modified,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Modified,
                         Confidence = SnapshotMatchConfidence.ExactIdentity,
                         ContentVerified = true,
                         BaselineAsset = baseline,
@@ -872,9 +1250,96 @@ namespace AssetStudio.Analysis
                     };
                 }
 
+                if (fileDiff.CompressionChanged
+                    && !fileDiff.ContainerKindChanged
+                    && !fileDiff.HasMetadataChange
+                    && !fileDiff.CabChanged
+                    && !isRelocated)
+                {
+                    return new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.CompressionOnly,
+                        Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                        ContentVerified = true,
+                        BaselineAsset = baseline,
+                        TargetAsset = target,
+                        ChangedFields = MergeFields(changedFields, packagingChanges),
+                        Reason = $"Compression changed only ({fileDiff.BaselineCompression} -> {fileDiff.TargetCompression}); identical content hash"
+                    };
+                }
+
+                if (fileDiff.HasMetadataChange
+                    && !fileDiff.CompressionChanged
+                    && !fileDiff.ContainerKindChanged
+                    && !fileDiff.CabChanged)
+                {
+                    return new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = SnapshotAssetChangeKind.MetadataOnly,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.MetadataOnly,
+                        Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                        ContentVerified = true,
+                        BaselineAsset = baseline,
+                        TargetAsset = target,
+                        ChangedFields = MergeFields(changedFields, fileDiff.MetadataChanges),
+                        Reason = $"Metadata changed only ({string.Join(", ", fileDiff.MetadataChanges)}); identical content hash"
+                    };
+                }
+
+                if (packagingChanges.Count > 0)
+                {
+                    return new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                        SemanticChangeKind = isRelocated ? SnapshotSemanticChangeKind.Relocated : SnapshotSemanticChangeKind.Repacked,
+                        Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                        ContentVerified = true,
+                        BaselineAsset = baseline,
+                        TargetAsset = target,
+                        ChangedFields = MergeFields(changedFields, fileDiff.AllFileChanges),
+                        Reason = isRelocated
+                            ? $"Relocated across repacked container ({string.Join(", ", packagingChanges)}; {BuildRelocationDetail(baseline, target)})"
+                            : $"Identical content hash across repacked container ({string.Join(", ", packagingChanges)})"
+                    };
+                }
+
+                if (isRelocated)
+                {
+                    return new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = SnapshotAssetChangeKind.Relocated,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Relocated,
+                        Confidence = semanticPayloadIdenticalViaExternalRelocation
+                            ? SnapshotMatchConfidence.ProvenContentHash
+                            : SnapshotMatchConfidence.ExactIdentity,
+                        ContentVerified = true,
+                        BaselineAsset = baseline,
+                        TargetAsset = target,
+                        ChangedFields = MergeFields(changedFields, fileDiff.RepackOnlyChanges),
+                        Reason = BuildRelocationReason(baseline, target, semanticPayloadIdenticalViaExternalRelocation)
+                    };
+                }
+
+                if (fileDiff.BundleBytesChanged)
+                {
+                    return new SnapshotAssetDiffEntry
+                    {
+                        ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                        SemanticChangeKind = SnapshotSemanticChangeKind.Repacked,
+                        Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                        ContentVerified = true,
+                        BaselineAsset = baseline,
+                        TargetAsset = target,
+                        ChangedFields = MergeFields(changedFields, fileDiff.RepackOnlyChanges),
+                        Reason = "Identical content hash across repacked container (same codec; container bytes changed)"
+                    };
+                }
+
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.UnchangedContentVerified,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Unchanged,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
                     ContentVerified = true,
                     BaselineAsset = baseline,
@@ -890,6 +1355,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Modified,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Modified,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
                     BaselineAsset = baseline,
                     TargetAsset = target,
@@ -903,6 +1369,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Moved,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Moved,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
                     BaselineAsset = baseline,
                     TargetAsset = target,
@@ -916,6 +1383,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Renamed,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Renamed,
                     Confidence = SnapshotMatchConfidence.ExactIdentity,
                     BaselineAsset = baseline,
                     TargetAsset = target,
@@ -927,11 +1395,14 @@ namespace AssetStudio.Analysis
             return new SnapshotAssetDiffEntry
             {
                 ChangeKind = SnapshotAssetChangeKind.UnchangedMetadataOnly,
+                SemanticChangeKind = SnapshotSemanticChangeKind.Unchanged,
                 Confidence = SnapshotMatchConfidence.ExactIdentity,
                 BaselineAsset = baseline,
                 TargetAsset = target,
                 ChangedFields = MergeFields(changedFields, packagingChanges),
-                Reason = "Metadata and structural fingerprint match (content not verified)"
+                Reason = isRelocated
+                    ? $"Metadata and structural fingerprint match ({BuildRelocationDetail(baseline, target)}; content not verified)"
+                    : "Metadata and structural fingerprint match (content not verified)"
             };
         }
 
@@ -942,21 +1413,24 @@ namespace AssetStudio.Analysis
             Dictionary<string, PortableSnapshotFileEntry> targetFiles)
         {
             var changedFields = CollectAssetFieldChanges(baseline, target);
-            var packagingChanges = DetectPackagingChanges(baseline, target, baselineFiles, targetFiles);
+            var fileDiff = InspectFileLevelChanges(baseline, target, baselineFiles, targetFiles);
+            var packagingChanges = fileDiff.LegacyPackagingChanges;
             var fileChanged = !string.Equals(baseline.RelativeFilePath, target.RelativeFilePath, StringComparison.Ordinal);
             var containerChanged = !string.Equals(baseline.ContainerPath, target.ContainerPath, StringComparison.Ordinal);
             var nameChanged = !string.Equals(baseline.Name, target.Name, StringComparison.Ordinal);
+            var isRelocated = IsRelocatedPair(baseline, target);
 
             if (packagingChanges.Count > 0)
             {
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                    SemanticChangeKind = isRelocated ? SnapshotSemanticChangeKind.Relocated : SnapshotSemanticChangeKind.Repacked,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
                     ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
-                    ChangedFields = MergeFields(changedFields, packagingChanges),
+                    ChangedFields = MergeFields(changedFields, fileDiff.AllFileChanges),
                     Reason = $"Proven identical content hash across repackaged container ({string.Join(", ", packagingChanges)})"
                 };
             }
@@ -966,6 +1440,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Moved,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Moved,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
                     ContentVerified = true,
                     BaselineAsset = baseline,
@@ -980,6 +1455,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Renamed,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Renamed,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
                     ContentVerified = true,
                     BaselineAsset = baseline,
@@ -996,18 +1472,35 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Repackaged,
+                    SemanticChangeKind = isRelocated ? SnapshotSemanticChangeKind.Relocated : SnapshotSemanticChangeKind.Repacked,
+                    Confidence = SnapshotMatchConfidence.ProvenContentHash,
+                    ContentVerified = true,
+                    BaselineAsset = baseline,
+                    TargetAsset = target,
+                    ChangedFields = MergeFields(changedFields, fileDiff.RepackOnlyChanges),
+                    Reason = $"Proven identical content hash with reassigned PathId ({baseline.PathId} -> {target.PathId}) in bundle"
+                };
+            }
+
+            if (isRelocated)
+            {
+                return new SnapshotAssetDiffEntry
+                {
+                    ChangeKind = SnapshotAssetChangeKind.Relocated,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Relocated,
                     Confidence = SnapshotMatchConfidence.ProvenContentHash,
                     ContentVerified = true,
                     BaselineAsset = baseline,
                     TargetAsset = target,
                     ChangedFields = changedFields,
-                    Reason = $"Proven identical content hash with reassigned PathId ({baseline.PathId} -> {target.PathId}) in bundle"
+                    Reason = $"Relocated ({BuildRelocationDetail(baseline, target)}) with reassigned PathId ({baseline.PathId} -> {target.PathId}) and proven identical payload"
                 };
             }
 
             return new SnapshotAssetDiffEntry
             {
                 ChangeKind = SnapshotAssetChangeKind.UnchangedContentVerified,
+                SemanticChangeKind = SnapshotSemanticChangeKind.Unchanged,
                 Confidence = SnapshotMatchConfidence.ProvenContentHash,
                 ContentVerified = true,
                 BaselineAsset = baseline,
@@ -1035,6 +1528,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Moved,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Moved,
                     Confidence = SnapshotMatchConfidence.StructuralFingerprintOnly,
                     BaselineAsset = baseline,
                     TargetAsset = target,
@@ -1048,6 +1542,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Renamed,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Renamed,
                     Confidence = SnapshotMatchConfidence.StructuralFingerprintOnly,
                     BaselineAsset = baseline,
                     TargetAsset = target,
@@ -1061,6 +1556,7 @@ namespace AssetStudio.Analysis
                 return new SnapshotAssetDiffEntry
                 {
                     ChangeKind = SnapshotAssetChangeKind.Modified,
+                    SemanticChangeKind = SnapshotSemanticChangeKind.Modified,
                     Confidence = SnapshotMatchConfidence.StructuralFingerprintOnly,
                     ContentVerified = true,
                     BaselineAsset = baseline,
@@ -1073,6 +1569,7 @@ namespace AssetStudio.Analysis
             return new SnapshotAssetDiffEntry
             {
                 ChangeKind = SnapshotAssetChangeKind.UnchangedMetadataOnly,
+                SemanticChangeKind = SnapshotSemanticChangeKind.Unchanged,
                 Confidence = SnapshotMatchConfidence.StructuralFingerprintOnly,
                 BaselineAsset = baseline,
                 TargetAsset = target,
@@ -1081,13 +1578,24 @@ namespace AssetStudio.Analysis
             };
         }
 
-        private static List<string> DetectPackagingChanges(
+        private static FileLevelChangeInfo InspectFileLevelChanges(
             PortableSnapshotAssetEntry baseline,
             PortableSnapshotAssetEntry target,
             Dictionary<string, PortableSnapshotFileEntry> baselineFiles,
             Dictionary<string, PortableSnapshotFileEntry> targetFiles)
         {
-            var changes = new List<string>(4);
+            var legacyPackaging = new List<string>(4);
+            var metadataChanges = new List<string>(4);
+            var repackOnly = new List<string>(2);
+            var allChanges = new List<string>(8);
+
+            bool containerKindChanged = false;
+            bool compressionChanged = false;
+            bool cabChanged = false;
+            bool bundleBytesChanged = false;
+            string baselineCompression = string.Empty;
+            string targetCompression = string.Empty;
+
             baselineFiles.TryGetValue(baseline.RelativeFilePath, out var bFile);
             targetFiles.TryGetValue(target.RelativeFilePath, out var tFile);
 
@@ -1097,22 +1605,48 @@ namespace AssetStudio.Analysis
                     && !string.IsNullOrEmpty(tFile.ContainerKind)
                     && !string.Equals(bFile.ContainerKind, tFile.ContainerKind, StringComparison.Ordinal))
                 {
-                    changes.Add("ContainerKind");
+                    containerKindChanged = true;
+                    legacyPackaging.Add("ContainerKind");
+                    allChanges.Add("ContainerKind");
                 }
 
-                var bComp = bFile.CompressionKind ?? string.Empty;
-                var tComp = tFile.CompressionKind ?? string.Empty;
-                if (bComp.Length > 0 && tComp.Length > 0
-                    && !string.Equals(bComp, tComp, StringComparison.OrdinalIgnoreCase))
+                baselineCompression = bFile.CompressionKind ?? string.Empty;
+                targetCompression = tFile.CompressionKind ?? string.Empty;
+                if (baselineCompression.Length > 0 && targetCompression.Length > 0
+                    && !string.Equals(baselineCompression, targetCompression, StringComparison.OrdinalIgnoreCase))
                 {
-                    changes.Add("CompressionKind");
+                    compressionChanged = true;
+                    legacyPackaging.Add("CompressionKind");
+                    allChanges.Add("CompressionKind");
                 }
 
                 if (bFile.HasTypeTrees.HasValue
                     && tFile.HasTypeTrees.HasValue
                     && bFile.HasTypeTrees.Value != tFile.HasTypeTrees.Value)
                 {
-                    changes.Add("HasTypeTrees");
+                    legacyPackaging.Add("HasTypeTrees");
+                    metadataChanges.Add("HasTypeTrees");
+                    allChanges.Add("HasTypeTrees");
+                }
+
+                if (!string.Equals(bFile.UnityVersion, tFile.UnityVersion, StringComparison.Ordinal))
+                {
+                    metadataChanges.Add("UnityVersion");
+                    allChanges.Add("UnityVersion");
+                }
+
+                if (bFile.FormatVersion != tFile.FormatVersion)
+                {
+                    metadataChanges.Add("FormatVersion");
+                    allChanges.Add("FormatVersion");
+                }
+
+                if (bFile.BundleFormatVersion.HasValue
+                    && tFile.BundleFormatVersion.HasValue
+                    && bFile.BundleFormatVersion.Value != tFile.BundleFormatVersion.Value)
+                {
+                    metadataChanges.Add("BundleFormatVersion");
+                    allChanges.Add("BundleFormatVersion");
                 }
 
                 // Bundle internal CAB layout changed while logical asset path and name stayed the same.
@@ -1124,12 +1658,104 @@ namespace AssetStudio.Analysis
                     && string.Equals(baseline.ContainerPath, target.ContainerPath, StringComparison.Ordinal)
                     && string.Equals(baseline.Name, target.Name, StringComparison.Ordinal))
                 {
-                    changes.Add("SerializedFileName");
+                    cabChanged = true;
+                    legacyPackaging.Add("SerializedFileName");
+                    allChanges.Add("SerializedFileName");
+                }
+
+                if (string.Equals(baseline.RelativeFilePath, target.RelativeFilePath, StringComparison.Ordinal)
+                    && IsBundleContainerKind(bFile.ContainerKind)
+                    && IsBundleContainerKind(tFile.ContainerKind))
+                {
+                    bool shaChanged = !string.IsNullOrEmpty(bFile.FileSha256)
+                        && !string.IsNullOrEmpty(tFile.FileSha256)
+                        && !string.Equals(bFile.FileSha256, tFile.FileSha256, StringComparison.Ordinal);
+                    bool sizeChanged = bFile.FileSize != tFile.FileSize;
+                    if (shaChanged || sizeChanged)
+                    {
+                        bundleBytesChanged = true;
+                        if (shaChanged)
+                        {
+                            repackOnly.Add("FileSha256");
+                            allChanges.Add("FileSha256");
+                        }
+                        if (sizeChanged)
+                        {
+                            repackOnly.Add("FileSize");
+                            allChanges.Add("FileSize");
+                        }
+                    }
                 }
             }
 
-            return changes;
+            return new FileLevelChangeInfo(
+                legacyPackaging,
+                metadataChanges,
+                repackOnly,
+                allChanges,
+                containerKindChanged,
+                compressionChanged,
+                cabChanged,
+                bundleBytesChanged,
+                baselineCompression,
+                targetCompression);
         }
+
+        private static bool IsRelocatedPair(PortableSnapshotAssetEntry baseline, PortableSnapshotAssetEntry target)
+        {
+            if (baseline.ByteStart.HasValue && target.ByteStart.HasValue && baseline.ByteStart.Value != target.ByteStart.Value)
+            {
+                return true;
+            }
+
+            if (baseline.ExternalStreamOffset.HasValue && target.ExternalStreamOffset.HasValue
+                && baseline.ExternalStreamOffset.Value != target.ExternalStreamOffset.Value)
+            {
+                return true;
+            }
+
+            if (!string.IsNullOrEmpty(baseline.ExternalStreamPath) && !string.IsNullOrEmpty(target.ExternalStreamPath)
+                && !string.Equals(baseline.ExternalStreamPath, target.ExternalStreamPath, StringComparison.Ordinal))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static string BuildRelocationDetail(PortableSnapshotAssetEntry baseline, PortableSnapshotAssetEntry target)
+        {
+            var parts = new List<string>(3);
+            if (baseline.ByteStart.HasValue && target.ByteStart.HasValue && baseline.ByteStart.Value != target.ByteStart.Value)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"ByteStart {baseline.ByteStart.Value} -> {target.ByteStart.Value}"));
+            }
+            if (baseline.ExternalStreamOffset.HasValue && target.ExternalStreamOffset.HasValue
+                && baseline.ExternalStreamOffset.Value != target.ExternalStreamOffset.Value)
+            {
+                parts.Add(string.Create(CultureInfo.InvariantCulture, $"ExternalStreamOffset {baseline.ExternalStreamOffset.Value} -> {target.ExternalStreamOffset.Value}"));
+            }
+            if (!string.IsNullOrEmpty(baseline.ExternalStreamPath) && !string.IsNullOrEmpty(target.ExternalStreamPath)
+                && !string.Equals(baseline.ExternalStreamPath, target.ExternalStreamPath, StringComparison.Ordinal))
+            {
+                parts.Add($"ExternalStreamPath '{baseline.ExternalStreamPath}' -> '{target.ExternalStreamPath}'");
+            }
+            return parts.Count > 0 ? string.Join("; ", parts) : "offset shifted";
+        }
+
+        private static string BuildRelocationReason(
+            PortableSnapshotAssetEntry baseline,
+            PortableSnapshotAssetEntry target,
+            bool viaExternalSemanticHash)
+        {
+            var detail = BuildRelocationDetail(baseline, target);
+            return viaExternalSemanticHash
+                ? $"Relocated external stream data ({detail}) with identical semantic payload hash"
+                : $"Relocated ({detail}) with identical content hash";
+        }
+
+        private static bool IsFileMetadataField(string fieldName) => fieldName is
+            "UnityVersion" or "FormatVersion" or "BundleFormatVersion" or "HasTypeTrees";
 
         private static bool IsBundleContainerKind(string? containerKind)
         {
@@ -1141,6 +1767,7 @@ namespace AssetStudio.Analysis
             return containerKind.Equals("UnityFS", StringComparison.OrdinalIgnoreCase)
                 || containerKind.Equals("UnityRaw", StringComparison.OrdinalIgnoreCase)
                 || containerKind.Equals("UnityWeb", StringComparison.OrdinalIgnoreCase)
+                || containerKind.Equals("TuanjieWeb", StringComparison.OrdinalIgnoreCase)
                 || containerKind.Equals("UnityArchive", StringComparison.OrdinalIgnoreCase)
                 || containerKind.Equals("UnityBundle", StringComparison.OrdinalIgnoreCase);
         }
@@ -1149,13 +1776,24 @@ namespace AssetStudio.Analysis
             PortableSnapshotAssetEntry baseline,
             PortableSnapshotAssetEntry target)
         {
-            var changes = new List<string>(8);
+            var changes = new List<string>(11);
             if (!string.Equals(baseline.RelativeFilePath, target.RelativeFilePath, StringComparison.Ordinal)) changes.Add("RelativeFilePath");
             if (!string.Equals(baseline.SerializedFileName ?? string.Empty, target.SerializedFileName ?? string.Empty, StringComparison.Ordinal)) changes.Add("SerializedFileName");
             if (baseline.PathId != target.PathId) changes.Add("PathId");
             if (!string.Equals(baseline.Name, target.Name, StringComparison.Ordinal)) changes.Add("Name");
             if (!string.Equals(baseline.ContainerPath, target.ContainerPath, StringComparison.Ordinal)) changes.Add("ContainerPath");
             if (baseline.ByteSize != target.ByteSize) changes.Add("ByteSize");
+            if (baseline.ByteStart.HasValue && target.ByteStart.HasValue && baseline.ByteStart.Value != target.ByteStart.Value) changes.Add("ByteStart");
+            if (baseline.ExternalStreamOffset.HasValue && target.ExternalStreamOffset.HasValue
+                && baseline.ExternalStreamOffset.Value != target.ExternalStreamOffset.Value)
+            {
+                changes.Add("ExternalStreamOffset");
+            }
+            if (!string.IsNullOrEmpty(baseline.ExternalStreamPath) && !string.IsNullOrEmpty(target.ExternalStreamPath)
+                && !string.Equals(baseline.ExternalStreamPath, target.ExternalStreamPath, StringComparison.Ordinal))
+            {
+                changes.Add("ExternalStreamPath");
+            }
             if (!string.Equals(baseline.StructuralFingerprint, target.StructuralFingerprint, StringComparison.Ordinal)) changes.Add("StructuralFingerprint");
             if (!string.IsNullOrEmpty(baseline.ContentHash)
                 && !string.IsNullOrEmpty(target.ContentHash)
@@ -1317,7 +1955,10 @@ namespace AssetStudio.Analysis
             SnapshotFileChangeKind.Added => 0,
             SnapshotFileChangeKind.Removed => 1,
             SnapshotFileChangeKind.Modified => 2,
-            _ => 3
+            SnapshotFileChangeKind.Repacked => 3,
+            SnapshotFileChangeKind.CompressionOnly => 4,
+            SnapshotFileChangeKind.MetadataOnly => 5,
+            _ => 6
         };
 
         private static int GetAssetSortRank(SnapshotAssetChangeKind kind) => kind switch
@@ -1327,9 +1968,12 @@ namespace AssetStudio.Analysis
             SnapshotAssetChangeKind.Modified => 2,
             SnapshotAssetChangeKind.Renamed => 3,
             SnapshotAssetChangeKind.Moved => 4,
-            SnapshotAssetChangeKind.Repackaged => 5,
-            SnapshotAssetChangeKind.UnchangedMetadataOnly => 6,
-            _ => 7
+            SnapshotAssetChangeKind.Relocated => 5,
+            SnapshotAssetChangeKind.Repackaged => 6,
+            SnapshotAssetChangeKind.CompressionOnly => 7,
+            SnapshotAssetChangeKind.MetadataOnly => 8,
+            SnapshotAssetChangeKind.UnchangedMetadataOnly => 9,
+            _ => 10
         };
 
         private struct FileCounts
@@ -1338,6 +1982,56 @@ namespace AssetStudio.Analysis
             public int Removed;
             public int Modified;
             public int Unchanged;
+            public int Repacked;
+            public int CompressionOnly;
+            public int MetadataOnly;
+        }
+
+        private struct FileAssetDiffSummary
+        {
+            public int MatchedCount;
+            public bool HasContentOrMembershipChanges;
+            public bool HasUnverifiedAssets;
+            public bool HasRelocatedAssets;
+        }
+
+        private sealed class FileLevelChangeInfo
+        {
+            public FileLevelChangeInfo(
+                List<string> legacyPackagingChanges,
+                List<string> metadataChanges,
+                List<string> repackOnlyChanges,
+                List<string> allFileChanges,
+                bool containerKindChanged,
+                bool compressionChanged,
+                bool cabChanged,
+                bool bundleBytesChanged,
+                string baselineCompression,
+                string targetCompression)
+            {
+                LegacyPackagingChanges = legacyPackagingChanges;
+                MetadataChanges = metadataChanges;
+                RepackOnlyChanges = repackOnlyChanges;
+                AllFileChanges = allFileChanges;
+                ContainerKindChanged = containerKindChanged;
+                CompressionChanged = compressionChanged;
+                CabChanged = cabChanged;
+                BundleBytesChanged = bundleBytesChanged;
+                BaselineCompression = baselineCompression;
+                TargetCompression = targetCompression;
+            }
+
+            public List<string> LegacyPackagingChanges { get; }
+            public List<string> MetadataChanges { get; }
+            public List<string> RepackOnlyChanges { get; }
+            public List<string> AllFileChanges { get; }
+            public bool ContainerKindChanged { get; }
+            public bool CompressionChanged { get; }
+            public bool CabChanged { get; }
+            public bool BundleBytesChanged { get; }
+            public string BaselineCompression { get; }
+            public string TargetCompression { get; }
+            public bool HasMetadataChange => MetadataChanges.Count > 0;
         }
     }
 }

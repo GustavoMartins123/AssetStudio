@@ -71,18 +71,25 @@
                 CornerRadius="6"
                 Padding="10,8"
                 Background="{DynamicResource SystemControlBackgroundBaseLowBrush}">
-            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-                <TextBlock Grid.Column="0"
+            <Grid RowDefinitions="Auto,Auto" ColumnDefinitions="*,Auto" ColumnSpacing="10" RowSpacing="4">
+                <TextBlock Grid.Row="0" Grid.Column="0"
                            Text="{Binding SummaryBadgeText}"
                            FontWeight="SemiBold"
                            TextTrimming="CharacterEllipsis"
                            VerticalAlignment="Center" />
-                <ProgressBar Grid.Column="1"
+                <ProgressBar Grid.Row="0" Grid.Column="1"
                              Width="120"
                              Height="6"
                              IsIndeterminate="True"
                              IsVisible="{Binding IsRunning}"
                              VerticalAlignment="Center" />
+                <TextBlock Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
+                           Text="{Binding SemanticBreakdownText}"
+                           IsVisible="{Binding HasSemanticBreakdown}"
+                           FontSize="11"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                           TextTrimming="CharacterEllipsis"
+                           ToolTip.Tip="{Binding SemanticBreakdownText}" />
             </Grid>
         </Border>
 
@@ -111,7 +118,7 @@
 
             <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
                 <TextBlock Text="Change" VerticalAlignment="Center" />
-                <ComboBox Width="125"
+                <ComboBox Width="150"
                           ItemsSource="{Binding ChangeFilterOptions}"
                           SelectedIndex="{Binding SelectedChangeFilterIndex, Mode=TwoWay}" />
             </StackPanel>
@@ -138,7 +145,7 @@
                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                         BorderThickness="0,0,0,1"
                         Padding="10,6">
-                    <Grid ColumnDefinitions="105,92,1.1*,*,86,1.4*" ColumnSpacing="8">
+                    <Grid ColumnDefinitions="122,92,1.1*,*,86,1.4*" ColumnSpacing="8">
                         <TextBlock Grid.Column="0" Text="Change" FontWeight="SemiBold" FontSize="11" />
                         <TextBlock Grid.Column="1" Text="Type" FontWeight="SemiBold" FontSize="11" />
                         <TextBlock Grid.Column="2" Text="Name / Relative Path" FontWeight="SemiBold" FontSize="11" />
@@ -155,7 +162,7 @@
                              BorderThickness="0">
                         <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="vm:BuildDiffResultRow" x:CompileBindings="True">
-                                <Grid ColumnDefinitions="105,92,1.1*,*,86,1.4*" ColumnSpacing="8" Margin="2,2">
+                                <Grid ColumnDefinitions="122,92,1.1*,*,86,1.4*" ColumnSpacing="8" Margin="2,2">
                                     <TextBlock Grid.Column="0"
                                                Text="{Binding ChangeBadge}"
                                                FontWeight="SemiBold"

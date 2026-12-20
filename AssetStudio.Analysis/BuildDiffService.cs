@@ -18,7 +18,8 @@ namespace AssetStudio.Analysis
         Added = 1,
         Removed = 2,
         Modified = 3,
-        Moved = 4
+        Moved = 4,
+        Relocated = 5
     }
 
     public sealed class BuildDiffFileEntry
@@ -60,6 +61,9 @@ namespace AssetStudio.Analysis
         public long BaselineByteSize { get; init; }
         public long TargetByteSize { get; init; }
         public long SizeDelta => TargetByteSize - BaselineByteSize;
+        public long BaselineByteStart { get; init; }
+        public long TargetByteStart { get; init; }
+        public bool IsRelocated { get; init; }
         public bool ContentVerified { get; init; }
         public string Detail { get; init; } = string.Empty;
     }
@@ -91,6 +95,7 @@ namespace AssetStudio.Analysis
         public int RemovedAssets { get; init; }
         public int ModifiedAssets { get; init; }
         public int MovedAssets { get; init; }
+        public int RelocatedAssets { get; init; }
         public int UnchangedAssets { get; init; }
         public int TotalBaselineAssets { get; init; }
         public int TotalTargetAssets { get; init; }
@@ -267,6 +272,7 @@ namespace AssetStudio.Analysis
                 RemovedAssets = assetCounts.Removed,
                 ModifiedAssets = assetCounts.Modified,
                 MovedAssets = assetCounts.Moved,
+                RelocatedAssets = assetCounts.Relocated,
                 UnchangedAssets = assetCounts.Unchanged,
                 TotalBaselineAssets = hasAssetDiff ? baselineSnapshots.Snapshots.Count : 0,
                 TotalTargetAssets = hasAssetDiff ? targetSnapshots.Snapshots.Count : 0,
@@ -381,6 +387,7 @@ namespace AssetStudio.Analysis
                 RemovedAssets = assetCounts.Removed,
                 ModifiedAssets = assetCounts.Modified,
                 MovedAssets = assetCounts.Moved,
+                RelocatedAssets = assetCounts.Relocated,
                 UnchangedAssets = assetCounts.Unchanged,
                 TotalBaselineAssets = baseline.Count,
                 TotalTargetAssets = target.Count,
@@ -518,7 +525,7 @@ namespace AssetStudio.Analysis
         {
             EnsureParentDirectory(outputPath);
             var sb = new StringBuilder(4096);
-            sb.AppendLine("Scope,ChangeKind,Type,NameOrPath,PathID,BaselineSource,TargetSource,BaselineBytes,TargetBytes,SizeDelta,Detail,Confidence,ChangedFields");
+            sb.AppendLine("Scope,ChangeKind,Type,NameOrPath,PathID,BaselineSource,TargetSource,BaselineBytes,TargetBytes,SizeDelta,Detail,Confidence,ChangedFields,SemanticChangeKind");
 
             foreach (var diff in report.FileDiffs)
             {
@@ -536,7 +543,8 @@ namespace AssetStudio.Analysis
                     diff.SizeDelta.ToString(CultureInfo.InvariantCulture),
                     diff.Reason,
                     diff.Confidence.ToString(),
-                    string.Join(";", diff.ChangedFields));
+                    string.Join(";", diff.ChangedFields),
+                    diff.SemanticChangeKind.ToString());
             }
 
             foreach (var diff in report.AssetDiffs)
@@ -558,7 +566,8 @@ namespace AssetStudio.Analysis
                     ((target?.ByteSize ?? 0) - (baseline?.ByteSize ?? 0)).ToString(CultureInfo.InvariantCulture),
                     diff.Reason,
                     diff.Confidence.ToString(),
-                    string.Join(";", diff.ChangedFields));
+                    string.Join(";", diff.ChangedFields),
+                    diff.SemanticChangeKind.ToString());
             }
 
             File.WriteAllText(outputPath, sb.ToString(), Utf8NoBom);
@@ -608,6 +617,7 @@ namespace AssetStudio.Analysis
                 sb.AppendLine($"| Removed | {report.RemovedAssets:N0} |");
                 sb.AppendLine($"| Modified | {report.ModifiedAssets:N0} |");
                 sb.AppendLine($"| Moved | {report.MovedAssets:N0} |");
+                sb.AppendLine($"| Relocated | {report.RelocatedAssets:N0} |");
                 sb.AppendLine($"| Unchanged | {report.UnchangedAssets:N0} |");
             }
 
@@ -870,35 +880,87 @@ namespace AssetStudio.Analysis
                 {
                     var t = queue.Dequeue();
                     var changes = DescribeAssetFieldChanges(b, t);
+                    var byteStartShifted = b.ByteStart >= 0 && t.ByteStart >= 0 && b.ByteStart != t.ByteStart;
                     if (changes.Length > 0)
                     {
                         counts.Modified++;
-                        entries.Add(BuildAssetEntry(BuildDiffChangeKind.Modified, b, t, changes));
+                        var detail = byteStartShifted
+                            ? $"{changes}; ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}"
+                            : changes;
+                        entries.Add(BuildAssetEntry(BuildDiffChangeKind.Modified, b, t, detail));
                     }
                     else if (verifier == null)
                     {
-                        counts.Unchanged++;
-                        counts.ContentUnverified++;
-                        entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, "Metadata unchanged (content not verified)"));
+                        if (byteStartShifted)
+                        {
+                            counts.Relocated++;
+                            counts.ContentUnverified++;
+                            entries.Add(BuildAssetEntry(
+                                BuildDiffChangeKind.Relocated,
+                                b,
+                                t,
+                                $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; metadata unchanged, content not verified)",
+                                contentVerified: false,
+                                isRelocated: true));
+                        }
+                        else
+                        {
+                            counts.Unchanged++;
+                            counts.ContentUnverified++;
+                            entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, "Metadata unchanged (content not verified)"));
+                        }
                     }
                     else
                     {
                         switch (verifier.Compare(b, t, ct, out var reason))
                         {
                             case BuildDiffContentVerdict.Identical:
-                                counts.Unchanged++;
-                                counts.ContentVerified++;
-                                entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, "Content identical", contentVerified: true));
+                                if (byteStartShifted)
+                                {
+                                    counts.Relocated++;
+                                    counts.ContentVerified++;
+                                    entries.Add(BuildAssetEntry(
+                                        BuildDiffChangeKind.Relocated,
+                                        b,
+                                        t,
+                                        $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; content identical)",
+                                        contentVerified: true,
+                                        isRelocated: true));
+                                }
+                                else
+                                {
+                                    counts.Unchanged++;
+                                    counts.ContentVerified++;
+                                    entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, "Content identical", contentVerified: true));
+                                }
                                 break;
                             case BuildDiffContentVerdict.Different:
                                 counts.Modified++;
                                 counts.ContentVerified++;
-                                entries.Add(BuildAssetEntry(BuildDiffChangeKind.Modified, b, t, "Content changed (same name, type, size and container)", contentVerified: true));
+                                var modifiedDetail = byteStartShifted
+                                    ? $"Content changed (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; same name, type, size and container)"
+                                    : "Content changed (same name, type, size and container)";
+                                entries.Add(BuildAssetEntry(BuildDiffChangeKind.Modified, b, t, modifiedDetail, contentVerified: true));
                                 break;
                             default:
-                                counts.Unchanged++;
-                                counts.ContentUnverified++;
-                                entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, $"Metadata unchanged (content not verified: {reason})"));
+                                if (byteStartShifted)
+                                {
+                                    counts.Relocated++;
+                                    counts.ContentUnverified++;
+                                    entries.Add(BuildAssetEntry(
+                                        BuildDiffChangeKind.Relocated,
+                                        b,
+                                        t,
+                                        $"Relocated (ByteStart: {b.ByteStart:N0} -> {t.ByteStart:N0}; content not verified: {reason})",
+                                        contentVerified: false,
+                                        isRelocated: true));
+                                }
+                                else
+                                {
+                                    counts.Unchanged++;
+                                    counts.ContentUnverified++;
+                                    entries.Add(BuildAssetEntry(BuildDiffChangeKind.Unchanged, b, t, $"Metadata unchanged (content not verified: {reason})"));
+                                }
                                 break;
                         }
                     }
@@ -1004,7 +1066,8 @@ namespace AssetStudio.Analysis
             BuildDiffAssetSnapshot? baseline,
             BuildDiffAssetSnapshot? target,
             string detail,
-            bool contentVerified = false)
+            bool contentVerified = false,
+            bool isRelocated = false)
         {
             var effective = target ?? baseline!;
             var typeName = AssetItem.GetCachedTypeString(effective.Type);
@@ -1031,6 +1094,9 @@ namespace AssetStudio.Analysis
                 TargetContainer = target?.Container ?? string.Empty,
                 BaselineByteSize = baseline?.ByteSize ?? 0,
                 TargetByteSize = target?.ByteSize ?? 0,
+                BaselineByteStart = baseline?.ByteStart ?? 0,
+                TargetByteStart = target?.ByteStart ?? 0,
+                IsRelocated = isRelocated,
                 ContentVerified = contentVerified,
                 Detail = detail
             };
@@ -1092,7 +1158,8 @@ namespace AssetStudio.Analysis
             BuildDiffChangeKind.Removed => 1,
             BuildDiffChangeKind.Modified => 2,
             BuildDiffChangeKind.Moved => 3,
-            _ => 4
+            BuildDiffChangeKind.Relocated => 4,
+            _ => 5
         };
 
         private static string FormatSignedBytes(long delta)
@@ -1164,6 +1231,7 @@ namespace AssetStudio.Analysis
             public int Removed;
             public int Modified;
             public int Moved;
+            public int Relocated;
             public int Unchanged;
             public int ContentVerified;
             public int ContentUnverified;

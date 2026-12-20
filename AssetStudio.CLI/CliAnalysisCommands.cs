@@ -33,6 +33,23 @@ namespace AssetStudio.CLI
             Groupings
         }
 
+        private enum CompareChangeKindFilter
+        {
+            UnchangedContentVerified,
+            UnchangedMetadataOnly,
+            Unchanged,
+            Modified,
+            Added,
+            Removed,
+            Renamed,
+            Moved,
+            Repackaged,
+            Repacked,
+            Relocated,
+            CompressionOnly,
+            MetadataOnly
+        }
+
         private static readonly JsonSerializerOptions SnapshotParseOptions = new()
         {
             PropertyNameCaseInsensitive = false,
@@ -1594,7 +1611,7 @@ namespace AssetStudio.CLI
             bool includeContentHashes = false;
             bool onlyChanges = false;
             bool allowOverwrite = false;
-            var changeKinds = new HashSet<SnapshotAssetChangeKind>();
+            var changeKinds = new HashSet<CompareChangeKindFilter>();
 
             for (int i = 0; i < args.Length; i++)
             {
@@ -1642,11 +1659,11 @@ namespace AssetStudio.CLI
 
                     foreach (var token in val.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                     {
-                        if (!Enum.TryParse<SnapshotAssetChangeKind>(token, ignoreCase: true, out var parsedKind))
+                        if (!TryParseCompareChangeKindFilter(token, out var parsedKind))
                         {
                             return InvalidArg(
                                 stderr,
-                                $"Unknown --change-kind value '{token}'. Supported: {string.Join(", ", Enum.GetNames<SnapshotAssetChangeKind>())}.");
+                                $"Unknown --change-kind value '{token}'. Supported: modified, relocated, repacked, compression-only, metadata-only, unchanged, added, removed, renamed, moved, repackaged, UnchangedContentVerified, UnchangedMetadataOnly.");
                         }
                         changeKinds.Add(parsedKind);
                     }
@@ -1844,6 +1861,9 @@ namespace AssetStudio.CLI
                             ["removedFiles"] = report.RemovedFilesCount,
                             ["modifiedFiles"] = report.ModifiedFilesCount,
                             ["unchangedFiles"] = report.UnchangedFilesCount,
+                            ["repackedFiles"] = report.RepackedFilesCount,
+                            ["compressionOnlyFiles"] = report.CompressionOnlyFilesCount,
+                            ["metadataOnlyFiles"] = report.MetadataOnlyFilesCount,
                             ["unchangedContentVerified"] = report.UnchangedContentVerifiedCount,
                             ["unchangedMetadataOnly"] = report.UnchangedMetadataOnlyCount,
                             ["modified"] = report.ModifiedCount,
@@ -1852,6 +1872,10 @@ namespace AssetStudio.CLI
                             ["renamed"] = report.RenamedCount,
                             ["moved"] = report.MovedCount,
                             ["repackaged"] = report.RepackagedCount,
+                            ["relocated"] = report.RelocatedCount,
+                            ["repacked"] = report.RepackedCount,
+                            ["compressionOnly"] = report.CompressionOnlyCount,
+                            ["metadataOnly"] = report.MetadataOnlyCount,
                             ["emittedFileDiffs"] = emittedFileDiffCount,
                             ["emittedAssetDiffs"] = emittedAssetDiffCount
                         }
@@ -2665,7 +2689,7 @@ namespace AssetStudio.CLI
             List<SnapshotFileDiffEntry> fileDiffs,
             List<SnapshotAssetDiffEntry> assetDiffs,
             bool onlyChanges,
-            HashSet<SnapshotAssetChangeKind> changeKinds)
+            HashSet<CompareChangeKindFilter> changeKinds)
         {
             var payload = new
             {
@@ -2688,20 +2712,29 @@ namespace AssetStudio.CLI
                     removedFilesCount = report.RemovedFilesCount,
                     modifiedFilesCount = report.ModifiedFilesCount,
                     unchangedFilesCount = report.UnchangedFilesCount,
+                    repackedFilesCount = report.RepackedFilesCount,
+                    compressionOnlyFilesCount = report.CompressionOnlyFilesCount,
+                    metadataOnlyFilesCount = report.MetadataOnlyFilesCount,
                     unchangedContentVerifiedCount = report.UnchangedContentVerifiedCount,
                     unchangedMetadataOnlyCount = report.UnchangedMetadataOnlyCount,
+                    unchangedCount = report.UnchangedCount,
                     modifiedCount = report.ModifiedCount,
                     addedCount = report.AddedCount,
                     removedCount = report.RemovedCount,
                     renamedCount = report.RenamedCount,
                     movedCount = report.MovedCount,
                     repackagedCount = report.RepackagedCount,
+                    relocatedCount = report.RelocatedCount,
+                    repackedCount = report.RepackedCount,
+                    compressionOnlyCount = report.CompressionOnlyCount,
+                    metadataOnlyCount = report.MetadataOnlyCount,
                     totalFileDiffCount = report.FileDiffs.Count,
                     totalAssetDiffCount = report.AssetDiffs.Count,
                     emittedFileDiffCount = fileDiffs.Count,
                     emittedAssetDiffCount = assetDiffs.Count
                 },
                 countsByChangeKind = report.CountsByChangeKind,
+                countsBySemanticChangeKind = report.CountsBySemanticChangeKind,
                 fileDiffs,
                 assetDiffs
             };
@@ -2725,7 +2758,7 @@ namespace AssetStudio.CLI
         private static IEnumerable<SnapshotAssetDiffEntry> EnumerateFilteredAssetDiffs(
             SnapshotBuildComparisonReport report,
             bool onlyChanges,
-            HashSet<SnapshotAssetChangeKind> changeKinds)
+            HashSet<CompareChangeKindFilter> changeKinds)
         {
             for (int i = 0; i < report.AssetDiffs.Count; i++)
             {
@@ -2737,7 +2770,7 @@ namespace AssetStudio.CLI
                     continue;
                 }
 
-                if (changeKinds.Count > 0 && !changeKinds.Contains(d.ChangeKind))
+                if (changeKinds.Count > 0 && !MatchesCompareChangeKindFilter(d, changeKinds))
                 {
                     continue;
                 }
@@ -2746,11 +2779,113 @@ namespace AssetStudio.CLI
             }
         }
 
+        private static bool TryParseCompareChangeKindFilter(string token, out CompareChangeKindFilter filter)
+        {
+            var normalized = token.Trim().ToLowerInvariant();
+            switch (normalized)
+            {
+                case "unchanged":
+                    filter = CompareChangeKindFilter.Unchanged;
+                    return true;
+                case "unchangedcontentverified":
+                case "unchanged-content-verified":
+                    filter = CompareChangeKindFilter.UnchangedContentVerified;
+                    return true;
+                case "unchangedmetadataonly":
+                case "unchanged-metadata-only":
+                    filter = CompareChangeKindFilter.UnchangedMetadataOnly;
+                    return true;
+                case "modified":
+                    filter = CompareChangeKindFilter.Modified;
+                    return true;
+                case "added":
+                    filter = CompareChangeKindFilter.Added;
+                    return true;
+                case "removed":
+                    filter = CompareChangeKindFilter.Removed;
+                    return true;
+                case "renamed":
+                    filter = CompareChangeKindFilter.Renamed;
+                    return true;
+                case "moved":
+                    filter = CompareChangeKindFilter.Moved;
+                    return true;
+                case "repackaged":
+                    filter = CompareChangeKindFilter.Repackaged;
+                    return true;
+                case "repacked":
+                    filter = CompareChangeKindFilter.Repacked;
+                    return true;
+                case "relocated":
+                    filter = CompareChangeKindFilter.Relocated;
+                    return true;
+                case "compression-only":
+                case "compressiononly":
+                    filter = CompareChangeKindFilter.CompressionOnly;
+                    return true;
+                case "metadata-only":
+                case "metadataonly":
+                    filter = CompareChangeKindFilter.MetadataOnly;
+                    return true;
+                default:
+                    filter = CompareChangeKindFilter.Modified;
+                    return false;
+            }
+        }
+
+        private static bool MatchesCompareChangeKindFilter(
+            SnapshotAssetDiffEntry diff,
+            HashSet<CompareChangeKindFilter> filters)
+        {
+            foreach (var filter in filters)
+            {
+                bool matched = filter switch
+                {
+                    CompareChangeKindFilter.Unchanged =>
+                        diff.ChangeKind is SnapshotAssetChangeKind.UnchangedContentVerified or SnapshotAssetChangeKind.UnchangedMetadataOnly,
+                    CompareChangeKindFilter.UnchangedContentVerified =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.UnchangedContentVerified,
+                    CompareChangeKindFilter.UnchangedMetadataOnly =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.UnchangedMetadataOnly,
+                    CompareChangeKindFilter.Modified =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.Modified,
+                    CompareChangeKindFilter.Added =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.Added,
+                    CompareChangeKindFilter.Removed =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.Removed,
+                    CompareChangeKindFilter.Renamed =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.Renamed,
+                    CompareChangeKindFilter.Moved =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.Moved,
+                    CompareChangeKindFilter.Repackaged =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.Repackaged,
+                    CompareChangeKindFilter.Repacked =>
+                        diff.SemanticChangeKind == SnapshotSemanticChangeKind.Repacked,
+                    CompareChangeKindFilter.Relocated =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.Relocated
+                        || diff.SemanticChangeKind == SnapshotSemanticChangeKind.Relocated,
+                    CompareChangeKindFilter.CompressionOnly =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.CompressionOnly
+                        || diff.SemanticChangeKind == SnapshotSemanticChangeKind.CompressionOnly,
+                    CompareChangeKindFilter.MetadataOnly =>
+                        diff.ChangeKind == SnapshotAssetChangeKind.MetadataOnly
+                        || diff.SemanticChangeKind == SnapshotSemanticChangeKind.MetadataOnly,
+                    _ => false
+                };
+                if (matched)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         private static void StreamCompareJsonl(
             CliNdjsonWriter writer,
             SnapshotBuildComparisonReport report,
             bool onlyChanges,
-            HashSet<SnapshotAssetChangeKind> changeKinds,
+            HashSet<CompareChangeKindFilter> changeKinds,
             out int emittedFileDiffCount,
             out int emittedAssetDiffCount,
             CancellationToken cancellationToken)
@@ -2785,14 +2920,22 @@ namespace AssetStudio.CLI
                 removedFilesCount = report.RemovedFilesCount,
                 modifiedFilesCount = report.ModifiedFilesCount,
                 unchangedFilesCount = report.UnchangedFilesCount,
+                repackedFilesCount = report.RepackedFilesCount,
+                compressionOnlyFilesCount = report.CompressionOnlyFilesCount,
+                metadataOnlyFilesCount = report.MetadataOnlyFilesCount,
                 unchangedContentVerifiedCount = report.UnchangedContentVerifiedCount,
                 unchangedMetadataOnlyCount = report.UnchangedMetadataOnlyCount,
+                unchangedCount = report.UnchangedCount,
                 modifiedCount = report.ModifiedCount,
                 addedCount = report.AddedCount,
                 removedCount = report.RemovedCount,
                 renamedCount = report.RenamedCount,
                 movedCount = report.MovedCount,
                 repackagedCount = report.RepackagedCount,
+                relocatedCount = report.RelocatedCount,
+                repackedCount = report.RepackedCount,
+                compressionOnlyCount = report.CompressionOnlyCount,
+                metadataOnlyCount = report.MetadataOnlyCount,
                 emittedFileDiffCount = fileCount,
                 emittedAssetDiffCount = assetCount
             });
@@ -2814,7 +2957,7 @@ namespace AssetStudio.CLI
             CliNdjsonWriter writer,
             SnapshotBuildComparisonReport report,
             bool onlyChanges,
-            HashSet<SnapshotAssetChangeKind> changeKinds,
+            HashSet<CompareChangeKindFilter> changeKinds,
             out int emittedFileDiffCount,
             out int emittedAssetDiffCount,
             CancellationToken cancellationToken)
@@ -2851,14 +2994,22 @@ namespace AssetStudio.CLI
                     removedFilesCount = report.RemovedFilesCount,
                     modifiedFilesCount = report.ModifiedFilesCount,
                     unchangedFilesCount = report.UnchangedFilesCount,
+                    repackedFilesCount = report.RepackedFilesCount,
+                    compressionOnlyFilesCount = report.CompressionOnlyFilesCount,
+                    metadataOnlyFilesCount = report.MetadataOnlyFilesCount,
                     unchangedContentVerifiedCount = report.UnchangedContentVerifiedCount,
                     unchangedMetadataOnlyCount = report.UnchangedMetadataOnlyCount,
+                    unchangedCount = report.UnchangedCount,
                     modifiedCount = report.ModifiedCount,
                     addedCount = report.AddedCount,
                     removedCount = report.RemovedCount,
                     renamedCount = report.RenamedCount,
                     movedCount = report.MovedCount,
                     repackagedCount = report.RepackagedCount,
+                    relocatedCount = report.RelocatedCount,
+                    repackedCount = report.RepackedCount,
+                    compressionOnlyCount = report.CompressionOnlyCount,
+                    metadataOnlyCount = report.MetadataOnlyCount,
                     emittedFileDiffCount = fileCount,
                     emittedAssetDiffCount = assetCount
                 },
@@ -2870,7 +3021,7 @@ namespace AssetStudio.CLI
         private static string RenderCompareCsv(List<SnapshotAssetDiffEntry> assetDiffs)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("changeKind,confidence,type,baselineFile,baselineSerializedFile,baselinePathId,baselineName,baselineByteSize,targetFile,targetSerializedFile,targetPathId,targetName,targetByteSize,changedFields,reason");
+            sb.AppendLine("changeKind,confidence,type,baselineFile,baselineSerializedFile,baselinePathId,baselineName,baselineByteSize,targetFile,targetSerializedFile,targetPathId,targetName,targetByteSize,changedFields,reason,semanticChangeKind");
 
             for (int i = 0; i < assetDiffs.Count; i++)
             {
@@ -2894,7 +3045,8 @@ namespace AssetStudio.CLI
                     CliRunner.EscapeCsv(t?.Name ?? string.Empty),
                     t != null ? t.ByteSize.ToString(CultureInfo.InvariantCulture) : string.Empty,
                     CliRunner.EscapeCsv(string.Join(";", d.ChangedFields)),
-                    CliRunner.EscapeCsv(d.Reason)));
+                    CliRunner.EscapeCsv(d.Reason),
+                    CliRunner.EscapeCsv(d.SemanticChangeKind.ToString())));
             }
 
             return sb.ToString().TrimEnd();
@@ -2905,7 +3057,7 @@ namespace AssetStudio.CLI
             List<SnapshotFileDiffEntry> fileDiffs,
             List<SnapshotAssetDiffEntry> assetDiffs,
             bool onlyChanges,
-            HashSet<SnapshotAssetChangeKind> changeKinds)
+            HashSet<CompareChangeKindFilter> changeKinds)
         {
             var sb = new StringBuilder(report.ToSummaryString().TrimEnd());
             if (onlyChanges || changeKinds.Count > 0)
@@ -3259,7 +3411,8 @@ namespace AssetStudio.CLI
             writer.WriteLine("  --content-hashes              Include asset content SHA-256 hashes when snapshotting builds on the fly");
             writer.WriteLine("  --only-changes                Exclude unchanged files and assets from emitted diffs");
             writer.WriteLine("  --change-kind <kinds>         Filter asset diffs by change kind (comma-separated or repeatable)");
-            writer.WriteLine("                                Values: UnchangedContentVerified, UnchangedMetadataOnly, Modified, Added, Removed, Renamed, Moved, Repackaged");
+            writer.WriteLine("                                Values: modified, relocated, repacked, compression-only, metadata-only, unchanged,");
+            writer.WriteLine("                                        added, removed, renamed, moved, repackaged, UnchangedContentVerified, UnchangedMetadataOnly");
             writer.WriteLine("  --format <fmt>                summary | json | jsonl | ndjson | csv (default: summary)");
             writer.WriteLine("  --output, -o <file>           Write comparison output to file");
             writer.WriteLine("  --allow-overwrite, --force    Allow replacing existing --output / --manifest-out files");
