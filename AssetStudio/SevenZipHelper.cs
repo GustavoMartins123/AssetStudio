@@ -1,5 +1,9 @@
+#nullable enable
 using System;
+using System.Buffers.Binary;
 using System.IO;
+using System.Numerics;
+using System.Threading;
 using SevenZip.Compression.LZMA;
 
 
@@ -7,6 +11,218 @@ namespace AssetStudio
 {
     public static class SevenZipHelper
     {
+        public const int DefaultDictionarySize = 1 << 21;
+        private const int MinDictionarySize = 1 << 12;
+        private const int MaxDictionarySize = 1 << 27;
+
+        public static long StreamCompress(
+            Stream inStream,
+            Stream outStream,
+            long inSize = -1,
+            int dictionarySize = DefaultDictionarySize,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(inStream);
+            ArgumentNullException.ThrowIfNull(outStream);
+            if (inSize < -1)
+            {
+                throw new ArgumentOutOfRangeException(nameof(inSize), "Input size must be -1 (unknown) or non-negative.");
+            }
+            if (dictionarySize < MinDictionarySize || dictionarySize > MaxDictionarySize)
+            {
+                throw new ArgumentOutOfRangeException(nameof(dictionarySize), $"Dictionary size must be between {MinDictionarySize} and {MaxDictionarySize} bytes.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+
+            long sizeHint = inSize >= 0
+                ? inSize
+                : (inStream.CanSeek ? Math.Max(0L, inStream.Length - inStream.Position) : -1L);
+            int effectiveDictionarySize = ResolveEffectiveDictionarySize(dictionarySize, sizeHint);
+            bool writeEndMarker = inSize < 0;
+
+            using var encoder = new Encoder();
+            encoder.Configure(
+                dictionarySize: effectiveDictionarySize,
+                lc: 3,
+                lp: 0,
+                pb: 2,
+                numFastBytes: 32,
+                writeEndMarker: writeEndMarker);
+
+            encoder.WriteCoderProperties(outStream);
+
+            if (inSize >= 0)
+            {
+                using var boundedInput = new BoundedReadStream(inStream, inSize);
+                encoder.Code(boundedInput, outStream, inSize, -1, null, cancellationToken);
+                if (encoder.ProcessedInSize != inSize)
+                {
+                    throw new EndOfStreamException($"Unexpected end of input stream while compressing LZMA: read {encoder.ProcessedInSize} bytes, expected {inSize} bytes.");
+                }
+            }
+            else
+            {
+                encoder.Code(inStream, outStream, -1, -1, null, cancellationToken);
+            }
+
+            return checked(5L + encoder.EncodedBytesWritten);
+        }
+
+        public static long StreamCompressAlone(
+            Stream inStream,
+            Stream outStream,
+            long inSize,
+            int dictionarySize = DefaultDictionarySize,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(inStream);
+            ArgumentNullException.ThrowIfNull(outStream);
+            if (inSize < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(inSize), "LZMA-alone format requires a non-negative uncompressed size.");
+            }
+            if (dictionarySize < MinDictionarySize || dictionarySize > MaxDictionarySize)
+            {
+                throw new ArgumentOutOfRangeException(nameof(dictionarySize), $"Dictionary size must be between {MinDictionarySize} and {MaxDictionarySize} bytes.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+
+            int effectiveDictionarySize = ResolveEffectiveDictionarySize(dictionarySize, inSize);
+
+            using var encoder = new Encoder();
+            encoder.Configure(
+                dictionarySize: effectiveDictionarySize,
+                lc: 3,
+                lp: 0,
+                pb: 2,
+                numFastBytes: 32,
+                writeEndMarker: false);
+
+            encoder.WriteCoderProperties(outStream);
+
+            Span<byte> sizeHeader = stackalloc byte[8];
+            BinaryPrimitives.WriteInt64LittleEndian(sizeHeader, inSize);
+            outStream.Write(sizeHeader);
+
+            using var boundedInput = new BoundedReadStream(inStream, inSize);
+            encoder.Code(boundedInput, outStream, inSize, -1, null, cancellationToken);
+            if (encoder.ProcessedInSize != inSize)
+            {
+                throw new EndOfStreamException($"Unexpected end of input stream while compressing LZMA-alone: read {encoder.ProcessedInSize} bytes, expected {inSize} bytes.");
+            }
+
+            return checked(13L + encoder.EncodedBytesWritten);
+        }
+
+        internal static long StreamDecompressAlone(
+            Stream compressedStream,
+            Stream decompressedStream,
+            long compressedSize,
+            long maxDecompressedBytes,
+            long expectedUncompressedSize = -1,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(compressedStream);
+            ArgumentNullException.ThrowIfNull(decompressedStream);
+            if (compressedSize < 13)
+            {
+                throw new InvalidDataException($"Invalid LZMA-alone block size {compressedSize}.");
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+
+            long basePosition = compressedStream.CanSeek ? compressedStream.Position : 0;
+            if (compressedStream.CanSeek)
+            {
+                long available = Math.Max(0L, compressedStream.Length - basePosition);
+                if (compressedSize > available)
+                {
+                    throw new EndOfStreamException($"Unexpected end of LZMA-alone stream: expected {compressedSize} bytes, only {available} bytes remain.");
+                }
+            }
+
+            var properties = new byte[5];
+            if (compressedStream.ReadAtLeast(properties, 5, throwOnEndOfStream: false) != 5)
+            {
+                throw new EndOfStreamException("Input LZMA-alone stream is too short for properties header.");
+            }
+
+            Span<byte> sizeBytes = stackalloc byte[8];
+            if (compressedStream.ReadAtLeast(sizeBytes, 8, throwOnEndOfStream: false) != 8)
+            {
+                throw new EndOfStreamException("Input LZMA-alone stream is too short for uncompressed length header.");
+            }
+
+            long outSize = BinaryPrimitives.ReadInt64LittleEndian(sizeBytes);
+            if (outSize < 0)
+            {
+                throw new InvalidDataException($"Invalid LZMA-alone uncompressed size {outSize}.");
+            }
+            if (outSize > maxDecompressedBytes)
+            {
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.DecompressLimitExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Legacy bundle decompressed block size {outSize} exceeds configured limit of {maxDecompressedBytes} bytes.");
+            }
+            if (expectedUncompressedSize >= 0 && outSize != expectedUncompressedSize)
+            {
+                throw new InvalidDataException($"LZMA-alone uncompressed size {outSize} does not match expected size {expectedUncompressedSize}.");
+            }
+
+            var decoder = new Decoder();
+            try
+            {
+                decoder.SetDecoderProperties(properties);
+            }
+            catch (Exception ex) when (ex is SevenZip.InvalidParamException or SevenZip.DataErrorException)
+            {
+                throw new InvalidDataException($"Invalid LZMA decoder properties: {ex.Message}", ex);
+            }
+
+            long outStart = decompressedStream.CanSeek ? decompressedStream.Position : 0;
+            using (var boundedInput = new BoundedReadStream(compressedStream, compressedSize - 13))
+            {
+                try
+                {
+                    decoder.Code(boundedInput, decompressedStream, compressedSize - 13, outSize, null);
+                }
+                catch (Exception ex) when (ex is SevenZip.DataErrorException or SevenZip.InvalidParamException)
+                {
+                    throw new InvalidDataException($"LZMA decompression failed: {ex.Message}", ex);
+                }
+            }
+
+            if (decompressedStream.CanSeek && decompressedStream.Position - outStart != outSize)
+            {
+                throw new InvalidDataException($"LZMA decompression wrote {decompressedStream.Position - outStart} bytes, expected {outSize} bytes.");
+            }
+
+            if (compressedStream.CanSeek)
+            {
+                compressedStream.Position = basePosition + compressedSize;
+            }
+
+            return outSize;
+        }
+
+        private static int ResolveEffectiveDictionarySize(int requestedDictionarySize, long sizeHint)
+        {
+            if (sizeHint < 0)
+            {
+                return requestedDictionarySize;
+            }
+            if (sizeHint <= MinDictionarySize)
+            {
+                return MinDictionarySize;
+            }
+            if (sizeHint >= requestedDictionarySize)
+            {
+                return requestedDictionarySize;
+            }
+            ulong rounded = BitOperations.RoundUpToPowerOf2((ulong)sizeHint);
+            return (int)Math.Clamp(rounded, (ulong)MinDictionarySize, (ulong)requestedDictionarySize);
+        }
+
         public static MemoryStream StreamDecompress(MemoryStream inStream)
         {
             var decoder = new Decoder();

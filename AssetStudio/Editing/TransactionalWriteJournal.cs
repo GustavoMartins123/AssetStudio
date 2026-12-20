@@ -664,7 +664,7 @@ public static class TransactionalWriteJournal
 
             TargetContentKind kind = ClassifyWrittenTarget(fullPath, target, strictContainerTypeCheck);
 
-            if (kind == TargetContentKind.UnityFsBundle || kind == TargetContentKind.SerializedFile)
+            if (kind is TargetContentKind.UnityFsBundle or TargetContentKind.LegacyUnityBundle or TargetContentKind.SerializedFile)
             {
                 var verifyRes = await VerifyUnityContainerOnDiskAsync(fullPath, kind == TargetContentKind.UnityFsBundle, cancellationToken).ConfigureAwait(false);
                 if (!verifyRes.IsValid)
@@ -1005,6 +1005,7 @@ public static class TransactionalWriteJournal
     {
         GenericFile,
         UnityFsBundle,
+        LegacyUnityBundle,
         SerializedFile,
         ExternalResourceStream,
         AddressablesCatalog,
@@ -1031,15 +1032,15 @@ public static class TransactionalWriteJournal
         }
 
         byte[] header = ReadHeaderBytes(fullPath, 512, out long fileLength);
-        if (header.Length >= 8 && header.AsSpan(0, 8).SequenceEqual("UnityFS\0"u8))
+        if (TryClassifyUnityBundleHeader(header, out var bundleKind))
         {
-            return TargetContentKind.UnityFsBundle;
+            return bundleKind;
         }
         if (header.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(0, 4)) == AddressablesCatalogDependencyResolver.BinaryCatalogMagic)
         {
             return TargetContentKind.AddressablesCatalog;
         }
-        if (header.Length >= 48 && UnityHeaderProbe.IsSerializedFileHeader(header, fileLength))
+        if (header.Length >= 16 && UnityHeaderProbe.IsSerializedFileHeader(header, fileLength))
         {
             return TargetContentKind.SerializedFile;
         }
@@ -1050,6 +1051,25 @@ public static class TransactionalWriteJournal
 
         if (strictContainerTypeCheck || target.RequireContainerReopen)
         {
+            // If a backup exists and the original file was a valid Unity container or Addressables catalog,
+            // enforce that the written replacement is also a valid Unity container / catalog.
+            if (!string.IsNullOrWhiteSpace(target.BackupPath) && File.Exists(target.BackupPath))
+            {
+                byte[] origHeader = ReadHeaderBytes(target.BackupPath, 512, out long origFileLength);
+                if (TryClassifyUnityBundleHeader(origHeader, out var origBundleKind))
+                {
+                    return origBundleKind;
+                }
+                if (origHeader.Length >= 16 && UnityHeaderProbe.IsSerializedFileHeader(origHeader, origFileLength))
+                {
+                    return TargetContentKind.SerializedFile;
+                }
+                if (origHeader.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(origHeader.AsSpan(0, 4)) == AddressablesCatalogDependencyResolver.BinaryCatalogMagic)
+                {
+                    return TargetContentKind.AddressablesCatalog;
+                }
+            }
+
             if (ext.Equals(".bundle", StringComparison.OrdinalIgnoreCase)
                 || ext.Equals(".unity3d", StringComparison.OrdinalIgnoreCase))
             {
@@ -1069,28 +1089,29 @@ public static class TransactionalWriteJournal
             {
                 return TargetContentKind.AddressablesCatalog;
             }
-
-            // If a backup exists and the original file was a valid Unity container or Addressables catalog,
-            // enforce that the written replacement is also a valid Unity container / catalog.
-            if (!string.IsNullOrWhiteSpace(target.BackupPath) && File.Exists(target.BackupPath))
-            {
-                byte[] origHeader = ReadHeaderBytes(target.BackupPath, 512, out long origFileLength);
-                if (origHeader.Length >= 8 && origHeader.AsSpan(0, 8).SequenceEqual("UnityFS\0"u8))
-                {
-                    return TargetContentKind.UnityFsBundle;
-                }
-                if (origHeader.Length >= 48 && UnityHeaderProbe.IsSerializedFileHeader(origHeader, origFileLength))
-                {
-                    return TargetContentKind.SerializedFile;
-                }
-                if (origHeader.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(origHeader.AsSpan(0, 4)) == AddressablesCatalogDependencyResolver.BinaryCatalogMagic)
-                {
-                    return TargetContentKind.AddressablesCatalog;
-                }
-            }
         }
 
         return TargetContentKind.GenericFile;
+    }
+
+    private static bool TryClassifyUnityBundleHeader(ReadOnlySpan<byte> header, out TargetContentKind kind)
+    {
+        if (UnityHeaderProbe.TryProbeUnityBundleSignature(header, out var signatureKind, out _, out _))
+        {
+            if (signatureKind == UnityBundleSignatureKind.UnityFS)
+            {
+                kind = TargetContentKind.UnityFsBundle;
+                return true;
+            }
+            if (signatureKind is UnityBundleSignatureKind.UnityWeb or UnityBundleSignatureKind.UnityRaw)
+            {
+                kind = TargetContentKind.LegacyUnityBundle;
+                return true;
+            }
+        }
+
+        kind = TargetContentKind.GenericFile;
+        return false;
     }
 
     private static bool LooksLikeAddressablesCatalogJson(string fileName, byte[] header)
@@ -1109,8 +1130,8 @@ public static class TransactionalWriteJournal
     private static bool HasUnityContainerHeader(string path)
     {
         byte[] header = ReadHeaderBytes(path, 512, out long fileLength);
-        return (header.Length >= 8 && header.AsSpan(0, 8).SequenceEqual("UnityFS\0"u8))
-            || (header.Length >= 48 && UnityHeaderProbe.IsSerializedFileHeader(header, fileLength));
+        return TryClassifyUnityBundleHeader(header, out _)
+            || (header.Length >= 16 && UnityHeaderProbe.IsSerializedFileHeader(header, fileLength));
     }
 
     private static bool MatchesResourceFileName(string? streamPath, string expectedFileName)

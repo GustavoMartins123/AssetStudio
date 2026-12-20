@@ -137,7 +137,7 @@ public sealed class UnitySplitArchive : IDisposable
     {
         var inner = AssetEditCapabilityRegistry.ProbeContainerCapabilities(LogicalPath);
         if (inner.StorageKind is not (ContainerStorageKind.StandaloneSerializedFile or ContainerStorageKind.UnityFsBundle
-            or ContainerStorageKind.EncryptedUnityFsReversible))
+            or ContainerStorageKind.EncryptedUnityFsReversible or ContainerStorageKind.LegacyUnityWebOrRaw))
             throw new InvalidDataException($"Invalid split archive payload. {inner.DiagnosticReason}");
         return inner with
         {

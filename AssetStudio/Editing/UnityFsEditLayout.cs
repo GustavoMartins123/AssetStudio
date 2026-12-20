@@ -16,6 +16,9 @@ internal sealed class UnityFsEditLayout
     private readonly long _paddingStart;
     private (long Offset, long Length)[]? _gaps;
 
+    internal string Signature { get; }
+    internal bool IsLegacyWebOrRawV6 { get; }
+    internal byte? TrailingHeaderByte { get; }
     internal byte[] HeaderBytes { get; }
     internal int SizeFieldOffset { get; }
     internal byte[] DirectoryTrailer { get; set; } = [];
@@ -30,6 +33,8 @@ internal sealed class UnityFsEditLayout
             throw new NotSupportedException("Unsupported UnityFS flags, metadata size or multi-bundle input.");
 
         _source = source;
+        Signature = header.signature;
+        IsLegacyWebOrRawV6 = header.signature is "UnityWeb" or "UnityRaw" or "TuanjieWeb" && header.version == 6;
         ExplicitOffsets = header.version == 9;
         SizeFieldOffset = checked((int)sizePosition);
         long headerLength = source.Position;
@@ -40,6 +45,12 @@ internal sealed class UnityFsEditLayout
         source.Position = 0;
         source.ReadExactly(HeaderBytes);
         source.Position = saved;
+        if (IsLegacyWebOrRawV6)
+        {
+            if (HeaderBytes.Length != SizeFieldOffset + 21)
+                throw new InvalidDataException($"Unexpected {header.signature} v6 header length {HeaderBytes.Length}.");
+            TrailingHeaderByte = HeaderBytes[SizeFieldOffset + 20];
+        }
         bool atEnd = (header.flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0;
         _paddingStart = headerLength + (atEnd ? 0 : header.compressedBlocksInfoSize);
         _dataEnd = header.size - (atEnd ? header.compressedBlocksInfoSize : 0);

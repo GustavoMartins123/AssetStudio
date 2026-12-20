@@ -56,11 +56,64 @@ namespace AssetStudio
         public IReadOnlyList<DetectedCipherCandidate>? CandidateAlgorithms { get; }
     }
 
+    public enum UnityBundleSignatureKind
+    {
+        Unknown = 0,
+        UnityFS = 1,
+        UnityWeb = 2,
+        UnityRaw = 3,
+        UnityArchive = 4
+    }
+
     public static class UnityHeaderProbe
     {
         public const int DefaultProbeBufferSize = 4096;
         private static readonly byte[] UnityFsMagicWithNull = { (byte)'U', (byte)'n', (byte)'i', (byte)'t', (byte)'y', (byte)'F', (byte)'S', 0 };
         private static readonly string[] KnownBundleSignatures = { "UnityFS", "UnityWeb", "UnityRaw", "UnityArchive" };
+
+        public static bool TryProbeUnityBundleSignature(
+            ReadOnlySpan<byte> header,
+            out UnityBundleSignatureKind kind,
+            out string signature,
+            out uint formatVersion)
+        {
+            if (header.Length >= 8 && header.Slice(0, 8).SequenceEqual("UnityFS\0"u8))
+            {
+                kind = UnityBundleSignatureKind.UnityFS;
+                signature = "UnityFS";
+                formatVersion = header.Length >= 12 ? ReadUInt32BigEndian(header, 8) : 0u;
+                return true;
+            }
+
+            if (header.Length >= 9 && header.Slice(0, 9).SequenceEqual("UnityWeb\0"u8))
+            {
+                kind = UnityBundleSignatureKind.UnityWeb;
+                signature = "UnityWeb";
+                formatVersion = header.Length >= 13 ? ReadUInt32BigEndian(header, 9) : 0u;
+                return true;
+            }
+
+            if (header.Length >= 9 && header.Slice(0, 9).SequenceEqual("UnityRaw\0"u8))
+            {
+                kind = UnityBundleSignatureKind.UnityRaw;
+                signature = "UnityRaw";
+                formatVersion = header.Length >= 13 ? ReadUInt32BigEndian(header, 9) : 0u;
+                return true;
+            }
+
+            if (header.Length >= 13 && header.Slice(0, 13).SequenceEqual("UnityArchive\0"u8))
+            {
+                kind = UnityBundleSignatureKind.UnityArchive;
+                signature = "UnityArchive";
+                formatVersion = header.Length >= 17 ? ReadUInt32BigEndian(header, 13) : 0u;
+                return true;
+            }
+
+            kind = UnityBundleSignatureKind.Unknown;
+            signature = string.Empty;
+            formatVersion = 0u;
+            return false;
+        }
 
         public static uint ReadUInt32BigEndian(ReadOnlySpan<byte> buffer, int offset)
             => BinaryPrimitives.ReadUInt32BigEndian(buffer.Slice(offset, 4));
@@ -161,7 +214,7 @@ namespace AssetStudio
 
         public static bool IsSerializedFileHeader(ReadOnlySpan<byte> header, long actualFileSize)
         {
-            if (actualFileSize < 20 || header.Length < 20)
+            if (actualFileSize < 16 || header.Length < 16)
             {
                 return false;
             }
@@ -172,6 +225,23 @@ namespace AssetStudio
             long dataOffset = ReadUInt32BigEndian(header, 12);
 
             if (version == 0 || version > 64)
+            {
+                return false;
+            }
+
+            if (version < 9)
+            {
+                if (metadataSize == 0 || fileSize != actualFileSize || metadataSize > actualFileSize - 16)
+                {
+                    return false;
+                }
+
+                long metadataPos = fileSize - metadataSize;
+                return metadataPos >= 16
+                    && (dataOffset == 0 || (dataOffset >= 16 && dataOffset <= metadataPos));
+            }
+
+            if (actualFileSize < 20 || header.Length < 20)
             {
                 return false;
             }

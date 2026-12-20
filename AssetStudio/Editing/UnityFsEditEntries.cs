@@ -11,34 +11,47 @@ namespace AssetStudio.Editing;
 internal static class UnityFsEditEntries
 {
     internal static UnityFsRepackResult Repack(string sourcePath, string outputPath,
-        Func<BundleFile, IReadOnlyList<UnityFsEntryMutation>> buildMutations, UnityFsCompressionMode compression,
+        Func<BundleFile, IReadOnlyList<UnityFsEntryMutation>> buildMutations, UnityFsCompressionMode? compression = null,
         CancellationToken cancellationToken = default) =>
-        UnityFsBundleRepacker.RepackBundleStreaming(sourcePath, outputPath,
+        BundleRepackDispatcher.RepackBundleStreaming(sourcePath, outputPath,
             bundle => UnityFsBundleRepacker.ConvertToStreamMutations(buildMutations(bundle)),
             compression, cancellationToken: cancellationToken);
 
     internal static UnityFsRepackResult RepackStreaming(string sourcePath, string outputPath,
-        Func<BundleFile, IReadOnlyList<UnityFsStreamEntryMutation>> buildMutations, UnityFsCompressionMode compression,
+        Func<BundleFile, IReadOnlyList<UnityFsStreamEntryMutation>> buildMutations, UnityFsCompressionMode? compression = null,
         bool overwriteOutput = false, CancellationToken cancellationToken = default) =>
-        UnityFsBundleRepacker.RepackBundleStreaming(sourcePath, outputPath, buildMutations,
+        BundleRepackDispatcher.RepackBundleStreaming(sourcePath, outputPath, buildMutations,
             compression, overwriteOutput: overwriteOutput, cancellationToken: cancellationToken);
 
     internal static BundleFile.Node FindNode(BundleFile bundle, string name)
     {
         ArgumentNullException.ThrowIfNull(bundle);
         if (string.IsNullOrEmpty(name))
-            throw new ArgumentException("UnityFS entry name is required.", nameof(name));
+            throw new ArgumentException("Bundle entry name is required.", nameof(name));
         return bundle.DirectoryNodes.SingleOrDefault(n => n.path == name)
-            ?? throw new InvalidDataException($"No UnityFS entry named '{name}'.");
+            ?? throw new InvalidDataException($"No bundle entry named '{name}'.");
+    }
+
+    internal static bool IsSerializedNode(BundleFile bundle, BundleFile.Node node)
+    {
+        ArgumentNullException.ThrowIfNull(bundle);
+        ArgumentNullException.ThrowIfNull(node);
+        return bundle.IsLegacyWebOrRawBundle
+            ? !IsStreamingResourcePath(node.path)
+            : (node.flags & 4) != 0;
     }
 
     internal static BundleFile.Node SerializedNode(BundleFile bundle, string name)
     {
         var entry = FindNode(bundle, name);
-        if ((entry.flags & 4) == 0)
-            throw new InvalidDataException($"UnityFS entry '{name}' is not marked as serialized.");
+        if (!IsSerializedNode(bundle, entry))
+            throw new InvalidDataException($"Bundle entry '{name}' is not marked as serialized.");
         return entry;
     }
+
+    private static bool IsStreamingResourcePath(string path) =>
+        path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
+        || path.EndsWith(".resource", StringComparison.OrdinalIgnoreCase);
 
     internal static Stream OpenEntryStream(BundleFile bundle, BundleFile.Node node)
     {

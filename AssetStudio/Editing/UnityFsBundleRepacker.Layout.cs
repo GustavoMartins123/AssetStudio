@@ -51,6 +51,11 @@ public static partial class UnityFsBundleRepacker
         return table;
     }
 
+    private static UnityFsCompressionMode GetBlocksInfoCompressionMode(UnityFsCompressionMode storageCompression) =>
+        storageCompression == UnityFsCompressionMode.Lzma
+            ? UnityFsCompressionMode.Lz4HC
+            : storageCompression;
+
     private static uint WriteContainer(
         string containerPath, string blocksPath, ArchiveFlags sourceFlags, UnityFsEditLayout layout,
         byte[] table, UnityFsCompressionMode compression, long blocksLength, CancellationToken cancellationToken,
@@ -59,14 +64,15 @@ public static partial class UnityFsBundleRepacker
         byte[]? encoded = null;
         try
         {
+            UnityFsCompressionMode tableCompression = GetBlocksInfoCompressionMode(compression);
             int tableSize = table.Length;
-            if (compression != UnityFsCompressionMode.None)
+            if (tableCompression != UnityFsCompressionMode.None)
             {
-                encoded = ArrayPool<byte>.Shared.Rent(GetMaxCompressedBlockSize(table.Length, compression));
-                tableSize = EncodeBlock(table, encoded, compression, zstdEncoder: null);
+                encoded = ArrayPool<byte>.Shared.Rent(GetMaxCompressedBlockSize(table.Length, tableCompression));
+                tableSize = EncodeBlock(table, encoded, tableCompression, zstdEncoder: null);
             }
 
-            ArchiveFlags flags = (sourceFlags & ~ArchiveFlags.CompressionTypeMask) | (ArchiveFlags)compression;
+            ArchiveFlags flags = (sourceFlags & ~ArchiveFlags.CompressionTypeMask) | (ArchiveFlags)tableCompression;
             bool atEnd = (flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0;
             byte[] header = (byte[])layout.HeaderBytes.Clone();
             int paddingSize = (flags & ArchiveFlags.BlockInfoNeedPaddingAtStart) != 0
@@ -133,8 +139,12 @@ public static partial class UnityFsBundleRepacker
         var before = source.EditLayout!;
         var after = reopened.EditLayout!;
         int offset = before.SizeFieldOffset;
-        var expectedFlags = (source.m_Header.flags & ~ArchiveFlags.CompressionTypeMask) | (ArchiveFlags)compression;
+        UnityFsCompressionMode tableCompression = GetBlocksInfoCompressionMode(compression);
+        var expectedFlags = (source.m_Header.flags & ~ArchiveFlags.CompressionTypeMask) | (ArchiveFlags)tableCompression;
         if (reopened.m_Header.flags != expectedFlags || after.SizeFieldOffset != offset
+            || !string.Equals(reopened.m_Header.signature, source.m_Header.signature, StringComparison.Ordinal)
+            || reopened.m_Header.version != source.m_Header.version
+            || after.TrailingHeaderByte != before.TrailingHeaderByte
             || !after.HeaderBytes.AsSpan(0, offset).SequenceEqual(before.HeaderBytes.AsSpan(0, offset))
             || !after.HeaderBytes.AsSpan(offset + 20).SequenceEqual(before.HeaderBytes.AsSpan(offset + 20))
             || !after.DirectoryTrailer.AsSpan().SequenceEqual(before.DirectoryTrailer)

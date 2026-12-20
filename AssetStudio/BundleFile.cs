@@ -40,6 +40,75 @@ namespace AssetStudio
         Lzham
     }
 
+    internal sealed class LegacyBundleEditLayout
+    {
+        internal string Signature { get; }
+        internal uint Version { get; }
+        internal string UnityVersion { get; }
+        internal string UnityRevision { get; }
+        internal bool HasHashAndCrc { get; }
+        internal byte[] Hash { get; }
+        internal uint Crc { get; }
+        internal uint MinimumStreamedBytes { get; }
+        internal uint HeaderSize { get; }
+        internal byte[] HeaderPaddingBytes { get; }
+        internal uint NumberOfLevelsToDownloadBeforeStreaming { get; }
+        internal (uint CompressedSize, uint UncompressedSize)[] Levels { get; }
+        internal bool HasCompleteFileSize { get; }
+        internal uint CompleteFileSize { get; }
+        internal bool HasFileInfoHeaderSize { get; }
+        internal uint FileInfoHeaderSize { get; }
+        internal long OriginalDirectoryTableEnd { get; private set; }
+        internal (string Path, long Offset, long Size)[] OriginalEntries { get; private set; } = Array.Empty<(string, long, long)>();
+
+        internal LegacyBundleEditLayout(
+            string signature,
+            uint version,
+            string unityVersion,
+            string unityRevision,
+            bool hasHashAndCrc,
+            byte[] hash,
+            uint crc,
+            uint minimumStreamedBytes,
+            uint headerSize,
+            byte[] headerPaddingBytes,
+            uint numberOfLevelsToDownloadBeforeStreaming,
+            (uint CompressedSize, uint UncompressedSize)[] levels,
+            bool hasCompleteFileSize,
+            uint completeFileSize,
+            bool hasFileInfoHeaderSize,
+            uint fileInfoHeaderSize)
+        {
+            Signature = signature;
+            Version = version;
+            UnityVersion = unityVersion;
+            UnityRevision = unityRevision;
+            HasHashAndCrc = hasHashAndCrc;
+            Hash = hash;
+            Crc = crc;
+            MinimumStreamedBytes = minimumStreamedBytes;
+            HeaderSize = headerSize;
+            HeaderPaddingBytes = headerPaddingBytes;
+            NumberOfLevelsToDownloadBeforeStreaming = numberOfLevelsToDownloadBeforeStreaming;
+            Levels = levels;
+            HasCompleteFileSize = hasCompleteFileSize;
+            CompleteFileSize = completeFileSize;
+            HasFileInfoHeaderSize = hasFileInfoHeaderSize;
+            FileInfoHeaderSize = fileInfoHeaderSize;
+        }
+
+        internal void CaptureDirectoryInfo(long directoryTableEnd, BundleFile.Node[] nodes)
+        {
+            OriginalDirectoryTableEnd = directoryTableEnd;
+            var entries = new (string Path, long Offset, long Size)[nodes.Length];
+            for (int i = 0; i < nodes.Length; i++)
+            {
+                entries[i] = (nodes[i].path, nodes[i].offset, nodes[i].size);
+            }
+            OriginalEntries = entries;
+        }
+    }
+
     public class BundleFile : IDisposable
     {
         public static bool LowMemoryMode { get; set; } = true;
@@ -106,6 +175,9 @@ namespace AssetStudio
         internal byte[] UncompressedDataHash { get; private set; } = Array.Empty<byte>();
         internal IReadOnlyList<StorageBlock> StorageBlocks => m_BlocksInfo;
         internal UnityFsEditLayout? EditLayout { get; }
+        internal LegacyBundleEditLayout? LegacyEditLayout { get; private set; }
+        public bool IsLegacyWebOrRawBundle => m_Header.signature is "UnityWeb" or "UnityRaw" && m_Header.version != 6;
+        public bool IsLegacyWebOrRawV6Bundle => m_Header.signature is "UnityWeb" or "UnityRaw" or "TuanjieWeb" && m_Header.version == 6;
         private readonly bool allowParallelDecompression;
         private readonly long? lowMemoryThresholdOverride;
         private readonly AssetReaderLimits readerLimits;
@@ -234,7 +306,7 @@ namespace AssetStudio
             bool validateEditLayout = true) =>
             new(reader, null, false, 0L, false, false, null, limits, metadataOnly: true, validateEditLayout: validateEditLayout);
 
-        internal static bool TryProbeUnityFsMetadata(
+        internal static bool TryProbeBundleMetadata(
             string path,
             [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BundleFile? bundle,
             out string? error,
@@ -256,7 +328,7 @@ namespace AssetStudio
                 using var reader = FileReader.OpenPlain(fullPath, fs);
                 if (reader.FileType != FileType.BundleFile)
                 {
-                    error = $"File '{Path.GetFileName(fullPath)}' is not a UnityFS bundle.";
+                    error = $"File '{Path.GetFileName(fullPath)}' is not a Unity bundle.";
                     return false;
                 }
 
@@ -269,6 +341,14 @@ namespace AssetStudio
                 return false;
             }
         }
+
+        internal static bool TryProbeUnityFsMetadata(
+            string path,
+            [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out BundleFile? bundle,
+            out string? error,
+            AssetReaderLimits? limits = null,
+            bool validateEditLayout = true) =>
+            TryProbeBundleMetadata(path, out bundle, out error, limits, validateEditLayout);
 
         private BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache,
             bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit, AssetReaderLimits? limits, MemoryBudgetTracker? memoryBudget = null, bool readLargeBundlesInPlace = false,
@@ -306,10 +386,20 @@ namespace AssetStudio
             m_Header.unityVersion = reader.ReadStringToNull();
             m_Header.unityRevision = reader.ReadStringToNull();
             EngineVariant = TuanjieDetector.DetectVariant(m_Header.unityRevision);
-            if (metadataOnly && m_Header.signature != "UnityFS")
-                throw new NotSupportedException($"Metadata probe is only supported for UnityFS bundles (got {m_Header.signature} v{m_Header.version}).");
-            if (editing && (m_Header.signature != "UnityFS" || !EditFormatCapabilities.SupportsUnityFS(m_Header.version)))
-                throw new NotSupportedException($"Editing is not supported for {m_Header.signature} v{m_Header.version}.");
+            bool isUnityFs = m_Header.signature == "UnityFS";
+            bool isLegacyWebOrRawV6 = m_Header.signature is "UnityWeb" or "UnityRaw" or "TuanjieWeb" && m_Header.version == 6;
+            bool isLegacyWebOrRaw = m_Header.signature is "UnityWeb" or "UnityRaw" && m_Header.version != 6;
+            if (metadataOnly && !isUnityFs && !isLegacyWebOrRawV6 && !isLegacyWebOrRaw)
+                throw new NotSupportedException($"Metadata probe is not supported for {m_Header.signature} v{m_Header.version}.");
+            if (editing)
+            {
+                bool supportedForEdit =
+                    (isUnityFs && EditFormatCapabilities.SupportsUnityFS(m_Header.version))
+                    || (isLegacyWebOrRawV6 && EditFormatCapabilities.SupportsUnityWebOrRaw(m_Header.version))
+                    || (isLegacyWebOrRaw && EditFormatCapabilities.SupportsUnityWebOrRaw(m_Header.version));
+                if (!supportedForEdit)
+                    throw new NotSupportedException($"Editing is not supported for {m_Header.signature} v{m_Header.version}.");
+            }
             switch (m_Header.signature)
             {
                 case "UnityArchive":
@@ -322,7 +412,47 @@ namespace AssetStudio
                         {
                             goto case "UnityFS";
                         }
-                        ReadHeaderAndBlocksInfo(reader);
+                        ReadHeaderAndBlocksInfo(reader, captureEditLayout: editing || metadataOnly);
+                        PayloadDataStart = m_Header.size;
+                        if (metadataOnly)
+                        {
+                            ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: true);
+                            if (validateEditLayout)
+                            {
+                                ValidateLegacyEditContainerBounds(reader);
+                            }
+                            break;
+                        }
+                        if (streamingEdit)
+                        {
+                            ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
+                            ValidateLegacyEditContainerBounds(reader);
+                            LoadLegacyBundleForStreamingEdit(reader);
+                            break;
+                        }
+                        if (editSizeLimit.HasValue)
+                        {
+                            ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
+                            ValidateLegacyEditContainerBounds(reader);
+                            long size = m_BlocksInfo.Sum(b => (long)b.uncompressedSize);
+                            if (size > editSizeLimit.Value)
+                            {
+                                throw new NotSupportedException("Decompressed bundle exceeds the requested editing size limit.");
+                            }
+                            var data = new MemoryStream((int)Math.Min(size, 1L << 20));
+                            try
+                            {
+                                ReadBlocksAndDirectory(reader, data);
+                                ReadFiles(data, reader.FullPath);
+                                BlocksStream = data;
+                            }
+                            catch
+                            {
+                                data.Dispose();
+                                throw;
+                            }
+                            break;
+                        }
                         ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
                         if (decompressionCache != null
                             && HasCompressedBlocks()
@@ -720,21 +850,30 @@ namespace AssetStudio
             fileList = DecompressedBundleCache.CreateStreamFiles(cachedBlocksPath, blocksLength, m_DirectoryInfo);
         }
 
-        private void ReadHeaderAndBlocksInfo(EndianBinaryReader reader)
+        private void ReadHeaderAndBlocksInfo(EndianBinaryReader reader, bool captureEditLayout = false)
         {
-            if (m_Header.version >= 4)
+            bool hasHashAndCrc = m_Header.version >= 4;
+            byte[] hash = Array.Empty<byte>();
+            uint crc = 0;
+            if (hasHashAndCrc)
             {
-                var hash = reader.ReadBytes(16);
-                var crc = reader.ReadUInt32();
+                hash = reader.ReadBytes(16);
+                if (hash.Length != 16)
+                {
+                    throw new EndOfStreamException("Unexpected end of legacy bundle header while reading v4 hash.");
+                }
+                crc = reader.ReadUInt32();
             }
-            var minimumStreamedBytes = reader.ReadUInt32();
-            m_Header.size = reader.ReadUInt32();
-            var numberOfLevelsToDownloadBeforeStreaming = reader.ReadUInt32();
-            var levelCount = reader.ReadInt32();
+            uint minimumStreamedBytes = reader.ReadUInt32();
+            uint headerSize = reader.ReadUInt32();
+            m_Header.size = headerSize;
+            uint numberOfLevelsToDownloadBeforeStreaming = reader.ReadUInt32();
+            int levelCount = reader.ReadInt32();
             if (levelCount < 0 || (long)levelCount * 8 > reader.BaseStream.Length - reader.Position)
             {
                 throw new InvalidDataException($"Invalid bundle level count {levelCount}.");
             }
+            var levels = captureEditLayout ? new (uint CompressedSize, uint UncompressedSize)[levelCount] : null;
             m_BlocksInfo = levelCount > 0 ? new StorageBlock[1] : Array.Empty<StorageBlock>();
             for (int i = 0; i < levelCount; i++)
             {
@@ -743,31 +882,191 @@ namespace AssetStudio
                     compressedSize = reader.ReadUInt32(),
                     uncompressedSize = reader.ReadUInt32(),
                 };
+                if (levels != null)
+                {
+                    levels[i] = (storageBlock.compressedSize, storageBlock.uncompressedSize);
+                }
                 if (i == levelCount - 1)
                 {
                     m_BlocksInfo[0] = storageBlock;
                 }
             }
+            bool hasCompleteFileSize = m_Header.version >= 2;
             uint completeFileSize = 0;
-            if (m_Header.version >= 2)
+            if (hasCompleteFileSize)
             {
                 completeFileSize = reader.ReadUInt32();
             }
-            if (m_Header.version >= 3)
+            bool hasFileInfoHeaderSize = m_Header.version >= 3;
+            uint fileInfoHeaderSize = 0;
+            if (hasFileInfoHeaderSize)
             {
-                var fileInfoHeaderSize = reader.ReadUInt32();
+                fileInfoHeaderSize = reader.ReadUInt32();
             }
+            long headerFieldsEnd = reader.Position;
             if (m_Header.size < 0 || (reader.BaseStream.CanSeek && m_Header.size > reader.BaseStream.Length))
             {
                 throw new InvalidDataException($"Invalid legacy bundle header size {m_Header.size}.");
             }
+            if (captureEditLayout)
+            {
+                if (headerSize < headerFieldsEnd)
+                {
+                    throw new InvalidDataException($"Invalid legacy bundle header size {headerSize} (header fields end at {headerFieldsEnd}).");
+                }
+                byte[] headerPaddingBytes = Array.Empty<byte>();
+                if (headerSize > headerFieldsEnd)
+                {
+                    int padLen = checked((int)(headerSize - headerFieldsEnd));
+                    headerPaddingBytes = reader.ReadBytes(padLen);
+                    if (headerPaddingBytes.Length != padLen)
+                    {
+                        throw new EndOfStreamException("Unexpected end of legacy bundle header padding.");
+                    }
+                }
+                LegacyEditLayout = new LegacyBundleEditLayout(
+                    m_Header.signature,
+                    m_Header.version,
+                    m_Header.unityVersion,
+                    m_Header.unityRevision,
+                    hasHashAndCrc,
+                    hasHashAndCrc ? hash : Array.Empty<byte>(),
+                    crc,
+                    minimumStreamedBytes,
+                    headerSize,
+                    headerPaddingBytes,
+                    numberOfLevelsToDownloadBeforeStreaming,
+                    levels!,
+                    hasCompleteFileSize,
+                    completeFileSize,
+                    hasFileInfoHeaderSize,
+                    fileInfoHeaderSize);
+            }
             long computedLegacyEnd = m_BlocksInfo.Length > 0
                 ? m_Header.size + m_BlocksInfo[0].compressedSize
                 : m_Header.size;
-            LegacyCompleteFileSize = m_Header.version >= 2 && completeFileSize >= m_Header.size
+            LegacyCompleteFileSize = hasCompleteFileSize && completeFileSize >= m_Header.size
                 ? completeFileSize
                 : computedLegacyEnd;
             reader.Position = m_Header.size;
+        }
+
+        private void ValidateLegacyEditContainerBounds(FileReader reader)
+        {
+            if (LegacyEditLayout == null)
+            {
+                throw new InvalidOperationException("Legacy bundle layout was not captured for editing.");
+            }
+            if (m_BlocksInfo.Length == 0)
+            {
+                throw new InvalidDataException($"Legacy {m_Header.signature} bundle has no storage levels.");
+            }
+            if (reader.BaseStream.CanSeek)
+            {
+                long expectedEnd = checked(m_Header.size + m_BlocksInfo[0].compressedSize);
+                if (expectedEnd > reader.BaseStream.Length)
+                {
+                    throw new EndOfStreamException($"Legacy {m_Header.signature} bundle is truncated: expected {expectedEnd} bytes, stream length is {reader.BaseStream.Length}.");
+                }
+                if (expectedEnd != reader.BaseStream.Length)
+                {
+                    throw new NotSupportedException($"Legacy {m_Header.signature} bundle declared length {expectedEnd} does not match stream length {reader.BaseStream.Length} (multi-bundle or trailing data is not supported for editing).");
+                }
+            }
+            if (m_Header.signature == "UnityRaw" && m_BlocksInfo[0].compressedSize != m_BlocksInfo[0].uncompressedSize)
+            {
+                throw new InvalidDataException($"Legacy UnityRaw block size mismatch (compressed {m_BlocksInfo[0].compressedSize}, uncompressed {m_BlocksInfo[0].uncompressedSize}).");
+            }
+        }
+
+        private void LoadLegacyBundleForStreamingEdit(FileReader reader)
+        {
+            if (m_Header.signature == "UnityRaw")
+            {
+                long payloadSize = m_BlocksInfo[0].compressedSize;
+                var rawStream = new SubStream(reader.BaseStream, m_Header.size, payloadSize, leaveOpen: true);
+                try
+                {
+                    TotalUncompressedBytes = payloadSize;
+                    ReadLegacyDirectoryInfo(rawStream, strictPaths: true);
+                    var rawFiles = new StreamFile[m_DirectoryInfo.Length];
+                    for (int i = 0; i < m_DirectoryInfo.Length; i++)
+                    {
+                        var node = m_DirectoryInfo[i];
+                        if (node.offset < 0 || node.size < 0 || node.offset > payloadSize - node.size)
+                        {
+                            throw new InvalidDataException($"Invalid bundle node '{node.path}' range (offset {node.offset}, size {node.size}, stream length {payloadSize}).");
+                        }
+                        rawFiles[i] = new StreamFile
+                        {
+                            path = node.path,
+                            fileName = Path.GetFileName(node.path.Replace('\\', '/')),
+                            stream = new SubStream(rawStream, node.offset, node.size, syncRoot: rawStream.SyncRoot, leaveOpen: true)
+                        };
+                    }
+                    fileList = rawFiles;
+                    BlocksStream = rawStream;
+                    UsedLazyBlockDecompression = true;
+                }
+                catch
+                {
+                    rawStream.Dispose();
+                    throw;
+                }
+                return;
+            }
+
+            if (m_Header.signature == "UnityWeb")
+            {
+                long expectedUncompressed = m_BlocksInfo[0].uncompressedSize;
+                var tempStream = CreateTemporaryStream(reader.FullPath, "legacy-blocks", expectedUncompressed);
+                try
+                {
+                    reader.Position = m_Header.size;
+                    long maxDecompressed = Math.Min(readerLimits.MaxBlockDecompressedBytes, readerLimits.MaxBundleTotalDecompressedBytes);
+                    long decompressed = SevenZipHelper.StreamDecompressAlone(
+                        reader.BaseStream,
+                        tempStream,
+                        m_BlocksInfo[0].compressedSize,
+                        maxDecompressed,
+                        expectedUncompressedSize: expectedUncompressed > 0 ? expectedUncompressed : -1);
+                    tempStream.Flush();
+                    TotalUncompressedBytes = decompressed;
+                    ReadLegacyDirectoryInfo(tempStream, strictPaths: true);
+                    ReadFiles(tempStream, reader.FullPath);
+                    BlocksStream = tempStream;
+                }
+                catch
+                {
+                    tempStream.Dispose();
+                    throw;
+                }
+                return;
+            }
+
+            throw new NotSupportedException($"Streaming edit is not supported for legacy bundle signature '{m_Header.signature}'.");
+        }
+
+        private void ReadLegacyDirectoryInfo(Stream blocksStream, bool strictPaths)
+        {
+            blocksStream.Position = 0;
+            var blocksReader = new EndianBinaryReader(blocksStream);
+            int nodesCount = blocksReader.ReadInt32();
+            if (nodesCount < 0 || (long)nodesCount * 9 > blocksStream.Length - blocksStream.Position)
+            {
+                throw new InvalidDataException($"Invalid bundle directory node count {nodesCount}.");
+            }
+            m_DirectoryInfo = new Node[nodesCount];
+            for (int i = 0; i < nodesCount; i++)
+            {
+                m_DirectoryInfo[i] = new Node
+                {
+                    path = strictPaths ? UnityFsEditLayout.ReadDirectoryPath(blocksReader) : blocksReader.ReadStringToNull(),
+                    offset = blocksReader.ReadUInt32(),
+                    size = blocksReader.ReadUInt32()
+                };
+            }
+            LegacyEditLayout?.CaptureDirectoryInfo(blocksReader.Position, m_DirectoryInfo);
         }
 
         private Stream CreateBlocksStream(FileReader reader, out bool isCached, out string? tempCachePath, out string? targetCachePath)
@@ -857,11 +1156,12 @@ namespace AssetStudio
             {
                 m_DirectoryInfo[i] = new Node
                 {
-                    path = blocksReader.ReadStringToNull(),
+                    path = LegacyEditLayout != null ? UnityFsEditLayout.ReadDirectoryPath(blocksReader) : blocksReader.ReadStringToNull(),
                     offset = blocksReader.ReadUInt32(),
                     size = blocksReader.ReadUInt32()
                 };
             }
+            LegacyEditLayout?.CaptureDirectoryInfo(blocksReader.Position, m_DirectoryInfo);
         }
 
         internal static bool ShouldUseTemporaryStream(long size, long? thresholdOverride = null)
@@ -1408,11 +1708,12 @@ namespace AssetStudio
             {
                 m_DirectoryInfo[i] = new Node
                 {
-                    path = blocksReader.ReadStringToNull(),
+                    path = LegacyEditLayout != null ? UnityFsEditLayout.ReadDirectoryPath(blocksReader) : blocksReader.ReadStringToNull(),
                     offset = blocksReader.ReadUInt32(),
                     size = blocksReader.ReadUInt32()
                 };
             }
+            LegacyEditLayout?.CaptureDirectoryInfo(blocksReader.Position, m_DirectoryInfo);
         }
 
         public void ReadFiles(Stream blocksStream, string path)

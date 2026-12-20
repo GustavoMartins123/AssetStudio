@@ -61,11 +61,27 @@ public static partial class UnityFsBundleRepacker
         }
     }
 
+    private const long MaxLzmaBlockSize = 256L * 1024 * 1024;
+
     private static void StreamPayloadToCompressedBlocks(
         BundleFile bundle, List<PayloadSegment> segments, Stream destination, UnityFsCompressionMode compression,
         int chunkSize, List<WrittenBlock> blocks, SevenZip.CRC uncompressedCrc, IncrementalHash uncompressedMd5,
         Dictionary<string, string> expectedNodeSha256, CancellationToken cancellationToken)
     {
+        if (compression == UnityFsCompressionMode.Lzma)
+        {
+            StreamPayloadToLzmaBlocks(
+                bundle,
+                segments,
+                destination,
+                blocks,
+                uncompressedCrc,
+                uncompressedMd5,
+                expectedNodeSha256,
+                cancellationToken);
+            return;
+        }
+
         var layout = bundle.EditLayout!;
         var sourcePayload = bundle.BlocksStream!;
         var original = bundle.StorageBlocks;
@@ -203,5 +219,267 @@ public static partial class UnityFsBundleRepacker
             || compressedLength <= 0)
             throw new InvalidDataException($"Failed to encode a UnityFS Zstd block of {source.Length} bytes.");
         return compressedLength;
+    }
+
+    private static void StreamPayloadToLzmaBlocks(
+        BundleFile bundle,
+        List<PayloadSegment> segments,
+        Stream destination,
+        List<WrittenBlock> blocks,
+        SevenZip.CRC uncompressedCrc,
+        IncrementalHash uncompressedMd5,
+        Dictionary<string, string> expectedNodeSha256,
+        CancellationToken cancellationToken)
+    {
+        var layout = bundle.EditLayout!;
+        var sourcePayload = bundle.BlocksStream!;
+        var original = bundle.StorageBlocks;
+
+        long totalPayloadSize = 0;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            totalPayloadSize = checked(totalPayloadSize + segments[i].Length);
+        }
+
+        int nextGap = 0;
+        using var payloadStream = new SegmentPayloadReadStream(
+            sourcePayload,
+            segments,
+            uncompressedCrc,
+            uncompressedMd5,
+            expectedNodeSha256,
+            cancellationToken);
+
+        long remaining = totalPayloadSize;
+        while (remaining > 0)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            long blockUncompressed = Math.Min(remaining, MaxLzmaBlockSize);
+            if (layout.ExplicitOffsets)
+            {
+                if (blocks.Count == 0 && nextGap < original.Count)
+                {
+                    layout.CopyGap(nextGap++, destination, cancellationToken);
+                }
+                AlignStorage(destination);
+            }
+
+            long blockOffset = destination.Position;
+            long compressedBytes = SevenZipHelper.StreamCompress(
+                payloadStream,
+                destination,
+                inSize: blockUncompressed,
+                dictionarySize: SevenZipHelper.DefaultDictionarySize,
+                cancellationToken: cancellationToken);
+
+            if (compressedBytes <= 0 || compressedBytes > uint.MaxValue)
+            {
+                throw new OverflowException($"Compressed UnityFS LZMA storage block size {compressedBytes} exceeds 32-bit block table limits.");
+            }
+
+            blocks.Add(new WrittenBlock(
+                checked((uint)blockUncompressed),
+                checked((uint)compressedBytes),
+                (ushort)((ushort)UnityFsCompressionMode.Lzma | (ushort)StorageBlockFlags.Streamed),
+                blockOffset));
+
+            remaining -= blockUncompressed;
+        }
+
+        payloadStream.FinishAndVerify();
+
+        if (layout.ExplicitOffsets)
+        {
+            while (nextGap <= original.Count)
+            {
+                layout.CopyGap(nextGap++, destination, cancellationToken);
+            }
+            AlignStorage(destination);
+        }
+    }
+
+    private sealed class SegmentPayloadReadStream : Stream
+    {
+        private readonly Stream _sourcePayload;
+        private readonly List<PayloadSegment> _segments;
+        private readonly SevenZip.CRC _uncompressedCrc;
+        private readonly IncrementalHash _uncompressedMd5;
+        private readonly Dictionary<string, string> _expectedNodeSha256;
+        private readonly CancellationToken _cancellationToken;
+
+        private int _segmentIndex;
+        private long _segmentRemaining;
+        private long _sourceCursor;
+        private Stream? _activeMutationStream;
+        private IncrementalHash? _activeSegmentHasher;
+        private string? _activeNodePath;
+
+        public SegmentPayloadReadStream(
+            Stream sourcePayload,
+            List<PayloadSegment> segments,
+            SevenZip.CRC uncompressedCrc,
+            IncrementalHash uncompressedMd5,
+            Dictionary<string, string> expectedNodeSha256,
+            CancellationToken cancellationToken)
+        {
+            _sourcePayload = sourcePayload;
+            _segments = segments;
+            _uncompressedCrc = uncompressedCrc;
+            _uncompressedMd5 = uncompressedMd5;
+            _expectedNodeSha256 = expectedNodeSha256;
+            _cancellationToken = cancellationToken;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (count <= 0)
+            {
+                return 0;
+            }
+
+            while (true)
+            {
+                _cancellationToken.ThrowIfCancellationRequested();
+
+                if (_segmentRemaining == 0)
+                {
+                    FinalizeActiveSegment();
+                    if (!TryAdvanceToNextSegment())
+                    {
+                        return 0;
+                    }
+                }
+
+                var segment = _segments[_segmentIndex - 1];
+                int toRead = (int)Math.Min(count, _segmentRemaining);
+                int read;
+                if (segment.Kind == PayloadSegmentKind.ZeroPad)
+                {
+                    buffer.AsSpan(offset, toRead).Clear();
+                    read = toRead;
+                }
+                else if (segment.Kind == PayloadSegmentKind.Mutation)
+                {
+                    read = _activeMutationStream!.Read(buffer, offset, toRead);
+                    if (read <= 0)
+                    {
+                        throw new EndOfStreamException($"Unexpected end of UnityFS mutation payload ({_segmentRemaining} bytes remaining).");
+                    }
+                }
+                else
+                {
+                    if (_sourcePayload.Position != _sourceCursor)
+                    {
+                        _sourcePayload.Position = _sourceCursor;
+                    }
+                    read = _sourcePayload.Read(buffer, offset, toRead);
+                    if (read <= 0)
+                    {
+                        throw new EndOfStreamException($"Unexpected end of UnityFS source payload ({_segmentRemaining} bytes remaining).");
+                    }
+                    _sourceCursor += read;
+                }
+
+                _activeSegmentHasher?.AppendData(buffer, offset, read);
+                _uncompressedCrc.Update(buffer.AsSpan(offset, read));
+                _uncompressedMd5.AppendData(buffer, offset, read);
+                _segmentRemaining -= read;
+
+                if (_segmentRemaining == 0)
+                {
+                    FinalizeActiveSegment();
+                }
+
+                return read;
+            }
+        }
+
+        private bool TryAdvanceToNextSegment()
+        {
+            while (_segmentIndex < _segments.Count)
+            {
+                var seg = _segments[_segmentIndex++];
+                if (seg.Length == 0)
+                {
+                    if (seg.NodePath != null)
+                    {
+                        _expectedNodeSha256[seg.NodePath] = Convert.ToHexStringLower(SHA256.HashData(ReadOnlySpan<byte>.Empty));
+                    }
+                    continue;
+                }
+
+                _segmentRemaining = seg.Length;
+                _activeNodePath = seg.NodePath;
+                _activeSegmentHasher = seg.NodePath == null ? null : IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                if (seg.Kind == PayloadSegmentKind.Mutation)
+                {
+                    _activeMutationStream = seg.Mutation!.OpenReadStream();
+                }
+                else if (seg.Kind == PayloadSegmentKind.SourceRange)
+                {
+                    _sourceCursor = seg.SourceOffset;
+                    _sourcePayload.Position = _sourceCursor;
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        private void FinalizeActiveSegment()
+        {
+            if (_activeSegmentHasher != null)
+            {
+                _expectedNodeSha256[_activeNodePath!] = Convert.ToHexStringLower(_activeSegmentHasher.GetHashAndReset());
+                _activeSegmentHasher.Dispose();
+                _activeSegmentHasher = null;
+            }
+            _activeNodePath = null;
+            if (_activeMutationStream != null)
+            {
+                _activeMutationStream.Dispose();
+                _activeMutationStream = null;
+            }
+        }
+
+        public void FinishAndVerify()
+        {
+            FinalizeActiveSegment();
+            if (TryAdvanceToNextSegment())
+            {
+                throw new InvalidDataException("UnityFS LZMA compression did not consume all payload segments.");
+            }
+            if (_segmentRemaining != 0)
+            {
+                throw new InvalidDataException("UnityFS LZMA compression left unread payload bytes.");
+            }
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                _activeSegmentHasher?.Dispose();
+                _activeSegmentHasher = null;
+                _activeMutationStream?.Dispose();
+                _activeMutationStream = null;
+            }
+            base.Dispose(disposing);
+        }
     }
 }

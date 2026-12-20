@@ -15,6 +15,7 @@ namespace AssetStudio.Editing;
 public enum UnityFsCompressionMode
 {
     None = 0,
+    Lzma = 1,
     Lz4 = 2,
     Lz4HC = 3,
     Zstd = 5
@@ -133,6 +134,8 @@ public sealed record UnityFsRepackResult(
     public string? ReEncryptedProfileId { get; init; }
     public string? UncompressedPayloadMd5Hex { get; init; }
     public bool UsedStreamingPipeline { get; init; }
+    public string? ContainerSignature { get; init; }
+    public uint? ContainerFormatVersion { get; init; }
 }
 
 /// <summary>
@@ -145,7 +148,7 @@ public static partial class UnityFsBundleRepacker
     public const int DefaultChunkSize = 128 * 1024;
     public const int SizeLimit = SerializedFileObjectPatcher.DefaultSizeLimit;
 
-    private static readonly AssetReaderLimits UnlimitedReaderLimits = new(
+    internal static readonly AssetReaderLimits UnlimitedReaderLimits = new(
         maxBlockDecompressedBytes: long.MaxValue,
         maxBundleTotalDecompressedBytes: long.MaxValue,
         maxTypeTreeDepth: AssetReaderLimits.DefaultMaxTypeTreeDepth,
@@ -163,6 +166,9 @@ public static partial class UnityFsBundleRepacker
             case "none":
             case "uncompressed":
                 mode = UnityFsCompressionMode.None;
+                return true;
+            case "lzma":
+                mode = UnityFsCompressionMode.Lzma;
                 return true;
             case "lz4":
                 mode = UnityFsCompressionMode.Lz4;
@@ -363,7 +369,7 @@ public static partial class UnityFsBundleRepacker
         }
     }
 
-    private static UnityFsRepackResult RepackPlainBundleToVerifiedTempStreaming(
+    internal static UnityFsRepackResult RepackPlainBundleToVerifiedTempStreaming(
         BundleFile bundle,
         IReadOnlyList<UnityFsStreamEntryMutation> mutations,
         string outputPath,
@@ -373,8 +379,21 @@ public static partial class UnityFsBundleRepacker
         out string verifiedContainerTempPath,
         CancellationToken cancellationToken)
     {
+        if (bundle.IsLegacyWebOrRawBundle)
+        {
+            return LegacyBundleRepacker.RepackPlainBundleToVerifiedTempStreaming(
+                bundle,
+                mutations,
+                outputPath,
+                compression,
+                allowEmptyMutations,
+                out verifiedContainerTempPath,
+                cancellationToken);
+        }
+
         verifiedContainerTempPath = string.Empty;
         cancellationToken.ThrowIfCancellationRequested();
+        ValidateCompressionAndChunkSize(compression, chunkSize);
         var layout = bundle.EditLayout ?? throw new InvalidOperationException("UnityFS layout was not captured for editing.");
         if (bundle.BlocksStream == null || !bundle.BlocksStream.CanSeek)
         {
@@ -584,7 +603,9 @@ public static partial class UnityFsBundleRepacker
                 FileCrc32: fileCrc32)
             {
                 UncompressedPayloadMd5Hex = md5Hex,
-                UsedStreamingPipeline = true
+                UsedStreamingPipeline = true,
+                ContainerSignature = bundle.m_Header.signature,
+                ContainerFormatVersion = bundle.m_Header.version
             };
         }
         catch
@@ -816,15 +837,16 @@ public static partial class UnityFsBundleRepacker
         }
     }
 
-    private static UnityFsRepackResult RepackEncryptedBundleStreaming(
+    internal static UnityFsRepackResult RepackEncryptedBundleStreaming(
         string sourcePath,
         string outputPath,
         long sourceLength,
         Func<BundleFile, IReadOnlyList<UnityFsStreamEntryMutation>> buildMutations,
-        UnityFsCompressionMode compression,
+        UnityFsCompressionMode? compression,
         int chunkSize,
         bool overwriteOutput,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowEmptyMutations = false)
     {
         DecryptionProfile matchedProfile = ResolveReversibleProfileOrThrow(sourcePath);
 
@@ -846,29 +868,42 @@ public static partial class UnityFsBundleRepacker
             UnityFsRepackResult plainResult;
             List<PlannedNode> expectedNodes;
             Dictionary<string, string> expectedNodeSha;
+            string expectedSignature;
             using (var decFs = new FileStream(decryptedTempPath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan))
             using (var decReader = FileReader.OpenPlain(sourcePath, decFs))
             {
                 if (decReader.FileType != FileType.BundleFile)
                 {
-                    throw new NotSupportedException("Decrypted source file is not a valid UnityFS bundle.");
+                    throw new NotSupportedException("Decrypted source file is not a valid Unity bundle.");
                 }
 
                 using var bundle = OpenStreamingBundle(decReader, decFs.Length);
+                expectedSignature = bundle.m_Header.signature;
                 var mutations = buildMutations(bundle);
-                if (mutations == null || mutations.Count == 0)
+                if (!allowEmptyMutations && (mutations == null || mutations.Count == 0))
                 {
-                    throw new InvalidDataException("At least one UnityFS directory entry mutation is required.");
+                    throw new InvalidDataException("At least one bundle directory entry mutation is required.");
                 }
 
-                plainResult = RepackPlainBundleToFileStreaming(
+                UnityFsCompressionMode effectiveCompression = compression ?? BundleRepackDispatcher.ResolveDefaultCompression(bundle);
+                plainResult = BundleRepackDispatcher.RepackOpenedBundleToVerifiedTempStreaming(
                     bundle,
-                    mutations,
+                    mutations ?? Array.Empty<UnityFsStreamEntryMutation>(),
                     repackedPlainTempPath,
-                    compression,
+                    effectiveCompression,
                     chunkSize,
-                    overwriteOutput: true,
+                    allowEmptyMutations: allowEmptyMutations,
+                    out string stagedPlainTemp,
                     cancellationToken);
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    File.Move(stagedPlainTemp, repackedPlainTempPath, overwrite: true);
+                }
+                finally
+                {
+                    TryDeleteQuietly(stagedPlainTemp);
+                }
             }
 
             CaptureBundleNodeHashes(repackedPlainTempPath, out expectedNodes, out expectedNodeSha, cancellationToken);
@@ -903,6 +938,7 @@ public static partial class UnityFsBundleRepacker
                 VerifyEncryptedBundleRoundtripStreaming(
                     encTempPath,
                     outputPath,
+                    expectedSignature,
                     plainResult.UncompressedPayloadSize,
                     plainResult.UncompressedPayloadCrc32,
                     expectedNodes,
@@ -919,7 +955,7 @@ public static partial class UnityFsBundleRepacker
 
             return new UnityFsRepackResult(
                 OutputPath: outputPath,
-                CompressionMode: compression,
+                CompressionMode: plainResult.CompressionMode,
                 CompressedFileSize: encryptedFileSize,
                 UncompressedPayloadSize: plainResult.UncompressedPayloadSize,
                 StorageBlockCount: plainResult.StorageBlockCount,
@@ -928,7 +964,9 @@ public static partial class UnityFsBundleRepacker
             {
                 ReEncryptedProfileId = matchedProfile.Id,
                 UncompressedPayloadMd5Hex = plainResult.UncompressedPayloadMd5Hex,
-                UsedStreamingPipeline = true
+                UsedStreamingPipeline = true,
+                ContainerSignature = plainResult.ContainerSignature,
+                ContainerFormatVersion = plainResult.ContainerFormatVersion
             };
         }
         finally
@@ -1024,6 +1062,7 @@ public static partial class UnityFsBundleRepacker
     private static void VerifyEncryptedBundleRoundtripStreaming(
         string encryptedFilePath,
         string logicalOutputPath,
+        string expectedSignature,
         long expectedUncompressedSize,
         uint expectedUncompressedCrc32,
         List<PlannedNode> expectedNodes,
@@ -1041,13 +1080,13 @@ public static partial class UnityFsBundleRepacker
         using var reader = FileReader.OpenPlain(logicalOutputPath, decrypted);
         if (reader.FileType != FileType.BundleFile)
         {
-            throw new InvalidDataException("Re-encrypted bundle did not decrypt back into a UnityFS bundle.");
+            throw new InvalidDataException("Re-encrypted bundle did not decrypt back into a Unity bundle.");
         }
 
         using var checkBundle = OpenStreamingBundle(reader, decrypted.Length);
-        if (!string.Equals(checkBundle.m_Header.signature, "UnityFS", StringComparison.Ordinal))
+        if (!string.Equals(checkBundle.m_Header.signature, expectedSignature, StringComparison.Ordinal))
         {
-            throw new InvalidDataException($"Re-encrypted bundle signature mismatch: expected 'UnityFS', found '{checkBundle.m_Header.signature}'.");
+            throw new InvalidDataException($"Re-encrypted bundle signature mismatch: expected '{expectedSignature}', found '{checkBundle.m_Header.signature}'.");
         }
 
         if (checkBundle.DirectoryNodes.Count != expectedNodes.Count)
@@ -1235,9 +1274,9 @@ public static partial class UnityFsBundleRepacker
         return ComputeCrc32(decryptedBundle.BlocksStream!);
     }
 
-    private static void ValidateCompressionAndChunkSize(UnityFsCompressionMode compression, int chunkSize)
+    internal static void ValidateCompressionAndChunkSize(UnityFsCompressionMode compression, int chunkSize)
     {
-        if (compression is not (UnityFsCompressionMode.None or UnityFsCompressionMode.Lz4 or UnityFsCompressionMode.Lz4HC or UnityFsCompressionMode.Zstd))
+        if (compression is not (UnityFsCompressionMode.None or UnityFsCompressionMode.Lzma or UnityFsCompressionMode.Lz4 or UnityFsCompressionMode.Lz4HC or UnityFsCompressionMode.Zstd))
             throw new ArgumentOutOfRangeException(nameof(compression), "Unsupported UnityFS compression mode.");
         if (chunkSize < 4096 || chunkSize > 16 * 1024 * 1024)
         {
@@ -1282,7 +1321,7 @@ public static partial class UnityFsBundleRepacker
         }
     }
 
-    private static void TryDeleteQuietly(string path)
+    internal static void TryDeleteQuietly(string path)
     {
         try
         {
