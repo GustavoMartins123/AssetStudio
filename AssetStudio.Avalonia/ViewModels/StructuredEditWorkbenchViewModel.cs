@@ -27,7 +27,32 @@ namespace AssetStudio.Avalonia.ViewModels
         Preserve = 0,
         Lz4 = 1,
         Lz4HC = 2,
-        None = 3
+        None = 3,
+        Lzma = 4,
+        Zstd = 5
+    }
+
+    public sealed class CapabilityMatrixRowViewModel
+    {
+        public CapabilityMatrixRowViewModel(string serializedFileName, AssetClassCapabilityEntry entry)
+        {
+            SerializedFileName = serializedFileName ?? string.Empty;
+            Entry = entry ?? throw new ArgumentNullException(nameof(entry));
+        }
+
+        public string SerializedFileName { get; }
+        public AssetClassCapabilityEntry Entry { get; }
+        public ClassIDType ClassId => Entry.ClassId;
+        public string ClassName => Entry.DisplayName;
+        public EditSupportLevel SupportLevel => Entry.SupportLevel;
+        public string SupportLevelText => Entry.SupportLevel.ToString();
+        public bool CanWrite => Entry.CanWrite;
+        public bool RequiresTypeTree => Entry.RequiresTypeTree;
+        public bool HasRequiredSchema => Entry.HasRequiredSchema;
+        public string SchemaStatusText => !RequiresTypeTree
+            ? "Binary / Optional"
+            : (HasRequiredSchema ? "Schema Ready" : "Schema Missing");
+        public string Reason => Entry.Reason;
     }
 
     public sealed class EditableObjectEntry
@@ -370,7 +395,9 @@ namespace AssetStudio.Avalonia.ViewModels
             "Preserve Source Compression",
             "LZ4 (Fast Chunked)",
             "LZ4HC (High Compression)",
-            "None (Uncompressed)"
+            "None (Uncompressed)",
+            "LZMA (Legacy / High Ratio)",
+            "Zstd (Modern)"
         };
 
         private static readonly string[] BackupPolicyOptionLabels =
@@ -393,7 +420,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _disposed;
         private int _selectedTabIndex;
         private bool _isBusy;
-        private string _statusMessage = "Select a Unity SerializedFile or UnityFS bundle container and click Probe Container.";
+        private string _statusMessage = "Select a Unity SerializedFile (.assets), UnityFS, legacy UnityWeb/UnityRaw bundle, or .split0 archive and click Probe Container.";
 
         // Container & Capability Probe state
         private string _containerFilePath = string.Empty;
@@ -404,12 +431,20 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _supportLevelText = "—";
         private bool _isEditable;
         private bool _isProbed;
+        private bool _probedCanRepack;
         private string _sourceSha256 = string.Empty;
         private long _sourceByteLength;
         private string _probeDiagnostics = "No container probed yet.";
         private ContainerStorageKind _probedStorageKind = ContainerStorageKind.Unknown;
         private ContainerCompressionKind _probedCompressionKind = ContainerCompressionKind.Unknown;
         private EditSupportLevel _probedSupportLevel = EditSupportLevel.ReadOnly;
+        private ContainerCapabilityProbeResult? _lastContainerProbe;
+        private IReadOnlyList<ContainerEditCapabilityMatrix> _capabilityMatrices = Array.Empty<ContainerEditCapabilityMatrix>();
+        private IReadOnlyList<UnityFsCompressionMode> _supportedOutputCompressions = Array.Empty<UnityFsCompressionMode>();
+        private string _supportedOutputCompressionsText = "—";
+        private bool _isSelectedCompressionSupported = true;
+        private string _compressionCompatibilityMessage = string.Empty;
+        private string _capabilityMatrixSummaryText = "Probe a container to inspect the 11-dimension per-asset-class edit capability matrix.";
 
         // Object & Field / Transform / TextAsset Editor state
         private string _objectFilterText = string.Empty;
@@ -505,6 +540,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             EditableObjects = new ObservableCollection<EditableObjectEntry>();
             FilteredEditableObjects = new ObservableCollection<EditableObjectEntry>();
+            ClassCapabilities = new ObservableCollection<CapabilityMatrixRowViewModel>();
             EditableFields = new ObservableCollection<EditableFieldRow>();
             MaterialColors = new ObservableCollection<EditableMaterialColorRow>();
             MaterialFloats = new ObservableCollection<EditableMaterialFloatRow>();
@@ -569,6 +605,54 @@ namespace AssetStudio.Avalonia.ViewModels
         public ObservableCollection<EditableObjectEntry> EditableObjects { get; }
 
         public ObservableCollection<EditableObjectEntry> FilteredEditableObjects { get; }
+
+        public ObservableCollection<CapabilityMatrixRowViewModel> ClassCapabilities { get; }
+
+        public IReadOnlyList<ContainerEditCapabilityMatrix> CapabilityMatrices
+        {
+            get => _capabilityMatrices;
+            private set => SetProperty(ref _capabilityMatrices, value);
+        }
+
+        public bool HasClassCapabilities => ClassCapabilities.Count > 0;
+
+        public string CapabilityMatrixSummaryText
+        {
+            get => _capabilityMatrixSummaryText;
+            private set => SetProperty(ref _capabilityMatrixSummaryText, value);
+        }
+
+        public IReadOnlyList<UnityFsCompressionMode> SupportedOutputCompressions
+        {
+            get => _supportedOutputCompressions;
+            private set => SetProperty(ref _supportedOutputCompressions, value);
+        }
+
+        public string SupportedOutputCompressionsText
+        {
+            get => _supportedOutputCompressionsText;
+            private set => SetProperty(ref _supportedOutputCompressionsText, value);
+        }
+
+        public bool IsSelectedCompressionSupported
+        {
+            get => _isSelectedCompressionSupported;
+            private set
+            {
+                if (SetProperty(ref _isSelectedCompressionSupported, value))
+                {
+                    OnPropertyChanged(nameof(HasCompressionWarning));
+                }
+            }
+        }
+
+        public bool HasCompressionWarning => IsProbed && !IsSelectedCompressionSupported;
+
+        public string CompressionCompatibilityMessage
+        {
+            get => _compressionCompatibilityMessage;
+            private set => SetProperty(ref _compressionCompatibilityMessage, value);
+        }
 
         public ObservableCollection<EditableFieldRow> EditableFields { get; }
 
@@ -1006,6 +1090,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _selectedCompression, value))
                 {
                     OnPropertyChanged(nameof(SelectedCompressionIndex));
+                    RefreshCompressionCompatibility();
                 }
             }
         }
@@ -1015,7 +1100,7 @@ namespace AssetStudio.Avalonia.ViewModels
             get => (int)_selectedCompression;
             set
             {
-                int clamped = Math.Clamp(value, 0, 3);
+                int clamped = Math.Clamp(value, 0, CompressionOptionLabels.Length - 1);
                 SelectedCompression = (BundleRepackCompressionChoice)clamped;
             }
         }
@@ -1353,6 +1438,8 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             EditableObjects.Clear();
             FilteredEditableObjects.Clear();
+            ClassCapabilities.Clear();
+            CapabilityMatrices = Array.Empty<ContainerEditCapabilityMatrix>();
             ClearSelectedObjectEditorState();
             ClearValidationIssues();
 
@@ -1393,10 +1480,16 @@ namespace AssetStudio.Avalonia.ViewModels
             if (split != null) fullPath = split.FirstPart;
             ContainerFilePath = fullPath;
             var probe = split == null ? AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullPath) : split.Probe();
+            _lastContainerProbe = probe;
+            _probedCanRepack = probe.CanRepack;
             ProbedStorageKind = probe.StorageKind;
             ProbedCompressionKind = probe.CompressionKind;
             StorageKindText = probe.StorageKind.ToString();
             CompressionKindText = probe.CompressionKind.ToString();
+            SupportedOutputCompressions = probe.SupportedOutputCompressions;
+            SupportedOutputCompressionsText = probe.SupportedOutputCompressions.Count > 0
+                ? string.Join(", ", probe.SupportedOutputCompressions)
+                : "None (ReadOnly)";
 
             if (split != null)
             {
@@ -1415,10 +1508,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 OutputCopyPath = BuildDefaultOutputCopyPath(fullPath);
             }
 
-            bool storageWritable = probe.StorageKind is ContainerStorageKind.StandaloneSerializedFile
-                or ContainerStorageKind.SplitArchive
-                or ContainerStorageKind.UnityFsBundle
-                or ContainerStorageKind.EncryptedUnityFsReversible;
+            bool storageWritable = probe.CanRepack;
 
             var diagnostics = new List<string> { probe.DiagnosticReason };
             if (!string.IsNullOrWhiteSpace(probe.ReEncryptProfileId))
@@ -1444,10 +1534,12 @@ namespace AssetStudio.Avalonia.ViewModels
                 var matchingFiles = ResolveSerializedFilesForContainer(activeManager, split?.LogicalPath ?? fullPath);
                 if (matchingFiles.Count == 0)
                 {
+                    PopulateFallbackCapabilityMatrix(probe);
                     ProbedSupportLevel = EditSupportLevel.ReadOnly;
                     SupportLevelText = EditSupportLevel.ReadOnly.ToString();
                     IsEditable = false;
                     IsProbed = true;
+                    RefreshCompressionCompatibility();
                     diagnostics.Add("No SerializedFiles could be loaded from the container.");
                     ProbeDiagnostics = string.Join(" ", diagnostics);
                     StatusMessage = ProbeDiagnostics;
@@ -1458,10 +1550,18 @@ namespace AssetStudio.Avalonia.ViewModels
                 bool anySupported = false;
                 bool anyExperimental = false;
                 string? firstReadOnlyReason = null;
+                var builtMatrices = new List<ContainerEditCapabilityMatrix>(matchingFiles.Count);
 
                 foreach (var sf in matchingFiles)
                 {
                     string sfName = sf.fileName ?? Path.GetFileName(fullPath);
+                    ContainerEditCapabilityMatrix matrix = _capabilityRegistry.BuildContainerMatrix(sf, probe);
+                    builtMatrices.Add(matrix);
+                    foreach (AssetClassCapabilityEntry classCap in matrix.ClassCapabilities)
+                    {
+                        ClassCapabilities.Add(new CapabilityMatrixRowViewModel(sfName, classCap));
+                    }
+
                     foreach (var objInfo in sf.m_Objects)
                     {
                         var assessment = _capabilityRegistry.AssessSerializedFileObject(
@@ -1499,6 +1599,9 @@ namespace AssetStudio.Avalonia.ViewModels
                     }
                 }
 
+                CapabilityMatrices = builtMatrices.AsReadOnly();
+                UpdateCapabilityMatrixSummary(builtMatrices);
+
                 if (!storageWritable)
                 {
                     ProbedSupportLevel = EditSupportLevel.ReadOnly;
@@ -1526,6 +1629,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
                 SupportLevelText = ProbedSupportLevel.ToString();
                 IsProbed = true;
+                RefreshCompressionCompatibility();
                 diagnostics.Add(string.Create(
                     CultureInfo.InvariantCulture,
                     $"Loaded {matchingFiles.Count} SerializedFile(s), {EditableObjects.Count} object(s)."));
@@ -1551,10 +1655,12 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             catch (Exception ex)
             {
+                PopulateFallbackCapabilityMatrix(probe);
                 ProbedSupportLevel = EditSupportLevel.ReadOnly;
                 SupportLevelText = EditSupportLevel.ReadOnly.ToString();
                 IsEditable = false;
                 IsProbed = true;
+                RefreshCompressionCompatibility();
                 diagnostics.Add($"Failed to inspect container: {ex.Message}");
                 ProbeDiagnostics = string.Join(" ", diagnostics);
                 StatusMessage = ProbeDiagnostics;
@@ -2040,6 +2146,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
+            if (!ValidateSelectedCompressionForContainer(out string compressionError))
+            {
+                HasImpactPreview = false;
+                PreviewValidationIssues.Clear();
+                PreviewValidationIssues.Add(compressionError);
+                PreviewSummaryText = compressionError;
+                StatusMessage = compressionError;
+                return false;
+            }
+
             IsBusy = true;
             PreviewSidecarFiles.Clear();
             PreviewValidationIssues.Clear();
@@ -2129,6 +2245,12 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
+            if (!ValidateSelectedCompressionForContainer(out string compressionError))
+            {
+                SetVerificationFailure(compressionError);
+                return false;
+            }
+
             if (CommitMode == StructuredEditCommitMode.TransactionalInPlace)
             {
                 return await ExecuteTransactionalInPlaceCommitAsync(cancellationToken).ConfigureAwait(true);
@@ -2144,6 +2266,13 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 VisualVerificationSummary = "Probe a valid container before running end-to-end verification.";
                 StatusMessage = VisualVerificationSummary;
+                return null;
+            }
+
+            if (!ValidateSelectedCompressionForContainer(out string compressionError))
+            {
+                VisualVerificationSummary = compressionError;
+                StatusMessage = compressionError;
                 return null;
             }
 
@@ -3184,18 +3313,103 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void SetUnprobedState(string message)
         {
+            _lastContainerProbe = null;
+            _probedCanRepack = false;
             ProbedStorageKind = ContainerStorageKind.Unknown;
             ProbedCompressionKind = ContainerCompressionKind.Unknown;
             ProbedSupportLevel = EditSupportLevel.ReadOnly;
             StorageKindText = "Not Probed";
             CompressionKindText = "—";
             SupportLevelText = "ReadOnly";
+            SupportedOutputCompressions = Array.Empty<UnityFsCompressionMode>();
+            SupportedOutputCompressionsText = "—";
+            ClassCapabilities.Clear();
+            CapabilityMatrices = Array.Empty<ContainerEditCapabilityMatrix>();
+            CapabilityMatrixSummaryText = message;
+            OnPropertyChanged(nameof(HasClassCapabilities));
             IsEditable = false;
             IsProbed = false;
             SourceSha256 = string.Empty;
             SourceByteLength = 0;
             ProbeDiagnostics = message;
+            RefreshCompressionCompatibility();
             NotifyCommandStates();
+        }
+
+        private void PopulateFallbackCapabilityMatrix(ContainerCapabilityProbeResult probe)
+        {
+            ClassCapabilities.Clear();
+            ContainerEditCapabilityMatrix fallback = _capabilityRegistry.BuildContainerMatrix(
+                probe,
+                unityVersion: probe.BundleUnityRevision ?? probe.BundleUnityVersion ?? string.Empty,
+                formatVersion: SerializedFileFormatVersion.Unsupported,
+                targetPlatform: BuildTarget.UnknownPlatform,
+                isLittleEndian: true,
+                hasEmbeddedTypeTrees: false,
+                hasExternalOrLearnedSchemas: false,
+                hasExternalResources: false,
+                serializedFileName: Path.GetFileName(probe.FilePath));
+            CapabilityMatrices = new[] { fallback };
+            foreach (AssetClassCapabilityEntry classCap in fallback.ClassCapabilities)
+            {
+                ClassCapabilities.Add(new CapabilityMatrixRowViewModel(fallback.SerializedFileName, classCap));
+            }
+            UpdateCapabilityMatrixSummary(CapabilityMatrices);
+        }
+
+        private void UpdateCapabilityMatrixSummary(IReadOnlyList<ContainerEditCapabilityMatrix> matrices)
+        {
+            OnPropertyChanged(nameof(HasClassCapabilities));
+            if (matrices.Count == 0)
+            {
+                CapabilityMatrixSummaryText = "No capability matrix entries available.";
+                return;
+            }
+
+            int writable = ClassCapabilities.Count(static c => c.CanWrite);
+            int readOnly = ClassCapabilities.Count - writable;
+            ContainerEditCapabilityMatrix primary = matrices[0];
+            string endian = primary.IsLittleEndian ? "LittleEndian" : "BigEndian";
+            string verPart = string.IsNullOrWhiteSpace(primary.UnityVersion) ? "unknown" : primary.UnityVersion;
+            CapabilityMatrixSummaryText = string.Create(
+                CultureInfo.InvariantCulture,
+                $"{writable} writable, {readOnly} read-only class(es) | Unity {verPart} (fmt {(uint)primary.FormatVersion}, {primary.TargetPlatform}, {endian}, TypeTrees={primary.HasEmbeddedTypeTrees}, Outputs={SupportedOutputCompressionsText})");
+        }
+
+        private bool ValidateSelectedCompressionForContainer(out string errorMessage)
+        {
+            errorMessage = string.Empty;
+            UnityFsCompressionMode? requested = ResolveTargetBundleCompression();
+            if (!requested.HasValue || _lastContainerProbe == null)
+            {
+                return true;
+            }
+
+            IReadOnlyList<UnityFsCompressionMode> supported = _lastContainerProbe.SupportedOutputCompressions;
+            if (supported.Count == 0)
+            {
+                errorMessage = $"Container '{Path.GetFileName(_lastContainerProbe.FilePath)}' is ReadOnly and does not support repacking with '{requested.Value}': {_lastContainerProbe.DiagnosticReason}";
+                return false;
+            }
+
+            if (!supported.Contains(requested.Value))
+            {
+                string containerLabel = !string.IsNullOrWhiteSpace(_lastContainerProbe.BundleSignature)
+                    ? $"{_lastContainerProbe.BundleSignature} v{_lastContainerProbe.BundleFormatVersion?.ToString(CultureInfo.InvariantCulture) ?? "?"}"
+                    : _lastContainerProbe.StorageKind.ToString();
+                errorMessage = $"Compression '{requested.Value}' is not supported for {containerLabel}. Supported output compression(s): {string.Join(", ", supported)}. Select 'Preserve Source Compression' or a supported codec.";
+                return false;
+            }
+
+            return true;
+        }
+
+        private void RefreshCompressionCompatibility()
+        {
+            bool valid = ValidateSelectedCompressionForContainer(out string error);
+            IsSelectedCompressionSupported = valid;
+            CompressionCompatibilityMessage = valid ? string.Empty : error;
+            OnPropertyChanged(nameof(HasCompressionWarning));
         }
 
         private void ClearValidationIssues()
@@ -3267,10 +3481,7 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         private bool CanRepackOrCommitCurrentContainer() =>
-            ProbedStorageKind is ContainerStorageKind.StandaloneSerializedFile
-                or ContainerStorageKind.SplitArchive
-                or ContainerStorageKind.UnityFsBundle
-                or ContainerStorageKind.EncryptedUnityFsReversible
+            _probedCanRepack
             && (StagedEdits.Count == 0 || IsEditable);
 
         private IReadOnlyList<AssetEditCommand> GetCoalescedCommands() => _stagedEditHistory.GetCoalescedCommands();
@@ -3281,6 +3492,8 @@ namespace AssetStudio.Avalonia.ViewModels
             BundleRepackCompressionChoice.Lz4 => UnityFsCompressionMode.Lz4,
             BundleRepackCompressionChoice.Lz4HC => UnityFsCompressionMode.Lz4HC,
             BundleRepackCompressionChoice.None => UnityFsCompressionMode.None,
+            BundleRepackCompressionChoice.Lzma => UnityFsCompressionMode.Lzma,
+            BundleRepackCompressionChoice.Zstd => UnityFsCompressionMode.Zstd,
             _ => null
         };
 
@@ -3317,15 +3530,17 @@ namespace AssetStudio.Avalonia.ViewModels
                     PathId = finalCmd.Target.PathId,
                     ExpectedClassId = finalCmd.Target.ClassId,
                     Description = finalCmd.Description,
-                    AssertEditedObject = (writtenObj, _) => AssertCommandReadBack(finalCmd, writtenObj)
+                    AssertEditedObject = (writtenObj, writtenSf) => AssertCommandReadBack(finalCmd, writtenObj, writtenSf)
                 });
             }
 
             return expectations;
         }
 
-        private static void AssertCommandReadBack(AssetEditCommand command, UnityObject writtenObj)
+        private static void AssertCommandReadBack(AssetEditCommand command, UnityObject writtenObj, SerializedFile writtenSf)
         {
+            var profile = UnityFormatProfile.FromSerializedFile(writtenSf);
+
             if (command.Kind == AssetEditCommandKind.ModifyManagedReferences)
             {
                 if (writtenObj is not MonoBehaviour mono || command.AfterState.TypedValue is not ManagedReferenceEditSpec spec)
@@ -3364,19 +3579,63 @@ namespace AssetStudio.Avalonia.ViewModels
                     throw new InvalidDataException($"TextAsset PathID {command.Target.PathId} m_Script read-back mismatch.");
                 }
             }
+            else if (command.Kind == AssetEditCommandKind.ReplaceTexture2D
+                     && command.AfterState.TypedValue is Texture2DReplacementSpec texSpec
+                     && writtenObj is Texture2D tex)
+            {
+                bool mipMismatch = profile.HasTextureMipCount
+                    ? tex.m_MipCount != texSpec.MipCount
+                    : (texSpec.MipCount > 1
+                        ? (tex.m_Width > 1 || tex.m_Height > 1) && tex.m_MipCount <= 1
+                        : tex.m_MipCount != 1);
+
+                if (tex.m_Width != texSpec.Width
+                    || tex.m_Height != texSpec.Height
+                    || tex.m_TextureFormat != texSpec.Format
+                    || mipMismatch)
+                {
+                    throw new InvalidDataException($"Texture2D PathID {command.Target.PathId} header read-back mismatch.");
+                }
+            }
+            else if (command.Kind == AssetEditCommandKind.ReplaceAudioClip
+                     && command.AfterState.TypedValue is AudioClipReplacementSpec audioSpec
+                     && writtenObj is AudioClip clip)
+            {
+                if (profile.HasAudioClipV5)
+                {
+                    if (clip.m_Channels != audioSpec.Channels || clip.m_Frequency != audioSpec.Frequency)
+                    {
+                        throw new InvalidDataException($"AudioClip PathID {command.Target.PathId} metadata read-back mismatch.");
+                    }
+                }
+                else
+                {
+                    byte[]? actualAudio = clip.m_AudioData?.GetData();
+                    if (actualAudio == null || actualAudio.LongLength != audioSpec.LegacyPayloadLength)
+                    {
+                        throw new InvalidDataException($"Legacy AudioClip PathID {command.Target.PathId} payload length read-back mismatch.");
+                    }
+                }
+            }
             else if (command.Kind == AssetEditCommandKind.ModifyMaterialProperty
                      && command.AfterState.TypedValue is MaterialEditSpec mSpec
                      && writtenObj is Material mat)
             {
-                if (mSpec.CustomRenderQueue.HasValue && mat.m_CustomRenderQueue != mSpec.CustomRenderQueue.Value)
+                if (profile.HasMaterialCustomRenderQueue
+                    && mSpec.CustomRenderQueue.HasValue
+                    && mat.m_CustomRenderQueue != mSpec.CustomRenderQueue.Value)
                 {
                     throw new InvalidDataException($"Material PathID {command.Target.PathId} CustomRenderQueue mismatch: expected {mSpec.CustomRenderQueue.Value}, read {mat.m_CustomRenderQueue}.");
                 }
-                if (mSpec.EnableInstancingVariants.HasValue && mat.m_EnableInstancingVariants != mSpec.EnableInstancingVariants.Value)
+                if (profile.HasMaterialInstancingAndDisabledPasses
+                    && mSpec.EnableInstancingVariants.HasValue
+                    && mat.m_EnableInstancingVariants != mSpec.EnableInstancingVariants.Value)
                 {
                     throw new InvalidDataException($"Material PathID {command.Target.PathId} EnableInstancingVariants mismatch.");
                 }
-                if (mSpec.DoubleSidedGI.HasValue && mat.m_DoubleSidedGI != mSpec.DoubleSidedGI.Value)
+                if (profile.HasMaterialDoubleSidedGI
+                    && mSpec.DoubleSidedGI.HasValue
+                    && mat.m_DoubleSidedGI != mSpec.DoubleSidedGI.Value)
                 {
                     throw new InvalidDataException($"Material PathID {command.Target.PathId} DoubleSidedGI mismatch.");
                 }

@@ -983,6 +983,28 @@ public interface IAssetStudioExtension : IDisposable
 }
 
 /// <summary>
+/// Standard additive metadata keys populated on <see cref="ExtensionAssetDescriptor.Metadata"/>
+/// when dispatching asset editors or analyzers with Unity container format and edit capability context.
+/// </summary>
+public static class ExtensionAssetMetadataKeys
+{
+    /// <summary>Unity engine version string reported by the source SerializedFile.</summary>
+    public const string UnityVersion = "unityVersion";
+
+    /// <summary>Numeric SerializedFile format version (for example, <c>17</c>, <c>22</c>, or <c>28</c>).</summary>
+    public const string SerializedFormatVersion = "serializedFormatVersion";
+
+    /// <summary>Container signature (for example, <c>UnityFS</c>, <c>UnityWeb</c>, <c>UnityRaw</c>, or <c>Standalone</c>).</summary>
+    public const string ContainerSignature = "containerSignature";
+
+    /// <summary>Byte order of the source SerializedFile (<c>LittleEndian</c> or <c>BigEndian</c>).</summary>
+    public const string Endianness = "endianness";
+
+    /// <summary>Centralized edit capability support level (<c>Supported</c>, <c>Experimental</c>, or <c>ReadOnly</c>).</summary>
+    public const string EditSupportLevel = "editSupportLevel";
+}
+
+/// <summary>
 /// Public asset metadata descriptor decoupled from internal engine object graphs.
 /// </summary>
 /// <param name="AssetId">Stable identifier for the asset within the caller's session.</param>

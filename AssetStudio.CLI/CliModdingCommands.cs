@@ -15,13 +15,13 @@ internal static class CliModdingCommands
     internal const string TypeTreeOption = "--type-tree";
 
     internal const string EditMaterialUsage =
-        "edit-material <input> <path-id> <new-output-directory> [--patch-json <file>] [--color <prop=r,g,b,a>] [--float <prop=val>] [--int <prop=val>] [--texture <prop=fileId:pathId[@sx,sy+ox,oy]>] [--remove-prop <prop>] [--shader <fileId:pathId>] [--render-queue <n>] [--instancing true|false] [--double-sided-gi true|false] [--add-keyword <kw>] [--remove-keyword <kw>] [--entry <serialized-entry>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-material <input> <path-id> <new-output-directory> [--patch-json <file>] [--color <prop=r,g,b,a>] [--float <prop=val>] [--int <prop=val>] [--texture <prop=fileId:pathId[@sx,sy+ox,oy]>] [--remove-prop <prop>] [--shader <fileId:pathId>] [--render-queue <n>] [--instancing true|false] [--double-sided-gi true|false] [--add-keyword <kw>] [--remove-keyword <kw>] [--entry <serialized-entry>] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string EditAudioUsage =
-        "edit-audio <input> <path-id> <replacement-wav-or-fsb5> <new-output-directory> [--entry <serialized-entry>] [--streamed|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-audio <input> <path-id> <replacement-audio-file> <new-output-directory> [--entry <serialized-entry>] [--streamed|--inline] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string EditAnimationUsage =
-        "edit-animation <input> <path-id> <replacement-anim-yaml> <new-output-directory> [--entry <serialized-entry>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-animation <input> <path-id> <replacement-anim-yaml> <new-output-directory> [--entry <serialized-entry>] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string ModPackUsage =
         "mod-pack <original-root> <modified-root> <output-asmod-or-dir> --id <id> --name <name> [--version <ver>] [--author <author>] [--description <desc>] [--unpacked]";
@@ -90,7 +90,7 @@ internal static class CliModdingCommands
             return CliRunner.InvalidArg(stderr, EditMaterialUsage);
 
         string? entry = null;
-        var compression = UnityFsCompressionMode.Lz4HC;
+        UnityFsCompressionMode? compression = null;
         string? catalogPath = null;
         string? bundleName = null;
         string? patchJsonPath = null;
@@ -182,7 +182,7 @@ internal static class CliModdingCommands
             }
             else if (arg == "--compression" && i + 1 < args.Length)
             {
-                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                if (!CliEditTarget.TryParseCompressionOption(args[++i], out compression))
                     return CliRunner.InvalidArg(stderr, EditMaterialUsage);
             }
             else if (arg == "--catalog" && i + 1 < args.Length)
@@ -255,7 +255,7 @@ internal static class CliModdingCommands
 
         string? entry = null;
         bool? writeToStreamed = null;
-        var compression = UnityFsCompressionMode.Lz4HC;
+        UnityFsCompressionMode? compression = null;
         string? catalogPath = null;
         string? bundleName = null;
 
@@ -269,7 +269,7 @@ internal static class CliModdingCommands
                 writeToStreamed = false;
             else if (args[i] == "--compression" && i + 1 < args.Length)
             {
-                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                if (!CliEditTarget.TryParseCompressionOption(args[++i], out compression))
                     return CliRunner.InvalidArg(stderr, EditAudioUsage);
             }
             else if (args[i] == "--catalog" && i + 1 < args.Length)
@@ -318,7 +318,7 @@ internal static class CliModdingCommands
             return CliRunner.InvalidArg(stderr, EditAnimationUsage);
 
         string? entry = null;
-        var compression = UnityFsCompressionMode.Lz4HC;
+        UnityFsCompressionMode? compression = null;
         string? catalogPath = null;
         string? bundleName = null;
 
@@ -328,7 +328,7 @@ internal static class CliModdingCommands
                 entry = args[++i];
             else if (args[i] == "--compression" && i + 1 < args.Length)
             {
-                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                if (!CliEditTarget.TryParseCompressionOption(args[++i], out compression))
                     return CliRunner.InvalidArg(stderr, EditAnimationUsage);
             }
             else if (args[i] == "--catalog" && i + 1 < args.Length)
@@ -631,7 +631,10 @@ internal static class CliModdingCommands
                     foreach (var edit in doc.AssetEdits)
                     {
                         string enc = string.IsNullOrWhiteSpace(edit.ReEncryptedProfileId) ? "Plain" : $"Re-encrypted:{edit.ReEncryptedProfileId}";
-                        stdout.WriteLine($"  [{edit.TimestampUtc:yyyy-MM-dd HH:mm:ss}Z] {edit.AssetType} '{edit.AssetName}' (#{edit.PathId}) [{enc}] -> {edit.OutputFilePath}");
+                        string containerInfo = !string.IsNullOrWhiteSpace(edit.ContainerSignature)
+                            ? $" [{edit.ContainerSignature}{(edit.ContainerFormatVersion.HasValue ? $" v{edit.ContainerFormatVersion.Value}" : string.Empty)}{(!string.IsNullOrWhiteSpace(edit.CompressionMode) ? $"/{edit.CompressionMode}" : string.Empty)}]"
+                            : string.Empty;
+                        stdout.WriteLine($"  [{edit.TimestampUtc:yyyy-MM-dd HH:mm:ss}Z] {edit.AssetType} '{edit.AssetName}' (#{edit.PathId}) [{enc}]{containerInfo} -> {edit.OutputFilePath}");
                         if (!string.IsNullOrWhiteSpace(edit.Summary))
                         {
                             stdout.WriteLine($"      {edit.Summary}");

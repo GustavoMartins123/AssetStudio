@@ -1,3 +1,4 @@
+using AssetStudio.Editing;
 using AssetStudio.Models;
 using SkiaSharp;
 using System;
@@ -817,6 +818,10 @@ namespace AssetStudio.CLI
                     throw new InvalidDataException($"Missing serialized metadata for PathID {handle.PathID}.");
                 string? typeTreeDump = file.DumpObject(info);
                 bool hasTypeTree = typeTreeDump != null;
+                var formatProfile = UnityFormatProfile.FromSerializedFile(file);
+                uint serializedFormatVersion = (uint)file.header.m_Version;
+                string endianness = formatProfile.IsBigEndian ? "BigEndian" : "LittleEndian";
+                AssetEditCapabilityAssessment editAssessment = AssetEditCapabilityRegistry.Default.AssessSerializedFileObject(file, info);
 
                 cancellationToken.ThrowIfCancellationRequested();
                 if (format == OutputFormat.Json)
@@ -835,6 +840,14 @@ namespace AssetStudio.CLI
                         byteSize = handle.ByteSize,
                         fullSize = item.FullSize,
                         unityVersion = handle.UnityVersion,
+                        serializedFormatVersion,
+                        endianness,
+                        editCapability = new
+                        {
+                            supportLevel = editAssessment.SupportLevel.ToString(),
+                            canWrite = editAssessment.CanWrite,
+                            reason = editAssessment.Reason
+                        },
                         hasTypeTree,
                         typeTreeDump
                     };
@@ -857,6 +870,9 @@ namespace AssetStudio.CLI
                         stdout.WriteLine($"FullSize:     {item.FullSize} bytes");
                     }
                     stdout.WriteLine($"UnityVersion: {handle.UnityVersion}");
+                    stdout.WriteLine($"FormatVer:    {serializedFormatVersion}");
+                    stdout.WriteLine($"Endianness:   {endianness}");
+                    stdout.WriteLine($"EditSupport:  {editAssessment.SupportLevel} ({editAssessment.Reason})");
                     stdout.WriteLine($"HasTypeTree:  {hasTypeTree}");
                     if (!string.IsNullOrEmpty(typeTreeDump))
                     {

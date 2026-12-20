@@ -277,6 +277,12 @@ public sealed class StructuredInspectorDocument
     public EditSupportLevel EditSupportLevel { get; init; } = EditSupportLevel.ReadOnly;
     public string EditSupportReason { get; init; } = string.Empty;
     public bool IsEditable => EditSupportLevel is EditSupportLevel.Supported or EditSupportLevel.Experimental;
+    public ContainerEditCapabilityMatrix? CapabilityMatrix { get; init; }
+    public IReadOnlyList<AssetClassCapabilityEntry> ClassCapabilities => CapabilityMatrix?.ClassCapabilities ?? Array.Empty<AssetClassCapabilityEntry>();
+    public string ContainerSignature { get; init; } = string.Empty;
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public IReadOnlyList<UnityFsCompressionMode> SupportedOutputCompressions => CapabilityMatrix?.SupportedOutputCompressions ?? Array.Empty<UnityFsCompressionMode>();
+    public string EditCapabilitiesOverview { get; init; } = string.Empty;
     public int EditableFieldCount { get; init; }
     public TypeTreeContractSummary? ContractSummary { get; init; }
     public int TotalFieldCount { get; init; }
@@ -340,7 +346,11 @@ public static class StructuredInspectorService
         var unityVersion = ResolveUnityVersion(target, sourceFile);
         var objectName = ResolveObjectDisplayName(target, displayNameOverride, sourceFile, pptrResolver, projectIndex);
 
-        var (editSupportLevel, editSupportReason) = AssessTargetEditCapability(target, sourceFile, effectiveRegistry);
+        var (editSupportLevel, editSupportReason, capabilityMatrix) = AssessTargetEditCapabilityWithMatrix(target, sourceFile, effectiveRegistry);
+        string containerSignature = capabilityMatrix?.BundleSignature
+            ?? (capabilityMatrix?.StorageKind == ContainerStorageKind.StandaloneSerializedFile ? "Standalone" : string.Empty);
+        ContainerStorageKind containerStorageKind = capabilityMatrix?.StorageKind ?? ContainerStorageKind.Unknown;
+        string editCapabilitiesOverview = FormatCapabilityMatrixOverview(capabilityMatrix, editSupportLevel, editSupportReason);
         var targetTypeTree = ResolveObjectTypeTree(target, monoBehaviourTypeTreeResolver);
         TypeTreeContractSummary? contractSummary = targetTypeTree is { m_Nodes.Count: > 0 }
             ? StructuredTypeContractBuilder.SummarizeTypeTreeContracts(targetTypeTree)
@@ -457,6 +467,10 @@ public static class StructuredInspectorService
             IncomingConsumers = incomingConsumers,
             EditSupportLevel = editSupportLevel,
             EditSupportReason = editSupportReason,
+            CapabilityMatrix = capabilityMatrix,
+            ContainerSignature = containerSignature,
+            ContainerStorageKind = containerStorageKind,
+            EditCapabilitiesOverview = editCapabilitiesOverview,
             EditableFieldCount = editableFieldCount,
             ContractSummary = contractSummary,
             TotalFieldCount = state.TotalFieldNodes,
@@ -764,6 +778,45 @@ public static class StructuredInspectorService
             writer.WriteString("sourceOrigin", doc.SourceOrigin.ToString());
             writer.WriteString("hierarchyPath", doc.HierarchyPath);
             writer.WriteString("editSupportLevel", doc.EditSupportLevel.ToString());
+            if (!string.IsNullOrEmpty(doc.EditSupportReason))
+            {
+                writer.WriteString("editSupportReason", doc.EditSupportReason);
+            }
+            if (!string.IsNullOrEmpty(doc.ContainerSignature))
+            {
+                writer.WriteString("containerSignature", doc.ContainerSignature);
+            }
+            if (doc.ContainerStorageKind != ContainerStorageKind.Unknown)
+            {
+                writer.WriteString("containerStorageKind", doc.ContainerStorageKind.ToString());
+            }
+            if (doc.SupportedOutputCompressions.Count > 0)
+            {
+                writer.WritePropertyName("supportedOutputCompressions");
+                writer.WriteStartArray();
+                for (int i = 0; i < doc.SupportedOutputCompressions.Count; i++)
+                {
+                    writer.WriteStringValue(doc.SupportedOutputCompressions[i].ToString());
+                }
+                writer.WriteEndArray();
+            }
+            if (doc.ClassCapabilities.Count > 0)
+            {
+                writer.WritePropertyName("classCapabilities");
+                writer.WriteStartArray();
+                for (int i = 0; i < doc.ClassCapabilities.Count; i++)
+                {
+                    var cap = doc.ClassCapabilities[i];
+                    writer.WriteStartObject();
+                    writer.WriteString("className", cap.DisplayName);
+                    writer.WriteString("supportLevel", cap.SupportLevel.ToString());
+                    writer.WriteBoolean("requiresTypeTree", cap.RequiresTypeTree);
+                    writer.WriteBoolean("hasRequiredSchema", cap.HasRequiredSchema);
+                    writer.WriteString("reason", cap.Reason);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+            }
             writer.WriteNumber("editableFieldCount", doc.EditableFieldCount);
             writer.WriteNumber("outgoingDependencyCount", doc.OutgoingDependencies.Count);
             writer.WriteNumber("incomingConsumerCount", doc.IncomingConsumers.Count);
@@ -4270,28 +4323,66 @@ public static class StructuredInspectorService
         SerializedFile? sourceFile,
         AssetEditCapabilityRegistry registry)
     {
+        var (level, reason, _) = AssessTargetEditCapabilityWithMatrix(target, sourceFile, registry);
+        return (level, reason);
+    }
+
+    private static (EditSupportLevel Level, string Reason, ContainerEditCapabilityMatrix? Matrix) AssessTargetEditCapabilityWithMatrix(
+        AssetStudio.Object target,
+        SerializedFile? sourceFile,
+        AssetEditCapabilityRegistry registry)
+    {
         if (sourceFile == null || !sourceFile.ObjectInfoDic.TryGetValue(target.m_PathID, out var objInfo))
         {
-            return (EditSupportLevel.ReadOnly, "Object is not backed by an editable SerializedFile.");
+            return (EditSupportLevel.ReadOnly, "Object is not backed by an editable SerializedFile.", null);
         }
 
         string sourcePath = ResolveSourceFilePath(sourceFile);
+        ContainerCapabilityProbeResult? probe = null;
         ContainerStorageKind storageKind = ContainerStorageKind.StandaloneSerializedFile;
         ContainerCompressionKind compressionKind = ContainerCompressionKind.None;
         if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
         {
-            var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(sourcePath);
+            probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(sourcePath);
             storageKind = probe.StorageKind;
             compressionKind = probe.CompressionKind;
         }
 
+        ContainerEditCapabilityMatrix matrix = registry.BuildContainerMatrix(sourceFile, probe);
         var assessment = registry.AssessSerializedFileObject(
             sourceFile,
             objInfo,
             commandKind: null,
             compressionKind: compressionKind,
             storageKind: storageKind);
-        return (assessment.SupportLevel, assessment.Reason);
+        return (assessment.SupportLevel, assessment.Reason, matrix);
+    }
+
+    private static string FormatCapabilityMatrixOverview(
+        ContainerEditCapabilityMatrix? matrix,
+        EditSupportLevel targetLevel,
+        string targetReason)
+    {
+        if (matrix == null)
+        {
+            return $"{targetLevel}: {targetReason}";
+        }
+
+        var available = matrix.ClassCapabilities
+            .Where(static c => c.CanWrite)
+            .Select(static c => c.DisplayName)
+            .ToArray();
+        var unavailable = matrix.ClassCapabilities
+            .Where(static c => c.IsBlocked)
+            .Select(static c => c.DisplayName)
+            .ToArray();
+
+        string containerDesc = !string.IsNullOrEmpty(matrix.BundleSignature)
+            ? $"{matrix.BundleSignature} v{matrix.BundleFormatVersion?.ToString(CultureInfo.InvariantCulture) ?? "?"}"
+            : matrix.StorageKind.ToString();
+        string availableText = available.Length > 0 ? string.Join(", ", available) : "none";
+        string unavailableText = unavailable.Length > 0 ? string.Join(", ", unavailable) : "none";
+        return $"{targetLevel} ({containerDesc}, fmt {(uint)matrix.FormatVersion}, {(matrix.IsLittleEndian ? "LE" : "BE")}): {targetReason} | Writable: {availableText} | ReadOnly: {unavailableText}";
     }
 
     private static TypeTree? ResolveObjectTypeTree(

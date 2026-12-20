@@ -74,6 +74,18 @@ public sealed class ModAssetEditHistoryEntry
     [JsonPropertyName("summary")]
     public string Summary { get; set; } = string.Empty;
 
+    [JsonPropertyName("containerSignature")]
+    public string? ContainerSignature { get; set; }
+
+    [JsonPropertyName("containerStorageKind")]
+    public string? ContainerStorageKind { get; set; }
+
+    [JsonPropertyName("containerFormatVersion")]
+    public uint? ContainerFormatVersion { get; set; }
+
+    [JsonPropertyName("compressionMode")]
+    public string? CompressionMode { get; set; }
+
     internal ModAssetEditHistoryEntry Clone()
     {
         return new ModAssetEditHistoryEntry
@@ -90,7 +102,11 @@ public sealed class ModAssetEditHistoryEntry
             OutputDirectory = OutputDirectory,
             CatalogUpdated = CatalogUpdated,
             ReEncryptedProfileId = ReEncryptedProfileId,
-            Summary = Summary
+            Summary = Summary,
+            ContainerSignature = ContainerSignature,
+            ContainerStorageKind = ContainerStorageKind,
+            ContainerFormatVersion = ContainerFormatVersion,
+            CompressionMode = CompressionMode
         };
     }
 }

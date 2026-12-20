@@ -2,7 +2,9 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
@@ -12,6 +14,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Editing;
 using AssetStudio.Extensions;
 
 namespace AssetStudio.CLI;
@@ -1022,7 +1025,7 @@ public static class CliPluginWorkerHost
                     return UnsupportedContract(manifest.Id, nameof(IExtensionAssetEditor));
                 }
 
-                ExtensionAssetDescriptor asset = ParseAssetDescriptor(p);
+                ExtensionAssetDescriptor asset = EnrichEditorAssetMetadata(ParseAssetDescriptor(p), p, inputPayloadFile);
                 string operationKind = GetOptionalString(p, "operationKind") ?? string.Empty;
                 IReadOnlyDictionary<string, string>? arguments = ReadStringDictionary(p, "arguments");
                 using OwnedBufferLease inputLease = await LoadInputBufferLeaseAsync(p, inputPayloadFile, opContext.CancellationToken).ConfigureAwait(false);
@@ -1195,6 +1198,104 @@ public static class CliPluginWorkerHost
         IReadOnlyDictionary<string, string>? metadata = ReadStringDictionary(assetEl, "metadata");
 
         return new ExtensionAssetDescriptor(assetId, name, assetKind, formatId, byteLength, metadata);
+    }
+
+    private static ExtensionAssetDescriptor EnrichEditorAssetMetadata(
+        ExtensionAssetDescriptor asset,
+        JsonElement payload,
+        string? inputPayloadFile)
+    {
+        var metadata = asset.Metadata != null
+            ? new Dictionary<string, string>(asset.Metadata, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        bool modified = false;
+
+        void SetIfMissing(string key, string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return;
+            }
+
+            if (!metadata.TryGetValue(key, out string? existing) || string.IsNullOrWhiteSpace(existing))
+            {
+                metadata[key] = value.Trim();
+                modified = true;
+            }
+        }
+
+        SetIfMissing(ExtensionAssetMetadataKeys.UnityVersion, GetOptionalString(payload, ExtensionAssetMetadataKeys.UnityVersion));
+        if (payload.TryGetProperty(ExtensionAssetMetadataKeys.SerializedFormatVersion, out JsonElement fmtEl))
+        {
+            string? fmtText = fmtEl.ValueKind == JsonValueKind.String
+                ? fmtEl.GetString()
+                : (fmtEl.ValueKind == JsonValueKind.Number ? fmtEl.GetRawText() : null);
+            SetIfMissing(ExtensionAssetMetadataKeys.SerializedFormatVersion, fmtText);
+        }
+        SetIfMissing(ExtensionAssetMetadataKeys.ContainerSignature, GetOptionalString(payload, ExtensionAssetMetadataKeys.ContainerSignature));
+        SetIfMissing(ExtensionAssetMetadataKeys.Endianness, GetOptionalString(payload, ExtensionAssetMetadataKeys.Endianness));
+        SetIfMissing(ExtensionAssetMetadataKeys.EditSupportLevel, GetOptionalString(payload, ExtensionAssetMetadataKeys.EditSupportLevel));
+
+        string? containerPath = GetOptionalString(payload, "containerFilePath")
+            ?? GetOptionalString(payload, "sourceFilePath")
+            ?? inputPayloadFile;
+
+        if (!string.IsNullOrWhiteSpace(containerPath) && File.Exists(containerPath))
+        {
+            try
+            {
+                ContainerCapabilityProbe probe = TransactionalEditUseCases.ProbeContainer(containerPath);
+                if (probe.StorageKind != ContainerStorageKind.Unknown)
+                {
+                    string containerSig = !string.IsNullOrWhiteSpace(probe.BundleSignature)
+                        ? probe.BundleSignature!
+                        : (probe.StorageKind == ContainerStorageKind.StandaloneSerializedFile
+                            ? "Standalone"
+                            : probe.StorageKind.ToString());
+                    SetIfMissing(ExtensionAssetMetadataKeys.ContainerSignature, containerSig);
+
+                    string? requestedSf = GetOptionalString(payload, "serializedFileName")
+                        ?? (metadata.TryGetValue("serializedFileName", out string? metaSf) ? metaSf : null);
+
+                    SerializedFileCapabilitySummary? summary = null;
+                    if (!string.IsNullOrWhiteSpace(requestedSf))
+                    {
+                        summary = probe.SerializedFiles.FirstOrDefault(sf =>
+                            string.Equals(sf.FileName, requestedSf, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(Path.GetFileName(sf.FileName), requestedSf, StringComparison.OrdinalIgnoreCase));
+                    }
+                    summary ??= probe.SerializedFiles.FirstOrDefault();
+
+                    if (summary != null)
+                    {
+                        SetIfMissing(ExtensionAssetMetadataKeys.UnityVersion, summary.UnityVersion);
+                        SetIfMissing(
+                            ExtensionAssetMetadataKeys.SerializedFormatVersion,
+                            summary.FormatVersion.ToString(CultureInfo.InvariantCulture));
+                        SetIfMissing(ExtensionAssetMetadataKeys.Endianness, summary.Endianness);
+
+                        AssetClassCapabilityEntry? classCap = summary.ClassCapabilities.FirstOrDefault(c =>
+                            string.Equals(c.DisplayName, asset.AssetKind, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(c.ClassId.ToString(), asset.AssetKind, StringComparison.OrdinalIgnoreCase));
+                        EditSupportLevel resolvedLevel = classCap?.SupportLevel
+                            ?? (probe.IsWritableContainer ? EditSupportLevel.Supported : EditSupportLevel.ReadOnly);
+                        SetIfMissing(ExtensionAssetMetadataKeys.EditSupportLevel, resolvedLevel.ToString());
+                    }
+                    else
+                    {
+                        SetIfMissing(ExtensionAssetMetadataKeys.UnityVersion, probe.BundleUnityRevision ?? probe.BundleUnityVersion);
+                        SetIfMissing(
+                            ExtensionAssetMetadataKeys.EditSupportLevel,
+                            (probe.IsWritableContainer ? EditSupportLevel.Supported : EditSupportLevel.ReadOnly).ToString());
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        return modified ? asset with { Metadata = metadata } : asset;
     }
 
     private static IReadOnlyDictionary<string, string>? ReadStringDictionary(JsonElement parent, string propertyName)

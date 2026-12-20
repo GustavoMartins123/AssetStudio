@@ -22,9 +22,9 @@ public static class CliTransactionalEditCommands
     public const string RecoverCommand = "tx-recover";
 
     public const string ProbeUsage = "tx-probe <file> [--format text|json]";
-    public const string RepackUsage = "tx-repack <file> [--output <copyPath> | --in-place --confirm] [--compression none|lz4|lz4hc] [--journal-dir <dir>] [--backup required|optional|disabled] [--format text|json]";
-    public const string EditFieldUsage = "tx-edit-field <file> --path-id <id> --field <fieldPath> --value <value> [--type <typeTreeType>] [--file <serializedName>] [--output <copyPath> | --in-place --confirm] [--compression none|lz4|lz4hc] [--journal-dir <dir>] [--backup required|optional|disabled] [--format text|json]";
-    public const string EditTransformUsage = "tx-edit-transform <file> --path-id <id> [--pos x,y,z] [--rot x,y,z,w] [--scale x,y,z] [--file <serializedName>] [--output <copyPath> | --in-place --confirm] [--compression none|lz4|lz4hc] [--journal-dir <dir>] [--backup required|optional|disabled] [--format text|json]";
+    public const string RepackUsage = "tx-repack <file> [--output <copyPath> | --in-place --confirm] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--journal-dir <dir>] [--backup required|optional|disabled] [--format text|json]";
+    public const string EditFieldUsage = "tx-edit-field <file> --path-id <id> --field <fieldPath> --value <value> [--type <typeTreeType>] [--file <serializedName>] [--output <copyPath> | --in-place --confirm] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--journal-dir <dir>] [--backup required|optional|disabled] [--format text|json]";
+    public const string EditTransformUsage = "tx-edit-transform <file> --path-id <id> [--pos x,y,z] [--rot x,y,z,w] [--scale x,y,z] [--file <serializedName>] [--output <copyPath> | --in-place --confirm] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--journal-dir <dir>] [--backup required|optional|disabled] [--format text|json]";
     public const string VerifyUsage = "tx-verify <originalFile> <modifiedFile> [--no-op] [--expect-path-id <id>] [--format text|json]";
     public const string RecoverUsage = "tx-recover --journal-dir <dir> [--apply] [--format text|json]";
 
@@ -105,7 +105,7 @@ public static class CliTransactionalEditCommands
         {
             case ProbeCommand:
                 stdout.WriteLine($"Usage: AssetStudio.CLI {ProbeUsage}");
-                stdout.WriteLine("Probes container format, compression, encryption reversibility, and per-SerializedFile edit capabilities.");
+                stdout.WriteLine("Probes container format (UnityFS v6-v9, UnityWeb/UnityRaw, Standalone, .splitN), compression, encryption reversibility, and the 11-dimension per-SerializedFile capability matrix.");
                 stdout.WriteLine("Options:");
                 stdout.WriteLine("  --format text|json                  Output format (default: text).");
                 return true;
@@ -183,7 +183,7 @@ public static class CliTransactionalEditCommands
         stdout.WriteLine("  -o, --output <copyPath>             Write verified copy to a new file path.");
         stdout.WriteLine("  --in-place --confirm                Atomically replace the live target file via WAL transaction (requires --confirm).");
         stdout.WriteLine("Transaction & formatting options:");
-        stdout.WriteLine("  --compression none|lz4|lz4hc        UnityFS bundle compression mode.");
+        stdout.WriteLine("  --compression preserve|none|lzma|lz4|lz4hc|zstd  Container compression mode (default: preserve).");
         stdout.WriteLine("  --journal-dir <dir>                 Write-ahead journal directory for --in-place commits.");
         stdout.WriteLine("  --backup required|optional|disabled Backup retention mode for --in-place commits (default: required).");
         stdout.WriteLine("  --format text|json                  Output format (default: text).");
@@ -270,13 +270,47 @@ public static class CliTransactionalEditCommands
                     fileSha256 = probe.FileSha256,
                     storageKind = probe.StorageKind,
                     compressionKind = probe.CompressionKind,
+                    supportedOutputCompressions = probe.SupportedOutputCompressions,
                     bundleFormatVersion = probe.BundleFormatVersion,
                     bundleSignature = probe.BundleSignature,
+                    bundleUnityVersion = probe.BundleUnityVersion,
+                    bundleUnityRevision = probe.BundleUnityRevision,
+                    isLegacyContainer = probe.IsLegacyContainer,
+                    isMultiLevelLegacyBundle = probe.IsMultiLevelLegacyBundle,
                     reEncryptProfileId = probe.ReEncryptProfileId,
                     isWritableContainer = probe.IsWritableContainer,
                     canNoOpRepack = probe.CanNoOpRepack,
                     diagnosticReason = probe.DiagnosticReason,
-                    serializedFiles = probe.SerializedFiles
+                    serializedFiles = probe.SerializedFiles.Select(static sf => new
+                    {
+                        fileName = sf.FileName,
+                        unityVersion = sf.UnityVersion,
+                        formatVersion = sf.FormatVersion,
+                        targetPlatform = sf.TargetPlatform,
+                        isLittleEndian = sf.IsLittleEndian,
+                        endianness = sf.Endianness,
+                        hasTypeTrees = sf.HasTypeTrees,
+                        hasEmbeddedTypeTrees = sf.HasEmbeddedTypeTrees,
+                        hasExternalOrLearnedSchemas = sf.HasExternalOrLearnedSchemas,
+                        hasExternalResources = sf.HasExternalResources,
+                        externalTypeTreeCount = sf.ExternalTypeTreeCount,
+                        objectCount = sf.ObjectCount,
+                        textAssetSupport = sf.TextAssetSupport,
+                        transformSupport = sf.TransformSupport,
+                        genericFieldSupport = sf.GenericFieldSupport,
+                        monoBehaviourSupport = sf.MonoBehaviourSupport,
+                        classCapabilities = sf.ClassCapabilities.Select(static c => new
+                        {
+                            className = c.DisplayName,
+                            classId = (int)c.ClassId,
+                            supportLevel = c.SupportLevel,
+                            requiresTypeTree = c.RequiresTypeTree,
+                            hasRequiredSchema = c.HasRequiredSchema,
+                            supportsExternalResources = c.SupportsExternalResources,
+                            reason = c.Reason,
+                            invariantRequirements = c.InvariantRequirements
+                        }).ToArray()
+                    }).ToArray()
                 };
                 stdout.WriteLine(JsonSerializer.Serialize(payload, TxJsonOptions));
             }
@@ -1066,7 +1100,7 @@ public static class CliTransactionalEditCommands
         if (string.Equals(arg, "--compression", StringComparison.Ordinal))
         {
             if (!CliRunner.TryReadOptionValue(args, ref index, arg, stderr, out string? rawComp)
-                || !TryParseCompression(rawComp!, stderr, out UnityFsCompressionMode parsedComp))
+                || !TryParseCompression(rawComp!, stderr, out UnityFsCompressionMode? parsedComp))
             {
                 errorExitCode = CliRunner.ExitInvalidArguments;
                 return true;
@@ -1200,21 +1234,21 @@ public static class CliTransactionalEditCommands
         }
     }
 
-    private static bool TryParseCompression(string raw, TextWriter stderr, out UnityFsCompressionMode mode)
+    private static bool TryParseCompression(string raw, TextWriter stderr, out UnityFsCompressionMode? mode)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
-            mode = UnityFsCompressionMode.None;
-            stderr.WriteLine("Error: empty --compression value. Supported: none, lz4, lz4hc.");
+            mode = null;
+            stderr.WriteLine("Error: empty --compression value. Supported: preserve, none, lzma, lz4, lz4hc, zstd.");
             return false;
         }
 
-        if (UnityFsBundleRepacker.TryParseCompressionMode(raw, out mode))
+        if (CliEditTarget.TryParseCompressionOption(raw, out mode))
         {
             return true;
         }
 
-        stderr.WriteLine($"Error: unsupported --compression value '{raw}'. Supported: none, lz4, lz4hc.");
+        stderr.WriteLine($"Error: unsupported --compression value '{raw}'. Supported: preserve, none, lzma, lz4, lz4hc, zstd.");
         return false;
     }
 

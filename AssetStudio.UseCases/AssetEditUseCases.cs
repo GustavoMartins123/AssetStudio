@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using AssetStudio.Editing;
 
@@ -21,6 +22,11 @@ public sealed record TextAssetEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
 }
 
 public sealed record Texture2DEditCopyResult(
@@ -41,6 +47,11 @@ public sealed record Texture2DEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
 }
 
 public sealed record MonoBehaviourEditCopyResult(
@@ -56,6 +67,11 @@ public sealed record MonoBehaviourEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
 }
 
 public sealed record MeshEditCopyResult(
@@ -75,6 +91,11 @@ public sealed record MeshEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
 }
 
 public sealed record MaterialEditCopyResult(
@@ -90,6 +111,11 @@ public sealed record MaterialEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
 }
 
 public sealed record AudioClipEditCopyResult(
@@ -111,6 +137,11 @@ public sealed record AudioClipEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
 }
 
 public sealed record AnimationClipEditCopyResult(
@@ -129,6 +160,11 @@ public sealed record AnimationClipEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
 }
 
 public sealed record BatchEditCopyResult(
@@ -141,11 +177,43 @@ public sealed record BatchEditCopyResult(
 {
     public string? ReEncryptedProfileId { get; init; }
     public AddressablesCatalogUpdateResult? StagedCatalogUpdate { get; init; }
+    public string? ContainerSignature { get; init; }
+    public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+    public uint? ContainerFormatVersion { get; init; }
+    public bool IsLegacyBundle { get; init; }
+    public bool IsSplitArchive { get; init; }
+    public UnityFsCompressionMode CompressionMode { get; init; } = UnityFsCompressionMode.None;
 }
 
 public static class AssetEditUseCases
 {
     public const int MaxTextAssetEditBytes = EditedCopyFiles.MaxEditableFileBytes;
+
+    public static IReadOnlyList<ContainerEditCapabilityMatrix> ProbeEditCapabilities(
+        string containerPath,
+        AssetEditCapabilityRegistry? registry = null)
+    {
+        ContainerCapabilityProbe probe = TransactionalEditUseCases.ProbeContainer(containerPath, registry);
+        if (probe.CapabilityMatrices.Count > 0)
+        {
+            return probe.CapabilityMatrices;
+        }
+
+        AssetEditCapabilityRegistry effectiveRegistry = registry ?? AssetEditCapabilityRegistry.Default;
+        return new[]
+        {
+            effectiveRegistry.BuildContainerMatrix(
+                probe.RawProbe,
+                unityVersion: probe.BundleUnityRevision ?? probe.BundleUnityVersion ?? string.Empty,
+                formatVersion: SerializedFileFormatVersion.Unsupported,
+                targetPlatform: BuildTarget.UnknownPlatform,
+                isLittleEndian: true,
+                hasEmbeddedTypeTrees: false,
+                hasExternalOrLearnedSchemas: false,
+                hasExternalResources: false,
+                serializedFileName: Path.GetFileName(probe.FilePath))
+        };
+    }
 
     public static TextAssetEditCopyResult EditTextAsset(EditedCopyTarget target, string replacementFilePath, CancellationToken cancellationToken = default)
     {
@@ -180,15 +248,19 @@ public static class AssetEditUseCases
             {
                 if (stage.IsBundle)
                 {
-                    var repack = BundleTextAssetEditor.WriteRepackedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, content, stage.StagedEdited, stage.Compression, cancellationToken);
-                    if (!string.IsNullOrWhiteSpace(repack.ReEncryptedProfileId))
-                    {
-                        stage.ReEncryptedProfileId = repack.ReEncryptedProfileId;
-                    }
+                    var repack = BundleTextAssetEditor.WriteRepackedCopy(
+                        stage.WorkingSource,
+                        stage.SerializedEntryName,
+                        plan.Target.PathId,
+                        content,
+                        stage.WorkingOutput,
+                        stage.RequestedCompression,
+                        cancellationToken);
+                    stage.RecordRepackResult(repack);
                 }
                 else
                 {
-                    TextAssetEditor.WriteEditedCopy(stage.StagedBackup, plan.Target.PathId, content, stage.StagedEdited, cancellationToken);
+                    TextAssetEditor.WriteEditedCopy(stage.WorkingBackup, plan.Target.PathId, content, stage.WorkingOutput, cancellationToken);
                 }
                 return length;
             },
@@ -203,11 +275,16 @@ public static class AssetEditUseCases
             outcome.SerializedEntryName,
             plan.Target.PathId,
             length,
-            plan.EffectiveCompression,
+            outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None,
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive
         };
     }
 
@@ -228,9 +305,14 @@ public static class AssetEditUseCases
         var spec = Texture2DImageLoader.LoadFromImageFile(replacementImagePath, generateMipmaps, writeToStreamedResS);
         var outcome = EditedCopyEngine.Execute(
             plan,
-            stage => stage.IsBundle
-                ? Texture2DEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
-                : Texture2DEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
+            stage =>
+            {
+                Texture2DEditResult editRes = stage.IsBundle
+                    ? Texture2DEditor.WriteBundleEditedCopy(stage.WorkingSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.WorkingOutput, stage.RequestedCompression)
+                    : Texture2DEditor.WriteStandaloneEditedCopy(stage.WorkingBackup, plan.Target.PathId, spec, stage.WorkingOutput);
+                stage.RecordRepackResult(editRes.BundleRepackResult);
+                return editRes;
+            },
             cancellationToken);
 
         var r = outcome.EditResult;
@@ -248,11 +330,16 @@ public static class AssetEditUseCases
             r.Format,
             r.MipCount,
             r.IsStreamed,
-            plan.EffectiveCompression,
+            outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None,
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive
         };
     }
 
@@ -277,16 +364,17 @@ public static class AssetEditUseCases
                 var tree = externalTypeTree;
                 if (tree == null && !string.IsNullOrWhiteSpace(externalTypeTreeSchemaPath))
                 {
-                    tree = TypeTreeSchemaUseCases.ResolveObjectTypeTree(stage.IsBundle ? stage.FullSource : stage.StagedBackup, externalTypeTreeSchemaPath, plan.Target.SerializedEntryName, plan.Target.PathId);
+                    tree = TypeTreeSchemaUseCases.ResolveObjectTypeTree(stage.IsBundle ? stage.WorkingSource : stage.WorkingBackup, externalTypeTreeSchemaPath, plan.Target.SerializedEntryName, plan.Target.PathId);
                 }
 
                 if (stage.IsBundle)
                 {
-                    MonoBehaviourFieldEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, patches, stage.StagedEdited, stage.Compression, tree);
+                    var mbRes = MonoBehaviourFieldEditor.WriteBundleEditedCopy(stage.WorkingSource, stage.SerializedEntryName, plan.Target.PathId, patches, stage.WorkingOutput, stage.RequestedCompression, tree);
+                    stage.RecordRepackResult(mbRes.BundleRepackResult);
                 }
                 else
                 {
-                    MonoBehaviourFieldEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, patches, stage.StagedEdited, tree);
+                    MonoBehaviourFieldEditor.WriteStandaloneEditedCopy(stage.WorkingBackup, plan.Target.PathId, patches, stage.WorkingOutput, tree);
                 }
                 return patches.Count;
             },
@@ -301,11 +389,16 @@ public static class AssetEditUseCases
             outcome.SerializedEntryName,
             plan.Target.PathId,
             patches.Count,
-            plan.EffectiveCompression,
+            outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None,
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive
         };
     }
 
@@ -328,9 +421,14 @@ public static class AssetEditUseCases
         var spec = GltfMeshImporter.LoadFromFile(replacementGltfOrGlbPath, meshIndex, mergeAllMeshes, writeToStreamedResS, resSFileName);
         var outcome = EditedCopyEngine.Execute(
             plan,
-            stage => stage.IsBundle
-                ? MeshEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
-                : MeshEditor.WriteStandaloneEditedCopy(stage.FullSource, plan.Target.PathId, spec, stage.StagedEdited),
+            stage =>
+            {
+                MeshEditResult editRes = stage.IsBundle
+                    ? MeshEditor.WriteBundleEditedCopy(stage.WorkingSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.WorkingOutput, stage.RequestedCompression)
+                    : MeshEditor.WriteStandaloneEditedCopy(stage.WorkingSource, plan.Target.PathId, spec, stage.WorkingOutput);
+                stage.RecordRepackResult(editRes.BundleRepackResult);
+                return editRes;
+            },
             cancellationToken);
 
         var r = outcome.EditResult;
@@ -347,11 +445,16 @@ public static class AssetEditUseCases
             r.TriangleCount,
             r.SubMeshCount,
             r.IsStreamed,
-            plan.EffectiveCompression,
+            outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None,
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive
         };
     }
 
@@ -362,9 +465,14 @@ public static class AssetEditUseCases
         var plan = EditedCopyEngine.Prepare(target, "Material", "edited_mat");
         var outcome = EditedCopyEngine.Execute(
             plan,
-            stage => stage.IsBundle
-                ? MaterialEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
-                : MaterialEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
+            stage =>
+            {
+                MaterialEditResult editRes = stage.IsBundle
+                    ? MaterialEditor.WriteBundleEditedCopy(stage.WorkingSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.WorkingOutput, stage.RequestedCompression)
+                    : MaterialEditor.WriteStandaloneEditedCopy(stage.WorkingBackup, plan.Target.PathId, spec, stage.WorkingOutput);
+                stage.RecordRepackResult(editRes.BundleRepackResult);
+                return editRes;
+            },
             cancellationToken);
 
         var r = outcome.EditResult;
@@ -377,11 +485,16 @@ public static class AssetEditUseCases
             outcome.SerializedEntryName,
             plan.Target.PathId,
             r.PatchedPropertyCount,
-            plan.EffectiveCompression,
+            outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None,
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive
         };
     }
 
@@ -404,22 +517,23 @@ public static class AssetEditUseCases
             throw new FileNotFoundException($"Replacement audio file not found: '{fullAudio}'.", fullAudio);
         }
 
-        byte[] audioHeader = new byte[4];
-        int headerRead;
-        using (var headerStream = new FileStream(fullAudio, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            headerRead = headerStream.Read(audioHeader, 0, audioHeader.Length);
-        }
-
-        var spec = headerRead == 4 && AudioExportTranscoding.IsFsb5Header(audioHeader)
-            ? AudioClipReplacementSpec.FromFsb5File(fullAudio, writeToStreamedResource)
-            : AudioClipReplacementSpec.FromWavFile(fullAudio, writeToStreamedResource);
+        var spec = LoadAudioReplacementSpecForTarget(
+            plan.FullSource,
+            plan.Target.SerializedEntryName,
+            plan.Target.PathId,
+            fullAudio,
+            writeToStreamedResource);
 
         var outcome = EditedCopyEngine.Execute(
             plan,
-            stage => stage.IsBundle
-                ? AudioClipEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
-                : AudioClipEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
+            stage =>
+            {
+                AudioClipEditResult editRes = stage.IsBundle
+                    ? AudioClipEditor.WriteBundleEditedCopy(stage.WorkingSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.WorkingOutput, stage.RequestedCompression)
+                    : AudioClipEditor.WriteStandaloneEditedCopy(stage.WorkingBackup, plan.Target.PathId, spec, stage.WorkingOutput);
+                stage.RecordRepackResult(editRes.BundleRepackResult);
+                return editRes;
+            },
             cancellationToken);
 
         var r = outcome.EditResult;
@@ -438,12 +552,108 @@ public static class AssetEditUseCases
             r.LengthSeconds,
             r.CompressionFormat,
             r.IsStreamed,
-            plan.EffectiveCompression,
+            outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None,
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive
         };
+    }
+
+    public static AudioClipReplacementSpec LoadAudioReplacementSpecForTarget(
+        string containerPath,
+        string? serializedEntryName,
+        long pathId,
+        string replacementAudioPath,
+        bool? writeToStreamedResource = null)
+    {
+        string fullAudio = Path.GetFullPath(replacementAudioPath);
+        byte[] audioHeader = new byte[12];
+        int headerRead;
+        using (var headerStream = new FileStream(fullAudio, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            headerRead = headerStream.Read(audioHeader, 0, audioHeader.Length);
+        }
+
+        if (headerRead >= 4 && AudioExportTranscoding.IsFsb5Header(audioHeader))
+        {
+            return AudioClipReplacementSpec.FromFsb5File(fullAudio, writeToStreamedResource);
+        }
+
+        bool isLegacyTarget = IsTargetAudioClipLegacyPre5(containerPath, serializedEntryName, pathId);
+        bool isWav = headerRead >= 12
+            && audioHeader[0] == (byte)'R' && audioHeader[1] == (byte)'I' && audioHeader[2] == (byte)'F' && audioHeader[3] == (byte)'F'
+            && audioHeader[8] == (byte)'W' && audioHeader[9] == (byte)'A' && audioHeader[10] == (byte)'V' && audioHeader[11] == (byte)'E';
+
+        if (isLegacyTarget)
+        {
+            if (isWav)
+            {
+                try
+                {
+                    return AudioClipReplacementSpec.FromWavFile(fullAudio, writeToStreamedResource);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or NotSupportedException)
+                {
+                    return AudioClipReplacementSpec.FromLegacyAudioFile(fullAudio, writeToStreamedResource: writeToStreamedResource);
+                }
+            }
+
+            return AudioClipReplacementSpec.FromLegacyAudioFile(fullAudio, writeToStreamedResource: writeToStreamedResource);
+        }
+
+        return AudioClipReplacementSpec.FromWavFile(fullAudio, writeToStreamedResource);
+    }
+
+    private static bool IsTargetAudioClipLegacyPre5(string containerPath, string? serializedEntryName, long pathId)
+    {
+        if (string.IsNullOrWhiteSpace(containerPath) || !File.Exists(containerPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using UnitySplitArchive? split = UnitySplitArchive.IsFragment(containerPath)
+                ? UnitySplitArchive.Open(containerPath)
+                : null;
+            using var am = new AssetsManager
+            {
+                AutoLoadExternalDependencies = false,
+                AutoLoadCatalogDependencies = false,
+                ReportInputFailures = false,
+                LazyLoading = false
+            };
+            am.LoadFiles(split?.LogicalPath ?? containerPath);
+            if (am.assetsFileList.Count == 0)
+            {
+                return false;
+            }
+
+            SerializedFile? targetSf = null;
+            if (!string.IsNullOrWhiteSpace(serializedEntryName))
+            {
+                string trimmed = serializedEntryName.Trim();
+                targetSf = am.assetsFileList.FirstOrDefault(sf =>
+                    string.Equals(sf.fileName, trimmed, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(Path.GetFileName(sf.fileName), trimmed, StringComparison.OrdinalIgnoreCase));
+            }
+
+            targetSf ??= am.assetsFileList.FirstOrDefault(sf => sf.ObjectInfoDic.ContainsKey(pathId))
+                ?? am.assetsFileList[0];
+
+            var profile = UnityFormatProfile.FromSerializedFile(targetSf);
+            return !profile.IsStrippedVersion && !profile.HasAudioClipV5;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     public static AnimationClipEditCopyResult EditAnimationClip(
@@ -467,9 +677,14 @@ public static class AssetEditUseCases
         var spec = AnimationClipReplacementSpec.FromUnityAnimFile(fullAnim);
         var outcome = EditedCopyEngine.Execute(
             plan,
-            stage => stage.IsBundle
-                ? AnimationClipEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
-                : AnimationClipEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
+            stage =>
+            {
+                AnimationClipEditResult editRes = stage.IsBundle
+                    ? AnimationClipEditor.WriteBundleEditedCopy(stage.WorkingSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.WorkingOutput, stage.RequestedCompression)
+                    : AnimationClipEditor.WriteStandaloneEditedCopy(stage.WorkingBackup, plan.Target.PathId, spec, stage.WorkingOutput);
+                stage.RecordRepackResult(editRes.BundleRepackResult);
+                return editRes;
+            },
             cancellationToken);
 
         var r = outcome.EditResult;
@@ -489,11 +704,16 @@ public static class AssetEditUseCases
             r.SampleRate,
             r.DurationSeconds,
             r.CurveCount,
-            plan.EffectiveCompression,
+            outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None,
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive
         };
     }
 
@@ -527,7 +747,11 @@ public static class AssetEditUseCases
                 outcome.OutputDirectory,
                 outcome.CatalogUpdate != null,
                 outcome.ReEncryptedProfileId,
-                string.Create(CultureInfo.InvariantCulture, $"[Batch {i + 1}/{batch.AppliedOperationCount}] {op.Summary}"));
+                string.Create(CultureInfo.InvariantCulture, $"[Batch {i + 1}/{batch.AppliedOperationCount}] {op.Summary}"),
+                containerSignature: outcome.ContainerSignature,
+                containerStorageKind: outcome.ContainerStorageKind.ToString(),
+                containerFormatVersion: outcome.ContainerFormatVersion,
+                compressionMode: outcome.IsBundle ? outcome.EffectiveCompression.ToString() : UnityFsCompressionMode.None.ToString());
         }
 
         return new BatchEditCopyResult(
@@ -539,7 +763,13 @@ public static class AssetEditUseCases
             outcome.CatalogUpdate)
         {
             ReEncryptedProfileId = outcome.ReEncryptedProfileId,
-            StagedCatalogUpdate = outcome.StagedCatalogUpdate
+            StagedCatalogUpdate = outcome.StagedCatalogUpdate,
+            ContainerSignature = outcome.ContainerSignature,
+            ContainerStorageKind = outcome.ContainerStorageKind,
+            ContainerFormatVersion = outcome.ContainerFormatVersion,
+            IsLegacyBundle = outcome.IsLegacyBundle,
+            IsSplitArchive = outcome.IsSplitArchive,
+            CompressionMode = outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None
         };
     }
 
@@ -550,7 +780,7 @@ public static class AssetEditUseCases
         string replacementFilePath,
         string destinationRootDirectory,
         CancellationToken cancellationToken = default,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.None,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null,
         ModHistoryStore? historyStore = null,
         string? projectRoot = null,
@@ -571,7 +801,7 @@ public static class AssetEditUseCases
         string destinationRootDirectory,
         bool generateMipmaps = false,
         bool? writeToStreamedResS = null,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null,
         CancellationToken cancellationToken = default,
         ModHistoryStore? historyStore = null,
@@ -593,7 +823,7 @@ public static class AssetEditUseCases
         long pathId,
         IReadOnlyList<MonoBehaviourFieldPatch> patches,
         string destinationRootDirectory,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null,
         CancellationToken cancellationToken = default,
         ModHistoryStore? historyStore = null,
@@ -616,7 +846,7 @@ public static class AssetEditUseCases
         int meshIndex = 0,
         bool mergeAllMeshes = false,
         bool? writeToStreamedResS = null,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null,
         CancellationToken cancellationToken = default,
         ModHistoryStore? historyStore = null,
@@ -639,7 +869,7 @@ public static class AssetEditUseCases
         long pathId,
         MaterialEditSpec spec,
         string destinationRootDirectory,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null,
         CancellationToken cancellationToken = default,
         ModHistoryStore? historyStore = null,
@@ -660,7 +890,7 @@ public static class AssetEditUseCases
         string replacementAudioPath,
         string destinationRootDirectory,
         bool? writeToStreamedResource = null,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null,
         CancellationToken cancellationToken = default,
         ModHistoryStore? historyStore = null,
@@ -681,7 +911,7 @@ public static class AssetEditUseCases
         long pathId,
         string replacementAnimYamlPath,
         string destinationRootDirectory,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+        UnityFsCompressionMode? compression = null,
         string? catalogPath = null,
         CancellationToken cancellationToken = default,
         ModHistoryStore? historyStore = null,
@@ -700,7 +930,7 @@ public static class AssetEditUseCases
         string? serializedEntryName,
         long pathId,
         string destinationRootDirectory,
-        UnityFsCompressionMode compression,
+        UnityFsCompressionMode? compression,
         string? catalogPath,
         ModHistoryStore? historyStore,
         string? projectRoot,

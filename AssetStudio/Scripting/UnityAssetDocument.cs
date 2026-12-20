@@ -11,7 +11,9 @@ internal sealed class UnityAssetAdapter : IAssetFormatAdapter
     public string Id => "unity";
 
     public bool Matches(ReadOnlySpan<byte> header, long length) =>
-        header.StartsWith("UnityFS\0"u8) || UnityHeaderProbe.IsSerializedFileHeader(header, length);
+        (UnityHeaderProbe.TryProbeUnityBundleSignature(header, out var signatureKind, out _, out _)
+            && signatureKind is UnityBundleSignatureKind.UnityFS or UnityBundleSignatureKind.UnityWeb or UnityBundleSignatureKind.UnityRaw)
+        || UnityHeaderProbe.IsSerializedFileHeader(header, length);
 
     public IAssetDocument Open(string path, Stream source, CancellationToken cancellationToken)
     {
@@ -49,9 +51,18 @@ internal sealed class UnityAssetDocument : IAssetDocument
             {
                 SerializedFileFormatVersion.SharedTypeTrees => major == 7000 && minor == 0,
                 SerializedFileFormatVersion.SharedTypeTreesFormat26 => major == 6000 && minor == 7,
-                _ => major == 3 && minor >= 4 || major is 4 or 5 || major is >= 2017 and <= 2023 || major == 6000 && minor <= 5
+                SerializedFileFormatVersion.LargeFilesSupport or SerializedFileFormatVersion.ExtractableTypeTree =>
+                    major is >= 2019 and <= 2023 || (major == 6000 && minor <= 9),
+                >= SerializedFileFormatVersion.Unknown_7 and <= SerializedFileFormatVersion.StoresTypeDependencies =>
+                    major is 3 or 4 or 5 || major is >= 2017 and <= 2020,
+                SerializedFileFormatVersion.Unknown_2 or SerializedFileFormatVersion.Unknown_3
+                    or SerializedFileFormatVersion.Unknown_5 or SerializedFileFormatVersion.Unknown_6 =>
+                    major is 0 or 1 or 2 || (major == 3 && minor == 0),
+                _ => false
             };
-            if (!supported || !file.HasStandardReleaseVersion)
+            if (file.IsTuanjie
+                || !supported
+                || (file.header.m_Version >= SerializedFileFormatVersion.Unknown_7 && !file.HasStandardReleaseVersion))
                 throw new NotSupportedException($"Unsupported Unity engine version '{file.unityVersion}'.");
 
             if (file.ObjectInfoDic.Count != file.m_Objects.Count)

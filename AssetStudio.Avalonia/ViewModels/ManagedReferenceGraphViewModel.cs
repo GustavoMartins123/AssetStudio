@@ -12,7 +12,7 @@ using Payload = AssetStudio.Editing.ManagedReferenceEditLayout.Payload;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
-public sealed record ManagedReferenceTarget(long Rid, string Label)
+public sealed record ManagedReferenceTarget(long Rid, string Label, bool IsNull = false)
 {
     public override string ToString() => Label;
 }
@@ -62,7 +62,7 @@ public sealed class ManagedReferenceField : ViewModelBase
         _target = targets.FirstOrDefault(t => t.Rid == rid);
         _original = _text = string.Empty;
         _write = write;
-        FollowCommand = new RelayCommand(() => navigate(RequiredTarget()), () => Target is { Rid: >= 0 });
+        FollowCommand = new RelayCommand(() => navigate(RequiredTarget()), () => Target is { Rid: >= 0, IsNull: false });
     }
 
     public string Path { get; }
@@ -287,7 +287,9 @@ public sealed class ManagedReferenceGraphViewModel : ViewModelBase
         var inbound = layout.Links.ToLookup(l => l.TargetRid);
         var targets = layout.Entries.Select(p => new ManagedReferenceTarget(p.Rid,
             FormattableString.Invariant($"#{p.Rid}  {p.ClassName}"))).ToList();
-        targets.Add(new ManagedReferenceTarget(-2, "Null"));
+        targets.Add(new ManagedReferenceTarget(-2, "Null", IsNull: true));
+        foreach (long nullRid in layout.NullSlotRids.OrderBy(static id => id))
+            targets.Add(new ManagedReferenceTarget(nullRid, FormattableString.Invariant($"Null (#{nullRid})"), IsNull: true));
         var sourceTemplates = TemplatesFor(source);
         var current = layout == source ? sourceTemplates : TemplatesFor(layout);
         Templates = current.Concat(sourceTemplates).DistinctBy(t =>
@@ -304,7 +306,7 @@ public sealed class ManagedReferenceGraphViewModel : ViewModelBase
         }
         Nodes = nodes;
         Selected = Nodes[0];
-        int shared = inbound.Count(g => g.Key >= 0 && g.Count() > 1);
+        int shared = inbound.Count(g => g.Key >= 0 && !layout.IsNullRid(g.Key) && g.Count() > 1);
         Summary = $"Registry v{layout.Version}   ·   {current.Length} nodes   ·   {layout.Links.Count} links   ·   {shared} shared   ·   {(layout.HasCycles ? "Cycles detected" : "No cycles")}";
 
         static ManagedReferenceTemplate[] TemplatesFor(ManagedReferenceEditLayout graph)

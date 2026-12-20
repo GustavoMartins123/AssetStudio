@@ -26,7 +26,7 @@
                                FontWeight="SemiBold"
                                VerticalAlignment="Center" />
                     <TextBox Grid.Column="1"
-                             PlaceholderText="Path to Unity SerializedFile (.assets) or UnityFS bundle..."
+                             PlaceholderText="Path to Unity SerializedFile (.assets), UnityFS, legacy UnityWeb/UnityRaw bundle, or .split0 archive..."
                              Text="{Binding ContainerFilePath, Mode=TwoWay}" />
                     <Button Grid.Column="2"
                             Content="Browse..."
@@ -419,6 +419,73 @@
                                         <Button Grid.Row="2" HorizontalAlignment="Right" Content="Stage graph" Command="{Binding StageGraphCommand}" />
                                     </Grid>
                                 </TabItem>
+                                <TabItem Header="Capabilities">
+                                    <Border BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4">
+                                        <Grid RowDefinitions="Auto,Auto,*">
+                                            <Border Grid.Row="0"
+                                                    Background="{DynamicResource SystemControlBackgroundChromeMediumBrush}"
+                                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                    BorderThickness="0,0,0,1"
+                                                    Padding="8,5">
+                                                <TextBlock Text="{Binding CapabilityMatrixSummaryText}"
+                                                           FontSize="11"
+                                                           FontWeight="SemiBold"
+                                                           TextWrapping="Wrap" />
+                                            </Border>
+
+                                            <Border Grid.Row="1"
+                                                    Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                                    BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                                    BorderThickness="0,0,0,1"
+                                                    Padding="8,4">
+                                                <Grid ColumnDefinitions="130,86,115,*" ColumnSpacing="8">
+                                                    <TextBlock Grid.Column="0" Text="Asset Class" FontWeight="SemiBold" FontSize="11" />
+                                                    <TextBlock Grid.Column="1" Text="Support" FontWeight="SemiBold" FontSize="11" />
+                                                    <TextBlock Grid.Column="2" Text="Schema" FontWeight="SemiBold" FontSize="11" />
+                                                    <TextBlock Grid.Column="3" Text="Technical Justification" FontWeight="SemiBold" FontSize="11" />
+                                                </Grid>
+                                            </Border>
+
+                                            <ListBox Grid.Row="2"
+                                                     ItemsSource="{Binding ClassCapabilities}"
+                                                     Background="Transparent"
+                                                     BorderThickness="0">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:CapabilityMatrixRowViewModel" x:CompileBindings="True">
+                                                        <Grid ColumnDefinitions="130,86,115,*" ColumnSpacing="8" Margin="2,2">
+                                                            <TextBlock Grid.Column="0"
+                                                                       Text="{Binding ClassName}"
+                                                                       FontWeight="SemiBold"
+                                                                       FontSize="11"
+                                                                       TextTrimming="CharacterEllipsis"
+                                                                       ToolTip.Tip="{Binding SerializedFileName}"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="1"
+                                                                       Text="{Binding SupportLevelText}"
+                                                                       FontFamily="Consolas, Menlo, DejaVu Sans Mono, monospace"
+                                                                       FontSize="10.5"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="2"
+                                                                       Text="{Binding SchemaStatusText}"
+                                                                       FontSize="10.5"
+                                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                       VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="3"
+                                                                       Text="{Binding Reason}"
+                                                                       FontSize="11"
+                                                                       TextWrapping="Wrap"
+                                                                       Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}"
+                                                                       ToolTip.Tip="{Binding Reason}"
+                                                                       VerticalAlignment="Center" />
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                        </Grid>
+                                    </Border>
+                                </TabItem>
                                 </TabControl>
 
                                 <!-- Validation Feedback -->
@@ -575,7 +642,7 @@
                                 BorderThickness="1"
                                 CornerRadius="6"
                                 Padding="12,10">
-                            <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto" RowSpacing="10">
+                            <Grid RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto" RowSpacing="10">
                                 <TextBlock Grid.Row="0"
                                            Text="Commit &amp; Repack Configuration"
                                            FontWeight="SemiBold"
@@ -595,8 +662,26 @@
                                               HorizontalAlignment="Stretch" />
                                 </Grid>
 
+                                <StackPanel Grid.Row="2" Spacing="4">
+                                    <TextBlock FontSize="11" Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}">
+                                        <Run Text="Supported output compression(s) for probed container: " FontWeight="SemiBold" />
+                                        <Run Text="{Binding SupportedOutputCompressionsText}" />
+                                    </TextBlock>
+                                    <Border IsVisible="{Binding HasCompressionWarning}"
+                                            Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
+                                            BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="4"
+                                            Padding="8,5">
+                                        <TextBlock Text="{Binding CompressionCompatibilityMessage}"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   TextWrapping="Wrap" />
+                                    </Border>
+                                </StackPanel>
+
                                 <!-- Verified Copy Output Path -->
-                                <Grid Grid.Row="2"
+                                <Grid Grid.Row="3"
                                       IsVisible="{Binding IsVerifiedCopyMode}"
                                       ColumnDefinitions="150,*,Auto"
                                       ColumnSpacing="8">
@@ -611,7 +696,7 @@
                                 </Grid>
 
                                 <!-- Transactional In-Place Settings -->
-                                <Border Grid.Row="3"
+                                <Border Grid.Row="4"
                                         IsVisible="{Binding IsTransactionalInPlaceMode}"
                                         Background="{DynamicResource SystemControlBackgroundBaseLowBrush}"
                                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
@@ -639,7 +724,7 @@
                                 </Border>
 
                                 <!-- Action Buttons -->
-                                <WrapPanel Grid.Row="4" Orientation="Horizontal">
+                                <WrapPanel Grid.Row="5" Orientation="Horizontal">
                                     <Button Content="Preview Impact (Dry Run)"
                                             Margin="0,0,8,4"
                                             Padding="12,6"

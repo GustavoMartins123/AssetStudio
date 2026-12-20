@@ -14,7 +14,7 @@ namespace AssetStudio.CLI;
 internal static class CliBatchEditing
 {
     internal const string Usage =
-        "edit-batch <input> <batch-spec.json> <new-output-directory> [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-batch <input> <batch-spec.json> <new-output-directory> [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     private sealed record ParsedBatchItem(
         BatchEditOperation Operation,
@@ -32,7 +32,7 @@ internal static class CliBatchEditing
         string specArg = args[1];
         string outputArg = args[2];
 
-        var compression = UnityFsCompressionMode.Lz4HC;
+        UnityFsCompressionMode? compression = null;
         string? catalogPath = null;
         string? bundleName = null;
 
@@ -41,7 +41,7 @@ internal static class CliBatchEditing
             string arg = args[i];
             if (arg == "--compression" && i + 1 < args.Length)
             {
-                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                if (!CliEditTarget.TryParseCompressionOption(args[++i], out compression))
                 {
                     return CliRunner.InvalidArg(stderr, Usage);
                 }
@@ -87,13 +87,13 @@ internal static class CliBatchEditing
             {
             }
 
-            var parsedItems = ParseBatchSpecFile(specPath);
+            var parsedItems = ParseBatchSpecFile(specPath, input);
             if (parsedItems.Count == 0)
             {
                 throw new InvalidDataException("Batch specification must contain at least one operation in 'operations'.");
             }
 
-            bool isBundle = DetectIsUnityFsBundle(input, parsedItems);
+            bool isBundle = DetectIsUnityBundle(input, parsedItems);
             var resolvedOps = ResolveExternalTypeTrees(input, parsedItems);
             token.ThrowIfCancellationRequested();
 
@@ -145,8 +145,19 @@ internal static class CliBatchEditing
         }
     }
 
-    private static bool DetectIsUnityFsBundle(string inputPath, IReadOnlyList<ParsedBatchItem> items)
+    private static bool DetectIsUnityBundle(string inputPath, IReadOnlyList<ParsedBatchItem> items)
     {
+        ContainerCapabilityProbeResult probe = EditedCopyFiles.ProbeContainer(inputPath);
+        if (EditedCopyFiles.IsBundleContainer(probe))
+        {
+            return true;
+        }
+        if (probe.StorageKind is ContainerStorageKind.StandaloneSerializedFile
+            || (probe.StorageKind == ContainerStorageKind.SplitArchive && string.IsNullOrEmpty(probe.BundleSignature)))
+        {
+            return false;
+        }
+
         using (var fs = File.Open(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             Stream? decrypted = DecryptionHelper.CheckAndDecryptStream(fs, inputPath, out _, out var barrier);
@@ -154,9 +165,11 @@ internal static class CliBatchEditing
             try
             {
                 effective.Position = 0;
-                Span<byte> prefix = stackalloc byte[8];
+                Span<byte> prefix = stackalloc byte[16];
                 int read = effective.Read(prefix);
-                if (read >= 8 && prefix.SequenceEqual("UnityFS\0"u8))
+                if (read >= 8
+                    && UnityHeaderProbe.TryProbeUnityBundleSignature(prefix[..read], out var sigKind, out _, out _)
+                    && sigKind is UnityBundleSignatureKind.UnityFS or UnityBundleSignatureKind.UnityWeb or UnityBundleSignatureKind.UnityRaw)
                 {
                     return true;
                 }
@@ -239,7 +252,7 @@ internal static class CliBatchEditing
         }
     }
 
-    private static List<ParsedBatchItem> ParseBatchSpecFile(string specPath)
+    private static List<ParsedBatchItem> ParseBatchSpecFile(string specPath, string targetContainerPath)
     {
         string baseDir = Path.GetDirectoryName(specPath) ?? string.Empty;
         using var doc = JsonDocument.Parse(File.ReadAllText(specPath), new JsonDocumentOptions
@@ -324,7 +337,7 @@ internal static class CliBatchEditing
 
                 case "audio":
                 case "audioclip":
-                    items.Add(new ParsedBatchItem(ParseAudioOperation(opEl, baseDir, entry, pathId, index), assetName, null));
+                    items.Add(new ParsedBatchItem(ParseAudioOperation(opEl, baseDir, targetContainerPath, entry, pathId, index), assetName, null));
                     break;
 
                 case "animation":
@@ -559,6 +572,7 @@ internal static class CliBatchEditing
     private static BatchAudioClipEdit ParseAudioOperation(
         JsonElement opEl,
         string baseDir,
+        string targetContainerPath,
         string? entry,
         long pathId,
         int index)
@@ -575,16 +589,12 @@ internal static class CliBatchEditing
             throw new FileNotFoundException($"Referenced batch payload file not found: '{audioPath}'.", audioPath);
         }
 
-        bool isFsb5;
-        using (var fs = new FileStream(audioPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            Span<byte> header = stackalloc byte[4];
-            isFsb5 = fs.Read(header) == 4 && header.SequenceEqual("FSB5"u8);
-        }
-
-        var spec = isFsb5
-            ? AudioClipReplacementSpec.FromFsb5File(audioPath, streamed)
-            : AudioClipReplacementSpec.FromWavFile(audioPath, streamed);
+        AudioClipReplacementSpec spec = AssetEditUseCases.LoadAudioReplacementSpecForTarget(
+            targetContainerPath,
+            entry,
+            pathId,
+            audioPath,
+            streamed);
         return new BatchAudioClipEdit(entry, pathId, spec);
     }
 

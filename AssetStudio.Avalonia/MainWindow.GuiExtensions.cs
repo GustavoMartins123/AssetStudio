@@ -2387,6 +2387,16 @@ public partial class MainWindow
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
+        if (!await PrecheckAssetEditCapabilityAsync(
+                item,
+                sourcePath,
+                ClassIDType.Mesh,
+                commandKind: null,
+                dialogTitle: "Reimport .glb / .gltf into Mesh Copy"))
+        {
+            return;
+        }
+
         if (IsVisible)
         {
             Mesh? resolvedMesh = item.Asset as Mesh
@@ -2469,15 +2479,13 @@ public partial class MainWindow
                 meshIndex: 0,
                 mergeAllMeshes: false,
                 writeToStreamedResS: null,
-                compression: UnityFsCompressionMode.Lz4HC,
+                compression: null,
                 catalogPath: catalogPath,
                 cancellationToken: CancellationToken.None,
                 projectRoot: projectRoot,
                 assetName: item.Name));
 
-            string kind = result.IsUnityFsBundle
-                ? $"UnityFS bundle ({result.CompressionMode})"
-                : "standalone serialized file";
+            string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
             StatusStripUpdate($"Created verified Mesh {kind} copy: {result.EditedFilePath}");
 
             string sidecarLine = !string.IsNullOrWhiteSpace(result.SidecarResSPath)
@@ -2581,6 +2589,16 @@ public partial class MainWindow
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
+        if (!await PrecheckAssetEditCapabilityAsync(
+                item,
+                sourcePath,
+                ClassIDType.TextAsset,
+                AssetEditCommandKind.ReplaceTextAsset,
+                "Edit & Repack TextAsset Copy"))
+        {
+            return;
+        }
+
         var replacementFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
             title: $"Select replacement file for TextAsset '{item.Name}' (PathID {item.PathID})",
             allowMultiple: false,
@@ -2663,14 +2681,12 @@ public partial class MainWindow
                 replacementFiles[0],
                 outputRoot,
                 CancellationToken.None,
-                compression: UnityFsCompressionMode.Lz4HC,
+                compression: null,
                 catalogPath: catalogPath,
                 projectRoot: projectRoot,
                 assetName: item.Name));
 
-            string kind = result.IsUnityFsBundle
-                ? $"UnityFS bundle ({result.CompressionMode})"
-                : "standalone serialized file";
+            string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
             StatusStripUpdate($"Created verified {kind} copy: {result.EditedFilePath}");
 
             string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
@@ -2737,6 +2753,16 @@ public partial class MainWindow
         }
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+
+        if (!await PrecheckAssetEditCapabilityAsync(
+                item,
+                sourcePath,
+                ClassIDType.Texture2D,
+                AssetEditCommandKind.ReplaceTexture2D,
+                "Edit & Repack Texture2D Copy"))
+        {
+            return;
+        }
 
         if (IsVisible)
         {
@@ -2818,15 +2844,13 @@ public partial class MainWindow
                 outputRoot,
                 generateMipmaps: true,
                 writeToStreamedResS: null,
-                compression: UnityFsCompressionMode.Lz4HC,
+                compression: null,
                 catalogPath: catalogPath,
                 cancellationToken: CancellationToken.None,
                 projectRoot: projectRoot,
                 assetName: item.Name));
 
-            string kind = result.IsUnityFsBundle
-                ? $"UnityFS bundle ({result.CompressionMode})"
-                : "standalone serialized file";
+            string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
             StatusStripUpdate($"Created verified Texture2D {kind} copy: {result.EditedFilePath}");
 
             string sidecarLine = !string.IsNullOrWhiteSpace(result.SidecarResSPath)
@@ -2896,6 +2920,16 @@ public partial class MainWindow
         }
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+
+        if (!await PrecheckAssetEditCapabilityAsync(
+                item,
+                sourcePath,
+                ClassIDType.MonoBehaviour,
+                AssetEditCommandKind.ModifyMonoBehaviourField,
+                "Edit & Repack MonoBehaviour Fields"))
+        {
+            return;
+        }
 
         IReadOnlyList<MonoBehaviourFieldPatch>? patches = null;
         TypeTree? externalTypeTreeForBatch = null;
@@ -3022,15 +3056,13 @@ public partial class MainWindow
                 item.PathID,
                 patches,
                 outputRoot,
-                compression: UnityFsCompressionMode.Lz4HC,
+                compression: null,
                 catalogPath: catalogPath,
                 cancellationToken: CancellationToken.None,
                 projectRoot: projectRoot,
                 assetName: item.Name));
 
-            string kind = result.IsUnityFsBundle
-                ? $"UnityFS bundle ({result.CompressionMode})"
-                : "standalone serialized file";
+            string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
             StatusStripUpdate($"Created verified MonoBehaviour {kind} copy: {result.EditedFilePath}");
 
             string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)

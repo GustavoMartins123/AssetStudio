@@ -80,7 +80,15 @@ namespace AssetStudio.Modding
         int ModifiedEntryCount,
         string? ReEncryptedProfileId,
         IReadOnlyList<string> SidecarPaths,
-        AddressablesCatalogUpdateResult? CatalogUpdate);
+        AddressablesCatalogUpdateResult? CatalogUpdate)
+    {
+        public string? ContainerSignature { get; init; }
+        public ContainerStorageKind ContainerStorageKind { get; init; } = ContainerStorageKind.Unknown;
+        public uint? ContainerFormatVersion { get; init; }
+        public bool IsLegacyBundle { get; init; }
+        public bool IsSplitArchive { get; init; }
+        public UnityFsCompressionMode CompressionMode { get; init; } = UnityFsCompressionMode.None;
+    }
 
     public sealed record ModBatchQueueExecutionResult(
         string OutputRootDirectory,
@@ -254,7 +262,7 @@ namespace AssetStudio.Modding
 
         public ModBatchQueueExecutionResult ExecuteQueue(
             string outputRootDirectory,
-            UnityFsCompressionMode compression = UnityFsCompressionMode.Lz4HC,
+            UnityFsCompressionMode? compression = null,
             bool clearQueueOnSuccess = true,
             bool alsoBuildModPackage = false,
             string? gameRootForModPackage = null,
@@ -321,6 +329,48 @@ namespace AssetStudio.Modding
                     : Path.GetFullPath(modPackageOutputPath.Trim());
             }
 
+            var groupProbes = new Dictionary<string, ContainerCapabilityProbeResult>(groups.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (var group in groups)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string fullSource = group.Key;
+                if (!File.Exists(fullSource))
+                {
+                    throw new FileNotFoundException($"Queued source file not found: '{fullSource}'.", fullSource);
+                }
+
+                try
+                {
+                    DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(fullSource));
+                }
+                catch
+                {
+                }
+
+                var probe = EditedCopyFiles.ProbeContainer(fullSource);
+                if (!probe.CanRepack)
+                {
+                    throw new NotSupportedException(
+                        $"Queued container '{fullSource}' is ReadOnly ({probe.StorageKind}, {probe.CompressionKind}): {probe.DiagnosticReason}");
+                }
+
+                bool groupIsBundle = EditedCopyFiles.IsBundleContainer(probe)
+                    || (probe.StorageKind == ContainerStorageKind.Unknown && EditedCopyFiles.ProbeIsUnityBundle(fullSource));
+                if (groupIsBundle
+                    && compression.HasValue
+                    && probe.SupportedOutputCompressions.Count > 0
+                    && !probe.SupportedOutputCompressions.Contains(compression.Value))
+                {
+                    string containerLabel = !string.IsNullOrWhiteSpace(probe.BundleSignature)
+                        ? $"{probe.BundleSignature} v{probe.BundleFormatVersion?.ToString(CultureInfo.InvariantCulture) ?? "?"}"
+                        : probe.StorageKind.ToString();
+                    throw new NotSupportedException(
+                        $"Requested compression '{compression.Value}' is not supported for {containerLabel} ('{Path.GetFileName(fullSource)}'). Supported output compressions: {string.Join(", ", probe.SupportedOutputCompressions)}.");
+                }
+
+                groupProbes[fullSource] = probe;
+            }
+
             Directory.CreateDirectory(fullOutputRoot);
 
             var fileResults = new List<ModBatchQueueExecutionFileResult>(groups.Length);
@@ -332,14 +382,13 @@ namespace AssetStudio.Modding
                 cancellationToken.ThrowIfCancellationRequested();
 
                 string fullSource = group.Key;
-                if (!File.Exists(fullSource))
-                {
-                    throw new FileNotFoundException($"Queued source file not found: '{fullSource}'.", fullSource);
-                }
-
+                var probe = groupProbes[fullSource];
                 var groupItems = group.ToArray();
-                bool isBundle = EditedCopyFiles.ProbeIsUnityFsBundle(fullSource);
-                string? reEncryptedProfileId = EditedCopyFiles.TryResolveReEncryptedProfileId(fullSource, isBundle);
+                bool isBundle = EditedCopyFiles.IsBundleContainer(probe)
+                    || (probe.StorageKind == ContainerStorageKind.Unknown && EditedCopyFiles.ProbeIsUnityBundle(fullSource));
+                string? reEncryptedProfileId = !string.IsNullOrWhiteSpace(probe.ReEncryptProfileId)
+                    ? probe.ReEncryptProfileId
+                    : EditedCopyFiles.TryResolveReEncryptedProfileId(fullSource, isBundle);
 
                 var operations = groupItems.Select(static x => x.Operation).ToArray();
                 string? sourceCatalogPath = groupItems
@@ -349,7 +398,9 @@ namespace AssetStudio.Modding
                     ? Path.GetFullPath(sourceCatalogPath)
                     : null;
 
-                string sourceFileName = Path.GetFileName(fullSource);
+                string sourceFileName = Path.GetFileName(probe.StorageKind == ContainerStorageKind.SplitArchive && !string.IsNullOrWhiteSpace(probe.FilePath)
+                    ? probe.FilePath
+                    : fullSource);
                 string safeBase = AssetExportHelper.FixFileName(Path.GetFileNameWithoutExtension(sourceFileName));
                 if (string.IsNullOrWhiteSpace(safeBase))
                 {
@@ -361,7 +412,8 @@ namespace AssetStudio.Modding
                     new EditedCopyTarget { SourceFilePath = fullSource, Compression = compression, HistoryStore = historyStore },
                     allocatedOutputDir,
                     isBundle,
-                    reEncryptedProfileId);
+                    reEncryptedProfileId,
+                    probe);
                 var outcome = EditedCopyEngine.ExecuteBatch(
                     plan,
                     operations,
@@ -412,27 +464,39 @@ namespace AssetStudio.Modding
                         assetType: queuedItem.AssetType,
                         assetName: queuedItem.AssetName,
                         pathId: queuedItem.PathId,
-                        fullSource: fullSource,
+                        fullSource: outcome.Plan.FullSource,
                         finalEdited: finalEdited,
                         finalBackup: finalBackup,
                         outputDir: outputDir,
                         catalogUpdated: relocatedCatalog != null,
                         reEncryptedProfileId: reEncryptedProfileId,
-                        summary: historySummary);
+                        summary: historySummary,
+                        containerSignature: outcome.ContainerSignature,
+                        containerStorageKind: outcome.ContainerStorageKind.ToString(),
+                        containerFormatVersion: outcome.ContainerFormatVersion,
+                        compressionMode: outcome.IsBundle ? outcome.EffectiveCompression.ToString() : UnityFsCompressionMode.None.ToString());
                 }
 
                 totalOpsApplied += batchResult.AppliedOperationCount;
                 fileResults.Add(new ModBatchQueueExecutionFileResult(
-                    SourceFilePath: fullSource,
+                    SourceFilePath: outcome.Plan.FullSource,
                     EditedFilePath: finalEdited,
                     BackupFilePath: finalBackup,
                     OutputDirectory: outputDir,
-                    IsUnityFsBundle: isBundle,
+                    IsUnityFsBundle: outcome.IsUnityFsBundle,
                     OperationCount: batchResult.AppliedOperationCount,
                     ModifiedEntryCount: batchResult.ModifiedEntryCount,
                     ReEncryptedProfileId: reEncryptedProfileId,
                     SidecarPaths: finalSidecars,
-                    CatalogUpdate: relocatedCatalog));
+                    CatalogUpdate: relocatedCatalog)
+                {
+                    ContainerSignature = outcome.ContainerSignature,
+                    ContainerStorageKind = outcome.ContainerStorageKind,
+                    ContainerFormatVersion = outcome.ContainerFormatVersion,
+                    IsLegacyBundle = outcome.IsLegacyBundle,
+                    IsSplitArchive = outcome.IsSplitArchive,
+                    CompressionMode = outcome.IsBundle ? outcome.EffectiveCompression : UnityFsCompressionMode.None
+                });
             }
 
             string? createdModPackagePath = null;
@@ -489,11 +553,45 @@ namespace AssetStudio.Modding
             {
                 foreach (var fileResult in fileResults)
                 {
-                    string relPath = EnsurePathIsStrictlyInsideRoot(fileResult.SourceFilePath, fullGameRoot, "Edited source file");
-                    CopyFileToStage(fileResult.BackupFilePath, Path.Combine(origStage, relPath));
-                    CopyFileToStage(fileResult.EditedFilePath, Path.Combine(modStage, relPath));
+                    if (fileResult.IsSplitArchive && UnitySplitArchive.IsFragment(fileResult.SourceFilePath))
+                    {
+                        string sourceStem = Path.ChangeExtension(fileResult.SourceFilePath, null);
+                        string editedStem = Path.ChangeExtension(fileResult.EditedFilePath, null);
+                        for (int partIdx = 0; partIdx < 10_000; partIdx++)
+                        {
+                            string suffix = ".split" + partIdx.ToString(CultureInfo.InvariantCulture);
+                            string origPart = sourceStem + suffix;
+                            string modPart = editedStem + suffix;
+                            string bakPart = modPart + ".bak";
+                            bool hasOrig = File.Exists(bakPart) || File.Exists(origPart);
+                            bool hasMod = File.Exists(modPart);
+                            if (!hasOrig && !hasMod)
+                            {
+                                break;
+                            }
 
-                    if (!fileResult.IsUnityFsBundle)
+                            string relPart = EnsurePathIsStrictlyInsideRoot(origPart, fullGameRoot, "Edited split fragment");
+                            if (hasOrig)
+                            {
+                                CopyFileToStage(File.Exists(bakPart) ? bakPart : origPart, Path.Combine(origStage, relPart));
+                            }
+                            if (hasMod)
+                            {
+                                CopyFileToStage(modPart, Path.Combine(modStage, relPart));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        string relPath = EnsurePathIsStrictlyInsideRoot(fileResult.SourceFilePath, fullGameRoot, "Edited source file");
+                        CopyFileToStage(fileResult.BackupFilePath, Path.Combine(origStage, relPath));
+                        CopyFileToStage(fileResult.EditedFilePath, Path.Combine(modStage, relPath));
+                    }
+
+                    bool isBundleFile = fileResult.IsUnityFsBundle
+                        || fileResult.IsLegacyBundle
+                        || !string.IsNullOrEmpty(fileResult.ContainerSignature);
+                    if (!isBundleFile)
                     {
                         string? sourceDir = Path.GetDirectoryName(fileResult.SourceFilePath);
                         foreach (string editedSidecar in fileResult.SidecarPaths)

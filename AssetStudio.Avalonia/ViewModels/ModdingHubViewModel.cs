@@ -228,6 +228,25 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public string CatalogUpdatedText => Entry.CatalogUpdated ? "Yes" : "—";
 
+        public string ContainerBadge
+        {
+            get
+            {
+                if (string.IsNullOrWhiteSpace(Entry.ContainerSignature))
+                {
+                    return string.IsNullOrWhiteSpace(Entry.ContainerStorageKind) ? "—" : Entry.ContainerStorageKind!;
+                }
+
+                string verPart = Entry.ContainerFormatVersion.HasValue
+                    ? $" v{Entry.ContainerFormatVersion.Value.ToString(CultureInfo.InvariantCulture)}"
+                    : string.Empty;
+                string compPart = !string.IsNullOrWhiteSpace(Entry.CompressionMode)
+                    ? $" ({Entry.CompressionMode})"
+                    : string.Empty;
+                return $"{Entry.ContainerSignature}{verPart}{compPart}";
+            }
+        }
+
         public string Summary => Entry.Summary;
     }
 
@@ -395,7 +414,10 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             "LZ4HC (Recommended)",
             "LZ4 (Fast)",
-            "None (Uncompressed)"
+            "None (Uncompressed)",
+            "LZMA (Legacy / High Ratio)",
+            "Zstd (Modern)",
+            "Preserve Source Compression"
         };
 
         public int SelectedCompressionModeIndex
@@ -407,6 +429,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 if (SetProperty(ref _selectedCompressionModeIndex, clamped))
                 {
                     OnPropertyChanged(nameof(SelectedCompressionMode));
+                    OnPropertyChanged(nameof(SelectedCompressionOverride));
+                    OnPropertyChanged(nameof(BatchQueueGroupSummaryText));
                 }
             }
         }
@@ -415,8 +439,71 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             1 => UnityFsCompressionMode.Lz4,
             2 => UnityFsCompressionMode.None,
+            3 => UnityFsCompressionMode.Lzma,
+            4 => UnityFsCompressionMode.Zstd,
             _ => UnityFsCompressionMode.Lz4HC
         };
+
+        public UnityFsCompressionMode? SelectedCompressionOverride => _selectedCompressionModeIndex switch
+        {
+            0 => UnityFsCompressionMode.Lz4HC,
+            1 => UnityFsCompressionMode.Lz4,
+            2 => UnityFsCompressionMode.None,
+            3 => UnityFsCompressionMode.Lzma,
+            4 => UnityFsCompressionMode.Zstd,
+            5 => null,
+            _ => null
+        };
+
+        public IReadOnlyList<string> PrecheckBatchQueueCapabilities()
+            => PrecheckBatchQueueCapabilities(SelectedCompressionOverride);
+
+        public IReadOnlyList<string> PrecheckBatchQueueCapabilities(UnityFsCompressionMode? requestedCompression)
+        {
+            var issues = new List<string>();
+            var groups = _batchQueue.GroupBySourceFile();
+            foreach (var group in groups)
+            {
+                string sourcePath = group.Key;
+                string fileName = Path.GetFileName(sourcePath);
+                if (!File.Exists(sourcePath))
+                {
+                    issues.Add($"- {fileName}: source file does not exist on disk ('{sourcePath}').");
+                    continue;
+                }
+
+                try
+                {
+                    DecryptionHelper.LoadLocalProfilesAndPlugins(Path.GetDirectoryName(sourcePath));
+                }
+                catch
+                {
+                }
+
+                ContainerCapabilityProbeResult probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(sourcePath);
+                if (!probe.CanRepack)
+                {
+                    issues.Add($"- {fileName} ({probe.StorageKind}, {probe.CompressionKind}): ReadOnly — {probe.DiagnosticReason}");
+                    continue;
+                }
+
+                bool isBundle = EditedCopyFiles.IsBundleContainer(probe)
+                    || (probe.StorageKind == ContainerStorageKind.Unknown && EditedCopyFiles.ProbeIsUnityBundle(sourcePath));
+                if (isBundle
+                    && requestedCompression.HasValue
+                    && probe.SupportedOutputCompressions.Count > 0
+                    && !probe.SupportedOutputCompressions.Contains(requestedCompression.Value))
+                {
+                    string containerLabel = !string.IsNullOrWhiteSpace(probe.BundleSignature)
+                        ? $"{probe.BundleSignature} v{probe.BundleFormatVersion?.ToString(CultureInfo.InvariantCulture) ?? "?"}"
+                        : probe.StorageKind.ToString();
+                    string supported = string.Join(", ", probe.SupportedOutputCompressions);
+                    issues.Add($"- {fileName} ({containerLabel}): compression '{requestedCompression.Value}' is unsupported (supported: {supported}). Select 'Preserve Source Compression' or a compatible codec.");
+                }
+            }
+
+            return issues;
+        }
 
         public bool HasSelectedModInstall => _selectedModInstall != null;
 
@@ -1254,6 +1341,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
+            UnityFsCompressionMode? compression = SelectedCompressionOverride;
+            IReadOnlyList<string> precheckIssues = await Task.Run(() => PrecheckBatchQueueCapabilities(compression));
+            if (precheckIssues.Count > 0)
+            {
+                string detail = "One or more queued containers cannot be repacked with the selected settings:\n\n"
+                    + string.Join("\n", precheckIssues);
+                StatusText = $"Batch capability pre-check blocked execution ({precheckIssues.Count} issue(s)).";
+                await ShowErrorSafeAsync("Batch Capability Pre-Check Failed", detail);
+                return;
+            }
+
             string? outputRoot = await PickFolderAsync(
                 "Select destination folder for batch-repacked verified copies (original files are never modified)",
                 null);
@@ -1262,7 +1360,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var compression = SelectedCompressionMode;
             IsBusy = true;
             StatusText = $"Executing {_batchQueue.Count} queued edit(s) across {BatchQueueFileCount} file(s)...";
             try
@@ -1285,14 +1382,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 sb.AppendLine();
                 foreach (var file in result.Files)
                 {
-                    string kind = file.IsUnityFsBundle ? $"UnityFS ({compression})" : "Standalone";
+                    string containerName = !string.IsNullOrWhiteSpace(file.ContainerSignature)
+                        ? $"{file.ContainerSignature} ({file.CompressionMode})"
+                        : (file.IsUnityFsBundle ? $"UnityFS ({file.CompressionMode})" : "Standalone");
                     string encNote = !string.IsNullOrWhiteSpace(file.ReEncryptedProfileId)
                         ? $" [Re-encrypted: {file.ReEncryptedProfileId}]"
                         : string.Empty;
                     string catNote = file.CatalogUpdate != null
                         ? $" [Catalog CRC 0x{file.CatalogUpdate.NewCrc32:X8}]"
                         : string.Empty;
-                    sb.AppendLine($"- {Path.GetFileName(file.SourceFilePath)} ({kind}, {file.OperationCount} edit(s)){encNote}{catNote}");
+                    sb.AppendLine($"- {Path.GetFileName(file.SourceFilePath)} ({containerName}, {file.OperationCount} edit(s)){encNote}{catNote}");
                     sb.AppendLine($"    Edited: {file.EditedFilePath}");
                 }
 
@@ -1314,6 +1413,17 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             if (_batchQueue.Count == 0 || PickFolderAsync == null)
             {
+                return;
+            }
+
+            UnityFsCompressionMode? compression = SelectedCompressionOverride;
+            IReadOnlyList<string> precheckIssues = await Task.Run(() => PrecheckBatchQueueCapabilities(compression));
+            if (precheckIssues.Count > 0)
+            {
+                string detail = "One or more queued containers cannot be repacked with the selected settings:\n\n"
+                    + string.Join("\n", precheckIssues);
+                StatusText = $"Batch capability pre-check blocked execution ({precheckIssues.Count} issue(s)).";
+                await ShowErrorSafeAsync("Batch Capability Pre-Check Failed", detail);
                 return;
             }
 
@@ -1355,7 +1465,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 Version: "1.0.0",
                 Description: string.Create(CultureInfo.InvariantCulture, $"Generated from {_batchQueue.Count} batch-queued edit(s)."));
 
-            var compression = SelectedCompressionMode;
             IsBusy = true;
             StatusText = "Executing batch queue and building .asmod patch package...";
             try

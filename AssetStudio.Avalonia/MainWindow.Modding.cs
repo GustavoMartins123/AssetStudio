@@ -225,6 +225,158 @@ public partial class MainWindow
         await EditMaterialAssetItemAsync(item);
     }
 
+    private static string FormatEditedContainerKindLabel(
+        bool isUnityFsBundle,
+        string? containerSignature,
+        bool isLegacyBundle,
+        UnityFsCompressionMode compressionMode)
+    {
+        if (!string.IsNullOrWhiteSpace(containerSignature))
+        {
+            return $"{containerSignature} bundle ({compressionMode})";
+        }
+
+        if (isUnityFsBundle)
+        {
+            return $"UnityFS bundle ({compressionMode})";
+        }
+
+        if (isLegacyBundle)
+        {
+            return $"legacy bundle ({compressionMode})";
+        }
+
+        return "standalone serialized file";
+    }
+
+    internal (AssetEditCapabilityAssessment Assessment, ContainerEditCapabilityMatrix? Matrix) EvaluateAssetEditCapability(
+        AssetItem item,
+        string sourcePath,
+        ClassIDType classId,
+        AssetEditCommandKind? commandKind)
+    {
+        var registry = AssetEditCapabilityRegistry.Default;
+        var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(sourcePath);
+        bool hasExternalSchema = assetsManager.TypeTreeStore.HasAnySchemas;
+
+        if (item.SourceFile is { } sf)
+        {
+            sf.ObjectInfoDic.TryGetValue(item.PathID, out var objInfo);
+            ContainerEditCapabilityMatrix matrix = registry.BuildContainerMatrix(sf, probe, hasExternalSchemaOrAssembly: hasExternalSchema);
+            AssetEditCapabilityAssessment assessment;
+            if (objInfo != null)
+            {
+                AssetEditCapabilityQuery query = AssetEditCapabilityQuery.FromSerializedFile(
+                    sf,
+                    objInfo,
+                    commandKind,
+                    probe.CompressionKind,
+                    probe.StorageKind,
+                    hasExternalSchema) with
+                {
+                    BundleSignature = probe.BundleSignature,
+                    BundleFormatVersion = probe.BundleFormatVersion,
+                    IsMultiLevelLegacyBundle = probe.IsMultiLevelLegacyBundle
+                };
+                if (probe.StorageKind == ContainerStorageKind.SplitArchive && probe.CanRepack && query.ContainerByteLength <= 0)
+                {
+                    query = query with { ContainerByteLength = 1 };
+                }
+                assessment = registry.Assess(query);
+            }
+            else
+            {
+                assessment = matrix.AssessOperation(
+                    classId,
+                    commandKind,
+                    hasExternalTypeTree: hasExternalSchema,
+                    registry: registry);
+            }
+            return (assessment, matrix);
+        }
+
+        IReadOnlyList<ContainerEditCapabilityMatrix> matrices = AssetEditUseCases.ProbeEditCapabilities(sourcePath, registry);
+        string? sfName = item.Handle?.SerializedFileName;
+        ContainerEditCapabilityMatrix? matchedMatrix = !string.IsNullOrWhiteSpace(sfName)
+            ? matrices.FirstOrDefault(m =>
+                string.Equals(m.SerializedFileName, sfName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(Path.GetFileName(m.SerializedFileName), sfName, StringComparison.OrdinalIgnoreCase))
+            : null;
+        matchedMatrix ??= matrices.FirstOrDefault();
+
+        if (matchedMatrix != null)
+        {
+            AssetEditCapabilityAssessment assessment = matchedMatrix.AssessOperation(
+                classId,
+                commandKind,
+                hasExternalTypeTree: hasExternalSchema,
+                registry: registry);
+            return (assessment, matchedMatrix);
+        }
+
+        AssetEditCapabilityAssessment fallback = registry.Assess(
+            classId,
+            item.Handle?.UnityVersion ?? string.Empty,
+            SerializedFileFormatVersion.Unsupported,
+            hasTypeTrees: false,
+            probe.CompressionKind,
+            probe.StorageKind,
+            commandKind);
+        return (fallback, null);
+    }
+
+    internal async Task<bool> PrecheckAssetEditCapabilityAsync(
+        AssetItem item,
+        string sourcePath,
+        ClassIDType classId,
+        AssetEditCommandKind? commandKind,
+        string dialogTitle)
+    {
+        var (assessment, matrix) = await Task.Run(() => EvaluateAssetEditCapability(item, sourcePath, classId, commandKind));
+        if (assessment.CanWrite)
+        {
+            return true;
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine($"Editing {classId} '{item.Name}' (PathID {item.PathID}) is not available for this container.");
+        sb.AppendLine();
+        sb.AppendLine($"Reason: {assessment.Reason}");
+
+        if (matrix != null)
+        {
+            string containerLabel = !string.IsNullOrWhiteSpace(matrix.BundleSignature)
+                ? $"{matrix.BundleSignature} v{matrix.BundleFormatVersion?.ToString(CultureInfo.InvariantCulture) ?? "?"} ({matrix.StorageKind})"
+                : matrix.StorageKind.ToString();
+            string endian = matrix.IsLittleEndian ? "LittleEndian" : "BigEndian";
+            string outputs = matrix.SupportedOutputCompressions.Count > 0
+                ? string.Join(", ", matrix.SupportedOutputCompressions)
+                : "None (ReadOnly)";
+
+            sb.AppendLine();
+            sb.AppendLine($"Container: {containerLabel} | Compression: {matrix.SourceCompression} | Outputs: {outputs}");
+            sb.AppendLine(string.Create(
+                CultureInfo.InvariantCulture,
+                $"SerializedFile: Unity {matrix.UnityVersion} | Format {(uint)matrix.FormatVersion} | {matrix.TargetPlatform} | {endian} | TypeTrees={matrix.HasEmbeddedTypeTrees}"));
+
+            string[] writableClasses = matrix.ClassCapabilities
+                .Where(static c => c.CanWrite)
+                .Select(static c => c.DisplayName)
+                .ToArray();
+            string[] blockedClasses = matrix.ClassCapabilities
+                .Where(static c => c.IsBlocked)
+                .Select(static c => c.DisplayName)
+                .ToArray();
+
+            sb.AppendLine($"Writable classes: {(writableClasses.Length > 0 ? string.Join(", ", writableClasses) : "none")}");
+            sb.AppendLine($"Read-only classes: {(blockedClasses.Length > 0 ? string.Join(", ", blockedClasses) : "none")}");
+        }
+
+        StatusStripUpdate($"Edit unavailable ({classId}): {assessment.Reason}");
+        await ViewModel.DialogService.ShowMessageAsync(dialogTitle, sb.ToString().TrimEnd());
+        return false;
+    }
+
     internal async Task EditMaterialAssetItemAsync(AssetItem item)
     {
         ArgumentNullException.ThrowIfNull(item);
@@ -256,6 +408,16 @@ public partial class MainWindow
         }
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+
+        if (!await PrecheckAssetEditCapabilityAsync(
+                item,
+                sourcePath,
+                ClassIDType.Material,
+                AssetEditCommandKind.ModifyMaterialProperty,
+                "Edit & Repack Material Properties"))
+        {
+            return;
+        }
 
         MaterialEditSpec? spec = null;
         Material? resolvedMaterial = item.Asset as Material;
@@ -356,14 +518,14 @@ public partial class MainWindow
                 item.PathID,
                 spec,
                 outputRoot,
-                compression: UnityFsCompressionMode.Lz4HC,
+                compression: null,
                 catalogPath: catalogPath,
                 cancellationToken: CancellationToken.None,
                 historyStore: ModHistoryStore.Default,
                 projectRoot: projectRoot,
                 assetName: materialDisplayName));
 
-            string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
+            string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
             StatusStripUpdate($"Created verified Material {kind} copy: {result.EditedFilePath}");
 
             string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
@@ -1373,7 +1535,7 @@ public partial class MainWindow
                     item.PathID,
                     spec,
                     outputRoot,
-                    compression: UnityFsCompressionMode.Lz4HC,
+                    compression: null,
                     catalogPath: catalogPath,
                     cancellationToken: CancellationToken.None,
                     historyStore: ModHistoryStore.Default,
@@ -1383,7 +1545,7 @@ public partial class MainWindow
                 CloseDockedMaterialEditor(restoreLivePreview: true);
                 ForgetScene3DSessionMaterial(sessionEdit);
 
-                string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
+                string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
                 StatusStripUpdate($"Created verified Material {kind} copy: {result.EditedFilePath}");
 
                 string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
@@ -1450,7 +1612,7 @@ public partial class MainWindow
 
                 return localQueue.ExecuteQueue(
                     outputRootDirectory: outputRoot,
-                    compression: UnityFsCompressionMode.Lz4HC,
+                    compression: null,
                     clearQueueOnSuccess: true,
                     historyStore: ModHistoryStore.Default,
                     cancellationToken: CancellationToken.None);
@@ -2376,12 +2538,22 @@ public partial class MainWindow
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
 
+        if (!await PrecheckAssetEditCapabilityAsync(
+                item,
+                sourcePath,
+                ClassIDType.AudioClip,
+                AssetEditCommandKind.ReplaceAudioClip,
+                "Replace AudioClip Copy"))
+        {
+            return;
+        }
+
         var audioFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
-            title: $"Select replacement WAV or FSB5 audio for '{item.Name}' (PathID {item.PathID})",
+            title: $"Select replacement audio (WAV / FSB5 / OGG / MP3 / FSB4) for '{item.Name}' (PathID {item.PathID})",
             allowMultiple: false,
             fileTypeFilters: new[]
             {
-                new FileTypeFilterSpec("Audio Files (WAV / FSB5)", "*.wav", "*.fsb", "*.fsb5"),
+                new FileTypeFilterSpec("Audio Files (WAV / FSB5 / OGG / MP3 / FSB4)", "*.wav", "*.fsb", "*.fsb5", "*.fsb4", "*.ogg", "*.mp3"),
                 new FileTypeFilterSpec("All Files", "*")
             }));
         if (audioFiles.Count == 0 || string.IsNullOrWhiteSpace(audioFiles[0]))
@@ -2398,30 +2570,12 @@ public partial class MainWindow
         {
             try
             {
-                var spec = await Task.Run(() =>
-                {
-                    Span<byte> header = stackalloc byte[4];
-                    int read = 0;
-                    using (var fs = new FileStream(audioFiles[0], FileMode.Open, FileAccess.Read, FileShare.Read))
-                    {
-                        while (read < header.Length)
-                        {
-                            int n = fs.Read(header[read..]);
-                            if (n <= 0)
-                                break;
-                            read += n;
-                        }
-                    }
-
-                    bool isFsb5 = read == 4
-                        && header[0] == (byte)'F'
-                        && header[1] == (byte)'S'
-                        && header[2] == (byte)'B'
-                        && header[3] == (byte)'5';
-                    return isFsb5
-                        ? AudioClipReplacementSpec.FromFsb5File(audioFiles[0], writeToStreamedResource: null)
-                        : AudioClipReplacementSpec.FromWavFile(audioFiles[0], writeToStreamedResource: null);
-                });
+                var spec = await Task.Run(() => AssetEditUseCases.LoadAudioReplacementSpecForTarget(
+                    sourcePath,
+                    serializedEntryName,
+                    item.PathID,
+                    audioFiles[0],
+                    writeToStreamedResource: null));
 
                 string summary = string.Create(
                     CultureInfo.InvariantCulture,
@@ -2462,14 +2616,14 @@ public partial class MainWindow
                 audioFiles[0],
                 outputRoot,
                 writeToStreamedResource: null,
-                compression: UnityFsCompressionMode.Lz4HC,
+                compression: null,
                 catalogPath: catalogPath,
                 cancellationToken: CancellationToken.None,
                 historyStore: ModHistoryStore.Default,
                 projectRoot: projectRoot,
                 assetName: item.Name));
 
-            string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
+            string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
             StatusStripUpdate($"Created verified AudioClip {kind} copy: {result.EditedFilePath}");
 
             string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)
@@ -2520,6 +2674,16 @@ public partial class MainWindow
         }
 
         string? serializedEntryName = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName;
+
+        if (!await PrecheckAssetEditCapabilityAsync(
+                item,
+                sourcePath,
+                ClassIDType.AnimationClip,
+                AssetEditCommandKind.ModifyAnimationClip,
+                "Replace AnimationClip Copy"))
+        {
+            return;
+        }
 
         var animFiles = await ViewModel.DialogService.PickOpenFilesAsync(new FilePickerRequest(
             title: $"Select replacement Unity .anim YAML for '{item.Name}' (PathID {item.PathID})",
@@ -2582,14 +2746,14 @@ public partial class MainWindow
                 item.PathID,
                 animFiles[0],
                 outputRoot,
-                compression: UnityFsCompressionMode.Lz4HC,
+                compression: null,
                 catalogPath: catalogPath,
                 cancellationToken: CancellationToken.None,
                 historyStore: ModHistoryStore.Default,
                 projectRoot: projectRoot,
                 assetName: item.Name));
 
-            string kind = result.IsUnityFsBundle ? $"UnityFS bundle ({result.CompressionMode})" : "standalone serialized file";
+            string kind = FormatEditedContainerKindLabel(result.IsUnityFsBundle, result.ContainerSignature, result.IsLegacyBundle, result.CompressionMode);
             StatusStripUpdate($"Created verified AnimationClip {kind} copy: {result.EditedFilePath}");
 
             string reEncryptLine = !string.IsNullOrWhiteSpace(result.ReEncryptedProfileId)

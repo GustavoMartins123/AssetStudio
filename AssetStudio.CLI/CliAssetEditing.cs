@@ -11,13 +11,13 @@ namespace AssetStudio.CLI;
 internal static class CliAssetEditing
 {
     internal const string EditTextureUsage =
-        "edit-texture <input> <path-id> <replacement-image> <new-output-directory> [--entry <serialized-entry>] [--mipmaps] [--streamed|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-texture <input> <path-id> <replacement-image> <new-output-directory> [--entry <serialized-entry>] [--mipmaps] [--streamed|--inline] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string EditMonoBehaviourUsage =
-        "edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--set ...] [--entry <serialized-entry>] [--type-tree <.tpk|.json|dir>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--set ...] [--entry <serialized-entry>] [--type-tree <.tpk|.json|dir>] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string EditMeshUsage =
-        "edit-mesh <input> <path-id> <replacement-glb-or-gltf> <new-output-directory> [--mesh-index <n>] [--merge-meshes] [--entry <serialized-entry>] [--streamed [--ress-file <name.resS>]|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-mesh <input> <path-id> <replacement-glb-or-gltf> <new-output-directory> [--mesh-index <n>] [--merge-meshes] [--entry <serialized-entry>] [--streamed [--ress-file <name.resS>]|--inline] [--compression preserve|none|lzma|lz4|lz4hc|zstd] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string UpdateCatalogUsage =
         "update-catalog <catalog.json|catalog.bin> <bundle-file> <new-output-directory> [--bundle-name <name>] [--crc <uint32>]";
@@ -30,7 +30,7 @@ internal static class CliAssetEditing
         string? entry = null;
         bool generateMipmaps = false;
         bool? writeToStreamed = null;
-        var compression = UnityFsCompressionMode.Lz4HC;
+        UnityFsCompressionMode? compression = null;
         string? catalogPath = null;
         string? bundleName = null;
 
@@ -54,7 +54,7 @@ internal static class CliAssetEditing
             }
             else if (args[i] == "--compression" && i + 1 < args.Length)
             {
-                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                if (!CliEditTarget.TryParseCompressionOption(args[++i], out compression))
                     return CliRunner.InvalidArg(stderr, EditTextureUsage);
             }
             else if (args[i] == "--catalog" && i + 1 < args.Length)
@@ -111,7 +111,7 @@ internal static class CliAssetEditing
 
         string? entry = null;
         string? typeTreePath = null;
-        var compression = UnityFsCompressionMode.Lz4HC;
+        UnityFsCompressionMode? compression = null;
         string? catalogPath = null;
         string? bundleName = null;
         var patches = new List<MonoBehaviourFieldPatch>();
@@ -135,7 +135,7 @@ internal static class CliAssetEditing
             }
             else if (args[i] == "--compression" && i + 1 < args.Length)
             {
-                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                if (!CliEditTarget.TryParseCompressionOption(args[++i], out compression))
                     return CliRunner.InvalidArg(stderr, EditMonoBehaviourUsage);
             }
             else if (args[i] == "--catalog" && i + 1 < args.Length)
@@ -197,7 +197,7 @@ internal static class CliAssetEditing
         string? resSFileName = null;
         string? entry = null;
         bool? writeToStreamed = null;
-        var compression = UnityFsCompressionMode.Lz4HC;
+        UnityFsCompressionMode? compression = null;
         string? catalogPath = null;
         string? bundleName = null;
 
@@ -235,7 +235,7 @@ internal static class CliAssetEditing
             }
             else if (args[i] == "--compression" && i + 1 < args.Length)
             {
-                if (!UnityFsBundleRepacker.TryParseCompressionMode(args[++i], out compression))
+                if (!CliEditTarget.TryParseCompressionOption(args[++i], out compression))
                     return CliRunner.InvalidArg(stderr, EditMeshUsage);
             }
             else if (args[i] == "--catalog" && i + 1 < args.Length)
@@ -361,24 +361,51 @@ internal static class CliAssetEditing
 
 internal static class CliEditTarget
 {
+    internal static bool TryParseCompressionOption(string? raw, out UnityFsCompressionMode? mode)
+    {
+        string trimmed = (raw ?? string.Empty).Trim().ToLowerInvariant();
+        if (trimmed is "preserve" or "auto" or "source")
+        {
+            mode = null;
+            return true;
+        }
+
+        if (trimmed.Length == 0)
+        {
+            mode = null;
+            return false;
+        }
+
+        if (UnityFsBundleRepacker.TryParseCompressionMode(trimmed, out UnityFsCompressionMode parsed))
+        {
+            mode = parsed;
+            return true;
+        }
+
+        mode = null;
+        return false;
+    }
+
     internal static EditedCopyTarget Create(
         string input,
         string output,
         string? entry,
         long pathId,
-        UnityFsCompressionMode compression,
+        UnityFsCompressionMode? compression,
         string? catalogPath,
-        string? bundleName) => new()
+        string? bundleName,
+        string? assetName = null) => new()
         {
             SourceFilePath = Path.GetFullPath(input),
             ExactOutputDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output)),
             SerializedEntryName = entry,
             PathId = pathId,
-            TreatAsBundle = !string.IsNullOrWhiteSpace(entry),
+            TreatAsBundle = !string.IsNullOrWhiteSpace(entry) ? true : null,
             LoadLocalDecryptionProfiles = true,
             Compression = compression,
             CatalogPath = catalogPath,
             CatalogBundleName = bundleName,
-            AlwaysUpdateCatalog = true
+            AlwaysUpdateCatalog = true,
+            AssetName = assetName
         };
 }

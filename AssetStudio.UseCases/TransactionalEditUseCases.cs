@@ -257,7 +257,15 @@ public sealed record SerializedFileCapabilitySummary(
     EditSupportLevel TextAssetSupport,
     EditSupportLevel TransformSupport,
     EditSupportLevel GenericFieldSupport,
-    EditSupportLevel MonoBehaviourSupport);
+    EditSupportLevel MonoBehaviourSupport)
+{
+    public string Endianness => IsLittleEndian ? "LittleEndian" : "BigEndian";
+    public bool HasEmbeddedTypeTrees => HasTypeTrees;
+    public bool HasExternalOrLearnedSchemas { get; init; }
+    public bool HasExternalResources { get; init; }
+    public ContainerEditCapabilityMatrix? CapabilityMatrix { get; init; }
+    public IReadOnlyList<AssetClassCapabilityEntry> ClassCapabilities { get; init; } = Array.Empty<AssetClassCapabilityEntry>();
+}
 
 public sealed record ContainerCapabilityProbe(
     string FilePath,
@@ -276,6 +284,12 @@ public sealed record ContainerCapabilityProbe(
     IReadOnlyList<SerializedFileCapabilitySummary> SerializedFiles,
     string Summary)
 {
+    public IReadOnlyList<UnityFsCompressionMode> SupportedOutputCompressions => RawProbe.SupportedOutputCompressions;
+    public bool IsMultiLevelLegacyBundle => RawProbe.IsMultiLevelLegacyBundle;
+    public bool IsLegacyContainer => StorageKind == ContainerStorageKind.LegacyUnityWebOrRaw;
+    public string? BundleUnityVersion => RawProbe.BundleUnityVersion;
+    public string? BundleUnityRevision => RawProbe.BundleUnityRevision;
+    public IReadOnlyList<ContainerEditCapabilityMatrix> CapabilityMatrices { get; init; } = Array.Empty<ContainerEditCapabilityMatrix>();
     public string ToSummaryString() => Summary;
 }
 
@@ -439,65 +453,57 @@ public static class TransactionalEditUseCases
         bool isWritableContainer = fingerprint.Exists && rawProbe.CanRepack;
 
         var serializedSummaries = new List<SerializedFileCapabilitySummary>();
-        if (isWritableContainer)
+        var capabilityMatrices = new List<ContainerEditCapabilityMatrix>();
+        if (fingerprint.Exists)
         {
             try
             {
+                using UnitySplitArchive? split = UnitySplitArchive.IsFragment(fullPath)
+                    ? TryOpenSplitArchive(fullPath)
+                    : null;
+                string loadPath = split?.LogicalPath ?? fullPath;
+
                 using var manager = CreateIsolatedAssetsManager(reportInputFailures: false);
-                manager.LoadFiles(fullPath);
+                manager.LoadFiles(loadPath);
 
                 foreach (SerializedFile sf in manager.assetsFileList)
                 {
-                    bool hasTypeTrees = sf.m_Types != null
-                        && sf.m_Types.Any(static t => t.m_Type is { m_Nodes.Count: > 0 });
-                    bool isLittleEndian = sf.header.m_Version >= SerializedFileFormatVersion.Unknown_9
-                        ? sf.header.m_Endianess == 0
-                        : sf.reader?.Endian != EndianType.BigEndian;
+                    ContainerEditCapabilityMatrix matrix = effectiveRegistry.BuildContainerMatrix(sf, rawProbe);
+                    capabilityMatrices.Add(matrix);
 
-                    var textAssess = effectiveRegistry.AssessSerializedFileObject(
-                        sf,
-                        objectInfo: null,
-                        commandKind: AssetEditCommandKind.ReplaceTextAsset,
-                        compressionKind: rawProbe.CompressionKind,
-                        storageKind: rawProbe.StorageKind);
-                    var transformAssess = effectiveRegistry.AssessSerializedFileObject(
-                        sf,
-                        objectInfo: null,
-                        commandKind: AssetEditCommandKind.ModifyTransform,
-                        compressionKind: rawProbe.CompressionKind,
-                        storageKind: rawProbe.StorageKind);
-                    var genericAssess = effectiveRegistry.AssessSerializedFileObject(
-                        sf,
-                        objectInfo: null,
-                        commandKind: AssetEditCommandKind.GenericSerializedField,
-                        compressionKind: rawProbe.CompressionKind,
-                        storageKind: rawProbe.StorageKind);
-                    var monoAssess = effectiveRegistry.AssessSerializedFileObject(
-                        sf,
-                        objectInfo: null,
-                        commandKind: AssetEditCommandKind.ModifyMonoBehaviourField,
-                        compressionKind: rawProbe.CompressionKind,
-                        storageKind: rawProbe.StorageKind);
+                    AssetClassCapabilityEntry? textAssess = matrix.GetCapabilityByDisplayName("TextAsset");
+                    AssetClassCapabilityEntry? transformAssess = matrix.GetCapabilityByDisplayName("Transform");
+                    AssetClassCapabilityEntry? genericAssess = matrix.GetCapabilityByDisplayName("Generic TypeTree");
+                    AssetClassCapabilityEntry? monoAssess = matrix.GetCapabilityByDisplayName("MonoBehaviour");
 
                     serializedSummaries.Add(new SerializedFileCapabilitySummary(
                         FileName: sf.fileName ?? string.Empty,
                         UnityVersion: sf.unityVersion ?? string.Empty,
                         FormatVersion: (uint)sf.header.m_Version,
                         TargetPlatform: sf.m_TargetPlatform,
-                        IsLittleEndian: isLittleEndian,
-                        HasTypeTrees: hasTypeTrees,
+                        IsLittleEndian: matrix.IsLittleEndian,
+                        HasTypeTrees: matrix.HasEmbeddedTypeTrees,
                         ExternalTypeTreeCount: sf.ExternalTypeTreeCount,
                         ObjectCount: sf.m_Objects.Count,
-                        TextAssetSupport: textAssess.SupportLevel,
-                        TransformSupport: transformAssess.SupportLevel,
-                        GenericFieldSupport: genericAssess.SupportLevel,
-                        MonoBehaviourSupport: monoAssess.SupportLevel));
+                        TextAssetSupport: textAssess?.SupportLevel ?? EditSupportLevel.ReadOnly,
+                        TransformSupport: transformAssess?.SupportLevel ?? EditSupportLevel.ReadOnly,
+                        GenericFieldSupport: genericAssess?.SupportLevel ?? EditSupportLevel.ReadOnly,
+                        MonoBehaviourSupport: monoAssess?.SupportLevel ?? EditSupportLevel.ReadOnly)
+                    {
+                        HasExternalOrLearnedSchemas = matrix.HasExternalOrLearnedSchemas,
+                        HasExternalResources = matrix.HasExternalResources,
+                        CapabilityMatrix = matrix,
+                        ClassCapabilities = matrix.ClassCapabilities
+                    });
                 }
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or NotSupportedException or UnauthorizedAccessException)
             {
-                isWritableContainer = false;
-                rawProbe = rawProbe with { DiagnosticReason = ex.Message };
+                if (isWritableContainer)
+                {
+                    isWritableContainer = false;
+                    rawProbe = rawProbe with { DiagnosticReason = ex.Message };
+                }
             }
         }
 
@@ -525,7 +531,10 @@ public static class TransactionalEditUseCases
             DiagnosticReason: rawProbe.DiagnosticReason,
             RawProbe: rawProbe,
             SerializedFiles: serializedSummaries.AsReadOnly(),
-            Summary: summary);
+            Summary: summary)
+        {
+            CapabilityMatrices = capabilityMatrices.AsReadOnly()
+        };
     }
 
     public static TransactionalEditPreview StageAndPreviewEdits(
@@ -557,11 +566,41 @@ public static class TransactionalEditUseCases
                 $"Container '{fullPath}' is ReadOnly ({probe.StorageKind}, {probe.CompressionKind}): {probe.DiagnosticReason}");
         }
 
+        bool isBundleContainer = probe.StorageKind is ContainerStorageKind.UnityFsBundle
+            or ContainerStorageKind.EncryptedUnityFsReversible
+            or ContainerStorageKind.LegacyUnityWebOrRaw
+            || (probe.StorageKind == ContainerStorageKind.SplitArchive && !string.IsNullOrEmpty(probe.BundleSignature));
+
+        if (bundleCompression.HasValue
+            && probe.SupportedOutputCompressions.Count > 0
+            && !probe.SupportedOutputCompressions.Contains(bundleCompression.Value))
+        {
+            string containerLabel = !string.IsNullOrWhiteSpace(probe.BundleSignature)
+                ? $"{probe.BundleSignature} v{probe.BundleFormatVersion?.ToString(CultureInfo.InvariantCulture) ?? "?"}"
+                : probe.StorageKind.ToString();
+            throw new NotSupportedException(
+                $"Compression '{bundleCompression.Value}' is not supported for {containerLabel}. Supported output compressions: {string.Join(", ", probe.SupportedOutputCompressions)}.");
+        }
+
+        using UnitySplitArchive? splitArchive = UnitySplitArchive.IsFragment(fullPath)
+            ? UnitySplitArchive.Open(fullPath)
+            : null;
+        if (splitArchive != null)
+        {
+            fullPath = splitArchive.FirstPart;
+            sourceFingerprint = new FileFingerprint(
+                FullPath: fullPath,
+                Exists: true,
+                Sha256: splitArchive.Sha256,
+                Length: splitArchive.Length,
+                LastWriteTimeUtc: new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath), TimeSpan.Zero));
+        }
+
         // No-op repack path when zero edit operations are supplied.
         if (operations.Count == 0)
         {
-            UnityFsCompressionMode? appliedComp = probe.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible
-                ? (bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind))
+            UnityFsCompressionMode? appliedComp = isBundleContainer
+                ? (bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind, probe.BundleSignature))
                 : null;
             StagedContainerPatch stagedNoOp = EditRoundTripVerifier.BuildNoOpRepackedContainerToFile(fullPath, appliedComp);
 
@@ -577,7 +616,7 @@ public static class TransactionalEditUseCases
                 Commands = Array.Empty<AssetEditCommand>(),
                 AppliedCommandCount = 0,
                 ByteSizeDelta = stagedNoOp.ContainerLength - sourceFingerprint.Length,
-                AppliedCompression = appliedComp,
+                AppliedCompression = stagedNoOp.AppliedBundleCompression ?? appliedComp,
                 ReEncryptedProfileId = stagedNoOp.ReEncryptedProfileId ?? probe.ReEncryptProfileId,
                 Expectations = Array.Empty<EditedObjectExpectation>()
             };
@@ -590,7 +629,7 @@ public static class TransactionalEditUseCases
 
         using (var manager = CreateIsolatedAssetsManager(reportInputFailures: true))
         {
-            manager.LoadFiles(fullPath);
+            manager.LoadFiles(splitArchive?.LogicalPath ?? fullPath);
             if (manager.assetsFileList.Count == 0)
             {
                 throw new InvalidDataException($"Container '{fullPath}' produced zero Unity SerializedFiles.");
@@ -723,6 +762,11 @@ public static class TransactionalEditUseCases
         string outputDir = Path.GetDirectoryName(fullOutputPath)
             ?? throw new ArgumentException($"Invalid output path: '{fullOutputPath}'.", nameof(outputFilePath));
         Directory.CreateDirectory(outputDir);
+
+        if (UnitySplitArchive.IsFragment(fullSourcePath) && UnitySplitArchive.IsFragment(fullOutputPath))
+        {
+            return CommitVerifiedSplitCopy(preview, fullSourcePath, fullOutputPath, outputDir, ct);
+        }
 
         string copyToken = Guid.NewGuid().ToString("N")[..12];
         var sidecarTargets = new List<(string FinalPath, string TempPath, string? StagedSourcePath, byte[]? Bytes)>();
@@ -878,6 +922,69 @@ public static class TransactionalEditUseCases
         string targetDir = Path.GetDirectoryName(fullTargetPath)
             ?? throw new ArgumentException($"Invalid source file path: '{fullTargetPath}'.", nameof(preview));
         string fullJournalDir = Path.GetFullPath(journalRootDirectory);
+
+        if (UnitySplitArchive.IsFragment(fullTargetPath))
+        {
+            using var split = UnitySplitArchive.Open(fullTargetPath);
+            if (!string.Equals(split.Sha256, preview.SourceFingerprint.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                var blockedTx = new TransactionResult
+                {
+                    Status = TransactionStatus.ConcurrentModificationBlocked,
+                    FailureReason = "Split archive changed on disk since staging."
+                };
+                return new TransactionalEditCommitResult(
+                    IsSuccess: false,
+                    IsInPlace: true,
+                    SourceFilePath: fullTargetPath,
+                    TargetFilePath: fullTargetPath,
+                    TargetSha256: split.Sha256,
+                    TargetByteLength: split.Length,
+                    WrittenSidecarPaths: Array.Empty<string>(),
+                    TransactionResult: blockedTx,
+                    VerificationReport: null,
+                    JournalPath: null,
+                    BackupDirectory: null,
+                    FailureReason: blockedTx.FailureReason);
+            }
+
+            EditRoundTripVerificationReport? splitReport = null;
+            var splitOptions = new AssetEditTransactionOptions
+            {
+                JournalDirectory = fullJournalDir,
+                BackupPolicy = new TransactionBackupPolicy { Mode = backupMode },
+                FaultInjector = faultInjector
+            };
+
+            TransactionResult splitTxResult = await split.CommitAsync(
+                preview.Commands,
+                fullTargetPath,
+                splitOptions,
+                inPlace: true,
+                compression: preview.AppliedCompression,
+                registry: null,
+                onVerified: r => splitReport = r,
+                cancellationToken: ct).ConfigureAwait(false);
+            GC.KeepAlive(preview);
+
+            using UnitySplitArchive? postSplit = TryOpenSplitArchive(fullTargetPath);
+            string[] splitSidecars = splitTxResult.IsSuccess
+                ? preview.StagedSidecarFiles.Keys.Select(k => Path.Combine(targetDir, Path.GetFileName(k))).ToArray()
+                : Array.Empty<string>();
+            return new TransactionalEditCommitResult(
+                IsSuccess: splitTxResult.IsSuccess,
+                IsInPlace: true,
+                SourceFilePath: fullTargetPath,
+                TargetFilePath: fullTargetPath,
+                TargetSha256: postSplit?.Sha256,
+                TargetByteLength: postSplit?.Length ?? 0,
+                WrittenSidecarPaths: splitSidecars,
+                TransactionResult: splitTxResult,
+                VerificationReport: splitReport,
+                JournalPath: splitTxResult.JournalPath,
+                BackupDirectory: splitTxResult.BackupTransactionDirectory,
+                FailureReason: splitTxResult.IsSuccess ? null : splitTxResult.FailureReason);
+        }
 
         string mainLabel = preview.IsNoOp
             ? $"No-op repack of '{Path.GetFileName(fullTargetPath)}'"
@@ -1584,6 +1691,8 @@ public static class TransactionalEditUseCases
             }
         }
 
+        var profile = UnityFormatProfile.FromSerializedFile(writtenSf);
+
         if (expectedTex != null)
         {
             if (writtenObj is not Texture2D tex)
@@ -1591,10 +1700,16 @@ public static class TransactionalEditUseCases
                 throw new InvalidDataException($"Expected Texture2D for PathID {writtenObj.m_PathID}, found {writtenObj.type}.");
             }
 
+            bool mipMismatch = profile.HasTextureMipCount
+                ? tex.m_MipCount != expectedTex.MipCount
+                : (expectedTex.MipCount > 1
+                    ? (tex.m_Width > 1 || tex.m_Height > 1) && tex.m_MipCount <= 1
+                    : tex.m_MipCount != 1);
+
             if (tex.m_Width != expectedTex.Width
                 || tex.m_Height != expectedTex.Height
                 || tex.m_TextureFormat != expectedTex.Format
-                || tex.m_MipCount != expectedTex.MipCount)
+                || mipMismatch)
             {
                 throw new InvalidDataException(
                     $"Edited Texture2D PathID {writtenObj.m_PathID} header mismatch after round-trip.");
@@ -1615,10 +1730,22 @@ public static class TransactionalEditUseCases
                 throw new InvalidDataException($"Expected AudioClip for PathID {writtenObj.m_PathID}, found {writtenObj.type}.");
             }
 
-            if (clip.m_Channels != expectedAudio.Channels || clip.m_Frequency != expectedAudio.Frequency)
+            if (profile.HasAudioClipV5)
             {
-                throw new InvalidDataException(
-                    $"Edited AudioClip PathID {writtenObj.m_PathID} metadata mismatch after round-trip.");
+                if (clip.m_Channels != expectedAudio.Channels || clip.m_Frequency != expectedAudio.Frequency)
+                {
+                    throw new InvalidDataException(
+                        $"Edited AudioClip PathID {writtenObj.m_PathID} metadata mismatch after round-trip.");
+                }
+            }
+            else
+            {
+                byte[]? actualAudio = clip.m_AudioData?.GetData();
+                if (actualAudio == null || actualAudio.LongLength != expectedAudio.LegacyPayloadLength)
+                {
+                    throw new InvalidDataException(
+                        $"Edited legacy AudioClip PathID {writtenObj.m_PathID} payload length mismatch after round-trip.");
+                }
             }
         }
 
@@ -1643,7 +1770,9 @@ public static class TransactionalEditUseCases
                 throw new InvalidDataException($"Expected Material for PathID {writtenObj.m_PathID}, found {writtenObj.type}.");
             }
 
-            if (lastMat.CustomRenderQueue.HasValue && mat.m_CustomRenderQueue != lastMat.CustomRenderQueue.Value)
+            if (profile.HasMaterialCustomRenderQueue
+                && lastMat.CustomRenderQueue.HasValue
+                && mat.m_CustomRenderQueue != lastMat.CustomRenderQueue.Value)
             {
                 throw new InvalidDataException(
                     $"Edited Material PathID {writtenObj.m_PathID} customRenderQueue mismatch after round-trip.");
@@ -1822,14 +1951,166 @@ public static class TransactionalEditUseCases
     private static bool QuaternionBitEqual(Quaternion a, Quaternion b) =>
         FloatBitEqual(a.X, b.X) && FloatBitEqual(a.Y, b.Y) && FloatBitEqual(a.Z, b.Z) && FloatBitEqual(a.W, b.W);
 
-    private static UnityFsCompressionMode ChooseDefaultRepackCompression(ContainerCompressionKind sourceCompression) =>
+    private static UnityFsCompressionMode ChooseDefaultRepackCompression(
+        ContainerCompressionKind sourceCompression,
+        string? bundleSignature = null) =>
         sourceCompression switch
         {
             ContainerCompressionKind.None => UnityFsCompressionMode.None,
+            ContainerCompressionKind.Lzma => UnityFsCompressionMode.Lzma,
             ContainerCompressionKind.Lz4 => UnityFsCompressionMode.Lz4,
+            ContainerCompressionKind.Lz4HC => UnityFsCompressionMode.Lz4HC,
             ContainerCompressionKind.Zstd => UnityFsCompressionMode.Zstd,
+            _ when string.Equals(bundleSignature, "UnityWeb", StringComparison.Ordinal) => UnityFsCompressionMode.Lzma,
+            _ when string.Equals(bundleSignature, "UnityRaw", StringComparison.Ordinal) => UnityFsCompressionMode.None,
             _ => UnityFsCompressionMode.Lz4HC
         };
+
+    private static UnitySplitArchive? TryOpenSplitArchive(string path)
+    {
+        try
+        {
+            return UnitySplitArchive.Open(path);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static TransactionalEditCommitResult CommitVerifiedSplitCopy(
+        TransactionalEditPreview preview,
+        string fullSourcePath,
+        string fullOutputPath,
+        string outputDir,
+        CancellationToken ct)
+    {
+        StagedContainerPatch? stagedPatch = preview.StagedPatch;
+        string? tempContainerForMemoryPreview = null;
+        string copyToken = Guid.NewGuid().ToString("N")[..12];
+        var sidecarTargets = new List<(string FinalPath, string TempPath, string? StagedSourcePath, byte[]? Bytes)>();
+
+        if (stagedPatch != null)
+        {
+            foreach (KeyValuePair<string, string> kv in stagedPatch.StagedSidecarFiles)
+            {
+                string sidecarName = Path.GetFileName(kv.Key);
+                string sidecarDest = Path.Combine(outputDir, sidecarName);
+                if (File.Exists(sidecarDest))
+                {
+                    throw new IOException($"Sidecar output file already exists: '{sidecarDest}'.");
+                }
+                sidecarTargets.Add((sidecarDest, $"{sidecarDest}.assetstudio-copy.{copyToken}.tmp", kv.Value, null));
+            }
+        }
+        else
+        {
+            foreach (KeyValuePair<string, byte[]> kv in preview.UpdatedSidecarFiles)
+            {
+                string sidecarName = Path.GetFileName(kv.Key);
+                string sidecarDest = Path.Combine(outputDir, sidecarName);
+                if (File.Exists(sidecarDest))
+                {
+                    throw new IOException($"Sidecar output file already exists: '{sidecarDest}'.");
+                }
+                sidecarTargets.Add((sidecarDest, $"{sidecarDest}.assetstudio-copy.{copyToken}.tmp", null, kv.Value));
+            }
+        }
+
+        var movedFiles = new List<string>();
+        try
+        {
+            for (int i = 0; i < sidecarTargets.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (sidecarTargets[i].StagedSourcePath is { } srcPath)
+                {
+                    CopyStagedFileFlushed(srcPath, sidecarTargets[i].TempPath, ct);
+                }
+                else
+                {
+                    WriteNewFlushedFile(sidecarTargets[i].TempPath, sidecarTargets[i].Bytes!);
+                }
+            }
+
+            string stagedSourceForSplit;
+            if (stagedPatch != null)
+            {
+                stagedSourceForSplit = stagedPatch.ContainerFilePath;
+            }
+            else
+            {
+                tempContainerForMemoryPreview = Path.Combine(outputDir, $".assetstudio-split.{copyToken}.tmp");
+                WriteNewFlushedFile(tempContainerForMemoryPreview, preview.PatchedBytes);
+                stagedSourceForSplit = tempContainerForMemoryPreview;
+            }
+
+            for (int i = 0; i < sidecarTargets.Count; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                File.Move(sidecarTargets[i].TempPath, sidecarTargets[i].FinalPath, overwrite: false);
+                movedFiles.Add(sidecarTargets[i].FinalPath);
+            }
+
+            using var split = UnitySplitArchive.Open(fullSourcePath);
+            IReadOnlyList<string> writtenParts = split.WriteSplitPartsFromFile(stagedSourceForSplit, fullOutputPath, overwrite: false, ct);
+            movedFiles.AddRange(writtenParts);
+            GC.KeepAlive(preview);
+
+            EditRoundTripVerificationReport report = preview.IsNoOp
+                ? EditRoundTripVerifier.VerifyNoOpRoundTrip(fullSourcePath, fullOutputPath)
+                : EditRoundTripVerifier.VerifyRoundTrip(fullSourcePath, fullOutputPath, preview.Expectations);
+
+            if (!report.Passed)
+            {
+                DeleteFilesBestEffort(movedFiles);
+                return new TransactionalEditCommitResult(
+                    IsSuccess: false,
+                    IsInPlace: false,
+                    SourceFilePath: fullSourcePath,
+                    TargetFilePath: fullOutputPath,
+                    TargetSha256: null,
+                    TargetByteLength: 0,
+                    WrittenSidecarPaths: Array.Empty<string>(),
+                    TransactionResult: null,
+                    VerificationReport: report,
+                    JournalPath: null,
+                    BackupDirectory: null,
+                    FailureReason: report.ToSummaryString());
+            }
+
+            using var writtenSplit = UnitySplitArchive.Open(fullOutputPath);
+            return new TransactionalEditCommitResult(
+                IsSuccess: true,
+                IsInPlace: false,
+                SourceFilePath: fullSourcePath,
+                TargetFilePath: fullOutputPath,
+                TargetSha256: writtenSplit.Sha256,
+                TargetByteLength: writtenSplit.Length,
+                WrittenSidecarPaths: sidecarTargets.Select(static s => s.FinalPath).ToArray(),
+                TransactionResult: null,
+                VerificationReport: report,
+                JournalPath: null,
+                BackupDirectory: null,
+                FailureReason: null);
+        }
+        catch
+        {
+            DeleteFilesBestEffort(movedFiles);
+            throw;
+        }
+        finally
+        {
+            if (tempContainerForMemoryPreview != null)
+            {
+                TryDeleteFileBestEffort(tempContainerForMemoryPreview);
+            }
+            for (int i = 0; i < sidecarTargets.Count; i++)
+            {
+                TryDeleteFileBestEffort(sidecarTargets[i].TempPath);
+            }
+        }
+    }
 
     private static void CopyStagedFileFlushed(string sourcePath, string destinationPath, CancellationToken ct)
     {
@@ -1918,6 +2199,10 @@ public static class TransactionalEditUseCases
 
         sb.AppendLine($"Storage:     {rawProbe.StorageKind}");
         sb.AppendLine($"Compression: {rawProbe.CompressionKind}");
+        string supportedOutputs = rawProbe.SupportedOutputCompressions.Count > 0
+            ? string.Join(", ", rawProbe.SupportedOutputCompressions)
+            : "(none)";
+        sb.AppendLine($"Outputs:     {supportedOutputs}");
         if (!string.IsNullOrEmpty(rawProbe.BundleSignature))
         {
             sb.AppendLine(string.Create(
@@ -1941,7 +2226,15 @@ public static class TransactionalEditUseCases
                 SerializedFileCapabilitySummary sf = serializedFiles[i];
                 sb.AppendLine(string.Create(
                     CultureInfo.InvariantCulture,
-                    $"  - {sf.FileName} | Unity {sf.UnityVersion} | fmt={sf.FormatVersion} | platform={sf.TargetPlatform} | objects={sf.ObjectCount} | typeTrees={sf.HasTypeTrees} | text={sf.TextAssetSupport}, transform={sf.TransformSupport}, field={sf.GenericFieldSupport}, mono={sf.MonoBehaviourSupport}"));
+                    $"  - {sf.FileName} | Unity {sf.UnityVersion} | fmt={sf.FormatVersion} | platform={sf.TargetPlatform} | endian={sf.Endianness} | objects={sf.ObjectCount} | typeTrees={sf.HasTypeTrees} | extRes={sf.HasExternalResources} | text={sf.TextAssetSupport}, transform={sf.TransformSupport}, field={sf.GenericFieldSupport}, mono={sf.MonoBehaviourSupport}"));
+
+                for (int c = 0; c < sf.ClassCapabilities.Count; c++)
+                {
+                    AssetClassCapabilityEntry cls = sf.ClassCapabilities[c];
+                    sb.AppendLine(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"      [{cls.SupportLevel}] {cls.DisplayName} (typeTreeRequired={cls.RequiresTypeTree}, hasSchema={cls.HasRequiredSchema}): {cls.Reason}"));
+                }
             }
         }
 
