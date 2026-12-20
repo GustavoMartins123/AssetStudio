@@ -180,7 +180,8 @@ namespace AssetStudio.Tests
             foreach (var file in Directory.EnumerateFiles(fixturesRoot, "*", SearchOption.AllDirectories))
             {
                 string rel = Path.GetRelativePath(fixturesRoot, file).Replace('\\', '/');
-                if (rel.StartsWith("Unity/editor-roundtrip/", StringComparison.OrdinalIgnoreCase)
+                if (rel.StartsWith("Blender/", StringComparison.OrdinalIgnoreCase)
+                    || rel.StartsWith("Unity/editor-roundtrip/", StringComparison.OrdinalIgnoreCase)
                     || rel.Contains("/Truth/", StringComparison.OrdinalIgnoreCase)
                     || rel.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
                     || rel.EndsWith(".resource", StringComparison.OrdinalIgnoreCase)
