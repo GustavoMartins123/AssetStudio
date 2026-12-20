@@ -65,25 +65,123 @@ namespace AssetStudio.ExternalMiddleware
         }
     }
 
+    /// <summary>
+    /// User-supplied external parameters for a 32-bit seeded FNV-like XOR stream transform
+    /// (such as obfuscated Wwise package headers and per-entry payloads).
+    /// </summary>
+    public sealed class SeededFnvXorProfile
+    {
+        public string Name { get; init; } = string.Empty;
+        public string? Pattern { get; init; }
+        public uint Multiplier { get; init; }
+        public uint XorConstant { get; init; }
+        public string? MagicHex { get; init; }
+
+        public bool IsScoped => !ExternalMiddlewareKeyPatternMatcher.IsGlobalPattern(Pattern);
+
+        public bool Matches(string? pathOrName) =>
+            ExternalMiddlewareKeyPatternMatcher.Matches(Pattern, pathOrName);
+
+        public bool TryGetMagicBytes(out byte[] magicBytes)
+        {
+            magicBytes = Array.Empty<byte>();
+            if (string.IsNullOrWhiteSpace(MagicHex))
+            {
+                return false;
+            }
+
+            return ExternalMiddlewareKeyProfileSet.TryParseHexBytes(MagicHex, out magicBytes, out _);
+        }
+    }
+
+    /// <summary>
+    /// User-supplied external key profile for XXTEA (Corrected Block TEA) text payloads
+    /// with optional Base64 transport encoding.
+    /// </summary>
+    public sealed class XxteaTextProfile
+    {
+        public string Name { get; init; } = string.Empty;
+        public string? Pattern { get; init; }
+        public string? Key { get; init; }
+        public byte[]? RawKeyBytes { get; init; }
+        public bool ExpectBase64 { get; init; } = true;
+
+        public bool IsScoped => !ExternalMiddlewareKeyPatternMatcher.IsGlobalPattern(Pattern);
+
+        public bool Matches(string? pathOrName) =>
+            ExternalMiddlewareKeyPatternMatcher.Matches(Pattern, pathOrName);
+
+        public bool TryResolveKeyBytes(out byte[] keyBytes16, out string? error)
+        {
+            error = null;
+            byte[] raw;
+            if (RawKeyBytes != null && RawKeyBytes.Length > 0)
+            {
+                raw = RawKeyBytes;
+            }
+            else if (!string.IsNullOrEmpty(Key))
+            {
+                if (!ExternalMiddlewareKeyProfileSet.TryParseKeyBytes(Key, out raw, out error))
+                {
+                    keyBytes16 = Array.Empty<byte>();
+                    return false;
+                }
+            }
+            else
+            {
+                keyBytes16 = Array.Empty<byte>();
+                error = "XXTEA key profile does not contain a non-empty key.";
+                return false;
+            }
+
+            if (raw.Length == 0 || raw.Length > 16)
+            {
+                keyBytes16 = Array.Empty<byte>();
+                error = $"XXTEA key must be between 1 and 16 bytes (got {raw.Length} bytes).";
+                return false;
+            }
+
+            keyBytes16 = new byte[16];
+            Buffer.BlockCopy(raw, 0, keyBytes16, 0, raw.Length);
+            return true;
+        }
+    }
+
     public sealed class ExternalMiddlewareKeyProfileSet
     {
         public static ExternalMiddlewareKeyProfileSet Empty { get; } = new();
 
         private readonly CriwareHcaKeyProfile[] _criwareHcaKeys;
         private readonly FmodFsbKeyProfile[] _fmodFsbKeys;
+        private readonly SeededFnvXorProfile[] _seededFnvXorProfiles;
+        private readonly XxteaTextProfile[] _xxteaTextProfiles;
 
         public ExternalMiddlewareKeyProfileSet(
             IEnumerable<CriwareHcaKeyProfile>? criwareHcaKeys = null,
-            IEnumerable<FmodFsbKeyProfile>? fmodFsbKeys = null)
+            IEnumerable<FmodFsbKeyProfile>? fmodFsbKeys = null,
+            IEnumerable<SeededFnvXorProfile>? seededFnvXorProfiles = null,
+            IEnumerable<XxteaTextProfile>? xxteaTextProfiles = null)
         {
             _criwareHcaKeys = criwareHcaKeys != null ? criwareHcaKeys.Where(k => k != null).ToArray() : Array.Empty<CriwareHcaKeyProfile>();
             _fmodFsbKeys = fmodFsbKeys != null ? fmodFsbKeys.Where(k => k != null).ToArray() : Array.Empty<FmodFsbKeyProfile>();
+            _seededFnvXorProfiles = seededFnvXorProfiles != null ? seededFnvXorProfiles.Where(k => k != null).ToArray() : Array.Empty<SeededFnvXorProfile>();
+            _xxteaTextProfiles = xxteaTextProfiles != null ? xxteaTextProfiles.Where(k => k != null).ToArray() : Array.Empty<XxteaTextProfile>();
         }
 
         public IReadOnlyList<CriwareHcaKeyProfile> CriwareHcaKeys => _criwareHcaKeys;
         public IReadOnlyList<FmodFsbKeyProfile> FmodFsbKeys => _fmodFsbKeys;
-        public bool HasAnyKeys => _criwareHcaKeys.Length > 0 || _fmodFsbKeys.Length > 0;
-        public int TotalProfileCount => _criwareHcaKeys.Length + _fmodFsbKeys.Length;
+        public IReadOnlyList<SeededFnvXorProfile> SeededFnvXorProfiles => _seededFnvXorProfiles;
+        public IReadOnlyList<XxteaTextProfile> XxteaTextProfiles => _xxteaTextProfiles;
+        public bool HasAnyKeys =>
+            _criwareHcaKeys.Length > 0
+            || _fmodFsbKeys.Length > 0
+            || _seededFnvXorProfiles.Length > 0
+            || _xxteaTextProfiles.Length > 0;
+        public int TotalProfileCount =>
+            _criwareHcaKeys.Length
+            + _fmodFsbKeys.Length
+            + _seededFnvXorProfiles.Length
+            + _xxteaTextProfiles.Length;
 
         public ExternalMiddlewareKeyProfileSet WithCriwareHcaKey(CriwareHcaKeyProfile profile)
         {
@@ -95,7 +193,7 @@ namespace AssetStudio.ExternalMiddleware
             var list = new CriwareHcaKeyProfile[_criwareHcaKeys.Length + 1];
             Array.Copy(_criwareHcaKeys, list, _criwareHcaKeys.Length);
             list[_criwareHcaKeys.Length] = profile;
-            return new ExternalMiddlewareKeyProfileSet(list, _fmodFsbKeys);
+            return new ExternalMiddlewareKeyProfileSet(list, _fmodFsbKeys, _seededFnvXorProfiles, _xxteaTextProfiles);
         }
 
         public ExternalMiddlewareKeyProfileSet WithFmodFsbKey(FmodFsbKeyProfile profile)
@@ -108,7 +206,33 @@ namespace AssetStudio.ExternalMiddleware
             var list = new FmodFsbKeyProfile[_fmodFsbKeys.Length + 1];
             Array.Copy(_fmodFsbKeys, list, _fmodFsbKeys.Length);
             list[_fmodFsbKeys.Length] = profile;
-            return new ExternalMiddlewareKeyProfileSet(_criwareHcaKeys, list);
+            return new ExternalMiddlewareKeyProfileSet(_criwareHcaKeys, list, _seededFnvXorProfiles, _xxteaTextProfiles);
+        }
+
+        public ExternalMiddlewareKeyProfileSet WithSeededFnvXorProfile(SeededFnvXorProfile profile)
+        {
+            if (profile == null)
+            {
+                throw new ArgumentNullException(nameof(profile));
+            }
+
+            var list = new SeededFnvXorProfile[_seededFnvXorProfiles.Length + 1];
+            Array.Copy(_seededFnvXorProfiles, list, _seededFnvXorProfiles.Length);
+            list[_seededFnvXorProfiles.Length] = profile;
+            return new ExternalMiddlewareKeyProfileSet(_criwareHcaKeys, _fmodFsbKeys, list, _xxteaTextProfiles);
+        }
+
+        public ExternalMiddlewareKeyProfileSet WithXxteaTextProfile(XxteaTextProfile profile)
+        {
+            if (profile == null)
+            {
+                throw new ArgumentNullException(nameof(profile));
+            }
+
+            var list = new XxteaTextProfile[_xxteaTextProfiles.Length + 1];
+            Array.Copy(_xxteaTextProfiles, list, _xxteaTextProfiles.Length);
+            list[_xxteaTextProfiles.Length] = profile;
+            return new ExternalMiddlewareKeyProfileSet(_criwareHcaKeys, _fmodFsbKeys, _seededFnvXorProfiles, list);
         }
 
         public ExternalMiddlewareKeyProfileSet Merge(ExternalMiddlewareKeyProfileSet? other)
@@ -131,7 +255,15 @@ namespace AssetStudio.ExternalMiddleware
             Array.Copy(_fmodFsbKeys, fmod, _fmodFsbKeys.Length);
             Array.Copy(other._fmodFsbKeys, 0, fmod, _fmodFsbKeys.Length, other._fmodFsbKeys.Length);
 
-            return new ExternalMiddlewareKeyProfileSet(cri, fmod);
+            var fnv = new SeededFnvXorProfile[_seededFnvXorProfiles.Length + other._seededFnvXorProfiles.Length];
+            Array.Copy(_seededFnvXorProfiles, fnv, _seededFnvXorProfiles.Length);
+            Array.Copy(other._seededFnvXorProfiles, 0, fnv, _seededFnvXorProfiles.Length, other._seededFnvXorProfiles.Length);
+
+            var xxtea = new XxteaTextProfile[_xxteaTextProfiles.Length + other._xxteaTextProfiles.Length];
+            Array.Copy(_xxteaTextProfiles, xxtea, _xxteaTextProfiles.Length);
+            Array.Copy(other._xxteaTextProfiles, 0, xxtea, _xxteaTextProfiles.Length, other._xxteaTextProfiles.Length);
+
+            return new ExternalMiddlewareKeyProfileSet(cri, fmod, fnv, xxtea);
         }
 
         public IReadOnlyList<CriwareHcaKeyProfile> ResolveCriwareHcaKeys(string? pathOrName)
@@ -210,6 +342,82 @@ namespace AssetStudio.ExternalMiddleware
             return matches.Count > 0 ? matches[0] : null;
         }
 
+        public IReadOnlyList<SeededFnvXorProfile> ResolveSeededFnvXorProfiles(string? pathOrName)
+        {
+            if (_seededFnvXorProfiles.Length == 0)
+            {
+                return Array.Empty<SeededFnvXorProfile>();
+            }
+
+            var matches = new List<(SeededFnvXorProfile Profile, int Specificity, int Index)>();
+            for (int i = 0; i < _seededFnvXorProfiles.Length; i++)
+            {
+                var p = _seededFnvXorProfiles[i];
+                if (p.Matches(pathOrName))
+                {
+                    matches.Add((p, ExternalMiddlewareKeyPatternMatcher.ComputeSpecificity(p.Pattern), i));
+                }
+            }
+
+            matches.Sort((a, b) =>
+            {
+                int cmp = b.Specificity.CompareTo(a.Specificity);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+
+            var ordered = new SeededFnvXorProfile[matches.Count];
+            for (int i = 0; i < matches.Count; i++)
+            {
+                ordered[i] = matches[i].Profile;
+            }
+
+            return ordered;
+        }
+
+        public SeededFnvXorProfile? ResolvePrimarySeededFnvXorProfile(string? pathOrName)
+        {
+            var matches = ResolveSeededFnvXorProfiles(pathOrName);
+            return matches.Count > 0 ? matches[0] : null;
+        }
+
+        public IReadOnlyList<XxteaTextProfile> ResolveXxteaTextProfiles(string? pathOrName)
+        {
+            if (_xxteaTextProfiles.Length == 0)
+            {
+                return Array.Empty<XxteaTextProfile>();
+            }
+
+            var matches = new List<(XxteaTextProfile Profile, int Specificity, int Index)>();
+            for (int i = 0; i < _xxteaTextProfiles.Length; i++)
+            {
+                var p = _xxteaTextProfiles[i];
+                if (p.Matches(pathOrName))
+                {
+                    matches.Add((p, ExternalMiddlewareKeyPatternMatcher.ComputeSpecificity(p.Pattern), i));
+                }
+            }
+
+            matches.Sort((a, b) =>
+            {
+                int cmp = b.Specificity.CompareTo(a.Specificity);
+                return cmp != 0 ? cmp : a.Index.CompareTo(b.Index);
+            });
+
+            var ordered = new XxteaTextProfile[matches.Count];
+            for (int i = 0; i < matches.Count; i++)
+            {
+                ordered[i] = matches[i].Profile;
+            }
+
+            return ordered;
+        }
+
+        public XxteaTextProfile? ResolvePrimaryXxteaTextProfile(string? pathOrName)
+        {
+            var matches = ResolveXxteaTextProfiles(pathOrName);
+            return matches.Count > 0 ? matches[0] : null;
+        }
+
         public static ExternalMiddlewareKeyProfileSet LoadFromJson(string json)
         {
             if (!TryLoadFromJson(json, out var profileSet, out string? error) || profileSet == null)
@@ -277,6 +485,8 @@ namespace AssetStudio.ExternalMiddleware
 
                 var criList = new List<CriwareHcaKeyProfile>();
                 var fmodList = new List<FmodFsbKeyProfile>();
+                var fnvList = new List<SeededFnvXorProfile>();
+                var xxteaList = new List<XxteaTextProfile>();
 
                 if (TryGetPropertyIgnoreCase(root, "criwareHcaKeys", out var criArray) ||
                     TryGetPropertyIgnoreCase(root, "criwareKeys", out criArray) ||
@@ -324,7 +534,51 @@ namespace AssetStudio.ExternalMiddleware
                     }
                 }
 
-                // Also accept flat unified "profiles" array with explicit "kind" ("criware_hca" / "fmod_fsb")
+                if (TryGetPropertyIgnoreCase(root, "seededFnvXorProfiles", out var fnvArray) ||
+                    TryGetPropertyIgnoreCase(root, "wwisePckKeys", out fnvArray))
+                {
+                    if (fnvArray.ValueKind != JsonValueKind.Array)
+                    {
+                        error = "seededFnvXorProfiles must be a JSON array.";
+                        return false;
+                    }
+
+                    int idx = 0;
+                    foreach (var elem in fnvArray.EnumerateArray())
+                    {
+                        if (!TryParseSeededFnvXorProfile(elem, idx++, out var profile, out string? elemErr) || profile == null)
+                        {
+                            error = elemErr;
+                            return false;
+                        }
+
+                        fnvList.Add(profile);
+                    }
+                }
+
+                if (TryGetPropertyIgnoreCase(root, "xxteaTextProfiles", out var xxteaArray) ||
+                    TryGetPropertyIgnoreCase(root, "xxteaKeys", out xxteaArray))
+                {
+                    if (xxteaArray.ValueKind != JsonValueKind.Array)
+                    {
+                        error = "xxteaTextProfiles must be a JSON array.";
+                        return false;
+                    }
+
+                    int idx = 0;
+                    foreach (var elem in xxteaArray.EnumerateArray())
+                    {
+                        if (!TryParseXxteaTextProfile(elem, idx++, out var profile, out string? elemErr) || profile == null)
+                        {
+                            error = elemErr;
+                            return false;
+                        }
+
+                        xxteaList.Add(profile);
+                    }
+                }
+
+                // Also accept flat unified "profiles" array with explicit "kind" ("criware_hca" / "fmod_fsb" / "seeded_fnv_xor" / "xxtea_text")
                 if (TryGetPropertyIgnoreCase(root, "profiles", out var unifiedArray))
                 {
                     if (unifiedArray.ValueKind != JsonValueKind.Array)
@@ -369,6 +623,33 @@ namespace AssetStudio.ExternalMiddleware
 
                             fmodList.Add(fmodProfile);
                         }
+                        else if (string.Equals(kind, "seeded_fnv_xor", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(kind, "wwise_pck", StringComparison.OrdinalIgnoreCase) ||
+                                 TryGetPropertyIgnoreCase(elem, "multiplier", out _))
+                        {
+                            if (!TryParseSeededFnvXorProfile(elem, idx, out var fnvProfile, out string? elemErr) || fnvProfile == null)
+                            {
+                                error = elemErr;
+                                return false;
+                            }
+
+                            fnvList.Add(fnvProfile);
+                        }
+                        else if (string.Equals(kind, "xxtea_text", StringComparison.OrdinalIgnoreCase) ||
+                                 string.Equals(kind, "xxtea", StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (!TryParseXxteaTextProfile(elem, idx, out var xxteaProfile, out string? elemErr) || xxteaProfile == null)
+                            {
+                                error = elemErr;
+                                return false;
+                            }
+
+                            xxteaList.Add(xxteaProfile);
+                        }
+                        else if (string.IsNullOrEmpty(kind) && LooksLikeUnityStreamDecryptionProfile(elem))
+                        {
+                            // Combined decryption_profiles.json files may contain Unity stream profiles alongside middleware sections.
+                        }
                         else
                         {
                             error = $"profiles[{idx}] has unrecognized middleware kind '{kind ?? "<missing>"}'.";
@@ -379,7 +660,7 @@ namespace AssetStudio.ExternalMiddleware
                     }
                 }
 
-                profileSet = new ExternalMiddlewareKeyProfileSet(criList, fmodList);
+                profileSet = new ExternalMiddlewareKeyProfileSet(criList, fmodList, fnvList, xxteaList);
                 return true;
             }
             catch (JsonException jex)
@@ -455,6 +736,68 @@ namespace AssetStudio.ExternalMiddleware
                 }
 
                 writer.WriteEndArray();
+
+                if (_seededFnvXorProfiles.Length > 0)
+                {
+                    writer.WriteStartArray("seededFnvXorProfiles");
+                    foreach (var p in _seededFnvXorProfiles)
+                    {
+                        writer.WriteStartObject();
+                        if (!string.IsNullOrEmpty(p.Name))
+                        {
+                            writer.WriteString("name", p.Name);
+                        }
+
+                        if (!string.IsNullOrEmpty(p.Pattern))
+                        {
+                            writer.WriteString("pattern", p.Pattern);
+                        }
+
+                        writer.WriteString("multiplier", $"0x{p.Multiplier:X8}");
+                        writer.WriteString("xorConstant", $"0x{p.XorConstant:X8}");
+                        if (!string.IsNullOrEmpty(p.MagicHex))
+                        {
+                            writer.WriteString("magicHex", p.MagicHex);
+                        }
+
+                        writer.WriteEndObject();
+                    }
+
+                    writer.WriteEndArray();
+                }
+
+                if (_xxteaTextProfiles.Length > 0)
+                {
+                    writer.WriteStartArray("xxteaTextProfiles");
+                    foreach (var p in _xxteaTextProfiles)
+                    {
+                        writer.WriteStartObject();
+                        if (!string.IsNullOrEmpty(p.Name))
+                        {
+                            writer.WriteString("name", p.Name);
+                        }
+
+                        if (!string.IsNullOrEmpty(p.Pattern))
+                        {
+                            writer.WriteString("pattern", p.Pattern);
+                        }
+
+                        if (!string.IsNullOrEmpty(p.Key))
+                        {
+                            writer.WriteString("key", p.Key);
+                        }
+                        else if (p.RawKeyBytes != null && p.RawKeyBytes.Length > 0)
+                        {
+                            writer.WriteString("key", "hex:" + Convert.ToHexString(p.RawKeyBytes));
+                        }
+
+                        writer.WriteBoolean("expectBase64", p.ExpectBase64);
+                        writer.WriteEndObject();
+                    }
+
+                    writer.WriteEndArray();
+                }
+
                 writer.WriteEndObject();
             }
 
@@ -536,6 +879,97 @@ namespace AssetStudio.ExternalMiddleware
 
             return false;
         }
+
+        public static bool TryParseUInt32Constant(string? text, out uint value)
+        {
+            value = 0;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            string trimmed = text.Trim().Replace("_", string.Empty, StringComparison.Ordinal);
+            if (trimmed.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                return uint.TryParse(trimmed.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+            }
+
+            if (uint.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+            {
+                return true;
+            }
+
+            bool hasHexLetter = false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char c = trimmed[i];
+                if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+                {
+                    hasHexLetter = true;
+                    break;
+                }
+            }
+
+            if (hasHexLetter)
+            {
+                return uint.TryParse(trimmed, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out value);
+            }
+
+            return false;
+        }
+
+        public static bool TryParseHexBytes(string? text, out byte[] bytes, out string? error)
+        {
+            bytes = Array.Empty<byte>();
+            error = null;
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                error = "Hex byte sequence is empty.";
+                return false;
+            }
+
+            ReadOnlySpan<char> span = text.AsSpan().Trim();
+            if (span.StartsWith("hex:", StringComparison.OrdinalIgnoreCase))
+            {
+                span = span.Slice(4);
+            }
+            else if (span.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            {
+                span = span.Slice(2);
+            }
+
+            var cleaned = new StringBuilder(span.Length);
+            for (int i = 0; i < span.Length; i++)
+            {
+                char c = span[i];
+                if (char.IsWhiteSpace(c) || c == '-' || c == '_' || c == ':')
+                {
+                    continue;
+                }
+
+                cleaned.Append(c);
+            }
+
+            if (cleaned.Length == 0 || (cleaned.Length & 1) != 0)
+            {
+                error = "Hex string must contain an even, non-zero number of hexadecimal characters.";
+                return false;
+            }
+
+            try
+            {
+                bytes = Convert.FromHexString(cleaned.ToString());
+                return bytes.Length > 0;
+            }
+            catch (FormatException)
+            {
+                error = "Hex string contains invalid hexadecimal characters.";
+                return false;
+            }
+        }
+
+        public static bool TryParseKeyBytes(string? text, out byte[] keyBytes, out string? error)
+            => TryParseFmodKeyBytes(text, out keyBytes, out error);
 
         public static bool TryParseFmodKeyBytes(string? text, out byte[] keyBytes, out string? error)
         {
@@ -780,6 +1214,151 @@ namespace AssetStudio.ExternalMiddleware
                 CipherMode = cipherMode
             };
             return true;
+        }
+
+        private static bool TryParseSeededFnvXorProfile(JsonElement elem, int index, out SeededFnvXorProfile? profile, out string? error)
+        {
+            profile = null;
+            error = null;
+
+            if (elem.ValueKind != JsonValueKind.Object)
+            {
+                error = $"seededFnvXorProfiles[{index}] must be a JSON object.";
+                return false;
+            }
+
+            string name = TryGetStringIgnoreCase(elem, "name") ?? $"seeded_fnv_xor_{index}";
+            string? pattern = TryGetStringIgnoreCase(elem, "pattern") ?? TryGetStringIgnoreCase(elem, "filePattern");
+
+            if (!TryReadRequiredUInt32(elem, "multiplier", $"seededFnvXorProfiles[{index}].multiplier", out uint multiplier, out error))
+            {
+                return false;
+            }
+
+            if (multiplier == 0)
+            {
+                error = $"seededFnvXorProfiles[{index}].multiplier must be non-zero.";
+                return false;
+            }
+
+            if (!TryReadRequiredUInt32(elem, "xorConstant", $"seededFnvXorProfiles[{index}].xorConstant", out uint xorConstant, out error))
+            {
+                return false;
+            }
+
+            string? magicHex = TryGetStringIgnoreCase(elem, "magicHex");
+            if (!string.IsNullOrWhiteSpace(magicHex))
+            {
+                if (!TryParseHexBytes(magicHex, out byte[] magicBytes, out string? magicErr) || magicBytes.Length != 4)
+                {
+                    error = magicErr ?? $"seededFnvXorProfiles[{index}].magicHex must decode to exactly 4 bytes.";
+                    return false;
+                }
+            }
+
+            profile = new SeededFnvXorProfile
+            {
+                Name = name,
+                Pattern = pattern,
+                Multiplier = multiplier,
+                XorConstant = xorConstant,
+                MagicHex = magicHex
+            };
+            return true;
+        }
+
+        private static bool TryParseXxteaTextProfile(JsonElement elem, int index, out XxteaTextProfile? profile, out string? error)
+        {
+            profile = null;
+            error = null;
+
+            if (elem.ValueKind != JsonValueKind.Object)
+            {
+                error = $"xxteaTextProfiles[{index}] must be a JSON object.";
+                return false;
+            }
+
+            string name = TryGetStringIgnoreCase(elem, "name") ?? $"xxtea_text_{index}";
+            string? pattern = TryGetStringIgnoreCase(elem, "pattern") ?? TryGetStringIgnoreCase(elem, "filePattern");
+            string? key = TryGetStringIgnoreCase(elem, "key") ?? TryGetStringIgnoreCase(elem, "xxteaKey");
+            if (string.IsNullOrEmpty(key))
+            {
+                error = $"xxteaTextProfiles[{index}] requires a non-empty 'key' string.";
+                return false;
+            }
+
+            bool expectBase64 = true;
+            if (TryGetPropertyIgnoreCase(elem, "expectBase64", out var b64Prop) && b64Prop.ValueKind != JsonValueKind.Null)
+            {
+                if (b64Prop.ValueKind == JsonValueKind.True)
+                {
+                    expectBase64 = true;
+                }
+                else if (b64Prop.ValueKind == JsonValueKind.False)
+                {
+                    expectBase64 = false;
+                }
+                else
+                {
+                    error = $"xxteaTextProfiles[{index}].expectBase64 must be a boolean.";
+                    return false;
+                }
+            }
+
+            var candidate = new XxteaTextProfile
+            {
+                Name = name,
+                Pattern = pattern,
+                Key = key,
+                ExpectBase64 = expectBase64
+            };
+
+            if (!candidate.TryResolveKeyBytes(out _, out string? keyErr))
+            {
+                error = $"xxteaTextProfiles[{index}].key: {keyErr}";
+                return false;
+            }
+
+            profile = candidate;
+            return true;
+        }
+
+        private static bool TryReadRequiredUInt32(JsonElement obj, string propName, string fieldLabel, out uint value, out string? error)
+        {
+            value = 0;
+            error = null;
+            if (!TryGetPropertyIgnoreCase(obj, propName, out var prop) || prop.ValueKind == JsonValueKind.Null)
+            {
+                error = $"{fieldLabel} is required.";
+                return false;
+            }
+
+            if (prop.ValueKind == JsonValueKind.Number && prop.TryGetUInt32(out uint numVal))
+            {
+                value = numVal;
+                return true;
+            }
+
+            if (prop.ValueKind == JsonValueKind.String && TryParseUInt32Constant(prop.GetString(), out uint strVal))
+            {
+                value = strVal;
+                return true;
+            }
+
+            error = $"{fieldLabel} is not a valid 32-bit unsigned integer.";
+            return false;
+        }
+
+        private static bool LooksLikeUnityStreamDecryptionProfile(JsonElement obj)
+        {
+            return TryGetPropertyIgnoreCase(obj, "algorithm", out _)
+                || TryGetPropertyIgnoreCase(obj, "skipBytes", out _)
+                || TryGetPropertyIgnoreCase(obj, "xorKeyHex", out _)
+                || TryGetPropertyIgnoreCase(obj, "keyHex", out _)
+                || TryGetPropertyIgnoreCase(obj, "keyUtf8", out _)
+                || TryGetPropertyIgnoreCase(obj, "block512Token", out _)
+                || TryGetPropertyIgnoreCase(obj, "catalogPath", out _)
+                || TryGetPropertyIgnoreCase(obj, "headerMask", out _);
         }
 
         private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)

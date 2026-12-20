@@ -110,6 +110,9 @@ namespace AssetStudio
         private readonly AssetReaderLimits readerLimits;
         private readonly bool hasExplicitLimits;
         private readonly MemoryBudgetTracker? memoryBudget;
+        private readonly IBlockTransform? blockTransform;
+        private readonly IBlockCompressionProvider? blockCodecOverride;
+        private readonly bool encryptUncompressedBlocks;
 
         public StreamFile[] fileList = Array.Empty<StreamFile>();
         public Stream? BlocksStream { get; set; }
@@ -118,6 +121,8 @@ namespace AssetStudio
         public bool UsedParallelDecompression { get; private set; }
         public bool UsedPartialDecompression { get; private set; }
         public bool UsedLazyBlockDecompression { get; private set; }
+        public bool IsObfuscatedContainer { get; private set; }
+        public string? ObfuscatedProfileId { get; private set; }
         public int DecompressedBlockCount { get; private set; }
         internal long TotalUncompressedBytes { get; private set; }
         internal long LegacyCompleteFileSize { get; private set; }
@@ -223,6 +228,26 @@ namespace AssetStudio
             this.hasExplicitLimits = limits != null && !ReferenceEquals(limits, AssetReaderLimits.Default);
             this.readerLimits = limits ?? AssetReaderLimits.Default;
             this.memoryBudget = memoryBudget;
+            if (ObfuscatedBundleReader.TryReadMetadata(reader, this.readerLimits, this.memoryBudget, out var obfuscatedMeta))
+            {
+                if (editSizeLimit.HasValue)
+                {
+                    throw new NotSupportedException("Editing obfuscated bundle containers is not supported.");
+                }
+
+                IsObfuscatedContainer = true;
+                ObfuscatedProfileId = obfuscatedMeta.Profile.Id;
+                m_Header = obfuscatedMeta.Header;
+                m_BlocksInfo = obfuscatedMeta.BlocksInfo;
+                m_DirectoryInfo = obfuscatedMeta.DirectoryInfo;
+                blockTransform = obfuscatedMeta.BlockTransform;
+                blockCodecOverride = obfuscatedMeta.BlockCodecOverride;
+                encryptUncompressedBlocks = obfuscatedMeta.Profile.EncryptUncompressedBlocks;
+                EngineVariant = TuanjieDetector.DetectVariant(m_Header.unityRevision);
+                LoadUnityFsPayload(reader, decompressionCache, serializedFilesOnly, lazyBlockDecompression, readLargeBundlesInPlace);
+                return;
+            }
+
             m_Header = new Header();
             m_Header.signature = reader.ReadStringToNull();
             m_Header.version = reader.ReadUInt32();
@@ -371,9 +396,9 @@ namespace AssetStudio
                                 ArchiveFlags.BlocksInfoAtTheEnd | ArchiveFlags.BlockInfoNeedPaddingAtStart)) != 0))
                             throw new NotSupportedException("Unsupported UnityFS flags, metadata size or multi-bundle input.");
                         ReadBlocksInfoAndDirectory(reader);
-                        ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: !editSizeLimit.HasValue && (serializedFilesOnly || lazyBlockDecompression));
                         if (editSizeLimit.HasValue)
                         {
+                            ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: false);
                             long size = m_BlocksInfo.Sum(b => (long)b.uncompressedSize);
                             if (size > editSizeLimit.Value || m_BlocksInfo.Any(b => b.compressedSize > editSizeLimit.Value ||
                                 !IsEditableCompression((uint)b.flags) || (b.flags & ~(StorageBlockFlags.CompressionTypeMask | StorageBlockFlags.Streamed)) != 0 ||
@@ -395,134 +420,207 @@ namespace AssetStudio
                             catch { data.Dispose(); throw; }
                             break;
                         }
-                        if (serializedFilesOnly && TryReadSerializedNodesPartial(reader))
-                        {
-                            break;
-                        }
-                        if (lazyBlockDecompression && TryReadFilesLazyBlocks(reader, serializedFilesOnly, allowLazyLzmaBlocks: true))
-                        {
-                            break;
-                        }
-                        if (TotalUncompressedBytes > readerLimits.MaxBundleTotalDecompressedBytes)
-                        {
-                            throw AssetLimitViolation.Create(
-                                AssetDiagnosticCode.DecompressLimitExceeded,
-                                AssetOperationStage.Decompression,
-                                $"Bundle total uncompressed size {TotalUncompressedBytes} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.",
-                                reader.FullPath,
-                                reader.BaseStream.CanSeek ? reader.Position : null);
-                        }
-                        ValidateBlocksBeforeFullDecompression(reader);
-                        if (readLargeBundlesInPlace && CanReadInPlace(reader) && TryReadFilesLazyBlocks(reader))
-                        {
-                            break;
-                        }
-                        if (decompressionCache != null
-                            && HasCompressedBlocks()
-                            && !string.IsNullOrEmpty(reader.FullPath)
-                            && File.Exists(reader.FullPath))
-                        {
-                            var uncompressedSizeSum = m_BlocksInfo.Sum(x => (long)x.uncompressedSize);
-                            var cachedNodes = BuildCachedNodes(m_DirectoryInfo);
-                            var cacheEntry = decompressionCache.GetOrExtractBlocks(
-                                reader.FullPath,
-                                uncompressedSizeSum,
-                                tempStream =>
-                                {
-                                    EnsureFreeDiskSpaceFor(tempStream, uncompressedSizeSum, reader.FullPath);
-                                    ReadBlocks(reader, tempStream);
-                                },
-                                cachedNodes,
-                                decryptionFingerprint: reader.DecryptionFingerprint);
-                            LoadedFromDecompressionCache = cacheEntry.FromCache;
-                            CachedBlocksPath = cacheEntry.BlocksFilePath;
-                            ReadFilesFromDiskPath(cacheEntry.BlocksFilePath, cacheEntry.UncompressedSize);
-                            break;
-                        }
-                        var blocksStream = CreateBlocksStream(reader, out var isCached, out var tempCachePath, out var targetCachePath);
-                        try
-                        {
-                            if (!isCached)
-                            {
-                                ReadBlocks(reader, blocksStream);
-                                if (!string.IsNullOrEmpty(targetCachePath) && !string.IsNullOrEmpty(tempCachePath))
-                                {
-                                    blocksStream.Flush();
-                                    blocksStream.Dispose();
-
-                                    bool useExisting = false;
-                                    try
-                                    {
-                                        if (File.Exists(targetCachePath))
-                                        {
-                                            useExisting = true;
-                                        }
-                                        else
-                                        {
-                                            File.Move(tempCachePath, targetCachePath);
-                                        }
-                                    }
-                                    catch (IOException)
-                                    {
-                                        if (File.Exists(targetCachePath))
-                                        {
-                                            useExisting = true;
-                                        }
-                                        else
-                                        {
-                                            throw;
-                                        }
-                                    }
-
-                                    if (useExisting)
-                                    {
-                                        try
-                                        {
-                                            File.Delete(tempCachePath);
-                                        }
-                                        catch
-                                        {
-                                            // Ignore failure to delete temp file
-                                        }
-                                    }
-
-                                    blocksStream = new FileStream(targetCachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                                }
-                            }
-                            ReadFiles(blocksStream, reader.FullPath);
-                        }
-                        catch
-                        {
-                            blocksStream.Dispose();
-                            if (!isCached && !string.IsNullOrEmpty(tempCachePath))
-                            {
-                                try
-                                {
-                                    if (File.Exists(tempCachePath))
-                                    {
-                                        File.Delete(tempCachePath);
-                                    }
-                                }
-                                catch
-                                {
-                                    // Ignore cleanup errors
-                                }
-                            }
-                            throw;
-                        }
-                        if (blocksStream is MemoryStream)
-                        {
-                            blocksStream.Dispose();
-                        }
-                        else
-                        {
-                            BlocksStream = blocksStream;
-                        }
+                        LoadUnityFsPayload(reader, decompressionCache, serializedFilesOnly, lazyBlockDecompression, readLargeBundlesInPlace);
                         break;
                     }
                 default:
                     throw new NotSupportedException($"Unsupported bundle signature '{m_Header.signature}'.");
             }
+        }
+
+        private void LoadUnityFsPayload(
+            FileReader reader,
+            DecompressedBundleCache? decompressionCache,
+            bool serializedFilesOnly,
+            bool lazyBlockDecompression,
+            bool readLargeBundlesInPlace)
+        {
+            ValidateBundleDecompressionLimits(reader, allowDeferredTotalLimit: serializedFilesOnly || lazyBlockDecompression);
+            if (serializedFilesOnly && TryReadSerializedNodesPartial(reader))
+            {
+                return;
+            }
+            if (lazyBlockDecompression && TryReadFilesLazyBlocks(reader, serializedFilesOnly, allowLazyLzmaBlocks: true))
+            {
+                return;
+            }
+            if (TotalUncompressedBytes > readerLimits.MaxBundleTotalDecompressedBytes)
+            {
+                throw AssetLimitViolation.Create(
+                    AssetDiagnosticCode.DecompressLimitExceeded,
+                    AssetOperationStage.Decompression,
+                    $"Bundle total uncompressed size {TotalUncompressedBytes} exceeds configured limit of {readerLimits.MaxBundleTotalDecompressedBytes} bytes.",
+                    reader.FullPath,
+                    reader.BaseStream.CanSeek ? reader.Position : null);
+            }
+            ValidateBlocksBeforeFullDecompression(reader);
+            if (readLargeBundlesInPlace && CanReadInPlace(reader) && TryReadFilesLazyBlocks(reader))
+            {
+                return;
+            }
+            if (decompressionCache != null
+                && HasCompressedBlocks()
+                && !string.IsNullOrEmpty(reader.FullPath)
+                && File.Exists(reader.FullPath))
+            {
+                var uncompressedSizeSum = m_BlocksInfo.Sum(x => (long)x.uncompressedSize);
+                var cachedNodes = BuildCachedNodes(m_DirectoryInfo);
+                string? fingerprint = string.IsNullOrEmpty(ObfuscatedProfileId)
+                    ? reader.DecryptionFingerprint
+                    : $"{reader.DecryptionFingerprint}|obf:{ObfuscatedProfileId}";
+                var cacheEntry = decompressionCache.GetOrExtractBlocks(
+                    reader.FullPath,
+                    uncompressedSizeSum,
+                    tempStream =>
+                    {
+                        EnsureFreeDiskSpaceFor(tempStream, uncompressedSizeSum, reader.FullPath);
+                        ReadBlocks(reader, tempStream);
+                    },
+                    cachedNodes,
+                    decryptionFingerprint: fingerprint);
+                LoadedFromDecompressionCache = cacheEntry.FromCache;
+                CachedBlocksPath = cacheEntry.BlocksFilePath;
+                ReadFilesFromDiskPath(cacheEntry.BlocksFilePath, cacheEntry.UncompressedSize);
+                return;
+            }
+            var blocksStream = CreateBlocksStream(reader, out var isCached, out var tempCachePath, out var targetCachePath);
+            try
+            {
+                if (!isCached)
+                {
+                    ReadBlocks(reader, blocksStream);
+                    if (!string.IsNullOrEmpty(targetCachePath) && !string.IsNullOrEmpty(tempCachePath))
+                    {
+                        blocksStream.Flush();
+                        blocksStream.Dispose();
+
+                        bool useExisting = false;
+                        try
+                        {
+                            if (File.Exists(targetCachePath))
+                            {
+                                useExisting = true;
+                            }
+                            else
+                            {
+                                File.Move(tempCachePath, targetCachePath);
+                            }
+                        }
+                        catch (IOException)
+                        {
+                            if (File.Exists(targetCachePath))
+                            {
+                                useExisting = true;
+                            }
+                            else
+                            {
+                                throw;
+                            }
+                        }
+
+                        if (useExisting)
+                        {
+                            try
+                            {
+                                File.Delete(tempCachePath);
+                            }
+                            catch
+                            {
+                                // Ignore failure to delete temp file
+                            }
+                        }
+
+                        blocksStream = new FileStream(targetCachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    }
+                }
+                ReadFiles(blocksStream, reader.FullPath);
+            }
+            catch
+            {
+                blocksStream.Dispose();
+                if (!isCached && !string.IsNullOrEmpty(tempCachePath))
+                {
+                    try
+                    {
+                        if (File.Exists(tempCachePath))
+                        {
+                            File.Delete(tempCachePath);
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore cleanup errors
+                    }
+                }
+                throw;
+            }
+            if (blocksStream is MemoryStream)
+            {
+                blocksStream.Dispose();
+            }
+            else
+            {
+                BlocksStream = blocksStream;
+            }
+        }
+
+        private bool HasBlockCodecOverride(int codecId, ReadOnlySpan<byte> compressedSample)
+            => blockCodecOverride != null && blockCodecOverride.CanHandle(codecId, compressedSample);
+
+        private void DecompressCompressedBlock(int codecId, CompressionType compressionType, ReadOnlySpan<byte> compressedSpan, Span<byte> destSpan)
+        {
+            if (blockCodecOverride != null && blockCodecOverride.CanHandle(codecId, compressedSpan))
+            {
+                int written = blockCodecOverride.Decompress(compressedSpan, destSpan, codecId);
+                if (written != destSpan.Length)
+                {
+                    throw new IOException($"Block codec '{blockCodecOverride.Name}' decompression error: wrote {written} bytes, expected {destSpan.Length} bytes.");
+                }
+                return;
+            }
+
+            if (compressionType is CompressionType.Lz4 or CompressionType.Lz4HC)
+            {
+                int numWrite = LZ4Codec.Decode(compressedSpan, destSpan);
+                if (numWrite != destSpan.Length)
+                {
+                    throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {destSpan.Length} bytes");
+                }
+                return;
+            }
+
+            BlockCompressionRegistry.DecompressBlock(codecId, compressedSpan, destSpan);
+        }
+
+        private void DecompressCustomBlockToStream(int codecId, ReadOnlySpan<byte> compressedSpan, Stream blocksStream, uint uncompressedSize)
+        {
+            if (blockCodecOverride != null && blockCodecOverride.CanHandle(codecId, compressedSpan))
+            {
+                if (blockCodecOverride is IStreamingBlockCompressionProvider streamingProvider)
+                {
+                    streamingProvider.DecompressToStream(compressedSpan, blocksStream, uncompressedSize, codecId);
+                    return;
+                }
+
+                int expected = checked((int)uncompressedSize);
+                byte[] rented = BigArrayPool<byte>.Shared.Rent(Math.Max(1, expected));
+                try
+                {
+                    int written = blockCodecOverride.Decompress(compressedSpan, rented.AsSpan(0, expected), codecId);
+                    if (written != expected)
+                    {
+                        throw new IOException($"Block codec '{blockCodecOverride.Name}' decompression error: wrote {written} bytes, expected {expected} bytes.");
+                    }
+                    blocksStream.Write(rented, 0, expected);
+                }
+                finally
+                {
+                    BigArrayPool<byte>.Shared.Return(rented);
+                }
+                return;
+            }
+
+            BlockCompressionRegistry.DecompressBlockToStream(codecId, compressedSpan, blocksStream, uncompressedSize);
         }
 
         private static bool IsEditableCompression(uint flags) =>
@@ -846,7 +944,9 @@ namespace AssetStudio
             foreach (var block in m_BlocksInfo)
             {
                 var compressionType = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
-                if (compressionType is CompressionType.Lz4 or CompressionType.Lz4HC)
+                if (compressionType is CompressionType.Lz4 or CompressionType.Lz4HC
+                    || HasBlockCodecOverride((int)compressionType, ReadOnlySpan<byte>.Empty)
+                    || BlockCompressionRegistry.HasExplicitCodecRegistration((int)compressionType))
                 {
                     if ((long)block.uncompressedSize * UnityFsBlockStream.DefaultMaxCachedBlocks > cachedBlockBudget)
                     {
@@ -1750,6 +1850,10 @@ namespace AssetStudio
                     {
                         case CompressionType.None:
                             ReadExact(reader, uncompressedBuffer, uncompressedSize);
+                            if (encryptUncompressedBlocks)
+                            {
+                                blockTransform?.TransformInPlace(uncompressedBuffer.AsSpan(0, uncompressedSize), b);
+                            }
                             break;
                         case CompressionType.Lz4:
                         case CompressionType.Lz4HC:
@@ -1765,11 +1869,12 @@ namespace AssetStudio
                             }
 
                             ReadExact(reader, compressedBuffer, compressedSize);
-                            var numWrite = LZ4Codec.Decode(compressedBuffer, 0, compressedSize, uncompressedBuffer, 0, uncompressedSize);
-                            if (numWrite != uncompressedSize)
-                            {
-                                throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
-                            }
+                            blockTransform?.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), b);
+                            DecompressCompressedBlock(
+                                (int)compressionType,
+                                compressionType,
+                                compressedBuffer.AsSpan(0, compressedSize),
+                                uncompressedBuffer.AsSpan(0, uncompressedSize));
                             break;
                         default:
                             if (compressedSize <= 0)
@@ -1788,8 +1893,10 @@ namespace AssetStudio
                             }
 
                             ReadExact(reader, compressedBuffer, compressedSize);
-                            BlockCompressionRegistry.DecompressBlock(
+                            blockTransform?.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), b);
+                            DecompressCompressedBlock(
                                 (int)compressionType,
+                                compressionType,
                                 compressedBuffer.AsSpan(0, compressedSize),
                                 uncompressedBuffer.AsSpan(0, uncompressedSize));
                             break;
@@ -1881,6 +1988,8 @@ namespace AssetStudio
                 }
             }
 
+            bool useRegisteredCodecStream = hasRegisteredCodecBlocks || blockTransform != null || blockCodecOverride != null;
+
             if (!TryBuildBlockOffsets(
                 m_BlocksInfo,
                 out var compressedOffsets,
@@ -1889,7 +1998,7 @@ namespace AssetStudio
                 out var totalUncompressedSize,
                 allowUncompressedBlocksOver2GiB: true,
                 allowLazyLzmaBlocks: allowLazyLzmaBlocks,
-                allowRegisteredCodecs: hasRegisteredCodecBlocks))
+                allowRegisteredCodecs: useRegisteredCodecStream))
             {
                 return false;
             }
@@ -1944,7 +2053,8 @@ namespace AssetStudio
                         return false;
                     }
                     int codecId = (int)compressionType;
-                    if (!BlockCompressionRegistry.HasExplicitCodecRegistration(codecId))
+                    if (!HasBlockCodecOverride(codecId, ReadOnlySpan<byte>.Empty)
+                        && !BlockCompressionRegistry.HasExplicitCodecRegistration(codecId))
                     {
                         long savedPos = reader.Position;
                         try
@@ -1979,7 +2089,7 @@ namespace AssetStudio
 
             Stream lazyStream;
             object lazySyncRoot;
-            if (hasRegisteredCodecBlocks)
+            if (useRegisteredCodecStream)
             {
                 RegisteredCodecBlockStream regStream;
                 if (reader.BaseStream is FileStream fsReg && !string.IsNullOrEmpty(fsReg.Name))
@@ -1994,7 +2104,10 @@ namespace AssetStudio
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
-                            totalUncompressedSize);
+                            totalUncompressedSize,
+                            blockTransform: blockTransform,
+                            codecProviderOverride: blockCodecOverride,
+                            encryptUncompressedBlocks: encryptUncompressedBlocks);
                     }
                     catch
                     {
@@ -2013,11 +2126,36 @@ namespace AssetStudio
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
-                            totalUncompressedSize);
+                            totalUncompressedSize,
+                            blockTransform: blockTransform,
+                            codecProviderOverride: blockCodecOverride,
+                            encryptUncompressedBlocks: encryptUncompressedBlocks);
                     }
                     catch
                     {
                         sharedHandle.Release();
+                        throw;
+                    }
+                }
+                else if (TryCloneWithPooledFileHandle(reader.BaseStream, out var pooledWrappedRegStream))
+                {
+                    try
+                    {
+                        regStream = new RegisteredCodecBlockStream(
+                            pooledWrappedRegStream,
+                            ownedDisposable: null,
+                            baseCompressedOffset,
+                            m_BlocksInfo,
+                            compressedOffsets,
+                            uncompressedOffsets,
+                            totalUncompressedSize,
+                            blockTransform: blockTransform,
+                            codecProviderOverride: blockCodecOverride,
+                            encryptUncompressedBlocks: encryptUncompressedBlocks);
+                    }
+                    catch
+                    {
+                        pooledWrappedRegStream.Dispose();
                         throw;
                     }
                 }
@@ -2033,7 +2171,10 @@ namespace AssetStudio
                             m_BlocksInfo,
                             compressedOffsets,
                             uncompressedOffsets,
-                            totalUncompressedSize);
+                            totalUncompressedSize,
+                            blockTransform: blockTransform,
+                            codecProviderOverride: blockCodecOverride,
+                            encryptUncompressedBlocks: encryptUncompressedBlocks);
                     }
                     catch
                     {
@@ -2640,7 +2781,48 @@ namespace AssetStudio
                                     return scratch;
                                 }
 
-                                if (srcBuffer != null)
+                                if (encryptUncompressedBlocks && blockTransform != null)
+                                {
+                                    if (dstBuffer != null)
+                                    {
+                                        Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
+                                        if (srcBuffer != null)
+                                        {
+                                            if (compOffset > srcBufferAvailable - compressedSize)
+                                            {
+                                                int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
+                                                throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
+                                            }
+                                            srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(destSpan);
+                                        }
+                                        else
+                                        {
+                                            ReadExactRandomAccessForCopy(srcHandle!, destSpan, srcFileBaseOffset + compOffset);
+                                        }
+                                        blockTransform.TransformInPlace(destSpan, i);
+                                    }
+                                    else
+                                    {
+                                        byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
+                                        Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
+                                        if (srcBuffer != null)
+                                        {
+                                            if (compOffset > srcBufferAvailable - compressedSize)
+                                            {
+                                                int available = (int)Math.Max(0L, srcBufferAvailable - compOffset);
+                                                throw new EndOfStreamException($"Unexpected end of bundle stream while copying uncompressed block: {compressedSize - available} bytes remaining.");
+                                            }
+                                            srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(destSpan);
+                                        }
+                                        else
+                                        {
+                                            ReadExactRandomAccessForCopy(srcHandle!, destSpan, srcFileBaseOffset + compOffset);
+                                        }
+                                        blockTransform.TransformInPlace(destSpan, i);
+                                        RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
+                                    }
+                                }
+                                else if (srcBuffer != null)
                                 {
                                     if (compOffset > srcBufferAvailable - compressedSize)
                                     {
@@ -2695,48 +2877,38 @@ namespace AssetStudio
                                         int actualRead = (int)Math.Max(0L, srcBufferAvailable - compOffset);
                                         throw new EndOfStreamException($"Unexpected end of bundle stream: expected {compressedSize} bytes, read {actualRead} bytes.");
                                     }
-                                    compressedSpan = srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
+                                    if (blockTransform != null)
+                                    {
+                                        byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
+                                        Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
+                                        srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize).CopyTo(compSpan);
+                                        blockTransform.TransformInPlace(compSpan, i);
+                                        compressedSpan = compSpan;
+                                    }
+                                    else
+                                    {
+                                        compressedSpan = srcBuffer.AsSpan((int)(srcBufferBaseOffset + compOffset), compressedSize);
+                                    }
                                 }
                                 else
                                 {
                                     byte[] compBuf = scratch.EnsureCompressedBuffer(compressedSize);
                                     Span<byte> compSpan = compBuf.AsSpan(0, compressedSize);
                                     ReadExactRandomAccess(srcHandle!, compSpan, srcFileBaseOffset + compOffset);
+                                    blockTransform?.TransformInPlace(compSpan, i);
                                     compressedSpan = compSpan;
                                 }
 
                                 if (dstBuffer != null)
                                 {
                                     Span<byte> destSpan = dstBuffer.AsSpan(dstBufferBaseOffset + (int)uncompOffset, uncompressedSize);
-                                    if (compressionType is CompressionType.Lz4 or CompressionType.Lz4HC)
-                                    {
-                                        int numWrite = LZ4Codec.Decode(compressedSpan, destSpan);
-                                        if (numWrite != uncompressedSize)
-                                        {
-                                            throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
-                                        }
-                                    }
-                                    else
-                                    {
-                                        BlockCompressionRegistry.DecompressBlock((int)compressionType, compressedSpan, destSpan);
-                                    }
+                                    DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
                                 }
                                 else
                                 {
                                     byte[] uncompBuf = scratch.EnsureUncompressedBuffer(uncompressedSize);
                                     Span<byte> destSpan = uncompBuf.AsSpan(0, uncompressedSize);
-                                    if (compressionType is CompressionType.Lz4 or CompressionType.Lz4HC)
-                                    {
-                                        int numWrite = LZ4Codec.Decode(compressedSpan, destSpan);
-                                        if (numWrite != uncompressedSize)
-                                        {
-                                            throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
-                                        }
-                                    }
-                                    else
-                                    {
-                                        BlockCompressionRegistry.DecompressBlock((int)compressionType, compressedSpan, destSpan);
-                                    }
+                                    DecompressCompressedBlock((int)compressionType, compressionType, compressedSpan, destSpan);
                                     RandomAccess.Write(dstHandle!, destSpan, uncompOffset);
                                 }
                             }
@@ -2917,8 +3089,9 @@ namespace AssetStudio
             }
             try
             {
-                foreach (var blockInfo in m_BlocksInfo)
+                for (int blockIndex = 0; blockIndex < m_BlocksInfo.Length; blockIndex++)
                 {
+                    var blockInfo = m_BlocksInfo[blockIndex];
                     if (TuanjieDetector.HasUnityCnBlockEncryptionFlag(blockInfo.flags))
                     {
                         throw new NotSupportedException($"UnityFS storage block uses Tuanjie/UnityCN block encryption flag (0x{(uint)blockInfo.flags:X}) and requires a matching decryption key or adapter.");
@@ -2930,12 +3103,64 @@ namespace AssetStudio
                     {
                         case CompressionType.None:
                             {
-                                CopyExact(reader.BaseStream, blocksStream, blockInfo.compressedSize);
+                                if (encryptUncompressedBlocks && blockTransform != null)
+                                {
+                                    if (blockInfo.compressedSize > int.MaxValue)
+                                    {
+                                        throw new InvalidDataException($"Encrypted uncompressed block size {blockInfo.compressedSize} exceeds buffer limit.");
+                                    }
+                                    int rawSize = (int)blockInfo.compressedSize;
+                                    if (rawSize > 0)
+                                    {
+                                        if (uncompressedBuffer == null || uncompressedBuffer.Length < rawSize)
+                                        {
+                                            if (uncompressedBuffer != null)
+                                            {
+                                                var oldBuffer = uncompressedBuffer;
+                                                uncompressedBuffer = null;
+                                                BigArrayPool<byte>.Shared.Return(oldBuffer);
+                                            }
+                                            uncompressedBuffer = BigArrayPool<byte>.Shared.Rent(rawSize);
+                                        }
+                                        ReadExact(reader, uncompressedBuffer, rawSize);
+                                        blockTransform.TransformInPlace(uncompressedBuffer.AsSpan(0, rawSize), blockIndex);
+                                        blocksStream.Write(uncompressedBuffer, 0, rawSize);
+                                    }
+                                }
+                                else
+                                {
+                                    CopyExact(reader.BaseStream, blocksStream, blockInfo.compressedSize);
+                                }
                                 break;
                             }
                         case CompressionType.Lzma:
                             {
-                                SevenZipHelper.StreamDecompress(reader.BaseStream, blocksStream, blockInfo.compressedSize, blockInfo.uncompressedSize);
+                                if (blockTransform != null)
+                                {
+                                    if (blockInfo.compressedSize > int.MaxValue)
+                                    {
+                                        throw new InvalidDataException($"Encrypted LZMA block size {blockInfo.compressedSize} exceeds buffer limit.");
+                                    }
+                                    int compressedSize = (int)blockInfo.compressedSize;
+                                    if (compressedBuffer == null || compressedBuffer.Length < compressedSize)
+                                    {
+                                        if (compressedBuffer != null)
+                                        {
+                                            var oldBuffer = compressedBuffer;
+                                            compressedBuffer = null;
+                                            BigArrayPool<byte>.Shared.Return(oldBuffer);
+                                        }
+                                        compressedBuffer = BigArrayPool<byte>.Shared.Rent(compressedSize);
+                                    }
+                                    ReadExact(reader, compressedBuffer, compressedSize);
+                                    blockTransform.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), blockIndex);
+                                    using var lzmaIn = new MemoryStream(compressedBuffer, 0, compressedSize, writable: false);
+                                    SevenZipHelper.StreamDecompress(lzmaIn, blocksStream, blockInfo.compressedSize, blockInfo.uncompressedSize);
+                                }
+                                else
+                                {
+                                    SevenZipHelper.StreamDecompress(reader.BaseStream, blocksStream, blockInfo.compressedSize, blockInfo.uncompressedSize);
+                                }
                                 break;
                             }
                         case CompressionType.Lz4:
@@ -2959,6 +3184,7 @@ namespace AssetStudio
                                     compressedBuffer = BigArrayPool<byte>.Shared.Rent(compressedSize);
                                 }
                                 ReadExact(reader, compressedBuffer, compressedSize);
+                                blockTransform?.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), blockIndex);
 
                                 var uncompressedSize = (int)blockInfo.uncompressedSize;
                                 if (uncompressedBuffer == null || uncompressedBuffer.Length < uncompressedSize)
@@ -2972,11 +3198,11 @@ namespace AssetStudio
                                     uncompressedBuffer = BigArrayPool<byte>.Shared.Rent(uncompressedSize);
                                 }
 
-                                var numWrite = LZ4Codec.Decode(compressedBuffer, 0, compressedSize, uncompressedBuffer, 0, uncompressedSize);
-                                if (numWrite != uncompressedSize)
-                                {
-                                    throw new IOException($"Lz4 decompression error, write {numWrite} bytes but expected {uncompressedSize} bytes");
-                                }
+                                DecompressCompressedBlock(
+                                    (int)compressionType,
+                                    compressionType,
+                                    compressedBuffer.AsSpan(0, compressedSize),
+                                    uncompressedBuffer.AsSpan(0, uncompressedSize));
                                 blocksStream.Write(uncompressedBuffer, 0, uncompressedSize);
                                 break;
                             }
@@ -3004,7 +3230,8 @@ namespace AssetStudio
                                     compressedBuffer = BigArrayPool<byte>.Shared.Rent(compressedSize);
                                 }
                                 ReadExact(reader, compressedBuffer, compressedSize);
-                                BlockCompressionRegistry.DecompressBlockToStream(
+                                blockTransform?.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), blockIndex);
+                                DecompressCustomBlockToStream(
                                     (int)compressionType,
                                     compressedBuffer.AsSpan(0, compressedSize),
                                     blocksStream,

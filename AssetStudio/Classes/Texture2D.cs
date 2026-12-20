@@ -274,7 +274,7 @@ namespace AssetStudio
         [System.Diagnostics.CodeAnalysis.MemberNotNullWhen(true, nameof(m_TextureSettings), nameof(image_data))]
         private bool TryReadFromTypeTree()
         {
-            var typeTree = serializedType?.m_Type;
+            var typeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
             if (typeTree == null || typeTree.m_Nodes.Count == 0)
             {
                 return false;

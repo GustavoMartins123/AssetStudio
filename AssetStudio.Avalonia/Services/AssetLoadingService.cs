@@ -179,7 +179,7 @@ namespace AssetStudio.Avalonia.Services
 
             try
             {
-                return Path.GetFullPath(path);
+                return ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
             }
             catch
             {
@@ -368,7 +368,7 @@ namespace AssetStudio.Avalonia.Services
                     for (int i = 0; i < files.Count; i++)
                     {
                         var f = files[i];
-                        if (string.IsNullOrWhiteSpace(f))
+                        if (string.IsNullOrWhiteSpace(f) || ArchiveContainerReader.TrySplitVirtualPath(f, out _, out _))
                         {
                             continue;
                         }
@@ -859,7 +859,7 @@ namespace AssetStudio.Avalonia.Services
                         foreach (var changedFile in filesToReindex)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            if (!File.Exists(changedFile))
+                            if (!File.Exists(changedFile) && !ArchiveContainerReader.TrySplitVirtualPath(changedFile, out _, out _))
                             {
                                 continue;
                             }

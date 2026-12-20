@@ -7,13 +7,18 @@ using System.Threading;
 
 namespace AssetStudio
 {
+    internal interface IGlobalBlockCacheOwner
+    {
+        long TryEvictCachedBlocks();
+    }
+
     /// <summary>
     /// Seekable, read-only, block-on-demand stream over a UnityFS bundle's uncompressed payload
     /// (supporting None / LZ4 / LZ4HC storage blocks). Decompresses only the exact blocks touched
     /// by callers and bounds resident RAM with both a per-stream pooled LRU window and a
     /// process-wide byte-bounded LRU cache across all active lazy bundle streams.
     /// </summary>
-    public sealed class UnityFsBlockStream : Stream
+    public sealed class UnityFsBlockStream : Stream, IGlobalBlockCacheOwner
     {
         public const int DefaultMaxCachedBlocks = 8;
         public const long DefaultGlobalMaxCachedBytes = 64L * 1024 * 1024;
@@ -22,10 +27,10 @@ namespace AssetStudio
         internal const int DirectZeroCopyReadThresholdBytes = 32 * 1024;
 
         private static readonly object s_globalCacheLock = new();
-        private static readonly LinkedList<UnityFsBlockStream> s_globalLru = new();
+        private static readonly LinkedList<IGlobalBlockCacheOwner> s_globalLru = new();
         private static long s_globalMaxCachedBytes = DefaultGlobalMaxCachedBytes;
         private static long s_globalCachedBytes;
-        private static UnityFsBlockStream? s_lastTouchedStream;
+        private static IGlobalBlockCacheOwner? s_lastTouchedStream;
 
         public static long GlobalMaxCachedBytes
         {
@@ -34,6 +39,7 @@ namespace AssetStudio
         }
 
         internal static long GlobalCachedBytes => Volatile.Read(ref s_globalCachedBytes);
+        internal static bool IsGlobalCacheOverLimit => Volatile.Read(ref s_globalCachedBytes) > Volatile.Read(ref s_globalMaxCachedBytes);
 
         private struct CachedBlockSlot
         {
@@ -55,7 +61,7 @@ namespace AssetStudio
         private SharedFileHandle? _sharedHandle;
         private Stream? _ownedSourceStream;
         private IDisposable? _ownedDisposable;
-        private LinkedListNode<UnityFsBlockStream>? _globalLruNode;
+        private LinkedListNode<IGlobalBlockCacheOwner>? _globalLruNode;
         private long _residentBytes;
         private long _position;
         private long _lruTick;
@@ -491,64 +497,12 @@ namespace AssetStudio
 
         private void TouchGlobalLruLocked()
         {
-            if (_residentBytes <= 0 || ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), this))
-            {
-                return;
-            }
-
-            lock (s_globalCacheLock)
-            {
-                if (_globalLruNode == null)
-                {
-                    _globalLruNode = s_globalLru.AddFirst(this);
-                }
-                else if (_globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, _globalLruNode))
-                {
-                    s_globalLru.Remove(_globalLruNode);
-                    s_globalLru.AddFirst(_globalLruNode);
-                }
-                Volatile.Write(ref s_lastTouchedStream, this);
-            }
+            TouchGlobalLru(this, ref _globalLruNode, _residentBytes);
         }
 
         private void AdjustResidentBytesLocked(long deltaBytes)
         {
-            if (deltaBytes == 0)
-            {
-                return;
-            }
-
-            _residentBytes = Math.Max(0, _residentBytes + deltaBytes);
-            lock (s_globalCacheLock)
-            {
-                long updated = s_globalCachedBytes + deltaBytes;
-                Volatile.Write(ref s_globalCachedBytes, updated < 0 ? 0 : updated);
-                if (_residentBytes > 0)
-                {
-                    if (_globalLruNode == null)
-                    {
-                        _globalLruNode = s_globalLru.AddFirst(this);
-                    }
-                    else if (_globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, _globalLruNode))
-                    {
-                        s_globalLru.Remove(_globalLruNode);
-                        s_globalLru.AddFirst(_globalLruNode);
-                    }
-                    Volatile.Write(ref s_lastTouchedStream, this);
-                }
-                else if (_globalLruNode != null)
-                {
-                    if (_globalLruNode.List == s_globalLru)
-                    {
-                        s_globalLru.Remove(_globalLruNode);
-                    }
-                    _globalLruNode = null;
-                    if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), this))
-                    {
-                        Volatile.Write(ref s_lastTouchedStream, null);
-                    }
-                }
-            }
+            AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, deltaBytes);
         }
 
         private long ReleaseAllCachedBuffersLocked()
@@ -567,9 +521,86 @@ namespace AssetStudio
                 }
             }
 
-            long freed = _residentBytes;
-            _residentBytes = 0;
-            if (freed > 0 || _globalLruNode != null)
+            return ReleaseGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes);
+        }
+
+        internal static void TouchGlobalLru(
+            IGlobalBlockCacheOwner owner,
+            ref LinkedListNode<IGlobalBlockCacheOwner>? globalLruNode,
+            long residentBytes)
+        {
+            if (residentBytes <= 0 || ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), owner))
+            {
+                return;
+            }
+
+            lock (s_globalCacheLock)
+            {
+                if (globalLruNode == null)
+                {
+                    globalLruNode = s_globalLru.AddFirst(owner);
+                }
+                else if (globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, globalLruNode))
+                {
+                    s_globalLru.Remove(globalLruNode);
+                    s_globalLru.AddFirst(globalLruNode);
+                }
+                Volatile.Write(ref s_lastTouchedStream, owner);
+            }
+        }
+
+        internal static void AdjustGlobalResidentBytes(
+            IGlobalBlockCacheOwner owner,
+            ref LinkedListNode<IGlobalBlockCacheOwner>? globalLruNode,
+            ref long residentBytes,
+            long deltaBytes)
+        {
+            if (deltaBytes == 0)
+            {
+                return;
+            }
+
+            residentBytes = Math.Max(0, residentBytes + deltaBytes);
+            lock (s_globalCacheLock)
+            {
+                long updated = s_globalCachedBytes + deltaBytes;
+                Volatile.Write(ref s_globalCachedBytes, updated < 0 ? 0 : updated);
+                if (residentBytes > 0)
+                {
+                    if (globalLruNode == null)
+                    {
+                        globalLruNode = s_globalLru.AddFirst(owner);
+                    }
+                    else if (globalLruNode.List == s_globalLru && !ReferenceEquals(s_globalLru.First, globalLruNode))
+                    {
+                        s_globalLru.Remove(globalLruNode);
+                        s_globalLru.AddFirst(globalLruNode);
+                    }
+                    Volatile.Write(ref s_lastTouchedStream, owner);
+                }
+                else if (globalLruNode != null)
+                {
+                    if (globalLruNode.List == s_globalLru)
+                    {
+                        s_globalLru.Remove(globalLruNode);
+                    }
+                    globalLruNode = null;
+                    if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), owner))
+                    {
+                        Volatile.Write(ref s_lastTouchedStream, null);
+                    }
+                }
+            }
+        }
+
+        internal static long ReleaseGlobalResidentBytes(
+            IGlobalBlockCacheOwner owner,
+            ref LinkedListNode<IGlobalBlockCacheOwner>? globalLruNode,
+            ref long residentBytes)
+        {
+            long freed = residentBytes;
+            residentBytes = 0;
+            if (freed > 0 || globalLruNode != null)
             {
                 lock (s_globalCacheLock)
                 {
@@ -578,15 +609,15 @@ namespace AssetStudio
                         long updated = s_globalCachedBytes - freed;
                         Volatile.Write(ref s_globalCachedBytes, updated < 0 ? 0 : updated);
                     }
-                    if (_globalLruNode != null)
+                    if (globalLruNode != null)
                     {
-                        if (_globalLruNode.List == s_globalLru)
+                        if (globalLruNode.List == s_globalLru)
                         {
-                            s_globalLru.Remove(_globalLruNode);
+                            s_globalLru.Remove(globalLruNode);
                         }
-                        _globalLruNode = null;
+                        globalLruNode = null;
                     }
-                    if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), this))
+                    if (ReferenceEquals(Volatile.Read(ref s_lastTouchedStream), owner))
                     {
                         Volatile.Write(ref s_lastTouchedStream, null);
                     }
@@ -595,6 +626,8 @@ namespace AssetStudio
 
             return freed;
         }
+
+        long IGlobalBlockCacheOwner.TryEvictCachedBlocks() => TryEvictCachedBlocks();
 
         internal long TryEvictCachedBlocks()
         {
@@ -626,7 +659,7 @@ namespace AssetStudio
             TrimGlobalCacheIfNeeded(exclude: null, targetLimit: maxBytes);
         }
 
-        private static void TrimGlobalCacheIfNeeded(UnityFsBlockStream? exclude, long? targetLimit = null)
+        internal static void TrimGlobalCacheIfNeeded(IGlobalBlockCacheOwner? exclude, long? targetLimit = null)
         {
             long limit = targetLimit.HasValue ? Math.Max(0, targetLimit.Value) : Volatile.Read(ref s_globalMaxCachedBytes);
             if (Volatile.Read(ref s_globalCachedBytes) <= limit)
@@ -634,7 +667,7 @@ namespace AssetStudio
                 return;
             }
 
-            var victims = new UnityFsBlockStream[32];
+            var victims = new IGlobalBlockCacheOwner[32];
             while (Volatile.Read(ref s_globalCachedBytes) > limit)
             {
                 int count = 0;

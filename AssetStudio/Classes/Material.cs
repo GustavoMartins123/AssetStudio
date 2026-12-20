@@ -190,7 +190,7 @@ namespace AssetStudio
         [System.Diagnostics.CodeAnalysis.MemberNotNullWhen(true, nameof(m_Shader), nameof(m_Parent), nameof(m_SavedProperties))]
         private bool TryReadFromTypeTree(ObjectReader reader)
         {
-            var typeTree = serializedType?.m_Type;
+            var typeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
             if (typeTree == null || typeTree.m_Nodes.Count == 0)
             {
                 return false;

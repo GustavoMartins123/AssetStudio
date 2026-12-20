@@ -11,6 +11,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using AssetStudio.Containers;
 using AssetStudio.Security;
 using static AssetStudio.ImportHelper;
 
@@ -116,6 +117,7 @@ namespace AssetStudio
         public MemoryBudgetTracker? MemoryBudget { get; set; }
 
         private readonly object diagnosticsLock = new object();
+        private readonly object strippedTypeTreeLearningLock = new object();
         private readonly List<AssetDiagnostic> diagnostics = new List<AssetDiagnostic>();
         private long sessionGeneration;
 
@@ -885,6 +887,43 @@ namespace AssetStudio
             return result != null;
         }
 
+        private static string NormalizeInputPathKey(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                return ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
+            }
+            catch
+            {
+                return path;
+            }
+        }
+
+        private static string? TryGetPhysicalDirectory(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return null;
+            }
+
+            try
+            {
+                string physical = ArchiveContainerReader.TrySplitVirtualPath(path, out string containerPath, out _)
+                    ? containerPath
+                    : path;
+                return Path.GetDirectoryName(Path.GetFullPath(physical));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static bool IsSameAssetSource(string? left, string? right)
         {
             if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right))
@@ -894,7 +933,10 @@ namespace AssetStudio
 
             try
             {
-                return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+                return string.Equals(
+                    ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(left),
+                    ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(right),
+                    StringComparison.OrdinalIgnoreCase);
             }
             catch
             {
@@ -959,7 +1001,7 @@ namespace AssetStudio
                 return AssetOperationResult<int>.Succeeded(0);
             }
 
-            var path = Path.GetDirectoryName(Path.GetFullPath(nonEmptyFiles[0]));
+            var path = TryGetPhysicalDirectory(nonEmptyFiles[0]);
             lock (loadLock)
             {
                 if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
@@ -970,9 +1012,10 @@ namespace AssetStudio
 
             var dirComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             foreach (var dir in nonEmptyFiles
-                .Select(f => Path.GetDirectoryName(Path.GetFullPath(f)))
-                .Where(d => !string.IsNullOrEmpty(d))
-                .Select(d => d!)
+                .Where(static f => !ArchiveContainerReader.TrySplitVirtualPath(f, out _, out _))
+                .Select(static f => TryGetPhysicalDirectory(f))
+                .Where(static d => !string.IsNullOrEmpty(d))
+                .Select(static d => d!)
                 .Distinct(dirComparer))
             {
                 if (cancellationToken.IsCancellationRequested || Interlocked.Read(ref sessionGeneration) != startGeneration)
@@ -994,11 +1037,7 @@ namespace AssetStudio
 
             var toReadFile = ProcessingSplitFiles(nonEmptyFiles);
             var explicitPaths = new HashSet<string>(
-                toReadFile.Select(static f =>
-                {
-                    try { return Path.GetFullPath(f); }
-                    catch { return f; }
-                }),
+                toReadFile.Select(NormalizeInputPathKey),
                 dirComparer);
 
             return await LoadWithResultCoreAsync(
@@ -1032,7 +1071,7 @@ namespace AssetStudio
                 return;
             }
 
-            var path = Path.GetDirectoryName(Path.GetFullPath(nonEmptyFiles[0]));
+            var path = TryGetPhysicalDirectory(nonEmptyFiles[0]);
             if (string.IsNullOrEmpty(ProjectRoot))
             {
                 ProjectRoot = inferredFileProjectRoot = path;
@@ -1040,10 +1079,10 @@ namespace AssetStudio
 
             var dirComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
             foreach (var dir in nonEmptyFiles
-                .Where(f => f.EndsWith(".split0", StringComparison.OrdinalIgnoreCase))
-                .Select(f => Path.GetDirectoryName(Path.GetFullPath(f)))
-                .Where(d => !string.IsNullOrEmpty(d))
-                .Select(d => d!)
+                .Where(static f => f.EndsWith(".split0", StringComparison.OrdinalIgnoreCase) && !ArchiveContainerReader.TrySplitVirtualPath(f, out _, out _))
+                .Select(static f => TryGetPhysicalDirectory(f))
+                .Where(static d => !string.IsNullOrEmpty(d))
+                .Select(static d => d!)
                 .Distinct(dirComparer))
             {
                 MergeSplitAssets(dir);
@@ -1104,7 +1143,7 @@ namespace AssetStudio
                 return;
             }
             long startGeneration = SessionGeneration;
-            var path = Path.GetDirectoryName(Path.GetFullPath(nonEmptyFiles[0]));
+            var path = TryGetPhysicalDirectory(nonEmptyFiles[0]);
             lock (loadLock)
             {
                 if (Interlocked.Read(ref sessionGeneration) == startGeneration && string.IsNullOrEmpty(ProjectRoot))
@@ -1121,9 +1160,10 @@ namespace AssetStudio
             {
                 var dirComparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                 foreach (var dir in nonEmptyFiles
-                    .Select(f => Path.GetDirectoryName(Path.GetFullPath(f)))
-                    .Where(d => !string.IsNullOrEmpty(d))
-                    .Select(d => d!)
+                    .Where(static f => !ArchiveContainerReader.TrySplitVirtualPath(f, out _, out _))
+                    .Select(static f => TryGetPhysicalDirectory(f))
+                    .Where(static d => !string.IsNullOrEmpty(d))
+                    .Select(static d => d!)
                     .Distinct(dirComparer))
                 {
                     if (cancellationToken.IsCancellationRequested)
@@ -1200,7 +1240,7 @@ namespace AssetStudio
                     FilePath: path));
                 cancellationToken.ThrowIfCancellationRequested();
             }
-            var files = ImportHelper.GetFilesSafe(path, "*.*", true);
+            var files = ExpandChunkedVfsFolderFiles(Path.GetFullPath(path), ImportHelper.GetFilesSafe(path, "*.*", true), cancellationToken);
             var toReadFile = ProcessingSplitFiles(files);
             await LoadAsync(
                 toReadFile,
@@ -1272,7 +1312,7 @@ namespace AssetStudio
                 return AssetOperationResult<int>.Canceled(new[] { cancelDiag }, value: 0);
             }
 
-            var files = ImportHelper.GetFilesSafe(fullFolderPath, "*.*", true);
+            var files = ExpandChunkedVfsFolderFiles(fullFolderPath, ImportHelper.GetFilesSafe(fullFolderPath, "*.*", true), cancellationToken);
             var toReadFile = ProcessingSplitFiles(files);
             return await LoadWithResultCoreAsync(
                 toReadFile,
@@ -1343,7 +1383,7 @@ namespace AssetStudio
                 })
             {
                 ReportFailures = ReportInputFailures,
-                ExplicitInput = explicitInput == null ? null : Path.GetFullPath(explicitInput)
+                ExplicitInput = explicitInput == null ? null : NormalizeInputPathKey(explicitInput)
             };
             contextRef = context;
             context.OnLoadError = d => ReportFileReadFailure(context, d);
@@ -1351,8 +1391,8 @@ namespace AssetStudio
             foreach (var file in files)
             {
                 context.ImportFiles.Add(file);
-                context.ImportFilesHash.TryAdd(Path.GetFileName(file), 0);
-                context.ImportFilesHash.TryAdd(Path.GetFullPath(file), 0);
+                context.ImportFilesHash.TryAdd(ArchiveContainerReader.GetVirtualFileName(file), 0);
+                context.ImportFilesHash.TryAdd(NormalizeInputPathKey(file), 0);
                 context.Queue.Enqueue(file);
             }
 
@@ -1506,7 +1546,7 @@ namespace AssetStudio
                 })
             {
                 ReportFailures = false,
-                ExplicitInput = explicitInput == null ? null : Path.GetFullPath(explicitInput)
+                ExplicitInput = explicitInput == null ? null : NormalizeInputPathKey(explicitInput)
             };
             contextRef = context;
             context.OnLoadError = d => ReportFileReadFailure(context, d);
@@ -1514,8 +1554,8 @@ namespace AssetStudio
             foreach (var file in files)
             {
                 context.ImportFiles.Add(file);
-                context.ImportFilesHash.TryAdd(Path.GetFileName(file), 0);
-                context.ImportFilesHash.TryAdd(Path.GetFullPath(file), 0);
+                context.ImportFilesHash.TryAdd(ArchiveContainerReader.GetVirtualFileName(file), 0);
+                context.ImportFilesHash.TryAdd(NormalizeInputPathKey(file), 0);
                 context.Queue.Enqueue(file);
             }
 
@@ -1756,11 +1796,7 @@ namespace AssetStudio
             }
 
             var existingImports = new HashSet<string>(
-                context.ImportFiles.Select(static f =>
-                {
-                    try { return Path.GetFullPath(f); }
-                    catch { return f; }
-                }),
+                context.ImportFiles.Select(NormalizeInputPathKey),
                 StringComparer.OrdinalIgnoreCase);
 
             var currentSeedFiles = initialFiles;
@@ -1848,10 +1884,75 @@ namespace AssetStudio
             }
         }
 
+        private static string[] ExpandChunkedVfsFolderFiles(
+            string rootPath,
+            string[] physicalFiles,
+            CancellationToken cancellationToken)
+        {
+            if (!ChunkedCatalogVfsRegistry.TryOpenRoot(rootPath, out var vfsReader, cancellationToken) || vfsReader == null)
+            {
+                return physicalFiles;
+            }
+
+            using (vfsReader)
+            {
+                var consumed = vfsReader.ConsumedPhysicalFiles;
+                var expanded = new List<string>(physicalFiles.Length + Math.Min(vfsReader.EntryCount, 65536));
+                for (int i = 0; i < physicalFiles.Length; i++)
+                {
+                    if (!consumed.Contains(ChunkedCatalogVfsReader.NormalizePathKey(physicalFiles[i])))
+                    {
+                        expanded.Add(physicalFiles[i]);
+                    }
+                }
+
+                var profile = vfsReader.Profile;
+                int entryCount = vfsReader.EntryCount;
+                for (int i = 0; i < entryCount; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!vfsReader.IsEntryBackedOnDisk(i))
+                    {
+                        continue;
+                    }
+
+                    string relPath = vfsReader.GetRelativePath(i);
+                    string ext = Path.GetExtension(relPath);
+                    if (!profile.IsUnityBundleExtension(ext)
+                        && !ext.Equals(".assets", StringComparison.OrdinalIgnoreCase)
+                        && !ext.Equals(".sharedAssets", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    expanded.Add(vfsReader.GetVirtualPath(i));
+                }
+
+                return expanded.ToArray();
+            }
+        }
+
         private void LoadFile(string fullName, LoadContext context)
         {
             ThrowIfCanceledOrSuperseded(context);
-            var reader = new FileReader(fullName);
+            FileReader reader;
+            if (ArchiveContainerReader.TrySplitVirtualPath(fullName, out _, out _)
+                && ChunkedCatalogVfsRegistry.TryOpenVirtualEntry(fullName, out var vfsStream, out _))
+            {
+                try
+                {
+                    reader = new FileReader(fullName, vfsStream);
+                }
+                catch
+                {
+                    vfsStream.Dispose();
+                    throw;
+                }
+            }
+            else
+            {
+                reader = new FileReader(fullName);
+            }
             LoadFile(reader, context, containerDepth: 0);
         }
 
@@ -3409,6 +3510,11 @@ namespace AssetStudio
 
         private static string NormalizeUnityVersionSearchRoot(string path)
         {
+            if (ArchiveContainerReader.TrySplitVirtualPath(path, out string containerPath, out _))
+            {
+                path = containerPath;
+            }
+
             try
             {
                 path = Path.GetFullPath(path);
@@ -4290,6 +4396,7 @@ namespace AssetStudio
                 LazyLoading = false;
                 ProjectRoot = null;
                 inferredFileProjectRoot = null;
+                TypeTreeStore.ClearLearnedTypeTrees();
                 TypeTreeStore = new TypeTreeStore();
                 LruCache.Clear();
                 ProjectIndex.Clear();
@@ -4360,6 +4467,7 @@ namespace AssetStudio
 
             if (resetSharedState)
             {
+                ChunkedCatalogVfsRegistry.ClearCachedReaders();
                 TrimGlobalCaches();
             }
         }
@@ -4709,23 +4817,16 @@ namespace AssetStudio
 
             if (string.IsNullOrEmpty(ProjectRoot))
             {
-                try
+                var dir = TryGetPhysicalDirectory(filePath);
+                if (!string.IsNullOrEmpty(dir))
                 {
-                    var dir = Path.GetDirectoryName(Path.GetFullPath(filePath));
-                    if (!string.IsNullOrEmpty(dir))
+                    lock (loadLock)
                     {
-                        lock (loadLock)
+                        if (string.IsNullOrEmpty(ProjectRoot))
                         {
-                            if (string.IsNullOrEmpty(ProjectRoot))
-                            {
-                                ProjectRoot = inferredFileProjectRoot = dir;
-                            }
+                            ProjectRoot = inferredFileProjectRoot = dir;
                         }
                     }
-                }
-                catch
-                {
-                    // Ignore path normalization failures on invalid synthetic paths.
                 }
             }
 
@@ -4744,8 +4845,8 @@ namespace AssetStudio
             foreach (var file in toReadFiles)
             {
                 context.ImportFiles.Add(file);
-                context.ImportFilesHash.TryAdd(Path.GetFileName(file), 0);
-                context.ImportFilesHash.TryAdd(Path.GetFullPath(file), 0);
+                context.ImportFilesHash.TryAdd(ArchiveContainerReader.GetVirtualFileName(file), 0);
+                context.ImportFilesHash.TryAdd(NormalizeInputPathKey(file), 0);
                 context.Queue.Enqueue(file);
             }
 
@@ -5311,7 +5412,7 @@ namespace AssetStudio
                     // so a handle is never materialized against a different SerializedFile with mismatched offsets.
                     if (!string.IsNullOrEmpty(handle.OriginalPath)
                         && !string.IsNullOrEmpty(assetsFile.originalPath)
-                        && !string.Equals(handle.OriginalPath, assetsFile.originalPath, StringComparison.OrdinalIgnoreCase))
+                        && !IsSameAssetSource(handle.OriginalPath, assetsFile.originalPath))
                     {
                         return null;
                     }
@@ -5322,6 +5423,15 @@ namespace AssetStudio
                             || (handle.ByteSize > 0 && (existingObjectInfo.byteStart != handle.ByteStart || existingObjectInfo.byteSize != (uint)handle.ByteSize))))
                     {
                         return null;
+                    }
+
+                    if (!assetsFile.IsTypeTreeEnabled
+                        && existingObjectInfo?.serializedType is { m_Type: null, HasEmbeddedTypeTree: false, m_OldTypeHash.Length: 16 } missingType
+                        && !TypeTreeStore.TryGetLearnedTypeTree(missingType.classID, missingType.m_OldTypeHash, out _)
+                        && !TypeTreeStore.IsUnlearnedProbeAttempted(missingType.classID, missingType.m_OldTypeHash)
+                        && ProjectIndex.Arena.Count > 0)
+                    {
+                        EnsureLearnedTypeTreesForStrippedFiles(new[] { assetsFile }, new[] { handle.Type });
                     }
 
                     FileReader? ownedLocalReader = null;
@@ -5407,6 +5517,403 @@ namespace AssetStudio
             return loadedCount;
         }
 
+        public static bool IsStandaloneSerializedFilePath(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            string fileName = ArchiveContainerReader.TrySplitVirtualPath(path, out _, out _)
+                ? ArchiveContainerReader.GetVirtualFileName(path)
+                : Path.GetFileName(path);
+
+            if (string.IsNullOrEmpty(fileName))
+            {
+                return false;
+            }
+
+            return fileName.EndsWith(".assets", StringComparison.OrdinalIgnoreCase)
+                || fileName.EndsWith(".sharedAssets", StringComparison.OrdinalIgnoreCase)
+                || fileName.StartsWith("globalgamemanagers", StringComparison.OrdinalIgnoreCase)
+                || fileName.StartsWith("mainData", StringComparison.OrdinalIgnoreCase)
+                || (fileName.StartsWith("level", StringComparison.OrdinalIgnoreCase)
+                    && fileName.Length > 5
+                    && char.IsDigit(fileName[5]));
+        }
+
+        public int EnsureLearnedTypeTreesForStrippedFiles(
+            IReadOnlyList<SerializedFile>? files,
+            IReadOnlyCollection<ClassIDType>? targetClassIds = null,
+            Func<AssetHandle, string?>? resolveSourcePath = null)
+        {
+            if (files == null || files.Count == 0 || ProjectIndex.Arena.Count == 0)
+            {
+                return 0;
+            }
+
+            HashSet<int>? allowedClassIds = null;
+            if (targetClassIds != null && targetClassIds.Count > 0)
+            {
+                allowedClassIds = new HashSet<int>(targetClassIds.Count);
+                foreach (var cid in targetClassIds)
+                {
+                    allowedClassIds.Add((int)cid);
+                }
+            }
+
+            if (!HasUnresolvedUnprobedStrippedTypes(files, allowedClassIds))
+            {
+                return 0;
+            }
+
+            lock (strippedTypeTreeLearningLock)
+            {
+                var missingTypes = CollectUnresolvedUnprobedStrippedTypes(files, allowedClassIds);
+                if (missingTypes.Count == 0)
+                {
+                    return 0;
+                }
+
+                var missingClassIds = new HashSet<int>(missingTypes.Count);
+                for (int i = 0; i < missingTypes.Count; i++)
+                {
+                    missingClassIds.Add(missingTypes[i].classID);
+                }
+
+                var excludedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < files.Count; i++)
+                {
+                    var sf = files[i];
+                    if (sf == null) continue;
+                    if (!string.IsNullOrWhiteSpace(sf.originalPath))
+                        excludedPaths.Add(NormalizeInputPathKey(sf.originalPath));
+                    if (!string.IsNullOrWhiteSpace(sf.fullName))
+                        excludedPaths.Add(NormalizeInputPathKey(sf.fullName));
+                }
+
+                const int maxCandidatesPerClass = 2;
+                const int maxTotalCandidates = 12;
+                var candidatePaths = new List<string>(maxTotalCandidates);
+                var seenCandidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var candidatesFoundPerClass = new Dictionary<int, int>(missingClassIds.Count);
+                var originIdsWithClass = new HashSet<(int OriginId, int ClassId)>();
+                int satisfiedClasses = 0;
+
+                var arena = ProjectIndex.Arena;
+                int arenaCount = arena.Count;
+                for (int i = 0; i < arenaCount && candidatePaths.Count < maxTotalCandidates && satisfiedClasses < missingClassIds.Count; i++)
+                {
+                    int classId = (int)arena.GetType(i);
+                    if (!missingClassIds.Contains(classId))
+                    {
+                        continue;
+                    }
+
+                    candidatesFoundPerClass.TryGetValue(classId, out int foundForClass);
+                    if (foundForClass >= maxCandidatesPerClass)
+                    {
+                        continue;
+                    }
+
+                    var origin = arena.GetOrigin(i);
+                    if (!originIdsWithClass.Add((origin.OriginId, classId)))
+                    {
+                        continue;
+                    }
+
+                    string? candidatePath = origin.OriginalPath;
+                    if (string.IsNullOrWhiteSpace(candidatePath) && resolveSourcePath != null)
+                    {
+                        candidatePath = resolveSourcePath(arena.MaterializeHandle(i));
+                    }
+
+                    if (string.IsNullOrWhiteSpace(candidatePath) || IsStandaloneSerializedFilePath(candidatePath))
+                    {
+                        continue;
+                    }
+
+                    string normalized = NormalizeInputPathKey(candidatePath);
+                    if (string.IsNullOrEmpty(normalized) || excludedPaths.Contains(normalized))
+                    {
+                        continue;
+                    }
+
+                    if (!CanOpenCandidateBundlePath(normalized))
+                    {
+                        continue;
+                    }
+
+                    if (seenCandidates.Add(normalized))
+                    {
+                        candidatePaths.Add(normalized);
+                    }
+
+                    foundForClass++;
+                    candidatesFoundPerClass[classId] = foundForClass;
+                    if (foundForClass >= maxCandidatesPerClass)
+                    {
+                        satisfiedClasses++;
+                    }
+                }
+
+                int beforeCount = TypeTreeStore.LearnedTypeTreeCount;
+                for (int i = 0; i < candidatePaths.Count; i++)
+                {
+                    if (!HasRemainingMissingTypes(missingTypes))
+                    {
+                        break;
+                    }
+
+                    ProbeSourcePathForLearnedTypeTrees(candidatePaths[i]);
+                }
+
+                for (int i = 0; i < files.Count; i++)
+                {
+                    var sf = files[i];
+                    if (sf != null)
+                    {
+                        sf.ResolveExternalTypeTrees(TypeTreeStore);
+                    }
+                }
+
+                for (int i = 0; i < missingTypes.Count; i++)
+                {
+                    var t = missingTypes[i];
+                    if (t.m_OldTypeHash is { Length: 16 } hash
+                        && t.m_Type?.m_Nodes is not { Count: > 0 }
+                        && !TypeTreeStore.TryGetLearnedTypeTree(t.classID, hash, out _))
+                    {
+                        TypeTreeStore.MarkUnlearnedProbeAttempted(t.classID, hash);
+                    }
+                }
+
+                return Math.Max(0, TypeTreeStore.LearnedTypeTreeCount - beforeCount);
+            }
+        }
+
+        private bool HasUnresolvedUnprobedStrippedTypes(
+            IReadOnlyList<SerializedFile> files,
+            HashSet<int>? allowedClassIds)
+        {
+            for (int f = 0; f < files.Count; f++)
+            {
+                var sf = files[f];
+                if (sf == null || sf.IsTypeTreeEnabled || sf.m_Types == null || sf.m_Types.Count == 0 || sf.m_Objects == null || sf.m_Objects.Count == 0)
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < sf.m_Types.Count; i++)
+                {
+                    var t = sf.m_Types[i];
+                    if (t == null || t.HasEmbeddedTypeTree || t.m_Type?.m_Nodes is { Count: > 0 } || t.m_OldTypeHash is not { Length: 16 } hash)
+                    {
+                        continue;
+                    }
+
+                    if (allowedClassIds != null && !allowedClassIds.Contains(t.classID))
+                    {
+                        continue;
+                    }
+
+                    if (TypeTreeStore.TryGetLearnedTypeTree(t.classID, hash, out var learned))
+                    {
+                        Interlocked.CompareExchange(ref t.m_Type, learned, null);
+                        continue;
+                    }
+
+                    if (!TypeTreeStore.IsUnlearnedProbeAttempted(t.classID, hash))
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
+        }
+
+        private List<SerializedType> CollectUnresolvedUnprobedStrippedTypes(
+            IReadOnlyList<SerializedFile> files,
+            HashSet<int>? allowedClassIds)
+        {
+            var result = new List<SerializedType>();
+            for (int f = 0; f < files.Count; f++)
+            {
+                var sf = files[f];
+                if (sf == null || sf.IsTypeTreeEnabled || sf.m_Types == null || sf.m_Types.Count == 0 || sf.m_Objects == null || sf.m_Objects.Count == 0)
+                {
+                    continue;
+                }
+
+                HashSet<int>? presentClassIds = null;
+                for (int i = 0; i < sf.m_Types.Count; i++)
+                {
+                    var t = sf.m_Types[i];
+                    if (t == null || t.HasEmbeddedTypeTree || t.m_Type?.m_Nodes is { Count: > 0 } || t.m_OldTypeHash is not { Length: 16 } hash)
+                    {
+                        continue;
+                    }
+
+                    if (allowedClassIds != null && !allowedClassIds.Contains(t.classID))
+                    {
+                        continue;
+                    }
+
+                    if (TypeTreeStore.TryGetLearnedTypeTree(t.classID, hash, out var learned))
+                    {
+                        Interlocked.CompareExchange(ref t.m_Type, learned, null);
+                        continue;
+                    }
+
+                    if (TypeTreeStore.IsUnlearnedProbeAttempted(t.classID, hash))
+                    {
+                        continue;
+                    }
+
+                    if (presentClassIds == null)
+                    {
+                        presentClassIds = new HashSet<int>();
+                        for (int o = 0; o < sf.m_Objects.Count; o++)
+                        {
+                            presentClassIds.Add(sf.m_Objects[o].classID);
+                        }
+                    }
+
+                    if (presentClassIds.Contains(t.classID))
+                    {
+                        result.Add(t);
+                    }
+                }
+            }
+
+            return result;
+        }
+
+        private bool HasRemainingMissingTypes(List<SerializedType> missingTypes)
+        {
+            for (int i = 0; i < missingTypes.Count; i++)
+            {
+                var t = missingTypes[i];
+                if (t.m_Type?.m_Nodes is { Count: > 0 })
+                {
+                    continue;
+                }
+
+                if (t.m_OldTypeHash is { Length: 16 } hash
+                    && !TypeTreeStore.TryGetLearnedTypeTree(t.classID, hash, out _))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool CanOpenCandidateBundlePath(string path)
+        {
+            try
+            {
+                if (ArchiveContainerReader.TrySplitVirtualPath(path, out string containerPath, out _))
+                {
+                    return !string.IsNullOrWhiteSpace(containerPath) && File.Exists(Path.GetFullPath(containerPath));
+                }
+
+                return File.Exists(Path.GetFullPath(path));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void ProbeSourcePathForLearnedTypeTrees(string candidatePath)
+        {
+            FileReader? fileReader = null;
+            ArchiveContainerReader? archive = null;
+            try
+            {
+                if (ArchiveContainerReader.TrySplitVirtualPath(candidatePath, out string containerPath, out string entryPath))
+                {
+                    if (ChunkedCatalogVfsRegistry.TryOpenVirtualEntry(candidatePath, out var vfsStream, out _) && vfsStream != null)
+                    {
+                        try
+                        {
+                            fileReader = new FileReader(candidatePath, vfsStream);
+                        }
+                        catch
+                        {
+                            vfsStream.Dispose();
+                            return;
+                        }
+                    }
+                    else if (ArchiveContainerReader.IsSupportedArchiveExtension(containerPath) && File.Exists(containerPath))
+                    {
+                        archive = ArchiveContainerReader.Open(containerPath);
+                        if (archive.TryGetEntry(entryPath, out var zipEntry) && zipEntry != null)
+                        {
+                            fileReader = archive.OpenEntryReader(zipEntry);
+                        }
+                        else
+                        {
+                            return;
+                        }
+                    }
+                    else
+                    {
+                        return;
+                    }
+                }
+                else if (File.Exists(candidatePath))
+                {
+                    fileReader = new FileReader(candidatePath);
+                }
+                else
+                {
+                    return;
+                }
+
+                if (fileReader.FileType == FileType.BundleFile)
+                {
+                    using var bundleFile = new BundleFile(
+                        fileReader,
+                        decompressionCache: null,
+                        allowParallelDecompression: false,
+                        lowMemoryThresholdOverride: null,
+                        serializedFilesOnly: true,
+                        lazyBlockDecompression: true,
+                        limits: ReaderLimits);
+                    for (int i = 0; i < bundleFile.fileList.Length; i++)
+                    {
+                        var entry = bundleFile.fileList[i];
+                        if (IsKnownResourceFileName(entry.fileName ?? entry.path))
+                        {
+                            entry.stream.Dispose();
+                            continue;
+                        }
+
+                        using var entryReader = new FileReader(entry.path, entry.stream);
+                        if (entryReader.FileType == FileType.AssetsFile)
+                        {
+                            _ = new SerializedFile(entryReader, this, false, limits: ReaderLimits);
+                        }
+                    }
+                }
+                else if (fileReader.FileType == FileType.AssetsFile)
+                {
+                    _ = new SerializedFile(fileReader, this, false, limits: ReaderLimits);
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                fileReader?.Dispose();
+                archive?.Dispose();
+            }
+        }
+
         // Attaches extracted TypeTrees and external schemas to every loaded file (they can be loaded before
         // or after the bundles) and warns about the files being read that still miss ExtractTypeTree hashes.
         private void ResolveExternalTypeTrees(IEnumerable<SerializedFile> filesBeingRead, LoadContext? context = null)
@@ -5416,10 +5923,10 @@ namespace AssetStudio
             {
                 loaded = assetsFileList.ToArray();
             }
-            bool hasExternalSchemas = TypeTreeStore.ExternalSchemaEntryCount > 0;
+            bool hasAnySchemas = TypeTreeStore.HasAnySchemas;
             foreach (var file in loaded)
             {
-                if (file.ExternalTypeTreeCount > 0 || hasExternalSchemas)
+                if (file.ExternalTypeTreeCount > 0 || hasAnySchemas)
                 {
                     file.ResolveExternalTypeTrees(TypeTreeStore);
                 }

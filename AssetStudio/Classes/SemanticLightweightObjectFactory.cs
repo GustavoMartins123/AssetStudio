@@ -90,7 +90,7 @@ namespace AssetStudio
             {
                 reader.Reset();
                 var version = reader.version;
-                var typeTree = reader.serializedType?.m_Type;
+                var typeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
 
                 string name;
                 PPtr<Shader> shader;
@@ -631,9 +631,19 @@ namespace AssetStudio
             result = null;
             try
             {
+                var resolvedTypeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
+                if (TypeTreeLayoutHelper.HasCustomRendererLayout(resolvedTypeTree, isSkinnedMeshRenderer: true))
+                {
+                    return TryReadSkinnedMeshRendererFromTypeTreeLightweight(reader, resolvedTypeTree!, out result);
+                }
+
                 var probe = TypeTreeHelper.ProbeRendererBinaryLayout(reader, isSkinnedMeshRenderer: true);
                 if (!probe.UseDirectBinary)
                 {
+                    if (resolvedTypeTree?.m_Nodes is { Count: > 1 })
+                    {
+                        return TryReadSkinnedMeshRendererFromTypeTreeLightweight(reader, resolvedTypeTree, out result);
+                    }
                     return false;
                 }
 
@@ -655,6 +665,119 @@ namespace AssetStudio
             }
         }
 
+        private static bool TryReadSkinnedMeshRendererFromTypeTreeLightweight(
+            ObjectReader reader,
+            TypeTree typeTree,
+            out SkinnedMeshRenderer? result)
+        {
+            result = null;
+            reader.Reset();
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeLayoutHelper.GetNextSiblingTable(nodes);
+
+            PPtr<GameObject> gameObject = new PPtr<GameObject>(0, 0, reader.assetsFile);
+            bool enabled = true;
+            PPtr<Material>[] materials = Array.Empty<PPtr<Material>>();
+            StaticBatchInfo? staticBatchInfo = null;
+            uint[]? subsetIndices = null;
+            PPtr<Mesh> mesh = new PPtr<Mesh>(0, 0, reader.assetsFile);
+            PPtr<Transform>[] bones = Array.Empty<PPtr<Transform>>();
+            PPtr<Transform>? rootBone = null;
+
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_GameObject":
+                        gameObject = TypeTreeLayoutHelper.ReadPPtr<GameObject>(nodes, nextSibling, reader, ref i, reader.assetsFile);
+                        break;
+                    case "m_Enabled":
+                        enabled = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Materials":
+                        materials = TypeTreeLayoutHelper.ReadPPtrArray<Material>(nodes, nextSibling, reader, ref i, reader.assetsFile);
+                        break;
+                    case "m_StaticBatchInfo":
+                        staticBatchInfo = ReadStaticBatchInfoFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_SubsetIndices":
+                        subsetIndices = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Mesh":
+                        mesh = TypeTreeLayoutHelper.ReadPPtr<Mesh>(nodes, nextSibling, reader, ref i, reader.assetsFile);
+                        break;
+                    case "m_Bones":
+                        bones = TypeTreeLayoutHelper.ReadPPtrArray<Transform>(nodes, nextSibling, reader, ref i, reader.assetsFile);
+                        break;
+                    case "m_RootBone":
+                        rootBone = TypeTreeLayoutHelper.ReadPPtr<Transform>(nodes, nextSibling, reader, ref i, reader.assetsFile);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                        break;
+                }
+            }
+
+            var smr = (SkinnedMeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(SkinnedMeshRenderer));
+            smr.assetsFile = reader.assetsFile;
+            smr.reader = reader;
+            smr.m_PathID = reader.m_PathID;
+            smr.version = reader.version;
+            smr.platform = reader.platform;
+            smr.type = reader.type;
+            smr.serializedType = reader.serializedType;
+            smr.byteSize = reader.byteSize;
+            smr.m_GameObject = gameObject;
+            smr.m_Enabled = enabled;
+            smr.m_CastShadows = Renderer.ShadowCastingModeOn;
+            smr.m_ReceiveShadows = 1;
+            smr.m_LightProbeUsage = 1;
+            smr.m_ReflectionProbeUsage = 1;
+            smr.m_LightmapIndex = 0xFFFF;
+            smr.m_LightmapIndexDynamic = 0xFFFF;
+            smr.m_LightmapTilingOffset = new Vector4(1f, 1f, 0f, 0f);
+            smr.m_LightmapTilingOffsetDynamic = new Vector4(1f, 1f, 0f, 0f);
+            smr.m_RenderingLayerMask = 1;
+            smr.m_Materials = materials;
+            smr.m_StaticBatchInfo = staticBatchInfo;
+            smr.m_SubsetIndices = subsetIndices;
+            smr.m_Mesh = mesh;
+            smr.m_Bones = bones;
+            smr.m_BlendShapeWeights = Array.Empty<float>();
+            smr.m_RootBone = rootBone;
+            result = smr;
+            return true;
+        }
+
+        private static StaticBatchInfo ReadStaticBatchInfoFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+
+            ushort firstSubMesh = 0;
+            ushort subMeshCount = 0;
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "firstSubMesh": firstSubMesh = TypeTreeLayoutHelper.ReadUInt16(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "subMeshCount": subMeshCount = TypeTreeLayoutHelper.ReadUInt16(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 2); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            var info = (StaticBatchInfo)RuntimeHelpers.GetUninitializedObject(typeof(StaticBatchInfo));
+            info.firstSubMesh = firstSubMesh;
+            info.subMeshCount = subMeshCount;
+            return info;
+        }
+
         internal static bool TryReadLightweightAnimationClip(ObjectReader reader, out AnimationClip? result)
         {
             result = null;
@@ -668,6 +791,12 @@ namespace AssetStudio
                     || reader.m_Version == SerializedFileFormatVersion.SharedTypeTrees)
                 {
                     return false;
+                }
+
+                var resolvedTypeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
+                if (TypeTreeLayoutHelper.HasCustomAnimationClipLayout(resolvedTypeTree))
+                {
+                    return TryReadAnimationClipFromTypeTreeLightweight(reader, resolvedTypeTree!, out result);
                 }
 
                 reader.Reset();
@@ -729,6 +858,94 @@ namespace AssetStudio
                 result = null;
                 return false;
             }
+        }
+
+        private static bool TryReadAnimationClipFromTypeTreeLightweight(
+            ObjectReader reader,
+            TypeTree typeTree,
+            out AnimationClip? result)
+        {
+            result = null;
+            reader.Reset();
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeLayoutHelper.GetNextSiblingTable(nodes);
+
+            string name = string.Empty;
+            bool isLegacy = false;
+            bool isCompressed = false;
+            bool useHq = false;
+            uint muscleClipSize = 0;
+            AnimationClipBindingConstant? bindingConstant = null;
+
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Name":
+                        name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Legacy":
+                        isLegacy = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Compressed":
+                        isCompressed = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_UseHighQualityCurve":
+                        useHq = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_RotationCurves":
+                    case "m_CompressedRotationCurves":
+                    case "m_EulerCurves":
+                    case "m_PositionCurves":
+                    case "m_ScaleCurves":
+                    case "m_FloatCurves":
+                    case "m_PPtrCurves":
+                    {
+                        bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[i]);
+                        bool arrayAlign = TypeTreeLayoutHelper.TryGetArrayElementNode(nodes, nextSibling, i, out int arrIdx, out _)
+                            && TypeTreeLayoutHelper.ShouldAlign(nodes[arrIdx]);
+                        int count = reader.ReadInt32();
+                        if (count != 0)
+                        {
+                            return false;
+                        }
+                        if (arrayAlign || outerAlign) reader.AlignStream();
+                        i = nextSibling[i] - 1;
+                        break;
+                    }
+                    case "m_MuscleClipSize":
+                        muscleClipSize = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_ClipBindingConstant":
+                        bindingConstant = AnimationClip.ReadBindingConstantFromTypeTree(nodes, nextSibling, reader, ref i, reader.assetsFile);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                        break;
+                }
+            }
+
+            if (bindingConstant == null)
+            {
+                return false;
+            }
+
+            var clip = (AnimationClip)RuntimeHelpers.GetUninitializedObject(typeof(AnimationClip));
+            InitializeNamedObjectBase(clip, reader, name);
+            clip.m_Legacy = isLegacy;
+            clip.m_Compressed = isCompressed;
+            clip.m_UseHighQualityCurve = useHq;
+            clip.m_RotationCurves = Array.Empty<QuaternionCurve>();
+            clip.m_CompressedRotationCurves = Array.Empty<CompressedAnimationCurve>();
+            clip.m_EulerCurves = Array.Empty<Vector3Curve>();
+            clip.m_PositionCurves = Array.Empty<Vector3Curve>();
+            clip.m_ScaleCurves = Array.Empty<Vector3Curve>();
+            clip.m_FloatCurves = Array.Empty<FloatCurve>();
+            clip.m_PPtrCurves = Array.Empty<PPtrCurve>();
+            clip.m_MuscleClipSize = muscleClipSize;
+            clip.m_ClipBindingConstant = bindingConstant;
+            result = clip;
+            return true;
         }
 
         private static bool TrySkipClipMuscleConstant55Plus(ObjectReader reader)

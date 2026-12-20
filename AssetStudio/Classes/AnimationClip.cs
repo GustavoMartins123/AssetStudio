@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 
 namespace AssetStudio
 {
@@ -15,6 +16,8 @@ namespace AssetStudio
         public T inWeight;
         public T outWeight;
 
+
+        internal Keyframe() { }
 
         public Keyframe(ObjectReader reader, Func<T> readerFunc)
         {
@@ -33,10 +36,12 @@ namespace AssetStudio
 
     public class AnimationCurve<T> where T : struct
     {
-        public Keyframe<T>[] m_Curve;
+        public Keyframe<T>[] m_Curve = Array.Empty<Keyframe<T>>();
         public int m_PreInfinity;
         public int m_PostInfinity;
         public int m_RotationOrder;
+
+        internal AnimationCurve() { }
 
         public AnimationCurve(ObjectReader reader, Func<T> readerFunc)
         {
@@ -60,8 +65,10 @@ namespace AssetStudio
 
     public class QuaternionCurve
     {
-        public AnimationCurve<Quaternion> curve;
-        public string path;
+        public AnimationCurve<Quaternion> curve = new();
+        public string path = string.Empty;
+
+        internal QuaternionCurve() { }
 
         public QuaternionCurve(ObjectReader reader)
         {
@@ -362,12 +369,14 @@ namespace AssetStudio
 
     public class CompressedAnimationCurve
     {
-        public string m_Path;
-        public PackedIntVector m_Times;
-        public PackedQuatVector m_Values;
-        public PackedFloatVector m_Slopes;
+        public string m_Path = string.Empty;
+        public PackedIntVector m_Times = new();
+        public PackedQuatVector m_Values = new();
+        public PackedFloatVector m_Slopes = new();
         public int m_PreInfinity;
         public int m_PostInfinity;
+
+        internal CompressedAnimationCurve() { }
 
         public CompressedAnimationCurve(ObjectReader reader)
         {
@@ -382,8 +391,10 @@ namespace AssetStudio
 
     public class Vector3Curve
     {
-        public AnimationCurve<Vector3> curve;
-        public string path;
+        public AnimationCurve<Vector3> curve = new();
+        public string path = string.Empty;
+
+        internal Vector3Curve() { }
 
         public Vector3Curve(ObjectReader reader)
         {
@@ -394,13 +405,17 @@ namespace AssetStudio
 
     public class FloatCurve
     {
-        public AnimationCurve<float> curve;
-        public string attribute;
-        public string path;
+        public AnimationCurve<float> curve = new();
+        public string attribute = string.Empty;
+        public string path = string.Empty;
         public ClassIDType classID;
         public PPtr<MonoScript> script;
         public int flags;
 
+        internal FloatCurve(SerializedFile assetsFile)
+        {
+            script = new PPtr<MonoScript>(0, 0, assetsFile);
+        }
 
         public FloatCurve(ObjectReader reader)
         {
@@ -511,6 +526,8 @@ namespace AssetStudio
         public Quaternion q;
         public Vector3 s;
 
+        internal XForm() { }
+
         public XForm(ObjectReader reader)
         {
             var version = reader.version;
@@ -529,12 +546,14 @@ namespace AssetStudio
 
     public class HandPose
     {
-        public XForm m_GrabX;
-        public float[] m_DoFArray;
+        public XForm m_GrabX = new();
+        public float[] m_DoFArray = Array.Empty<float>();
         public float m_Override;
         public float m_CloseOpen;
         public float m_InOut;
         public float m_Grab;
+
+        internal HandPose() { }
 
         public HandPose(ObjectReader reader)
         {
@@ -559,11 +578,13 @@ namespace AssetStudio
 
     public class HumanGoal
     {
-        public XForm m_X;
+        public XForm m_X = new();
         public float m_WeightT;
         public float m_WeightR;
         public Vector3 m_HintT;
         public float m_HintWeightT;
+
+        internal HumanGoal() { }
 
         public HumanGoal(ObjectReader reader)
         {
@@ -592,14 +613,16 @@ namespace AssetStudio
 
     public class HumanPose
     {
-        public XForm m_RootX;
+        public XForm m_RootX = new();
         public Vector3 m_LookAtPosition;
         public Vector4 m_LookAtWeight;
-        public HumanGoal[] m_GoalArray;
-        public HandPose m_LeftHandPose;
-        public HandPose m_RightHandPose;
-        public float[] m_DoFArray;
+        public HumanGoal[] m_GoalArray = Array.Empty<HumanGoal>();
+        public HandPose m_LeftHandPose = new();
+        public HandPose m_RightHandPose = new();
+        public float[] m_DoFArray = Array.Empty<float>();
         public Vector3[] m_TDoFArray = Array.Empty<Vector3>();
+
+        internal HumanPose() { }
 
         public HumanPose(ObjectReader reader)
         {
@@ -651,9 +674,11 @@ namespace AssetStudio
 
     public class StreamedClip
     {
-        public uint[] data;
+        public uint[] data = Array.Empty<uint>();
         public uint curveCount;
         public ushort discreteCurveCount;
+
+        internal StreamedClip() { }
 
         internal StreamedClip(MuscleClipBlobReader reader)
         {
@@ -927,7 +952,9 @@ namespace AssetStudio
 
     public class ConstantClip
     {
-        public float[] data;
+        public float[] data = Array.Empty<float>();
+
+        internal ConstantClip() { }
 
         public ConstantClip(ObjectReader reader)
         {
@@ -947,6 +974,8 @@ namespace AssetStudio
         public uint m_Type;
         public uint m_Index;
 
+        internal ValueConstant() { }
+
         public ValueConstant(ObjectReader reader)
         {
             var version = reader.version;
@@ -962,7 +991,9 @@ namespace AssetStudio
 
     public class ValueArrayConstant
     {
-        public ValueConstant[] m_ValueArray;
+        public ValueConstant[] m_ValueArray = Array.Empty<ValueConstant>();
+
+        internal ValueArrayConstant() { }
 
         public ValueArrayConstant(ObjectReader reader)
         {
@@ -978,13 +1009,15 @@ namespace AssetStudio
 
     public class Clip
     {
-        public StreamedClip m_StreamedClip;
-        public DenseClip m_DenseClip;
+        public StreamedClip m_StreamedClip = new();
+        public DenseClip m_DenseClip = new();
         public ConstantClip? m_ConstantClip;
         public ValueArrayConstant? m_Binding;
         public TuanjieAclClipData? m_ACLClip;
         public TuanjieAclDecodedClip? DecodedAclClip { get; private set; }
         public string? AclDecodeDiagnostic { get; private set; }
+
+        internal Clip() { }
 
         public Clip(ObjectReader reader)
         {
@@ -1118,6 +1151,8 @@ namespace AssetStudio
         public float m_Start;
         public float m_Stop;
 
+        internal ValueDelta() { }
+
         public ValueDelta(ObjectReader reader)
         {
             m_Start = reader.ReadSingle();
@@ -1133,23 +1168,23 @@ namespace AssetStudio
 
     public class ClipMuscleConstant
     {
-        public HumanPose m_DeltaPose;
-        public XForm m_StartX;
+        public HumanPose m_DeltaPose = new();
+        public XForm m_StartX = new();
         public XForm? m_StopX;
-        public XForm m_LeftFootStartX;
-        public XForm m_RightFootStartX;
+        public XForm m_LeftFootStartX = new();
+        public XForm m_RightFootStartX = new();
         public XForm? m_MotionStartX;
         public XForm? m_MotionStopX;
         public Vector3 m_AverageSpeed;
-        public Clip m_Clip;
+        public Clip m_Clip = new();
         public float m_StartTime;
         public float m_StopTime;
         public float m_OrientationOffsetY;
         public float m_Level;
         public float m_CycleOffset;
         public float m_AverageAngularSpeed;
-        public int[] m_IndexArray;
-        public ValueDelta[] m_ValueArrayDelta;
+        public int[] m_IndexArray = Array.Empty<int>();
+        public ValueDelta[] m_ValueArrayDelta = Array.Empty<ValueDelta>();
         public float[] m_ValueArrayReferencePose = Array.Empty<float>();
         public bool m_Mirror;
         public bool m_LockToRoot;
@@ -1165,6 +1200,8 @@ namespace AssetStudio
         public bool m_HeightFromFeet;
         public int m_AdditiveType;
         public int m_BasePoseType;
+
+        internal ClipMuscleConstant() { }
 
         public ClipMuscleConstant(ObjectReader reader)
         {
@@ -1487,12 +1524,17 @@ namespace AssetStudio
     public class AnimationEvent
     {
         public float time;
-        public string functionName;
-        public string data;
+        public string functionName = string.Empty;
+        public string data = string.Empty;
         public PPtr<Object> objectReferenceParameter;
         public float floatParameter;
         public int intParameter;
         public int messageOptions;
+
+        internal AnimationEvent(SerializedFile assetsFile)
+        {
+            objectReferenceParameter = new PPtr<Object>(0, 0, assetsFile);
+        }
 
         public AnimationEvent(ObjectReader reader)
         {
@@ -1566,6 +1608,223 @@ namespace AssetStudio
         Humanoid = 3
     };
 
+    /// <summary>
+    /// Clean-room, zero-intermediate-allocation decoder for nibble-quantized dense animation clips.
+    /// Extracts <c>bitWidth</c>-bit quantized samples (4..32 bits, multiple of 4) directly from a packed
+    /// byte span and uniformly dequantizes them into <c>[-factor, +factor]</c> across position, rotation,
+    /// euler, scale, and generic/float curve channels.
+    /// </summary>
+    public static class QuantizedDenseClipDecoder
+    {
+        public static bool TryDecode(
+            ReadOnlySpan<byte> packedNibbles,
+            int bitWidth,
+            int frameCount,
+            uint curveCount,
+            uint positionCurveCount,
+            uint rotationCurveCount,
+            uint eulerCurveCount,
+            uint scaleCurveCount,
+            uint genericCurveCount,
+            float positionFactor,
+            float eulerFactor,
+            float scaleFactor,
+            float floatFactor,
+            out float[] samples)
+        {
+            samples = Array.Empty<float>();
+            if (frameCount <= 0 || curveCount == 0 || bitWidth <= 0 || (bitWidth & 3) != 0 || bitWidth > 32)
+            {
+                return false;
+            }
+
+            long totalSamplesLong = (long)frameCount * curveCount;
+            if (totalSamplesLong <= 0 || totalSamplesLong > PackedVectorHelper.MaxUnpackItemCount)
+            {
+                return false;
+            }
+
+            int nibblesPerSample = bitWidth >> 2;
+            long totalNibbles = totalSamplesLong * nibblesPerSample;
+            long requiredBytes = (totalNibbles + 1L) >> 1;
+            if (packedNibbles.Length < requiredBytes)
+            {
+                return false;
+            }
+
+            samples = DecodeCore(
+                packedNibbles,
+                bitWidth,
+                nibblesPerSample,
+                frameCount,
+                curveCount,
+                positionCurveCount,
+                rotationCurveCount,
+                eulerCurveCount,
+                scaleCurveCount,
+                genericCurveCount,
+                positionFactor,
+                eulerFactor,
+                scaleFactor,
+                floatFactor);
+            return true;
+        }
+
+        public static float[] Decode(
+            ReadOnlySpan<byte> packedNibbles,
+            int bitWidth,
+            int frameCount,
+            uint curveCount,
+            uint positionCurveCount,
+            uint rotationCurveCount,
+            uint eulerCurveCount,
+            uint scaleCurveCount,
+            uint genericCurveCount,
+            float positionFactor,
+            float eulerFactor,
+            float scaleFactor,
+            float floatFactor)
+        {
+            if (frameCount <= 0 || curveCount == 0 || bitWidth == 0)
+            {
+                return Array.Empty<float>();
+            }
+            if (bitWidth < 4 || bitWidth > 32 || (bitWidth & 3) != 0)
+            {
+                throw new InvalidDataException($"Unsupported quantized dense clip bit width: {bitWidth} (expected 4..32 multiple of 4).");
+            }
+
+            long totalSamplesLong = (long)frameCount * curveCount;
+            if (totalSamplesLong > PackedVectorHelper.MaxUnpackItemCount)
+            {
+                throw new InvalidDataException($"Quantized dense clip sample count {totalSamplesLong} exceeds maximum allowed limit ({PackedVectorHelper.MaxUnpackItemCount}).");
+            }
+
+            int nibblesPerSample = bitWidth >> 2;
+            long requiredBytes = ((totalSamplesLong * nibblesPerSample) + 1L) >> 1;
+            if (packedNibbles.Length < requiredBytes)
+            {
+                throw new InvalidDataException($"Quantized dense clip buffer length ({packedNibbles.Length} bytes) is smaller than required ({requiredBytes} bytes).");
+            }
+
+            return DecodeCore(
+                packedNibbles,
+                bitWidth,
+                nibblesPerSample,
+                frameCount,
+                curveCount,
+                positionCurveCount,
+                rotationCurveCount,
+                eulerCurveCount,
+                scaleCurveCount,
+                genericCurveCount,
+                positionFactor,
+                eulerFactor,
+                scaleFactor,
+                floatFactor);
+        }
+
+        private static float[] DecodeCore(
+            ReadOnlySpan<byte> packedNibbles,
+            int bitWidth,
+            int nibblesPerSample,
+            int frameCount,
+            uint curveCount,
+            uint positionCurveCount,
+            uint rotationCurveCount,
+            uint eulerCurveCount,
+            uint scaleCurveCount,
+            uint genericCurveCount,
+            float positionFactor,
+            float eulerFactor,
+            float scaleFactor,
+            float floatFactor)
+        {
+            uint posCount = Math.Min(positionCurveCount, curveCount);
+            uint rem = curveCount - posCount;
+            uint rotCount = Math.Min(rotationCurveCount, rem);
+            rem -= rotCount;
+            uint eulerCount = Math.Min(eulerCurveCount, rem);
+            rem -= eulerCount;
+            uint scaleCount = Math.Min(scaleCurveCount, rem);
+            rem -= scaleCount;
+            // All remaining curves (explicit generic curves plus trailing float curves) decode with floatFactor.
+            _ = genericCurveCount;
+            uint floatCount = rem;
+
+            double invMax = 1.0 / ((1UL << bitWidth) - 1UL);
+            var samples = new float[checked(frameCount * (int)curveCount)];
+            int outIdx = 0;
+
+            for (int f = 0; f < frameCount; f++)
+            {
+                long nibbleCursor = (long)f * curveCount * nibblesPerSample;
+                for (uint c = 0; c < posCount; c++)
+                {
+                    samples[outIdx++] = DecodeSample(packedNibbles, nibblesPerSample, invMax, positionFactor, ref nibbleCursor);
+                }
+                for (uint c = 0; c < rotCount; c++)
+                {
+                    samples[outIdx++] = DecodeSample(packedNibbles, nibblesPerSample, invMax, 1.0f, ref nibbleCursor);
+                }
+                for (uint c = 0; c < eulerCount; c++)
+                {
+                    samples[outIdx++] = DecodeSample(packedNibbles, nibblesPerSample, invMax, eulerFactor, ref nibbleCursor);
+                }
+                for (uint c = 0; c < scaleCount; c++)
+                {
+                    samples[outIdx++] = DecodeSample(packedNibbles, nibblesPerSample, invMax, scaleFactor, ref nibbleCursor);
+                }
+                for (uint c = 0; c < floatCount; c++)
+                {
+                    samples[outIdx++] = DecodeSample(packedNibbles, nibblesPerSample, invMax, floatFactor, ref nibbleCursor);
+                }
+            }
+
+            return samples;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static uint ReadNibble(ReadOnlySpan<byte> data, long nibbleIndex)
+        {
+            byte b = data[(int)(nibbleIndex >> 1)];
+            return (nibbleIndex & 1L) == 0L ? (uint)(b >> 4) : (uint)(b & 0x0F);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static float DecodeSample(
+            ReadOnlySpan<byte> data,
+            int nibblesPerSample,
+            double invMax,
+            float factor,
+            ref long nibbleCursor)
+        {
+            ulong raw = 0UL;
+            int byteIndex = 0;
+            int remaining = nibblesPerSample;
+            while (remaining >= 2)
+            {
+                uint hi = ReadNibble(data, nibbleCursor++);
+                uint lo = ReadNibble(data, nibbleCursor++);
+                raw |= ((ulong)((hi << 4) | lo)) << (byteIndex * 8);
+                byteIndex++;
+                remaining -= 2;
+            }
+            if (remaining == 1)
+            {
+                uint tail = ReadNibble(data, nibbleCursor++);
+                raw |= ((ulong)tail) << (byteIndex * 8);
+            }
+
+            if (raw == 0UL)
+            {
+                return -factor;
+            }
+
+            return (float)(((raw * invMax) - 0.5) * 2.0) * factor;
+        }
+    }
+
     public sealed class AnimationClip : NamedObject
     {
         public AnimationType m_AnimationType;
@@ -1595,6 +1854,23 @@ namespace AssetStudio
 
         public AnimationClip(ObjectReader reader) : base(reader)
         {
+            if (!reader.IsTuanjie && reader.m_Version != SerializedFileFormatVersion.SharedTypeTrees)
+            {
+                var resolvedTypeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
+                if (TypeTreeLayoutHelper.HasCustomAnimationClipLayout(resolvedTypeTree))
+                {
+                    m_RotationCurves = Array.Empty<QuaternionCurve>();
+                    m_CompressedRotationCurves = Array.Empty<CompressedAnimationCurve>();
+                    m_PositionCurves = Array.Empty<Vector3Curve>();
+                    m_ScaleCurves = Array.Empty<Vector3Curve>();
+                    m_FloatCurves = Array.Empty<FloatCurve>();
+                    m_Events = Array.Empty<AnimationEvent>();
+                    ReadFromTypeTree(reader, resolvedTypeTree!);
+                    ReconstructPPtrCurves();
+                    return;
+                }
+            }
+
             if (version[0] >= 5)//5.0 and up
             {
                 m_Legacy = reader.ReadBoolean();
@@ -1799,6 +2075,917 @@ namespace AssetStudio
                 reader.AlignStream();
             }
             ReconstructPPtrCurves();
+        }
+
+        private void ReadFromTypeTree(ObjectReader reader, TypeTree typeTree)
+        {
+            reader.Reset();
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeLayoutHelper.GetNextSiblingTable(nodes);
+
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Name":
+                        m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Legacy":
+                        m_Legacy = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_AnimationType":
+                        m_AnimationType = (AnimationType)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i);
+                        if (m_AnimationType == AnimationType.Legacy)
+                        {
+                            m_Legacy = true;
+                        }
+                        break;
+                    case "m_Compressed":
+                        m_Compressed = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_UseHighQualityCurve":
+                        m_UseHighQualityCurve = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_RotationCurves":
+                        m_RotationCurves = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadQuaternionCurveFromTypeTree(nodes, nextSibling, reader, elemIdx),
+                            minElementBytes: 16);
+                        break;
+                    case "m_CompressedRotationCurves":
+                        m_CompressedRotationCurves = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadCompressedAnimationCurveFromTypeTree(nodes, nextSibling, reader, elemIdx),
+                            minElementBytes: 20);
+                        break;
+                    case "m_EulerCurves":
+                        m_EulerCurves = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadVector3CurveFromTypeTree(nodes, nextSibling, reader, elemIdx),
+                            minElementBytes: 16);
+                        break;
+                    case "m_PositionCurves":
+                        m_PositionCurves = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadVector3CurveFromTypeTree(nodes, nextSibling, reader, elemIdx),
+                            minElementBytes: 16);
+                        break;
+                    case "m_ScaleCurves":
+                        m_ScaleCurves = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadVector3CurveFromTypeTree(nodes, nextSibling, reader, elemIdx),
+                            minElementBytes: 16);
+                        break;
+                    case "m_FloatCurves":
+                        m_FloatCurves = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadFloatCurveFromTypeTree(nodes, nextSibling, reader, elemIdx, assetsFile),
+                            minElementBytes: 24);
+                        break;
+                    case "m_PPtrCurves":
+                        m_PPtrCurves = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadPPtrCurveFromTypeTree(nodes, nextSibling, reader, elemIdx, assetsFile),
+                            minElementBytes: 24);
+                        break;
+                    case "m_SampleRate":
+                        m_SampleRate = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_WrapMode":
+                        m_WrapMode = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Bounds":
+                        m_Bounds = TypeTreeLayoutHelper.ReadAABB(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_MuscleClipSize":
+                        m_MuscleClipSize = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_MuscleClip":
+                        m_MuscleClip = ReadClipMuscleConstantFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_ClipBindingConstant":
+                        m_ClipBindingConstant = ReadBindingConstantFromTypeTree(nodes, nextSibling, reader, ref i, assetsFile);
+                        break;
+                    case "m_HasGenericRootTransform":
+                        m_HasGenericRootTransform = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_HasMotionFloatCurves":
+                        m_HasMotionFloatCurves = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Events":
+                        m_Events = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx => ReadAnimationEventFromTypeTree(nodes, nextSibling, reader, elemIdx, assetsFile),
+                            minElementBytes: 20);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                        break;
+                }
+            }
+        }
+
+        private static AnimationCurve<T> ReadAnimationCurveFromTypeTree<T>(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            Func<int, T> readValue,
+            int depth) where T : struct
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var curve = new AnimationCurve<T>();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Curve":
+                        curve.m_Curve = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            kfIdx =>
+                            {
+                                bool kfAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[kfIdx]);
+                                int kStart = kfIdx + 1;
+                                int kEnd = nextSibling[kfIdx];
+                                var kf = new Keyframe<T>();
+                                for (int k = kStart; k < kEnd; k++)
+                                {
+                                    switch (nodes[k].m_Name)
+                                    {
+                                        case "time": kf.time = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref k, depth + 3); break;
+                                        case "value": kf.value = readValue(k); k = nextSibling[k] - 1; break;
+                                        case "inSlope": kf.inSlope = readValue(k); k = nextSibling[k] - 1; break;
+                                        case "outSlope": kf.outSlope = readValue(k); k = nextSibling[k] - 1; break;
+                                        case "weightedMode": kf.weightedMode = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref k, depth + 3); break;
+                                        case "inWeight": kf.inWeight = readValue(k); k = nextSibling[k] - 1; break;
+                                        case "outWeight": kf.outWeight = readValue(k); k = nextSibling[k] - 1; break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref k, depth + 3); break;
+                                    }
+                                }
+                                if (kfAlign) reader.AlignStream();
+                                return kf;
+                            },
+                            minElementBytes: 16,
+                            depth: depth + 1);
+                        break;
+                    case "m_PreInfinity": curve.m_PreInfinity = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "m_PostInfinity": curve.m_PostInfinity = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "m_RotationOrder": curve.m_RotationOrder = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return curve;
+        }
+
+        private static QuaternionCurve ReadQuaternionCurveFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, int elemIdx)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+            int cStart = elemIdx + 1;
+            int cEnd = nextSibling[elemIdx];
+            var qc = new QuaternionCurve();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "curve":
+                        qc.curve = ReadAnimationCurveFromTypeTree(
+                            nodes, nextSibling, reader, ref c,
+                            idx => { int tmp = idx; return TypeTreeLayoutHelper.ReadQuaternion(nodes, nextSibling, reader, ref tmp, depth: 5); },
+                            depth: 3);
+                        break;
+                    case "path": qc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return qc;
+        }
+
+        private static Vector3Curve ReadVector3CurveFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, int elemIdx)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+            int cStart = elemIdx + 1;
+            int cEnd = nextSibling[elemIdx];
+            var vc = new Vector3Curve();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "curve":
+                        vc.curve = ReadAnimationCurveFromTypeTree(
+                            nodes, nextSibling, reader, ref c,
+                            idx => { int tmp = idx; return TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref tmp, depth: 5); },
+                            depth: 3);
+                        break;
+                    case "path": vc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return vc;
+        }
+
+        private static FloatCurve ReadFloatCurveFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, int elemIdx, SerializedFile assetsFile)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+            int cStart = elemIdx + 1;
+            int cEnd = nextSibling[elemIdx];
+            var fc = new FloatCurve(assetsFile);
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "curve":
+                        fc.curve = ReadAnimationCurveFromTypeTree(
+                            nodes, nextSibling, reader, ref c,
+                            idx => { int tmp = idx; return TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref tmp, depth: 5); },
+                            depth: 3);
+                        break;
+                    case "attribute": fc.attribute = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "path": fc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "classID": fc.classID = (ClassIDType)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "script": fc.script = TypeTreeLayoutHelper.ReadPPtr<MonoScript>(nodes, nextSibling, reader, ref c, assetsFile, depth: 3); break;
+                    case "flags": fc.flags = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return fc;
+        }
+
+        private static PPtrCurve ReadPPtrCurveFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, int elemIdx, SerializedFile assetsFile)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+            int cStart = elemIdx + 1;
+            int cEnd = nextSibling[elemIdx];
+            var pc = new PPtrCurve();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "curve":
+                        pc.curve = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref c,
+                            kfIdx =>
+                            {
+                                bool kfAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[kfIdx]);
+                                int kStart = kfIdx + 1;
+                                int kEnd = nextSibling[kfIdx];
+                                float time = 0f;
+                                PPtr<Object>? val = null;
+                                for (int k = kStart; k < kEnd; k++)
+                                {
+                                    switch (nodes[k].m_Name)
+                                    {
+                                        case "time": time = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref k, depth: 5); break;
+                                        case "value": val = TypeTreeLayoutHelper.ReadPPtr<Object>(nodes, nextSibling, reader, ref k, assetsFile, depth: 5); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref k, depth: 5); break;
+                                    }
+                                }
+                                if (kfAlign) reader.AlignStream();
+                                return new PPtrKeyframe(time, val ?? new PPtr<Object>(0, 0, assetsFile));
+                            },
+                            minElementBytes: 12,
+                            depth: 3);
+                        break;
+                    case "attribute": pc.attribute = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "path": pc.path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "classID": pc.classID = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "script": pc.script = TypeTreeLayoutHelper.ReadPPtr<MonoScript>(nodes, nextSibling, reader, ref c, assetsFile, depth: 3); break;
+                    case "flags": pc.flags = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return pc;
+        }
+
+        private static CompressedAnimationCurve ReadCompressedAnimationCurveFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, int elemIdx)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+            int cStart = elemIdx + 1;
+            int cEnd = nextSibling[elemIdx];
+            var cac = new CompressedAnimationCurve();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_Path": cac.m_Path = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "m_Times": cac.m_Times = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                    case "m_Values": cac.m_Values = ReadPackedQuatVectorFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                    case "m_Slopes": cac.m_Slopes = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                    case "m_PreInfinity": cac.m_PreInfinity = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "m_PostInfinity": cac.m_PostInfinity = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return cac;
+        }
+
+        private static PackedIntVector ReadPackedIntVectorFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+            var v = new PackedIntVector();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_NumItems": v.m_NumItems = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_Data": v.m_Data = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_BitSize": v.m_BitSize = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return v;
+        }
+
+        private static PackedQuatVector ReadPackedQuatVectorFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+            var v = new PackedQuatVector();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_NumItems": v.m_NumItems = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_Data": v.m_Data = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return v;
+        }
+
+        private static PackedFloatVector ReadPackedFloatVectorFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+            var v = new PackedFloatVector();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_NumItems": v.m_NumItems = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_Range": v.m_Range = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_Start": v.m_Start = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_Data": v.m_Data = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_BitSize": v.m_BitSize = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return v;
+        }
+
+        private static XForm ReadXFormFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+            var x = new XForm();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "t":
+                        x.t = nodes[c].m_Type == "float4"
+                            ? (Vector3)TypeTreeLayoutHelper.ReadVector4(nodes, nextSibling, reader, ref c, depth + 1)
+                            : TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref c, depth + 1);
+                        break;
+                    case "q":
+                        x.q = TypeTreeLayoutHelper.ReadQuaternion(nodes, nextSibling, reader, ref c, depth + 1);
+                        break;
+                    case "s":
+                        x.s = nodes[c].m_Type == "float4"
+                            ? (Vector3)TypeTreeLayoutHelper.ReadVector4(nodes, nextSibling, reader, ref c, depth + 1)
+                            : TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref c, depth + 1);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth + 1);
+                        break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return x;
+        }
+
+        private static HandPose ReadHandPoseFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+            var hp = new HandPose();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_GrabX": hp.m_GrabX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_DoFArray": hp.m_DoFArray = TypeTreeLayoutHelper.ReadSingleArray(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_Override": hp.m_Override = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_CloseOpen": hp.m_CloseOpen = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_InOut": hp.m_InOut = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_Grab": hp.m_Grab = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth + 1); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return hp;
+        }
+
+        private static HumanPose ReadHumanPoseFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+            var hp = new HumanPose();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_RootX": hp.m_RootX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_LookAtPosition":
+                        hp.m_LookAtPosition = nodes[c].m_Type == "float4"
+                            ? (Vector3)TypeTreeLayoutHelper.ReadVector4(nodes, nextSibling, reader, ref c, depth + 1)
+                            : TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref c, depth + 1);
+                        break;
+                    case "m_LookAtWeight": hp.m_LookAtWeight = TypeTreeLayoutHelper.ReadVector4(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_GoalArray":
+                        hp.m_GoalArray = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref c,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int gStart = elemIdx + 1;
+                                int gEnd = nextSibling[elemIdx];
+                                var g = new HumanGoal();
+                                for (int gi = gStart; gi < gEnd; gi++)
+                                {
+                                    switch (nodes[gi].m_Name)
+                                    {
+                                        case "m_X": g.m_X = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref gi, depth + 3); break;
+                                        case "m_WeightT": g.m_WeightT = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref gi, depth + 3); break;
+                                        case "m_WeightR": g.m_WeightR = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref gi, depth + 3); break;
+                                        case "m_HintT":
+                                            g.m_HintT = nodes[gi].m_Type == "float4"
+                                                ? (Vector3)TypeTreeLayoutHelper.ReadVector4(nodes, nextSibling, reader, ref gi, depth + 3)
+                                                : TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref gi, depth + 3);
+                                            break;
+                                        case "m_HintWeightT": g.m_HintWeightT = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref gi, depth + 3); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref gi, depth + 3); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return g;
+                            },
+                            minElementBytes: 40,
+                            depth: depth + 1);
+                        break;
+                    case "m_LeftHandPose": hp.m_LeftHandPose = ReadHandPoseFromTypeTree(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_RightHandPose": hp.m_RightHandPose = ReadHandPoseFromTypeTree(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_DoFArray": hp.m_DoFArray = TypeTreeLayoutHelper.ReadSingleArray(nodes, nextSibling, reader, ref c, depth + 1); break;
+                    case "m_TDoFArray":
+                        hp.m_TDoFArray = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref c,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return nodes[idx].m_Type == "float4"
+                                    ? (Vector3)TypeTreeLayoutHelper.ReadVector4(nodes, nextSibling, reader, ref idx, depth + 2)
+                                    : TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref idx, depth + 2);
+                            },
+                            minElementBytes: 12,
+                            depth: depth + 1);
+                        break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth + 1); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return hp;
+        }
+
+        private static ClipMuscleConstant ReadClipMuscleConstantFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+
+            var mc = new ClipMuscleConstant();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_DeltaPose": mc.m_DeltaPose = ReadHumanPoseFromTypeTree(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_StartX": mc.m_StartX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_StopX": mc.m_StopX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_LeftFootStartX": mc.m_LeftFootStartX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_RightFootStartX": mc.m_RightFootStartX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_MotionStartX": mc.m_MotionStartX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_MotionStopX": mc.m_MotionStopX = ReadXFormFromTypeTree(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_AverageSpeed":
+                        mc.m_AverageSpeed = nodes[c].m_Type == "float4"
+                            ? (Vector3)TypeTreeLayoutHelper.ReadVector4(nodes, nextSibling, reader, ref c, depth: 2)
+                            : TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref c, depth: 2);
+                        break;
+                    case "m_Clip": mc.m_Clip = ReadClipFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                    case "m_StartTime": mc.m_StartTime = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_StopTime": mc.m_StopTime = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_OrientationOffsetY": mc.m_OrientationOffsetY = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_Level": mc.m_Level = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_CycleOffset": mc.m_CycleOffset = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_AverageAngularSpeed": mc.m_AverageAngularSpeed = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_IndexArray": mc.m_IndexArray = TypeTreeLayoutHelper.ReadInt32Array(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_ValueArrayDelta":
+                        mc.m_ValueArrayDelta = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref c,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int dStart = elemIdx + 1;
+                                int dEnd = nextSibling[elemIdx];
+                                var vd = new ValueDelta();
+                                for (int d = dStart; d < dEnd; d++)
+                                {
+                                    switch (nodes[d].m_Name)
+                                    {
+                                        case "m_Start": vd.m_Start = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref d, depth: 4); break;
+                                        case "m_Stop": vd.m_Stop = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref d, depth: 4); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref d, depth: 4); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return vd;
+                            },
+                            minElementBytes: 8,
+                            depth: 2);
+                        break;
+                    case "m_ValueArrayReferencePose": mc.m_ValueArrayReferencePose = TypeTreeLayoutHelper.ReadSingleArray(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_Mirror": mc.m_Mirror = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_LoopTime": mc.m_LoopTime = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_LoopBlend": mc.m_LoopBlend = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_LoopBlendOrientation": mc.m_LoopBlendOrientation = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_LoopBlendPositionY": mc.m_LoopBlendPositionY = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_LoopBlendPositionXZ": mc.m_LoopBlendPositionXZ = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_StartAtOrigin": mc.m_StartAtOrigin = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_KeepOriginalOrientation": mc.m_KeepOriginalOrientation = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_KeepOriginalPositionY": mc.m_KeepOriginalPositionY = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_KeepOriginalPositionXZ": mc.m_KeepOriginalPositionXZ = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    case "m_HeightFromFeet": mc.m_HeightFromFeet = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 2); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 2); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return mc;
+        }
+
+        private static Clip ReadClipFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            int unwrapped = TypeTreeLayoutHelper.UnwrapOffsetPtr(nodes, nextSibling, index);
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]) || TypeTreeLayoutHelper.ShouldAlign(nodes[unwrapped]);
+            int cStart = unwrapped + 1;
+            int cEnd = nextSibling[unwrapped];
+            index = nextSibling[index] - 1;
+
+            var clip = new Clip();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_StreamedClip": clip.m_StreamedClip = ReadStreamedClipFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                    case "m_DenseClip": clip.m_DenseClip = ReadDenseClipFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                    case "m_ConstantClip": clip.m_ConstantClip = ReadConstantClipFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                    case "m_Binding": clip.m_Binding = ReadValueArrayConstantFromTypeTree(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return clip;
+        }
+
+        private static StreamedClip ReadStreamedClipFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+
+            var sc = new StreamedClip();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "data": sc.data = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "curveCount": sc.curveCount = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "discreteCurveCount": sc.discreteCurveCount = TypeTreeLayoutHelper.ReadUInt16(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return sc;
+        }
+
+        private static DenseClip ReadDenseClipFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+
+            var dc = new DenseClip();
+            int aclType = 0;
+            byte[] aclArray = Array.Empty<byte>();
+            float posFactor = 1f;
+            float eulerFactor = 1f;
+            float scaleFactor = 1f;
+            float floatFactor = 1f;
+            uint nPos = 0, nRot = 0, nEuler = 0, nScale = 0, nGeneric = 0;
+
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "m_FrameCount": dc.m_FrameCount = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_CurveCount": dc.m_CurveCount = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_SampleRate": dc.m_SampleRate = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_BeginTime": dc.m_BeginTime = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_SampleArray": dc.m_SampleArray = TypeTreeLayoutHelper.ReadSingleArray(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_ACLType": aclType = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_ACLArray": aclArray = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_PositionFactor": posFactor = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_EulerFactor": eulerFactor = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_ScaleFactor": scaleFactor = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_FloatFactor": floatFactor = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_nPositionCurves": nPos = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_nRotationCurves": nRot = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_nEulerCurves": nEuler = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_nScaleCurves": nScale = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    case "m_nGenericCurves": nGeneric = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+
+            if (aclType > 0 && aclArray.Length > 0 && dc.m_SampleArray.Length == 0)
+            {
+                if (QuantizedDenseClipDecoder.TryDecode(
+                    aclArray,
+                    aclType,
+                    dc.m_FrameCount,
+                    dc.m_CurveCount,
+                    nPos,
+                    nRot,
+                    nEuler,
+                    nScale,
+                    nGeneric,
+                    posFactor,
+                    eulerFactor,
+                    scaleFactor,
+                    floatFactor,
+                    out var decoded))
+                {
+                    dc.m_SampleArray = decoded;
+                }
+            }
+
+            return dc;
+        }
+
+        private static ConstantClip ReadConstantClipFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+
+            var cc = new ConstantClip();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                if (nodes[c].m_Name == "data")
+                {
+                    cc.data = TypeTreeLayoutHelper.ReadSingleArray(nodes, nextSibling, reader, ref c, depth: 4);
+                }
+                else
+                {
+                    TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4);
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return cc;
+        }
+
+        internal static ValueArrayConstant ReadValueArrayConstantFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            int unwrapped = TypeTreeLayoutHelper.UnwrapOffsetPtr(nodes, nextSibling, index);
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]) || TypeTreeLayoutHelper.ShouldAlign(nodes[unwrapped]);
+            int cStart = unwrapped + 1;
+            int cEnd = nextSibling[unwrapped];
+            index = nextSibling[index] - 1;
+
+            var vac = new ValueArrayConstant();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                if (nodes[c].m_Name == "m_ValueArray")
+                {
+                    vac.m_ValueArray = TypeTreeLayoutHelper.ReadArray(
+                        nodes,
+                        nextSibling,
+                        reader,
+                        ref c,
+                        elemIdx =>
+                        {
+                            bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                            int vStart = elemIdx + 1;
+                            int vEnd = nextSibling[elemIdx];
+                            var vc = new ValueConstant();
+                            for (int v = vStart; v < vEnd; v++)
+                            {
+                                switch (nodes[v].m_Name)
+                                {
+                                    case "m_ID": vc.m_ID = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref v, depth + 3); break;
+                                    case "m_TypeID": vc.m_TypeID = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref v, depth + 3); break;
+                                    case "m_Type": vc.m_Type = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref v, depth + 3); break;
+                                    case "m_Index": vc.m_Index = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref v, depth + 3); break;
+                                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref v, depth + 3); break;
+                                }
+                            }
+                            if (eAlign) reader.AlignStream();
+                            return vc;
+                        },
+                        minElementBytes: 12,
+                        depth: depth + 1);
+                }
+                else
+                {
+                    TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth + 1);
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return vac;
+        }
+
+        internal static AnimationClipBindingConstant ReadBindingConstantFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            SerializedFile assetsFile)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int cStart = index + 1;
+            int cEnd = nextSibling[index];
+            index = cEnd - 1;
+
+            var bc = new AnimationClipBindingConstant();
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "genericBindings":
+                        bc.genericBindings = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref c,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int bStart = elemIdx + 1;
+                                int bEnd = nextSibling[elemIdx];
+                                var gb = new GenericBinding();
+                                for (int b = bStart; b < bEnd; b++)
+                                {
+                                    switch (nodes[b].m_Name)
+                                    {
+                                        case "path": gb.path = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                        case "attribute": gb.attribute = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                        case "script": gb.script = TypeTreeLayoutHelper.ReadPPtr<Object>(nodes, nextSibling, reader, ref b, assetsFile, depth: 4); break;
+                                        case "typeID":
+                                        case "classID":
+                                            gb.typeID = (ClassIDType)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref b, depth: 4);
+                                            break;
+                                        case "customType": gb.customType = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                        case "isPPtrCurve": gb.isPPtrCurve = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                        case "isIntCurve": gb.isIntCurve = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                        case "isSerializeReferenceCurve": gb.isSerializeReferenceCurve = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                        case "metaData": gb.metaData = TypeTreeLayoutHelper.ReadUInt16(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref b, depth: 4); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return gb;
+                            },
+                            minElementBytes: 16,
+                            depth: 2);
+                        break;
+                    case "pptrCurveMapping":
+                        bc.pptrCurveMapping = TypeTreeLayoutHelper.ReadPPtrArray<Object>(nodes, nextSibling, reader, ref c, assetsFile, depth: 2);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 2);
+                        break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return bc;
+        }
+
+        private static AnimationEvent ReadAnimationEventFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            int elemIdx,
+            SerializedFile assetsFile)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+            int cStart = elemIdx + 1;
+            int cEnd = nextSibling[elemIdx];
+            var ev = new AnimationEvent(assetsFile);
+            for (int c = cStart; c < cEnd; c++)
+            {
+                switch (nodes[c].m_Name)
+                {
+                    case "time": ev.time = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "functionName": ev.functionName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "data": ev.data = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "objectReferenceParameter": ev.objectReferenceParameter = TypeTreeLayoutHelper.ReadPPtr<Object>(nodes, nextSibling, reader, ref c, assetsFile, depth: 3); break;
+                    case "floatParameter": ev.floatParameter = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "intParameter": ev.intParameter = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    case "messageOptions": ev.messageOptions = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 3); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return ev;
         }
 
         public void ReconstructPPtrCurves()

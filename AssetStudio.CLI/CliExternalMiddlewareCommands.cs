@@ -80,6 +80,10 @@ public static class CliExternalMiddlewareCommands
         }
 
         var facade = useCases ?? new ExternalMiddlewareUseCases();
+        if (useCases == null)
+        {
+            facade.LoadKeyProfilesFromLoadedDecryptionProfiles();
+        }
 
         exitCode = command.ToLowerInvariant() switch
         {

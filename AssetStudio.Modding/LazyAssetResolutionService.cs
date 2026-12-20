@@ -140,11 +140,38 @@ namespace AssetStudio.Modding
 
             try
             {
+                if (ArchiveContainerReader.TrySplitVirtualPath(path, out _, out _))
+                {
+                    return ArchiveContainerReader.GetVirtualFileName(path);
+                }
+
                 return Path.GetFileName(path);
             }
             catch
             {
                 return null;
+            }
+        }
+
+        public static bool SourcePathExists(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return false;
+            }
+
+            try
+            {
+                if (ArchiveContainerReader.TrySplitVirtualPath(path, out string containerPath, out _))
+                {
+                    return !string.IsNullOrWhiteSpace(containerPath) && File.Exists(Path.GetFullPath(containerPath));
+                }
+
+                return File.Exists(Path.GetFullPath(path));
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -157,6 +184,16 @@ namespace AssetStudio.Modding
 
             try
             {
+                if (ArchiveContainerReader.TrySplitVirtualPath(path, out string containerPath, out _))
+                {
+                    if (string.IsNullOrWhiteSpace(containerPath) || !File.Exists(Path.GetFullPath(containerPath)))
+                    {
+                        return null;
+                    }
+
+                    return ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
+                }
+
                 var fullPath = Path.GetFullPath(path);
                 return File.Exists(fullPath) ? fullPath : null;
             }
@@ -208,6 +245,14 @@ namespace AssetStudio.Modding
             if (string.IsNullOrEmpty(originalPath) || string.IsNullOrEmpty(projectRoot))
             {
                 return null;
+            }
+
+            if (ArchiveContainerReader.TrySplitVirtualPath(originalPath, out string physicalContainer, out string entryPath))
+            {
+                var resolvedContainer = ResolvePathBySuffix(physicalContainer, projectRoot);
+                return !string.IsNullOrEmpty(resolvedContainer)
+                    ? ArchiveContainerReader.FormatVirtualPath(resolvedContainer, entryPath)
+                    : null;
             }
 
             string cleanOriginal;
@@ -450,7 +495,7 @@ namespace AssetStudio.Modding
                     lazySourceFileSearchCache,
                     resolvedSourcePathCache,
                     pendingFilesToIndex);
-                if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
+                if (string.IsNullOrEmpty(sourcePath) || !SourcePathExists(sourcePath))
                 {
                     logWarning?.Invoke(
                         LoggerEvent.Warning,
@@ -467,6 +512,20 @@ namespace AssetStudio.Modding
                     assetsManager.LoadFilesForPreview(sourcePath);
                     assetsManager.WaitForAssetsFileLoaded(handle.SerializedFileName, 5000);
                     TryAttachLoadedSourceFile(assetsManager, handle, lazySourcePathBySerializedFile);
+                }
+
+                if (handle.SourceFile != null)
+                {
+                    assetsManager.EnsureLearnedTypeTreesForStrippedFiles(
+                        new[] { handle.SourceFile },
+                        new[] { handle.Type },
+                        h => ResolveLazyHandleSourcePath(
+                            h,
+                            assetsManager.ProjectRoot,
+                            lazySourcePathBySerializedFile,
+                            lazySourceFileSearchCache,
+                            resolvedSourcePathCache,
+                            pendingFilesToIndex));
                 }
 
                 UpdateLazyAssetItemHandle(assetItem, handle);
@@ -509,7 +568,7 @@ namespace AssetStudio.Modding
                 if (handle.SourceFile?.reader == null)
                 {
                     var sourcePath = resolveHandleSourcePath(handle);
-                    if (!string.IsNullOrEmpty(sourcePath) && File.Exists(sourcePath))
+                    if (!string.IsNullOrEmpty(sourcePath) && SourcePathExists(sourcePath))
                     {
                         try
                         {
@@ -520,9 +579,17 @@ namespace AssetStudio.Modding
                         }
                         catch (Exception ex)
                         {
-                            Logger.Warning($"Failed to load semantic relation source {Path.GetFileName(sourcePath)}: {ex.Message}");
+                            Logger.Warning($"Failed to load semantic relation source {GetSafeFileName(sourcePath)}: {ex.Message}");
                         }
                     }
+                }
+
+                if (handle.SourceFile != null)
+                {
+                    assetsManager.EnsureLearnedTypeTreesForStrippedFiles(
+                        new[] { handle.SourceFile },
+                        new[] { handle.Type },
+                        resolveHandleSourcePath);
                 }
 
                 return assetsManager.ResolveHandle(handle);
@@ -614,7 +681,7 @@ namespace AssetStudio.Modding
 
             var uniqueSourcePaths = unloadedItems
                 .Select(x => resolveHandleSourcePath(x.Handle!))
-                .Where(path => !string.IsNullOrEmpty(path) && File.Exists(path))
+                .Where(path => !string.IsNullOrEmpty(path) && SourcePathExists(path))
                 .Select(path => path!)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .ToList();

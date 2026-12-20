@@ -228,6 +228,23 @@ namespace AssetStudio
 
             if (!knownSig || pos <= candidateSig.Length)
             {
+                if (ObfuscatedBundleRegistry.HasProfiles && slice.Length >= ObfuscatedBundleReader.MinHeaderBytes)
+                {
+                    long remainingLength = totalStreamLength > 0 ? Math.Max(0L, totalStreamLength - offset) : 0L;
+                    if (ObfuscatedBundleRegistry.TryMatchHeader(
+                        slice,
+                        remainingLength,
+                        out _,
+                        out var obfuscatedHeader,
+                        requireExactSizeMatch: requireStrictValidation))
+                    {
+                        signature = obfuscatedHeader.signature;
+                        version = obfuscatedHeader.version;
+                        unityVersion = obfuscatedHeader.unityVersion;
+                        declaredBundleSize = obfuscatedHeader.size;
+                        return true;
+                    }
+                }
                 return false;
             }
 
@@ -799,6 +816,24 @@ namespace AssetStudio
             if (string.IsNullOrWhiteSpace(combined))
             {
                 return false;
+            }
+
+            // Chunked catalog VFS missing external profile hint
+            if (string.Equals(providerHint, "ChunkedCatalogVfsMissingProfile", StringComparison.OrdinalIgnoreCase)
+                || combined.Contains("ChunkedCatalogVfsMissingProfile", StringComparison.OrdinalIgnoreCase))
+            {
+                candidates.Add(new DetectedCipherCandidate(
+                    StreamCipherAlgorithm.ChaCha20,
+                    "chunked-catalog-vfs-chacha20",
+                    "Chunked Catalog VFS (ChaCha20 + CRC32)",
+                    0.96,
+                    "Encrypted chunked catalog VFS container (.blc/.chk) requires an external chunkedCatalogVfs profile",
+                    SuggestedSkipBytes: 0,
+                    SuggestedRangeStart: 0,
+                    SuggestedRangeLength: -1,
+                    SuggestedPkcs7: false,
+                    SuggestedIvFromPrefix: true));
+                return true;
             }
 
             // Custom ChaCha (512B Block XOR) explicit provider / catalog hint

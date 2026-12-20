@@ -854,6 +854,44 @@ namespace AssetStudio.Avalonia.ViewModels
             return ApplyKeyProfiles(parsed, out error);
         }
 
+        public int LoadKeyProfilesFromLoadedDecryptionProfiles()
+        {
+            var filePaths = DecryptionHelper.GetLoadedProfileFilePaths();
+            if (filePaths.Count == 0)
+            {
+                return 0;
+            }
+
+            ExternalMiddlewareKeyProfileSet merged = _keyProfiles;
+            int addedProfiles = 0;
+
+            for (int i = 0; i < filePaths.Count; i++)
+            {
+                string path = filePaths[i];
+                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                {
+                    continue;
+                }
+
+                if (ExternalMiddlewareKeyProfileSet.TryLoadFromFile(path, out var parsed, out _)
+                    && parsed != null
+                    && parsed.HasAnyKeys)
+                {
+                    merged = merged.Merge(parsed);
+                    addedProfiles += parsed.TotalProfileCount;
+                }
+            }
+
+            if (addedProfiles > 0)
+            {
+                _keyProfilesJsonText = merged.ToJson(indented: true);
+                OnPropertyChanged(nameof(KeyProfilesJsonText));
+                ApplyKeyProfiles(merged, out _);
+            }
+
+            return addedProfiles;
+        }
+
         public void ClearKeyProfiles()
         {
             _keyProfiles = ExternalMiddlewareKeyProfileSet.Empty;
@@ -908,6 +946,11 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 fmodModule.KeyProfiles = moduleProfiles;
             }
+
+            if (_registry.GetModule(WwiseAudioModule.DefaultModuleId) is WwiseAudioModule wwiseModule)
+            {
+                wwiseModule.KeyProfiles = moduleProfiles;
+            }
         }
 
         private void RefreshKeyProfileBindings()
@@ -933,11 +976,45 @@ namespace AssetStudio.Avalonia.ViewModels
                     $"pattern={scope}, mode={p.CipherMode}"));
             }
 
-            KeyProfileStatusText = effective.HasAnyKeys
-                ? string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Active key profiles: {effective.CriwareHcaKeys.Count} CRIWARE HCA, {effective.FmodFsbKeys.Count} FMOD FSB5.")
-                : "No key profiles active.";
+            for (int i = 0; i < effective.SeededFnvXorProfiles.Count; i++)
+            {
+                var p = effective.SeededFnvXorProfiles[i];
+                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
+                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
+                    $"Wwise Seeded-FNV-XOR ({p.Name})",
+                    $"pattern={scope}, magic={p.MagicHex ?? "-"}"));
+            }
+
+            for (int i = 0; i < effective.XxteaTextProfiles.Count; i++)
+            {
+                var p = effective.XxteaTextProfiles[i];
+                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
+                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
+                    $"XXTEA Text ({p.Name})",
+                    $"pattern={scope}, base64={p.ExpectBase64}"));
+            }
+
+            if (effective.HasAnyKeys)
+            {
+                var parts = new List<string>(4)
+                {
+                    $"{effective.CriwareHcaKeys.Count} CRIWARE HCA",
+                    $"{effective.FmodFsbKeys.Count} FMOD FSB5"
+                };
+                if (effective.SeededFnvXorProfiles.Count > 0)
+                {
+                    parts.Add($"{effective.SeededFnvXorProfiles.Count} Wwise PCK");
+                }
+                if (effective.XxteaTextProfiles.Count > 0)
+                {
+                    parts.Add($"{effective.XxteaTextProfiles.Count} XXTEA Text");
+                }
+                KeyProfileStatusText = $"Active key profiles: {string.Join(", ", parts)}.";
+            }
+            else
+            {
+                KeyProfileStatusText = "No key profiles active.";
+            }
 
             OnPropertyChanged(nameof(KeyProfiles));
             OnPropertyChanged(nameof(HasActiveKeyProfiles));
@@ -965,6 +1042,11 @@ namespace AssetStudio.Avalonia.ViewModels
             if (string.Equals(resource.ModuleId, FmodAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
             {
                 return !string.IsNullOrEmpty(TryGetFmodDecryptionKey()) || effective.ResolveFmodFsbKeys(matchPath).Count > 0;
+            }
+
+            if (string.Equals(resource.ModuleId, WwiseAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
+            {
+                return effective.ResolveSeededFnvXorProfiles(matchPath).Count > 0;
             }
 
             if (IsCriUsmResource(resource))

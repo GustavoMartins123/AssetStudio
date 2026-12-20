@@ -94,6 +94,11 @@ namespace AssetStudio
                         }
                         if (UnityHeaderProbe.MatchesAt(header, 0, zipMagic) || UnityHeaderProbe.MatchesAt(header, 0, zipSpannedMagic))
                             return FileType.ZipFile;
+                        if (ObfuscatedBundleRegistry.HasProfiles
+                            && ObfuscatedBundleRegistry.TryMatchHeader(header, BaseStream.Length, out _))
+                        {
+                            return FileType.BundleFile;
+                        }
                         return FileType.ResourceFile;
                     }
             }

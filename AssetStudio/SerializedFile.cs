@@ -38,6 +38,7 @@ namespace AssetStudio
         public int[] EffectiveVersion => IsTuanjie ? TuanjieDetector.MapToUnityBaseVersion(unityVersion, version) : version;
         public BuildTarget m_TargetPlatform = BuildTarget.UnknownPlatform;
         private bool m_EnableTypeTree = true;
+        internal bool IsTypeTreeEnabled => m_EnableTypeTree;
         public List<SerializedType> m_Types;
         public int bigIDEnabled = 0;
         public CompactObjectInfoList m_Objects;
@@ -799,6 +800,15 @@ namespace AssetStudio
                         type.m_TypeDependencies = reader.ReadInt32Array(depCount);
                     }
                 }
+
+                if (type.HasEmbeddedTypeTree && type.m_Type != null && type.m_OldTypeHash is { Length: 16 })
+                {
+                    assetsManager?.TypeTreeStore?.RegisterLearnedTypeTree(type.classID, type.m_OldTypeHash, type.m_Type);
+                }
+            }
+            else if (type.m_OldTypeHash is { Length: 16 })
+            {
+                assetsManager?.TypeTreeStore?.AttachOrTrackStrippedType(type);
             }
 
             return type;
@@ -1061,7 +1071,7 @@ namespace AssetStudio
                 ExternalTypeTreeCount = missing;
             }
 
-            if (store.ExternalSchemaEntryCount > 0 && m_Types != null)
+            if ((store.LearnedTypeTreeCount > 0 || store.ExternalSchemaEntryCount > 0) && m_Types != null)
             {
                 int attached = 0;
                 foreach (var type in m_Types)
@@ -1070,7 +1080,16 @@ namespace AssetStudio
                     {
                         continue;
                     }
-                    if (store.TryGetForType(type.classID, lookupVersion, buildType, type.m_OldTypeHash, type.m_ScriptID, out var resolved))
+                    if (store.LearnedTypeTreeCount > 0
+                        && type.m_OldTypeHash is { Length: 16 }
+                        && store.TryGetLearnedTypeTree(type.classID, type.m_OldTypeHash, out var learned))
+                    {
+                        type.m_Type = learned;
+                        attached++;
+                        continue;
+                    }
+                    if (store.ExternalSchemaEntryCount > 0
+                        && store.TryGetForType(type.classID, lookupVersion, buildType, type.m_OldTypeHash, type.m_ScriptID, out var resolved))
                     {
                         type.m_Type = resolved;
                         attached++;

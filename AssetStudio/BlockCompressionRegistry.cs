@@ -1037,9 +1037,11 @@ namespace AssetStudio
 
     /// <summary>
     /// Seekable, read-only, block-on-demand random-access stream for UnityFS bundles using
-    /// registered block compression providers (Zstd, Oodle, or custom codecs) alongside standard codecs.
+    /// registered block compression providers, custom per-block transforms, or codec overrides
+    /// alongside standard codecs. Participates in <see cref="UnityFsBlockStream"/>'s process-wide
+    /// byte-bounded LRU cache so total resident block memory stays bounded across active bundles.
     /// </summary>
-    internal sealed class RegisteredCodecBlockStream : Stream
+    internal sealed class RegisteredCodecBlockStream : Stream, IGlobalBlockCacheOwner
     {
         private const int DefaultMaxCachedBlocks = 8;
 
@@ -1058,18 +1060,26 @@ namespace AssetStudio
         private readonly long _sourceBaseOffset;
         private readonly long _totalUncompressedSize;
         private readonly CachedSlot[] _cache;
+        private readonly IBlockTransform? _blockTransform;
+        private readonly IBlockCompressionProvider? _codecProviderOverride;
+        private readonly bool _encryptUncompressedBlocks;
 
         private SharedFileHandle? _sharedHandle;
         private Stream? _ownedSourceStream;
         private IDisposable? _ownedDisposable;
+        private LinkedListNode<IGlobalBlockCacheOwner>? _globalLruNode;
+        private long _residentBytes;
         private long _position;
         private long _lruTick;
         private int _lastBlockIndex = -1;
         private long _decompressedBlockReadCount;
+        private long _totalDecompressedBytes;
         private int _disposed;
 
         public object SyncRoot => _syncRoot;
+        public int BlockCount => _blocksInfo.Length;
         public long DecompressedBlockReadCount => Volatile.Read(ref _decompressedBlockReadCount);
+        internal long TotalDecompressedBytes => Volatile.Read(ref _totalDecompressedBytes);
 
         public RegisteredCodecBlockStream(
             SharedFileHandle sharedHandle,
@@ -1078,7 +1088,10 @@ namespace AssetStudio
             long[] compressedOffsets,
             long[] uncompressedOffsets,
             long totalUncompressedSize,
-            int maxCachedBlocks = DefaultMaxCachedBlocks)
+            int maxCachedBlocks = DefaultMaxCachedBlocks,
+            IBlockTransform? blockTransform = null,
+            IBlockCompressionProvider? codecProviderOverride = null,
+            bool encryptUncompressedBlocks = false)
         {
             _sharedHandle = sharedHandle ?? throw new ArgumentNullException(nameof(sharedHandle));
             _sourceBaseOffset = sourceBaseOffset;
@@ -1087,6 +1100,9 @@ namespace AssetStudio
             _uncompressedOffsets = uncompressedOffsets;
             _totalUncompressedSize = totalUncompressedSize;
             _cache = CreateSlots(maxCachedBlocks);
+            _blockTransform = blockTransform;
+            _codecProviderOverride = codecProviderOverride;
+            _encryptUncompressedBlocks = encryptUncompressedBlocks;
         }
 
         public RegisteredCodecBlockStream(
@@ -1097,7 +1113,10 @@ namespace AssetStudio
             long[] compressedOffsets,
             long[] uncompressedOffsets,
             long totalUncompressedSize,
-            int maxCachedBlocks = DefaultMaxCachedBlocks)
+            int maxCachedBlocks = DefaultMaxCachedBlocks,
+            IBlockTransform? blockTransform = null,
+            IBlockCompressionProvider? codecProviderOverride = null,
+            bool encryptUncompressedBlocks = false)
         {
             _ownedSourceStream = ownedSourceStream ?? throw new ArgumentNullException(nameof(ownedSourceStream));
             _ownedDisposable = ownedDisposable;
@@ -1107,6 +1126,9 @@ namespace AssetStudio
             _uncompressedOffsets = uncompressedOffsets;
             _totalUncompressedSize = totalUncompressedSize;
             _cache = CreateSlots(maxCachedBlocks);
+            _blockTransform = blockTransform;
+            _codecProviderOverride = codecProviderOverride;
+            _encryptUncompressedBlocks = encryptUncompressedBlocks;
         }
 
         private static CachedSlot[] CreateSlots(int count)
@@ -1156,6 +1178,8 @@ namespace AssetStudio
                 return 0;
             }
 
+            int copied = 0;
+            bool touchedCache = false;
             lock (_syncRoot)
             {
                 ThrowIfDisposed();
@@ -1166,7 +1190,6 @@ namespace AssetStudio
                 }
 
                 int toRead = (int)Math.Min(buffer.Length, _totalUncompressedSize - pos);
-                int copied = 0;
 
                 while (copied < toRead)
                 {
@@ -1193,7 +1216,22 @@ namespace AssetStudio
                         break;
                     }
 
+                    int remainingInBlock = (int)Math.Min(toRead - copied, blockLen - offsetInBlock);
+                    bool isPlaintextUncompressed =
+                        (CompressionType)(_blocksInfo[blockIdx].flags & StorageBlockFlags.CompressionTypeMask) == CompressionType.None
+                        && !(_encryptUncompressedBlocks && _blockTransform != null);
+                    if (isPlaintextUncompressed
+                        && (remainingInBlock >= UnityFsBlockStream.DirectZeroCopyReadThresholdBytes || blockLen > int.MaxValue))
+                    {
+                        long sourceOffset = _sourceBaseOffset + _compressedOffsets[blockIdx] + offsetInBlock;
+                        ReadExactFromSourceLocked(buffer.Slice(copied, remainingInBlock), sourceOffset);
+                        copied += remainingInBlock;
+                        pos += remainingInBlock;
+                        continue;
+                    }
+
                     byte[] blockData = GetOrLoadBlockLocked(blockIdx, out int loadedLength);
+                    touchedCache = true;
                     int offsetInBuf = (int)offsetInBlock;
                     if (offsetInBuf >= loadedLength)
                     {
@@ -1207,8 +1245,14 @@ namespace AssetStudio
                 }
 
                 _position = pos;
-                return copied;
             }
+
+            if (touchedCache && UnityFsBlockStream.IsGlobalCacheOverLimit)
+            {
+                UnityFsBlockStream.TrimGlobalCacheIfNeeded(exclude: this);
+            }
+
+            return copied;
         }
 
         public override long Seek(long offset, SeekOrigin origin)
@@ -1285,6 +1329,7 @@ namespace AssetStudio
                 if (_cache[i].BlockIndex == blockIndex && _cache[i].Buffer != null)
                 {
                     _cache[i].LastUsedTick = ++_lruTick;
+                    UnityFsBlockStream.TouchGlobalLru(this, ref _globalLruNode, _residentBytes);
                     loadedLength = _cache[i].Length;
                     return _cache[i].Buffer!;
                 }
@@ -1316,13 +1361,20 @@ namespace AssetStudio
             {
                 if (dstBuffer != null)
                 {
+                    int oldLength = dstBuffer.Length;
                     _cache[slotIndex].Buffer = null;
                     _cache[slotIndex].BlockIndex = -1;
                     _cache[slotIndex].Length = 0;
                     BigArrayPool<byte>.Shared.Return(dstBuffer);
+                    UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, -oldLength);
                 }
                 dstBuffer = BigArrayPool<byte>.Shared.Rent(Math.Max(1, uncompressedSize));
                 _cache[slotIndex].Buffer = dstBuffer;
+                UnityFsBlockStream.AdjustGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes, dstBuffer.Length);
+            }
+            else
+            {
+                UnityFsBlockStream.TouchGlobalLru(this, ref _globalLruNode, _residentBytes);
             }
 
             _cache[slotIndex].BlockIndex = -1;
@@ -1332,7 +1384,12 @@ namespace AssetStudio
             var compressionType = (CompressionType)codecId;
             if (compressionType == CompressionType.None)
             {
-                ReadExactFromSourceLocked(dstBuffer.AsSpan(0, uncompressedSize), readOffset);
+                var dstSpan = dstBuffer.AsSpan(0, uncompressedSize);
+                ReadExactFromSourceLocked(dstSpan, readOffset);
+                if (_encryptUncompressedBlocks)
+                {
+                    _blockTransform?.TransformInPlace(dstSpan, blockIndex);
+                }
             }
             else
             {
@@ -1341,35 +1398,47 @@ namespace AssetStudio
                 {
                     ReadExactFromSourceLocked(compScratch.AsSpan(0, compressedSize), readOffset);
                     var compSpan = compScratch.AsSpan(0, compressedSize);
+                    _blockTransform?.TransformInPlace(compSpan, blockIndex);
                     var dstSpan = dstBuffer.AsSpan(0, uncompressedSize);
 
-                    switch (compressionType)
+                    if (_codecProviderOverride != null && _codecProviderOverride.CanHandle(codecId, compSpan))
                     {
-                        case CompressionType.Lz4:
-                        case CompressionType.Lz4HC:
-                            BundleFile.ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
-                            int lz4Written = LZ4Codec.Decode(compSpan, dstSpan);
-                            if (lz4Written != uncompressedSize)
-                            {
-                                throw new IOException($"LZ4 block decompression error at block {blockIndex}: wrote {lz4Written} bytes, expected {uncompressedSize} bytes.");
-                            }
-                            break;
-
-                        case CompressionType.Lzma:
-                            using (var lzmaIn = new MemoryStream(compScratch, 0, compressedSize, writable: false))
-                            using (var lzmaOut = new MemoryStream(dstBuffer, 0, uncompressedSize, writable: true))
-                            {
-                                SevenZipHelper.StreamDecompress(lzmaIn, lzmaOut, compressedSize, uncompressedSize);
-                                if (lzmaOut.Position != uncompressedSize)
+                        int written = _codecProviderOverride.Decompress(compSpan, dstSpan, codecId);
+                        if (written != uncompressedSize)
+                        {
+                            throw new IOException($"Block codec '{_codecProviderOverride.Name}' decompression error at block {blockIndex}: wrote {written} bytes, expected {uncompressedSize} bytes.");
+                        }
+                    }
+                    else
+                    {
+                        switch (compressionType)
+                        {
+                            case CompressionType.Lz4:
+                            case CompressionType.Lz4HC:
+                                BundleFile.ValidateLz4BlockBounds(block.compressedSize, block.uncompressedSize);
+                                int lz4Written = LZ4Codec.Decode(compSpan, dstSpan);
+                                if (lz4Written != uncompressedSize)
                                 {
-                                    throw new IOException($"LZMA block decompression error at block {blockIndex}: wrote {lzmaOut.Position} bytes, expected {uncompressedSize} bytes.");
+                                    throw new IOException($"LZ4 block decompression error at block {blockIndex}: wrote {lz4Written} bytes, expected {uncompressedSize} bytes.");
                                 }
-                            }
-                            break;
+                                break;
 
-                        default:
-                            BlockCompressionRegistry.DecompressBlock(codecId, compSpan, dstSpan);
-                            break;
+                            case CompressionType.Lzma:
+                                using (var lzmaIn = new MemoryStream(compScratch, 0, compressedSize, writable: false))
+                                using (var lzmaOut = new MemoryStream(dstBuffer, 0, uncompressedSize, writable: true))
+                                {
+                                    SevenZipHelper.StreamDecompress(lzmaIn, lzmaOut, compressedSize, uncompressedSize);
+                                    if (lzmaOut.Position != uncompressedSize)
+                                    {
+                                        throw new IOException($"LZMA block decompression error at block {blockIndex}: wrote {lzmaOut.Position} bytes, expected {uncompressedSize} bytes.");
+                                    }
+                                }
+                                break;
+
+                            default:
+                                BlockCompressionRegistry.DecompressBlock(codecId, compSpan, dstSpan);
+                                break;
+                        }
                     }
                 }
                 finally
@@ -1382,9 +1451,55 @@ namespace AssetStudio
             _cache[slotIndex].Length = uncompressedSize;
             _cache[slotIndex].LastUsedTick = ++_lruTick;
             Interlocked.Increment(ref _decompressedBlockReadCount);
+            Interlocked.Add(ref _totalDecompressedBytes, uncompressedSize);
 
             loadedLength = uncompressedSize;
             return dstBuffer;
+        }
+
+        private long ReleaseAllCachedBuffersLocked()
+        {
+            for (int i = 0; i < _cache.Length; i++)
+            {
+                var buf = _cache[i].Buffer;
+                _cache[i].Buffer = null;
+                _cache[i].BlockIndex = -1;
+                _cache[i].Length = 0;
+                _cache[i].LastUsedTick = 0;
+                if (buf != null)
+                {
+                    BigArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+
+            return UnityFsBlockStream.ReleaseGlobalResidentBytes(this, ref _globalLruNode, ref _residentBytes);
+        }
+
+        long IGlobalBlockCacheOwner.TryEvictCachedBlocks() => TryEvictCachedBlocks();
+
+        internal long TryEvictCachedBlocks()
+        {
+            if (!Monitor.TryEnter(_syncRoot))
+            {
+                return 0;
+            }
+
+            try
+            {
+                return ReleaseAllCachedBuffersLocked();
+            }
+            finally
+            {
+                Monitor.Exit(_syncRoot);
+            }
+        }
+
+        internal long EvictCachedBlocks()
+        {
+            lock (_syncRoot)
+            {
+                return ReleaseAllCachedBuffersLocked();
+            }
         }
 
         private void ReadExactFromSourceLocked(Span<byte> destination, long sourceOffset)
@@ -1444,17 +1559,7 @@ namespace AssetStudio
             {
                 lock (_syncRoot)
                 {
-                    for (int i = 0; i < _cache.Length; i++)
-                    {
-                        var buf = _cache[i].Buffer;
-                        _cache[i].Buffer = null;
-                        _cache[i].BlockIndex = -1;
-                        _cache[i].Length = 0;
-                        if (buf != null)
-                        {
-                            BigArrayPool<byte>.Shared.Return(buf);
-                        }
-                    }
+                    ReleaseAllCachedBuffersLocked();
 
                     Interlocked.Exchange(ref _sharedHandle, null)?.Release();
                     var disposable = Interlocked.Exchange(ref _ownedDisposable, null);

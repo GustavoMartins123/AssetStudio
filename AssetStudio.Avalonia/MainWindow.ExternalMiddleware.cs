@@ -67,11 +67,13 @@ public partial class MainWindow
         string? initialRoot = GetCurrentProjectRootOrLoadedFolder();
         bool hasExistingFolder = !string.IsNullOrWhiteSpace(initialRoot) && Directory.Exists(initialRoot);
 
+        EnsureLocalDecryptionLoaded(initialRoot);
         var sharedRegistry = EnsureExternalMiddlewareRegistry();
         EnsurePluginRuntimeInitialized(sharedRegistry);
         var vm = new ExternalMiddlewareViewModel(
             registry: sharedRegistry,
             initialRootDirectory: initialRoot);
+        vm.LoadKeyProfilesFromLoadedDecryptionProfiles();
         var window = new ExternalMiddlewareWindow(vm, autoScanOnOpen: hasExistingFolder);
 
         if (IsVisible)

@@ -11,6 +11,13 @@ namespace AssetStudio
         public int preloadSize;
         public PPtr<Object> asset;
 
+        public AssetInfo(int preloadIndex, int preloadSize, PPtr<Object> asset)
+        {
+            this.preloadIndex = preloadIndex;
+            this.preloadSize = preloadSize;
+            this.asset = asset;
+        }
+
         public AssetInfo(ObjectReader reader)
         {
             preloadIndex = reader.ReadInt32();
@@ -34,6 +41,15 @@ namespace AssetStudio
 
         public AssetBundle(ObjectReader reader) : base(reader)
         {
+            var resolvedTypeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
+            if (TypeTreeLayoutHelper.HasCustomAssetBundleLayout(resolvedTypeTree))
+            {
+                m_PreloadTable = Array.Empty<PPtr<Object>>();
+                m_Container = Array.Empty<KeyValuePair<string, AssetInfo>>();
+                ReadFromTypeTree(reader, resolvedTypeTree!);
+                return;
+            }
+
             var m_PreloadTableSize = reader.ReadInt32();
             reader.CheckArrayLength(m_PreloadTableSize);
             m_PreloadTable = new PPtr<Object>[m_PreloadTableSize];
@@ -51,7 +67,7 @@ namespace AssetStudio
             }
 
             var remaining = reader.byteSize - (reader.Position - reader.byteStart);
-            var nodes = reader.serializedType?.m_Type?.m_Nodes;
+            var nodes = resolvedTypeTree?.m_Nodes;
             var hasTypeTree = nodes is { Count: > 0 };
             if (remaining < 16 || (!hasTypeTree && version[0] < 5))
             {
@@ -148,6 +164,128 @@ namespace AssetStudio
             {
                 // Keep m_PreloadTable and m_Container intact if trailing metadata is truncated or custom.
             }
+        }
+
+        private void ReadFromTypeTree(ObjectReader reader, TypeTree typeTree)
+        {
+            reader.Reset();
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeLayoutHelper.GetNextSiblingTable(nodes);
+
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Name":
+                        m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_PreloadTable":
+                        m_PreloadTable = TypeTreeLayoutHelper.ReadPPtrArray<Object>(nodes, nextSibling, reader, ref i, assetsFile);
+                        break;
+                    case "m_Container":
+                        m_Container = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            pairIdx =>
+                            {
+                                bool pairAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[pairIdx]);
+                                int pStart = pairIdx + 1;
+                                int pEnd = nextSibling[pairIdx];
+                                string key = string.Empty;
+                                AssetInfo? info = null;
+                                for (int p = pStart; p < pEnd; p++)
+                                {
+                                    switch (nodes[p].m_Name)
+                                    {
+                                        case "first":
+                                            key = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref p, depth: 2);
+                                            break;
+                                        case "second":
+                                            info = ReadAssetInfoFromTypeTree(nodes, nextSibling, reader, ref p, assetsFile, depth: 2);
+                                            break;
+                                        default:
+                                            TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref p, depth: 2);
+                                            break;
+                                    }
+                                }
+                                if (pairAlign) reader.AlignStream();
+                                return new KeyValuePair<string, AssetInfo>(
+                                    key,
+                                    info ?? new AssetInfo(0, 0, new PPtr<Object>(0, 0, assetsFile)));
+                            },
+                            minElementBytes: 12);
+                        break;
+                    case "m_MainAsset":
+                        m_MainAsset = ReadAssetInfoFromTypeTree(nodes, nextSibling, reader, ref i, assetsFile, depth: 1);
+                        break;
+                    case "m_RuntimeCompatibility":
+                        m_RuntimeCompatibility = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_AssetBundleName":
+                        m_AssetBundleName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Dependencies":
+                        m_Dependencies = TypeTreeLayoutHelper.ReadStringArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_IsStreamedSceneAssetBundle":
+                        m_IsStreamedSceneAssetBundle = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_ExplicitDataLayout":
+                        m_ExplicitDataLayout = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_PathFlags":
+                        m_PathFlags = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_SceneHashes":
+                        m_SceneHashes = TypeTreeLayoutHelper.ReadStringPairArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                        break;
+                }
+            }
+        }
+
+        private static AssetInfo ReadAssetInfoFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            SerializedFile assetsFile,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            int preloadIndex = 0;
+            int preloadSize = 0;
+            PPtr<Object>? asset = null;
+
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "preloadIndex":
+                        preloadIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1);
+                        break;
+                    case "preloadSize":
+                        preloadSize = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1);
+                        break;
+                    case "asset":
+                        asset = TypeTreeLayoutHelper.ReadPPtr<Object>(nodes, nextSibling, reader, ref i, assetsFile, depth + 1);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1);
+                        break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return new AssetInfo(preloadIndex, preloadSize, asset ?? new PPtr<Object>(0, 0, assetsFile));
         }
 
         private static bool HasTopLevelNode(List<TypeTreeNode> nodes, string fieldName)

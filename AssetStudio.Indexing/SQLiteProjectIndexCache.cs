@@ -1122,7 +1122,7 @@ namespace AssetStudio.Indexing
         {
             try
             {
-                return Path.GetFullPath(path);
+                return ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
             }
             catch
             {

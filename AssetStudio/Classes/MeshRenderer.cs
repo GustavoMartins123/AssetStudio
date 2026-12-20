@@ -53,6 +53,7 @@ namespace AssetStudio
 
         private static ObjectReader PrepareBaseReader(ObjectReader reader, out RendererBinaryProbeResult parsePlan)
         {
+            TypeTreeLayoutHelper.ResolveTypeTree(reader);
             parsePlan = TypeTreeHelper.ProbeRendererBinaryLayout(reader, isSkinnedMeshRenderer: false);
             return parsePlan.UseDirectBinary
                 ? reader
@@ -61,7 +62,7 @@ namespace AssetStudio
 
         private bool TryPopulateFromTypeTree(ObjectReader sourceReader, string? binaryFailureReason)
         {
-            var typeTree = serializedType?.m_Type;
+            var typeTree = TypeTreeLayoutHelper.ResolveTypeTree(sourceReader);
             if (typeTree?.m_Nodes == null || typeTree.m_Nodes.Count == 0)
             {
                 return false;

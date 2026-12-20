@@ -22,8 +22,10 @@ namespace AssetStudio
         public int m_ArraySize;
         public int m_StructSize;
         public int m_IndexInCB;
-        public MatrixParameter[] m_MatrixParams;
-        public VectorParameter[] m_VectorParams;
+        public MatrixParameter[] m_MatrixParams = Array.Empty<MatrixParameter>();
+        public VectorParameter[] m_VectorParams = Array.Empty<VectorParameter>();
+
+        internal StructParameter() { }
 
         public StructParameter(BinaryReader reader)
         {
@@ -71,6 +73,8 @@ namespace AssetStudio
         public int bindPoint;
         public ShaderResourceBinding m_Binding;
 
+        internal SamplerParameter() { }
+
         public SamplerParameter(BinaryReader reader)
         {
             sampler = reader.ReadUInt32();
@@ -92,8 +96,10 @@ namespace AssetStudio
 
     public class SerializedTextureProperty
     {
-        public string m_DefaultName;
+        public string m_DefaultName = string.Empty;
         public TextureDimension m_TexDim;
+
+        internal SerializedTextureProperty() { }
 
         public SerializedTextureProperty(BinaryReader reader)
         {
@@ -114,13 +120,15 @@ namespace AssetStudio
 
     public class SerializedProperty
     {
-        public string m_Name;
-        public string m_Description;
-        public string[] m_Attributes;
+        public string m_Name = string.Empty;
+        public string m_Description = string.Empty;
+        public string[] m_Attributes = Array.Empty<string>();
         public SerializedPropertyType m_Type;
         public uint m_Flags;
-        public float[] m_DefValue;
-        public SerializedTextureProperty m_DefTexture;
+        public float[] m_DefValue = new float[4];
+        public SerializedTextureProperty m_DefTexture = new SerializedTextureProperty();
+
+        internal SerializedProperty() { }
 
         public SerializedProperty(BinaryReader reader)
         {
@@ -136,7 +144,9 @@ namespace AssetStudio
 
     public class SerializedProperties
     {
-        public SerializedProperty[] m_Props;
+        public SerializedProperty[] m_Props = Array.Empty<SerializedProperty>();
+
+        internal SerializedProperties() { }
 
         public SerializedProperties(BinaryReader reader)
         {
@@ -153,7 +163,9 @@ namespace AssetStudio
     public class SerializedShaderFloatValue
     {
         public float val;
-        public string name;
+        public string name = string.Empty;
+
+        internal SerializedShaderFloatValue() { }
 
         public SerializedShaderFloatValue(BinaryReader reader)
         {
@@ -164,13 +176,15 @@ namespace AssetStudio
 
     public class SerializedShaderRTBlendState
     {
-        public SerializedShaderFloatValue srcBlend;
-        public SerializedShaderFloatValue destBlend;
-        public SerializedShaderFloatValue srcBlendAlpha;
-        public SerializedShaderFloatValue destBlendAlpha;
-        public SerializedShaderFloatValue blendOp;
-        public SerializedShaderFloatValue blendOpAlpha;
-        public SerializedShaderFloatValue colMask;
+        public SerializedShaderFloatValue srcBlend = new();
+        public SerializedShaderFloatValue destBlend = new();
+        public SerializedShaderFloatValue srcBlendAlpha = new();
+        public SerializedShaderFloatValue destBlendAlpha = new();
+        public SerializedShaderFloatValue blendOp = new();
+        public SerializedShaderFloatValue blendOpAlpha = new();
+        public SerializedShaderFloatValue colMask = new();
+
+        internal SerializedShaderRTBlendState() { }
 
         public SerializedShaderRTBlendState(BinaryReader reader)
         {
@@ -186,10 +200,12 @@ namespace AssetStudio
 
     public class SerializedStencilOp
     {
-        public SerializedShaderFloatValue pass;
-        public SerializedShaderFloatValue fail;
-        public SerializedShaderFloatValue zFail;
-        public SerializedShaderFloatValue comp;
+        public SerializedShaderFloatValue pass = new();
+        public SerializedShaderFloatValue fail = new();
+        public SerializedShaderFloatValue zFail = new();
+        public SerializedShaderFloatValue comp = new();
+
+        internal SerializedStencilOp() { }
 
         public SerializedStencilOp(BinaryReader reader)
         {
@@ -202,11 +218,13 @@ namespace AssetStudio
 
     public class SerializedShaderVectorValue
     {
-        public SerializedShaderFloatValue x;
-        public SerializedShaderFloatValue y;
-        public SerializedShaderFloatValue z;
-        public SerializedShaderFloatValue w;
-        public string name;
+        public SerializedShaderFloatValue x = new();
+        public SerializedShaderFloatValue y = new();
+        public SerializedShaderFloatValue z = new();
+        public SerializedShaderFloatValue w = new();
+        public string name = string.Empty;
+
+        internal SerializedShaderVectorValue() { }
 
         public SerializedShaderVectorValue(BinaryReader reader)
         {
@@ -229,32 +247,40 @@ namespace AssetStudio
 
     public class SerializedShaderState
     {
-        public string m_Name;
-        public SerializedShaderRTBlendState[] rtBlend;
+        public string m_Name = string.Empty;
+        public SerializedShaderRTBlendState[] rtBlend = new SerializedShaderRTBlendState[8];
         public bool rtSeparateBlend;
         public SerializedShaderFloatValue? zClip;
-        public SerializedShaderFloatValue zTest;
-        public SerializedShaderFloatValue zWrite;
-        public SerializedShaderFloatValue culling;
+        public SerializedShaderFloatValue zTest = new();
+        public SerializedShaderFloatValue zWrite = new();
+        public SerializedShaderFloatValue culling = new();
         public SerializedShaderFloatValue? conservative;
-        public SerializedShaderFloatValue offsetFactor;
-        public SerializedShaderFloatValue offsetUnits;
-        public SerializedShaderFloatValue alphaToMask;
-        public SerializedStencilOp stencilOp;
-        public SerializedStencilOp stencilOpFront;
-        public SerializedStencilOp stencilOpBack;
-        public SerializedShaderFloatValue stencilReadMask;
-        public SerializedShaderFloatValue stencilWriteMask;
-        public SerializedShaderFloatValue stencilRef;
-        public SerializedShaderFloatValue fogStart;
-        public SerializedShaderFloatValue fogEnd;
-        public SerializedShaderFloatValue fogDensity;
-        public SerializedShaderVectorValue fogColor;
+        public SerializedShaderFloatValue offsetFactor = new();
+        public SerializedShaderFloatValue offsetUnits = new();
+        public SerializedShaderFloatValue alphaToMask = new();
+        public SerializedStencilOp stencilOp = new();
+        public SerializedStencilOp stencilOpFront = new();
+        public SerializedStencilOp stencilOpBack = new();
+        public SerializedShaderFloatValue stencilReadMask = new();
+        public SerializedShaderFloatValue stencilWriteMask = new();
+        public SerializedShaderFloatValue stencilRef = new();
+        public SerializedShaderFloatValue fogStart = new();
+        public SerializedShaderFloatValue fogEnd = new();
+        public SerializedShaderFloatValue fogDensity = new();
+        public SerializedShaderVectorValue fogColor = new();
         public FogMode fogMode;
         public int gpuProgramID;
-        public SerializedTagMap m_Tags;
+        public SerializedTagMap m_Tags = new();
         public int m_LOD;
         public bool lighting;
+
+        internal SerializedShaderState()
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                rtBlend[i] = new SerializedShaderRTBlendState();
+            }
+        }
 
         public SerializedShaderState(ObjectReader reader)
         {
@@ -306,6 +332,8 @@ namespace AssetStudio
         public sbyte source;
         public sbyte target;
 
+        internal ShaderBindChannel() { }
+
         public ShaderBindChannel(BinaryReader reader)
         {
             source = reader.ReadSByte();
@@ -315,8 +343,10 @@ namespace AssetStudio
 
     public class ParserBindChannels
     {
-        public ShaderBindChannel[] m_Channels;
+        public ShaderBindChannel[] m_Channels = Array.Empty<ShaderBindChannel>();
         public uint m_SourceMap;
+
+        internal ParserBindChannels() { }
 
         public ParserBindChannels(BinaryReader reader)
         {
@@ -342,6 +372,8 @@ namespace AssetStudio
         public sbyte m_Type;
         public sbyte m_Dim;
 
+        internal VectorParameter() { }
+
         public VectorParameter(BinaryReader reader)
         {
             m_NameIndex = reader.ReadInt32();
@@ -366,6 +398,8 @@ namespace AssetStudio
         public sbyte m_Type;
         public sbyte m_RowCount;
 
+        internal MatrixParameter() { }
+
         public MatrixParameter(BinaryReader reader)
         {
             m_NameIndex = reader.ReadInt32();
@@ -389,6 +423,8 @@ namespace AssetStudio
         public ShaderResourceBinding m_Binding, m_SamplerBinding;
         public bool m_MultiSampled;
         public sbyte m_Dim;
+
+        internal TextureParameter() { }
 
         public TextureParameter(ObjectReader reader)
         {
@@ -416,6 +452,8 @@ namespace AssetStudio
         public int m_ResourceType;
         public ShaderResourceBinding m_Binding;
 
+        internal BufferBinding() { }
+
         public BufferBinding(ObjectReader reader)
         {
             var version = reader.version;
@@ -437,12 +475,14 @@ namespace AssetStudio
     public class ConstantBuffer
     {
         public int m_NameIndex;
-        public MatrixParameter[] m_MatrixParams;
-        public VectorParameter[] m_VectorParams;
+        public MatrixParameter[] m_MatrixParams = Array.Empty<MatrixParameter>();
+        public VectorParameter[] m_VectorParams = Array.Empty<VectorParameter>();
         public StructParameter[] m_StructParams = Array.Empty<StructParameter>();
         public int m_Size;
         public int m_TotalParameterCount;
         public bool m_IsPartialCB;
+
+        internal ConstantBuffer() { }
 
         public ConstantBuffer(ObjectReader reader)
         {
@@ -499,6 +539,8 @@ namespace AssetStudio
         public int m_Index;
         public int m_OriginalIndex;
         public ShaderResourceBinding m_Binding, m_OriginalBinding;
+
+        internal UAVParameter() { }
 
         public UAVParameter(BinaryReader reader)
         {
@@ -564,14 +606,16 @@ namespace AssetStudio
     public class SerializedProgramParameters
     {
         public (int NameIndex, ShaderResourceBinding Binding)[] m_SpecializationConstantParams = [];
-        public VectorParameter[] m_VectorParams;
-        public MatrixParameter[] m_MatrixParams;
-        public TextureParameter[] m_TextureParams;
-        public BufferBinding[] m_BufferParams;
-        public ConstantBuffer[] m_ConstantBuffers;
-        public BufferBinding[] m_ConstantBufferBindings;
-        public UAVParameter[] m_UAVParams;
-        public SamplerParameter[] m_Samplers;
+        public VectorParameter[] m_VectorParams = Array.Empty<VectorParameter>();
+        public MatrixParameter[] m_MatrixParams = Array.Empty<MatrixParameter>();
+        public TextureParameter[] m_TextureParams = Array.Empty<TextureParameter>();
+        public BufferBinding[] m_BufferParams = Array.Empty<BufferBinding>();
+        public ConstantBuffer[] m_ConstantBuffers = Array.Empty<ConstantBuffer>();
+        public BufferBinding[] m_ConstantBufferBindings = Array.Empty<BufferBinding>();
+        public UAVParameter[] m_UAVParams = Array.Empty<UAVParameter>();
+        public SamplerParameter[] m_Samplers = Array.Empty<SamplerParameter>();
+
+        internal SerializedProgramParameters() { }
 
         public SerializedProgramParameters(ObjectReader reader)
         {
@@ -652,7 +696,7 @@ namespace AssetStudio
     public class SerializedSubProgram
     {
         public uint m_BlobIndex;
-        public ParserBindChannels m_Channels;
+        public ParserBindChannels m_Channels = new();
         public ushort[] m_KeywordIndices = Array.Empty<ushort>();
         public sbyte m_ShaderHardwareTier;
         public ShaderGpuProgramType m_GpuProgramType;
@@ -666,6 +710,8 @@ namespace AssetStudio
         public UAVParameter[] m_UAVParams = Array.Empty<UAVParameter>();
         public SamplerParameter[] m_Samplers = Array.Empty<SamplerParameter>();
         public long m_ShaderRequirements;
+
+        internal SerializedSubProgram() { }
 
         public SerializedSubProgram(ObjectReader reader)
         {
@@ -790,9 +836,11 @@ namespace AssetStudio
     public class SerializedPlayerSubProgram
     {
         public uint m_BlobIndex;
-        public ushort[] m_KeywordIndices;
+        public ushort[] m_KeywordIndices = Array.Empty<ushort>();
         public long m_ShaderRequirements;
         public ShaderGpuProgramType m_GpuProgramType;
+
+        internal SerializedPlayerSubProgram() { }
 
         public SerializedPlayerSubProgram(BinaryReader reader)
         {
@@ -807,11 +855,13 @@ namespace AssetStudio
 
     public class SerializedProgram
     {
-        public SerializedSubProgram[] m_SubPrograms;
+        public SerializedSubProgram[] m_SubPrograms = Array.Empty<SerializedSubProgram>();
         public SerializedPlayerSubProgram[][] m_PlayerSubPrograms = Array.Empty<SerializedPlayerSubProgram[]>();
         public uint[][] m_ParameterBlobIndices = Array.Empty<uint[]>();
         public SerializedProgramParameters? m_CommonParameters;
         public ushort[] m_SerializedKeywordStateMask = Array.Empty<ushort>();
+
+        internal SerializedProgram() { }
 
         public SerializedProgram(ObjectReader reader)
         {
@@ -877,24 +927,26 @@ namespace AssetStudio
         public byte[] m_Platforms = Array.Empty<byte>();
         public ushort[] m_LocalKeywordMask = Array.Empty<ushort>();
         public ushort[] m_GlobalKeywordMask = Array.Empty<ushort>();
-        public KeyValuePair<string, int>[] m_NameIndices;
+        public KeyValuePair<string, int>[] m_NameIndices = Array.Empty<KeyValuePair<string, int>>();
         public PassType m_Type;
-        public SerializedShaderState m_State;
+        public SerializedShaderState m_State = new();
         public uint m_ProgramMask;
-        public SerializedProgram progVertex;
-        public SerializedProgram progFragment;
-        public SerializedProgram progGeometry;
-        public SerializedProgram progHull;
-        public SerializedProgram progDomain;
+        public SerializedProgram progVertex = new();
+        public SerializedProgram progFragment = new();
+        public SerializedProgram progGeometry = new();
+        public SerializedProgram progHull = new();
+        public SerializedProgram progDomain = new();
         public SerializedProgram? progRayTracing;
         public bool m_HasInstancingVariant;
         public bool m_HasProceduralInstancingVariant;
-        public string m_UseName;
-        public string m_Name;
-        public string m_TextureName;
-        public SerializedTagMap m_Tags;
+        public string m_UseName = string.Empty;
+        public string m_Name = string.Empty;
+        public string m_TextureName = string.Empty;
+        public SerializedTagMap m_Tags = new();
         public ushort[] m_SerializedKeywordStateMask = Array.Empty<ushort>();
         public SerializedPackageRequirements? m_PackageRequirements;
+
+        internal SerializedPass() { }
 
         public SerializedPass(ObjectReader reader)
         {
@@ -966,7 +1018,9 @@ namespace AssetStudio
 
     public class SerializedTagMap
     {
-        public KeyValuePair<string, string>[] tags;
+        public KeyValuePair<string, string>[] tags = Array.Empty<KeyValuePair<string, string>>();
+
+        internal SerializedTagMap() { }
 
         public SerializedTagMap(BinaryReader reader)
         {
@@ -983,9 +1037,11 @@ namespace AssetStudio
     public class SerializedSubShader
     {
         public uint version;
-        public SerializedPass[] m_Passes;
-        public SerializedTagMap m_Tags;
+        public SerializedPass[] m_Passes = Array.Empty<SerializedPass>();
+        public SerializedTagMap m_Tags = new();
         public int m_LOD;
+
+        internal SerializedSubShader() { }
 
         public SerializedSubShader(ObjectReader reader)
         {
@@ -1006,8 +1062,10 @@ namespace AssetStudio
 
     public class SerializedShaderDependency
     {
-        public string from;
-        public string to;
+        public string from = string.Empty;
+        public string to = string.Empty;
+
+        internal SerializedShaderDependency() { }
 
         public SerializedShaderDependency(BinaryReader reader)
         {
@@ -1018,8 +1076,10 @@ namespace AssetStudio
 
     public class SerializedCustomEditorForRenderPipeline
     {
-        public string customEditorName;
-        public string renderPipelineType;
+        public string customEditorName = string.Empty;
+        public string renderPipelineType = string.Empty;
+
+        internal SerializedCustomEditorForRenderPipeline() { }
 
         public SerializedCustomEditorForRenderPipeline(BinaryReader reader)
         {
@@ -1030,16 +1090,18 @@ namespace AssetStudio
 
     public class SerializedShader
     {
-        public SerializedProperties m_PropInfo;
-        public SerializedSubShader[] m_SubShaders;
+        public SerializedProperties m_PropInfo = new();
+        public SerializedSubShader[] m_SubShaders = Array.Empty<SerializedSubShader>();
         public string[] m_KeywordNames = Array.Empty<string>();
         public byte[] m_KeywordFlags = Array.Empty<byte>();
-        public string m_Name;
-        public string m_CustomEditorName;
-        public string m_FallbackName;
-        public SerializedShaderDependency[] m_Dependencies;
+        public string m_Name = string.Empty;
+        public string m_CustomEditorName = string.Empty;
+        public string m_FallbackName = string.Empty;
+        public SerializedShaderDependency[] m_Dependencies = Array.Empty<SerializedShaderDependency>();
         public SerializedCustomEditorForRenderPipeline[] m_CustomEditorForRenderPipelines = Array.Empty<SerializedCustomEditorForRenderPipeline>();
         public bool m_DisableNoSubshadersMessage;
+
+        internal SerializedShader() { }
 
         public SerializedShader(ObjectReader reader)
         {
@@ -1154,6 +1216,13 @@ namespace AssetStudio
 
         private Shader(ObjectReader reader, bool readPrograms) : base(reader)
         {
+            var resolvedTypeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
+            if (TypeTreeLayoutHelper.HasCustomShaderLayout(resolvedTypeTree))
+            {
+                ReadFromTypeTree(reader, resolvedTypeTree!, readPrograms);
+                return;
+            }
+
             if (version[0] == 5 && version[1] >= 5 || version[0] > 5) //5.5 and up
             {
                 m_ParsedForm = new SerializedShader(reader);
@@ -1248,6 +1317,1392 @@ namespace AssetStudio
                 }
             }
         }
+
+        private void ReadFromTypeTree(ObjectReader reader, TypeTree typeTree, bool readPrograms)
+        {
+            reader.Reset();
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeLayoutHelper.GetNextSiblingTable(nodes);
+
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Name":
+                        m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_ParsedForm":
+                        m_ParsedForm = ReadSerializedShaderFromTypeTree(nodes, nextSibling, reader, ref i, readPrograms);
+                        if (!readPrograms)
+                        {
+                            return;
+                        }
+                        break;
+                    case "subShaderBlobs":
+                        if (!readPrograms)
+                        {
+                            return;
+                        }
+                        SkipSubShaderBlobsFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "platforms":
+                        if (!readPrograms)
+                        {
+                            return;
+                        }
+                        {
+                            var raw = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref i);
+                            platforms = new ShaderCompilerPlatform[raw.Length];
+                            for (int p = 0; p < raw.Length; p++)
+                            {
+                                platforms[p] = (ShaderCompilerPlatform)raw[p];
+                            }
+                        }
+                        break;
+                    case "offsets":
+                        offsets = ReadUInt32OrNestedArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "compressedLengths":
+                        compressedLengths = ReadUInt32OrNestedArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "decompressedLengths":
+                        decompressedLengths = ReadUInt32OrNestedArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "compressedBlob":
+                        compressedBlob = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "stageCounts":
+                        stageCounts = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Dependencies":
+                        m_Dependencies = TypeTreeLayoutHelper.ReadPPtrArray<Shader>(nodes, nextSibling, reader, ref i, assetsFile);
+                        break;
+                    case "m_NonModifiableTextures":
+                        m_NonModifiableTextures = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            pairIdx =>
+                            {
+                                bool pairAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[pairIdx]);
+                                int pStart = pairIdx + 1;
+                                int pEnd = nextSibling[pairIdx];
+                                string key = string.Empty;
+                                PPtr<Texture>? tex = null;
+                                for (int p = pStart; p < pEnd; p++)
+                                {
+                                    switch (nodes[p].m_Name)
+                                    {
+                                        case "first": key = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref p, depth: 2); break;
+                                        case "second": tex = TypeTreeLayoutHelper.ReadPPtr<Texture>(nodes, nextSibling, reader, ref p, assetsFile, depth: 2); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref p, depth: 2); break;
+                                    }
+                                }
+                                if (pairAlign) reader.AlignStream();
+                                return new KeyValuePair<string, PPtr<Texture>>(key, tex ?? new PPtr<Texture>(0, 0, assetsFile));
+                            },
+                            minElementBytes: 12);
+                        break;
+                    case "m_ShaderIsBaked":
+                        m_ShaderIsBaked = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_AssetGUID":
+                        m_AssetGUID = TypeTreeLayoutHelper.ReadHash128(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_AssetLocalIdentifierInFile":
+                        m_AssetLocalIdentifierInFile = TypeTreeLayoutHelper.ReadInt64(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Script":
+                        m_Script = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "decompressedSize":
+                        decompressedSize = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_SubProgramBlob":
+                        m_SubProgramBlob = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref i);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                        break;
+                }
+            }
+        }
+
+        private static void SkipSubShaderBlobsFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            if (!TypeTreeLayoutHelper.TryGetArrayElementNode(nodes, nextSibling, index, out int arrayIdx, out int elemIdx)
+                || TypeTreeLayoutHelper.FindDirectChild(nodes, nextSibling, elemIdx, "m_CompressedBlob") < 0)
+            {
+                TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref index);
+                return;
+            }
+
+            bool arrayAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[arrayIdx]);
+            index = nextSibling[index] - 1;
+
+            int blobCount = reader.ReadInt32();
+            reader.CheckArrayLength(blobCount, 4);
+
+            bool elemAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+            int childStart = elemIdx + 1;
+            int childEnd = nextSibling[elemIdx];
+
+            for (int b = 0; b < blobCount; b++)
+            {
+                int compressedBlobLen = 0;
+                int offsetsOuterCount = 0;
+                long compressedLengthsSum = 0;
+
+                for (int c = childStart; c < childEnd; c++)
+                {
+                    switch (nodes[c].m_Name)
+                    {
+                        case "m_CompressedBlob":
+                        {
+                            var blob = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref c, depth: 2);
+                            compressedBlobLen = blob.Length;
+                            break;
+                        }
+                        case "m_Offsets":
+                        {
+                            var offArr = ReadUInt32OrNestedArray(nodes, nextSibling, reader, ref c);
+                            offsetsOuterCount = offArr.Length;
+                            break;
+                        }
+                        case "m_CompressedLengths":
+                        {
+                            var lenArr = ReadUInt32OrNestedArray(nodes, nextSibling, reader, ref c);
+                            for (int oi = 0; oi < lenArr.Length; oi++)
+                            {
+                                var inner = lenArr[oi];
+                                for (int ii = 0; ii < inner.Length; ii++)
+                                {
+                                    compressedLengthsSum += inner[ii];
+                                }
+                            }
+                            break;
+                        }
+                        default:
+                            TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 2);
+                            break;
+                    }
+                }
+
+                if (elemAlign) reader.AlignStream();
+
+                // Some custom Unity builds with shader LOD streaming store an 8-byte sentinel in
+                // m_CompressedBlob followed by an unmodeled external-blob chunk table + StreamingInfo
+                // directly after m_DecompressedLengths inside each SubShaderBlob element.
+                if (compressedBlobLen == 8 && offsetsOuterCount > 0)
+                {
+                    TrySkipExternalSubShaderStreamingSuffix(reader, offsetsOuterCount, compressedLengthsSum);
+                }
+            }
+
+            if (arrayAlign || outerAlign) reader.AlignStream();
+        }
+
+        private static bool TrySkipExternalSubShaderStreamingSuffix(
+            ObjectReader reader,
+            int expectedOuterCount,
+            long expectedTotalCompressedBytes)
+        {
+            long savedPos = reader.Position;
+            try
+            {
+                // Need at least: outerCount (4B) + StreamingInfo minimum (8B offset + 4B size + 4B pathLen = 16B).
+                if (reader.RemainingBytes < 20)
+                {
+                    return false;
+                }
+
+                int tableCount = reader.ReadInt32();
+                if (tableCount != expectedOuterCount)
+                {
+                    reader.Position = savedPos;
+                    return false;
+                }
+
+                for (int i = 0; i < tableCount; i++)
+                {
+                    if (reader.RemainingBytes < 4)
+                    {
+                        reader.Position = savedPos;
+                        return false;
+                    }
+
+                    int chunkBytes = reader.ReadInt32();
+                    if (chunkBytes < 0 || chunkBytes > reader.RemainingBytes)
+                    {
+                        reader.Position = savedPos;
+                        return false;
+                    }
+
+                    reader.Position += chunkBytes;
+                    reader.AlignStream();
+                }
+
+                // Trailing StreamingInfo: UInt64 offset, UInt32 size, aligned UTF-8 path string.
+                if (reader.RemainingBytes < 16)
+                {
+                    reader.Position = savedPos;
+                    return false;
+                }
+
+                _ = reader.ReadUInt64();
+                uint streamSize = reader.ReadUInt32();
+                int pathLen = reader.ReadInt32();
+                if (pathLen < 0 || pathLen > 1024 || pathLen > reader.RemainingBytes)
+                {
+                    reader.Position = savedPos;
+                    return false;
+                }
+
+                // Validate that either the streaming size matches the sum of compressed lengths
+                // or the path looks like a valid printable streaming resource path.
+                byte[] pathBytes = pathLen > 0 ? reader.ReadBytes(pathLen) : Array.Empty<byte>();
+                reader.AlignStream();
+
+                bool printablePath = true;
+                for (int p = 0; p < pathBytes.Length; p++)
+                {
+                    byte ch = pathBytes[p];
+                    if (ch < 0x20 || ch > 0x7E)
+                    {
+                        printablePath = false;
+                        break;
+                    }
+                }
+
+                bool sizeMatches = expectedTotalCompressedBytes > 0 && streamSize == (uint)expectedTotalCompressedBytes;
+                if (!printablePath || (!sizeMatches && pathBytes.Length == 0))
+                {
+                    reader.Position = savedPos;
+                    return false;
+                }
+
+                return true;
+            }
+            catch
+            {
+                reader.Position = savedPos;
+                return false;
+            }
+        }
+
+        private static uint[][] ReadUInt32OrNestedArray(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            if (TypeTreeLayoutHelper.TryGetArrayElementNode(nodes, nextSibling, index, out _, out int elemIdx)
+                && (nodes[elemIdx].m_Type is "vector" or "Array"
+                    || (elemIdx + 1 < nextSibling[elemIdx] && nodes[elemIdx + 1].m_Type == "Array")))
+            {
+                return TypeTreeLayoutHelper.ReadUInt32ArrayArray(nodes, nextSibling, reader, ref index);
+            }
+
+            var flat = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref index);
+            var wrapped = new uint[flat.Length][];
+            for (int k = 0; k < flat.Length; k++)
+            {
+                wrapped[k] = [flat[k]];
+            }
+            return wrapped;
+        }
+
+        private static SerializedShader ReadSerializedShaderFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            bool readPrograms)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var s = new SerializedShader();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                string field = nodes[i].m_Name;
+                if (!readPrograms)
+                {
+                    if (field == "m_Name")
+                    {
+                        s.m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 2);
+                        return s;
+                    }
+                    TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 2);
+                    continue;
+                }
+
+                switch (field)
+                {
+                    case "m_PropInfo":
+                        s.m_PropInfo = ReadSerializedPropertiesFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_SubShaders":
+                        s.m_SubShaders = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return ReadSerializedSubShaderFromTypeTree(nodes, nextSibling, reader, ref idx);
+                            },
+                            minElementBytes: 8,
+                            depth: 2);
+                        break;
+                    case "m_KeywordNames":
+                        s.m_KeywordNames = TypeTreeLayoutHelper.ReadStringArray(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    case "m_KeywordFlags":
+                        s.m_KeywordFlags = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    case "m_Name":
+                        s.m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    case "m_CustomEditorName":
+                        s.m_CustomEditorName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    case "m_FallbackName":
+                        s.m_FallbackName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    case "m_Dependencies":
+                        s.m_Dependencies = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var dep = new SerializedShaderDependency();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "from": dep.from = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "to": dep.to = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return dep;
+                            },
+                            minElementBytes: 8,
+                            depth: 2);
+                        break;
+                    case "m_CustomEditorForRenderPipelines":
+                        s.m_CustomEditorForRenderPipelines = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var ed = new SerializedCustomEditorForRenderPipeline();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "customEditorName": ed.customEditorName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "renderPipelineType": ed.renderPipelineType = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return ed;
+                            },
+                            minElementBytes: 8,
+                            depth: 2);
+                        break;
+                    case "m_DisableNoSubshadersMessage":
+                        s.m_DisableNoSubshadersMessage = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return s;
+        }
+
+        private static SerializedProperties ReadSerializedPropertiesFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var props = new SerializedProperties();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                if (nodes[i].m_Name == "m_Props")
+                {
+                    props.m_Props = TypeTreeLayoutHelper.ReadArray(
+                        nodes,
+                        nextSibling,
+                        reader,
+                        ref i,
+                        elemIdx =>
+                        {
+                            bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                            int cStart = elemIdx + 1;
+                            int cEnd = nextSibling[elemIdx];
+                            var p = new SerializedProperty();
+                            for (int c = cStart; c < cEnd; c++)
+                            {
+                                switch (nodes[c].m_Name)
+                                {
+                                    case "m_Name": p.m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_Description": p.m_Description = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_Attributes": p.m_Attributes = TypeTreeLayoutHelper.ReadStringArray(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_Type": p.m_Type = (SerializedPropertyType)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_Flags": p.m_Flags = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_DefValue[0]": p.m_DefValue[0] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_DefValue[1]": p.m_DefValue[1] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_DefValue[2]": p.m_DefValue[2] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_DefValue[3]": p.m_DefValue[3] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                    case "m_DefValue":
+                                    {
+                                        bool dvAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[c]);
+                                        int dvStart = c + 1;
+                                        int dvEnd = nextSibling[c];
+                                        c = dvEnd - 1;
+                                        int k = 0;
+                                        for (int dv = dvStart; dv < dvEnd; dv++)
+                                        {
+                                            if (k < 4 && nodes[dv].m_Type == "float")
+                                                p.m_DefValue[k++] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref dv, depth: 6);
+                                            else
+                                                TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref dv, depth: 6);
+                                        }
+                                        if (dvAlign) reader.AlignStream();
+                                        break;
+                                    }
+                                    case "m_DefTexture":
+                                    {
+                                        bool tAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[c]);
+                                        int tStart = c + 1;
+                                        int tEnd = nextSibling[c];
+                                        c = tEnd - 1;
+                                        var tex = new SerializedTextureProperty();
+                                        for (int t = tStart; t < tEnd; t++)
+                                        {
+                                            switch (nodes[t].m_Name)
+                                            {
+                                                case "m_DefaultName": tex.m_DefaultName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref t, depth: 6); break;
+                                                case "m_TexDim": tex.m_TexDim = (TextureDimension)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref t, depth: 6); break;
+                                                default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref t, depth: 6); break;
+                                            }
+                                        }
+                                        if (tAlign) reader.AlignStream();
+                                        p.m_DefTexture = tex;
+                                        break;
+                                    }
+                                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 5); break;
+                                }
+                            }
+                            if (eAlign) reader.AlignStream();
+                            return p;
+                        },
+                        minElementBytes: 32,
+                        depth: 3);
+                }
+                else
+                {
+                    TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 3);
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return props;
+        }
+
+        private static SerializedTagMap ReadSerializedTagMapFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var map = new SerializedTagMap();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                if (nodes[i].m_Name == "tags")
+                {
+                    map.tags = TypeTreeLayoutHelper.ReadStringPairArray(nodes, nextSibling, reader, ref i, depth + 1);
+                }
+                else
+                {
+                    TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1);
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return map;
+        }
+
+        private static SerializedSubShader ReadSerializedSubShaderFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var sub = new SerializedSubShader();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Passes":
+                        sub.m_Passes = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return ReadSerializedPassFromTypeTree(nodes, nextSibling, reader, ref idx);
+                            },
+                            minElementBytes: 16,
+                            depth: 4);
+                        break;
+                    case "m_Tags":
+                        sub.m_Tags = ReadSerializedTagMapFromTypeTree(nodes, nextSibling, reader, ref i, depth: 4);
+                        break;
+                    case "m_LOD":
+                        sub.m_LOD = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth: 4);
+                        break;
+                    case "version":
+                        sub.version = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 4);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 4);
+                        break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return sub;
+        }
+
+        private static SerializedPass ReadSerializedPassFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var pass = new SerializedPass();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_EditorDataHash":
+                        pass.m_EditorDataHash = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return TypeTreeLayoutHelper.ReadHash128(nodes, nextSibling, reader, ref idx, depth: 6);
+                            },
+                            minElementBytes: 16,
+                            depth: 5);
+                        break;
+                    case "m_Platforms":
+                        pass.m_Platforms = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_LocalKeywordMask":
+                        pass.m_LocalKeywordMask = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_GlobalKeywordMask":
+                        pass.m_GlobalKeywordMask = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_NameIndices":
+                        pass.m_NameIndices = TypeTreeLayoutHelper.ReadStringIntPairArray(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_Type":
+                        pass.m_Type = (PassType)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_State":
+                        pass.m_State = ReadSerializedShaderStateFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_ProgramMask":
+                        pass.m_ProgramMask = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "progVertex":
+                        pass.progVertex = ReadSerializedProgramFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "progFragment":
+                        pass.progFragment = ReadSerializedProgramFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "progGeometry":
+                        pass.progGeometry = ReadSerializedProgramFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "progHull":
+                        pass.progHull = ReadSerializedProgramFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "progDomain":
+                        pass.progDomain = ReadSerializedProgramFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "progRayTracing":
+                        pass.progRayTracing = ReadSerializedProgramFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_HasInstancingVariant":
+                        pass.m_HasInstancingVariant = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_HasProceduralInstancingVariant":
+                        pass.m_HasProceduralInstancingVariant = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_UseName":
+                        pass.m_UseName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_Name":
+                        pass.m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_TextureName":
+                        pass.m_TextureName = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_Tags":
+                        pass.m_Tags = ReadSerializedTagMapFromTypeTree(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_SerializedDynamicBranchKeywordMask":
+                        pass.m_SerializedDynamicBranchKeywordMask = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    case "m_SerializedKeywordStateMask":
+                        pass.m_SerializedKeywordStateMask = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 5);
+                        break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return pass;
+        }
+
+        private static SerializedShaderFloatValue ReadShaderFloatValueFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var fv = new SerializedShaderFloatValue();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "val": fv.val = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "name": fv.name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return fv;
+        }
+
+        private static SerializedShaderRTBlendState ReadRTBlendStateFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var b = new SerializedShaderRTBlendState();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "srcBlend": b.srcBlend = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "destBlend": b.destBlend = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "srcBlendAlpha": b.srcBlendAlpha = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "destBlendAlpha": b.destBlendAlpha = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "blendOp": b.blendOp = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "blendOpAlpha": b.blendOpAlpha = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "colMask": b.colMask = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return b;
+        }
+
+        private static SerializedStencilOp ReadStencilOpFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var s = new SerializedStencilOp();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "pass": s.pass = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "fail": s.fail = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "zFail": s.zFail = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "comp": s.comp = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return s;
+        }
+
+        private static SerializedShaderVectorValue ReadShaderVectorValueFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var v = new SerializedShaderVectorValue();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "x": v.x = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "y": v.y = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "z": v.z = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "w": v.w = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "name": v.name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return v;
+        }
+
+        private static SerializedShaderState ReadSerializedShaderStateFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var st = new SerializedShaderState();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Name": st.m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend0": st.rtBlend[0] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend1": st.rtBlend[1] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend2": st.rtBlend[2] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend3": st.rtBlend[3] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend4": st.rtBlend[4] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend5": st.rtBlend[5] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend6": st.rtBlend[6] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtBlend7": st.rtBlend[7] = ReadRTBlendStateFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "rtSeparateBlend": st.rtSeparateBlend = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "zClip": st.zClip = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "zTest": st.zTest = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "zWrite": st.zWrite = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "culling": st.culling = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "conservative": st.conservative = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "offsetFactor": st.offsetFactor = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "offsetUnits": st.offsetUnits = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "alphaToMask": st.alphaToMask = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "stencilOp": st.stencilOp = ReadStencilOpFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "stencilOpFront": st.stencilOpFront = ReadStencilOpFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "stencilOpBack": st.stencilOpBack = ReadStencilOpFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "stencilReadMask": st.stencilReadMask = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "stencilWriteMask": st.stencilWriteMask = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "stencilRef": st.stencilRef = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "fogStart": st.fogStart = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "fogEnd": st.fogEnd = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "fogDensity": st.fogDensity = ReadShaderFloatValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "fogColor": st.fogColor = ReadShaderVectorValueFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "fogMode": st.fogMode = (FogMode)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "gpuProgramID": st.gpuProgramID = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "m_Tags": st.m_Tags = ReadSerializedTagMapFromTypeTree(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "m_LOD": st.m_LOD = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    case "lighting": st.lighting = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i, depth: 6); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 6); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return st;
+        }
+
+        private static SerializedProgram ReadSerializedProgramFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var prog = new SerializedProgram();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_SubPrograms":
+                        prog.m_SubPrograms = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return ReadSerializedSubProgramFromTypeTree(nodes, nextSibling, reader, ref idx);
+                            },
+                            minElementBytes: 12,
+                            depth: 6);
+                        break;
+                    case "m_PlayerSubPrograms":
+                        prog.m_PlayerSubPrograms = TypeTreeLayoutHelper.ReadNestedArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return ReadSerializedPlayerSubProgramFromTypeTree(nodes, nextSibling, reader, ref idx);
+                            },
+                            minLeafBytes: 12,
+                            depth: 6);
+                        break;
+                    case "m_ParameterBlobIndices":
+                        prog.m_ParameterBlobIndices = TypeTreeLayoutHelper.ReadUInt32ArrayArray(nodes, nextSibling, reader, ref i, depth: 6);
+                        break;
+                    case "m_CommonParameters":
+                        prog.m_CommonParameters = ReadSerializedProgramParametersFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_SerializedKeywordStateMask":
+                        prog.m_SerializedKeywordStateMask = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 6);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 6);
+                        break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return prog;
+        }
+
+        private static SerializedSubProgram ReadSerializedSubProgramFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var sub = new SerializedSubProgram();
+            ushort[]? globalKw = null;
+            ushort[]? localKw = null;
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_BlobIndex": sub.m_BlobIndex = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 7); break;
+                    case "m_Channels": sub.m_Channels = ReadParserBindChannelsFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_KeywordIndices": sub.m_KeywordIndices = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 7); break;
+                    case "m_GlobalKeywordIndices": globalKw = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 7); break;
+                    case "m_LocalKeywordIndices": localKw = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 7); break;
+                    case "m_ShaderHardwareTier": sub.m_ShaderHardwareTier = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref i, depth: 7); break;
+                    case "m_GpuProgramType": sub.m_GpuProgramType = (ShaderGpuProgramType)TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref i, depth: 7); break;
+                    case "m_Parameters": sub.m_Parameters = ReadSerializedProgramParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_VectorParams": sub.m_VectorParams = ReadVectorParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_MatrixParams": sub.m_MatrixParams = ReadMatrixParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_TextureParams": sub.m_TextureParams = ReadTextureParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_BufferParams": sub.m_BufferParams = ReadBufferBindingsFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_ConstantBuffers": sub.m_ConstantBuffers = ReadConstantBuffersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_ConstantBufferBindings": sub.m_ConstantBufferBindings = ReadBufferBindingsFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_UAVParams": sub.m_UAVParams = ReadUAVParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_Samplers": sub.m_Samplers = ReadSamplerParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_ShaderRequirements": sub.m_ShaderRequirements = TypeTreeLayoutHelper.ReadInt64(nodes, nextSibling, reader, ref i, depth: 7); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 7); break;
+                }
+            }
+            if (globalKw != null || localKw != null)
+            {
+                sub.m_KeywordIndices = [.. (globalKw ?? Array.Empty<ushort>()), .. (localKw ?? Array.Empty<ushort>())];
+            }
+            if (outerAlign) reader.AlignStream();
+            return sub;
+        }
+
+        private static SerializedPlayerSubProgram ReadSerializedPlayerSubProgramFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var psp = new SerializedPlayerSubProgram();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_BlobIndex": psp.m_BlobIndex = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 8); break;
+                    case "m_KeywordIndices": psp.m_KeywordIndices = TypeTreeLayoutHelper.ReadUInt16Array(nodes, nextSibling, reader, ref i, depth: 8); break;
+                    case "m_ShaderRequirements": psp.m_ShaderRequirements = TypeTreeLayoutHelper.ReadInt64(nodes, nextSibling, reader, ref i, depth: 8); break;
+                    case "m_GpuProgramType": psp.m_GpuProgramType = (ShaderGpuProgramType)TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref i, depth: 8); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 8); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return psp;
+        }
+
+        private static SerializedProgramParameters ReadSerializedProgramParametersFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var pp = new SerializedProgramParameters();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_VectorParams": pp.m_VectorParams = ReadVectorParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_MatrixParams": pp.m_MatrixParams = ReadMatrixParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_TextureParams": pp.m_TextureParams = ReadTextureParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_BufferParams": pp.m_BufferParams = ReadBufferBindingsFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_ConstantBuffers": pp.m_ConstantBuffers = ReadConstantBuffersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_ConstantBufferBindings": pp.m_ConstantBufferBindings = ReadBufferBindingsFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_UAVParams": pp.m_UAVParams = ReadUAVParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_Samplers": pp.m_Samplers = ReadSamplerParametersFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 8); break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return pp;
+        }
+
+        private static ParserBindChannels ReadParserBindChannelsFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var pbc = new ParserBindChannels();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Channels":
+                        pbc.m_Channels = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var ch = new ShaderBindChannel();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "source": ch.source = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref c, depth: 9); break;
+                                        case "target": ch.target = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref c, depth: 9); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return ch;
+                            },
+                            minElementBytes: 2,
+                            depth: 8);
+                        break;
+                    case "m_SourceMap":
+                        pbc.m_SourceMap = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 8);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 8);
+                        break;
+                }
+            }
+            if (outerAlign) reader.AlignStream();
+            return pbc;
+        }
+
+        private static VectorParameter[] ReadVectorParametersFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var vp = new VectorParameter();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "m_NameIndex": vp.m_NameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Index": vp.m_Index = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_ArraySize": vp.m_ArraySize = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_IndexInCB": vp.m_IndexInCB = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Type": vp.m_Type = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Dim": vp.m_Dim = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return vp;
+                },
+                minElementBytes: 12,
+                depth: 8);
+
+        private static MatrixParameter[] ReadMatrixParametersFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var mp = new MatrixParameter();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "m_NameIndex": mp.m_NameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Index": mp.m_Index = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_ArraySize": mp.m_ArraySize = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_IndexInCB": mp.m_IndexInCB = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Type": mp.m_Type = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_RowCount": mp.m_RowCount = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return mp;
+                },
+                minElementBytes: 12,
+                depth: 8);
+
+        private static StructParameter[] ReadStructParametersFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var sp = new StructParameter();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "m_NameIndex": sp.m_NameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 10); break;
+                            case "m_Index": sp.m_Index = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 10); break;
+                            case "m_ArraySize": sp.m_ArraySize = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 10); break;
+                            case "m_StructSize": sp.m_StructSize = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 10); break;
+                            case "m_IndexInCB": sp.m_IndexInCB = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 10); break;
+                            case "m_VectorParams": sp.m_VectorParams = ReadVectorParametersFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                            case "m_MatrixParams": sp.m_MatrixParams = ReadMatrixParametersFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 10); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return sp;
+                },
+                minElementBytes: 16,
+                depth: 9);
+
+        private static ShaderResourceBinding ReadShaderResourceBindingFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            if (!TypeTreeHelper.IsClassNode(nodes, index))
+            {
+                uint slot = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref index, depth);
+                return new ShaderResourceBinding(0, slot, 0);
+            }
+
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            uint encoded = 0, slotVal = 0, extra = 0;
+            int ord = 0;
+            for (int i = childStart; i < childEnd; i++)
+            {
+                uint v = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth + 1);
+                if (ord == 0) encoded = v;
+                else if (ord == 1) slotVal = v;
+                else if (ord == 2) extra = v;
+                ord++;
+            }
+            if (outerAlign) reader.AlignStream();
+            return new ShaderResourceBinding(encoded, slotVal, extra);
+        }
+
+        private static TextureParameter[] ReadTextureParametersFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var tp = new TextureParameter();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "m_NameIndex": tp.m_NameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Index":
+                                tp.m_Binding = ReadShaderResourceBindingFromTypeTree(nodes, nextSibling, reader, ref c, depth: 9);
+                                tp.m_Index = unchecked((int)tp.m_Binding.Slot);
+                                break;
+                            case "m_SamplerIndex":
+                                tp.m_SamplerBinding = ReadShaderResourceBindingFromTypeTree(nodes, nextSibling, reader, ref c, depth: 9);
+                                tp.m_SamplerIndex = unchecked((int)tp.m_SamplerBinding.Slot);
+                                break;
+                            case "m_MultiSampled": tp.m_MultiSampled = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Dim": tp.m_Dim = TypeTreeLayoutHelper.ReadSByte(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return tp;
+                },
+                minElementBytes: 12,
+                depth: 8);
+
+        private static BufferBinding[] ReadBufferBindingsFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var bb = new BufferBinding();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "m_NameIndex": bb.m_NameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Index":
+                                bb.m_Binding = ReadShaderResourceBindingFromTypeTree(nodes, nextSibling, reader, ref c, depth: 9);
+                                bb.m_Index = unchecked((int)bb.m_Binding.Slot);
+                                break;
+                            case "m_ArraySize": bb.m_ArraySize = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_ResourceType": bb.m_ResourceType = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return bb;
+                },
+                minElementBytes: 8,
+                depth: 8);
+
+        private static ConstantBuffer[] ReadConstantBuffersFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var cb = new ConstantBuffer();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "m_NameIndex": cb.m_NameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_MatrixParams": cb.m_MatrixParams = ReadMatrixParametersFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                            case "m_VectorParams": cb.m_VectorParams = ReadVectorParametersFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                            case "m_StructParams": cb.m_StructParams = ReadStructParametersFromTypeTree(nodes, nextSibling, reader, ref c); break;
+                            case "m_Size": cb.m_Size = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_TotalParameterCount": cb.m_TotalParameterCount = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_IsPartialCB": cb.m_IsPartialCB = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return cb;
+                },
+                minElementBytes: 16,
+                depth: 8);
+
+        private static UAVParameter[] ReadUAVParametersFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var uav = new UAVParameter();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "m_NameIndex": uav.m_NameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "m_Index":
+                                uav.m_Binding = ReadShaderResourceBindingFromTypeTree(nodes, nextSibling, reader, ref c, depth: 9);
+                                uav.m_Index = unchecked((int)uav.m_Binding.Slot);
+                                break;
+                            case "m_OriginalIndex":
+                                uav.m_OriginalBinding = ReadShaderResourceBindingFromTypeTree(nodes, nextSibling, reader, ref c, depth: 9);
+                                uav.m_OriginalIndex = unchecked((int)uav.m_OriginalBinding.Slot);
+                                break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return uav;
+                },
+                minElementBytes: 12,
+                depth: 8);
+
+        private static SamplerParameter[] ReadSamplerParametersFromTypeTree(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index) =>
+            TypeTreeLayoutHelper.ReadArray(
+                nodes,
+                nextSibling,
+                reader,
+                ref index,
+                elemIdx =>
+                {
+                    bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                    int cStart = elemIdx + 1;
+                    int cEnd = nextSibling[elemIdx];
+                    var sp = new SamplerParameter();
+                    for (int c = cStart; c < cEnd; c++)
+                    {
+                        switch (nodes[c].m_Name)
+                        {
+                            case "sampler": sp.sampler = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 9); break;
+                            case "bindPoint":
+                                sp.m_Binding = ReadShaderResourceBindingFromTypeTree(nodes, nextSibling, reader, ref c, depth: 9);
+                                sp.bindPoint = unchecked((int)sp.m_Binding.Slot);
+                                break;
+                            default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 9); break;
+                        }
+                    }
+                    if (eAlign) reader.AlignStream();
+                    return sp;
+                },
+                minElementBytes: 8,
+                depth: 8);
     }
 
     public class SerializedPackageRequirement

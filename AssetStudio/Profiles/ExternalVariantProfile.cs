@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AssetStudio.Containers;
 
 namespace AssetStudio.Profiles
 {
@@ -254,7 +255,8 @@ namespace AssetStudio.Profiles
             PropertyNameCaseInsensitive = true,
             ReadCommentHandling = JsonCommentHandling.Skip,
             AllowTrailingCommas = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            Converters = { new JsonStringEnumConverter() }
         };
 
         [JsonPropertyName("schemaVersion")]
@@ -295,6 +297,12 @@ namespace AssetStudio.Profiles
 
         [JsonPropertyName("addressablesCatalog")]
         public ExternalVariantAddressablesHint? AddressablesCatalog { get; set; }
+
+        [JsonPropertyName("chunkedCatalogVfs")]
+        public ChunkedCatalogVfsProfile? ChunkedCatalogVfs { get; set; }
+
+        [JsonPropertyName("obfuscatedBundleContainer")]
+        public ObfuscatedBundleProfile? ObfuscatedBundleContainer { get; set; }
 
         [JsonExtensionData]
         public Dictionary<string, JsonElement>? AdditionalProperties { get; set; }
@@ -415,6 +423,24 @@ namespace AssetStudio.Profiles
             if (AddressablesCatalog is not null)
             {
                 ValidateAddressablesCatalog(AddressablesCatalog, profileRootDirectory, diagnostics);
+            }
+
+            if (ChunkedCatalogVfs is not null && !ChunkedCatalogVfs.Validate(out string? vfsError))
+            {
+                diagnostics.Add(new ExternalVariantProfileDiagnostic(
+                    "PROFILE_INVALID_CHUNKED_VFS",
+                    ExternalVariantProfileDiagnosticSeverity.Error,
+                    vfsError ?? "Invalid chunkedCatalogVfs specification.",
+                    "chunkedCatalogVfs"));
+            }
+
+            if (ObfuscatedBundleContainer is not null && !ObfuscatedBundleContainer.Validate(out string? bundleError))
+            {
+                diagnostics.Add(new ExternalVariantProfileDiagnostic(
+                    "PROFILE_INVALID_OBFUSCATED_BUNDLE",
+                    ExternalVariantProfileDiagnosticSeverity.Error,
+                    bundleError ?? "Invalid obfuscatedBundleContainer specification.",
+                    "obfuscatedBundleContainer"));
             }
 
             bool hasErrors = false;

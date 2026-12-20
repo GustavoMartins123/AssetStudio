@@ -20,8 +20,9 @@ namespace AssetStudio.ExternalMiddleware.Wwise
         public const string DefaultModuleId = "wwise-audio";
         public const string BnkFormatId = "wwise-bnk";
         public const string WemFormatId = "wwise-wem";
+        public const string PckFormatId = "wwise-pck";
 
-        private static readonly string[] Extensions = { ".bnk", ".wem" };
+        private static readonly string[] Extensions = { ".bnk", ".wem", ".pck" };
 
         private static readonly HashSet<string> DecodableCodecs = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -48,15 +49,17 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             _exporter = new WwiseResourceExporter(this);
         }
 
+        public ExternalMiddlewareKeyProfileSet? KeyProfiles { get; set; }
+
         public string ModuleId => DefaultModuleId;
-        public string DisplayName => "Wwise Audio (.bnk / .wem)";
+        public string DisplayName => "Wwise Audio (.bnk / .wem / .pck)";
 
         public ExternalModuleLicenseInfo LicenseInfo { get; } = new(
             ModuleName: "Wwise Audio Module",
             LicenseSpdx: "MIT",
             Redistributable: true,
             RequiresExternalSdk: false,
-            Notes: "Pure-C# managed streaming Wwise SoundBank (.bnk) and WEM (.wem) parser with PCM/IEEE-Float/IMA-ADPCM WAV decoding, Wwise Vorbis (0xFFFF) Ogg Vorbis reconstruction, Wwise Opus (0x3039/0x3040/0x3041) lossless RFC 7845 OggOpus (.opus) repacking, and Wwise XMA/XMA2 (0x0165/0x0166) 2048-byte packet parsing and lossless RIFF-XMA2 (.xma) container extraction without proprietary SDKs or native libraries.",
+            Notes: "Pure-C# managed streaming Wwise SoundBank (.bnk), SoundBank Package (.pck / AKPK with optional user-supplied seeded-XOR key profiles), and WEM (.wem) parser with PCM/IEEE-Float/IMA-ADPCM WAV decoding, Wwise Vorbis (0xFFFF) Ogg Vorbis reconstruction, Wwise Opus (0x3039/0x3040/0x3041) lossless RFC 7845 OggOpus (.opus) repacking, and Wwise XMA/XMA2 (0x0165/0x0166) 2048-byte packet parsing and lossless RIFF-XMA2 (.xma) container extraction without proprietary SDKs or native libraries.",
             UsesNativeCode: false);
 
         public ExternalModuleCapability Capabilities =>
@@ -85,8 +88,42 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             bool hasBkhd = WwiseBankParser.HasBkhdSignature(header);
             bool hasRiffWave = WwiseWemParser.HasRiffWaveSignature(header);
+            bool hasAkpk = WwisePackageReader.HasAkpkSignature(header);
             bool hasBnkExt = ext == ".bnk";
             bool hasWemExt = ext == ".wem";
+            bool hasPckExt = ext == ".pck";
+            string matchPath = !string.IsNullOrWhiteSpace(input.RelativePath) ? input.RelativePath : input.FilePath;
+            bool hasConfiguredPckMagic = !hasAkpk && WwisePackageReader.MatchesAnyConfiguredMagic(header, matchPath, KeyProfiles);
+
+            if (hasAkpk || hasConfiguredPckMagic || hasPckExt)
+            {
+                var evidence = new List<string>(2);
+                if (hasAkpk) evidence.Add("signature:AKPK");
+                else if (hasConfiguredPckMagic) evidence.Add("signature:configured-pck-magic");
+                if (hasPckExt) evidence.Add("extension:.pck");
+
+                bool matchedSig = hasAkpk || hasConfiguredPckMagic;
+                double confidence = (matchedSig, hasPckExt) switch
+                {
+                    (true, true) => 1.0,
+                    (true, false) => 0.94,
+                    (false, true) => 0.68,
+                    _ => 0.0
+                };
+
+                return new ExternalDetectionResult
+                {
+                    IsMatch = true,
+                    ModuleId = ModuleId,
+                    FormatId = PckFormatId,
+                    DisplayName = "Wwise SoundBank Package (.pck)",
+                    Kind = ExternalResourceKind.AudioArchive,
+                    Confidence = confidence,
+                    MatchedBySignature = matchedSig,
+                    MatchedByExtension = hasPckExt,
+                    Evidence = evidence
+                };
+            }
 
             if (hasBkhd || hasBnkExt)
             {
@@ -158,6 +195,66 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 };
             }
 
+            return ReadContainerFromStream(input, stream, sourceSize, limits, KeyProfiles, cancellationToken);
+        }
+
+        /// <summary>
+        /// Inspects a Wwise <c>.bnk</c>, <c>.wem</c>, or <c>.pck</c> container directly from any seekable
+        /// <see cref="Stream"/> (for example a virtual archive stream) without writing temporary files or
+        /// buffering full archive payloads into RAM.
+        /// </summary>
+        public ExternalContainerReadResult ReadContainer(
+            Stream stream,
+            string virtualPath,
+            ExternalResourceLimits? limits = null,
+            ExternalMiddlewareKeyProfileSet? keyProfiles = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(stream);
+            if (!stream.CanRead || !stream.CanSeek)
+            {
+                throw new ArgumentException("Wwise streaming container reader requires a readable and seekable stream.", nameof(stream));
+            }
+
+            limits ??= ExternalResourceLimits.Default;
+            cancellationToken.ThrowIfCancellationRequested();
+            limits.EnsureWithinSizeLimit(stream.Length, string.IsNullOrWhiteSpace(virtualPath) ? "wwise-stream" : Path.GetFileName(virtualPath));
+
+            int probeLen = (int)Math.Min(stream.Length, ExternalDiscoveryInput.DefaultHeaderProbeBytes);
+            byte[] headerBytes = probeLen > 0 ? new byte[probeLen] : Array.Empty<byte>();
+            stream.Position = 0;
+            if (probeLen > 0)
+            {
+                int read = ReadExactOrEof(stream, headerBytes);
+                if (read < probeLen)
+                {
+                    Array.Resize(ref headerBytes, read);
+                }
+            }
+
+            stream.Position = 0;
+            string safePath = string.IsNullOrWhiteSpace(virtualPath) ? "virtual.pck" : virtualPath;
+            var input = new ExternalDiscoveryInput
+            {
+                FilePath = safePath,
+                RelativePath = safePath,
+                Extension = ExternalDiscoveryInput.NormalizeExtension(safePath),
+                FileSizeBytes = stream.Length,
+                HeaderSignatureBytes = headerBytes
+            };
+
+            return ReadContainerFromStream(input, stream, stream.Length, limits, keyProfiles ?? KeyProfiles, cancellationToken);
+        }
+
+        private ExternalContainerReadResult ReadContainerFromStream(
+            ExternalDiscoveryInput input,
+            Stream stream,
+            long sourceSize,
+            ExternalResourceLimits limits,
+            ExternalMiddlewareKeyProfileSet? activeKeyProfiles,
+            CancellationToken cancellationToken)
+        {
+            stream.Position = 0;
             Span<byte> probe = stackalloc byte[12];
             int probeRead = ReadExactOrEof(stream, probe);
             stream.Position = 0;
@@ -173,10 +270,21 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                 return ReadWemContainer(input, stream, sourceSize, limits, cancellationToken);
             }
 
+            string ext = ExternalDiscoveryInput.NormalizeExtension(
+                string.IsNullOrEmpty(input.Extension) ? input.FilePath : input.Extension);
+            string matchPath = !string.IsNullOrWhiteSpace(input.RelativePath) ? input.RelativePath : input.FilePath;
+
+            if (WwisePackageReader.HasAkpkSignature(header)
+                || ext == ".pck"
+                || WwisePackageReader.MatchesAnyConfiguredMagic(header, matchPath, activeKeyProfiles))
+            {
+                return ReadPckContainer(input, stream, sourceSize, limits, activeKeyProfiles, cancellationToken);
+            }
+
             return new ExternalContainerReadResult
             {
                 Success = false,
-                ErrorMessage = "Input does not start with a Wwise 'BKHD' (.bnk) or 'RIFF/WAVE' (.wem) header."
+                ErrorMessage = "Input does not start with a Wwise 'BKHD' (.bnk), 'RIFF/WAVE' (.wem), or 'AKPK' (.pck) header."
             };
         }
 
@@ -252,86 +360,815 @@ namespace AssetStudio.ExternalMiddleware.Wwise
 
             using (containerStream)
             {
-            if (containerStream == null)
-            {
-                return new ExternalDecodeResult
+                if (containerStream == null)
                 {
-                    Success = false,
-                    StreamId = stream.Id,
-                    ErrorMessage = loadError ?? "Unable to load Wwise container for decoding."
-                };
+                    return new ExternalDecodeResult
+                    {
+                        Success = false,
+                        StreamId = stream.Id,
+                        ErrorMessage = loadError ?? "Unable to load Wwise container for decoding."
+                    };
+                }
+
+                string matchPath = !string.IsNullOrWhiteSpace(input.RelativePath) ? input.RelativePath : input.FilePath;
+                return DecodeStreamFromContainer(
+                    containerStream,
+                    containerLen,
+                    matchPath,
+                    stream,
+                    options,
+                    limits,
+                    cancellationToken);
+            }
+        }
+
+        /// <summary>
+        /// Decodes an inspected Wwise stream directly from a seekable container <see cref="Stream"/>
+        /// (<c>.bnk</c>, <c>.wem</c>, or <c>.pck</c>) without touching the filesystem or buffering the container.
+        /// </summary>
+        public ExternalDecodeResult DecodeStream(
+            Stream containerStream,
+            string virtualPath,
+            ExternalStreamDescriptor stream,
+            ExternalDecodeOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(containerStream);
+            ArgumentNullException.ThrowIfNull(stream);
+            if (!containerStream.CanRead || !containerStream.CanSeek)
+            {
+                throw new ArgumentException("Wwise streaming audio decoder requires a readable and seekable stream.", nameof(containerStream));
             }
 
-            if (!TryResolveWemSlice(stream, containerLen, out long wemOffset, out long wemLength))
+            cancellationToken.ThrowIfCancellationRequested();
+            var limits = options?.Limits ?? ExternalResourceLimits.Default;
+
+            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
             {
+                string msg = $"Wwise stream '{stream.Name}' is protected ({stream.ProtectionStatus}); protection bypass is not performed.";
                 return new ExternalDecodeResult
                 {
                     Success = false,
                     StreamId = stream.Id,
-                    ErrorMessage = $"Wwise stream '{stream.Id}' has invalid payload bounds."
-                };
-            }
-
-            using var wemSubStream = new SubStream(containerStream, wemOffset, wemLength, leaveOpen: true);
-            var wemInfo = WwiseWemParser.Parse(wemSubStream, limits, cancellationToken);
-            double maxDuration = options?.MaxDurationSeconds ?? 0.0;
-
-            using var outMs = new MemoryStream();
-            var decodeOut = WwiseWemParser.DecodeToPcmWavStream(
-                wemSubStream,
-                outMs,
-                wemInfo,
-                maxDurationSeconds: maxDuration,
-                maxOutputBytes: limits.MaxDecompressedBytes > 0 && limits.MaxDecompressedBytes < long.MaxValue ? limits.MaxDecompressedBytes : null,
-                injectSmplLoopChunk: true,
-                cancellationToken: cancellationToken);
-
-            if (!decodeOut.Success)
-            {
-                return new ExternalDecodeResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    IsProtectedOrEncrypted = wemInfo.IsEncrypted,
-                    ErrorMessage = decodeOut.Diagnostic ?? $"Failed to decode Wwise stream '{stream.Name}'.",
+                    IsProtectedOrEncrypted = true,
+                    ErrorMessage = msg,
                     Diagnostics = new[]
                     {
-                        new ExternalDiagnostic(
-                            wemInfo.IsEncrypted ? "WWISE_DECODE_PROTECTED" : "WWISE_DECODE_FAILED",
-                            ExternalDiagnosticSeverity.Warning,
-                            decodeOut.Diagnostic ?? "Decode failed.",
-                            stream.Id)
+                        new ExternalDiagnostic("WWISE_DECODE_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream.Id)
                     }
                 };
             }
 
-            byte[] outBytes = outMs.ToArray();
-            limits.EnsureWithinDecompressedSizeLimit(outBytes.Length, wemLength, $"Wwise stream {stream.Id}");
-
-            int sampleRate = wemInfo.SampleRate;
-            int channels = wemInfo.Channels;
-            int bitsPerSample = 16;
-            double duration = decodeOut.DurationSeconds > 0 ? decodeOut.DurationSeconds : wemInfo.DurationSeconds;
-
-            if (decodeOut.OutputFormat == "WAV" && AudioMetadataExporter.TryInspectWav(outBytes, out var wavInfo))
+            if (!CanDecodeCodec(stream.Codec))
             {
-                sampleRate = wavInfo.SampleRate;
-                channels = wavInfo.Channels;
-                bitsPerSample = wavInfo.BitsPerSample;
-                duration = wavInfo.DurationSeconds;
+                string msg = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
+                    ? stream.UnsupportedReason
+                    : $"Wwise codec '{stream.Codec}' is not decodable by the managed PCM/ADPCM decoder.";
+                return new ExternalDecodeResult
+                {
+                    Success = false,
+                    StreamId = stream.Id,
+                    ErrorMessage = msg,
+                    Diagnostics = new[]
+                    {
+                        new ExternalDiagnostic("WWISE_DECODE_UNSUPPORTED_CODEC", ExternalDiagnosticSeverity.Loss, msg, stream.Id)
+                    }
+                };
             }
 
-            return new ExternalDecodeResult
+            return DecodeStreamFromContainer(
+                containerStream,
+                containerStream.Length,
+                virtualPath ?? string.Empty,
+                stream,
+                options,
+                limits,
+                cancellationToken);
+        }
+
+        /// <summary>
+        /// Exports streams from an already-opened seekable Wwise container <see cref="Stream"/>
+        /// (<c>.bnk</c>, <c>.wem</c>, or <c>.pck</c>) directly into <paramref name="outputDirectory"/>.
+        /// </summary>
+        public ExternalExportResult ExportFromStream(
+            Stream containerStream,
+            string virtualPath,
+            ExternalResourceDescriptor descriptor,
+            string outputDirectory,
+            ExternalExportOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            return _exporter.ExportFromStream(
+                containerStream,
+                virtualPath,
+                descriptor,
+                outputDirectory,
+                options,
+                cancellationToken);
+        }
+
+        private ExternalDecodeResult DecodeStreamFromContainer(
+            Stream containerStream,
+            long containerLen,
+            string matchPath,
+            ExternalStreamDescriptor stream,
+            ExternalDecodeOptions? options,
+            ExternalResourceLimits limits,
+            CancellationToken cancellationToken)
+        {
+            if (!TryOpenWemSliceStream(
+                    containerStream,
+                    containerLen,
+                    matchPath,
+                    stream,
+                    options?.KeyProfiles,
+                    KeyProfiles,
+                    out Stream? wemSubStream,
+                    out long wemLength,
+                    out string? sliceError,
+                    out bool sliceProtected)
+                || wemSubStream == null)
+            {
+                return new ExternalDecodeResult
+                {
+                    Success = false,
+                    StreamId = stream.Id,
+                    IsProtectedOrEncrypted = sliceProtected,
+                    ErrorMessage = sliceError ?? $"Wwise stream '{stream.Id}' has invalid payload bounds.",
+                    Diagnostics = sliceProtected
+                        ? new[]
+                        {
+                            new ExternalDiagnostic(
+                                "WWISE_DECODE_PROTECTED",
+                                ExternalDiagnosticSeverity.Warning,
+                                sliceError ?? "Protected Wwise PCK entry requires matching key profile.",
+                                stream.Id)
+                        }
+                        : Array.Empty<ExternalDiagnostic>()
+                };
+            }
+
+            using (wemSubStream)
+            {
+                var wemInfo = WwiseWemParser.Parse(wemSubStream, limits, cancellationToken);
+                double maxDuration = options?.MaxDurationSeconds ?? 0.0;
+
+                using var outMs = new MemoryStream();
+                var decodeOut = WwiseWemParser.DecodeToPcmWavStream(
+                    wemSubStream,
+                    outMs,
+                    wemInfo,
+                    maxDurationSeconds: maxDuration,
+                    maxOutputBytes: limits.MaxDecompressedBytes > 0 && limits.MaxDecompressedBytes < long.MaxValue ? limits.MaxDecompressedBytes : null,
+                    injectSmplLoopChunk: true,
+                    cancellationToken: cancellationToken);
+
+                if (!decodeOut.Success)
+                {
+                    return new ExternalDecodeResult
+                    {
+                        Success = false,
+                        StreamId = stream.Id,
+                        IsProtectedOrEncrypted = wemInfo.IsEncrypted,
+                        ErrorMessage = decodeOut.Diagnostic ?? $"Failed to decode Wwise stream '{stream.Name}'.",
+                        Diagnostics = new[]
+                        {
+                            new ExternalDiagnostic(
+                                wemInfo.IsEncrypted ? "WWISE_DECODE_PROTECTED" : "WWISE_DECODE_FAILED",
+                                ExternalDiagnosticSeverity.Warning,
+                                decodeOut.Diagnostic ?? "Decode failed.",
+                                stream.Id)
+                        }
+                    };
+                }
+
+                byte[] outBytes = outMs.ToArray();
+                limits.EnsureWithinDecompressedSizeLimit(outBytes.Length, wemLength, $"Wwise stream {stream.Id}");
+
+                int sampleRate = wemInfo.SampleRate;
+                int channels = wemInfo.Channels;
+                int bitsPerSample = 16;
+                double duration = decodeOut.DurationSeconds > 0 ? decodeOut.DurationSeconds : wemInfo.DurationSeconds;
+
+                if (decodeOut.OutputFormat == "WAV" && AudioMetadataExporter.TryInspectWav(outBytes, out var wavInfo))
+                {
+                    sampleRate = wavInfo.SampleRate;
+                    channels = wavInfo.Channels;
+                    bitsPerSample = wavInfo.BitsPerSample;
+                    duration = wavInfo.DurationSeconds;
+                }
+
+                return new ExternalDecodeResult
+                {
+                    Success = true,
+                    StreamId = stream.Id,
+                    WavBytes = outBytes,
+                    SampleRate = sampleRate,
+                    Channels = channels,
+                    BitsPerSample = bitsPerSample,
+                    DurationSeconds = duration,
+                    IsTruncated = decodeOut.IsTruncated
+                };
+            }
+        }
+
+        private ExternalContainerReadResult ReadPckContainer(
+            ExternalDiscoveryInput input,
+            Stream stream,
+            long sourceSize,
+            ExternalResourceLimits limits,
+            ExternalMiddlewareKeyProfileSet? activeKeyProfiles,
+            CancellationToken cancellationToken)
+        {
+            string matchPath = !string.IsNullOrWhiteSpace(input.RelativePath) ? input.RelativePath : input.FilePath;
+            var parsed = WwisePackageReader.Parse(stream, limits, matchPath, activeKeyProfiles, cancellationToken);
+            var diagnostics = new List<ExternalDiagnostic>(parsed.Diagnostics.Count);
+            for (int i = 0; i < parsed.Diagnostics.Count; i++)
+            {
+                diagnostics.Add(new ExternalDiagnostic(
+                    parsed.IsProtectedOrEncrypted ? "WWISE_PCK_PROTECTED" : "WWISE_PCK_PARSE_INFO",
+                    ExternalDiagnosticSeverity.Warning,
+                    parsed.Diagnostics[i],
+                    input.FileName));
+            }
+
+            if (!parsed.IsValid)
+            {
+                return new ExternalContainerReadResult
+                {
+                    Success = false,
+                    Diagnostics = diagnostics,
+                    ErrorMessage = parsed.Diagnostics.Count > 0
+                        ? parsed.Diagnostics[0]
+                        : (parsed.IsProtectedOrEncrypted
+                            ? "Wwise package (.pck) is protected or obfuscated; supply a matching SeededFnvXorProfile."
+                            : "Input is not a valid Wwise SoundBank Package (.pck).")
+                };
+            }
+
+            var streams = new List<ExternalStreamDescriptor>();
+            var events = new List<ExternalEventDescriptor>();
+            var usedStreamIds = new HashSet<string>(StringComparer.Ordinal);
+            var streamedWemIdToStreamId = new Dictionary<ulong, string>();
+            bool anyEncrypted = false;
+            int bankCount = 0;
+            int streamedCount = 0;
+            int externalCount = 0;
+
+            // Index streamed/external WEM IDs first so SoundBank HIRC events can link to package-level streamed WEMs.
+            for (int i = 0; i < parsed.Entries.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var entry = parsed.Entries[i];
+                if (entry.Kind == WwisePackageEntryKind.SoundBank)
+                {
+                    continue;
+                }
+
+                if (entry.Kind == WwisePackageEntryKind.StreamedWem) streamedCount++;
+                else externalCount++;
+
+                string kindPrefix = entry.Kind == WwisePackageEntryKind.ExternalSource ? "ext" : "wem";
+                string baseId = string.IsNullOrWhiteSpace(entry.LanguageName)
+                    ? $"pck-{kindPrefix}-{entry.Id}"
+                    : $"pck-{entry.LanguageName}-{kindPrefix}-{entry.Id}";
+                string streamId = MakeUniqueId(baseId, usedStreamIds);
+                streamedWemIdToStreamId.TryAdd(entry.Id, streamId);
+
+                string streamName = string.IsNullOrWhiteSpace(entry.LanguageName)
+                    ? (entry.Kind == WwisePackageEntryKind.ExternalSource ? $"ext_{entry.Id}" : entry.Id.ToString(CultureInfo.InvariantCulture))
+                    : (entry.Kind == WwisePackageEntryKind.ExternalSource ? $"{entry.LanguageName}_ext_{entry.Id}" : $"{entry.LanguageName}_{entry.Id}");
+
+                WwiseWemInfo? wem = null;
+                string? parseErr = null;
+                try
+                {
+                    using Stream entryStream = WwisePackageReader.OpenEntryStream(stream, entry, parsed.AppliedProfile, leavePackageOpen: true);
+                    wem = WwiseWemParser.Parse(entryStream, limits, cancellationToken);
+                    if (!wem.IsValid)
+                    {
+                        parseErr = wem.Diagnostic ?? "Invalid WEM stream inside Wwise PCK.";
+                    }
+                }
+                catch (ExternalResourceLimitException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException)
+                {
+                    parseErr = ex.Message;
+                }
+
+                bool isEnc = wem?.IsEncrypted ?? false;
+                if (isEnc)
+                {
+                    anyEncrypted = true;
+                }
+
+                var streamMeta = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["sourceKind"] = entry.Kind == WwisePackageEntryKind.ExternalSource ? "pck-external" : "pck-wem",
+                    ["pckEntryKind"] = entry.Kind.ToString(),
+                    ["pckEntryId"] = entry.Id.ToString(CultureInfo.InvariantCulture),
+                    ["pckEntrySeed"] = entry.IdLow.ToString(CultureInfo.InvariantCulture),
+                    ["pckEntryOffset"] = entry.Offset.ToString(CultureInfo.InvariantCulture),
+                    ["pckEntryLength"] = entry.Length.ToString(CultureInfo.InvariantCulture),
+                    ["wemOffset"] = "0",
+                    ["wemLength"] = entry.Length.ToString(CultureInfo.InvariantCulture)
+                };
+                if (!string.IsNullOrWhiteSpace(entry.LanguageName)) streamMeta["pckLanguage"] = entry.LanguageName;
+                if (entry.LanguageId != 0) streamMeta["pckLanguageId"] = entry.LanguageId.ToString(CultureInfo.InvariantCulture);
+                if (parsed.IsObfuscated) streamMeta["pckObfuscated"] = "true";
+                if (parsed.AppliedProfile != null && !string.IsNullOrWhiteSpace(parsed.AppliedProfile.Name))
+                {
+                    streamMeta["pckProfileName"] = parsed.AppliedProfile.Name;
+                }
+
+                AppendWemMetadata(streamMeta, wem);
+
+                string? unsupportedReason = parseErr ?? wem?.Diagnostic;
+                streams.Add(new ExternalStreamDescriptor
+                {
+                    Id = streamId,
+                    Name = streamName,
+                    Codec = wem?.IsValid == true ? wem.CodecName : "Unknown",
+                    Channels = wem?.Channels ?? 0,
+                    SampleRate = wem?.SampleRate ?? 0,
+                    BitsPerSample = wem?.BitsPerSample ?? 0,
+                    DurationSeconds = wem?.DurationSeconds ?? 0.0,
+                    SampleCount = wem?.SampleCount ?? 0L,
+                    LoopStart = wem?.LoopStartSample,
+                    LoopEnd = wem?.LoopEndSample,
+                    IsLooping = wem?.HasLoop ?? false,
+                    IsEncrypted = isEnc,
+                    IsDecodable = wem?.IsValid == true && wem.IsDecodable,
+                    ProtectionStatus = isEnc ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
+                    SizeBytes = entry.Length,
+                    OffsetBytes = entry.Offset,
+                    UnsupportedReason = unsupportedReason,
+                    Metadata = streamMeta
+                });
+
+                if (!string.IsNullOrEmpty(unsupportedReason))
+                {
+                    diagnostics.Add(new ExternalDiagnostic(
+                        isEnc ? "WWISE_STREAM_ENCRYPTED" : "WWISE_STREAM_UNSUPPORTED_CODEC",
+                        isEnc ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Loss,
+                        unsupportedReason,
+                        streamId));
+                }
+            }
+
+            // Now lazily inspect embedded SoundBanks without buffering bank payloads.
+            for (int i = 0; i < parsed.Entries.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var entry = parsed.Entries[i];
+                if (entry.Kind != WwisePackageEntryKind.SoundBank)
+                {
+                    continue;
+                }
+
+                bankCount++;
+                WwiseBankParseResult bank;
+                try
+                {
+                    using Stream bankStream = WwisePackageReader.OpenEntryStream(stream, entry, parsed.AppliedProfile, leavePackageOpen: true);
+                    bank = WwiseBankParser.Parse(bankStream, limits, cancellationToken);
+                }
+                catch (ExternalResourceLimitException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException)
+                {
+                    diagnostics.Add(new ExternalDiagnostic(
+                        "WWISE_PCK_BANK_PARSE_ERROR",
+                        ExternalDiagnosticSeverity.Warning,
+                        $"Failed to inspect SoundBank {entry.Id} in PCK: {ex.Message}",
+                        $"bank-{entry.Id}"));
+                    continue;
+                }
+
+                for (int d = 0; d < bank.Diagnostics.Count; d++)
+                {
+                    diagnostics.Add(new ExternalDiagnostic(
+                        "WWISE_BNK_PARSE_INFO",
+                        ExternalDiagnosticSeverity.Warning,
+                        bank.Diagnostics[d],
+                        $"bank-{entry.Id}"));
+                }
+
+                if (!bank.IsValid)
+                {
+                    continue;
+                }
+
+                string bankLabel = bank.BankNames.TryGetValue(bank.BankId, out var resolvedBankName) && !string.IsNullOrWhiteSpace(resolvedBankName)
+                    ? resolvedBankName
+                    : $"bank_{entry.Id}";
+
+                var mediaIdToStreamId = new Dictionary<uint, string>(bank.EmbeddedMedia.Count);
+                for (int m = 0; m < bank.EmbeddedMedia.Count; m++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var media = bank.EmbeddedMedia[m];
+                    var wem = media.WemInfo;
+                    string baseId = string.IsNullOrWhiteSpace(entry.LanguageName)
+                        ? $"pck-bnk-{entry.Id}-wem-{media.MediaId}"
+                        : $"pck-{entry.LanguageName}-bnk-{entry.Id}-wem-{media.MediaId}";
+                    string streamId = MakeUniqueId(baseId, usedStreamIds);
+                    mediaIdToStreamId[media.MediaId] = streamId;
+
+                    bool isEnc = wem?.IsEncrypted ?? false;
+                    if (isEnc)
+                    {
+                        anyEncrypted = true;
+                    }
+
+                    long mediaOffset = media.DataOffsetInContainerLong > 0 || media.DataOffsetInContainer == 0
+                        ? media.DataOffsetInContainerLong
+                        : media.DataOffsetInContainer;
+                    long mediaSize = media.DataSizeLong > 0 ? media.DataSizeLong : media.DataSize;
+
+                    var streamMeta = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["sourceKind"] = "pck-bnk-wem",
+                        ["pckEntryKind"] = "SoundBank",
+                        ["pckBankId"] = entry.Id.ToString(CultureInfo.InvariantCulture),
+                        ["pckEntrySeed"] = entry.IdLow.ToString(CultureInfo.InvariantCulture),
+                        ["pckEntryOffset"] = entry.Offset.ToString(CultureInfo.InvariantCulture),
+                        ["pckEntryLength"] = entry.Length.ToString(CultureInfo.InvariantCulture),
+                        ["mediaId"] = media.MediaId.ToString(CultureInfo.InvariantCulture),
+                        ["wemOffset"] = mediaOffset.ToString(CultureInfo.InvariantCulture),
+                        ["wemLength"] = mediaSize.ToString(CultureInfo.InvariantCulture)
+                    };
+                    if (!string.IsNullOrWhiteSpace(entry.LanguageName)) streamMeta["pckLanguage"] = entry.LanguageName;
+                    if (entry.LanguageId != 0) streamMeta["pckLanguageId"] = entry.LanguageId.ToString(CultureInfo.InvariantCulture);
+                    if (parsed.IsObfuscated) streamMeta["pckObfuscated"] = "true";
+                    if (parsed.AppliedProfile != null && !string.IsNullOrWhiteSpace(parsed.AppliedProfile.Name))
+                    {
+                        streamMeta["pckProfileName"] = parsed.AppliedProfile.Name;
+                    }
+
+                    AppendWemMetadata(streamMeta, wem);
+
+                    string streamName = string.IsNullOrWhiteSpace(entry.LanguageName)
+                        ? $"{bankLabel}_{media.MediaId}"
+                        : $"{entry.LanguageName}_{bankLabel}_{media.MediaId}";
+
+                    streams.Add(new ExternalStreamDescriptor
+                    {
+                        Id = streamId,
+                        Name = streamName,
+                        Codec = wem?.CodecName ?? "Unknown",
+                        Channels = wem?.Channels ?? 0,
+                        SampleRate = wem?.SampleRate ?? 0,
+                        BitsPerSample = wem?.BitsPerSample ?? 0,
+                        DurationSeconds = wem?.DurationSeconds ?? 0.0,
+                        SampleCount = wem?.SampleCount ?? 0L,
+                        LoopStart = wem?.LoopStartSample,
+                        LoopEnd = wem?.LoopEndSample,
+                        IsLooping = wem?.HasLoop ?? false,
+                        IsEncrypted = isEnc,
+                        IsDecodable = wem?.IsDecodable ?? false,
+                        ProtectionStatus = isEnc ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
+                        SizeBytes = mediaSize,
+                        OffsetBytes = entry.Offset + mediaOffset,
+                        UnsupportedReason = media.Diagnostic,
+                        Metadata = streamMeta
+                    });
+
+                    if (!string.IsNullOrEmpty(media.Diagnostic))
+                    {
+                        diagnostics.Add(new ExternalDiagnostic(
+                            isEnc ? "WWISE_STREAM_ENCRYPTED" : "WWISE_STREAM_UNSUPPORTED_CODEC",
+                            isEnc ? ExternalDiagnosticSeverity.Warning : ExternalDiagnosticSeverity.Loss,
+                            media.Diagnostic,
+                            streamId));
+                    }
+                }
+
+                for (int e = 0; e < bank.Events.Count; e++)
+                {
+                    var evt = bank.Events[e];
+                    var linkedStreamIds = new List<string>(evt.LinkedMediaIds.Count);
+                    for (int m = 0; m < evt.LinkedMediaIds.Count; m++)
+                    {
+                        uint mid = evt.LinkedMediaIds[m];
+                        if (mediaIdToStreamId.TryGetValue(mid, out var sid))
+                        {
+                            linkedStreamIds.Add(sid);
+                        }
+                        else if (streamedWemIdToStreamId.TryGetValue(mid, out var pkgSid))
+                        {
+                            linkedStreamIds.Add(pkgSid);
+                        }
+                        else
+                        {
+                            linkedStreamIds.Add($"wem-{mid}");
+                        }
+                    }
+
+                    var evtMeta = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["pckBankId"] = entry.Id.ToString(CultureInfo.InvariantCulture),
+                        ["objectId"] = evt.ObjectId.ToString(CultureInfo.InvariantCulture),
+                        ["actionCount"] = evt.ActionIds.Count.ToString(CultureInfo.InvariantCulture)
+                    };
+                    if (!string.IsNullOrWhiteSpace(entry.LanguageName)) evtMeta["pckLanguage"] = entry.LanguageName;
+
+                    events.Add(new ExternalEventDescriptor
+                    {
+                        Id = $"wwise-pck-bnk-{entry.Id}-event-{evt.ObjectId}",
+                        Name = $"Event_{evt.ObjectId}",
+                        StreamIds = linkedStreamIds,
+                        Metadata = evtMeta
+                    });
+                }
+            }
+
+            var resMeta = new Dictionary<string, string>(parsed.Metadata, StringComparer.Ordinal)
+            {
+                ["bankEntryCount"] = bankCount.ToString(CultureInfo.InvariantCulture),
+                ["streamedWemCount"] = streamedCount.ToString(CultureInfo.InvariantCulture),
+                ["externalSourceCount"] = externalCount.ToString(CultureInfo.InvariantCulture),
+                ["discoveredStreamCount"] = streams.Count.ToString(CultureInfo.InvariantCulture)
+            };
+
+            string displayName = !string.IsNullOrWhiteSpace(input.FileName)
+                ? Path.GetFileNameWithoutExtension(input.FileName)
+                : "wwise_package";
+
+            var detection = Detect(input);
+            var descriptor = new ExternalResourceDescriptor
+            {
+                ResourceId = $"wwise-pck:{(input.RelativePath ?? input.FilePath)}",
+                ModuleId = ModuleId,
+                FormatId = PckFormatId,
+                DisplayName = displayName,
+                Kind = ExternalResourceKind.AudioArchive,
+                FilePath = input.FilePath,
+                RelativePath = input.RelativePath,
+                FileSizeBytes = sourceSize,
+                DetectionConfidence = detection.IsMatch ? detection.Confidence : 0.94,
+                IsEncrypted = anyEncrypted,
+                ProtectionStatus = anyEncrypted ? ExternalProtectionStatus.Encrypted : ExternalProtectionStatus.None,
+                Streams = streams,
+                Events = events,
+                Metadata = resMeta,
+                Diagnostics = diagnostics
+            };
+
+            return new ExternalContainerReadResult
             {
                 Success = true,
-                StreamId = stream.Id,
-                WavBytes = outBytes,
-                SampleRate = sampleRate,
-                Channels = channels,
-                BitsPerSample = bitsPerSample,
-                DurationSeconds = duration,
-                IsTruncated = decodeOut.IsTruncated
+                Resource = descriptor,
+                Diagnostics = diagnostics
             };
+        }
+
+        private static void AppendWemMetadata(Dictionary<string, string> streamMeta, WwiseWemInfo? wem)
+        {
+            if (wem == null)
+            {
+                return;
+            }
+
+            streamMeta["formatTag"] = $"0x{wem.FormatTag:X4}";
+            if (wem.HasVorbChunk) streamMeta["hasVorbChunk"] = "true";
+            if (wem.HasJunkChunk) streamMeta["hasJunkChunk"] = "true";
+            if (wem.HasAkdChunk) streamMeta["hasAkdChunk"] = "true";
+            if (wem.HasSeekChunk) streamMeta["hasSeekChunk"] = "true";
+            if (wem.HasXma2Chunk) streamMeta["hasXma2Chunk"] = "true";
+            if (WwiseOpusExtractor.IsOpusFormatTag(wem.FormatTag))
+            {
+                streamMeta["opusFraming"] = wem.OpusFraming.ToString();
+                streamMeta["opusPreSkip"] = wem.OpusPreSkip.ToString(CultureInfo.InvariantCulture);
+                streamMeta["opusPacketCount"] = wem.OpusPacketCount.ToString(CultureInfo.InvariantCulture);
+            }
+            else if (WwiseXma2Extractor.IsXmaFormatTag(wem.FormatTag) || wem.HasXma2Chunk)
+            {
+                streamMeta["xma2NumStreams"] = wem.Xma2NumStreams.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2BytesPerBlock"] = wem.Xma2BytesPerBlock.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2BlockCount"] = wem.Xma2BlockCount.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2PacketCount"] = wem.Xma2PacketCount.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2EncoderVersion"] = wem.Xma2EncoderVersion.ToString(CultureInfo.InvariantCulture);
+                streamMeta["xma2ContainerExtractable"] = "true";
+            }
+        }
+
+        private static string MakeUniqueId(string baseId, HashSet<string> usedIds)
+        {
+            if (usedIds.Add(baseId))
+            {
+                return baseId;
+            }
+
+            int suffix = 2;
+            while (true)
+            {
+                string candidate = $"{baseId}#{suffix.ToString(CultureInfo.InvariantCulture)}";
+                if (usedIds.Add(candidate))
+                {
+                    return candidate;
+                }
+
+                suffix++;
+            }
+        }
+
+        internal static bool TryOpenWemSliceStream(
+            Stream containerStream,
+            long containerLength,
+            string matchPath,
+            ExternalStreamDescriptor stream,
+            ExternalMiddlewareKeyProfileSet? primaryProfiles,
+            ExternalMiddlewareKeyProfileSet? fallbackProfiles,
+            out Stream? wemStream,
+            out long wemLength,
+            out string? error,
+            out bool isProtected)
+        {
+            wemStream = null;
+            wemLength = 0;
+            error = null;
+            isProtected = false;
+
+            string? sourceKind = null;
+            stream.Metadata?.TryGetValue("sourceKind", out sourceKind);
+
+            if (sourceKind is "pck-wem" or "pck-external" or "pck-bnk-wem")
+            {
+                if (stream.Metadata == null
+                    || !stream.Metadata.TryGetValue("pckEntryOffset", out var entryOffStr)
+                    || !stream.Metadata.TryGetValue("pckEntryLength", out var entryLenStr)
+                    || !long.TryParse(entryOffStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long entryOffset)
+                    || !long.TryParse(entryLenStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long entryLength)
+                    || entryOffset < 0
+                    || entryLength <= 0
+                    || entryOffset > containerLength - entryLength)
+                {
+                    error = $"Wwise PCK stream '{stream.Id}' has invalid package entry bounds.";
+                    return false;
+                }
+
+                uint entrySeed = 0;
+                if (stream.Metadata.TryGetValue("pckEntrySeed", out var seedStr))
+                {
+                    uint.TryParse(seedStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out entrySeed);
+                }
+
+                bool isObfuscated = stream.Metadata.TryGetValue("pckObfuscated", out var obfStr)
+                    && obfStr.Equals("true", StringComparison.OrdinalIgnoreCase);
+                stream.Metadata.TryGetValue("pckProfileName", out var profileName);
+
+                WwisePackageEntryKind entryKind = sourceKind switch
+                {
+                    "pck-bnk-wem" => WwisePackageEntryKind.SoundBank,
+                    "pck-external" => WwisePackageEntryKind.ExternalSource,
+                    _ => WwisePackageEntryKind.StreamedWem
+                };
+
+                SeededFnvXorProfile? profile = null;
+                if (isObfuscated)
+                {
+                    profile = ResolveSeededFnvXorProfileForEntry(
+                        containerStream,
+                        entryOffset,
+                        entryLength,
+                        entryKind,
+                        entrySeed,
+                        matchPath,
+                        profileName,
+                        primaryProfiles,
+                        fallbackProfiles);
+
+                    if (profile == null)
+                    {
+                        isProtected = true;
+                        error = $"Wwise PCK stream '{stream.Id}' requires a matching SeededFnvXorProfile.";
+                        return false;
+                    }
+                }
+
+                Stream entrySlice = WwisePackageReader.OpenEntrySlice(
+                    containerStream,
+                    entryOffset,
+                    entryLength,
+                    entryKind,
+                    entrySeed,
+                    profile,
+                    leavePackageOpen: true);
+
+                if (sourceKind == "pck-bnk-wem")
+                {
+                    if (!TryResolveWemSlice(stream, entryLength, out long innerWemOffset, out long innerWemLength))
+                    {
+                        entrySlice.Dispose();
+                        error = $"Wwise PCK SoundBank stream '{stream.Id}' has invalid embedded WEM bounds.";
+                        return false;
+                    }
+
+                    wemStream = new SubStream(entrySlice, innerWemOffset, innerWemLength, leaveOpen: false);
+                    wemLength = innerWemLength;
+                    return true;
+                }
+
+                wemStream = entrySlice;
+                wemLength = entryLength;
+                return true;
+            }
+
+            if (!TryResolveWemSlice(stream, containerLength, out long wemOffset, out long resolvedWemLength))
+            {
+                error = $"Wwise stream '{stream.Id}' has invalid payload bounds.";
+                return false;
+            }
+
+            wemStream = new SubStream(containerStream, wemOffset, resolvedWemLength, leaveOpen: true);
+            wemLength = resolvedWemLength;
+            return true;
+        }
+
+        private static SeededFnvXorProfile? ResolveSeededFnvXorProfileForEntry(
+            Stream containerStream,
+            long entryOffset,
+            long entryLength,
+            WwisePackageEntryKind entryKind,
+            uint entrySeed,
+            string matchPath,
+            string? profileName,
+            ExternalMiddlewareKeyProfileSet? primaryProfiles,
+            ExternalMiddlewareKeyProfileSet? fallbackProfiles)
+        {
+            var candidates = new List<SeededFnvXorProfile>();
+            CollectCandidateProfiles(primaryProfiles, matchPath, profileName, candidates);
+            CollectCandidateProfiles(fallbackProfiles, matchPath, profileName, candidates);
+
+            if (candidates.Count == 0)
+            {
+                return null;
+            }
+
+            if (candidates.Count == 1 || entryLength < 4)
+            {
+                return candidates[0];
+            }
+
+            Span<byte> head4 = stackalloc byte[4];
+            containerStream.Position = entryOffset;
+            if (ReadExactOrEof(containerStream, head4) == 4)
+            {
+                Span<byte> test = stackalloc byte[4];
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    var p = candidates[i];
+                    head4.CopyTo(test);
+                    SeededFnvXorTransform.TransformInPlace(test, entrySeed, 0, p.Multiplier, p.XorConstant);
+                    bool validSig = entryKind == WwisePackageEntryKind.SoundBank
+                        ? (test[0] == (byte)'B' && test[1] == (byte)'K' && test[2] == (byte)'H' && test[3] == (byte)'D')
+                        : (test[0] == (byte)'R' && test[1] == (byte)'I' && test[2] == (byte)'F' && (test[3] == (byte)'F' || test[3] == (byte)'X'));
+                    if (validSig)
+                    {
+                        return p;
+                    }
+                }
+            }
+
+            return candidates[0];
+        }
+
+        private static void CollectCandidateProfiles(
+            ExternalMiddlewareKeyProfileSet? set,
+            string matchPath,
+            string? preferredName,
+            List<SeededFnvXorProfile> destination)
+        {
+            if (set == null || set.SeededFnvXorProfiles.Count == 0)
+            {
+                return;
+            }
+
+            if (!string.IsNullOrWhiteSpace(preferredName))
+            {
+                for (int i = 0; i < set.SeededFnvXorProfiles.Count; i++)
+                {
+                    var p = set.SeededFnvXorProfiles[i];
+                    if (p.Name.Equals(preferredName, StringComparison.OrdinalIgnoreCase) && !destination.Contains(p))
+                    {
+                        destination.Add(p);
+                    }
+                }
+            }
+
+            var resolved = set.ResolveSeededFnvXorProfiles(matchPath);
+            for (int i = 0; i < resolved.Count; i++)
+            {
+                if (!destination.Contains(resolved[i]))
+                {
+                    destination.Add(resolved[i]);
+                }
             }
         }
 
@@ -858,11 +1695,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             string fullRoot = Path.GetFullPath(outputDirectory);
             Directory.CreateDirectory(fullRoot);
 
-            var reservedPaths = SafePathValidator.CreateReservedPathSet();
-            var exportedEntries = new List<ExternalExportedStreamEntry>(descriptor.Streams.Count);
-            var diagnostics = new List<ExternalDiagnostic>();
-
-            using Stream? containerStream = WwiseAudioModule.OpenInputStream(input, limits, out long containerLen, out string? loadError);
+            using Stream? containerStream = WwiseAudioModule.OpenInputStream(input, limits, out _, out string? loadError);
             if (containerStream == null)
             {
                 return new ExternalExportResult
@@ -872,6 +1705,44 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                     ErrorMessage = loadError ?? $"Wwise source file not found: '{input.FilePath}'."
                 };
             }
+
+            string matchPath = !string.IsNullOrWhiteSpace(input.RelativePath) ? input.RelativePath : input.FilePath;
+            return ExportFromStream(containerStream, matchPath, descriptor, fullRoot, options, cancellationToken);
+        }
+
+        internal ExternalExportResult ExportFromStream(
+            Stream containerStream,
+            string matchPath,
+            ExternalResourceDescriptor descriptor,
+            string outputDirectory,
+            ExternalExportOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(containerStream);
+            ArgumentNullException.ThrowIfNull(descriptor);
+            if (!containerStream.CanRead || !containerStream.CanSeek)
+            {
+                throw new ArgumentException("Wwise streaming exporter requires a readable and seekable container stream.", nameof(containerStream));
+            }
+
+            if (string.IsNullOrWhiteSpace(outputDirectory))
+            {
+                return new ExternalExportResult
+                {
+                    Success = false,
+                    ErrorMessage = "Output directory cannot be empty."
+                };
+            }
+
+            options ??= new ExternalExportOptions();
+            var limits = options.Limits ?? ExternalResourceLimits.Default;
+            string fullRoot = Path.GetFullPath(outputDirectory);
+            Directory.CreateDirectory(fullRoot);
+
+            var reservedPaths = SafePathValidator.CreateReservedPathSet();
+            var exportedEntries = new List<ExternalExportedStreamEntry>(descriptor.Streams.Count);
+            var diagnostics = new List<ExternalDiagnostic>();
+            long containerLen = containerStream.Length;
 
             for (int i = 0; i < descriptor.Streams.Count; i++)
             {
@@ -962,10 +1833,25 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         activeSourceLen = companionFs.Length;
                     }
 
-                    if (!WwiseAudioModule.TryResolveWemSlice(stream, activeSourceLen, out long wemOffset, out long wemLength))
+                    if (!WwiseAudioModule.TryOpenWemSliceStream(
+                            activeSourceStream,
+                            activeSourceLen,
+                            matchPath,
+                            stream,
+                            options.KeyProfiles,
+                            _module.KeyProfiles,
+                            out Stream? wemSubStream,
+                            out long wemLength,
+                            out string? sliceError,
+                            out bool sliceProtected)
+                        || wemSubStream == null)
                     {
-                        string reason = $"Wwise stream '{stream.Id}' has invalid payload bounds.";
-                        diagnostics.Add(new ExternalDiagnostic("WWISE_DECODE_FAILED", ExternalDiagnosticSeverity.Warning, reason, stream.Id));
+                        string reason = sliceError ?? $"Wwise stream '{stream.Id}' has invalid payload bounds.";
+                        diagnostics.Add(new ExternalDiagnostic(
+                            sliceProtected ? "EXT_EXPORT_PROTECTED" : "WWISE_DECODE_FAILED",
+                            ExternalDiagnosticSeverity.Warning,
+                            reason,
+                            stream.Id));
                         exportedEntries.Add(new ExternalExportedStreamEntry
                         {
                             StreamId = stream.Id,
@@ -977,7 +1863,8 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         continue;
                     }
 
-                    using var wemSubStream = new SubStream(activeSourceStream, wemOffset, wemLength, leaveOpen: true);
+                    using (wemSubStream)
+                    {
                     var wemInfo = WwiseWemParser.Parse(wemSubStream, limits, cancellationToken);
                     bool isXmaCodec = WwiseXma2Extractor.IsXmaFormatTag(wemInfo.FormatTag) || wemInfo.HasXma2Chunk;
                     bool isOpusCodec = WwiseOpusExtractor.IsOpusFormatTag(wemInfo.FormatTag);
@@ -1085,6 +1972,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
                         LoopChunkWritten = decodeRes.SmplChunkWritten,
                         OutputSizeBytes = decodeRes.BytesWritten
                     });
+                    }
                 }
                 finally
                 {

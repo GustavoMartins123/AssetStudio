@@ -1729,7 +1729,10 @@ namespace AssetStudio.Modding
 
             try
             {
-                return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+                return string.Equals(
+                    ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(left),
+                    ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(right),
+                    StringComparison.OrdinalIgnoreCase);
             }
             catch
             {
@@ -2336,20 +2339,27 @@ namespace AssetStudio.Modding
                     continue;
                 }
 
-                if (!File.Exists(sourcePath))
+                if (!LazyAssetResolutionService.SourcePathExists(sourcePath))
                 {
                     failedPaths.Add(sourcePath);
                     continue;
                 }
 
-                var fullPath = Path.GetFullPath(sourcePath);
+                var fullPath = NormalizeSemanticFullPath(sourcePath);
                 if (seen.Add(fullPath))
                 {
                     sourcePaths.Add(fullPath);
                 }
             }
 
-            sourcePaths.Sort(StringComparer.OrdinalIgnoreCase);
+            sourcePaths.Sort(static (a, b) =>
+            {
+                int standaloneCmp = AssetsManager.IsStandaloneSerializedFilePath(a)
+                    .CompareTo(AssetsManager.IsStandaloneSerializedFilePath(b));
+                return standaloneCmp != 0
+                    ? standaloneCmp
+                    : StringComparer.OrdinalIgnoreCase.Compare(a, b);
+            });
             return sourcePaths;
         }
 
@@ -2628,6 +2638,8 @@ namespace AssetStudio.Modding
             AssetsManager assetsManager,
             IReadOnlyList<SerializedFile> filesForSource)
         {
+            assetsManager.EnsureLearnedTypeTreesForStrippedFiles(filesForSource, LazyConnectionReferenceTypes);
+
             var stats = new SourceConnectionMaterializationResult
             {
                 ObjectsBefore = filesForSource.Sum(file => file.Objects.Count)
@@ -2732,7 +2744,7 @@ namespace AssetStudio.Modding
 
             try
             {
-                return Path.GetFullPath(path);
+                return ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
             }
             catch
             {

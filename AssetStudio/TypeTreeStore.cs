@@ -1,9 +1,11 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace AssetStudio
 {
@@ -13,8 +15,13 @@ namespace AssetStudio
     /// </summary>
     public sealed class TypeTreeStore
     {
+        private readonly record struct LearnedTypeKey(int ClassId, ulong HashLo, ulong HashHi);
+
         private const int HashLength = 16;
         private readonly ConcurrentDictionary<string, TypeTree> trees = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<LearnedTypeKey, TypeTree> learnedTrees = new();
+        private readonly ConcurrentDictionary<LearnedTypeKey, ConcurrentBag<WeakReference<SerializedType>>> pendingStrippedTypes = new();
+        private readonly ConcurrentDictionary<LearnedTypeKey, byte> attemptedUnlearnedProbes = new();
 
         private readonly object externalLock = new();
         private readonly List<ExternalTypeTreeEntry> externalEntries = new();
@@ -25,7 +32,133 @@ namespace AssetStudio
 
         public int Count => trees.Count;
         public int ExternalSchemaEntryCount => externalEntryCount;
-        public bool HasAnySchemas => Count > 0 || ExternalSchemaEntryCount > 0;
+        public int LearnedTypeTreeCount => learnedTrees.Count;
+        public bool HasAnySchemas => Count > 0 || ExternalSchemaEntryCount > 0 || LearnedTypeTreeCount > 0;
+
+        /// <summary>
+        /// Registers a canonical TypeTree learned from a TypeTree-enabled <see cref="SerializedFile"/>
+        /// in the current project session, keyed by exact <c>(classId, oldTypeHash)</c>.
+        /// Automatically backfills any previously loaded stripped <see cref="SerializedType"/> instances
+        /// waiting on the same key without duplicating node lists.
+        /// </summary>
+        public bool RegisterLearnedTypeTree(int classId, ReadOnlySpan<byte> oldTypeHash, TypeTree typeTree)
+        {
+            if (typeTree?.m_Nodes is not { Count: > 0 } || !TryCreateLearnedKey(classId, oldTypeHash, out var key))
+            {
+                return false;
+            }
+
+            bool added = learnedTrees.TryAdd(key, typeTree);
+            attemptedUnlearnedProbes.TryRemove(key, out _);
+            var canonicalTree = added ? typeTree : (learnedTrees.TryGetValue(key, out var existing) ? existing : typeTree);
+
+            if (pendingStrippedTypes.TryRemove(key, out var waiters))
+            {
+                while (waiters.TryTake(out var weakRef))
+                {
+                    if (weakRef.TryGetTarget(out var target))
+                    {
+                        Interlocked.CompareExchange(ref target.m_Type, canonicalTree, null);
+                    }
+                }
+            }
+
+            return added;
+        }
+
+        /// <summary>
+        /// Looks up a previously learned project-wide TypeTree by exact <c>(classId, oldTypeHash)</c>.
+        /// </summary>
+        public bool TryGetLearnedTypeTree(int classId, ReadOnlySpan<byte> oldTypeHash, [NotNullWhen(true)] out TypeTree? typeTree)
+        {
+            typeTree = null;
+            if (!TryCreateLearnedKey(classId, oldTypeHash, out var key))
+            {
+                return false;
+            }
+
+            return learnedTrees.TryGetValue(key, out typeTree) && typeTree.m_Nodes.Count > 0;
+        }
+
+        /// <summary>
+        /// Clears all session-learned TypeTrees and pending stripped-type backfills.
+        /// </summary>
+        public void ClearLearnedTypeTrees()
+        {
+            learnedTrees.Clear();
+            pendingStrippedTypes.Clear();
+            attemptedUnlearnedProbes.Clear();
+        }
+
+        internal bool IsUnlearnedProbeAttempted(int classId, ReadOnlySpan<byte> oldTypeHash)
+        {
+            return TryCreateLearnedKey(classId, oldTypeHash, out var key)
+                && attemptedUnlearnedProbes.ContainsKey(key);
+        }
+
+        internal void MarkUnlearnedProbeAttempted(int classId, ReadOnlySpan<byte> oldTypeHash)
+        {
+            if (TryCreateLearnedKey(classId, oldTypeHash, out var key))
+            {
+                attemptedUnlearnedProbes.TryAdd(key, 0);
+            }
+        }
+
+        /// <summary>
+        /// Attaches a learned TypeTree immediately if already known, or tracks a weak reference
+        /// so that later TypeTree-enabled files in the same session backfill <see cref="SerializedType.m_Type"/>
+        /// automatically without retaining closed files in memory.
+        /// </summary>
+        internal bool AttachOrTrackStrippedType(SerializedType serializedType)
+        {
+            if (serializedType == null || serializedType.m_Type?.m_Nodes is { Count: > 0 } || serializedType.m_OldTypeHash == null)
+            {
+                return false;
+            }
+
+            if (!TryCreateLearnedKey(serializedType.classID, serializedType.m_OldTypeHash, out var key))
+            {
+                return false;
+            }
+
+            if (learnedTrees.TryGetValue(key, out var existing) && existing.m_Nodes.Count > 0)
+            {
+                Interlocked.CompareExchange(ref serializedType.m_Type, existing, null);
+                return true;
+            }
+
+            var waiters = pendingStrippedTypes.GetOrAdd(key, static _ => new ConcurrentBag<WeakReference<SerializedType>>());
+            waiters.Add(new WeakReference<SerializedType>(serializedType));
+
+            // Re-check after enqueueing to close any concurrent registration window.
+            if (learnedTrees.TryGetValue(key, out existing) && existing.m_Nodes.Count > 0)
+            {
+                Interlocked.CompareExchange(ref serializedType.m_Type, existing, null);
+                return true;
+            }
+
+            return false;
+        }
+
+        private static bool TryCreateLearnedKey(int classId, ReadOnlySpan<byte> oldTypeHash, out LearnedTypeKey key)
+        {
+            if (oldTypeHash.Length != HashLength)
+            {
+                key = default;
+                return false;
+            }
+
+            ulong lo = BinaryPrimitives.ReadUInt64LittleEndian(oldTypeHash.Slice(0, 8));
+            ulong hi = BinaryPrimitives.ReadUInt64LittleEndian(oldTypeHash.Slice(8, 8));
+            if (lo == 0 && hi == 0)
+            {
+                key = default;
+                return false;
+            }
+
+            key = new LearnedTypeKey(classId, lo, hi);
+            return true;
+        }
 
         public bool TryGet(byte[] typeTreeHash, [NotNullWhen(true)] out TypeTree? tree)
         {
@@ -43,6 +176,8 @@ namespace AssetStudio
             bool hasHash = hash is { Length: HashLength } && !ExternalTypeTreeEntry.IsAllZeroHash(hash);
             if (hasHash && TryGet(hash!, out var archiveTree))
                 return archiveTree;
+            if (hasHash && TryGetLearnedTypeTree(type.classID, hash!, out var learnedTree))
+                return learnedTree;
             if (externalEntryCount == 0)
                 return null;
 
@@ -225,8 +360,13 @@ namespace AssetStudio
             bool hasNonZeroTypeHash = typeHash != null && typeHash.Length == HashLength && !ExternalTypeTreeEntry.IsAllZeroHash(typeHash);
             bool hasNonZeroScriptHash = scriptHash != null && scriptHash.Length == HashLength && !ExternalTypeTreeEntry.IsAllZeroHash(scriptHash);
 
-            // 1. Exact typeHash match (ExtractTypeTree archive first, then external schemas)
+            // 1. Exact typeHash match (ExtractTypeTree archive first, then session-learned, then external schemas)
             if (hasNonZeroTypeHash && TryGet(typeHash!, out tree))
+            {
+                return true;
+            }
+
+            if (hasNonZeroTypeHash && TryGetLearnedTypeTree(classId, typeHash!, out tree))
             {
                 return true;
             }

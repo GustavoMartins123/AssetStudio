@@ -13,6 +13,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using AssetStudio.Adapters;
+using AssetStudio.Containers;
 
 namespace AssetStudio
 {
@@ -20,6 +21,12 @@ namespace AssetStudio
     {
         [JsonPropertyName("profiles")]
         public List<DecryptionProfile> Profiles { get; set; } = new List<DecryptionProfile>();
+
+        [JsonPropertyName("chunkedCatalogVfs")]
+        public List<ChunkedCatalogVfsProfile>? ChunkedCatalogVfs { get; set; }
+
+        [JsonPropertyName("obfuscatedBundleContainers")]
+        public List<ObfuscatedBundleProfile>? ObfuscatedBundleContainers { get; set; }
     }
 
     public static class DecryptionHelper
@@ -32,7 +39,8 @@ namespace AssetStudio
             PropertyNameCaseInsensitive = true,
             ReadCommentHandling = JsonCommentHandling.Skip,
             AllowTrailingCommas = true,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+            Converters = { new JsonStringEnumConverter() }
         };
 
         // Read lock-free from many loader threads; written only while catalogLock is held.
@@ -48,6 +56,10 @@ namespace AssetStudio
 
         private static readonly object providerLock = new object();
         private static readonly List<DecryptionProfile> registeredProfiles = new List<DecryptionProfile>();
+        private static readonly HashSet<string> registeredChunkedVfsProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> registeredObfuscatedBundleProfileIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly List<string> loadedProfileFilePaths = new List<string>();
+        private static readonly HashSet<string> loadedProfileFilePathSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<IStreamTransformProvider> customProviders = new List<IStreamTransformProvider>();
         private static readonly GameVariantAdapterRegistry variantAdapterRegistry = new GameVariantAdapterRegistry();
         private static readonly HashSet<string> pluginLoadedVariantAdapterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -331,6 +343,16 @@ namespace AssetStudio
             return sb.Length > 0 ? sb.ToString() : "profile";
         }
 
+        public static IReadOnlyList<string> GetLoadedProfileFilePaths()
+        {
+            lock (providerLock)
+            {
+                return loadedProfileFilePaths.Count == 0
+                    ? Array.Empty<string>()
+                    : loadedProfileFilePaths.ToArray();
+            }
+        }
+
         public static int LoadProfilesFromFile(string jsonFilePath)
         {
             if (string.IsNullOrWhiteSpace(jsonFilePath) || !File.Exists(jsonFilePath))
@@ -338,12 +360,78 @@ namespace AssetStudio
                 return 0;
             }
 
-            var items = TryDeserializeProfilesFile(jsonFilePath);
-            for (int i = 0; i < items.Count; i++)
+            var parsed = TryDeserializeProfilesDocument(jsonFilePath);
+            int count = 0;
+
+            for (int i = 0; i < parsed.StreamProfiles.Count; i++)
             {
-                RegisterProfile(items[i]);
+                RegisterProfile(parsed.StreamProfiles[i]);
+                count++;
             }
-            return items.Count;
+
+            for (int i = 0; i < parsed.ChunkedVfsProfiles.Count; i++)
+            {
+                var vfs = parsed.ChunkedVfsProfiles[i];
+                if (!vfs.Validate(out string? error))
+                {
+                    Logger.Warning($"Skipping invalid chunkedCatalogVfs profile '{vfs.ProfileId}' in '{Path.GetFileName(jsonFilePath)}': {error}");
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(vfs.ProfileId))
+                {
+                    vfs.ProfileId = $"chunked-vfs-{Guid.NewGuid():N}".Substring(0, 20);
+                }
+
+                ChunkedCatalogVfsRegistry.RegisterProfile(vfs);
+                lock (providerLock)
+                {
+                    registeredChunkedVfsProfileIds.Add(vfs.ProfileId);
+                }
+                count++;
+            }
+
+            for (int i = 0; i < parsed.ObfuscatedBundleProfiles.Count; i++)
+            {
+                var bundle = parsed.ObfuscatedBundleProfiles[i];
+                if (!bundle.Validate(out string? error))
+                {
+                    Logger.Warning($"Skipping invalid obfuscatedBundleContainer profile '{bundle.Id}' in '{Path.GetFileName(jsonFilePath)}': {error}");
+                    continue;
+                }
+
+                if (string.IsNullOrWhiteSpace(bundle.Id))
+                {
+                    bundle.Id = $"obfuscated-bundle-{Guid.NewGuid():N}".Substring(0, 26);
+                }
+
+                ObfuscatedBundleRegistry.RegisterProfile(bundle);
+                lock (providerLock)
+                {
+                    registeredObfuscatedBundleProfileIds.Add(bundle.Id);
+                }
+                count++;
+            }
+
+            if (count > 0 || parsed.HasMiddlewareSections)
+            {
+                try
+                {
+                    string fullPath = Path.GetFullPath(jsonFilePath);
+                    lock (providerLock)
+                    {
+                        if (loadedProfileFilePathSet.Add(fullPath))
+                        {
+                            loadedProfileFilePaths.Add(fullPath);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return count;
         }
 
         public static int ImportProfilesFromFile(string jsonFilePath, bool saveToUserDirectory = true, string? userDirectory = null)
@@ -368,9 +456,22 @@ namespace AssetStudio
             return items.Count;
         }
 
+        private readonly record struct ParsedProfilesDocument(
+            List<DecryptionProfile> StreamProfiles,
+            List<ChunkedCatalogVfsProfile> ChunkedVfsProfiles,
+            List<ObfuscatedBundleProfile> ObfuscatedBundleProfiles,
+            bool HasMiddlewareSections);
+
         private static List<DecryptionProfile> TryDeserializeProfilesFile(string jsonFilePath)
+            => TryDeserializeProfilesDocument(jsonFilePath).StreamProfiles;
+
+        private static ParsedProfilesDocument TryDeserializeProfilesDocument(string jsonFilePath)
         {
-            var result = new List<DecryptionProfile>();
+            var streamProfiles = new List<DecryptionProfile>();
+            var chunkedVfsProfiles = new List<ChunkedCatalogVfsProfile>();
+            var obfuscatedBundleProfiles = new List<ObfuscatedBundleProfile>();
+            bool hasMiddlewareSections = false;
+
             try
             {
                 string text = File.ReadAllText(jsonFilePath);
@@ -380,7 +481,7 @@ namespace AssetStudio
                     var list = JsonSerializer.Deserialize<List<DecryptionProfile>>(text, ProfileJsonOptions);
                     if (list != null)
                     {
-                        result.AddRange(list.Where(static p => p != null));
+                        streamProfiles.AddRange(list.Where(static p => p != null));
                     }
                 }
                 else if (trimmed.StartsWith("{", StringComparison.Ordinal))
@@ -391,21 +492,62 @@ namespace AssetStudio
                         AllowTrailingCommas = true
                     });
 
-                    if (doc.RootElement.TryGetProperty("profiles", out var profilesElem)
+                    var root = doc.RootElement;
+                    string? rootId = TryGetStringPropertyIgnoreCase(root, "id");
+                    bool rootDisabled = TryGetBoolPropertyIgnoreCase(root, "enabled", out bool rootEnabled) && !rootEnabled;
+                    bool hasContainerOrCollectionSection = false;
+
+                    if (TryGetPropertyIgnoreCase(root, "profiles", out var profilesElem)
                         && profilesElem.ValueKind == JsonValueKind.Array)
                     {
-                        var collection = JsonSerializer.Deserialize<DecryptionProfileCollectionDocument>(text, ProfileJsonOptions);
-                        if (collection?.Profiles != null)
+                        hasContainerOrCollectionSection = true;
+                        var list = JsonSerializer.Deserialize<List<DecryptionProfile>>(profilesElem.GetRawText(), ProfileJsonOptions);
+                        if (list != null)
                         {
-                            result.AddRange(collection.Profiles.Where(static p => p != null));
+                            streamProfiles.AddRange(list.Where(static p => p != null));
                         }
                     }
-                    else
+
+                    if (TryGetPropertyIgnoreCase(root, "chunkedCatalogVfs", out var vfsElem))
+                    {
+                        hasContainerOrCollectionSection = true;
+                        ParseChunkedVfsSection(vfsElem, rootId, rootDisabled, chunkedVfsProfiles);
+                    }
+
+                    if (TryGetPropertyIgnoreCase(root, "obfuscatedBundleContainers", out var bundlesElem))
+                    {
+                        hasContainerOrCollectionSection = true;
+                        ParseObfuscatedBundleSection(bundlesElem, rootId, rootDisabled, obfuscatedBundleProfiles);
+                    }
+
+                    if (TryGetPropertyIgnoreCase(root, "obfuscatedBundleContainer", out var singleBundleElem))
+                    {
+                        hasContainerOrCollectionSection = true;
+                        ParseObfuscatedBundleSection(singleBundleElem, rootId, rootDisabled, obfuscatedBundleProfiles);
+                    }
+
+                    if (TryGetPropertyIgnoreCase(root, "seededFnvXorProfiles", out _)
+                        || TryGetPropertyIgnoreCase(root, "wwisePckKeys", out _)
+                        || TryGetPropertyIgnoreCase(root, "xxteaTextProfiles", out _)
+                        || TryGetPropertyIgnoreCase(root, "xxteaKeys", out _)
+                        || TryGetPropertyIgnoreCase(root, "criwareHcaKeys", out _)
+                        || TryGetPropertyIgnoreCase(root, "fmodFsbKeys", out _))
+                    {
+                        hasMiddlewareSections = true;
+                        hasContainerOrCollectionSection = true;
+                    }
+
+                    bool isExternalVariantDocument = TryGetPropertyIgnoreCase(root, "schemaVersion", out _)
+                        && (TryGetPropertyIgnoreCase(root, "streamTransform", out _)
+                            || TryGetPropertyIgnoreCase(root, "chunkedCatalogVfs", out _)
+                            || TryGetPropertyIgnoreCase(root, "obfuscatedBundleContainer", out _));
+
+                    if (!hasContainerOrCollectionSection && !isExternalVariantDocument)
                     {
                         var single = JsonSerializer.Deserialize<DecryptionProfile>(text, ProfileJsonOptions);
                         if (single != null)
                         {
-                            result.Add(single);
+                            streamProfiles.Add(single);
                         }
                     }
                 }
@@ -415,7 +557,124 @@ namespace AssetStudio
                 Logger.Warning($"Failed to parse decryption profile file '{Path.GetFileName(jsonFilePath)}': {ex.Message}");
             }
 
-            return result;
+            return new ParsedProfilesDocument(
+                streamProfiles,
+                chunkedVfsProfiles,
+                obfuscatedBundleProfiles,
+                hasMiddlewareSections);
+        }
+
+        private static void ParseChunkedVfsSection(
+            JsonElement element,
+            string? fallbackId,
+            bool forceDisabled,
+            List<ChunkedCatalogVfsProfile> destination)
+        {
+            if (element.ValueKind == JsonValueKind.Array)
+            {
+                var list = JsonSerializer.Deserialize<List<ChunkedCatalogVfsProfile>>(element.GetRawText(), ProfileJsonOptions);
+                if (list != null)
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i];
+                        if (item == null) continue;
+                        if (forceDisabled) item.Enabled = false;
+                        destination.Add(item);
+                    }
+                }
+            }
+            else if (element.ValueKind == JsonValueKind.Object)
+            {
+                var single = JsonSerializer.Deserialize<ChunkedCatalogVfsProfile>(element.GetRawText(), ProfileJsonOptions);
+                if (single != null)
+                {
+                    if (string.IsNullOrWhiteSpace(single.ProfileId) && !string.IsNullOrWhiteSpace(fallbackId))
+                    {
+                        single.ProfileId = fallbackId;
+                    }
+                    if (forceDisabled) single.Enabled = false;
+                    destination.Add(single);
+                }
+            }
+        }
+
+        private static void ParseObfuscatedBundleSection(
+            JsonElement element,
+            string? fallbackId,
+            bool forceDisabled,
+            List<ObfuscatedBundleProfile> destination)
+        {
+            if (element.ValueKind == JsonValueKind.Array)
+            {
+                var list = JsonSerializer.Deserialize<List<ObfuscatedBundleProfile>>(element.GetRawText(), ProfileJsonOptions);
+                if (list != null)
+                {
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        var item = list[i];
+                        if (item == null) continue;
+                        if (forceDisabled) item.Enabled = false;
+                        destination.Add(item);
+                    }
+                }
+            }
+            else if (element.ValueKind == JsonValueKind.Object)
+            {
+                var single = JsonSerializer.Deserialize<ObfuscatedBundleProfile>(element.GetRawText(), ProfileJsonOptions);
+                if (single != null)
+                {
+                    if (string.IsNullOrWhiteSpace(single.Id) && !string.IsNullOrWhiteSpace(fallbackId))
+                    {
+                        single.Id = fallbackId;
+                    }
+                    if (forceDisabled) single.Enabled = false;
+                    destination.Add(single);
+                }
+            }
+        }
+
+        private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+        {
+            if (obj.ValueKind == JsonValueKind.Object)
+            {
+                if (obj.TryGetProperty(name, out value))
+                {
+                    return true;
+                }
+
+                foreach (var prop in obj.EnumerateObject())
+                {
+                    if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        value = prop.Value;
+                        return true;
+                    }
+                }
+            }
+
+            value = default;
+            return false;
+        }
+
+        private static string? TryGetStringPropertyIgnoreCase(JsonElement obj, string name)
+        {
+            return TryGetPropertyIgnoreCase(obj, name, out var elem) && elem.ValueKind == JsonValueKind.String
+                ? elem.GetString()
+                : null;
+        }
+
+        private static bool TryGetBoolPropertyIgnoreCase(JsonElement obj, string name, out bool result)
+        {
+            if (TryGetPropertyIgnoreCase(obj, name, out var elem)
+                && (elem.ValueKind == JsonValueKind.True || elem.ValueKind == JsonValueKind.False))
+            {
+                result = elem.GetBoolean();
+                return true;
+            }
+
+            result = false;
+            return false;
         }
 
         public static int LoadProfilesFromDirectory(string directoryPath)
@@ -530,6 +789,7 @@ namespace AssetStudio
             profiles += LoadProfilesFromFile(Path.Combine(appBase, "decryption_profiles.json"));
             profiles += LoadProfilesFromDirectory(Path.Combine(appBase, "DecryptionProfiles"));
             profiles += LoadProfilesFromDirectory(GetUserDecryptionProfilesDirectory());
+            profiles += LoadProfilesFromDirectory(Profiles.ExternalVariantProfileRegistry.GetDefaultProfilesDirectory());
 
             if (!string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
             {
@@ -544,9 +804,17 @@ namespace AssetStudio
 
         public static (int ProfilesLoaded, int PluginsLoaded) ReloadLocalProfilesAndPlugins(string? projectRoot = null)
         {
+            string[] vfsIdsToRemove;
+            string[] bundleIdsToRemove;
             lock (providerLock)
             {
                 registeredProfiles.Clear();
+                vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
+                registeredChunkedVfsProfileIds.Clear();
+                bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
+                registeredObfuscatedBundleProfileIds.Clear();
+                loadedProfileFilePaths.Clear();
+                loadedProfileFilePathSet.Clear();
                 customProviders.Clear();
                 foreach (var adapterId in pluginLoadedVariantAdapterIds)
                 {
@@ -557,7 +825,21 @@ namespace AssetStudio
                 activePipeline = BuildDefaultPipeline();
             }
 
+            UnregisterLoadedContainerProfiles(vfsIdsToRemove, bundleIdsToRemove);
             return LoadLocalProfilesAndPlugins(projectRoot);
+        }
+
+        private static void UnregisterLoadedContainerProfiles(string[] vfsIds, string[] bundleIds)
+        {
+            for (int i = 0; i < vfsIds.Length; i++)
+            {
+                ChunkedCatalogVfsRegistry.UnregisterProfile(vfsIds[i]);
+            }
+
+            for (int i = 0; i < bundleIds.Length; i++)
+            {
+                ObfuscatedBundleRegistry.UnregisterProfile(bundleIds[i]);
+            }
         }
 
         private sealed class DecryptionPluginLoadContext : AssemblyLoadContext
@@ -616,13 +898,24 @@ namespace AssetStudio
         {
             ClearSessionCaches();
 
+            string[] vfsIdsToRemove;
+            string[] bundleIdsToRemove;
             lock (providerLock)
             {
                 registeredProfiles.Clear();
+                vfsIdsToRemove = registeredChunkedVfsProfileIds.ToArray();
+                registeredChunkedVfsProfileIds.Clear();
+                bundleIdsToRemove = registeredObfuscatedBundleProfileIds.ToArray();
+                registeredObfuscatedBundleProfileIds.Clear();
+                loadedProfileFilePaths.Clear();
+                loadedProfileFilePathSet.Clear();
                 customProviders.Clear();
                 loadedPluginAssemblies.Clear();
                 activePipeline = BuildDefaultPipeline();
             }
+
+            UnregisterLoadedContainerProfiles(vfsIdsToRemove, bundleIdsToRemove);
+            ChunkedCatalogVfsRegistry.ClearCachedReaders();
         }
 
         public static Stream? CheckAndDecryptStream(Stream? stream, string? filePath)

@@ -6,6 +6,7 @@ using System.IO;
 using System.IO.Enumeration;
 using System.Linq;
 using System.Text;
+using AssetStudio.Containers;
 
 namespace AssetStudio.Profiles
 {
@@ -35,6 +36,8 @@ namespace AssetStudio.Profiles
     {
         private readonly object _sync = new();
         private readonly Dictionary<string, RegisteredExternalVariantProfile> _profiles = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, (string? ChunkedVfsProfileId, IDisposable? ObfuscatedBundleRegistration)> _containerRegistrations =
+            new(StringComparer.OrdinalIgnoreCase);
 
         public static string GetDefaultProfilesDirectory()
             => Path.Combine(DecryptionHelper.GetUserDataDirectory(), "VariantProfiles");
@@ -56,13 +59,62 @@ namespace AssetStudio.Profiles
                 return validation;
             }
 
+            string? oldVfsId = null;
+            IDisposable? oldBundleReg = null;
+            string? newVfsId = null;
+            IDisposable? newBundleReg = null;
+
             lock (_sync)
             {
+                if (_containerRegistrations.Remove(profile.Id, out var prev))
+                {
+                    oldVfsId = prev.ChunkedVfsProfileId;
+                    oldBundleReg = prev.ObfuscatedBundleRegistration;
+                }
+
                 _profiles[profile.Id] = new RegisteredExternalVariantProfile(
                     profile,
                     sourcePath is null ? null : Path.GetFullPath(sourcePath),
                     rootDir,
                     validation);
+            }
+
+            if (!string.IsNullOrEmpty(oldVfsId))
+            {
+                ChunkedCatalogVfsRegistry.UnregisterProfile(oldVfsId);
+            }
+            oldBundleReg?.Dispose();
+
+            if (profile.Enabled)
+            {
+                if (profile.ChunkedCatalogVfs is { Enabled: true } vfsProfile)
+                {
+                    var vfsCopy = vfsProfile.Clone();
+                    if (string.IsNullOrWhiteSpace(vfsCopy.ProfileId))
+                    {
+                        vfsCopy.ProfileId = profile.Id;
+                    }
+                    ChunkedCatalogVfsRegistry.RegisterProfile(vfsCopy);
+                    newVfsId = vfsCopy.ProfileId;
+                }
+
+                if (profile.ObfuscatedBundleContainer is { Enabled: true } bundleProfile)
+                {
+                    var bundleCopy = bundleProfile.Clone();
+                    if (string.IsNullOrWhiteSpace(bundleCopy.Id))
+                    {
+                        bundleCopy.Id = profile.Id;
+                    }
+                    newBundleReg = ObfuscatedBundleRegistry.RegisterProfile(bundleCopy);
+                }
+
+                if (!string.IsNullOrEmpty(newVfsId) || newBundleReg != null)
+                {
+                    lock (_sync)
+                    {
+                        _containerRegistrations[profile.Id] = (newVfsId, newBundleReg);
+                    }
+                }
             }
 
             return validation;
@@ -75,10 +127,28 @@ namespace AssetStudio.Profiles
                 return false;
             }
 
+            string key = profileId.Trim();
+            bool removed;
+            string? vfsId = null;
+            IDisposable? bundleReg = null;
+
             lock (_sync)
             {
-                return _profiles.Remove(profileId.Trim());
+                removed = _profiles.Remove(key);
+                if (_containerRegistrations.Remove(key, out var reg))
+                {
+                    vfsId = reg.ChunkedVfsProfileId;
+                    bundleReg = reg.ObfuscatedBundleRegistration;
+                }
             }
+
+            if (!string.IsNullOrEmpty(vfsId))
+            {
+                ChunkedCatalogVfsRegistry.UnregisterProfile(vfsId);
+            }
+            bundleReg?.Dispose();
+
+            return removed;
         }
 
         public bool TryGet(string profileId, out RegisteredExternalVariantProfile? entry)

@@ -10,6 +10,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using AssetStudio.Containers;
 
 namespace AssetStudio
 {
@@ -243,7 +244,6 @@ namespace AssetStudio
             };
 
             var files = ImportHelper.GetFilesSafe(path, "*.*", true);
-            int totalFilesCount = files.Length;
 
             var filesBag = new ConcurrentBag<ScannedFileInfo>();
             var sampleBundles = new ConcurrentBag<string>();
@@ -259,7 +259,95 @@ namespace AssetStudio
             int errorCount = 0;
             long bundleBytesOnDisk = 0;
 
-            int scannedCount = 0;
+            string[] physicalFilesToScan = files;
+            IReadOnlyDictionary<string, StreamEncryptionBarrier>? unconfiguredVfsBarriers = null;
+            IReadOnlySet<string>? unconfiguredVfsChunks = null;
+
+            if (ChunkedCatalogVfsRegistry.TryOpenRoot(result.RootPath, out var vfsReader, cancellationToken) && vfsReader != null)
+            {
+                using (vfsReader)
+                {
+                    var consumed = vfsReader.ConsumedPhysicalFiles;
+                    if (consumed.Count > 0)
+                    {
+                        var remaining = new List<string>(files.Length);
+                        for (int i = 0; i < files.Length; i++)
+                        {
+                            if (!consumed.Contains(NormalizePathKey(files[i])))
+                            {
+                                remaining.Add(files[i]);
+                            }
+                        }
+                        physicalFilesToScan = remaining.ToArray();
+                    }
+
+                    var vfsProfile = vfsReader.Profile;
+                    string appliedVfsProvider = string.IsNullOrWhiteSpace(vfsProfile.ProfileId)
+                        ? "ChunkedCatalogVfs"
+                        : $"ChunkedCatalogVfs:{vfsProfile.ProfileId}";
+
+                    int entryCount = vfsReader.EntryCount;
+                    for (int i = 0; i < entryCount; i++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        if (!vfsReader.IsEntryBackedOnDisk(i))
+                        {
+                            continue;
+                        }
+
+                        var entry = vfsReader.GetEntry(i);
+                        var chunkInfo = vfsReader.GetChunkInfo(entry.ChunkIndex);
+                        string relPath = vfsReader.GetRelativePath(i);
+                        string virtualPath = ArchiveContainerReader.FormatVirtualPath(chunkInfo.PhysicalPath, relPath);
+                        ProjectFileKind entryKind = ClassifyChunkedVfsEntryKind(relPath, vfsProfile);
+                        ulong virtualSampleHash = ComputeVirtualEntrySampleHash(chunkInfo.ChunkMd5Hex, entry.Offset, entry.Length);
+
+                        var vfsInfo = new ScannedFileInfo
+                        {
+                            Path = virtualPath,
+                            Size = entry.Length,
+                            LastWriteTimeUtcTicks = chunkInfo.LastWriteTimeUtcTicks,
+                            ContentSampleHash = virtualSampleHash,
+                            Kind = entryKind,
+                            AppliedDecryptionProvider = appliedVfsProvider
+                        };
+
+                        filesBag.Add(vfsInfo);
+                        totalFiles++;
+                        totalBytes += entry.Length;
+
+                        switch (entryKind)
+                        {
+                            case ProjectFileKind.UnityBundle:
+                                unityBundleCount++;
+                                bundleBytesOnDisk += entry.Length;
+                                if (sampleBundles.Count < MaxSamples)
+                                {
+                                    sampleBundles.Add(virtualPath);
+                                }
+                                break;
+                            case ProjectFileKind.SerializedFile:
+                                serializedFileCount++;
+                                break;
+                            case ProjectFileKind.ResourceFile:
+                                resourceFileCount++;
+                                break;
+                            default:
+                                otherFileCount++;
+                                break;
+                        }
+                    }
+                }
+            }
+            else if (ChunkedCatalogVfsRegistry.HasChunkedCatalogFilesWithoutProfile(result.RootPath, files, out var barrierInfo)
+                     && barrierInfo != null)
+            {
+                unconfiguredVfsBarriers = barrierInfo.BarriersByCatalogPath;
+                unconfiguredVfsChunks = barrierInfo.ChunkPaths;
+            }
+
+            int totalFilesCount = physicalFilesToScan.Length + totalFiles;
+            int scannedCount = totalFiles;
             int lastReportedCount = 0;
 
             var parallelOptions = new System.Threading.Tasks.ParallelOptions
@@ -268,7 +356,7 @@ namespace AssetStudio
                 MaxDegreeOfParallelism = AssetsManager.GetConfiguredThreadCount("ASSETSTUDIO_SCAN_THREADS", 0.6)
             };
 
-            System.Threading.Tasks.Parallel.ForEach(files, parallelOptions, file =>
+            System.Threading.Tasks.Parallel.ForEach(physicalFilesToScan, parallelOptions, file =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -290,14 +378,37 @@ namespace AssetStudio
                     length = info.Length;
                     lastWriteUtcTicks = info.LastWriteTimeUtc.Ticks;
 
-                    var detection = DetectFileKindExtended(file, length);
-                    kind = detection.Kind;
-                    contentSampleHash = detection.ContentSampleHash;
-                    bundleSig = detection.BundleSignature;
-                    bundleVer = detection.BundleVersion;
-                    bundleUnityVer = detection.BundleUnityVersion;
-                    appliedProvider = detection.AppliedDecryptionProvider;
-                    barrier = detection.EncryptionBarrier;
+                    string? normalizedFileKey = (unconfiguredVfsBarriers != null || unconfiguredVfsChunks != null)
+                        ? NormalizePathKey(file)
+                        : null;
+
+                    if (unconfiguredVfsBarriers != null
+                        && normalizedFileKey != null
+                        && unconfiguredVfsBarriers.TryGetValue(normalizedFileKey, out var vfsBarrier))
+                    {
+                        kind = ProjectFileKind.Encrypted;
+                        barrier = vfsBarrier;
+                        contentSampleHash = XxHash64.ComputeHeadFileSampleHash(file, length);
+                    }
+                    else if (unconfiguredVfsChunks != null
+                             && normalizedFileKey != null
+                             && unconfiguredVfsChunks.Contains(normalizedFileKey))
+                    {
+                        // Chunk container blob belonging to an unconfigured encrypted VFS group:
+                        // avoid opening/reading chunk payloads or emitting duplicate entropy barriers.
+                        kind = ProjectFileKind.Other;
+                    }
+                    else
+                    {
+                        var detection = DetectFileKindExtended(file, length);
+                        kind = detection.Kind;
+                        contentSampleHash = detection.ContentSampleHash;
+                        bundleSig = detection.BundleSignature;
+                        bundleVer = detection.BundleVersion;
+                        bundleUnityVer = detection.BundleUnityVersion;
+                        appliedProvider = detection.AppliedDecryptionProvider;
+                        barrier = detection.EncryptionBarrier;
+                    }
                 }
                 catch (IOException)
                 {
@@ -464,13 +575,53 @@ namespace AssetStudio
             }
 
             var pathComparer = caseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            bool baselineHasVirtualEntries = false;
             var baselineByKey = new Dictionary<string, ScannedFileInfo>(baselineScan.Files.Count, pathComparer);
             foreach (var item in baselineScan.Files)
             {
                 if (!string.IsNullOrWhiteSpace(item.Path))
                 {
+                    if (item.Path.IndexOf('!') > 0)
+                    {
+                        baselineHasVirtualEntries = true;
+                    }
                     baselineByKey[NormalizePathKey(item.Path)] = item;
                 }
+            }
+
+            if (baselineHasVirtualEntries)
+            {
+                var fresh = ScanFolder(path, cancellationToken);
+                var seenFreshKeys = new HashSet<string>(pathComparer);
+                foreach (var item in fresh.Files)
+                {
+                    var key = NormalizePathKey(item.Path);
+                    seenFreshKeys.Add(key);
+                    if (!baselineByKey.TryGetValue(key, out var prev))
+                    {
+                        revalidation.AddedFiles.Add(item.Path);
+                    }
+                    else if (prev.Size != item.Size
+                             || prev.LastWriteTimeUtcTicks != item.LastWriteTimeUtcTicks
+                             || prev.ContentSampleHash != item.ContentSampleHash)
+                    {
+                        revalidation.ModifiedFiles.Add(item.Path);
+                    }
+                }
+
+                foreach (var kvp in baselineByKey)
+                {
+                    if (!seenFreshKeys.Contains(kvp.Key))
+                    {
+                        revalidation.DeletedFiles.Add(kvp.Value.Path);
+                    }
+                }
+
+                revalidation.IsUnchanged = revalidation.AddedFiles.Count == 0
+                    && revalidation.ModifiedFiles.Count == 0
+                    && revalidation.DeletedFiles.Count == 0;
+                revalidation.CurrentScanResult = revalidation.IsUnchanged ? baselineScan : fresh;
+                return revalidation;
             }
 
             HashSet<string>? dirtyKeySet = null;
@@ -738,6 +889,11 @@ namespace AssetStudio
 
         private static string NormalizePathKey(string path)
         {
+            if (path.IndexOf('!') > 0)
+            {
+                return ArchiveContainerReader.NormalizeVirtualOrPhysicalPath(path);
+            }
+
             try
             {
                 return Path.GetFullPath(path);
@@ -748,10 +904,54 @@ namespace AssetStudio
             }
         }
 
+        private static ProjectFileKind ClassifyChunkedVfsEntryKind(string relativePath, ChunkedCatalogVfsProfile profile)
+        {
+            string ext = Path.GetExtension(relativePath);
+            if (profile.IsUnityBundleExtension(ext))
+            {
+                return ProjectFileKind.UnityBundle;
+            }
+
+            if (ext.Equals(".resS", StringComparison.OrdinalIgnoreCase)
+                || ext.Equals(".resource", StringComparison.OrdinalIgnoreCase))
+            {
+                return ProjectFileKind.ResourceFile;
+            }
+
+            if (ext.Equals(".assets", StringComparison.OrdinalIgnoreCase))
+            {
+                return ProjectFileKind.SerializedFile;
+            }
+
+            return ProjectFileKind.Other;
+        }
+
+        private static ulong ComputeVirtualEntrySampleHash(string chunkMd5Hex, long offset, long length)
+        {
+            const ulong fnvOffsetBasis = 14695981039346656037UL;
+            const ulong fnvPrime = 1099511628211UL;
+            ulong hash = fnvOffsetBasis;
+            if (!string.IsNullOrEmpty(chunkMd5Hex))
+            {
+                for (int i = 0; i < chunkMd5Hex.Length; i++)
+                {
+                    hash ^= (byte)chunkMd5Hex[i];
+                    hash *= fnvPrime;
+                }
+            }
+            hash ^= (ulong)offset;
+            hash *= fnvPrime;
+            hash ^= (ulong)length;
+            hash *= fnvPrime;
+            return hash;
+        }
+
         public static string? ComputeDecryptionContextDigest()
         {
             var profiles = DecryptionHelper.GetRegisteredProfiles();
             var customProviders = DecryptionHelper.GetCustomProviders();
+            bool hasVfsProfiles = ChunkedCatalogVfsRegistry.HasEnabledProfiles();
+            bool hasObfuscatedBundleProfiles = ObfuscatedBundleRegistry.HasEnabledProfiles();
 
             List<DecryptionProfile>? enabledProfiles = null;
             for (var i = 0; i < profiles.Count; i++)
@@ -763,7 +963,10 @@ namespace AssetStudio
                 }
             }
 
-            if ((enabledProfiles == null || enabledProfiles.Count == 0) && customProviders.Count == 0)
+            if ((enabledProfiles == null || enabledProfiles.Count == 0)
+                && customProviders.Count == 0
+                && !hasVfsProfiles
+                && !hasObfuscatedBundleProfiles)
             {
                 return null;
             }
@@ -859,6 +1062,16 @@ namespace AssetStudio
                     AppendUtf8(hasher, provider.GetType().FullName ?? string.Empty);
                     AppendUtf8(hasher, "\0");
                 }
+            }
+
+            if (hasVfsProfiles)
+            {
+                ChunkedCatalogVfsRegistry.AppendDigestContribution(hasher);
+            }
+
+            if (hasObfuscatedBundleProfiles)
+            {
+                ObfuscatedBundleRegistry.AppendDigestContribution(hasher);
             }
 
             return Convert.ToHexStringLower(hasher.GetHashAndReset());

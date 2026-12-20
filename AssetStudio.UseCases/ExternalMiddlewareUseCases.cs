@@ -216,6 +216,45 @@ public sealed class ExternalMiddlewareUseCases
         return true;
     }
 
+    public int LoadKeyProfilesFromLoadedDecryptionProfiles()
+    {
+        return MergeKeyProfilesFromFiles(DecryptionHelper.GetLoadedProfileFilePaths());
+    }
+
+    public int MergeKeyProfilesFromFiles(IEnumerable<string>? filePaths)
+    {
+        if (filePaths == null)
+        {
+            return 0;
+        }
+
+        ExternalMiddlewareKeyProfileSet merged = _keyProfiles;
+        int addedProfiles = 0;
+
+        foreach (string path in filePaths)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            {
+                continue;
+            }
+
+            if (ExternalMiddlewareKeyProfileSet.TryLoadFromFile(path, out var parsed, out _)
+                && parsed != null
+                && parsed.HasAnyKeys)
+            {
+                merged = merged.Merge(parsed);
+                addedProfiles += parsed.TotalProfileCount;
+            }
+        }
+
+        if (addedProfiles > 0)
+        {
+            SetKeyProfiles(merged);
+        }
+
+        return addedProfiles;
+    }
+
     private void ApplyKeyProfilesToRegisteredModules(ExternalMiddlewareKeyProfileSet profiles)
     {
         var effective = profiles.HasAnyKeys ? profiles : null;
@@ -227,6 +266,11 @@ public sealed class ExternalMiddlewareUseCases
         if (_registry.GetModule(FmodAudioModule.DefaultModuleId) is FmodAudioModule fmodModule)
         {
             fmodModule.KeyProfiles = effective;
+        }
+
+        if (_registry.GetModule(WwiseAudioModule.DefaultModuleId) is WwiseAudioModule wwiseModule)
+        {
+            wwiseModule.KeyProfiles = effective;
         }
     }
 

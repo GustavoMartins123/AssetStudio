@@ -185,7 +185,8 @@ namespace AssetStudio.Indexing
                 return string.Empty;
             }
 
-            if (!string.IsNullOrWhiteSpace(file.Path))
+            if (!string.IsNullOrWhiteSpace(file.Path)
+                && !ArchiveContainerReader.TrySplitVirtualPath(file.Path, out _, out _))
             {
                 try
                 {

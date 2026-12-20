@@ -4,6 +4,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 
 namespace AssetStudio
 {
@@ -34,6 +35,19 @@ namespace AssetStudio
         public PackedIntVector m_Triangles;
         public PackedIntVector? m_Colors;
         public uint m_UVInfo;
+
+        public CompressedMesh()
+        {
+            m_Vertices = new PackedFloatVector();
+            m_UV = new PackedFloatVector();
+            m_Normals = new PackedFloatVector();
+            m_Tangents = new PackedFloatVector();
+            m_Weights = new PackedIntVector();
+            m_NormalSigns = new PackedIntVector();
+            m_TangentSigns = new PackedIntVector();
+            m_BoneIndices = new PackedIntVector();
+            m_Triangles = new PackedIntVector();
+        }
 
         public CompressedMesh(ObjectReader reader)
         {
@@ -109,6 +123,18 @@ namespace AssetStudio
         public byte format;
         public byte dimension;
 
+        // Unity stores the source dimension in the high nibble for padded attributes.
+        internal byte dimensionFlags;
+        internal byte SerializedDimension
+        {
+            get => (byte)(dimensionFlags | dimension);
+            set
+            {
+                dimensionFlags = (byte)(value & 0xF0);
+                dimension = (byte)(value & 0x0F);
+            }
+        }
+
         public ChannelInfo() { }
 
         public ChannelInfo(ObjectReader reader)
@@ -116,7 +142,7 @@ namespace AssetStudio
             stream = reader.ReadByte();
             offset = reader.ReadByte();
             format = reader.ReadByte();
-            dimension = (byte)(reader.ReadByte() & 0xF);
+            SerializedDimension = reader.ReadByte();
         }
     }
 
@@ -213,7 +239,7 @@ namespace AssetStudio
             reader.AlignStream();
         }
 
-        private void GetStreams(int[] version)
+        internal void GetStreams(int[] version)
         {
             var streamCount = m_Channels.Length > 0 ? m_Channels.Max(x => x.stream) + 1 : 0;
             m_Streams = new StreamInfo[streamCount];
@@ -355,6 +381,8 @@ namespace AssetStudio
         public Vector3 tangent;
         public uint index;
 
+        public BlendShapeVertex() { }
+
         public BlendShapeVertex(ObjectReader reader)
         {
             vertex = reader.ReadVector3();
@@ -370,6 +398,8 @@ namespace AssetStudio
         public uint vertexCount;
         public bool hasNormals;
         public bool hasTangents;
+
+        public MeshBlendShape() { }
 
         public MeshBlendShape(ObjectReader reader)
         {
@@ -402,6 +432,11 @@ namespace AssetStudio
         public int frameIndex;
         public int frameCount;
 
+        public MeshBlendShapeChannel()
+        {
+            name = string.Empty;
+        }
+
         public MeshBlendShapeChannel(ObjectReader reader)
         {
             name = reader.ReadAlignedString();
@@ -417,6 +452,8 @@ namespace AssetStudio
         public MeshBlendShape[] shapes = Array.Empty<MeshBlendShape>();
         public MeshBlendShapeChannel[] channels = Array.Empty<MeshBlendShapeChannel>();
         public float[] fullWeights = Array.Empty<float>();
+
+        public BlendShapeData() { }
 
         public BlendShapeData(ObjectReader reader)
         {
@@ -565,6 +602,7 @@ namespace AssetStudio
         public TuanjieVirtualGeometryDecodedMesh? DecodedVirtualGeometry { get; private set; }
         private bool m_DataProcessed;
         private bool m_CompressedColorsAdjusted;
+        private bool m_IsCollisionMeshOnly;
         private uint[]? m_OriginalSubMeshIndexCounts;
         private SubMesh[]? m_OriginalSubMeshes;
         private object? m_ProcessLock = new object();
@@ -732,6 +770,25 @@ namespace AssetStudio
                 && assetsFile.reader.BaseStream.CanSeek
                 && reader.BaseStream.CanSeek
                 && assetsFile.reader.BaseStream.Length == reader.BaseStream.Length;
+
+            if (!reader.IsTuanjie)
+            {
+                var resolvedTypeTree = TypeTreeLayoutHelper.ResolveTypeTree(reader);
+                if (TypeTreeLayoutHelper.HasCustomMeshLayout(resolvedTypeTree))
+                {
+                    m_SubMeshes = Array.Empty<SubMesh>();
+                    ReadFromTypeTree(reader, resolvedTypeTree!, canDeferInline);
+                    if (LazyLoadMeshData)
+                    {
+                        m_VertexCount = GetDeferredVertexCount();
+                    }
+                    else
+                    {
+                        EnsureProcessed();
+                    }
+                    return;
+                }
+            }
 
             if (version[0] < 3 || (version[0] == 3 && version[1] < 5)) //3.5 down
             {
@@ -1039,6 +1096,619 @@ namespace AssetStudio
             {
                 EnsureProcessed();
             }
+        }
+
+        private void ReadFromTypeTree(ObjectReader reader, TypeTree typeTree, bool canDeferInline)
+        {
+            reader.Reset();
+            var nodes = typeTree.m_Nodes;
+            var nextSibling = TypeTreeLayoutHelper.GetNextSiblingTable(nodes);
+
+            bool collisionMeshOnly = false;
+            bool collisionMeshBaked = false;
+            for (int i = 1; i < nodes.Count; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Name":
+                        m_Name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_Use16BitIndices":
+                        m_Use16BitIndices = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i) > 0;
+                        break;
+                    case "m_SubMeshes":
+                        m_SubMeshes = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return ReadSubMeshFromTypeTree(nodes, nextSibling, reader, ref idx, depth: 2);
+                            },
+                            minElementBytes: 12);
+                        break;
+                    case "m_Shapes":
+                        m_Shapes = ReadBlendShapeDataFromTypeTree(nodes, nextSibling, reader, ref i, depth: 1);
+                        break;
+                    case "m_BindPose":
+                        m_BindPose = TypeTreeLayoutHelper.ReadMatrix4x4Array(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_BoneNameHashes":
+                        m_BoneNameHashes = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_VariableBoneCountWeights":
+                        m_VariableBoneCountWeights = ReadVariableBoneCountWeightsFromTypeTree(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_CollisionMeshOnly":
+                        collisionMeshOnly = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_CollisionMeshBaked":
+                        collisionMeshBaked = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_IndexFormat":
+                        m_Use16BitIndices = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i) == 0;
+                        break;
+                    case "m_IndexBuffer":
+                        ReadIndexBufferFromTypeTree(nodes, nextSibling, reader, ref i, canDeferInline);
+                        break;
+                    case "m_VertexData":
+                        m_VertexData = ReadVertexDataFromTypeTree(nodes, nextSibling, reader, ref i, version, canDeferInline);
+                        break;
+                    case "m_CompressedMesh":
+                        if (collisionMeshOnly
+                            && collisionMeshBaked
+                            && (m_VertexData == null || m_VertexData.m_VertexCount == 0)
+                            && m_IndexBuffer.Length == 0
+                            && m_DeferredIndexBufferByteSize == 0)
+                        {
+                            // Baked collision-only meshes in some custom Unity builds omit m_CompressedMesh
+                            // from the serialized payload even though the static TypeTree still lists it.
+                            i = nextSibling[i] - 1;
+                        }
+                        else
+                        {
+                            m_CompressedMesh = ReadCompressedMeshFromTypeTree(nodes, nextSibling, reader, ref i);
+                        }
+                        break;
+                    case "m_Skin":
+                        var readSkin = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                int idx = elemIdx;
+                                return ReadBoneWeights4FromTypeTree(nodes, nextSibling, reader, ref idx, depth: 2);
+                            },
+                            minElementBytes: 32);
+                        m_Skin = readSkin.Length > 0 ? readSkin : null;
+                        break;
+                    case "m_MeshUsageFlags":
+                        m_MeshUsageFlags = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_CookingOptions":
+                        m_CookingOptions = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_PreBakeConvexCollisionMesh":
+                        m_PreBakeConvexCollisionMesh = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_PreBakeTriangleCollisionMesh":
+                        m_PreBakeTriangleCollisionMesh = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref i);
+                        break;
+                    case "m_StreamData":
+                        m_StreamData = TypeTreeLayoutHelper.ReadStreamingInfo(nodes, nextSibling, reader, ref i);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                        break;
+                }
+            }
+
+            m_IsCollisionMeshOnly = collisionMeshOnly;
+        }
+
+        private static uint[] ReadVariableBoneCountWeightsFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            if (TypeTreeLayoutHelper.TryGetArrayElementNode(nodes, nextSibling, index, out _, out _))
+            {
+                return TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref index);
+            }
+
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            uint[] result = Array.Empty<uint>();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                if (nodes[i].m_Name == "m_Data")
+                {
+                    result = TypeTreeLayoutHelper.ReadUInt32Array(nodes, nextSibling, reader, ref i, depth: 2);
+                }
+                else
+                {
+                    TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 2);
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return result;
+        }
+
+        private void ReadIndexBufferFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            bool canDeferInline)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            bool arrayAlign = false;
+            if (TypeTreeLayoutHelper.TryGetArrayElementNode(nodes, nextSibling, index, out int arrayIdx, out _))
+            {
+                arrayAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[arrayIdx]);
+            }
+            index = nextSibling[index] - 1;
+
+            int byteLength = reader.ReadInt32();
+            reader.CheckArrayLength(byteLength);
+            long remainingIdxObjectBytes = reader.RemainingBytes;
+            if (canDeferInline
+                && byteLength >= 16384
+                && byteLength <= remainingIdxObjectBytes
+                && reader.Position >= 0
+                && reader.Position + byteLength <= reader.BaseStream.Length)
+            {
+                m_DeferredIndexBufferOffset = reader.Position;
+                m_DeferredIndexBufferByteSize = byteLength;
+                reader.Position += byteLength;
+                m_IndexBuffer = Array.Empty<uint>();
+            }
+            else if (m_Use16BitIndices)
+            {
+                int indexCount = byteLength / 2;
+                m_IndexBuffer = new uint[indexCount];
+                for (int k = 0; k < indexCount; k++)
+                {
+                    m_IndexBuffer[k] = reader.ReadUInt16();
+                }
+                if ((byteLength & 1) != 0)
+                {
+                    _ = reader.ReadByte();
+                }
+            }
+            else
+            {
+                m_IndexBuffer = reader.ReadUInt32Array(byteLength / 4);
+                if ((byteLength & 3) != 0)
+                {
+                    SkipBytesChecked(reader, byteLength & 3);
+                }
+            }
+
+            if (arrayAlign || outerAlign)
+            {
+                reader.AlignStream();
+            }
+        }
+
+        private static SubMesh ReadSubMeshFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var sm = new SubMesh();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "firstByte": sm.firstByte = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "indexCount": sm.indexCount = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "topology": sm.topology = (GfxPrimitiveType)TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "triangleCount": sm.triangleCount = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "baseVertex": sm.baseVertex = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "firstVertex": sm.firstVertex = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "vertexCount": sm.vertexCount = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "localAABB": sm.localAABB = TypeTreeLayoutHelper.ReadAABB(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return sm;
+        }
+
+        private static BlendShapeData ReadBlendShapeDataFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var data = new BlendShapeData();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "vertices":
+                        data.vertices = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var v = new BlendShapeVertex();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "vertex": v.vertex = TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "normal": v.normal = TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "tangent": v.tangent = TypeTreeLayoutHelper.ReadVector3(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "index": v.index = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return v;
+                            },
+                            minElementBytes: 40,
+                            depth: depth + 1);
+                        break;
+                    case "shapes":
+                        data.shapes = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var s = new MeshBlendShape();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "firstVertex": s.firstVertex = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "vertexCount": s.vertexCount = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "hasNormals": s.hasNormals = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "hasTangents": s.hasTangents = TypeTreeLayoutHelper.ReadBoolean(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return s;
+                            },
+                            minElementBytes: 10,
+                            depth: depth + 1);
+                        break;
+                    case "channels":
+                        data.channels = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var ch = new MeshBlendShapeChannel();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "name": ch.name = TypeTreeLayoutHelper.ReadString(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "nameHash": ch.nameHash = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "frameIndex": ch.frameIndex = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        case "frameCount": ch.frameCount = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth + 3); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return ch;
+                            },
+                            minElementBytes: 16,
+                            depth: depth + 1);
+                        break;
+                    case "fullWeights":
+                        data.fullWeights = TypeTreeLayoutHelper.ReadSingleArray(nodes, nextSibling, reader, ref i, depth + 1);
+                        break;
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1);
+                        break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return data;
+        }
+
+        private static VertexData ReadVertexDataFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int[] version,
+            bool canDeferInline)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var vd = new VertexData();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_CurrentChannels":
+                        vd.m_CurrentChannels = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    case "m_VertexCount":
+                        vd.m_VertexCount = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                    case "m_Channels":
+                        vd.m_Channels = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var ch = new ChannelInfo();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "stream": ch.stream = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "offset": ch.offset = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "format": ch.format = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "dimension": ch.SerializedDimension = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return ch;
+                            },
+                            minElementBytes: 4,
+                            depth: 2);
+                        break;
+                    case "m_Streams":
+                        vd.m_Streams = TypeTreeLayoutHelper.ReadArray(
+                            nodes,
+                            nextSibling,
+                            reader,
+                            ref i,
+                            elemIdx =>
+                            {
+                                bool eAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[elemIdx]);
+                                int cStart = elemIdx + 1;
+                                int cEnd = nextSibling[elemIdx];
+                                var st = new StreamInfo();
+                                for (int c = cStart; c < cEnd; c++)
+                                {
+                                    switch (nodes[c].m_Name)
+                                    {
+                                        case "channelMask": st.channelMask = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "offset": st.offset = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "stride": st.stride = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "align": st.align = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "dividerOp": st.dividerOp = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        case "frequency": st.frequency = TypeTreeLayoutHelper.ReadUInt16(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                        default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref c, depth: 4); break;
+                                    }
+                                }
+                                if (eAlign) reader.AlignStream();
+                                return st;
+                            },
+                            minElementBytes: 12,
+                            depth: 2);
+                        break;
+                    case "m_DataSize":
+                    {
+                        bool dataOuterAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[i]);
+                        bool dataArrayAlign = false;
+                        if (nodes[i].m_Type != "TypelessData"
+                            && TypeTreeLayoutHelper.TryGetArrayElementNode(nodes, nextSibling, i, out int dataArrIdx, out _))
+                        {
+                            dataArrayAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[dataArrIdx]);
+                        }
+                        i = nextSibling[i] - 1;
+
+                        int dataLen = reader.ReadInt32();
+                        reader.CheckArrayLength(dataLen);
+                        const int DeferredThresholdBytes = 16384;
+                        if (canDeferInline
+                            && dataLen >= DeferredThresholdBytes
+                            && dataLen <= reader.RemainingBytes
+                            && reader.BaseStream.CanSeek
+                            && reader.Position >= 0
+                            && reader.Position + dataLen <= reader.BaseStream.Length)
+                        {
+                            vd.m_DeferredDataOffset = reader.Position;
+                            vd.m_DeferredDataByteSize = dataLen;
+                            reader.Position += dataLen;
+                            vd.m_DataSize = Array.Empty<byte>();
+                        }
+                        else
+                        {
+                            vd.m_DataSize = dataLen > 0 ? reader.ReadBytes(dataLen) : Array.Empty<byte>();
+                        }
+
+                        if (dataOuterAlign || dataArrayAlign)
+                        {
+                            reader.AlignStream();
+                        }
+                        break;
+                    }
+                    default:
+                        TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 2);
+                        break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            if (vd.m_Streams.Length == 0 && version[0] >= 5)
+            {
+                vd.GetStreams(version);
+            }
+            return vd;
+        }
+
+        private static CompressedMesh ReadCompressedMeshFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var cm = new CompressedMesh();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_Vertices": cm.m_Vertices = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_UV": cm.m_UV = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_BindPoses": cm.m_BindPoses = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_Normals": cm.m_Normals = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_Tangents": cm.m_Tangents = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_Weights": cm.m_Weights = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_NormalSigns": cm.m_NormalSigns = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_TangentSigns": cm.m_TangentSigns = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_FloatColors": cm.m_FloatColors = ReadPackedFloatVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_BoneIndices": cm.m_BoneIndices = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_Triangles": cm.m_Triangles = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_Colors": cm.m_Colors = ReadPackedIntVectorFromTypeTree(nodes, nextSibling, reader, ref i); break;
+                    case "m_UVInfo": cm.m_UVInfo = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 2); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 2); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return cm;
+        }
+
+        private static PackedFloatVector ReadPackedFloatVectorFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var vec = new PackedFloatVector();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_NumItems": vec.m_NumItems = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    case "m_Range": vec.m_Range = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    case "m_Start": vec.m_Start = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    case "m_Data": vec.m_Data = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    case "m_BitSize": vec.m_BitSize = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 3); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return vec;
+        }
+
+        private static PackedIntVector ReadPackedIntVectorFromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var vec = new PackedIntVector();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "m_NumItems": vec.m_NumItems = TypeTreeLayoutHelper.ReadUInt32(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    case "m_Data": vec.m_Data = TypeTreeLayoutHelper.ReadByteArray(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    case "m_BitSize": vec.m_BitSize = TypeTreeLayoutHelper.ReadByte(nodes, nextSibling, reader, ref i, depth: 3); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth: 3); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return vec;
+        }
+
+        private static BoneWeights4 ReadBoneWeights4FromTypeTree(
+            List<TypeTreeNode> nodes,
+            int[] nextSibling,
+            ObjectReader reader,
+            ref int index,
+            int depth)
+        {
+            bool outerAlign = TypeTreeLayoutHelper.ShouldAlign(nodes[index]);
+            int childStart = index + 1;
+            int childEnd = nextSibling[index];
+            index = childEnd - 1;
+
+            var bw = new BoneWeights4();
+            for (int i = childStart; i < childEnd; i++)
+            {
+                switch (nodes[i].m_Name)
+                {
+                    case "weight[0]": bw.weight[0] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "weight[1]": bw.weight[1] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "weight[2]": bw.weight[2] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "weight[3]": bw.weight[3] = TypeTreeLayoutHelper.ReadSingle(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "boneIndex[0]": bw.boneIndex[0] = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "boneIndex[1]": bw.boneIndex[1] = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "boneIndex[2]": bw.boneIndex[2] = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    case "boneIndex[3]": bw.boneIndex[3] = TypeTreeLayoutHelper.ReadInt32(nodes, nextSibling, reader, ref i, depth + 1); break;
+                    default: TypeTreeLayoutHelper.SkipNode(nodes, nextSibling, reader, ref i, depth + 1); break;
+                }
+            }
+
+            if (outerAlign) reader.AlignStream();
+            return bw;
         }
 
         public void EnsureProcessed()
@@ -1383,6 +2053,18 @@ namespace AssetStudio
                         int baseOffset = (int)baseOffsetLong;
                         int streamStride = (int)m_Stream.stride;
                         bool isBigEndian = reader.Endian == EndianType.BigEndian;
+
+                        // Packed 10-10-10-2 signed octahedral normal channel (dimension == 1, 4 bytes per vertex)
+                        if (version[0] >= 2018 && chn == 1 && m_Channel.dimension == 1 && MeshHelper.GetFormatSize(vertexFormat) == 4u)
+                        {
+                            m_Normals = MeshHelper.ReadStridedPackedOctahedralNormals10_10_10_2(
+                                m_VertexData.m_DataSize,
+                                m_VertexCount,
+                                baseOffset,
+                                streamStride,
+                                isBigEndian);
+                            continue;
+                        }
 
                         int[]? componentsIntArray = null;
                         float[]? componentsFloatArray = null;
@@ -2007,6 +2689,12 @@ namespace AssetStudio
             }
 
             ulong indexBufferLength = (ulong)(m_IndexBuffer?.Length ?? 0);
+            if (m_IsCollisionMeshOnly && indexBufferLength == 0 && m_VertexCount == 0)
+            {
+                // Collision-only meshes strip render vertex/index buffers while keeping SubMesh metadata
+                // for cooked physics collision data; leave m_Indices empty cleanly.
+                return;
+            }
             foreach (var m_SubMesh in m_SubMeshes)
             {
                 ulong firstIndex = m_SubMesh.firstByte / (m_Use16BitIndices ? 2UL : 4UL);
@@ -2373,6 +3061,95 @@ namespace AssetStudio
                 throw new InvalidDataException($"Vertex buffer too small ({data.Length} bytes); channel requires {requiredBytes} bytes (vertices={vertexCount}, offset={baseOffset}, stride={streamStride}, dim={dimension}, elemSize={componentByteSize}).");
             }
             outputLength = (int)totalOutput;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void DecodeSinglePackedOctahedralNormal10_10_10_2(int bits, out float nx, out float ny, out float nz)
+        {
+            const float InvScale = 1.0f / 511.0f;
+            int sx = (bits << 22) >> 22;
+            int sy = (bits << 12) >> 22;
+            float ox = Math.Clamp(sx * InvScale, -1.0f, 1.0f);
+            float oy = Math.Clamp(sy * InvScale, -1.0f, 1.0f);
+            float oz = 1.0f - MathF.Abs(ox) - MathF.Abs(oy);
+            nx = ox;
+            ny = oy;
+            if (oz < 0.0f)
+            {
+                nx = (1.0f - MathF.Abs(oy)) * (sx >= 0 ? 1.0f : -1.0f);
+                ny = (1.0f - MathF.Abs(ox)) * (sy >= 0 ? 1.0f : -1.0f);
+            }
+
+            float lenSq = nx * nx + ny * ny + oz * oz;
+            if (lenSq > 1e-12f)
+            {
+                float invLen = 1.0f / MathF.Sqrt(lenSq);
+                nx *= invLen;
+                ny *= invLen;
+                nz = oz * invLen;
+            }
+            else
+            {
+                nx = 0.0f;
+                ny = 0.0f;
+                nz = 1.0f;
+            }
+        }
+
+        /// <summary>
+        /// Decodes signed 10-10-10-2 packed octahedral normals (bits 0..9 = X, bits 10..19 = Y)
+        /// into unit-length 3-component float vectors <c>(nx, ny, nz)</c> with zero heap allocations.
+        /// </summary>
+        public static void DecodePackedOctahedralNormals10_10_10_2(ReadOnlySpan<int> packed, Span<float> destination)
+        {
+            int required = checked(packed.Length * 3);
+            if (destination.Length < required)
+            {
+                throw new ArgumentException($"Destination span length ({destination.Length}) must be at least {required}.", nameof(destination));
+            }
+
+            for (int i = 0; i < packed.Length; i++)
+            {
+                DecodeSinglePackedOctahedralNormal10_10_10_2(packed[i], out float nx, out float ny, out float nz);
+                int outOff = i * 3;
+                destination[outOff] = nx;
+                destination[outOff + 1] = ny;
+                destination[outOff + 2] = nz;
+            }
+        }
+
+        /// <summary>
+        /// Reads strided 32-bit packed 10-10-10-2 octahedral normals directly from a vertex buffer
+        /// and decodes them into a flat <c>float[vertexCount * 3]</c> unit-normal array.
+        /// </summary>
+        public static float[] ReadStridedPackedOctahedralNormals10_10_10_2(
+            byte[] data,
+            int vertexCount,
+            int baseOffset,
+            int streamStride,
+            bool bigEndian)
+        {
+            ValidateStridedReadParameters(data, vertexCount, baseOffset, streamStride, dimension: 1, componentByteSize: 4, out int packedCount);
+            if (packedCount == 0)
+            {
+                return Array.Empty<float>();
+            }
+
+            var result = new float[checked(vertexCount * 3)];
+            ReadOnlySpan<byte> src = data;
+            int outIdx = 0;
+            for (int v = 0; v < vertexCount; v++)
+            {
+                int off = baseOffset + streamStride * v;
+                int bits = bigEndian
+                    ? BinaryPrimitives.ReadInt32BigEndian(src.Slice(off, 4))
+                    : BinaryPrimitives.ReadInt32LittleEndian(src.Slice(off, 4));
+                DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out float nx, out float ny, out float nz);
+                result[outIdx++] = nx;
+                result[outIdx++] = ny;
+                result[outIdx++] = nz;
+            }
+            return result;
         }
 
         public static float[] ReadStridedFloatArray(
