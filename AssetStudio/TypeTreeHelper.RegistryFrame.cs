@@ -9,8 +9,15 @@ namespace AssetStudio
     public static partial class TypeTreeHelper
     {
         // In formats 26 and 28 the marked field is preceded by a separate SerializeReference frame.
+        internal const int RegistryFrameFlag = 0x10;
+
         private static bool HasRegistryFrame(ObjectReader reader, TypeTreeNode node) =>
-            reader.HasSharedTypeTrees && (node.m_TypeFlags & 0x10) != 0;
+            reader.HasSharedTypeTrees && (node.m_TypeFlags & RegistryFrameFlag) != 0;
+
+        internal sealed record RegistryFrameDirectory(
+            (string Class, string Namespace, string Assembly)[] Types,
+            (long Rid, int Type, uint Size)[] Entries,
+            long PayloadStart, long End);
 
         private static long ReadRegistryFrameEnd(ObjectReader reader)
         {
@@ -22,12 +29,11 @@ namespace AssetStudio
             return reader.Position + size;
         }
 
-        private static OrderedDictionary ReadRegistryFrame(ObjectReader reader, int depth, StringBuilder? dump = null, int level = 0)
+        internal static RegistryFrameDirectory ReadRegistryFrameDirectory(ObjectReader reader)
         {
-            ValidateDepth(depth);
             long end = ReadRegistryFrameEnd(reader);
-            var frame = BoundedReader(reader, end);
-            int typeCount = ReadCount(frame, 12);
+            var frame = BoundedRegistryReader(reader, end);
+            int typeCount = ReadRegistryCount(frame, 12);
             var types = new (string Class, string Namespace, string Assembly)[typeCount];
             for (int i = 0; i < types.Length; i++)
             {
@@ -40,12 +46,36 @@ namespace AssetStudio
                 types[i] = (cls, ns, asm);
             }
 
-            int count = ReadCount(frame, 16);
+            int count = ReadRegistryCount(frame, 16);
             var entries = new (long Rid, int Type, uint Size)[count];
             for (int i = 0; i < entries.Length; i++)
                 entries[i] = (frame.ReadInt64(), frame.ReadInt32(), frame.ReadUInt32());
 
-            var objects = new List<object>(Math.Min(count, MaxInitialCollectionCapacity));
+            return new RegistryFrameDirectory(types, entries, frame.Position, end);
+        }
+
+        private static int ReadRegistryCount(ObjectReader input, int entrySize)
+        {
+            CheckObjectBytesAvailable(input, 4);
+            int count = input.ReadInt32();
+            ValidateCollectionCount(input, count, entrySize, "registry");
+            return count;
+        }
+
+        // The nested readers share the cursor and retain the file's absolute alignment.
+        private static ObjectReader BoundedRegistryReader(ObjectReader input, long endPosition) =>
+            new(input, input.assetsFile, new ObjectInfo
+            {
+                byteStart = input.Position, byteSize = checked((uint)(endPosition - input.Position)),
+                classID = (int)input.type, m_PathID = input.m_PathID
+            });
+
+        private static OrderedDictionary ReadRegistryFrame(ObjectReader reader, int depth, StringBuilder? dump = null, int level = 0)
+        {
+            ValidateDepth(depth);
+            var (types, entries, _, end) = ReadRegistryFrameDirectory(reader);
+            var frame = BoundedRegistryReader(reader, end);
+            List<object> objects = [with(capacity: Math.Min(entries.Length, MaxInitialCollectionCapacity))];
             dump?.Append('\t', level).Append("ManagedReferencesRegistry references (version 3)\r\n");
             foreach (var entry in entries)
             {
@@ -61,7 +91,7 @@ namespace AssetStudio
                     var tree = ResolveReferencedType(reader.assetsFile, type.Class, type.Namespace, type.Assembly)?.m_Type;
                     if (tree == null || tree.m_Nodes == null || tree.m_Nodes.Count == 0)
                         throw new InvalidDataException($"Missing or empty registry TypeTree for {type.Class}.");
-                    var payload = BoundedReader(frame, objectEnd);
+                    var payload = BoundedRegistryReader(frame, objectEnd);
                     var siblings = GetNextSiblingTable(tree.m_Nodes);
                     dump?.Append('\t', level + 1).Append("rid ").Append(entry.Rid).Append(' ').Append(type.Class).Append("\r\n");
                     for (int j = 1; j < tree.m_Nodes.Count; j++)
@@ -90,22 +120,6 @@ namespace AssetStudio
             }
             if (frame.Position != end) throw new InvalidDataException("Unexpected bytes in managed reference registry.");
             return new OrderedDictionary { ["version"] = 3, ["RefIds"] = objects };
-
-            static int ReadCount(ObjectReader input, int entrySize)
-            {
-                CheckObjectBytesAvailable(input, 4);
-                int count = input.ReadInt32();
-                ValidateCollectionCount(input, count, entrySize, "registry");
-                return count;
-            }
-
-            // The nested readers share the cursor and retain the file's absolute alignment.
-            static ObjectReader BoundedReader(ObjectReader input, long endPosition) =>
-                new(input, input.assetsFile, new ObjectInfo
-                {
-                    byteStart = input.Position, byteSize = checked((uint)(endPosition - input.Position)),
-                    classID = (int)input.type, m_PathID = input.m_PathID
-                });
         }
     }
 }

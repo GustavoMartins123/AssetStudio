@@ -13,7 +13,7 @@ namespace AssetStudio.Editing;
 /// Resolves a host's registry into one editable payload per RID. Links stay scalar IDs,
 /// so sharing and cycles never require recursively copying the referenced objects.
 /// </summary>
-public sealed class ManagedReferenceEditLayout
+public sealed partial class ManagedReferenceEditLayout
 {
     public sealed record Payload(long Rid, string Path, string ClassName, TypeTree Schema, OrderedDictionary Data)
     {
@@ -38,11 +38,12 @@ public sealed class ManagedReferenceEditLayout
 
     public static ManagedReferenceEditLayout? Resolve(SerializedFile file, TypeTree host, OrderedDictionary parsed)
     {
-        var node = host.m_Nodes.SingleOrDefault(n => n.m_Level == 1 && n.m_Type == "ManagedReferencesRegistry");
-        if (node == null) return null;
-        if (parsed[node.m_Name] is not OrderedDictionary registry || registry["version"] is not int version)
-            throw new InvalidDataException($"Missing managed reference registry '{node.m_Name}'.");
-        return new ManagedReferenceEditLayout(file, host, parsed, node.m_Name, version,
+        var descriptor = FindRegistry(file, host);
+        if (descriptor.Index < 0) return null;
+        if (parsed[descriptor.Name] is not OrderedDictionary registry || registry["version"] is not int version
+            || descriptor.Framed != (version == 3))
+            throw new InvalidDataException($"Missing or incompatible managed reference registry '{descriptor.Name}'.");
+        return new ManagedReferenceEditLayout(file, host, parsed, descriptor.Name, version,
             ManagedReferenceEditor.ReadRegistryDescriptors(registry));
     }
 
@@ -146,7 +147,7 @@ public sealed class ManagedReferenceEditLayout
                 long target = (_version, link[LinkMember]) switch
                 {
                     (1, int id) => id,
-                    (2, long rid) => rid,
+                    (2 or 3, long rid) => rid,
                     _ => throw new InvalidDataException($"Invalid managed reference ID at '{path}'.")
                 };
                 links.Add(new Link(owner, path, target));
@@ -210,7 +211,7 @@ public sealed class ManagedReferenceEditLayout
 
     // Expand the heterogeneous registry into an object-specific TypeTree for the existing
     // validated byte walker. Neither the file's TypeTree nor the on-disk descriptors change.
-    internal TypeTree Bind(TypeTree host, Dictionary<string, GenericSerializedFieldPatch> patches)
+    internal TypeTree Bind(TypeTree host, Dictionary<string, GenericSerializedFieldPatch> patches, ObjectReader reader)
     {
         foreach (var (path, patch) in patches)
         {
@@ -229,6 +230,9 @@ public sealed class ManagedReferenceEditLayout
                     || (id != -2 && !_ids.Contains(id))))
                 throw new InvalidDataException($"'{path}' must refer to an existing managed RID or null (-2).");
         }
+
+        if (_version == 3)
+            return BindFrame(host, reader, patches);
 
         var nodes = host.m_Nodes;
         int[] siblings = TypeTreeHelper.GetNextSiblingTable(nodes);

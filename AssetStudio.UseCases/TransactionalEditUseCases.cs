@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
@@ -278,14 +279,76 @@ public sealed record ContainerCapabilityProbe(
     public string ToSummaryString() => Summary;
 }
 
-public sealed class TransactionalEditPreview
+public sealed class TransactionalEditPreview : IDisposable
 {
+    private static readonly IReadOnlyDictionary<string, byte[]> EmptyByteMap =
+        new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+    private static readonly IReadOnlyDictionary<string, string> EmptyStringMap =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    private byte[]? _patchedBytes;
+    private IReadOnlyDictionary<string, byte[]>? _updatedSidecarFiles;
+
+    internal StagedContainerPatch? StagedPatch { get; init; }
+
     public string SourceFilePath { get; init; } = string.Empty;
     public required FileFingerprint SourceFingerprint { get; init; }
     public required ContainerCapabilityProbe ContainerProbe { get; init; }
-    public byte[] PatchedBytes { get; init; } = Array.Empty<byte>();
+    public string? StagedContainerFilePath => StagedPatch?.ContainerFilePath;
+    public long PatchedByteLength => StagedPatch?.ContainerLength ?? _patchedBytes?.LongLength ?? 0L;
+    public IReadOnlyDictionary<string, string> StagedSidecarFiles => StagedPatch?.StagedSidecarFiles ?? EmptyStringMap;
+    public bool IsDisposed => StagedPatch?.IsDisposed ?? false;
+
+    public byte[] PatchedBytes
+    {
+        get
+        {
+            if (_patchedBytes != null)
+            {
+                return _patchedBytes;
+            }
+            if (StagedPatch != null)
+            {
+                ObjectDisposedException.ThrowIf(StagedPatch.IsDisposed, this);
+                _patchedBytes = ReadBoundedFile(StagedPatch.ContainerFilePath);
+                return _patchedBytes;
+            }
+            return Array.Empty<byte>();
+        }
+        init => _patchedBytes = value ?? Array.Empty<byte>();
+    }
+
     public string PatchedSha256 { get; init; } = string.Empty;
-    public IReadOnlyDictionary<string, byte[]> UpdatedSidecarFiles { get; init; } = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
+    public IReadOnlyDictionary<string, byte[]> UpdatedSidecarFiles
+    {
+        get
+        {
+            if (_updatedSidecarFiles != null)
+            {
+                return _updatedSidecarFiles;
+            }
+            if (StagedPatch != null)
+            {
+                ObjectDisposedException.ThrowIf(StagedPatch.IsDisposed, this);
+                if (StagedPatch.StagedSidecarFiles.Count == 0)
+                {
+                    _updatedSidecarFiles = EmptyByteMap;
+                    return _updatedSidecarFiles;
+                }
+                var dict = new Dictionary<string, byte[]>(StagedPatch.StagedSidecarFiles.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in StagedPatch.StagedSidecarFiles)
+                {
+                    dict[Path.GetFileName(kv.Key)] = ReadBoundedFile(kv.Value);
+                }
+                _updatedSidecarFiles = dict;
+                return _updatedSidecarFiles;
+            }
+            return EmptyByteMap;
+        }
+        init => _updatedSidecarFiles = value ?? EmptyByteMap;
+    }
+
     public IReadOnlyDictionary<string, FileFingerprint> SidecarSourceFingerprints { get; init; } = new Dictionary<string, FileFingerprint>(StringComparer.OrdinalIgnoreCase);
     public IReadOnlyList<AssetEditValidationResult> ValidationResults { get; init; } = Array.Empty<AssetEditValidationResult>();
     public IReadOnlyList<AssetEditCommand> Commands { get; init; } = Array.Empty<AssetEditCommand>();
@@ -295,6 +358,20 @@ public sealed class TransactionalEditPreview
     public string? ReEncryptedProfileId { get; init; }
     public IReadOnlyList<EditedObjectExpectation> Expectations { get; init; } = Array.Empty<EditedObjectExpectation>();
     public bool IsNoOp => AppliedCommandCount == 0;
+
+    public void Dispose() => StagedPatch?.Dispose();
+
+    private static byte[] ReadBoundedFile(string path)
+    {
+        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (fs.Length > Array.MaxLength)
+        {
+            throw new NotSupportedException("Staged file cannot fit in a single byte array.");
+        }
+        byte[] bytes = new byte[checked((int)fs.Length)];
+        fs.ReadExactly(bytes);
+        return bytes;
+    }
 }
 
 public sealed record TransactionalEditCommitResult(
@@ -359,19 +436,10 @@ public static class TransactionalEditUseCases
         ContainerCapabilityProbeResult rawProbe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullPath);
         FileFingerprint fingerprint = AssetEditTransaction.CaptureFileFingerprint(fullPath);
 
-        bool isWritableStorage = rawProbe.StorageKind is
-            ContainerStorageKind.StandaloneSerializedFile
-            or ContainerStorageKind.UnityFsBundle
-            or ContainerStorageKind.EncryptedUnityFsReversible;
-        bool isWritableCompression = rawProbe.CompressionKind is
-            ContainerCompressionKind.None
-            or ContainerCompressionKind.Lz4
-            or ContainerCompressionKind.Lz4HC
-            or ContainerCompressionKind.Lzma;
-        bool isWritableContainer = fingerprint.Exists && isWritableStorage && isWritableCompression;
+        bool isWritableContainer = fingerprint.Exists && rawProbe.CanRepack;
 
         var serializedSummaries = new List<SerializedFileCapabilitySummary>();
-        if (fingerprint.Exists && isWritableStorage)
+        if (isWritableContainer)
         {
             try
             {
@@ -426,9 +494,10 @@ public static class TransactionalEditUseCases
                         MonoBehaviourSupport: monoAssess.SupportLevel));
                 }
             }
-            catch
+            catch (Exception ex) when (ex is IOException or InvalidDataException or NotSupportedException or UnauthorizedAccessException)
             {
-                // Keep low-level probe diagnostics when full SerializedFile inspection fails.
+                isWritableContainer = false;
+                rawProbe = rawProbe with { DiagnosticReason = ex.Message };
             }
         }
 
@@ -494,24 +563,22 @@ public static class TransactionalEditUseCases
             UnityFsCompressionMode? appliedComp = probe.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible
                 ? (bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind))
                 : null;
-            byte[] noOpBytes = EditRoundTripVerifier.BuildNoOpRepackedContainerBytes(fullPath, appliedComp);
-            string patchedSha = AssetEditTarget.ComputeSha256Hex(noOpBytes);
+            StagedContainerPatch stagedNoOp = EditRoundTripVerifier.BuildNoOpRepackedContainerToFile(fullPath, appliedComp);
 
             return new TransactionalEditPreview
             {
+                StagedPatch = stagedNoOp,
                 SourceFilePath = fullPath,
                 SourceFingerprint = sourceFingerprint,
                 ContainerProbe = probe,
-                PatchedBytes = noOpBytes,
-                PatchedSha256 = patchedSha,
-                UpdatedSidecarFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase),
+                PatchedSha256 = stagedNoOp.ContainerSha256,
                 SidecarSourceFingerprints = new Dictionary<string, FileFingerprint>(StringComparer.OrdinalIgnoreCase),
                 ValidationResults = Array.Empty<AssetEditValidationResult>(),
                 Commands = Array.Empty<AssetEditCommand>(),
                 AppliedCommandCount = 0,
-                ByteSizeDelta = noOpBytes.LongLength - sourceFingerprint.Length,
+                ByteSizeDelta = stagedNoOp.ContainerLength - sourceFingerprint.Length,
                 AppliedCompression = appliedComp,
-                ReEncryptedProfileId = probe.ReEncryptProfileId,
+                ReEncryptedProfileId = stagedNoOp.ReEncryptedProfileId ?? probe.ReEncryptProfileId,
                 Expectations = Array.Empty<EditedObjectExpectation>()
             };
         }
@@ -572,47 +639,53 @@ public static class TransactionalEditUseCases
                 $"Refusing staged edit before mutation ({blockingReasons.Count} blocking validation issue(s)): {string.Join("; ", blockingReasons)}");
         }
 
-        ContainerPatchResult patchResult = EditRoundTripVerifier.BuildPatchedContainerBytes(
+        StagedContainerPatch stagedPatch = EditRoundTripVerifier.BuildPatchedContainerToFile(
             fullPath,
             commands,
             bundleCompression,
             effectiveRegistry);
 
-        var sidecarFingerprints = new Dictionary<string, FileFingerprint>(StringComparer.OrdinalIgnoreCase);
-        string? sourceDir = Path.GetDirectoryName(fullPath);
-        if (!string.IsNullOrEmpty(sourceDir))
+        try
         {
-            foreach (string sidecarKey in patchResult.UpdatedSidecarFiles.Keys)
+            var sidecarFingerprints = new Dictionary<string, FileFingerprint>(StringComparer.OrdinalIgnoreCase);
+            string? sourceDir = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(sourceDir))
             {
-                string fileName = Path.GetFileName(sidecarKey);
-                string sidecarPath = Path.Combine(sourceDir, fileName);
-                sidecarFingerprints[fileName] = AssetEditTransaction.CaptureFileFingerprint(sidecarPath);
+                foreach (string sidecarKey in stagedPatch.StagedSidecarFiles.Keys)
+                {
+                    string fileName = Path.GetFileName(sidecarKey);
+                    string sidecarPath = Path.Combine(sourceDir, fileName);
+                    sidecarFingerprints[fileName] = AssetEditTransaction.CaptureFileFingerprint(sidecarPath);
+                }
             }
+
+            IReadOnlyList<EditedObjectExpectation> expectations = BuildExpectations(resolvedOperations);
+            IReadOnlyList<AssetEditValidationResult> effectiveValidations = stagedPatch.ValidationResults.Count > 0
+                ? stagedPatch.ValidationResults
+                : preValidationResults.AsReadOnly();
+
+            return new TransactionalEditPreview
+            {
+                StagedPatch = stagedPatch,
+                SourceFilePath = fullPath,
+                SourceFingerprint = sourceFingerprint,
+                ContainerProbe = probe,
+                PatchedSha256 = stagedPatch.ContainerSha256,
+                SidecarSourceFingerprints = sidecarFingerprints,
+                ValidationResults = effectiveValidations,
+                Commands = commands.AsReadOnly(),
+                AppliedCommandCount = stagedPatch.AppliedCommandCount,
+                ByteSizeDelta = stagedPatch.ContainerLength - sourceFingerprint.Length,
+                AppliedCompression = stagedPatch.AppliedBundleCompression,
+                ReEncryptedProfileId = stagedPatch.ReEncryptedProfileId,
+                Expectations = expectations
+            };
         }
-
-        IReadOnlyList<EditedObjectExpectation> expectations = BuildExpectations(resolvedOperations);
-        IReadOnlyList<AssetEditValidationResult> effectiveValidations = patchResult.ValidationResults.Count > 0
-            ? patchResult.ValidationResults
-            : preValidationResults.AsReadOnly();
-        string patchedContainerSha = AssetEditTarget.ComputeSha256Hex(patchResult.ContainerBytes);
-
-        return new TransactionalEditPreview
+        catch
         {
-            SourceFilePath = fullPath,
-            SourceFingerprint = sourceFingerprint,
-            ContainerProbe = probe,
-            PatchedBytes = patchResult.ContainerBytes,
-            PatchedSha256 = patchedContainerSha,
-            UpdatedSidecarFiles = patchResult.UpdatedSidecarFiles,
-            SidecarSourceFingerprints = sidecarFingerprints,
-            ValidationResults = effectiveValidations,
-            Commands = commands.AsReadOnly(),
-            AppliedCommandCount = patchResult.AppliedCommandCount,
-            ByteSizeDelta = patchResult.ContainerBytes.LongLength - sourceFingerprint.Length,
-            AppliedCompression = patchResult.AppliedBundleCompression,
-            ReEncryptedProfileId = patchResult.ReEncryptedProfileId,
-            Expectations = expectations
-        };
+            stagedPatch.Dispose();
+            throw;
+        }
     }
 
     public static TransactionalEditCommitResult CommitVerifiedCopy(
@@ -627,6 +700,11 @@ public static class TransactionalEditUseCases
         }
 
         ct.ThrowIfCancellationRequested();
+        StagedContainerPatch? stagedPatch = preview.StagedPatch;
+        if (stagedPatch != null)
+        {
+            ObjectDisposedException.ThrowIf(stagedPatch.IsDisposed, preview);
+        }
 
         string fullSourcePath = Path.GetFullPath(preview.SourceFilePath);
         string fullOutputPath = Path.GetFullPath(outputFilePath);
@@ -646,20 +724,38 @@ public static class TransactionalEditUseCases
             ?? throw new ArgumentException($"Invalid output path: '{fullOutputPath}'.", nameof(outputFilePath));
         Directory.CreateDirectory(outputDir);
 
-        var sidecarTargets = new List<(string FinalPath, string TempPath, byte[] Bytes)>(preview.UpdatedSidecarFiles.Count);
         string copyToken = Guid.NewGuid().ToString("N")[..12];
+        var sidecarTargets = new List<(string FinalPath, string TempPath, string? StagedSourcePath, byte[]? Bytes)>();
 
-        foreach (KeyValuePair<string, byte[]> kv in preview.UpdatedSidecarFiles)
+        if (stagedPatch != null)
         {
-            string sidecarName = Path.GetFileName(kv.Key);
-            string sidecarDest = Path.Combine(outputDir, sidecarName);
-            if (File.Exists(sidecarDest))
+            foreach (KeyValuePair<string, string> kv in stagedPatch.StagedSidecarFiles)
             {
-                throw new IOException($"Sidecar output file already exists: '{sidecarDest}'.");
-            }
+                string sidecarName = Path.GetFileName(kv.Key);
+                string sidecarDest = Path.Combine(outputDir, sidecarName);
+                if (File.Exists(sidecarDest))
+                {
+                    throw new IOException($"Sidecar output file already exists: '{sidecarDest}'.");
+                }
 
-            string sidecarTmp = $"{sidecarDest}.assetstudio-copy.{copyToken}.tmp";
-            sidecarTargets.Add((sidecarDest, sidecarTmp, kv.Value));
+                string sidecarTmp = $"{sidecarDest}.assetstudio-copy.{copyToken}.tmp";
+                sidecarTargets.Add((sidecarDest, sidecarTmp, kv.Value, null));
+            }
+        }
+        else
+        {
+            foreach (KeyValuePair<string, byte[]> kv in preview.UpdatedSidecarFiles)
+            {
+                string sidecarName = Path.GetFileName(kv.Key);
+                string sidecarDest = Path.Combine(outputDir, sidecarName);
+                if (File.Exists(sidecarDest))
+                {
+                    throw new IOException($"Sidecar output file already exists: '{sidecarDest}'.");
+                }
+
+                string sidecarTmp = $"{sidecarDest}.assetstudio-copy.{copyToken}.tmp";
+                sidecarTargets.Add((sidecarDest, sidecarTmp, null, kv.Value));
+            }
         }
 
         string mainTempPath = $"{fullOutputPath}.assetstudio-copy.{copyToken}.tmp";
@@ -671,11 +767,27 @@ public static class TransactionalEditUseCases
             for (int i = 0; i < sidecarTargets.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                WriteNewFlushedFile(sidecarTargets[i].TempPath, sidecarTargets[i].Bytes);
+                if (sidecarTargets[i].StagedSourcePath is { } stagedSidecarSource)
+                {
+                    CopyStagedFileFlushed(stagedSidecarSource, sidecarTargets[i].TempPath, ct);
+                }
+                else
+                {
+                    WriteNewFlushedFile(sidecarTargets[i].TempPath, sidecarTargets[i].Bytes!);
+                }
             }
 
             ct.ThrowIfCancellationRequested();
-            WriteNewFlushedFile(mainTempPath, preview.PatchedBytes);
+            if (stagedPatch != null)
+            {
+                CopyStagedFileFlushed(stagedPatch.ContainerFilePath, mainTempPath, ct);
+            }
+            else
+            {
+                WriteNewFlushedFile(mainTempPath, preview.PatchedBytes);
+            }
+
+            GC.KeepAlive(preview);
 
             for (int i = 0; i < sidecarTargets.Count; i++)
             {
@@ -756,40 +868,77 @@ public static class TransactionalEditUseCases
             throw new ArgumentException("Journal root directory is required.", nameof(journalRootDirectory));
         }
 
+        StagedContainerPatch? stagedPatch = preview.StagedPatch;
+        if (stagedPatch != null)
+        {
+            ObjectDisposedException.ThrowIf(stagedPatch.IsDisposed, preview);
+        }
+
         string fullTargetPath = Path.GetFullPath(preview.SourceFilePath);
         string targetDir = Path.GetDirectoryName(fullTargetPath)
             ?? throw new ArgumentException($"Invalid source file path: '{fullTargetPath}'.", nameof(preview));
         string fullJournalDir = Path.GetFullPath(journalRootDirectory);
 
-        var fileOperations = new List<FileEditOperation>(1 + preview.UpdatedSidecarFiles.Count)
+        string mainLabel = preview.IsNoOp
+            ? $"No-op repack of '{Path.GetFileName(fullTargetPath)}'"
+            : $"Transactional edit ({preview.AppliedCommandCount} command(s)) on '{Path.GetFileName(fullTargetPath)}'";
+
+        var fileOperations = new List<FileEditOperation>();
+        var sidecarPaths = new List<string>();
+
+        if (stagedPatch != null)
         {
-            FileEditOperation.FromBytes(
+            fileOperations.Add(FileEditOperation.FromStagedFile(
+                fullTargetPath,
+                stagedPatch.ContainerFilePath,
+                expectedOriginalSha256: preview.SourceFingerprint.Sha256,
+                allowCreateNew: false,
+                label: mainLabel));
+
+            foreach (KeyValuePair<string, string> kv in stagedPatch.StagedSidecarFiles)
+            {
+                string sidecarName = Path.GetFileName(kv.Key);
+                string sidecarPath = Path.Combine(targetDir, sidecarName);
+                sidecarPaths.Add(sidecarPath);
+
+                preview.SidecarSourceFingerprints.TryGetValue(sidecarName, out FileFingerprint? sidecarFp);
+                bool existedBefore = sidecarFp?.Exists ?? File.Exists(sidecarPath);
+                string? expectedSha = existedBefore ? sidecarFp?.Sha256 : null;
+
+                fileOperations.Add(FileEditOperation.FromStagedFile(
+                    sidecarPath,
+                    kv.Value,
+                    expectedOriginalSha256: expectedSha,
+                    allowCreateNew: !existedBefore,
+                    label: $"Sidecar '{sidecarName}'"));
+            }
+        }
+        else
+        {
+            fileOperations.Add(FileEditOperation.FromBytes(
                 fullTargetPath,
                 preview.PatchedBytes,
                 expectedOriginalSha256: preview.SourceFingerprint.Sha256,
                 allowCreateNew: false,
-                label: preview.IsNoOp
-                    ? $"No-op repack of '{Path.GetFileName(fullTargetPath)}'"
-                    : $"Transactional edit ({preview.AppliedCommandCount} command(s)) on '{Path.GetFileName(fullTargetPath)}'")
-        };
+                label: mainLabel));
 
-        var sidecarPaths = new List<string>(preview.UpdatedSidecarFiles.Count);
-        foreach (KeyValuePair<string, byte[]> kv in preview.UpdatedSidecarFiles)
-        {
-            string sidecarName = Path.GetFileName(kv.Key);
-            string sidecarPath = Path.Combine(targetDir, sidecarName);
-            sidecarPaths.Add(sidecarPath);
+            foreach (KeyValuePair<string, byte[]> kv in preview.UpdatedSidecarFiles)
+            {
+                string sidecarName = Path.GetFileName(kv.Key);
+                string sidecarPath = Path.Combine(targetDir, sidecarName);
+                sidecarPaths.Add(sidecarPath);
 
-            preview.SidecarSourceFingerprints.TryGetValue(sidecarName, out FileFingerprint? sidecarFp);
-            bool existedBefore = sidecarFp?.Exists ?? File.Exists(sidecarPath);
-            string? expectedSha = existedBefore ? sidecarFp?.Sha256 : null;
+                preview.SidecarSourceFingerprints.TryGetValue(sidecarName, out FileFingerprint? sidecarFp);
+                bool existedBefore = sidecarFp?.Exists ?? File.Exists(sidecarPath);
+                string? expectedSha = existedBefore ? sidecarFp?.Sha256 : null;
 
-            fileOperations.Add(FileEditOperation.FromBytes(
-                sidecarPath,
-                kv.Value,
-                expectedOriginalSha256: expectedSha,
-                allowCreateNew: !existedBefore,
-                label: $"Sidecar '{sidecarName}'"));
+                fileOperations.Add(FileEditOperation.FromBytes(
+                    sidecarPath,
+                    kv.Value,
+                    expectedOriginalSha256: expectedSha,
+                    allowCreateNew: !existedBefore,
+                    label: $"Sidecar '{sidecarName}'"));
+            }
         }
 
         EditRoundTripVerificationReport? capturedReport = null;
@@ -824,6 +973,7 @@ public static class TransactionalEditUseCases
         };
 
         TransactionResult txResult = await AssetEditTransaction.ExecuteAsync(fileOperations, txOptions, ct).ConfigureAwait(false);
+        GC.KeepAlive(preview);
         FileFingerprint finalFp = AssetEditTransaction.CaptureFileFingerprint(fullTargetPath);
 
         return new TransactionalEditCommitResult(
@@ -996,7 +1146,10 @@ public static class TransactionalEditUseCases
         TransactionalEditPreview preview,
         StagedFileVerificationContext ctx)
     {
-        if (preview.UpdatedSidecarFiles.Count == 0)
+        bool hasSidecars = preview.StagedPatch != null
+            ? preview.StagedPatch.StagedSidecarFiles.Count > 0
+            : preview.UpdatedSidecarFiles.Count > 0;
+        if (!hasSidecars)
         {
             return preview.IsNoOp
                 ? EditRoundTripVerifier.VerifyNoOpRoundTrip(preview.SourceFilePath, ctx.StagedFilePath)
@@ -1674,8 +1827,36 @@ public static class TransactionalEditUseCases
         {
             ContainerCompressionKind.None => UnityFsCompressionMode.None,
             ContainerCompressionKind.Lz4 => UnityFsCompressionMode.Lz4,
+            ContainerCompressionKind.Zstd => UnityFsCompressionMode.Zstd,
             _ => UnityFsCompressionMode.Lz4HC
         };
+
+    private static void CopyStagedFileFlushed(string sourcePath, string destinationPath, CancellationToken ct)
+    {
+        const int bufferSize = 128 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        try
+        {
+            using var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize, FileOptions.SequentialScan);
+            using var dst = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize, FileOptions.SequentialScan);
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                int read = src.Read(buffer, 0, buffer.Length);
+                if (read <= 0)
+                {
+                    break;
+                }
+                ct.ThrowIfCancellationRequested();
+                dst.Write(buffer, 0, read);
+            }
+            dst.Flush(flushToDisk: true);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
 
     private static void WriteNewFlushedFile(string path, byte[] bytes)
     {

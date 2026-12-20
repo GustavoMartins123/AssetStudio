@@ -8,13 +8,17 @@ namespace AssetStudio
     {
         private const int SharedSubtreeFlag = 0x20;
         private Dictionary<TypeTree, Guid[]>? sharedTreeReferences;
+        internal bool HasMismatchedSharedTreeVersion { get; private set; }
 
         private void ReadSharedTreeBlock(uint size, TypeTree tree)
         {
             // The extended SerializedFile header occupies 48 bytes.
             if (size > 48L + header.m_MetadataSize - reader.Position)
                 throw new InvalidDataException($"Shared TypeTree block exceeds the metadata in {fileName}.");
-            var hashes = ReadTypeTreeData(reader, size, tree, fileName, shared: true);
+            var hashes = ReadTypeTreeData(reader, size, tree, fileName, shared: true, out uint dataVersion);
+            // Reading recognizes both encodings. Writes require the native encoding for each format.
+            uint nativeVersion = header.m_Version == SerializedFileFormatVersion.SharedTypeTreesFormat26 ? 33u : 35u;
+            HasMismatchedSharedTreeVersion |= dataVersion != nativeVersion;
             (sharedTreeReferences ??= new()).Add(tree, hashes);
         }
 
@@ -24,7 +28,7 @@ namespace AssetStudio
             if (count < 0 || (long)count * 20 > 48L + header.m_MetadataSize - reader.Position)
                 throw new InvalidDataException($"Invalid shared TypeTree count {count} in {fileName}.");
             SharedTypeTreeDefinitionCount = count;
-            var definitions = new Dictionary<Guid, TypeTree>(count);
+            Dictionary<Guid, TypeTree> definitions = [with(capacity: count)];
             Span<byte> hashBytes = stackalloc byte[16];
             for (int i = 0; i < count; i++)
             {
@@ -45,10 +49,10 @@ namespace AssetStudio
                 foreach (var type in types)
                 {
                     if (type.m_Type is not { } tree) continue;
-                    var nodes = new List<TypeTreeNode>();
-                    using var strings = new MemoryStream();
-                    var stringOffsets = new Dictionary<TypeTree, uint>();
-                    var activeTrees = new HashSet<TypeTree>();
+                    List<TypeTreeNode> nodes = [with(capacity: tree.m_Nodes.Count)];
+                    long stringOffset = 0;
+                    Dictionary<TypeTree, uint> stringOffsets = [with(capacity: 1)];
+                    HashSet<TypeTree> activeTrees = [with(capacity: 1)];
                     AppendNodes(tree, 0, 0, 0);
                     tree.m_Nodes = nodes;
                     // All node strings are already resolved on m_Type / m_Name; drop dead raw buffer to keep RAM minimal.
@@ -62,10 +66,10 @@ namespace AssetStudio
                         {
                             if (!stringOffsets.TryGetValue(source, out uint bufferOffset))
                             {
-                                if (strings.Length > uint.MaxValue)
+                                if (stringOffset > uint.MaxValue)
                                     throw new InvalidDataException($"Expanded TypeTree string buffer overflow in {fileName}.");
-                                bufferOffset = (uint)strings.Length;
-                                strings.Write(source.m_StringBuffer);
+                                bufferOffset = (uint)stringOffset;
+                                stringOffset += source.m_StringBuffer.Length;
                                 stringOffsets.Add(source, bufferOffset);
                             }
                             for (int j = start; j < source.m_Nodes.Count; j++)

@@ -1,6 +1,6 @@
 #nullable enable
 using System;
-using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using Format = AssetStudio.MeshHelper.VertexFormat;
@@ -190,10 +190,17 @@ public static partial class MeshEditor
         return true;
     }
 
-    private static PackedVertexPayload BuildPackedVertexPayload(MeshReplacementSpec spec, Mesh current, SerializedObjectContext context)
+    private static PackedVertexPayload BuildPackedVertexPayload(
+        MeshReplacementSpec spec,
+        Mesh current,
+        Stream cabStream,
+        SerializedFile serializedFile,
+        IReadOnlyList<ObjectInfo> objectList,
+        ObjectInfo targetInfo,
+        bool isBigEndian)
     {
         var plan = PlanVertices(MeshVertexLayout.From(current), spec, current.version);
-        var skin = BuildSkin(spec, current, context);
+        var skin = BuildSkin(spec, current, cabStream, serializedFile, objectList, targetInfo);
         var buffer = new byte[plan.InlineDataSize];
         var channels = new ChannelInfo[plan.Channels.Count];
         foreach (var channel in plan.Channels)
@@ -217,21 +224,21 @@ public static partial class MeshEditor
                 {
                     Span<byte> dst = buffer.AsSpan(row + k * componentSize, componentSize);
                     int index = vertex * width + k;
-                    if (i == 13) WriteJoint(dst, format, skin.IndexData[index]);
-                    else WriteAttribute(dst, format, values![index]);
+                    if (i == 13) WriteJoint(dst, format, skin.IndexData[index], isBigEndian);
+                    else WriteAttribute(dst, format, values![index], isBigEndian);
                 }
             }
         }
         return new(channels, buffer, skin, plan);
     }
 
-    private static void WriteJoint(Span<byte> dst, Format format, uint value)
+    private static void WriteJoint(Span<byte> dst, Format format, uint value, bool isBigEndian)
     {
         switch (format)
         {
             case Format.UInt8: dst[0] = checked((byte)value); break;
-            case Format.UInt16: BinaryPrimitives.WriteUInt16LittleEndian(dst, checked((ushort)value)); break;
-            case Format.UInt32: BinaryPrimitives.WriteUInt32LittleEndian(dst, value); break;
+            case Format.UInt16: EndianWriteHelper.WriteUInt16(dst, checked((ushort)value), isBigEndian); break;
+            case Format.UInt32: EndianWriteHelper.WriteUInt32(dst, value, isBigEndian); break;
             default: throw new InvalidDataException($"Unsupported joint format {format}.");
         }
     }
@@ -243,20 +250,20 @@ public static partial class MeshEditor
         return (int)MathF.Round(value * scale);
     }
 
-    private static void WriteAttribute(Span<byte> dst, Format format, float value)
+    private static void WriteAttribute(Span<byte> dst, Format format, float value, bool isBigEndian)
     {
         switch (format)
         {
-            case Format.Float: BinaryPrimitives.WriteSingleLittleEndian(dst, value); break;
+            case Format.Float: EndianWriteHelper.WriteSingle(dst, value, isBigEndian); break;
             case Format.Float16:
                 var half = (Half)value;
                 if (!Half.IsFinite(half)) throw new InvalidDataException("Attribute exceeds Float16 range.");
-                BinaryPrimitives.WriteHalfLittleEndian(dst, half);
+                EndianWriteHelper.WriteHalf(dst, half, isBigEndian);
                 break;
             case Format.UNorm8: dst[0] = (byte)Quantize(value, 255, false); break;
             case Format.SNorm8: dst[0] = unchecked((byte)Quantize(value, 127, true)); break;
-            case Format.UNorm16: BinaryPrimitives.WriteUInt16LittleEndian(dst, (ushort)Quantize(value, 65535, false)); break;
-            case Format.SNorm16: BinaryPrimitives.WriteInt16LittleEndian(dst, (short)Quantize(value, 32767, true)); break;
+            case Format.UNorm16: EndianWriteHelper.WriteUInt16(dst, (ushort)Quantize(value, 65535, false), isBigEndian); break;
+            case Format.SNorm16: EndianWriteHelper.WriteInt16(dst, (short)Quantize(value, 32767, true), isBigEndian); break;
             default: throw new InvalidDataException($"Unsupported vertex format {format}.");
         }
     }

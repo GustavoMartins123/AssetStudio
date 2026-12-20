@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
@@ -30,22 +31,25 @@ public sealed record ManagedReferenceEditSpec(
     IReadOnlyList<ManagedReferenceHostLinkEdit>? HostLinks = null);
 
 /// <summary>
-/// Writes Unity's v1/v2 ManagedReferencesRegistry while preserving the
+/// Writes Unity's v1/v2 registries and v3 SerializeReference frames while preserving the
 /// ordinary fields of the owning object byte-for-byte. Dynamic payloads are
 /// encoded from the exact referenced TypeTree, so type switches cannot invent
 /// an incompatible binary shape.
 /// </summary>
-public static class ManagedReferenceEditor
+public static partial class ManagedReferenceEditor
 {
+    private readonly record struct RawPayloadSlice(byte[] Bytes, long OriginalStartOffset);
+
     public static ManagedReferenceEditLayout Preview(SerializedFile file, TypeTree tree,
         OrderedDictionary parsed, ManagedReferenceEditSpec spec)
     {
         ValidateSpec(spec);
-        var node = tree.m_Nodes.Single(n => n.m_Level == 1 && n.m_Type == "ManagedReferencesRegistry");
-        if (parsed[node.m_Name] is not OrderedDictionary registry || registry["version"] is not int version)
+        var node = ManagedReferenceEditLayout.FindRegistry(file, tree);
+        if (node.Index < 0 || parsed[node.Name] is not OrderedDictionary registry || registry["version"] is not int version
+            || node.Framed != (version == 3))
             throw new InvalidDataException("Missing managed reference registry.");
-        var records = BuildRecords(file, tree, registry, new Dictionary<long, byte[]>(), spec);
-        return new ManagedReferenceEditLayout(file, tree, parsed, node.m_Name, version, records, spec.HostLinks);
+        var records = BuildRecords(file, tree, registry, new Dictionary<long, RawPayloadSlice>(), spec);
+        return new ManagedReferenceEditLayout(file, tree, parsed, node.Name, version, records, spec.HostLinks);
     }
 
     private static void ValidateSpec(ManagedReferenceEditSpec spec)
@@ -79,12 +83,22 @@ public static class ManagedReferenceEditor
     {
         ArgumentNullException.ThrowIfNull(originalSerializedBytes);
         ValidateSpec(spec);
+        bool allowBigEndian = AllowBigEndianForHeader(originalSerializedBytes);
         return SerializedFileObjectPatcher.PatchSingleObject(
             originalSerializedBytes,
             pathId,
             expectedClassId,
             ctx => RewriteObject(ctx, spec, externalTypeTree),
-            (ctx, _) => VerifyObject(ctx, spec, externalTypeTree));
+            (ctx, _) => VerifyObject(ctx, spec, externalTypeTree),
+            allowBigEndian: allowBigEndian);
+    }
+
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
+    {
+        if (header.Length < 12)
+            return false;
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
     }
 
     private static byte[] RewriteObject(
@@ -92,8 +106,7 @@ public static class ManagedReferenceEditor
         ManagedReferenceEditSpec spec,
         TypeTree? externalTypeTree)
     {
-        if (IsBigEndian(ctx.SerializedFile))
-            throw new NotSupportedException("Big-endian SerializedFile editing is not supported for managed references.");
+        bool bigEndian = IsBigEndian(ctx.SerializedFile);
 
         var tree = externalTypeTree ?? ctx.TargetInfo.serializedType?.m_Type
             ?? throw new NotSupportedException("SerializeReference editing requires a complete TypeTree.");
@@ -101,12 +114,19 @@ public static class ManagedReferenceEditor
         if (nodes.Count == 0)
             throw new InvalidDataException("SerializeReference TypeTree is empty.");
 
-        int registryIndex = nodes.FindIndex(n => n.m_Level == 1 && n.m_Type == "ManagedReferencesRegistry");
+        var descriptor = ManagedReferenceEditLayout.FindRegistry(ctx.SerializedFile, tree);
+        int registryIndex = descriptor.Index;
         if (registryIndex < 0)
             throw new InvalidDataException("The object has no level-one ManagedReferencesRegistry.");
 
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
-        var layoutInfo = ReadRegistryLayoutInfo(nodes, nextSibling, registryIndex);
+        var layoutInfo = descriptor.Framed ? null : ReadRegistryLayoutInfo(nodes, nextSibling, registryIndex);
+        TypeTreeHelper.RegistryFrameDirectory? frame = null;
+        if (descriptor.Framed)
+        {
+            nodes = new List<TypeTreeNode>(nodes);
+            nodes[registryIndex] = ManagedReferenceEditLayout.WithoutFrameMarker(nodes[registryIndex]);
+        }
         bool hasHostLinks = spec.HostLinks is { Count: > 0 };
         bool[]? containsLink = null;
         Dictionary<string, (long Offset, int ByteSize)>? hostLinkLocations = null;
@@ -123,9 +143,9 @@ public static class ManagedReferenceEditor
             hostLinkLocations = new Dictionary<string, (long Offset, int ByteSize)>(StringComparer.Ordinal);
         }
 
-        using var input = new MemoryStream(ctx.FileBytes, writable: false);
+        using var input = new ReadOnlyMemoryStream(ctx.FileBytes);
         using var readerFile = FileReader.OpenPlain("managed_reference_edit.assets", input);
-        readerFile.Endian = EndianType.LittleEndian;
+        readerFile.Endian = bigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
         var reader = new ObjectReader(readerFile, ctx.SerializedFile, ctx.TargetInfo);
         reader.Reset();
 
@@ -133,23 +153,31 @@ public static class ManagedReferenceEditor
         long objectEnd = checked(objectStart + ctx.TargetInfo.byteSize);
         long registryStart = -1;
         long registryEnd = -1;
-        Dictionary<long, byte[]>? rawPayloads = null;
+        Dictionary<long, RawPayloadSlice>? rawPayloads = null;
         for (int i = 1; i < nodes.Count; i++)
         {
             if (i == registryIndex)
             {
                 registryStart = reader.Position;
-                rawPayloads = CaptureRawPayloads(
-                    ctx,
-                    tree,
-                    reader,
-                    layoutInfo,
-                    registryStart);
+                if (descriptor.Framed)
+                {
+                    frame = TypeTreeHelper.ReadRegistryFrameDirectory(reader);
+                    rawPayloads = CaptureFramePayloads(ctx.FileBytes, frame);
+                    reader.Position = frame.End;
+                }
+                else
+                {
+                    rawPayloads = CaptureRawPayloads(ctx, tree, reader, layoutInfo!, registryStart);
+                }
                 registryEnd = reader.Position;
-                i = nextSibling[i] - 1;
                 if (!hasHostLinks)
                     break;
-                continue;
+                if (!descriptor.Framed)
+                {
+                    i = nextSibling[i] - 1;
+                    continue;
+                }
+                // In v3 the marked field itself follows the frame and is still part of the host.
             }
             if (hasHostLinks && containsLink![i])
             {
@@ -174,7 +202,7 @@ public static class ManagedReferenceEditor
 
         reader.Reset();
         var parsed = TypeTreeHelper.ReadType(tree, reader);
-        if (parsed[nodes[registryIndex].m_Name] is not OrderedDictionary registry)
+        if (parsed[descriptor.Name] is not OrderedDictionary registry)
             throw new InvalidDataException("ManagedReferencesRegistry payload is malformed.");
         int version = registry["version"] is int v
             ? v
@@ -184,48 +212,164 @@ public static class ManagedReferenceEditor
 
         // Resolve links against the final registry once. Edits can introduce forward
         // references, rewire cycles and remove a formerly shared node atomically.
-        _ = new ManagedReferenceEditLayout(ctx.SerializedFile, tree, parsed, nodes[registryIndex].m_Name,
+        _ = new ManagedReferenceEditLayout(ctx.SerializedFile, tree, parsed, descriptor.Name,
             version, records, spec.HostLinks);
 
         byte[] replacement = spec.Records.Count == 0
             ? CopySlice(ctx.FileBytes, registryStart, registryEnd)
-            : WriteRegistry(layoutInfo, registry, records, registryStart);
+            : frame != null
+                ? WriteFrame(ctx.SerializedFile, tree, ctx.FileBytes, frame, records, registryStart, bigEndian)
+                : WriteRegistry(ctx.SerializedFile, tree, layoutInfo!, registry, records, registryStart, bigEndian);
 
         using var output = new MemoryStream(checked((int)Math.Min(int.MaxValue,
             ctx.TargetInfo.byteSize + replacement.Length + 64L)));
         output.Write(ctx.FileBytes, checked((int)objectStart), checked((int)(registryStart - objectStart)));
         output.Write(replacement);
-        output.Write(ctx.FileBytes, checked((int)registryEnd), checked((int)(objectEnd - registryEnd)));
+
+        bool trailingShifted = ((registryStart + replacement.Length) & 3L) != (registryEnd & 3L);
+        if (!trailingShifted || registryEnd == objectEnd)
+        {
+            output.Write(ctx.FileBytes, checked((int)registryEnd), checked((int)(objectEnd - registryEnd)));
+        }
+        else
+        {
+            reader.Position = registryEnd;
+            int trailingStartNode = descriptor.Framed ? registryIndex : nextSibling[registryIndex];
+            for (int i = trailingStartNode; i < nodes.Count; i++)
+            {
+                RealignNode(nodes, nextSibling, reader, ctx.FileBytes, output, objectStart, ref i, depth: 0);
+            }
+            if (reader.Position != objectEnd)
+            {
+                throw new InvalidDataException($"Trailing host re-alignment consumed {reader.Position - registryEnd} bytes, expected {objectEnd - registryEnd}.");
+            }
+        }
         byte[] result = output.ToArray();
 
         if (hasHostLinks)
         {
-            long delta = replacement.Length - (registryEnd - registryStart);
             int expectedWidth = version == 1 ? 4 : 8;
-            foreach (var edit in spec.HostLinks!)
+            if (trailingShifted)
             {
-                if (!hostLinkLocations!.TryGetValue(edit.FieldPath, out var loc))
-                    throw new InvalidDataException($"Could not locate serialized managed host link '{edit.FieldPath}'.");
-                if (loc.ByteSize != expectedWidth)
-                    throw new InvalidDataException($"Managed host link '{edit.FieldPath}' byte size {loc.ByteSize} does not match registry v{version}.");
+                var relocatedLinks = RelocateHostLinks(
+                    result,
+                    ctx.SerializedFile,
+                    ctx.TargetInfo,
+                    nodes,
+                    nextSibling,
+                    containsLink!,
+                    registryIndex,
+                    descriptor.Framed,
+                    bigEndian);
+                foreach (var edit in spec.HostLinks!)
+                {
+                    if (!relocatedLinks.TryGetValue(edit.FieldPath, out var loc))
+                        throw new InvalidDataException($"Could not locate serialized managed host link '{edit.FieldPath}'.");
+                    if (loc.ByteSize != expectedWidth)
+                        throw new InvalidDataException($"Managed host link '{edit.FieldPath}' byte size {loc.ByteSize} does not match registry v{version}.");
 
-                long targetLong;
-                if (loc.Offset >= objectStart && loc.Offset + loc.ByteSize <= registryStart)
-                    targetLong = loc.Offset - objectStart;
-                else if (loc.Offset >= registryEnd && loc.Offset + loc.ByteSize <= objectEnd)
-                    targetLong = loc.Offset - objectStart + delta;
-                else
-                    throw new InvalidDataException($"Managed host link '{edit.FieldPath}' overlaps the managed registry.");
+                    int targetOffset = checked((int)loc.Offset);
+                    if (expectedWidth == 4)
+                        EndianWriteHelper.WriteInt32(result.AsSpan(targetOffset, 4), checked((int)edit.TargetRid), bigEndian);
+                    else
+                        EndianWriteHelper.WriteInt64(result.AsSpan(targetOffset, 8), edit.TargetRid, bigEndian);
+                }
+            }
+            else
+            {
+                long delta = replacement.Length - (registryEnd - registryStart);
+                foreach (var edit in spec.HostLinks!)
+                {
+                    if (!hostLinkLocations!.TryGetValue(edit.FieldPath, out var loc))
+                        throw new InvalidDataException($"Could not locate serialized managed host link '{edit.FieldPath}'.");
+                    if (loc.ByteSize != expectedWidth)
+                        throw new InvalidDataException($"Managed host link '{edit.FieldPath}' byte size {loc.ByteSize} does not match registry v{version}.");
 
-                int targetOffset = checked((int)targetLong);
-                if (expectedWidth == 4)
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(targetOffset, 4), checked((int)edit.TargetRid));
-                else
-                    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(result.AsSpan(targetOffset, 8), edit.TargetRid);
+                    long targetLong;
+                    if (loc.Offset >= objectStart && loc.Offset + loc.ByteSize <= registryStart)
+                        targetLong = loc.Offset - objectStart;
+                    else if (loc.Offset >= registryEnd && loc.Offset + loc.ByteSize <= objectEnd)
+                        targetLong = loc.Offset - objectStart + delta;
+                    else
+                        throw new InvalidDataException($"Managed host link '{edit.FieldPath}' overlaps the managed registry.");
+
+                    int targetOffset = checked((int)targetLong);
+                    if (expectedWidth == 4)
+                        EndianWriteHelper.WriteInt32(result.AsSpan(targetOffset, 4), checked((int)edit.TargetRid), bigEndian);
+                    else
+                        EndianWriteHelper.WriteInt64(result.AsSpan(targetOffset, 8), edit.TargetRid, bigEndian);
+                }
             }
         }
 
         return result;
+    }
+
+    private static Dictionary<string, (long Offset, int ByteSize)> RelocateHostLinks(
+        byte[] objectBytes,
+        SerializedFile serializedFile,
+        ObjectInfo targetInfo,
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        bool[] containsLink,
+        int registryIndex,
+        bool framed,
+        bool bigEndian)
+    {
+        var locations = new Dictionary<string, (long Offset, int ByteSize)>(StringComparer.Ordinal);
+        using var ms = new ReadOnlyMemoryStream(objectBytes);
+        using var fr = FileReader.OpenPlain("managed_reference_relocate.assets", ms);
+        fr.Endian = bigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var syntheticInfo = new ObjectInfo
+        {
+            byteStart = 0,
+            byteSize = checked((uint)objectBytes.Length),
+            classID = targetInfo.classID,
+            typeID = targetInfo.typeID,
+            m_PathID = targetInfo.m_PathID,
+            serializedType = targetInfo.serializedType
+        };
+        var reader = new ObjectReader(fr, serializedFile, syntheticInfo);
+        reader.Reset();
+
+        for (int i = 1; i < nodes.Count; i++)
+        {
+            if (i == registryIndex)
+            {
+                if (framed)
+                {
+                    var relocatedFrame = TypeTreeHelper.ReadRegistryFrameDirectory(reader);
+                    reader.Position = relocatedFrame.End;
+                }
+                else
+                {
+                    TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                    continue;
+                }
+            }
+
+            if (containsLink[i])
+            {
+                LocateHostLinks(
+                    nodes,
+                    nextSibling,
+                    containsLink,
+                    reader,
+                    objectBytes.Length,
+                    ref i,
+                    nodes[i].m_Name,
+                    locations,
+                    depth: 0);
+                continue;
+            }
+
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+        }
+
+        if (reader.Position != objectBytes.Length)
+            throw new InvalidDataException($"Relocated host TypeTree walk consumed {reader.Position} bytes, expected {objectBytes.Length}.");
+
+        return locations;
     }
 
     private static void LocateHostLinks(
@@ -325,14 +469,11 @@ public static class ManagedReferenceEditor
 
     private static void VerifyObject(SerializedObjectContext ctx, ManagedReferenceEditSpec spec, TypeTree? externalTypeTree)
     {
-        if (IsBigEndian(ctx.SerializedFile))
-            throw new NotSupportedException("Big-endian SerializedFile verification is not supported for managed references.");
-
         var tree = externalTypeTree ?? ctx.TargetInfo.serializedType?.m_Type
             ?? throw new NotSupportedException("SerializeReference verification requires a complete TypeTree.");
-        using var input = new MemoryStream(ctx.FileBytes, writable: false);
+        using var input = new ReadOnlyMemoryStream(ctx.FileBytes);
         using var readerFile = FileReader.OpenPlain("managed_reference_verify.assets", input);
-        readerFile.Endian = EndianType.LittleEndian;
+        readerFile.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
         var reader = new ObjectReader(readerFile, ctx.SerializedFile, ctx.TargetInfo);
         var parsed = TypeTreeHelper.ReadType(tree, reader);
         long consumed = reader.Position - ctx.TargetInfo.byteStart;
@@ -351,11 +492,11 @@ public static class ManagedReferenceEditor
     private static void VerifyRecords(SerializedFile file, TypeTree tree, OrderedDictionary parsed,
         ManagedReferenceEditSpec spec, bool verifyHostLinks)
     {
-        var registryNode = tree.m_Nodes.Single(n => n.m_Level == 1 && n.m_Type == "ManagedReferencesRegistry");
-        if (parsed[registryNode.m_Name] is not OrderedDictionary registry)
+        var registryNode = ManagedReferenceEditLayout.FindRegistry(file, tree);
+        if (registryNode.Index < 0 || parsed[registryNode.Name] is not OrderedDictionary registry)
             throw new InvalidDataException("Edited managed-reference registry could not be read back.");
         var actualRecords = ReadRegistryDescriptors(registry);
-        var graph = new ManagedReferenceEditLayout(file, tree, parsed, registryNode.m_Name,
+        var graph = new ManagedReferenceEditLayout(file, tree, parsed, registryNode.Name,
             (int)registry["version"]!, actualRecords);
         if (verifyHostLinks && spec.HostLinks is { Count: > 0 })
         {
@@ -481,14 +622,14 @@ public static class ManagedReferenceEditor
             DataAlign: (nodes[dataNode].m_MetaFlag & 0x4000) != 0);
     }
 
-    private static Dictionary<long, byte[]> CaptureRawPayloads(
+    private static Dictionary<long, RawPayloadSlice> CaptureRawPayloads(
         SerializedObjectContext ctx,
         TypeTree host,
         ObjectReader reader,
         RegistryLayoutInfo layoutInfo,
         long registryStart)
     {
-        var result = new Dictionary<long, byte[]>();
+        var result = new Dictionary<long, RawPayloadSlice>();
         reader.Position = registryStart;
         int version = reader.ReadInt32();
         if (layoutInfo.VersionAlign)
@@ -511,7 +652,7 @@ public static class ManagedReferenceEditor
                 long dataStart = reader.Position;
                 SkipRecordPayload(ctx.SerializedFile, host, reader, rid, cls, ns, asm);
                 long dataEnd = reader.Position;
-                if (!result.TryAdd(rid, CopySlice(ctx.FileBytes, dataStart, dataEnd)))
+                if (!result.TryAdd(rid, new RawPayloadSlice(CopySlice(ctx.FileBytes, dataStart, dataEnd), dataStart)))
                     throw new InvalidDataException($"Duplicate managed reference RID {rid}.");
 
                 if (layoutInfo.DataAlign)
@@ -543,7 +684,7 @@ public static class ManagedReferenceEditor
                 long dataStart = reader.Position;
                 SkipRecordPayload(ctx.SerializedFile, host, reader, entryIndex, cls, ns, asm);
                 long dataEnd = reader.Position;
-                result[entryIndex] = CopySlice(ctx.FileBytes, dataStart, dataEnd);
+                result[entryIndex] = new RawPayloadSlice(CopySlice(ctx.FileBytes, dataStart, dataEnd), dataStart);
 
                 if (layoutInfo.DataAlign)
                     reader.AlignStream();
@@ -609,24 +750,25 @@ public static class ManagedReferenceEditor
         OrderedDictionary Data,
         byte[]? RawPayloadBytes = null,
         StructuredTypeContract? ParsedContract = null,
-        StructuredContractValue? ParsedValue = null);
+        StructuredContractValue? ParsedValue = null,
+        long OriginalStartOffset = -1);
 
     internal static List<RegistryRecord> ReadRegistryDescriptors(OrderedDictionary registry)
     {
         int version = registry["version"] is int v ? v
             : throw new InvalidDataException("ManagedReferencesRegistry version is missing.");
         var records = new List<RegistryRecord>();
-        if (version == 2)
+        if (version is 2 or 3)
         {
             if (registry["RefIds"] is not IList list)
-                throw new InvalidDataException("ManagedReferencesRegistry v2 RefIds is missing.");
+                throw new InvalidDataException($"ManagedReferencesRegistry v{version} RefIds is missing.");
             foreach (var item in list)
             {
                 if (item is not OrderedDictionary record || record["rid"] is not long rid
                     || record["type"] is not OrderedDictionary type
                     || type["class"] is not string cls || type["ns"] is not string ns
                     || type["asm"] is not string asm || record["data"] is not OrderedDictionary data)
-                    throw new InvalidDataException("ManagedReferencesRegistry v2 contains a malformed record.");
+                    throw new InvalidDataException($"ManagedReferencesRegistry v{version} contains a malformed record.");
                 records.Add(new RegistryRecord(rid, cls, ns, asm, data));
             }
         }
@@ -654,13 +796,15 @@ public static class ManagedReferenceEditor
         SerializedFile file,
         TypeTree tree,
         OrderedDictionary registry,
-        Dictionary<long, byte[]> rawPayloads,
+        Dictionary<long, RawPayloadSlice> rawPayloads,
         ManagedReferenceEditSpec spec)
     {
         int version = registry["version"] is int v ? v
             : throw new InvalidDataException("ManagedReferencesRegistry version is missing.");
         var records = ReadRegistryDescriptors(registry)
-            .Select(r => rawPayloads.TryGetValue(r.Rid, out var raw) ? r with { RawPayloadBytes = raw } : r)
+            .Select(r => rawPayloads.TryGetValue(r.Rid, out var raw)
+                ? r with { RawPayloadBytes = raw.Bytes, OriginalStartOffset = raw.OriginalStartOffset }
+                : r)
             .ToList();
 
         var byRid = records.ToDictionary(x => x.Rid);
@@ -812,27 +956,30 @@ public static class ManagedReferenceEditor
     }
 
     private static byte[] WriteRegistry(
+        SerializedFile file,
+        TypeTree host,
         RegistryLayoutInfo layoutInfo,
         OrderedDictionary original,
         IReadOnlyList<RegistryRecord> records,
-        long alignmentBaseOffset)
+        long alignmentBaseOffset,
+        bool bigEndian)
     {
         int version = original["version"] is int v ? v : throw new InvalidDataException("Registry version is missing.");
         using var output = new MemoryStream();
-        WriteInt32(output, version, bigEndian: false);
+        WriteInt32(output, version, bigEndian);
         if (layoutInfo.VersionAlign) AlignStream4(output, alignmentBaseOffset);
         if (version == 2)
         {
-            WriteInt32(output, records.Count, bigEndian: false);
+            WriteInt32(output, records.Count, bigEndian);
             foreach (var record in records)
             {
-                WriteInt64(output, record.Rid, bigEndian: false);
+                WriteInt64(output, record.Rid, bigEndian);
                 if (layoutInfo.RidAlign) AlignStream4(output, alignmentBaseOffset);
-                WriteAlignedString(output, record.ClassName, bigEndian: false, alignmentBaseOffset);
-                WriteAlignedString(output, record.NamespaceName, bigEndian: false, alignmentBaseOffset);
-                WriteAlignedString(output, record.AssemblyName, bigEndian: false, alignmentBaseOffset);
+                WriteAlignedString(output, record.ClassName, bigEndian, alignmentBaseOffset);
+                WriteAlignedString(output, record.NamespaceName, bigEndian, alignmentBaseOffset);
+                WriteAlignedString(output, record.AssemblyName, bigEndian, alignmentBaseOffset);
                 if (layoutInfo.TypeAlign) AlignStream4(output, alignmentBaseOffset);
-                WritePayload(output, record, alignmentBaseOffset);
+                WritePayload(file, host, output, record, alignmentBaseOffset, bigEndian);
                 if (layoutInfo.DataAlign) AlignStream4(output, alignmentBaseOffset);
                 if (layoutInfo.RefAlign) AlignStream4(output, alignmentBaseOffset);
             }
@@ -842,17 +989,17 @@ public static class ManagedReferenceEditor
         {
             foreach (var record in records)
             {
-                WriteAlignedString(output, record.ClassName, bigEndian: false, alignmentBaseOffset);
-                WriteAlignedString(output, record.NamespaceName, bigEndian: false, alignmentBaseOffset);
-                WriteAlignedString(output, record.AssemblyName, bigEndian: false, alignmentBaseOffset);
+                WriteAlignedString(output, record.ClassName, bigEndian, alignmentBaseOffset);
+                WriteAlignedString(output, record.NamespaceName, bigEndian, alignmentBaseOffset);
+                WriteAlignedString(output, record.AssemblyName, bigEndian, alignmentBaseOffset);
                 if (layoutInfo.TypeAlign) AlignStream4(output, alignmentBaseOffset);
-                WritePayload(output, record, alignmentBaseOffset);
+                WritePayload(file, host, output, record, alignmentBaseOffset, bigEndian);
                 if (layoutInfo.DataAlign) AlignStream4(output, alignmentBaseOffset);
                 if (layoutInfo.RefAlign) AlignStream4(output, alignmentBaseOffset);
             }
-            WriteAlignedString(output, "Terminus", bigEndian: false, alignmentBaseOffset);
-            WriteAlignedString(output, "UnityEngine.DMAT", bigEndian: false, alignmentBaseOffset);
-            WriteAlignedString(output, "FAKE_ASM", bigEndian: false, alignmentBaseOffset);
+            WriteAlignedString(output, "Terminus", bigEndian, alignmentBaseOffset);
+            WriteAlignedString(output, "UnityEngine.DMAT", bigEndian, alignmentBaseOffset);
+            WriteAlignedString(output, "FAKE_ASM", bigEndian, alignmentBaseOffset);
             if (layoutInfo.TypeAlign || layoutInfo.RefAlign) AlignStream4(output, alignmentBaseOffset);
         }
         else throw new InvalidDataException($"Unsupported ManagedReferencesRegistry version {version}.");
@@ -861,53 +1008,337 @@ public static class ManagedReferenceEditor
         return output.ToArray();
     }
 
-    private static void WritePayload(MemoryStream output, RegistryRecord record, long alignmentBaseOffset)
+    private static void WritePayload(
+        SerializedFile file,
+        TypeTree host,
+        MemoryStream output,
+        RegistryRecord record,
+        long alignmentBaseOffset,
+        bool bigEndian)
     {
         if (record.Rid == -2 || string.IsNullOrEmpty(record.ClassName))
             return;
         if (record.RawPayloadBytes != null)
         {
-            output.Write(record.RawPayloadBytes);
+            int newMod4 = (int)((output.Position + alignmentBaseOffset) & 3L);
+            int origMod4 = record.OriginalStartOffset >= 0 ? (int)(record.OriginalStartOffset & 3L) : newMod4;
+            if (newMod4 == origMod4)
+            {
+                output.Write(record.RawPayloadBytes);
+                return;
+            }
+
+            RealignPayload(file, host, record, output, alignmentBaseOffset, bigEndian);
             return;
         }
         if (record.ParsedContract != null && record.ParsedValue != null)
         {
-            StructuredContractValueCodec.WriteBinary(output, record.ParsedContract, record.ParsedValue, record.ClassName, alignmentBaseOffset);
+            StructuredContractValueCodec.WriteBinary(output, record.ParsedContract, record.ParsedValue, record.ClassName, alignmentBaseOffset, bigEndian);
             return;
         }
         throw new InvalidDataException($"Managed reference RID {record.Rid} has no validated payload.");
+    }
+
+    private static void RealignPayload(
+        SerializedFile file,
+        TypeTree host,
+        RegistryRecord record,
+        MemoryStream output,
+        long alignmentBaseOffset,
+        bool bigEndian)
+    {
+        var schema = ResolveReferencedSchema(file, host, record.ClassName, record.NamespaceName, record.AssemblyName);
+        if (schema?.m_Nodes is not { Count: > 0 } refNodes)
+            throw new InvalidDataException($"Missing TypeTree for RID {record.Rid} ({record.NamespaceName}.{record.ClassName}, {record.AssemblyName}).");
+
+        byte[] raw = record.RawPayloadBytes!;
+        int originalMod4 = (int)(record.OriginalStartOffset & 3L);
+        byte[] paddedSource = originalMod4 == 0 ? raw : new byte[originalMod4 + raw.Length];
+        if (originalMod4 != 0)
+            Buffer.BlockCopy(raw, 0, paddedSource, originalMod4, raw.Length);
+
+        using var inputStream = new ReadOnlyMemoryStream(paddedSource);
+        using var endianReader = new EndianBinaryReader(inputStream, bigEndian ? EndianType.BigEndian : EndianType.LittleEndian);
+        var syntheticInfo = new ObjectInfo
+        {
+            byteStart = originalMod4,
+            byteSize = checked((uint)raw.Length),
+            classID = (int)ClassIDType.MonoBehaviour,
+            m_PathID = record.Rid
+        };
+        var reader = new ObjectReader(endianReader, file, syntheticInfo);
+        reader.Reset();
+
+        var refNextSibling = TypeTreeHelper.GetNextSiblingTable(refNodes);
+        for (int r = 1; r < refNodes.Count; r++)
+        {
+            if (refNodes[r].m_Type == "ManagedReferencesRegistry")
+            {
+                r = refNextSibling[r] - 1;
+                continue;
+            }
+            RealignNode(refNodes, refNextSibling, reader, paddedSource, output, alignmentBaseOffset, ref r, depth: 0);
+        }
+
+        if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
+        {
+            AlignReaderStream4Checked(reader);
+            AlignStream4(output, alignmentBaseOffset);
+        }
+
+        if (reader.Position != originalMod4 + raw.Length)
+        {
+            throw new InvalidDataException(
+                $"Managed reference RID {record.Rid} re-alignment consumed {reader.Position - originalMod4} of {raw.Length} bytes.");
+        }
+    }
+
+    internal static void RealignNode(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        ObjectReader reader,
+        byte[] sourceBytes,
+        MemoryStream output,
+        long alignmentBaseOffset,
+        ref int index,
+        int depth)
+    {
+        TypeTreeHelper.ValidateDepth(depth);
+        var node = nodes[index];
+        if (node.m_Type == "BoundRawFrame"
+            || (reader.HasSharedTypeTrees && (node.m_TypeFlags & TypeTreeHelper.RegistryFrameFlag) != 0))
+        {
+            throw new InvalidDataException($"Cannot re-align opaque registry frame at '{node.m_Name}'.");
+        }
+
+        var typeName = node.m_Type;
+        bool align = (node.m_MetaFlag & 0x4000) != 0;
+
+        if (TryGetFixedPrimitiveByteSize(node, out int scalarBytes))
+        {
+            CopyExactFromReader(reader, sourceBytes, output, scalarBytes);
+        }
+        else
+        {
+            switch (typeName)
+            {
+                case "string":
+                    {
+                        EnsureReadable(reader, 4);
+                        long lenPos = reader.Position;
+                        int length = reader.ReadInt32();
+                        if (length < 0)
+                            throw new InvalidDataException($"Invalid string length {length}.");
+                        output.Write(sourceBytes, checked((int)lenPos), 4);
+                        if (length > 0)
+                        {
+                            CopyExactFromReader(reader, sourceBytes, output, length);
+                            AlignReaderStream4Checked(reader);
+                            AlignStream4(output, alignmentBaseOffset);
+                        }
+                        index = nextSibling[index] - 1;
+                        break;
+                    }
+                case "map":
+                    {
+                        int mapEnd = nextSibling[index];
+                        if (index + 1 < mapEnd && (nodes[index + 1].m_MetaFlag & 0x4000) != 0)
+                            align = true;
+                        bool pairAlign = index + 3 < mapEnd && (nodes[index + 3].m_MetaFlag & 0x4000) != 0;
+                        int firstIndex = index + 4;
+                        int secondIndex = firstIndex < mapEnd ? nextSibling[firstIndex] : mapEnd;
+                        index = mapEnd - 1;
+                        EnsureReadable(reader, 4);
+                        long sizePos = reader.Position;
+                        int size = reader.ReadInt32();
+                        if (size < 0)
+                            throw new InvalidDataException($"Invalid map size: {size}.");
+                        if (size > 0 && (firstIndex >= mapEnd || secondIndex >= mapEnd))
+                            throw new InvalidDataException("Invalid map TypeTree node layout.");
+                        output.Write(sourceBytes, checked((int)sizePos), 4);
+                        for (int j = 0; j < size; j++)
+                        {
+                            long posBefore = reader.Position;
+                            int tmp1 = firstIndex;
+                            int tmp2 = secondIndex;
+                            RealignNode(nodes, nextSibling, reader, sourceBytes, output, alignmentBaseOffset, ref tmp1, depth + 1);
+                            RealignNode(nodes, nextSibling, reader, sourceBytes, output, alignmentBaseOffset, ref tmp2, depth + 1);
+                            if (pairAlign)
+                            {
+                                AlignReaderStream4Checked(reader);
+                                AlignStream4(output, alignmentBaseOffset);
+                            }
+                            if (j == 0 && reader.Position == posBefore && size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                throw new InvalidDataException($"Empty map element count {size} exceeds limit.");
+                        }
+                        break;
+                    }
+                case "TypelessData":
+                    {
+                        EnsureReadable(reader, 4);
+                        long sizePos = reader.Position;
+                        int size = reader.ReadInt32();
+                        if (size < 0)
+                            throw new InvalidDataException($"Invalid TypelessData size: {size}.");
+                        output.Write(sourceBytes, checked((int)sizePos), 4);
+                        if (size > 0)
+                            CopyExactFromReader(reader, sourceBytes, output, size);
+                        index = nextSibling[index] - 1;
+                        break;
+                    }
+                case "ManagedReferencesRegistry":
+                    index = nextSibling[index] - 1;
+                    return;
+                default:
+                    {
+                        if (index < nodes.Count - 1 && nodes[index + 1].m_Type == "Array")
+                        {
+                            int arrayEnd = nextSibling[index];
+                            if ((nodes[index + 1].m_MetaFlag & 0x4000) != 0)
+                                align = true;
+                            int elemIndex = index + 3;
+                            index = arrayEnd - 1;
+                            EnsureReadable(reader, 4);
+                            long sizePos = reader.Position;
+                            int size = reader.ReadInt32();
+                            if (size < 0)
+                                throw new InvalidDataException($"Invalid Array size: {size}.");
+                            if (size > 0 && elemIndex >= arrayEnd)
+                                throw new InvalidDataException("Invalid Array TypeTree node layout.");
+                            output.Write(sourceBytes, checked((int)sizePos), 4);
+                            if (size > 0
+                                && (nodes[elemIndex].m_MetaFlag & 0x4000) == 0
+                                && TryGetFixedPrimitiveByteSize(nodes[elemIndex], out int elemBytes))
+                            {
+                                CopyExactFromReader(reader, sourceBytes, output, checked((long)size * elemBytes));
+                            }
+                            else
+                            {
+                                for (int j = 0; j < size; j++)
+                                {
+                                    long posBefore = reader.Position;
+                                    int tmp = elemIndex;
+                                    RealignNode(nodes, nextSibling, reader, sourceBytes, output, alignmentBaseOffset, ref tmp, depth + 1);
+                                    if (j == 0 && reader.Position == posBefore && size > AssetReaderLimits.DefaultMaxEmptyStructElements)
+                                        throw new InvalidDataException($"Empty Array element count {size} exceeds limit.");
+                                }
+                            }
+                        }
+                        else
+                        {
+                            int childStart = index + 1;
+                            int childEnd = nextSibling[index];
+                            index = childEnd - 1;
+                            for (int j = childStart; j < childEnd; j++)
+                            {
+                                RealignNode(nodes, nextSibling, reader, sourceBytes, output, alignmentBaseOffset, ref j, depth + 1);
+                            }
+                        }
+                        break;
+                    }
+            }
+        }
+
+        if (align)
+        {
+            AlignReaderStream4Checked(reader);
+            AlignStream4(output, alignmentBaseOffset);
+        }
+    }
+
+    private static void EnsureReadable(ObjectReader reader, long byteCount)
+    {
+        if (byteCount < 0 || reader.RemainingBytes < byteCount)
+            throw new EndOfStreamException($"Trying to read {byteCount} bytes, but only {reader.RemainingBytes} bytes remain.");
+    }
+
+    private static void AlignReaderStream4Checked(ObjectReader reader)
+    {
+        long mod = reader.Position & 3L;
+        if (mod == 0)
+            return;
+        long pad = 4L - mod;
+        EnsureReadable(reader, pad);
+        reader.Position += pad;
+    }
+
+    private static void CopyExactFromReader(ObjectReader reader, byte[] sourceBytes, MemoryStream output, long byteCount)
+    {
+        EnsureReadable(reader, byteCount);
+        long pos = reader.Position;
+        long end = checked(pos + byteCount);
+        if (pos < 0 || end > sourceBytes.Length)
+            throw new EndOfStreamException($"Trying to copy {byteCount} bytes at offset {pos}, exceeding source buffer length {sourceBytes.Length}.");
+        if (byteCount > 0)
+        {
+            output.Write(sourceBytes, checked((int)pos), checked((int)byteCount));
+            reader.Position = end;
+        }
+    }
+
+    private static bool TryGetFixedPrimitiveByteSize(TypeTreeNode node, out int byteSize)
+    {
+        switch (node.m_Type)
+        {
+            case "SInt8":
+            case "UInt8":
+            case "bool":
+                byteSize = 1;
+                return true;
+            case "char":
+                byteSize = node.m_ByteSize == 1 ? 1 : 2;
+                return true;
+            case "short":
+            case "SInt16":
+            case "UInt16":
+            case "unsigned short":
+                byteSize = 2;
+                return true;
+            case "int":
+            case "SInt32":
+            case "UInt32":
+            case "unsigned int":
+            case "Type*":
+            case "float":
+                byteSize = 4;
+                return true;
+            case "long long":
+            case "SInt64":
+            case "UInt64":
+            case "unsigned long long":
+            case "FileSize":
+            case "double":
+                byteSize = 8;
+                return true;
+            default:
+                byteSize = 0;
+                return false;
+        }
     }
 
     private static void WriteAlignedString(MemoryStream output, string text, bool bigEndian, long alignmentBaseOffset)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(text);
         WriteInt32(output, bytes.Length, bigEndian);
-        output.Write(bytes);
-        AlignStream4(output, alignmentBaseOffset);
+        if (bytes.Length > 0)
+        {
+            output.Write(bytes);
+            AlignStream4(output, alignmentBaseOffset);
+        }
     }
 
-    private static void WriteInt32(MemoryStream output, int value, bool bigEndian)
-    {
-        Span<byte> buffer = stackalloc byte[4];
-        if (bigEndian) System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(buffer, value);
-        else System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(buffer, value);
-        output.Write(buffer);
-    }
+    private static void WriteInt32(MemoryStream output, int value, bool bigEndian) =>
+        EndianWriteHelper.WriteInt32(output, value, bigEndian);
 
-    private static void WriteInt64(MemoryStream output, long value, bool bigEndian)
-    {
-        Span<byte> buffer = stackalloc byte[8];
-        if (bigEndian) System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(buffer, value);
-        else System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buffer, value);
-        output.Write(buffer);
-    }
+    private static void WriteInt64(MemoryStream output, long value, bool bigEndian) =>
+        EndianWriteHelper.WriteInt64(output, value, bigEndian);
 
     private static void AlignStream4(MemoryStream output, long alignmentBaseOffset)
     {
         while (((output.Position + alignmentBaseOffset) & 3) != 0) output.WriteByte(0);
     }
 
-    private static bool IsBigEndian(SerializedFile file) => file.header.m_Version >= SerializedFileFormatVersion.Unknown_9
+    internal static bool IsBigEndian(SerializedFile file) => file.header.m_Version >= SerializedFileFormatVersion.Unknown_9
         ? file.header.m_Endianess != 0
         : file.reader?.Endian == EndianType.BigEndian;
 }

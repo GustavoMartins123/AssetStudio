@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -166,7 +166,7 @@ public sealed record Texture2DEditResult(
     UnityFsRepackResult? BundleRepackResult = null);
 
 /// <summary>
-/// Creates verified edited copies of Unity SerializedFiles (formats 22/23) and UnityFS bundles
+/// Creates verified edited copies of Unity SerializedFiles (formats 22/23/26/28) and UnityFS bundles
 /// with replaced Texture2D payloads, mipmaps, and optional .resS streaming sidecars.
 /// </summary>
 public static class Texture2DEditor
@@ -185,69 +185,87 @@ public static class Texture2DEditor
             throw new IOException($"Output already exists: '{outputPath}'.");
         }
 
-        byte[] original = ReadBoundedFile(sourcePath);
         string sourceDir = Path.GetDirectoryName(sourcePath) ?? string.Empty;
         string outputDir = Path.GetDirectoryName(outputPath) ?? string.Empty;
         string outputFileName = Path.GetFileName(outputPath);
 
-        string? sidecarOutputPath = null;
-        bool isStreamed = false;
-        byte[]? sidecarBytesToWrite = null;
-
-        byte[] edited = PatchSerializedFileBytes(
-            original,
-            pathId,
-            replacement,
-            bundleEntryName: null,
-            resolveExistingResSBytes: resName =>
-            {
-                string candidate = Path.Combine(sourceDir, Path.GetFileName(resName));
-                return File.Exists(candidate) ? File.ReadAllBytes(candidate) : null;
-            },
-            defaultResSFileName: outputFileName + ".resS",
-            out bool wroteStreamed,
-            out string? resSEntryName,
-            out byte[]? updatedResSBytes);
-
-        isStreamed = wroteStreamed;
-        if (wroteStreamed && !string.IsNullOrEmpty(resSEntryName) && updatedResSBytes != null)
-        {
-            string resFileOnly = Path.GetFileName(resSEntryName);
-            sidecarOutputPath = Path.Combine(outputDir, resFileOnly);
-            if (File.Exists(sidecarOutputPath))
-            {
-                throw new IOException($"Sidecar output already exists: '{sidecarOutputPath}'.");
-            }
-            sidecarBytesToWrite = updatedResSBytes;
-        }
-
-        if (sidecarBytesToWrite != null && sidecarOutputPath != null)
-        {
-            TextAssetEditor.WriteNewFile(sidecarOutputPath, sidecarBytesToWrite);
-        }
-
+        var staging = Directory.CreateTempSubdirectory("AssetStudioTex-");
         try
         {
-            TextAssetEditor.WriteNewFile(outputPath, edited);
-            VerifyTextureOnDisk(outputPath, pathId, replacement);
-        }
-        catch
-        {
-            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
-            try { if (sidecarOutputPath != null && File.Exists(sidecarOutputPath)) File.Delete(sidecarOutputPath); } catch { }
-            throw;
-        }
+            string stagedCabPath = Path.Combine(staging.FullName, "edited.assets");
+            int sidecarCounter = 0;
 
-        return new Texture2DEditResult(
-            OutputFilePath: outputPath,
-            SidecarResSPath: sidecarOutputPath,
-            PathId: pathId,
-            Width: replacement.Width,
-            Height: replacement.Height,
-            Format: replacement.Format,
-            MipCount: replacement.MipCount,
-            IsStreamed: isStreamed,
-            PayloadByteCount: replacement.ImageData.Length);
+            PatchSerializedFile(
+                sourcePath,
+                stagedCabPath,
+                pathId,
+                replacement,
+                bundleEntryName: null,
+                resolveExistingResSFile: resName =>
+                {
+                    string candidate = Path.Combine(sourceDir, Path.GetFileName(resName));
+                    return File.Exists(candidate) ? candidate : null;
+                },
+                allocateOutputResSFile: _ => Path.Combine(staging.FullName, $"sidecar_{sidecarCounter++}.resS"),
+                defaultResSFileName: outputFileName + ".resS",
+                out bool isStreamed,
+                out string? resSEntryName,
+                out string? stagedResSPath);
+
+            string? sidecarOutputPath = null;
+            if (isStreamed && !string.IsNullOrEmpty(resSEntryName) && stagedResSPath != null)
+            {
+                string resFileOnly = Path.GetFileName(resSEntryName);
+                sidecarOutputPath = Path.Combine(outputDir, resFileOnly);
+                if (File.Exists(sidecarOutputPath))
+                {
+                    throw new IOException($"Sidecar output already exists: '{sidecarOutputPath}'.");
+                }
+            }
+
+            bool publishedSidecar = false;
+            bool publishedOutput = false;
+            try
+            {
+                if (sidecarOutputPath != null && stagedResSPath != null)
+                {
+                    PublishStagedFileAtomic(stagedResSPath, sidecarOutputPath);
+                    publishedSidecar = true;
+                }
+
+                PublishStagedFileAtomic(stagedCabPath, outputPath);
+                publishedOutput = true;
+
+                VerifyTextureOnDisk(outputPath, pathId, replacement);
+            }
+            catch
+            {
+                if (publishedOutput)
+                {
+                    try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
+                }
+                if (publishedSidecar && sidecarOutputPath != null)
+                {
+                    try { if (File.Exists(sidecarOutputPath)) File.Delete(sidecarOutputPath); } catch { }
+                }
+                throw;
+            }
+
+            return new Texture2DEditResult(
+                OutputFilePath: outputPath,
+                SidecarResSPath: sidecarOutputPath,
+                PathId: pathId,
+                Width: replacement.Width,
+                Height: replacement.Height,
+                Format: replacement.Format,
+                MipCount: replacement.MipCount,
+                IsStreamed: isStreamed,
+                PayloadByteCount: replacement.ImageData.Length);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
     }
 
     public static Texture2DEditResult WriteBundleEditedCopy(
@@ -267,87 +285,190 @@ public static class Texture2DEditor
         bool isStreamed = false;
         string? resSEntryName = null;
 
-        var repack = UnityFsBundleRepacker.RepackBundle(
-            sourceBundlePath,
-            outputBundlePath,
-            (bundle, payload) =>
-            {
-                var target = bundle.DirectoryNodes.SingleOrDefault(n => n.path == serializedEntryName)
-                    ?? throw new InvalidDataException($"No UnityFS entry named '{serializedEntryName}'.");
-                if ((target.flags & 4) == 0)
-                {
-                    throw new InvalidDataException("The selected entry is not marked as serialized.");
-                }
-
-                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                var resSEntries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-                foreach (var node in bundle.DirectoryNodes)
-                {
-                    if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
-                    {
-                        byte[] resBytes = payload.Slice(checked((int)node.offset), checked((int)node.size)).ToArray();
-                        resSEntries[node.path] = resBytes;
-                        resSEntries[Path.GetFileName(node.path)] = resBytes;
-                    }
-                }
-
-                byte[] editedSerialized = PatchSerializedFileBytes(
-                    serializedBytes,
-                    pathId,
-                    replacement,
-                    bundleEntryName: serializedEntryName,
-                    resolveExistingResSBytes: resName =>
-                        resSEntries.TryGetValue(resName, out var exact)
-                            ? exact
-                            : (resSEntries.TryGetValue(Path.GetFileName(resName), out var byFile) ? byFile : null),
-                    defaultResSFileName: serializedEntryName + ".resS",
-                    out bool wroteStreamed,
-                    out string? resolvedResSName,
-                    out byte[]? updatedResSBytes);
-
-                isStreamed = wroteStreamed;
-                resSEntryName = resolvedResSName;
-
-                var mutations = new List<UnityFsEntryMutation>(2)
-                {
-                    new(serializedEntryName, editedSerialized)
-                };
-
-                if (wroteStreamed && !string.IsNullOrEmpty(resolvedResSName) && updatedResSBytes != null)
-                {
-                    string fileOnly = Path.GetFileName(resolvedResSName);
-                    var existingRes = bundle.DirectoryNodes.FirstOrDefault(n =>
-                        string.Equals(n.path, resolvedResSName, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(Path.GetFileName(n.path), fileOnly, StringComparison.OrdinalIgnoreCase));
-                    string entryPath = existingRes?.path ?? fileOnly;
-                    mutations.Add(new UnityFsEntryMutation(entryPath, updatedResSBytes, FlagsIfAdded: 0u));
-                }
-
-                return mutations;
-            },
-            compression);
-
+        var staging = Directory.CreateTempSubdirectory("AssetStudioTex-");
         try
         {
-            VerifyTextureOnDisk(outputBundlePath, pathId, replacement);
-        }
-        catch
-        {
-            try { if (File.Exists(outputBundlePath)) File.Delete(outputBundlePath); } catch { }
-            throw;
-        }
+            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+                sourceBundlePath,
+                outputBundlePath,
+                bundle =>
+                {
+                    string runDir = Path.Combine(staging.FullName, Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(runDir);
 
-        return new Texture2DEditResult(
-            OutputFilePath: outputBundlePath,
-            SidecarResSPath: resSEntryName,
-            PathId: pathId,
-            Width: replacement.Width,
-            Height: replacement.Height,
-            Format: replacement.Format,
-            MipCount: replacement.MipCount,
-            IsStreamed: isStreamed,
-            PayloadByteCount: replacement.ImageData.Length,
-            BundleRepackResult: repack);
+                    var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
+                    string stagedOriginalCab = Path.Combine(runDir, "original.assets");
+                    string stagedEditedCab = Path.Combine(runDir, "edited.assets");
+                    using (var entryStream = new SubStream(bundle.BlocksStream!, target.offset, target.size, leaveOpen: true))
+                    using (var cabFs = new FileStream(stagedOriginalCab, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+                    {
+                        StreamCopyHelper.CopyPooled(entryStream, cabFs);
+                    }
+
+                    int sidecarCounter = 0;
+                    string? existingResEntryPath = null;
+
+                    PatchSerializedFile(
+                        stagedOriginalCab,
+                        stagedEditedCab,
+                        pathId,
+                        replacement,
+                        bundleEntryName: serializedEntryName,
+                        resolveExistingResSFile: resName =>
+                        {
+                            string fileOnly = Path.GetFileName(resName);
+                            var existingRes = UnityFsEditEntries.FindResource(bundle, fileOnly);
+                            if (existingRes == null)
+                            {
+                                return null;
+                            }
+
+                            existingResEntryPath = existingRes.path;
+                            string stagedSrcRes = Path.Combine(runDir, $"source_{sidecarCounter++}.resS");
+                            using var resStream = new SubStream(bundle.BlocksStream!, existingRes.offset, existingRes.size, leaveOpen: true);
+                            using var resFs = new FileStream(stagedSrcRes, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
+                            StreamCopyHelper.CopyPooled(resStream, resFs);
+                            return stagedSrcRes;
+                        },
+                        allocateOutputResSFile: _ => Path.Combine(runDir, $"updated_{sidecarCounter++}.resS"),
+                        defaultResSFileName: serializedEntryName + ".resS",
+                        out bool wroteStreamed,
+                        out string? resolvedResSName,
+                        out string? updatedResSPath);
+
+                    isStreamed = wroteStreamed;
+                    resSEntryName = resolvedResSName;
+
+                    var mutations = new List<UnityFsStreamEntryMutation>(2)
+                    {
+                        UnityFsStreamEntryMutation.FromFile(serializedEntryName, stagedEditedCab)
+                    };
+
+                    if (wroteStreamed && !string.IsNullOrEmpty(resolvedResSName) && updatedResSPath != null)
+                    {
+                        string fileOnly = Path.GetFileName(resolvedResSName);
+                        string entryPath = existingResEntryPath
+                            ?? UnityFsEditEntries.FindResource(bundle, fileOnly)?.path
+                            ?? fileOnly;
+                        mutations.Add(UnityFsStreamEntryMutation.FromFile(entryPath, updatedResSPath, flagsIfAdded: 0u));
+                    }
+
+                    return mutations;
+                },
+                compression);
+
+            try
+            {
+                VerifyTextureOnDisk(outputBundlePath, pathId, replacement);
+            }
+            catch
+            {
+                try { if (File.Exists(outputBundlePath)) File.Delete(outputBundlePath); } catch { }
+                throw;
+            }
+
+            return new Texture2DEditResult(
+                OutputFilePath: outputBundlePath,
+                SidecarResSPath: resSEntryName,
+                PathId: pathId,
+                Width: replacement.Width,
+                Height: replacement.Height,
+                Format: replacement.Format,
+                MipCount: replacement.MipCount,
+                IsStreamed: isStreamed,
+                PayloadByteCount: replacement.ImageData.Length,
+                BundleRepackResult: repack);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
+    }
+
+    internal static void PatchSerializedFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        Texture2DReplacementSpec replacement,
+        string? bundleEntryName,
+        Func<string, string?> resolveExistingResSFile,
+        Func<string, string> allocateOutputResSFile,
+        string defaultResSFileName,
+        out bool wroteStreamed,
+        out string? resSEntryFileName,
+        out string? updatedResSFilePath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(replacement);
+        ArgumentNullException.ThrowIfNull(resolveExistingResSFile);
+        ArgumentNullException.ThrowIfNull(allocateOutputResSFile);
+
+        bool localStreamed = false;
+        string? localResSName = null;
+        string? localResSPath = null;
+
+        SerializedFileObjectPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.Texture2D,
+            ctx =>
+            {
+                bool isBigEndian = ValidateEndiannessAndFormat(ctx.SerializedFile, replacement);
+                byte[] objBytes = ctx.ReadTargetObjectBytes();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
+
+                Texture2D currentTex = InspectTexture2D(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
+                bool existingStreamed = !string.IsNullOrEmpty(currentTex.m_StreamData?.path) && currentTex.m_StreamData.size > 0;
+                bool useStreamed = replacement.WriteToStreamedResS ?? existingStreamed;
+                localStreamed = useStreamed;
+
+                ulong streamOffset = 0;
+                uint streamSize = 0;
+                string streamPath = string.Empty;
+
+                if (useStreamed)
+                {
+                    string existingStreamPath = currentTex.m_StreamData?.path ?? string.Empty;
+                    string targetResFileName = ResolveTargetResSFileName(replacement, existingStreamPath, defaultResSFileName);
+                    localResSName = targetResFileName;
+                    streamPath = ResolveStreamDescriptorPath(bundleEntryName, existingStreamPath, targetResFileName);
+
+                    string? existingResFile = resolveExistingResSFile(targetResFileName);
+                    string outputResFile = allocateOutputResSFile(targetResFileName);
+
+                    var patchResult = ExternalResourceStreamPatcher.PatchResource(
+                        ExternalResourcePatchRequest.FromBytes(
+                            sourceResourcePath: existingResFile,
+                            outputResourcePath: outputResFile,
+                            payloadBytes: replacement.ImageData,
+                            assetKind: ExternalResourceAssetKind.Texture2D,
+                            writeMode: ExternalResourceWriteMode.AppendAligned,
+                            alignment: 16,
+                            descriptorPath: streamPath,
+                            bundleEntryName: bundleEntryName,
+                            overwriteOutput: true));
+
+                    localResSPath = patchResult.OutputResourcePath;
+                    streamOffset = checked((ulong)patchResult.Descriptor.Offset);
+                    streamSize = checked((uint)patchResult.Descriptor.Size);
+                }
+
+                byte[] inlineImageBytes = useStreamed ? Array.Empty<byte>() : replacement.ImageData;
+                var typeTree = ctx.TargetInfo.serializedType?.m_Type;
+                bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+
+                return hasTypeTree
+                    ? RewriteTexture2DByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian)
+                    : RewriteTexture2DBinary(ctx.SerializedFile, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian);
+            },
+            overwriteOutput: true,
+            cancellationToken: cancellationToken,
+            allowBigEndian: AllowBigEndianForFile(sourcePath));
+
+        wroteStreamed = localStreamed;
+        resSEntryFileName = localResSName;
+        updatedResSFilePath = localResSPath;
     }
 
     internal static byte[] PatchSerializedFileBytes(
@@ -371,19 +492,13 @@ public static class Texture2DEditor
             ClassIDType.Texture2D,
             ctx =>
             {
+                bool isBigEndian = ValidateEndiannessAndFormat(ctx.SerializedFile, replacement);
                 byte[] objBytes = ctx.FileBytes.AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize)).ToArray();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
                 var typeTree = ctx.TargetInfo.serializedType?.m_Type;
                 bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
 
-                // Inspect current texture to preserve streaming decision when WriteToStreamedResS is null
-                Texture2D currentTex;
-                using (var objMs = new MemoryStream(ctx.FileBytes, writable: false))
-                using (var objFr = FileReader.OpenPlain("inspect.assets", objMs))
-                {
-                    objFr.Endian = EndianType.LittleEndian;
-                    var objReader = new ObjectReader(objFr, ctx.SerializedFile, ctx.TargetInfo);
-                    currentTex = new Texture2D(objReader);
-                }
+                Texture2D currentTex = InspectTexture2D(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
 
                 bool existingStreamed = !string.IsNullOrEmpty(currentTex.m_StreamData?.path) && currentTex.m_StreamData.size > 0;
                 bool useStreamed = replacement.WriteToStreamedResS ?? existingStreamed;
@@ -396,12 +511,7 @@ public static class Texture2DEditor
                 if (useStreamed)
                 {
                     string existingStreamPath = currentTex.m_StreamData?.path ?? string.Empty;
-                    string targetResFileName = !string.IsNullOrWhiteSpace(replacement.ResSFileName)
-                        ? Path.GetFileName(replacement.ResSFileName!)
-                        : (!string.IsNullOrWhiteSpace(existingStreamPath)
-                            ? Path.GetFileName(existingStreamPath)
-                            : Path.GetFileName(defaultResSFileName));
-
+                    string targetResFileName = ResolveTargetResSFileName(replacement, existingStreamPath, defaultResSFileName);
                     localResSName = targetResFileName;
 
                     byte[]? existingResBytes = resolveExistingResSBytes(targetResFileName);
@@ -410,9 +520,9 @@ public static class Texture2DEditor
                         : 0;
 
                     long newResLength = checked(appendOffset + replacement.ImageData.LongLength);
-                    if (newResLength > SerializedFileObjectPatcher.DefaultSizeLimit)
+                    if (newResLength > Array.MaxLength)
                     {
-                        throw new NotSupportedException("Updated .resS sidecar exceeds 128 MiB limit.");
+                        throw new NotSupportedException("Updated .resS sidecar cannot fit in a single byte array.");
                     }
 
                     var newResBytes = new byte[checked((int)newResLength)];
@@ -425,27 +535,16 @@ public static class Texture2DEditor
                     localResSBytes = newResBytes;
                     streamOffset = checked((ulong)appendOffset);
                     streamSize = checked((uint)replacement.ImageData.Length);
-
-                    if (!string.IsNullOrWhiteSpace(bundleEntryName))
-                    {
-                        streamPath = !string.IsNullOrWhiteSpace(existingStreamPath)
-                            && existingStreamPath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
-                            && string.Equals(Path.GetFileName(existingStreamPath), targetResFileName, StringComparison.OrdinalIgnoreCase)
-                                ? existingStreamPath
-                                : $"archive:/{bundleEntryName}/{targetResFileName}";
-                    }
-                    else
-                    {
-                        streamPath = targetResFileName;
-                    }
+                    streamPath = ResolveStreamDescriptorPath(bundleEntryName, existingStreamPath, targetResFileName);
                 }
 
                 byte[] inlineImageBytes = useStreamed ? Array.Empty<byte>() : replacement.ImageData;
 
                 return hasTypeTree
-                    ? RewriteTexture2DByTypeTree(ctx, typeTree!, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath)
-                    : RewriteTexture2DBinary(ctx.SerializedFile, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath);
-            });
+                    ? RewriteTexture2DByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian)
+                    : RewriteTexture2DBinary(ctx.SerializedFile, objBytes, replacement, inlineImageBytes, streamOffset, streamSize, streamPath, isBigEndian);
+            },
+            allowBigEndian: AllowBigEndianForHeader(originalSerializedBytes));
 
         wroteStreamed = localStreamed;
         resSEntryFileName = localResSName;
@@ -453,27 +552,133 @@ public static class Texture2DEditor
         return edited;
     }
 
+    private static bool ValidateEndiannessAndFormat(SerializedFile file, Texture2DReplacementSpec replacement)
+    {
+        bool isBigEndian = file.header.m_Endianess != 0;
+        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(file.header.m_Version))
+        {
+            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)file.header.m_Version} for Texture2D editing.");
+        }
+        if (isBigEndian && !IsBigEndianSupportedPixelFormat(replacement.Format))
+        {
+            throw new NotSupportedException(
+                $"Big-endian Texture2D pixel-data replacement is not supported for multi-byte texel format '{replacement.Format}'. " +
+                "Only byte-ordered or block-compressed formats (RGBA32, ARGB32, BGRA32, RGB24, Alpha8, R8, DXT/BC, ETC/EAC, ASTC) are supported.");
+        }
+        return isBigEndian;
+    }
+
+    private static bool IsBigEndianSupportedPixelFormat(TextureFormat format) => format is
+        TextureFormat.RGBA32
+        or TextureFormat.ARGB32
+        or TextureFormat.BGRA32
+        or TextureFormat.RGB24
+        or TextureFormat.BGR24
+        or TextureFormat.Alpha8
+        or TextureFormat.R8
+        or TextureFormat.DXT1
+        or TextureFormat.DXT3
+        or TextureFormat.DXT5
+        or TextureFormat.DXT1Crunched
+        or TextureFormat.DXT5Crunched
+        or TextureFormat.BC4
+        or TextureFormat.BC5
+        or TextureFormat.BC6H
+        or TextureFormat.BC7
+        or TextureFormat.ETC_RGB4
+        or TextureFormat.ETC2_RGB
+        or TextureFormat.ETC2_RGBA1
+        or TextureFormat.ETC2_RGBA8
+        or TextureFormat.ETC_RGB4_3DS
+        or TextureFormat.ETC_RGBA8_3DS
+        or TextureFormat.ETC_RGB4Crunched
+        or TextureFormat.ETC2_RGBA8Crunched
+        or TextureFormat.EAC_R
+        or TextureFormat.EAC_R_SIGNED
+        or TextureFormat.EAC_RG
+        or TextureFormat.EAC_RG_SIGNED
+        or TextureFormat.ASTC_RGB_4x4
+        or TextureFormat.ASTC_RGB_5x5
+        or TextureFormat.ASTC_RGB_6x6
+        or TextureFormat.ASTC_RGB_8x8
+        or TextureFormat.ASTC_RGB_10x10
+        or TextureFormat.ASTC_RGB_12x12
+        or TextureFormat.ASTC_RGBA_4x4
+        or TextureFormat.ASTC_RGBA_5x5
+        or TextureFormat.ASTC_RGBA_6x6
+        or TextureFormat.ASTC_RGBA_8x8
+        or TextureFormat.ASTC_RGBA_10x10
+        or TextureFormat.ASTC_RGBA_12x12
+        or TextureFormat.ASTC_HDR_4x4
+        or TextureFormat.ASTC_HDR_5x5
+        or TextureFormat.ASTC_HDR_6x6
+        or TextureFormat.ASTC_HDR_8x8
+        or TextureFormat.ASTC_HDR_10x10
+        or TextureFormat.ASTC_HDR_12x12;
+
+    private static Texture2D InspectTexture2D(SerializedFile file, ObjectInfo localInfo, byte[] objBytes, bool isBigEndian)
+    {
+        using var objMs = new ReadOnlyMemoryStream(objBytes);
+        using var objFr = FileReader.OpenPlain("inspect.assets", objMs);
+        objFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var objReader = new ObjectReader(objFr, file, localInfo);
+        return new Texture2D(objReader);
+    }
+
+    private static ObjectInfo CreateLocalObjectInfo(ObjectInfo target) => new()
+    {
+        byteStart = 0,
+        byteSize = target.byteSize,
+        typeID = target.typeID,
+        classID = target.classID,
+        isDestroyed = target.isDestroyed,
+        stripped = target.stripped,
+        m_PathID = target.m_PathID,
+        serializedType = target.serializedType
+    };
+
+    private static string ResolveTargetResSFileName(Texture2DReplacementSpec replacement, string existingStreamPath, string defaultResSFileName) =>
+        !string.IsNullOrWhiteSpace(replacement.ResSFileName)
+            ? Path.GetFileName(replacement.ResSFileName!)
+            : (!string.IsNullOrWhiteSpace(existingStreamPath)
+                ? Path.GetFileName(existingStreamPath)
+                : Path.GetFileName(defaultResSFileName));
+
+    private static string ResolveStreamDescriptorPath(string? bundleEntryName, string existingStreamPath, string targetResFileName)
+    {
+        if (!string.IsNullOrWhiteSpace(bundleEntryName))
+        {
+            return !string.IsNullOrWhiteSpace(existingStreamPath)
+                && existingStreamPath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Path.GetFileName(existingStreamPath), targetResFileName, StringComparison.OrdinalIgnoreCase)
+                    ? existingStreamPath
+                    : $"archive:/{bundleEntryName}/{targetResFileName}";
+        }
+        return targetResFileName;
+    }
+
     private static byte[] RewriteTexture2DByTypeTree(
-        SerializedObjectContext ctx,
+        SerializedFile file,
+        ObjectInfo localInfo,
         TypeTree typeTree,
         byte[] originalObjectBytes,
         Texture2DReplacementSpec replacement,
         byte[] inlineImageBytes,
         ulong streamOffset,
         uint streamSize,
-        string streamPath)
+        string streamPath,
+        bool isBigEndian)
     {
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
-        using var inMs = new MemoryStream(ctx.FileBytes, writable: false);
+        using var inMs = new ReadOnlyMemoryStream(originalObjectBytes);
         using var inFr = FileReader.OpenPlain("tex.assets", inMs);
-        inFr.Endian = EndianType.LittleEndian;
-        var reader = new ObjectReader(inFr, ctx.SerializedFile, ctx.TargetInfo);
+        inFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var reader = new ObjectReader(inFr, file, localInfo);
         reader.Reset();
 
         using var outMs = new MemoryStream(originalObjectBytes.Length + inlineImageBytes.Length + 64);
-        long objStart = ctx.TargetInfo.byteStart;
 
         for (int i = 1; i < nodes.Count; i++)
         {
@@ -484,32 +689,32 @@ public static class Texture2DEditor
             {
                 case "m_Width":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, replacement.Width);
+                    EndianWriteHelper.WriteInt32(outMs, replacement.Width, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_Height":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, replacement.Height);
+                    EndianWriteHelper.WriteInt32(outMs, replacement.Height, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_CompleteImageSize":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteUInt32LE(outMs, checked((uint)replacement.ImageData.Length));
+                    EndianWriteHelper.WriteUInt32(outMs, checked((uint)replacement.ImageData.Length), isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_MipsStripped":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, 0);
+                    EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_TextureFormat":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, (int)replacement.Format);
+                    EndianWriteHelper.WriteInt32(outMs, (int)replacement.Format, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_MipCount":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, replacement.MipCount);
+                    EndianWriteHelper.WriteInt32(outMs, replacement.MipCount, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_MipMap":
@@ -523,32 +728,32 @@ public static class Texture2DEditor
                         bool blobAlign = (node.m_MetaFlag & 0x4000) != 0
                             || (i + 1 < nodes.Count && nodes[i + 1].m_Type == "Array" && (nodes[i + 1].m_MetaFlag & 0x4000) != 0);
                         TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                        WriteInt32LE(outMs, inlineImageBytes.Length);
+                        EndianWriteHelper.WriteInt32(outMs, inlineImageBytes.Length, isBigEndian);
                         if (inlineImageBytes.Length > 0)
                         {
                             outMs.Write(inlineImageBytes);
                         }
                         if (blobAlign)
                         {
-                            AlignStream4(outMs);
+                            EndianWriteHelper.WriteAlign4(outMs);
                         }
                         break;
                     }
                 case "m_StreamData":
-                    WriteStreamingInfoFromTypeTree(nodes, nextSibling, reader, ref i, outMs, streamOffset, streamSize, streamPath);
+                    WriteStreamingInfoFromTypeTree(nodes, nextSibling, reader, ref i, outMs, streamOffset, streamSize, streamPath, isBigEndian);
                     break;
                 default:
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                     long fieldEnd = reader.Position;
                     int rawLen = checked((int)(fieldEnd - fieldStart));
-                    outMs.Write(ctx.FileBytes, checked((int)fieldStart), rawLen);
+                    outMs.Write(originalObjectBytes, checked((int)fieldStart), rawLen);
                     break;
             }
         }
 
-        if (reader.Position != objStart + ctx.TargetInfo.byteSize)
+        if (reader.Position != localInfo.byteSize)
         {
-            throw new InvalidDataException($"Texture2D TypeTree consumed {reader.Position - objStart} of {ctx.TargetInfo.byteSize} bytes.");
+            throw new InvalidDataException($"Texture2D TypeTree consumed {reader.Position} of {localInfo.byteSize} bytes.");
         }
 
         return outMs.ToArray();
@@ -562,7 +767,8 @@ public static class Texture2DEditor
         MemoryStream outMs,
         ulong offset,
         uint size,
-        string path)
+        string path,
+        bool isBigEndian)
     {
         var root = nodes[nodeIndex];
         int end = nextSibling[nodeIndex];
@@ -575,22 +781,22 @@ public static class Texture2DEditor
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
                     if (child.m_Type is "UInt64" or "unsigned long long" or "FileSize" or "SInt64" or "long long")
                     {
-                        WriteUInt64LE(outMs, offset);
+                        EndianWriteHelper.WriteUInt64(outMs, offset, isBigEndian);
                     }
                     else
                     {
-                        WriteUInt32LE(outMs, checked((uint)offset));
+                        EndianWriteHelper.WriteUInt32(outMs, checked((uint)offset), isBigEndian);
                     }
                     AlignOutputIfNeeded(outMs, child);
                     break;
                 case "size":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteUInt32LE(outMs, size);
+                    EndianWriteHelper.WriteUInt32(outMs, size, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     break;
                 case "path":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteAlignedStringLE(outMs, path);
+                    EndianWriteHelper.WriteAlignedString(outMs, path, isBigEndian);
                     break;
                 default:
                     long startPos = reader.Position;
@@ -604,7 +810,7 @@ public static class Texture2DEditor
         if ((root.m_MetaFlag & 0x4000) != 0)
         {
             reader.AlignStream();
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
         nodeIndex = end - 1;
     }
@@ -616,11 +822,12 @@ public static class Texture2DEditor
         byte[] inlineImageBytes,
         ulong streamOffset,
         uint streamSize,
-        string streamPath)
+        string streamPath,
+        bool isBigEndian)
     {
         var version = file.version;
-        using var inMs = new MemoryStream(objBytes, writable: false);
-        using var br = new BinaryReader(inMs, Encoding.UTF8, leaveOpen: true);
+        using var inMs = new ReadOnlyMemoryStream(objBytes);
+        using var br = new EndianBinaryReader(inMs, isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian);
         using var outMs = new MemoryStream(objBytes.Length + inlineImageBytes.Length + 64);
 
         // m_Name (aligned string)
@@ -631,16 +838,16 @@ public static class Texture2DEditor
         }
         byte[] nameBytes = br.ReadBytes(nameLen);
         AlignReader4(inMs);
-        WriteInt32LE(outMs, nameLen);
+        EndianWriteHelper.WriteInt32(outMs, nameLen, isBigEndian);
         outMs.Write(nameBytes);
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteAlign4(outMs);
 
         // m_ForcedFallbackFormat + m_DownscaleFallback (2017.3..2023.1) + m_IsAlphaChannelOptional (2020.2+)
         if (version[0] > 2017 || (version[0] == 2017 && version[1] >= 3))
         {
             if (version[0] < 2023 || (version[0] == 2023 && version[1] < 2))
             {
-                WriteInt32LE(outMs, br.ReadInt32()); // m_ForcedFallbackFormat
+                EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian); // m_ForcedFallbackFormat
                 outMs.WriteByte(br.ReadByte()); // m_DownscaleFallback
             }
             if (version[0] > 2020 || (version[0] == 2020 && version[1] >= 2))
@@ -648,22 +855,22 @@ public static class Texture2DEditor
                 outMs.WriteByte(br.ReadByte()); // m_IsAlphaChannelOptional
             }
             AlignReader4(inMs);
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         // m_Width, m_Height, m_CompleteImageSize
         _ = br.ReadInt32();
         _ = br.ReadInt32();
         _ = br.ReadInt32();
-        WriteInt32LE(outMs, replacement.Width);
-        WriteInt32LE(outMs, replacement.Height);
-        WriteUInt32LE(outMs, checked((uint)replacement.ImageData.Length));
+        EndianWriteHelper.WriteInt32(outMs, replacement.Width, isBigEndian);
+        EndianWriteHelper.WriteInt32(outMs, replacement.Height, isBigEndian);
+        EndianWriteHelper.WriteUInt32(outMs, checked((uint)replacement.ImageData.Length), isBigEndian);
 
         // m_MipsStripped (2020.1+)
         if (version[0] >= 2020)
         {
             _ = br.ReadInt32();
-            WriteInt32LE(outMs, 0);
+            EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);
         }
 
         // Tuanjie m_StreamingEntry
@@ -671,7 +878,7 @@ public static class Texture2DEditor
         {
             outMs.Write(br.ReadBytes(32));
             int formatCount = br.ReadInt32();
-            WriteInt32LE(outMs, formatCount);
+            EndianWriteHelper.WriteInt32(outMs, formatCount, isBigEndian);
             if (formatCount > 0)
             {
                 outMs.Write(br.ReadBytes(checked(formatCount * 4)));
@@ -680,7 +887,7 @@ public static class Texture2DEditor
 
         // m_TextureFormat
         _ = br.ReadInt32();
-        WriteInt32LE(outMs, (int)replacement.Format);
+        EndianWriteHelper.WriteInt32(outMs, (int)replacement.Format, isBigEndian);
 
         // m_MipCount (5.2+)
         if (version[0] < 5 || (version[0] == 5 && version[1] < 2))
@@ -691,7 +898,7 @@ public static class Texture2DEditor
         else
         {
             _ = br.ReadInt32();
-            WriteInt32LE(outMs, replacement.MipCount);
+            EndianWriteHelper.WriteInt32(outMs, replacement.MipCount, isBigEndian);
         }
 
         // Flags up through m_StreamingMipmaps
@@ -707,13 +914,13 @@ public static class Texture2DEditor
         {
             outMs.WriteByte(br.ReadByte()); // m_IgnoreMipmapLimit
             AlignReader4(inMs);
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
             int groupLen = br.ReadInt32();
             byte[] groupBytes = br.ReadBytes(groupLen);
             AlignReader4(inMs);
-            WriteInt32LE(outMs, groupLen);
+            EndianWriteHelper.WriteInt32(outMs, groupLen, isBigEndian);
             outMs.Write(groupBytes);
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
         else if (version[0] > 2019 || (version[0] == 2019 && version[1] >= 3))
         {
@@ -728,16 +935,16 @@ public static class Texture2DEditor
             outMs.WriteByte(br.ReadByte()); // m_StreamingMipmaps
         }
         AlignReader4(inMs);
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteAlign4(outMs);
 
         if (version[0] > 2018 || (version[0] == 2018 && version[1] >= 2))
         {
-            WriteInt32LE(outMs, br.ReadInt32()); // m_StreamingMipmapsPriority
+            EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian); // m_StreamingMipmapsPriority
         }
 
         // m_ImageCount, m_TextureDimension
-        WriteInt32LE(outMs, br.ReadInt32());
-        WriteInt32LE(outMs, br.ReadInt32());
+        EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
+        EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
 
         // GLTextureSettings (2017+ = 6 ints: FilterMode, Aniso, MipBias, WrapU, WrapV, WrapW)
         int glSettingsInts = (version[0] >= 2017) ? 6 : 4;
@@ -746,11 +953,11 @@ public static class Texture2DEditor
         // m_LightmapFormat (3.0+) + m_ColorSpace (3.5+)
         if (version[0] >= 3)
         {
-            WriteInt32LE(outMs, br.ReadInt32());
+            EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
         }
         if (version[0] > 3 || (version[0] == 3 && version[1] >= 5))
         {
-            WriteInt32LE(outMs, br.ReadInt32());
+            EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
         }
 
         // m_PlatformBlob (2020.2+)
@@ -759,9 +966,9 @@ public static class Texture2DEditor
             int blobLen = br.ReadInt32();
             byte[] blob = br.ReadBytes(blobLen);
             AlignReader4(inMs);
-            WriteInt32LE(outMs, blobLen);
+            EndianWriteHelper.WriteInt32(outMs, blobLen, isBigEndian);
             outMs.Write(blob);
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         // Original image data
@@ -777,11 +984,11 @@ public static class Texture2DEditor
         }
 
         // Write replacement inline image data
-        WriteInt32LE(outMs, inlineImageBytes.Length);
+        EndianWriteHelper.WriteInt32(outMs, inlineImageBytes.Length, isBigEndian);
         if (inlineImageBytes.Length > 0)
         {
             outMs.Write(inlineImageBytes);
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         // m_StreamData (5.3+)
@@ -803,10 +1010,10 @@ public static class Texture2DEditor
                 AlignReader4(inMs);
             }
 
-            if (offsetIs64) WriteUInt64LE(outMs, streamOffset);
-            else WriteUInt32LE(outMs, checked((uint)streamOffset));
-            WriteUInt32LE(outMs, streamSize);
-            WriteAlignedStringLE(outMs, streamPath);
+            if (offsetIs64) EndianWriteHelper.WriteUInt64(outMs, streamOffset, isBigEndian);
+            else EndianWriteHelper.WriteUInt32(outMs, checked((uint)streamOffset), isBigEndian);
+            EndianWriteHelper.WriteUInt32(outMs, streamSize, isBigEndian);
+            EndianWriteHelper.WriteAlignedString(outMs, streamPath, isBigEndian);
         }
 
         if (inMs.Position != objBytes.Length)
@@ -841,72 +1048,65 @@ public static class Texture2DEditor
         }
     }
 
-    private static byte[] ReadBoundedFile(string path)
+    internal static void PublishStagedFileAtomic(string stagedSourcePath, string destinationPath)
     {
-        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        string destDir = Path.GetDirectoryName(destinationPath)
+            ?? throw new ArgumentException($"Invalid destination path: '{destinationPath}'.", nameof(destinationPath));
+        Directory.CreateDirectory(destDir);
+        string localTemp = $"{destinationPath}.{Guid.NewGuid():N}.tmp";
+        try
         {
-            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
+            using (var src = new FileStream(stagedSourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+            using (var dst = new FileStream(localTemp, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+            {
+                StreamCopyHelper.CopyPooled(src, dst);
+                dst.Flush(flushToDisk: true);
+            }
+            File.Move(localTemp, destinationPath, overwrite: false);
         }
-        byte[] bytes = new byte[checked((int)fs.Length)];
-        fs.ReadExactly(bytes);
-        return bytes;
+        finally
+        {
+            try { if (File.Exists(localTemp)) File.Delete(localTemp); } catch { }
+        }
     }
 
-    private static void AlignReader4(MemoryStream ms)
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
     {
-        long mod = ms.Position & 3;
+        if (header.Length < 12)
+            return false;
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
+    }
+
+    private static bool AllowBigEndianForFile(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return false;
+        string fullPath = Path.GetFullPath(sourcePath);
+        if (!File.Exists(fullPath))
+            return false;
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < 12)
+            return false;
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        return AllowBigEndianForHeader(header);
+    }
+
+    private static void AlignReader4(Stream s)
+    {
+        long mod = s.Position & 3;
         if (mod != 0)
         {
-            ms.Position += 4 - mod;
+            s.Position += 4 - mod;
         }
     }
 
-    private static void AlignStream4(MemoryStream ms)
-    {
-        while ((ms.Position & 3) != 0)
-        {
-            ms.WriteByte(0);
-        }
-    }
-
-    private static void AlignOutputIfNeeded(MemoryStream outMs, TypeTreeNode node)
+    private static void AlignOutputIfNeeded(Stream outMs, TypeTreeNode node)
     {
         if ((node.m_MetaFlag & 0x4000) != 0)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
-    }
-
-    private static void WriteInt32LE(Stream s, int value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteUInt32LE(Stream s, uint value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteUInt64LE(Stream s, ulong value)
-    {
-        Span<byte> buf = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt64LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteAlignedStringLE(MemoryStream s, string value)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
-        WriteInt32LE(s, bytes.Length);
-        if (bytes.Length > 0)
-        {
-            s.Write(bytes);
-        }
-        AlignStream4(s);
     }
 }

@@ -339,35 +339,59 @@ public sealed partial class ManagedReferenceEditorRegressionTests
         Assert.Equal((byte)88, layout.Entries.Single(x => x.Rid == 11).Data["b"]);
     }
 
-    // -------------------------------------------------------------------------
-    // Bug 3c: BigEndian SerializedFile fails closed with NotSupportedException
-    // -------------------------------------------------------------------------
+    // Big-endian SerializedFile v22: malformed little-endian payload version fails closed, valid big-endian payload round-trips.
     [Fact]
-    public void BigEndianSerializedFile_FailsClosedWithNotSupportedException()
+    public void BigEndianSerializedFile_RejectsMalformedEndianPayloadAndRoundTripsValidBigEndian()
     {
         var payloadSchema = MakePayloadSchema("Val",
             new TypeTreeNode("int", "x", 1, false));
         var hostTree = MakeHostTree(registryVersion: 2);
-        byte[] objectBytes = BuildObjectBytes(ms =>
+
+        byte[] malformedLeObjectBytes = BuildObjectBytes(ms =>
         {
             WriteInt32LE(ms, 2);
             WriteInt32LE(ms, 0);
         });
 
-        byte[] fileBytes = BuildSerializedFileV22(
+        byte[] malformedBeFileBytes = BuildSerializedFileV22(
             hostTree,
             new[] { new RefTypeSpec("Val", "Game", "GameAsm", payloadSchema) },
-            objectBytes,
+            malformedLeObjectBytes,
             bigEndianHeaderFlag: true);
 
-        Assert.Throws<NotSupportedException>(() =>
+        Assert.Throws<InvalidDataException>(() =>
             MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
-                fileBytes,
+                malformedBeFileBytes,
                 TargetPathId,
                 new ManagedReferenceEditSpec(new[]
                 {
                     new ManagedReferenceRecordEdit(1, "Val", "Game", "GameAsm", "{\"x\":1}")
                 })));
+
+        byte[] validBeObjectBytes = BuildObjectBytes(ms =>
+        {
+            WriteInt32(ms, 2, bigEndian: true);
+            WriteInt32(ms, 0, bigEndian: true);
+        });
+
+        byte[] validBeFileBytes = BuildSerializedFileV22(
+            hostTree,
+            new[] { new RefTypeSpec("Val", "Game", "GameAsm", payloadSchema) },
+            validBeObjectBytes,
+            bigEndianHeaderFlag: true);
+
+        byte[] patched = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            validBeFileBytes,
+            TargetPathId,
+            new ManagedReferenceEditSpec(new[]
+            {
+                new ManagedReferenceRecordEdit(1, "Val", "Game", "GameAsm", "{\"x\":42}")
+            }));
+
+        var (sf, _, parsed) = ReadBackTarget(patched);
+        Assert.Equal((byte)1, sf.header.m_Endianess);
+        var layout = ManagedReferenceEditLayout.Resolve(sf, hostTree, parsed)!;
+        Assert.Equal(42, layout.Entries.Single(x => x.Rid == 1).Data["x"]);
     }
 
     // -------------------------------------------------------------------------

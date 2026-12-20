@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -19,6 +20,7 @@ public sealed class UnitySplitArchive : IDisposable
     private sealed record Fragment(string Path, long Size, string Sha256);
     private readonly List<Fragment> _parts = new();
     private readonly DirectoryInfo _temporaryDirectory;
+    private int _disposed;
     public string LogicalPath { get; }
     public string FirstPart => _parts[0].Path;
     public long Length { get; }
@@ -78,18 +80,20 @@ public sealed class UnitySplitArchive : IDisposable
     {
         _temporaryDirectory = Directory.CreateTempSubdirectory("AssetStudio-Split-");
         LogicalPath = Path.Combine(_temporaryDirectory.FullName, name);
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamCopyHelper.DefaultBufferSize);
         try
         {
-            using var output = new FileStream(LogicalPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            using var output = new FileStream(LogicalPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
             using var all = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             using var part = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            byte[] buffer = new byte[128 * 1024];
             foreach (string path in orderedParts)
             {
-                using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
                 if (input.Length == 0) throw new InvalidDataException($"Empty Unity fragment '{path}'.");
                 int read;
-                while ((read = input.Read(buffer)) != 0)
+                while ((read = input.Read(buffer, 0, buffer.Length)) != 0)
                 {
                     all.AppendData(buffer, 0, read);
                     part.AppendData(buffer, 0, read);
@@ -101,12 +105,32 @@ public sealed class UnitySplitArchive : IDisposable
             Sha256 = Convert.ToHexString(all.GetHashAndReset());
         }
         catch { Dispose(); throw; }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
     }
 
     public void Dispose()
     {
-        File.Delete(LogicalPath);
-        _temporaryDirectory.Delete();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+        try
+        {
+            if (File.Exists(LogicalPath))
+                File.Delete(LogicalPath);
+        }
+        catch
+        {
+        }
+        try
+        {
+            if (_temporaryDirectory.Exists)
+                _temporaryDirectory.Delete(recursive: true);
+        }
+        catch
+        {
+        }
     }
 
     public ContainerCapabilityProbeResult Probe()
@@ -122,38 +146,62 @@ public sealed class UnitySplitArchive : IDisposable
         };
     }
 
-    internal ContainerPatchResult Build(IReadOnlyList<AssetEditCommand> commands,
-        UnityFsCompressionMode? compression, AssetEditCapabilityRegistry? registry)
+    internal StagedContainerPatch BuildStaged(IReadOnlyList<AssetEditCommand> commands,
+        UnityFsCompressionMode? compression, AssetEditCapabilityRegistry? registry,
+        CancellationToken cancellationToken = default)
     {
         var probe = Probe();
         if (probe.BundleSignature != null || commands.Count == 0)
-            return EditRoundTripVerifier.BuildPatchedContainerBytes(LogicalPath, commands, compression, registry);
-        var name = Path.GetFileName(LogicalPath);
-        var dir = Path.GetDirectoryName(FirstPart)!;
-        return EditRoundTripVerifier.ApplyStagedCommandsToBytes(File.ReadAllBytes(LogicalPath), commands, name,
-            resolveSidecar: resource =>
-            {
-                var path = Path.Combine(dir, Path.GetFileName(resource));
-                return File.Exists(path) ? File.ReadAllBytes(path) : null;
-            }, defaultResSFileName: name + ".resS", defaultResourceFileName: EditRoundTripVerifier.DeriveDefaultResourceName(name),
-            registry: registry);
+            return EditRoundTripVerifier.BuildPatchedContainerToFile(LogicalPath, commands, compression, registry, cancellationToken);
+
+        string dir = Path.GetDirectoryName(FirstPart)!;
+        return EditRoundTripVerifier.BuildStandalonePatchedContainerToFile(
+            LogicalPath,
+            commands,
+            sidecarSourceDirectory: dir,
+            registry: registry,
+            compressionKind: probe.CompressionKind,
+            storageKind: ContainerStorageKind.StandaloneSerializedFile,
+            cancellationToken: cancellationToken);
     }
 
-    private IReadOnlyList<(int Offset, int Length)> Partition(int length)
+    internal ContainerPatchResult Build(IReadOnlyList<AssetEditCommand> commands,
+        UnityFsCompressionMode? compression, AssetEditCapabilityRegistry? registry)
     {
-        if (length <= 0) throw new InvalidDataException("The payload cannot be empty.");
+        using var staged = BuildStaged(commands, compression, registry);
+        return staged.ToInMemoryResult();
+    }
+
+    public static IReadOnlyList<(long Offset, long Length)> Partition(long totalLength, IReadOnlyList<long> existingPartSizes)
+    {
+        ArgumentNullException.ThrowIfNull(existingPartSizes);
+        if (existingPartSizes.Count == 0)
+            throw new ArgumentException("At least one existing part size is required.", nameof(existingPartSizes));
+        if (totalLength <= 0)
+            throw new InvalidDataException("The payload cannot be empty.");
+
         // Preserve existing cut points wherever possible. If the payload shrinks across
         // a boundary, redistribute the tail and remove stale higher-numbered files.
-        long capacity = _parts.Max(p => p.Size);
-        long existingLength = _parts.Sum(static p => p.Size);
-        int partCount = _parts.Count;
-        if (length <= existingLength)
+        long capacity = 0;
+        long existingLength = 0;
+        for (int i = 0; i < existingPartSizes.Count; i++)
+        {
+            long partSize = existingPartSizes[i];
+            if (partSize <= 0)
+                throw new InvalidDataException($"Split archive fragment size must be positive (index {i}: {partSize}).");
+            if (partSize > capacity)
+                capacity = partSize;
+            existingLength = checked(existingLength + partSize);
+        }
+
+        int partCount = existingPartSizes.Count;
+        if (totalLength <= existingLength)
         {
             long cumulative = 0;
-            for (int i = 0; i < _parts.Count; i++)
+            for (int i = 0; i < existingPartSizes.Count; i++)
             {
-                cumulative += _parts[i].Size;
-                if (length <= cumulative)
+                cumulative = checked(cumulative + existingPartSizes[i]);
+                if (totalLength <= cumulative)
                 {
                     partCount = i + 1;
                     break;
@@ -162,32 +210,226 @@ public sealed class UnitySplitArchive : IDisposable
         }
         else
         {
-            long cumulative = existingLength;
-            while (cumulative < length)
-            {
-                cumulative = checked(cumulative + capacity);
-                partCount++;
-            }
+            long extra = totalLength - existingLength;
+            long extraParts = (extra - 1) / capacity + 1;
+            partCount = checked((int)(existingPartSizes.Count + extraParts));
         }
-        var result = new List<(int Offset, int Length)>(partCount);
-        int offset = 0;
+
+        var result = new List<(long Offset, long Length)>(partCount);
+        long offset = 0;
         for (int i = 0; i < partCount; i++)
         {
-            int remaining = length - offset;
+            long remaining = totalLength - offset;
             int outstanding = partCount - i;
-            long size = i < _parts.Count - 1 ? _parts[i].Size : capacity;
+            long size = i < existingPartSizes.Count - 1 ? existingPartSizes[i] : capacity;
             if (outstanding > 1 && remaining - size < outstanding - 1)
             {
                 size = remaining / outstanding;
                 if (size >= 8) size &= ~7L;
             }
-            size = Math.Max(1, size);
-            int count = checked((int)Math.Min(remaining - (outstanding - 1), size));
+            size = Math.Max(1L, size);
+            long count = Math.Min(remaining - (outstanding - 1), size);
             result.Add((offset, count));
             offset = checked(offset + count);
         }
 
         return result;
+    }
+
+    internal IReadOnlyList<(long Offset, long Length)> Partition(long length) =>
+        Partition(length, _parts.Select(static p => p.Size).ToArray());
+
+    public static IReadOnlyList<string> WriteSplitPartsFromFile(
+        string stagedFilePath,
+        string outputFirstPart,
+        IReadOnlyList<long> existingPartSizes,
+        bool overwrite = false,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(stagedFilePath))
+            throw new ArgumentException("Staged source file path is required.", nameof(stagedFilePath));
+        string fullStagedPath = Path.GetFullPath(stagedFilePath);
+        if (!File.Exists(fullStagedPath))
+            throw new FileNotFoundException($"Staged source file not found: '{fullStagedPath}'.", fullStagedPath);
+
+        string stem = BasePath(outputFirstPart);
+        if (!PartPath(stem, 0).Equals(Path.GetFullPath(outputFirstPart), SafePathValidator.PathComparison))
+            throw new InvalidDataException("The destination must name fragment .split0.");
+
+        string destination = Path.GetDirectoryName(stem)!;
+        if (!overwrite && Directory.Exists(destination) && Discover(stem).Length != 0)
+            throw new IOException("Destination split archive already exists.");
+        if (File.Exists(stem))
+            throw new IOException($"The merged sibling '{stem}' would shadow the updated fragments.");
+
+        long totalLength = new FileInfo(fullStagedPath).Length;
+        var partitions = Partition(totalLength, existingPartSizes);
+        Directory.CreateDirectory(destination);
+
+        string runId = Guid.NewGuid().ToString("N");
+        var tempPaths = new List<string>(partitions.Count);
+        var finalPaths = new List<string>(partitions.Count);
+        var movedPaths = new List<string>(partitions.Count);
+
+        try
+        {
+            using (var source = new FileStream(fullStagedPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+            {
+                for (int i = 0; i < partitions.Count; i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var (offset, length) = partitions[i];
+                    string partDest = PartPath(stem, i);
+                    string partTmp = $"{partDest}.{runId}.tmp";
+                    tempPaths.Add(partTmp);
+                    finalPaths.Add(partDest);
+
+                    using var slice = new SubStream(source, offset, length, leaveOpen: true);
+                    using var dest = new FileStream(partTmp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                        StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
+                    StreamCopyHelper.CopyExactPooled(slice, dest, length, cancellationToken);
+                    dest.Flush(flushToDisk: true);
+                }
+            }
+
+            for (int i = 0; i < finalPaths.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(tempPaths[i], finalPaths[i], overwrite: overwrite);
+                movedPaths.Add(finalPaths[i]);
+            }
+
+            return finalPaths;
+        }
+        catch
+        {
+            for (int i = movedPaths.Count - 1; i >= 0; i--)
+            {
+                try { if (File.Exists(movedPaths[i])) File.Delete(movedPaths[i]); } catch { }
+            }
+            throw;
+        }
+        finally
+        {
+            for (int i = 0; i < tempPaths.Count; i++)
+            {
+                try { if (File.Exists(tempPaths[i])) File.Delete(tempPaths[i]); } catch { }
+            }
+        }
+    }
+
+    public IReadOnlyList<string> WriteSplitPartsFromFile(
+        string stagedFilePath,
+        string outputFirstPart,
+        bool overwrite = false,
+        CancellationToken cancellationToken = default) =>
+        WriteSplitPartsFromFile(stagedFilePath, outputFirstPart, _parts.Select(static p => p.Size).ToArray(), overwrite, cancellationToken);
+
+    internal IReadOnlyDictionary<string, string> WriteCopyFromStagedPatch(
+        StagedContainerPatch patch,
+        IReadOnlyList<AssetEditCommand> commands,
+        string outputFirstPart,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+        string stem = BasePath(outputFirstPart);
+        if (!PartPath(stem, 0).Equals(Path.GetFullPath(outputFirstPart), SafePathValidator.PathComparison))
+            throw new InvalidDataException("The destination must name fragment .split0.");
+        if (FirstPart.Equals(Path.GetFullPath(outputFirstPart), SafePathValidator.PathComparison))
+            throw new InvalidOperationException("Split archive destination does not match the requested write mode.");
+
+        string destination = Path.GetDirectoryName(stem)!;
+        if (Directory.Exists(destination) && Discover(stem).Length != 0)
+            throw new IOException("Destination split archive already exists.");
+        if (File.Exists(stem))
+            throw new IOException($"The merged sibling '{stem}' would shadow the updated fragments.");
+
+        var sidecarDestByName = new Dictionary<string, string>(patch.StagedSidecarFiles.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in patch.StagedSidecarFiles)
+        {
+            string fileOnly = Path.GetFileName(kv.Key);
+            string sidecarDest = Path.Combine(destination, fileOnly);
+            if (File.Exists(sidecarDest))
+                throw new IOException($"Sidecar already exists: '{sidecarDest}'.");
+            sidecarDestByName[fileOnly] = sidecarDest;
+        }
+
+        IReadOnlyList<string> writtenParts = Array.Empty<string>();
+        var writtenSidecars = new List<string>(patch.StagedSidecarFiles.Count);
+        var sidecarTemps = new List<string>(patch.StagedSidecarFiles.Count);
+        string runId = Guid.NewGuid().ToString("N");
+
+        try
+        {
+            Directory.CreateDirectory(destination);
+            foreach (var kv in patch.StagedSidecarFiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string fileOnly = Path.GetFileName(kv.Key);
+                string sidecarDest = sidecarDestByName[fileOnly];
+                string sidecarTmp = $"{sidecarDest}.{runId}.tmp";
+                sidecarTemps.Add(sidecarTmp);
+
+                using (var src = new FileStream(kv.Value, FileMode.Open, FileAccess.Read, FileShare.Read,
+                    StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+                using (var dst = new FileStream(sidecarTmp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+                {
+                    StreamCopyHelper.CopyPooled(src, dst, cancellationToken);
+                    dst.Flush(flushToDisk: true);
+                }
+
+                File.Move(sidecarTmp, sidecarDest, overwrite: false);
+                writtenSidecars.Add(sidecarDest);
+            }
+
+            writtenParts = WriteSplitPartsFromFile(patch.ContainerFilePath, outputFirstPart, overwrite: false, cancellationToken);
+
+            var expected = commands.DistinctBy(c => (c.Target.SerializedFileName, c.Target.PathId))
+                .Select(c => new EditedObjectExpectation
+                {
+                    PathId = c.Target.PathId,
+                    ExpectedClassId = c.Target.ClassId,
+                    SerializedFileName = c.Target.SerializedFileName
+                }).ToArray();
+
+            using var candidate = Open(outputFirstPart);
+            if (candidate.PartCount != writtenParts.Count
+                || !string.Equals(candidate.Sha256, patch.ContainerSha256, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException("Split archive write failed: the reconstructed archive differs from the edited payload.");
+            }
+
+            var report = expected.Length == 0
+                ? EditRoundTripVerifier.VerifyNoOpRoundTrip(LogicalPath, candidate.LogicalPath)
+                : EditRoundTripVerifier.VerifyRoundTrip(LogicalPath, candidate.LogicalPath, expected);
+            if (!report.Passed)
+            {
+                throw new IOException($"Split archive write verification failed: {report.ToSummaryString()}");
+            }
+
+            return sidecarDestByName;
+        }
+        catch
+        {
+            for (int i = writtenParts.Count - 1; i >= 0; i--)
+            {
+                try { if (File.Exists(writtenParts[i])) File.Delete(writtenParts[i]); } catch { }
+            }
+            for (int i = writtenSidecars.Count - 1; i >= 0; i--)
+            {
+                try { if (File.Exists(writtenSidecars[i])) File.Delete(writtenSidecars[i]); } catch { }
+            }
+            throw;
+        }
+        finally
+        {
+            for (int i = 0; i < sidecarTemps.Count; i++)
+            {
+                try { if (File.Exists(sidecarTemps[i])) File.Delete(sidecarTemps[i]); } catch { }
+            }
+        }
     }
 
     public async Task<TransactionResult> CommitAsync(
@@ -196,34 +438,86 @@ public sealed class UnitySplitArchive : IDisposable
         Action<EditRoundTripVerificationReport>? onVerified = null, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var patch = Build(commands, compression, registry);
+        using var patch = BuildStaged(commands, compression, registry, cancellationToken);
         return await WriteAsync(patch, commands, outputFirstPart, options, inPlace, onVerified, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal Task<TransactionResult> WriteAsync(StagedContainerPatch patch, IReadOnlyList<AssetEditCommand> commands,
+        string outputFirstPart, AssetEditTransactionOptions options, bool inPlace,
+        Action<EditRoundTripVerificationReport>? onVerified, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(patch);
+        string stem = BasePath(outputFirstPart);
+        ValidateWriteDestination(stem, outputFirstPart, inPlace, out string destination);
+
+        var operations = new List<FileEditOperation>();
+        var created = new HashSet<int>();
+        var partitions = Partition(patch.ContainerLength);
+        string stagedPath = patch.ContainerFilePath;
+        foreach (var (offset, length) in partitions)
+        {
+            int i = operations.Count;
+            var existing = inPlace && i < _parts.Count ? _parts[i] : null;
+            if (existing == null) created.Add(i);
+            long sliceOffset = offset;
+            long sliceLength = length;
+            operations.Add(FileEditOperation.FromStreamFactory(PartPath(stem, i),
+                _ => Task.FromResult<Stream>(new SubStream(stagedPath, sliceOffset, sliceLength)),
+                existing?.Sha256, allowCreateNew: existing == null));
+        }
+        int count = partitions.Count;
+        if (inPlace)
+        {
+            for (int i = count; i < _parts.Count; i++)
+            {
+                operations.Add(FileEditOperation.Delete(
+                    _parts[i].Path,
+                    _parts[i].Sha256,
+                    label: "Remove obsolete Unity split fragment"));
+            }
+        }
+        foreach (var (name, stagedSidecarPath) in patch.StagedSidecarFiles)
+        {
+            string target = Path.Combine(destination, Path.GetFileName(name));
+            var fp = AssetEditTransaction.CaptureFileFingerprint(target);
+            if (!inPlace && fp.Exists) throw new IOException($"Sidecar already exists: '{target}'.");
+            if (!fp.Exists) created.Add(operations.Count);
+            operations.Add(FileEditOperation.FromStagedFile(target, stagedSidecarPath, fp.Sha256, allowCreateNew: !fp.Exists));
+        }
+
+        return ExecuteWriteTransactionAsync(
+            operations,
+            created,
+            count,
+            patch.ContainerSha256,
+            commands,
+            outputFirstPart,
+            options,
+            onVerified,
+            cancellationToken);
     }
 
     internal Task<TransactionResult> WriteAsync(ContainerPatchResult patch, IReadOnlyList<AssetEditCommand> commands,
         string outputFirstPart, AssetEditTransactionOptions options, bool inPlace,
         Action<EditRoundTripVerificationReport>? onVerified, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(patch);
         string stem = BasePath(outputFirstPart);
-        if (!PartPath(stem, 0).Equals(Path.GetFullPath(outputFirstPart), SafePathValidator.PathComparison))
-            throw new InvalidDataException("The destination must name fragment .split0.");
-        if (inPlace != FirstPart.Equals(Path.GetFullPath(outputFirstPart), SafePathValidator.PathComparison))
-            throw new InvalidOperationException("Split archive destination does not match the requested write mode.");
-        string destination = Path.GetDirectoryName(stem)!;
-        if (!inPlace && Directory.Exists(destination) && Discover(stem).Length != 0)
-            throw new IOException("Destination split archive already exists.");
-        if (File.Exists(stem))
-            throw new IOException($"The merged sibling '{stem}' would shadow the updated fragments.");
+        ValidateWriteDestination(stem, outputFirstPart, inPlace, out string destination);
+
         var operations = new List<FileEditOperation>();
         var created = new HashSet<int>();
-        var partitions = Partition(patch.ContainerBytes.Length);
+        byte[] containerBytes = patch.ContainerBytes;
+        var partitions = Partition(containerBytes.LongLength);
         foreach (var (offset, length) in partitions)
         {
             int i = operations.Count;
             var existing = inPlace && i < _parts.Count ? _parts[i] : null;
             if (existing == null) created.Add(i);
+            int sliceOffset = checked((int)offset);
+            int sliceLength = checked((int)length);
             operations.Add(FileEditOperation.FromStreamFactory(PartPath(stem, i),
-                _ => Task.FromResult<Stream>(new MemoryStream(patch.ContainerBytes, offset, length, writable: false)),
+                _ => Task.FromResult<Stream>(new ReadOnlyMemoryStream(containerBytes.AsMemory(sliceOffset, sliceLength))),
                 existing?.Sha256, allowCreateNew: existing == null));
         }
         int count = partitions.Count;
@@ -246,14 +540,50 @@ public sealed class UnitySplitArchive : IDisposable
             operations.Add(FileEditOperation.FromBytes(target, bytes, fp.Sha256, allowCreateNew: !fp.Exists));
         }
 
-        string digest = Convert.ToHexString(SHA256.HashData(patch.ContainerBytes));
+        string digest = Convert.ToHexStringLower(SHA256.HashData(containerBytes));
+        return ExecuteWriteTransactionAsync(
+            operations,
+            created,
+            count,
+            digest,
+            commands,
+            outputFirstPart,
+            options,
+            onVerified,
+            cancellationToken);
+    }
+
+    private void ValidateWriteDestination(string stem, string outputFirstPart, bool inPlace, out string destination)
+    {
+        if (!PartPath(stem, 0).Equals(Path.GetFullPath(outputFirstPart), SafePathValidator.PathComparison))
+            throw new InvalidDataException("The destination must name fragment .split0.");
+        if (inPlace != FirstPart.Equals(Path.GetFullPath(outputFirstPart), SafePathValidator.PathComparison))
+            throw new InvalidOperationException("Split archive destination does not match the requested write mode.");
+        destination = Path.GetDirectoryName(stem)!;
+        if (!inPlace && Directory.Exists(destination) && Discover(stem).Length != 0)
+            throw new IOException("Destination split archive already exists.");
+        if (File.Exists(stem))
+            throw new IOException($"The merged sibling '{stem}' would shadow the updated fragments.");
+    }
+
+    private Task<TransactionResult> ExecuteWriteTransactionAsync(
+        List<FileEditOperation> operations,
+        HashSet<int> created,
+        int count,
+        string digest,
+        IReadOnlyList<AssetEditCommand> commands,
+        string outputFirstPart,
+        AssetEditTransactionOptions options,
+        Action<EditRoundTripVerificationReport>? onVerified,
+        CancellationToken cancellationToken)
+    {
         var expected = commands.DistinctBy(c => (c.Target.SerializedFileName, c.Target.PathId))
             .Select(c => new EditedObjectExpectation { PathId = c.Target.PathId, ExpectedClassId = c.Target.ClassId,
                 SerializedFileName = c.Target.SerializedFileName }).ToArray();
 
         StagedFileVerificationResult Verify(UnitySplitArchive candidate)
         {
-            if (candidate.PartCount != count || candidate.Sha256 != digest)
+            if (candidate.PartCount != count || !string.Equals(candidate.Sha256, digest, StringComparison.OrdinalIgnoreCase))
                 return StagedFileVerificationResult.Failed("The reconstructed archive differs from the edited payload.");
             var report = expected.Length == 0
                 ? EditRoundTripVerifier.VerifyNoOpRoundTrip(LogicalPath, candidate.LogicalPath)

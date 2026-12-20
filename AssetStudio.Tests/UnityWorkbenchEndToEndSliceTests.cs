@@ -392,7 +392,7 @@ public sealed class UnityWorkbenchEndToEndSliceTests
             },
             serializedFileName: sfName);
 
-        var preview = TransactionalEditUseCases.StageAndPreviewEdits(sourceCopy, new[] { op });
+        using var preview = TransactionalEditUseCases.StageAndPreviewEdits(sourceCopy, new[] { op });
         var commit = TransactionalEditUseCases.CommitVerifiedCopy(preview, outputCopy);
         Assert.True(commit.IsSuccess, commit.FailureReason);
         Assert.Equal(sourceShaBefore, AssetEditTarget.ComputeSha256Hex(File.ReadAllBytes(sourceCopy)));
@@ -435,7 +435,7 @@ public sealed class UnityWorkbenchEndToEndSliceTests
             newTagMapJson,
             serializedFileName: sfName);
 
-        var preview = TransactionalEditUseCases.StageAndPreviewEdits(sourceCopy, new[] { op });
+        using var preview = TransactionalEditUseCases.StageAndPreviewEdits(sourceCopy, new[] { op });
         var commit = TransactionalEditUseCases.CommitVerifiedCopy(preview, outputCopy);
         Assert.True(commit.IsSuccess, commit.FailureReason);
         Assert.True(commit.VerificationReport!.Passed);

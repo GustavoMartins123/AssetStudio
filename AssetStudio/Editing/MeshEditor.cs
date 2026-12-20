@@ -4,7 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -21,7 +21,7 @@ public sealed record MeshEditResult(
 /// <summary>
 /// Verified Unity <see cref="Mesh"/> editor replacing geometry from a <see cref="MeshReplacementSpec"/>
 /// (e.g. reimported edited <c>.glb</c>/<c>.gltf</c> via <see cref="GltfMeshImporter"/>) across standalone
-/// SerializedFiles (formats 22/23) and UnityFS bundles (None/LZ4/LZ4HC), supporting both inline vertex data
+/// SerializedFiles (formats 22/23/26/28) and UnityFS bundles (None/LZ4/LZ4HC), supporting both inline vertex data
 /// and streamed <c>.resS</c> buffers with full read-back verification.
 /// </summary>
 public static partial class MeshEditor
@@ -41,37 +41,94 @@ public static partial class MeshEditor
             throw new IOException($"Output already exists: '{outputPath}'.");
         }
 
-        byte[] original = ReadBoundedFile(sourcePath);
         string sourceDir = Path.GetDirectoryName(sourcePath) ?? string.Empty;
         string outputDir = Path.GetDirectoryName(outputPath) ?? string.Empty;
 
-        byte[] edited = PatchSerializedFileBytes(
-            original,
-            pathId,
-            replacement,
-            bundleEntryName: null,
-            resolveExistingResSBytes: resName =>
+        var staging = Directory.CreateTempSubdirectory("AssetStudioMesh-");
+        try
+        {
+            string stagedCabPath = Path.Combine(staging.FullName, "edited.assets");
+            PatchSerializedFile(
+                sourcePath,
+                stagedCabPath,
+                pathId,
+                replacement,
+                bundleEntryName: null,
+                resolveExistingResSFile: resName =>
+                {
+                    string candidate = Path.Combine(sourceDir, resName);
+                    return File.Exists(candidate) ? candidate : null;
+                },
+                stagingDirectory: staging.FullName,
+                defaultResSFileName: Path.GetFileName(outputPath) + ".resS",
+                out var proof,
+                out bool isStreamed,
+                out var resources);
+
+            WriteVerifiedStandaloneFiles(
+                outputPath,
+                stagedCabPath,
+                resources.Sidecars.Where(static s => !s.RemovesUnusedResource),
+                () => VerifyMeshOnDisk(outputPath, null, pathId, replacement, proof));
+
+            return new MeshEditResult(
+                OutputFilePath: outputPath,
+                SidecarResSPath: resources.EntryName == null ? null : Path.Combine(outputDir, resources.EntryName),
+                PathId: pathId,
+                VertexCount: replacement.VertexCount,
+                TriangleCount: replacement.Indices.Length / 3,
+                SubMeshCount: replacement.SubMeshes.Length,
+                IsStreamed: isStreamed);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
+    }
+
+    private static void WriteVerifiedStandaloneFiles(
+        string outputPath,
+        string stagedSerializedPath,
+        IEnumerable<StagedMeshSidecar> sidecars,
+        Action verify)
+    {
+        string directory = Path.GetDirectoryName(outputPath)!;
+        HashSet<string> destinations = [with(StringComparer.OrdinalIgnoreCase), outputPath];
+        var pending = new List<(string DestinationPath, string StagedSourcePath)>();
+        foreach (var sidecar in sidecars)
+        {
+            string name = sidecar.EntryPath;
+            if (string.IsNullOrWhiteSpace(name) || name != Path.GetFileName(name) || name is "." or "..")
+                throw new InvalidDataException($"Invalid standalone sidecar name '{name}'.");
+            string destPath = Path.Combine(directory, name);
+            if (!destinations.Add(destPath) || File.Exists(destPath) || Directory.Exists(destPath))
+                throw new IOException($"Sidecar output already exists or collides: '{destPath}'.");
+            pending.Add((destPath, sidecar.StagedFilePath!));
+        }
+
+        List<string> written = [with(capacity: pending.Count + 1)];
+        try
+        {
+            foreach (var (destPath, stagedSource) in pending)
             {
-                string candidate = Path.Combine(sourceDir, resName);
-                return File.Exists(candidate) ? ReadBoundedFile(candidate) : null;
-            },
-            defaultResSFileName: Path.GetFileName(outputPath) + ".resS",
-            out var proof,
-            out bool isStreamed,
-            out var resources);
-
-        BatchAssetEditor.WriteVerifiedStandaloneCopy(outputPath, edited,
-            resources.Sidecars.Where(s => !s.RemovesUnusedResource).Select(s => (s.EntryPath, s.NewBytes)),
-            () => VerifyMeshOnDisk(outputPath, null, pathId, replacement, proof));
-
-        return new MeshEditResult(
-            OutputFilePath: outputPath,
-            SidecarResSPath: resources.EntryName == null ? null : Path.Combine(outputDir, resources.EntryName),
-            PathId: pathId,
-            VertexCount: replacement.VertexCount,
-            TriangleCount: replacement.Indices.Length / 3,
-            SubMeshCount: replacement.SubMeshes.Length,
-            IsStreamed: isStreamed);
+                Texture2DEditor.PublishStagedFileAtomic(stagedSource, destPath);
+                written.Add(destPath);
+            }
+            Texture2DEditor.PublishStagedFileAtomic(stagedSerializedPath, outputPath);
+            written.Add(outputPath);
+            verify();
+        }
+        catch (Exception failure)
+        {
+            List<Exception>? failures = null;
+            for (int i = written.Count - 1; i >= 0; i--)
+            {
+                try { File.Delete(written[i]); }
+                catch (Exception cleanup) { (failures ??= [failure]).Add(cleanup); }
+            }
+            if (failures != null) throw new AggregateException("Standalone edit rollback failed.", failures);
+            throw;
+        }
     }
 
     public static MeshEditResult WriteBundleEditedCopy(
@@ -92,67 +149,170 @@ public static partial class MeshEditor
         bool isStreamed = false;
         string? resSEntryName = null;
 
-        var repack = UnityFsBundleRepacker.RepackBundle(
-            sourceBundlePath,
-            outputBundlePath,
-            (bundle, payload) =>
-            {
-                var target = bundle.DirectoryNodes.SingleOrDefault(n => n.path == serializedEntryName)
-                    ?? throw new InvalidDataException($"No UnityFS entry named '{serializedEntryName}'.");
-                if ((target.flags & 4) == 0)
-                {
-                    throw new InvalidDataException("The selected entry is not marked as serialized.");
-                }
-
-                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                var resources = MeshResourceRepacker.BundleResolver(bundle, payload, serializedEntryName);
-
-                byte[] editedSerialized = PatchSerializedFileBytes(
-                    serializedBytes,
-                    pathId,
-                    replacement,
-                    bundleEntryName: serializedEntryName,
-                    resolveExistingResSBytes: resources.Resolve,
-                    defaultResSFileName: serializedEntryName + ".resS",
-                    out proof,
-                    out bool wroteStreamed,
-                    out var plan,
-                    archive: resources);
-
-                isStreamed = wroteStreamed;
-                resSEntryName = plan.EntryName;
-
-                var mutations = new List<UnityFsEntryMutation>(2)
-                {
-                    new(serializedEntryName, editedSerialized)
-                };
-
-                mutations.AddRange(resources.Relocations);
-                mutations.AddRange(plan.Sidecars);
-
-                return mutations;
-            },
-            compression);
-
+        var staging = Directory.CreateTempSubdirectory("AssetStudioMesh-");
         try
         {
-            VerifyMeshOnDisk(outputBundlePath, serializedEntryName, pathId, replacement, proof);
-        }
-        catch
-        {
-            try { if (File.Exists(outputBundlePath)) File.Delete(outputBundlePath); } catch { }
-            throw;
-        }
+            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+                sourceBundlePath,
+                outputBundlePath,
+                bundle =>
+                {
+                    string runDir = Path.Combine(staging.FullName, Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(runDir);
 
-        return new MeshEditResult(
-            OutputFilePath: outputBundlePath,
-            SidecarResSPath: isStreamed ? resSEntryName : null,
-            PathId: pathId,
-            VertexCount: replacement.VertexCount,
-            TriangleCount: replacement.Indices.Length / 3,
-            SubMeshCount: replacement.SubMeshes.Length,
-            IsStreamed: isStreamed,
-            BundleRepackResult: repack);
+                    var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
+                    string stagedOriginalCab = Path.Combine(runDir, "original.assets");
+                    string stagedEditedCab = Path.Combine(runDir, "edited.assets");
+                    using (var entryStream = new SubStream(bundle.BlocksStream!, target.offset, target.size, leaveOpen: true))
+                    using (var cabFs = new FileStream(stagedOriginalCab, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+                    {
+                        StreamCopyHelper.CopyPooled(entryStream, cabFs);
+                    }
+
+                    var resources = MeshResourceRepacker.BundleStreamResolver(bundle, serializedEntryName);
+
+                    PatchSerializedFile(
+                        stagedOriginalCab,
+                        stagedEditedCab,
+                        pathId,
+                        replacement,
+                        bundleEntryName: serializedEntryName,
+                        resolveExistingResSFile: _ => null,
+                        stagingDirectory: runDir,
+                        defaultResSFileName: serializedEntryName + ".resS",
+                        out proof,
+                        out bool wroteStreamed,
+                        out var plan,
+                        archive: resources);
+
+                    isStreamed = wroteStreamed;
+                    resSEntryName = plan.EntryName;
+
+                    var mutations = new List<UnityFsStreamEntryMutation>(2 + resources.Relocations.Count + plan.Sidecars.Count)
+                    {
+                        UnityFsStreamEntryMutation.FromFile(serializedEntryName, stagedEditedCab)
+                    };
+
+                    foreach (var relocation in resources.Relocations)
+                    {
+                        mutations.Add(relocation.ToMutation());
+                    }
+                    foreach (var sidecar in plan.Sidecars)
+                    {
+                        mutations.Add(sidecar.ToMutation(flagsIfAdded: 0u));
+                    }
+
+                    return mutations;
+                },
+                compression);
+
+            try
+            {
+                VerifyMeshOnDisk(outputBundlePath, serializedEntryName, pathId, replacement, proof);
+            }
+            catch
+            {
+                try { if (File.Exists(outputBundlePath)) File.Delete(outputBundlePath); } catch { }
+                throw;
+            }
+
+            return new MeshEditResult(
+                OutputFilePath: outputBundlePath,
+                SidecarResSPath: isStreamed ? resSEntryName : null,
+                PathId: pathId,
+                VertexCount: replacement.VertexCount,
+                TriangleCount: replacement.Indices.Length / 3,
+                SubMeshCount: replacement.SubMeshes.Length,
+                IsStreamed: isStreamed,
+                BundleRepackResult: repack);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
+    }
+
+    internal static void PatchSerializedFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        MeshReplacementSpec replacement,
+        string? bundleEntryName,
+        Func<string, string?> resolveExistingResSFile,
+        string stagingDirectory,
+        string defaultResSFileName,
+        out VertexWriteProof proof,
+        out bool wroteStreamed,
+        out MeshStreamingResourcePlan resources,
+        MeshStreamingResourceArchive? archive = null,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateReplacement(replacement);
+        VertexWriteProof? planned = null;
+        bool localStreamed = false;
+        MeshStreamingResourcePlan? resourcePlan = null;
+
+        SerializedFileObjectPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.Mesh,
+            ctx =>
+            {
+                if (ctx.SerializedFile.version[0] < 2019)
+                {
+                    throw new NotSupportedException("Mesh editing requires Unity 2019.1 or newer.");
+                }
+
+                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
+                byte[] objBytes = ctx.ReadTargetObjectBytes();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
+                var typeTree = ctx.TargetInfo.serializedType?.m_Type;
+                bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+
+                Mesh currentMesh = InspectMesh(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
+
+                bool existingStreamed = !string.IsNullOrEmpty(currentMesh.m_StreamData?.path) && currentMesh.m_StreamData.size > 0;
+                if (replacement.WriteToStreamedResS == false && replacement.ResSFileName != null)
+                    throw new InvalidDataException("An inline mesh cannot specify a .resS destination.");
+                bool useStreamed = replacement.WriteToStreamedResS ?? (existingStreamed || replacement.ResSFileName != null);
+                localStreamed = useStreamed;
+
+                PackedVertexPayload packed = BuildPackedVertexPayload(
+                    replacement, currentMesh, ctx.FileStream, ctx.SerializedFile, ctx.Objects, ctx.TargetInfo, isBigEndian);
+                byte[] indexBytes = BuildIndexBufferBytes(replacement, isBigEndian);
+
+                resourcePlan = MeshResourceRepacker.PlanStreaming(
+                    ctx,
+                    currentMesh,
+                    bundleEntryName,
+                    replacement.ResSFileName,
+                    defaultResSFileName,
+                    resolveExistingResSFile,
+                    useStreamed ? packed.VertexBufferBytes : null,
+                    stagingDirectory,
+                    archive,
+                    replacement.ResourceOwnerSchemas);
+                ulong streamOffset = resourcePlan.Offset;
+                uint streamSize = resourcePlan.Size;
+                string streamPath = resourcePlan.Path;
+
+                planned = new VertexWriteProof(packed.Layout, streamPath, System.Security.Cryptography.SHA256.HashData(packed.VertexBufferBytes));
+                byte[] inlineVertexBytes = useStreamed ? Array.Empty<byte>() : packed.VertexBufferBytes;
+
+                return hasTypeTree
+                    ? RewriteMeshByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath, isBigEndian)
+                    : RewriteMeshBinary(ctx.SerializedFile, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath, isBigEndian);
+            },
+            overwriteOutput: true,
+            cancellationToken: cancellationToken,
+            allowBigEndian: AllowBigEndianForFile(sourcePath));
+
+        resources = resourcePlan ?? throw new InvalidDataException("Missing mesh resource plan.");
+        resources.ApplyRelocationsToFile(outputPath);
+
+        proof = planned ?? throw new InvalidDataException("Missing vertex write plan.");
+        wroteStreamed = localStreamed;
     }
 
     internal static byte[] PatchSerializedFileBytes(
@@ -183,18 +343,13 @@ public static partial class MeshEditor
                     throw new NotSupportedException("Mesh editing requires Unity 2019.1 or newer.");
                 }
 
+                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
                 byte[] objBytes = ctx.FileBytes.AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize)).ToArray();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
                 var typeTree = ctx.TargetInfo.serializedType?.m_Type;
                 bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
 
-                Mesh currentMesh;
-                using (var objMs = new MemoryStream(ctx.FileBytes, writable: false))
-                using (var objFr = FileReader.OpenPlain("inspect.assets", objMs))
-                {
-                    objFr.Endian = EndianType.LittleEndian;
-                    var objReader = new ObjectReader(objFr, ctx.SerializedFile, ctx.TargetInfo);
-                    currentMesh = new Mesh(objReader);
-                }
+                Mesh currentMesh = InspectMesh(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
 
                 bool existingStreamed = !string.IsNullOrEmpty(currentMesh.m_StreamData?.path) && currentMesh.m_StreamData.size > 0;
                 if (replacement.WriteToStreamedResS == false && replacement.ResSFileName != null)
@@ -202,8 +357,12 @@ public static partial class MeshEditor
                 bool useStreamed = replacement.WriteToStreamedResS ?? (existingStreamed || replacement.ResSFileName != null);
                 localStreamed = useStreamed;
 
-                PackedVertexPayload packed = BuildPackedVertexPayload(replacement, currentMesh, ctx);
-                byte[] indexBytes = BuildIndexBufferBytes(replacement);
+                PackedVertexPayload packed;
+                using (var cabMs = new ReadOnlyMemoryStream(ctx.FileBytes))
+                {
+                    packed = BuildPackedVertexPayload(replacement, currentMesh, cabMs, ctx.SerializedFile, ctx.Objects, ctx.TargetInfo, isBigEndian);
+                }
+                byte[] indexBytes = BuildIndexBufferBytes(replacement, isBigEndian);
 
                 resourcePlan = MeshResourceRepacker.Plan(ctx, currentMesh, bundleEntryName, replacement.ResSFileName,
                     defaultResSFileName, resolveExistingResSBytes, useStreamed ? packed.VertexBufferBytes : null,
@@ -216,9 +375,10 @@ public static partial class MeshEditor
                 byte[] inlineVertexBytes = useStreamed ? Array.Empty<byte>() : packed.VertexBufferBytes;
 
                 return hasTypeTree
-                    ? RewriteMeshByTypeTree(ctx, typeTree!, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath)
-                    : RewriteMeshBinary(ctx.SerializedFile, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath);
-            });
+                    ? RewriteMeshByTypeTree(ctx.SerializedFile, localInfo, typeTree!, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath, isBigEndian)
+                    : RewriteMeshBinary(ctx.SerializedFile, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath, isBigEndian);
+            },
+            allowBigEndian: AllowBigEndianForHeader(originalSerializedBytes));
 
         resources = resourcePlan ?? throw new InvalidDataException("Missing mesh resource plan.");
         resources.ApplyRelocations(edited);
@@ -228,14 +388,45 @@ public static partial class MeshEditor
         return edited;
     }
 
-    private static byte[] BuildIndexBufferBytes(MeshReplacementSpec spec)
+    private static bool ValidateEndianness(SerializedFile file)
+    {
+        bool isBigEndian = file.header.m_Endianess != 0;
+        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(file.header.m_Version))
+        {
+            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)file.header.m_Version} for Mesh editing.");
+        }
+        return isBigEndian;
+    }
+
+    private static Mesh InspectMesh(SerializedFile file, ObjectInfo localInfo, byte[] objBytes, bool isBigEndian)
+    {
+        using var objMs = new ReadOnlyMemoryStream(objBytes);
+        using var objFr = FileReader.OpenPlain("inspect.assets", objMs);
+        objFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var objReader = new ObjectReader(objFr, file, localInfo);
+        return new Mesh(objReader);
+    }
+
+    private static ObjectInfo CreateLocalObjectInfo(ObjectInfo target) => new()
+    {
+        byteStart = 0,
+        byteSize = target.byteSize,
+        typeID = target.typeID,
+        classID = target.classID,
+        isDestroyed = target.isDestroyed,
+        stripped = target.stripped,
+        m_PathID = target.m_PathID,
+        serializedType = target.serializedType
+    };
+
+    private static byte[] BuildIndexBufferBytes(MeshReplacementSpec spec, bool isBigEndian)
     {
         if (spec.Use32BitIndices)
         {
             byte[] bytes = new byte[checked(spec.Indices.Length * 4)];
             for (int i = 0; i < spec.Indices.Length; i++)
             {
-                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(i * 4, 4), spec.Indices[i]);
+                EndianWriteHelper.WriteUInt32(bytes.AsSpan(i * 4, 4), spec.Indices[i], isBigEndian);
             }
             return bytes;
         }
@@ -244,14 +435,15 @@ public static partial class MeshEditor
             byte[] bytes = new byte[checked(spec.Indices.Length * 2)];
             for (int i = 0; i < spec.Indices.Length; i++)
             {
-                BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(i * 2, 2), checked((ushort)spec.Indices[i]));
+                EndianWriteHelper.WriteUInt16(bytes.AsSpan(i * 2, 2), checked((ushort)spec.Indices[i]), isBigEndian);
             }
             return bytes;
         }
     }
 
     private static byte[] RewriteMeshByTypeTree(
-        SerializedObjectContext ctx,
+        SerializedFile file,
+        ObjectInfo localInfo,
         TypeTree typeTree,
         byte[] originalObjectBytes,
         MeshReplacementSpec replacement,
@@ -260,19 +452,19 @@ public static partial class MeshEditor
         byte[] indexBytes,
         ulong streamOffset,
         uint streamSize,
-        string streamPath)
+        string streamPath,
+        bool isBigEndian)
     {
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
-        using var inMs = new MemoryStream(ctx.FileBytes, writable: false);
+        using var inMs = new ReadOnlyMemoryStream(originalObjectBytes);
         using var inFr = FileReader.OpenPlain("mesh.assets", inMs);
-        inFr.Endian = EndianType.LittleEndian;
-        var reader = new ObjectReader(inFr, ctx.SerializedFile, ctx.TargetInfo);
+        inFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var reader = new ObjectReader(inFr, file, localInfo);
         reader.Reset();
 
         using var outMs = new MemoryStream(originalObjectBytes.Length + inlineVertexBytes.Length + indexBytes.Length + 256);
-        long objStart = ctx.TargetInfo.byteStart;
         uint bytesPerIndex = replacement.Use32BitIndices ? 4u : 2u;
 
         for (int i = 1; i < nodes.Count; i++)
@@ -284,7 +476,7 @@ public static partial class MeshEditor
             {
                 case "m_SubMeshes":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteSubMeshesLE(outMs, replacement, bytesPerIndex);
+                    WriteSubMeshes(outMs, replacement, bytesPerIndex, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
@@ -299,7 +491,7 @@ public static partial class MeshEditor
                 case "m_MeshMetrics[0]":
                 case "m_MeshMetrics[1]":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteGeometryField(outMs, node.m_Name, replacement, packed.Skin);
+                    WriteGeometryField(outMs, node.m_Name, replacement, packed.Skin, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
@@ -311,7 +503,7 @@ public static partial class MeshEditor
 
                 case "m_IndexFormat":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, replacement.Use32BitIndices ? 1 : 0);
+                    EndianWriteHelper.WriteInt32(outMs, replacement.Use32BitIndices ? 1 : 0, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
@@ -320,49 +512,49 @@ public static partial class MeshEditor
                         bool arrAlign = (node.m_MetaFlag & 0x4000) != 0
                             || (i + 1 < nodes.Count && nodes[i + 1].m_Type == "Array" && (nodes[i + 1].m_MetaFlag & 0x4000) != 0);
                         TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                        WriteInt32LE(outMs, indexBytes.Length);
+                        EndianWriteHelper.WriteInt32(outMs, indexBytes.Length, isBigEndian);
                         outMs.Write(indexBytes);
-                        if (arrAlign) AlignStream4(outMs);
+                        if (arrAlign) EndianWriteHelper.WriteAlign4(outMs);
                         break;
                     }
 
                 case "m_VertexData":
-                    WriteVertexDataFromTypeTree(nodes, nextSibling, reader, ref i, outMs, replacement.VertexCount, packed.Channels, inlineVertexBytes);
+                    WriteVertexDataFromTypeTree(nodes, nextSibling, reader, ref i, outMs, replacement.VertexCount, packed.Channels, inlineVertexBytes, isBigEndian);
                     break;
 
                 case "m_CompressedMesh":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteEmptyCompressedMeshLE(outMs);
+                    WriteEmptyCompressedMesh(outMs, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
                 case "m_LocalAABB":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteAabbLE(outMs, replacement.LocalAabbCenter, replacement.LocalAabbExtent);
+                    WriteAabb(outMs, replacement.LocalAabbCenter, replacement.LocalAabbExtent, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
                 case "m_StreamData":
-                    WriteStreamingInfoFromTypeTree(nodes, nextSibling, reader, ref i, outMs, streamOffset, streamSize, streamPath);
+                    WriteStreamingInfoFromTypeTree(nodes, nextSibling, reader, ref i, outMs, streamOffset, streamSize, streamPath, isBigEndian);
                     break;
 
                 case "m_MeshLodInfo":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteDefaultMeshLodInfoLE(outMs, replacement.SubMeshes.Length);
+                    WriteDefaultMeshLodInfo(outMs, replacement.SubMeshes.Length, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
 
                 default:
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                     long fieldEnd = reader.Position;
-                    outMs.Write(ctx.FileBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
+                    outMs.Write(originalObjectBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
                     break;
             }
         }
 
-        if (reader.Position != objStart + ctx.TargetInfo.byteSize)
+        if (reader.Position != localInfo.byteSize)
         {
-            throw new InvalidDataException($"Mesh TypeTree consumed {reader.Position - objStart} of {ctx.TargetInfo.byteSize} bytes.");
+            throw new InvalidDataException($"Mesh TypeTree consumed {reader.Position} of {localInfo.byteSize} bytes.");
         }
 
         return outMs.ToArray();
@@ -376,7 +568,8 @@ public static partial class MeshEditor
         MemoryStream outMs,
         int vertexCount,
         ChannelInfo[] channels,
-        byte[] inlineVertexBytes)
+        byte[] inlineVertexBytes,
+        bool isBigEndian)
     {
         var root = nodes[nodeIndex];
         int end = nextSibling[nodeIndex];
@@ -387,12 +580,12 @@ public static partial class MeshEditor
             {
                 case "m_VertexCount":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteUInt32LE(outMs, checked((uint)vertexCount));
+                    EndianWriteHelper.WriteUInt32(outMs, checked((uint)vertexCount), isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     break;
                 case "m_Channels":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteInt32LE(outMs, channels.Length);
+                    EndianWriteHelper.WriteInt32(outMs, channels.Length, isBigEndian);
                     foreach (var ch in channels)
                     {
                         outMs.WriteByte(ch.stream);
@@ -400,19 +593,19 @@ public static partial class MeshEditor
                         outMs.WriteByte(ch.format);
                         outMs.WriteByte(ch.SerializedDimension);
                     }
-                    AlignStream4(outMs);
+                    EndianWriteHelper.WriteAlign4(outMs);
                     break;
                 case "m_DataSize":
                     {
                         bool blobAlign = (child.m_MetaFlag & 0x4000) != 0
                             || (c + 1 < nodes.Count && nodes[c + 1].m_Type == "Array" && (nodes[c + 1].m_MetaFlag & 0x4000) != 0);
                         TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                        WriteInt32LE(outMs, inlineVertexBytes.Length);
+                        EndianWriteHelper.WriteInt32(outMs, inlineVertexBytes.Length, isBigEndian);
                         if (inlineVertexBytes.Length > 0)
                         {
                             outMs.Write(inlineVertexBytes);
                         }
-                        if (blobAlign) AlignStream4(outMs);
+                        if (blobAlign) EndianWriteHelper.WriteAlign4(outMs);
                         break;
                     }
                 default:
@@ -429,7 +622,7 @@ public static partial class MeshEditor
         if ((root.m_MetaFlag & 0x4000) != 0)
         {
             reader.AlignStream();
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
         nodeIndex = end - 1;
     }
@@ -442,7 +635,8 @@ public static partial class MeshEditor
         MemoryStream outMs,
         ulong offset,
         uint size,
-        string path)
+        string path,
+        bool isBigEndian)
     {
         var root = nodes[nodeIndex];
         int end = nextSibling[nodeIndex];
@@ -454,19 +648,19 @@ public static partial class MeshEditor
                 case "offset":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
                     if (child.m_Type is "UInt64" or "unsigned long long" or "FileSize" or "SInt64" or "long long")
-                        WriteUInt64LE(outMs, offset);
+                        EndianWriteHelper.WriteUInt64(outMs, offset, isBigEndian);
                     else
-                        WriteUInt32LE(outMs, checked((uint)offset));
+                        EndianWriteHelper.WriteUInt32(outMs, checked((uint)offset), isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     break;
                 case "size":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteUInt32LE(outMs, size);
+                    EndianWriteHelper.WriteUInt32(outMs, size, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     break;
                 case "path":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteAlignedStringLE(outMs, path);
+                    EndianWriteHelper.WriteAlignedString(outMs, path, isBigEndian);
                     break;
                 default:
                     {
@@ -482,7 +676,7 @@ public static partial class MeshEditor
         if ((root.m_MetaFlag & 0x4000) != 0)
         {
             reader.AlignStream();
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
         nodeIndex = end - 1;
     }
@@ -496,26 +690,27 @@ public static partial class MeshEditor
         byte[] indexBytes,
         ulong streamOffset,
         uint streamSize,
-        string streamPath)
+        string streamPath,
+        bool isBigEndian)
     {
         var version = file.version;
-        using var inMs = new MemoryStream(objBytes, writable: false);
-        using var br = new BinaryReader(inMs, Encoding.UTF8, leaveOpen: true);
+        using var inMs = new ReadOnlyMemoryStream(objBytes);
+        using var br = new EndianBinaryReader(inMs, isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian);
         using var outMs = new MemoryStream(objBytes.Length + inlineVertexBytes.Length + indexBytes.Length + 256);
 
         // 1) m_Name (aligned string)
         int nameLen = br.ReadInt32();
         byte[] nameBytes = br.ReadBytes(nameLen);
         AlignReader4(inMs);
-        WriteInt32LE(outMs, nameLen);
+        EndianWriteHelper.WriteInt32(outMs, nameLen, isBigEndian);
         outMs.Write(nameBytes);
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteAlign4(outMs);
 
         // 2) m_SubMeshes (replace)
         int oldSubCount = br.ReadInt32();
         inMs.Position += (long)oldSubCount * 48; // 6 uints (24B) + AABB (24B) for Unity 2017.3+
         uint bytesPerIndex = replacement.Use32BitIndices ? 4u : 2u;
-        WriteSubMeshesLE(outMs, replacement, bytesPerIndex);
+        WriteSubMeshes(outMs, replacement, bytesPerIndex, isBigEndian);
 
         // 3) Consume the old layout. Rebuild every array addressed by a bone or vertex index.
         // Skip BlendShapeData
@@ -544,7 +739,7 @@ public static partial class MeshEditor
         int varWeightsCount = br.ReadInt32();
         inMs.Position += (long)varWeightsCount * 4;
         foreach (string field in new[] { "m_Shapes", "m_BindPose", "m_BoneNameHashes", "m_RootBoneNameHash", "m_BonesAABB", "m_VariableBoneCountWeights" })
-            WriteGeometryField(outMs, field, replacement, packed.Skin);
+            WriteGeometryField(outMs, field, replacement, packed.Skin, isBigEndian);
 
         // 4) m_MeshCompression (set 0) + m_IsReadable, m_KeepVertices, m_KeepIndices
         _ = br.ReadByte();
@@ -553,17 +748,17 @@ public static partial class MeshEditor
         outMs.WriteByte(br.ReadByte());
         outMs.WriteByte(br.ReadByte());
         AlignReader4(inMs);
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteAlign4(outMs);
 
         // 5) m_IndexFormat + m_IndexBuffer
         _ = br.ReadInt32();
-        WriteInt32LE(outMs, replacement.Use32BitIndices ? 1 : 0);
+        EndianWriteHelper.WriteInt32(outMs, replacement.Use32BitIndices ? 1 : 0, isBigEndian);
         int oldIdxSize = br.ReadInt32();
         inMs.Position += oldIdxSize;
         AlignReader4(inMs);
-        WriteInt32LE(outMs, indexBytes.Length);
+        EndianWriteHelper.WriteInt32(outMs, indexBytes.Length, isBigEndian);
         outMs.Write(indexBytes);
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteAlign4(outMs);
 
         // 6) m_VertexData
         _ = br.ReadUInt32(); // old vertex count
@@ -573,8 +768,8 @@ public static partial class MeshEditor
         inMs.Position += oldDataLen;
         AlignReader4(inMs);
 
-        WriteUInt32LE(outMs, checked((uint)replacement.VertexCount));
-        WriteInt32LE(outMs, packed.Channels.Length);
+        EndianWriteHelper.WriteUInt32(outMs, checked((uint)replacement.VertexCount), isBigEndian);
+        EndianWriteHelper.WriteInt32(outMs, packed.Channels.Length, isBigEndian);
         foreach (var ch in packed.Channels)
         {
             outMs.WriteByte(ch.stream);
@@ -582,20 +777,20 @@ public static partial class MeshEditor
             outMs.WriteByte(ch.format);
             outMs.WriteByte(ch.SerializedDimension);
         }
-        WriteInt32LE(outMs, inlineVertexBytes.Length);
+        EndianWriteHelper.WriteInt32(outMs, inlineVertexBytes.Length, isBigEndian);
         if (inlineVertexBytes.Length > 0)
         {
             outMs.Write(inlineVertexBytes);
         }
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteAlign4(outMs);
 
         // 7) Skip old m_CompressedMesh and write empty m_CompressedMesh
         SkipCompressedMeshBinary(br, inMs);
-        WriteEmptyCompressedMeshLE(outMs);
+        WriteEmptyCompressedMesh(outMs, isBigEndian);
 
         // 8) m_LocalAABB
         inMs.Position += 24;
-        WriteAabbLE(outMs, replacement.LocalAabbCenter, replacement.LocalAabbExtent);
+        WriteAabb(outMs, replacement.LocalAabbCenter, replacement.LocalAabbExtent, isBigEndian);
 
         // 9) Preserve cooking settings, invalidate topology-dependent physics caches and recompute UV metrics.
         int flagsSize = version[0] > 2022 || (version[0] == 2022 && version[1] >= 1) ? 8 : 4;
@@ -605,12 +800,12 @@ public static partial class MeshEditor
             int length = br.ReadInt32();
             inMs.Position += length;
             AlignReader4(inMs);
-            WriteGeometryField(outMs, field, replacement, packed.Skin);
+            WriteGeometryField(outMs, field, replacement, packed.Skin, isBigEndian);
         }
         inMs.Position += 8;
         AlignReader4(inMs);
-        WriteGeometryField(outMs, "m_MeshMetrics[0]", replacement, packed.Skin);
-        WriteGeometryField(outMs, "m_MeshMetrics[1]", replacement, packed.Skin);
+        WriteGeometryField(outMs, "m_MeshMetrics[0]", replacement, packed.Skin, isBigEndian);
+        WriteGeometryField(outMs, "m_MeshMetrics[1]", replacement, packed.Skin, isBigEndian);
 
         // 10) m_StreamData
         bool offsetIs64 = version[0] >= 2020;
@@ -620,9 +815,10 @@ public static partial class MeshEditor
         inMs.Position += oldPathLen;
         AlignReader4(inMs);
 
-        if (offsetIs64) WriteUInt64LE(outMs, streamOffset); else WriteUInt32LE(outMs, checked((uint)streamOffset));
-        WriteUInt32LE(outMs, streamSize);
-        WriteAlignedStringLE(outMs, streamPath);
+        if (offsetIs64) EndianWriteHelper.WriteUInt64(outMs, streamOffset, isBigEndian);
+        else EndianWriteHelper.WriteUInt32(outMs, checked((uint)streamOffset), isBigEndian);
+        EndianWriteHelper.WriteUInt32(outMs, streamSize, isBigEndian);
+        EndianWriteHelper.WriteAlignedString(outMs, streamPath, isBigEndian);
 
         // 11) Unity 6000.2+ m_MeshLodInfo
         if (version[0] > 6000 || (version[0] == 6000 && version[1] >= 2))
@@ -639,7 +835,7 @@ public static partial class MeshEditor
                 AlignReader4(inMs);
             }
             AlignReader4(inMs);
-            WriteDefaultMeshLodInfoLE(outMs, replacement.SubMeshes.Length);
+            WriteDefaultMeshLodInfo(outMs, replacement.SubMeshes.Length, isBigEndian);
         }
 
         if (inMs.Position != objBytes.Length)
@@ -650,7 +846,7 @@ public static partial class MeshEditor
         return outMs.ToArray();
     }
 
-    private static void SkipCompressedMeshBinary(BinaryReader br, MemoryStream ms)
+    private static void SkipCompressedMeshBinary(EndianBinaryReader br, Stream ms)
     {
         SkipPackedFloatVector(br, ms); // m_Vertices
         SkipPackedFloatVector(br, ms); // m_UV
@@ -665,7 +861,7 @@ public static partial class MeshEditor
         _ = br.ReadUInt32();           // m_UVInfo
     }
 
-    private static void SkipPackedFloatVector(BinaryReader br, MemoryStream ms)
+    private static void SkipPackedFloatVector(EndianBinaryReader br, Stream ms)
     {
         _ = br.ReadUInt32(); // m_NumItems
         _ = br.ReadSingle(); // m_Range
@@ -677,7 +873,7 @@ public static partial class MeshEditor
         AlignReader4(ms);
     }
 
-    private static void SkipPackedIntVector(BinaryReader br, MemoryStream ms)
+    private static void SkipPackedIntVector(EndianBinaryReader br, Stream ms)
     {
         _ = br.ReadUInt32(); // m_NumItems
         int len = br.ReadInt32();
@@ -687,76 +883,76 @@ public static partial class MeshEditor
         AlignReader4(ms);
     }
 
-    private static void WriteEmptyCompressedMeshLE(MemoryStream outMs)
+    private static void WriteEmptyCompressedMesh(Stream outMs, bool isBigEndian)
     {
-        WriteEmptyPackedFloatVector(outMs); // m_Vertices
-        WriteEmptyPackedFloatVector(outMs); // m_UV
-        WriteEmptyPackedFloatVector(outMs); // m_Normals
-        WriteEmptyPackedFloatVector(outMs); // m_Tangents
-        WriteEmptyPackedIntVector(outMs);   // m_Weights
-        WriteEmptyPackedIntVector(outMs);   // m_NormalSigns
-        WriteEmptyPackedIntVector(outMs);   // m_TangentSigns
-        WriteEmptyPackedFloatVector(outMs); // m_FloatColors
-        WriteEmptyPackedIntVector(outMs);   // m_BoneIndices
-        WriteEmptyPackedIntVector(outMs);   // m_Triangles
-        WriteUInt32LE(outMs, 0);            // m_UVInfo
+        WriteEmptyPackedFloatVector(outMs, isBigEndian); // m_Vertices
+        WriteEmptyPackedFloatVector(outMs, isBigEndian); // m_UV
+        WriteEmptyPackedFloatVector(outMs, isBigEndian); // m_Normals
+        WriteEmptyPackedFloatVector(outMs, isBigEndian); // m_Tangents
+        WriteEmptyPackedIntVector(outMs, isBigEndian);   // m_Weights
+        WriteEmptyPackedIntVector(outMs, isBigEndian);   // m_NormalSigns
+        WriteEmptyPackedIntVector(outMs, isBigEndian);   // m_TangentSigns
+        WriteEmptyPackedFloatVector(outMs, isBigEndian); // m_FloatColors
+        WriteEmptyPackedIntVector(outMs, isBigEndian);   // m_BoneIndices
+        WriteEmptyPackedIntVector(outMs, isBigEndian);   // m_Triangles
+        EndianWriteHelper.WriteUInt32(outMs, 0, isBigEndian); // m_UVInfo
     }
 
-    private static void WriteEmptyPackedFloatVector(MemoryStream outMs)
+    private static void WriteEmptyPackedFloatVector(Stream outMs, bool isBigEndian)
     {
-        WriteUInt32LE(outMs, 0); // m_NumItems
-        WriteFloatLE(outMs, 0f); // m_Range
-        WriteFloatLE(outMs, 0f); // m_Start
-        WriteInt32LE(outMs, 0);  // m_Data size
-        outMs.WriteByte(0);      // m_BitSize
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteUInt32(outMs, 0, isBigEndian); // m_NumItems
+        EndianWriteHelper.WriteSingle(outMs, 0f, isBigEndian); // m_Range
+        EndianWriteHelper.WriteSingle(outMs, 0f, isBigEndian); // m_Start
+        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);  // m_Data size
+        outMs.WriteByte(0);                                    // m_BitSize
+        EndianWriteHelper.WriteAlign4(outMs);
     }
 
-    private static void WriteEmptyPackedIntVector(MemoryStream outMs)
+    private static void WriteEmptyPackedIntVector(Stream outMs, bool isBigEndian)
     {
-        WriteUInt32LE(outMs, 0); // m_NumItems
-        WriteInt32LE(outMs, 0);  // m_Data size
-        outMs.WriteByte(0);      // m_BitSize
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteUInt32(outMs, 0, isBigEndian); // m_NumItems
+        EndianWriteHelper.WriteInt32(outMs, 0, isBigEndian);  // m_Data size
+        outMs.WriteByte(0);                                    // m_BitSize
+        EndianWriteHelper.WriteAlign4(outMs);
     }
 
-    private static void WriteSubMeshesLE(MemoryStream outMs, MeshReplacementSpec spec, uint bytesPerIndex)
+    private static void WriteSubMeshes(Stream outMs, MeshReplacementSpec spec, uint bytesPerIndex, bool isBigEndian)
     {
-        WriteInt32LE(outMs, spec.SubMeshes.Length);
+        EndianWriteHelper.WriteInt32(outMs, spec.SubMeshes.Length, isBigEndian);
         foreach (var sub in spec.SubMeshes)
         {
-            WriteUInt32LE(outMs, checked(sub.FirstIndex * bytesPerIndex));
-            WriteUInt32LE(outMs, sub.IndexCount);
-            WriteInt32LE(outMs, (int)GfxPrimitiveType.Triangles);
-            WriteUInt32LE(outMs, 0u); // baseVertex
-            WriteUInt32LE(outMs, sub.FirstVertex);
-            WriteUInt32LE(outMs, sub.VertexCount);
-            WriteAabbLE(outMs, sub.LocalAabbCenter, sub.LocalAabbExtent);
+            EndianWriteHelper.WriteUInt32(outMs, checked(sub.FirstIndex * bytesPerIndex), isBigEndian);
+            EndianWriteHelper.WriteUInt32(outMs, sub.IndexCount, isBigEndian);
+            EndianWriteHelper.WriteInt32(outMs, (int)GfxPrimitiveType.Triangles, isBigEndian);
+            EndianWriteHelper.WriteUInt32(outMs, 0u, isBigEndian); // baseVertex
+            EndianWriteHelper.WriteUInt32(outMs, sub.FirstVertex, isBigEndian);
+            EndianWriteHelper.WriteUInt32(outMs, sub.VertexCount, isBigEndian);
+            WriteAabb(outMs, sub.LocalAabbCenter, sub.LocalAabbExtent, isBigEndian);
         }
     }
 
-    private static void WriteDefaultMeshLodInfoLE(MemoryStream outMs, int subMeshCount)
+    private static void WriteDefaultMeshLodInfo(Stream outMs, int subMeshCount, bool isBigEndian)
     {
-        WriteFloatLE(outMs, 0f); // m_LodSlope
-        WriteFloatLE(outMs, 0f); // m_LodBias
-        WriteInt32LE(outMs, 1);  // m_NumLevels
-        WriteInt32LE(outMs, subMeshCount);
+        EndianWriteHelper.WriteSingle(outMs, 0f, isBigEndian); // m_LodSlope
+        EndianWriteHelper.WriteSingle(outMs, 0f, isBigEndian); // m_LodBias
+        EndianWriteHelper.WriteInt32(outMs, 1, isBigEndian);   // m_NumLevels
+        EndianWriteHelper.WriteInt32(outMs, subMeshCount, isBigEndian);
         for (int s = 0; s < subMeshCount; s++)
         {
-            WriteInt32LE(outMs, 1); // 1 level
-            WriteUInt32LE(outMs, 0u);
-            WriteUInt32LE(outMs, 0u);
+            EndianWriteHelper.WriteInt32(outMs, 1, isBigEndian); // 1 level
+            EndianWriteHelper.WriteUInt32(outMs, 0u, isBigEndian);
+            EndianWriteHelper.WriteUInt32(outMs, 0u, isBigEndian);
         }
     }
 
-    private static void WriteAabbLE(MemoryStream outMs, Vector3 center, Vector3 extent)
+    private static void WriteAabb(Stream outMs, Vector3 center, Vector3 extent, bool isBigEndian)
     {
-        WriteFloatLE(outMs, center.X);
-        WriteFloatLE(outMs, center.Y);
-        WriteFloatLE(outMs, center.Z);
-        WriteFloatLE(outMs, extent.X);
-        WriteFloatLE(outMs, extent.Y);
-        WriteFloatLE(outMs, extent.Z);
+        EndianWriteHelper.WriteSingle(outMs, center.X, isBigEndian);
+        EndianWriteHelper.WriteSingle(outMs, center.Y, isBigEndian);
+        EndianWriteHelper.WriteSingle(outMs, center.Z, isBigEndian);
+        EndianWriteHelper.WriteSingle(outMs, extent.X, isBigEndian);
+        EndianWriteHelper.WriteSingle(outMs, extent.Y, isBigEndian);
+        EndianWriteHelper.WriteSingle(outMs, extent.Z, isBigEndian);
     }
 
     private static void ValidateReplacement(MeshReplacementSpec spec)
@@ -777,67 +973,37 @@ public static partial class MeshEditor
         MeshPayloadBuilder.Validate(spec);
     }
 
-    private static byte[] ReadBoundedFile(string path)
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
     {
-        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
-        }
-        byte[] bytes = new byte[checked((int)fs.Length)];
-        fs.ReadExactly(bytes);
-        return bytes;
+        if (header.Length < 12)
+            return false;
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
     }
 
-    private static void AlignReader4(MemoryStream ms)
+    private static bool AllowBigEndianForFile(string sourcePath)
     {
-        long mod = ms.Position & 3;
-        if (mod != 0) ms.Position += 4 - mod;
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return false;
+        string fullPath = Path.GetFullPath(sourcePath);
+        if (!File.Exists(fullPath))
+            return false;
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < 12)
+            return false;
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        return AllowBigEndianForHeader(header);
     }
 
-    private static void AlignStream4(MemoryStream ms)
+    private static void AlignReader4(Stream s)
     {
-        while ((ms.Position & 3) != 0) ms.WriteByte(0);
+        long mod = s.Position & 3;
+        if (mod != 0) s.Position += 4 - mod;
     }
 
-    private static void AlignOutputIfNeeded(MemoryStream outMs, TypeTreeNode node)
+    private static void AlignOutputIfNeeded(Stream outMs, TypeTreeNode node)
     {
-        if ((node.m_MetaFlag & 0x4000) != 0) AlignStream4(outMs);
-    }
-
-    private static void WriteInt32LE(Stream s, int value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteUInt32LE(Stream s, uint value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteUInt64LE(Stream s, ulong value)
-    {
-        Span<byte> buf = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt64LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteFloatLE(Stream s, float value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteSingleLittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteAlignedStringLE(MemoryStream s, string value)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
-        WriteInt32LE(s, bytes.Length);
-        if (bytes.Length > 0) s.Write(bytes);
-        AlignStream4(s);
+        if ((node.m_MetaFlag & 0x4000) != 0) EndianWriteHelper.WriteAlign4(outMs);
     }
 }

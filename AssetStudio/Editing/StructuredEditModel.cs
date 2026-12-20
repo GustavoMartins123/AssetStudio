@@ -11,7 +11,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using K4os.Compression.LZ4;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -410,8 +410,7 @@ public sealed class AssetEditTarget
             : ComputeCanonicalFileScopeKey(sourceFile, baseDirectory);
         string scopedKey = string.Create(CultureInfo.InvariantCulture, $"{fileScopeKey}#{info.m_PathID}");
 
-        byte[] rawBytes = ReadRawObjectBytes(sourceFile, info);
-        string sha256 = ComputeSha256Hex(rawBytes);
+        string sha256 = ComputeObjectSha256(sourceFile, info);
 
         return new AssetEditTarget
         {
@@ -474,6 +473,24 @@ public sealed class AssetEditTarget
 
     public static string ComputeSha256Hex(ReadOnlySpan<byte> data) =>
         Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+
+    internal static string ComputeObjectSha256(SerializedFile sourceFile, ObjectInfo info)
+    {
+        if (sourceFile.reader != null)
+        {
+            using var cloned = sourceFile.reader.Clone();
+            Stream baseStream = cloned.BaseStream;
+            if (baseStream.CanSeek
+                && info.byteStart >= 0
+                && info.byteStart <= baseStream.Length - info.byteSize)
+            {
+                return ExternalResourceStreamPatcher.ComputeRangeSha256(baseStream, info.byteStart, info.byteSize);
+            }
+        }
+
+        byte[] rawBytes = ReadRawObjectBytes(sourceFile, info);
+        return ComputeSha256Hex(rawBytes);
+    }
 
     internal static byte[] ReadRawObjectBytes(SerializedFile sourceFile, ObjectInfo info)
     {
@@ -967,7 +984,17 @@ public sealed record ContainerCapabilityProbeResult(
     uint? BundleFormatVersion,
     string? BundleSignature,
     string? ReEncryptProfileId,
-    string DiagnosticReason);
+    string DiagnosticReason)
+{
+    public bool CanRepack => StorageKind switch
+    {
+        ContainerStorageKind.StandaloneSerializedFile => CompressionKind == ContainerCompressionKind.None,
+        ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible =>
+            BundleFormatVersion is { } version && EditFormatCapabilities.SupportsUnityFS(version)
+            && AssetEditCapabilityRegistry.SupportsSourceCompression(CompressionKind),
+        _ => false
+    };
+}
 
 /// <summary>
 /// Central edit capability and invariant-refusal registry. Classifies containers, serialized file
@@ -978,9 +1005,12 @@ public sealed class AssetEditCapabilityRegistry
 {
     public static AssetEditCapabilityRegistry Default { get; } = new();
 
+    internal static bool SupportsSourceCompression(ContainerCompressionKind compression) => compression is
+        ContainerCompressionKind.None or ContainerCompressionKind.Lz4 or ContainerCompressionKind.Lz4HC or ContainerCompressionKind.Lzma or ContainerCompressionKind.Zstd;
+
     private static readonly string[] CoreSerializedFileInvariants =
     {
-        "Preserve little-endian format 22/23 header layout and exact 64-bit m_FileSize.",
+        "Preserve format 22/23/26/28 header layout, byte order and exact 64-bit m_FileSize.",
         "Preserve 8-byte object alignment and zero-only inter-object padding.",
         "Keep every unaffected object PathID, ClassID, ByteSize, and raw payload bit-for-bit identical.",
         "Preserve m_Externals and all PPtr references across unaffected objects."
@@ -988,7 +1018,7 @@ public sealed class AssetEditCapabilityRegistry
 
     private static readonly string[] UnityFsBundleInvariants =
     {
-        "Preserve UnityFS v6-v8 container header, directory entry order, flags, and inter-entry alignment.",
+        "Preserve UnityFS v6-v9 container header, directory entry order, flags, and inter-entry alignment.",
         "Re-read repacked bundle blocks and verify every untouched directory entry byte-for-byte."
     };
 
@@ -1058,6 +1088,8 @@ public sealed class AssetEditCapabilityRegistry
             resolvedCompression,
             resolvedStorage,
             hasExternalTypeTree);
+        if (sourceFile.HasMismatchedSharedTreeVersion)
+            return Refused(query, "The tthm encoding does not match this shared TypeTree format.", TypeTreeInvariants);
         return Assess(query);
     }
 
@@ -1088,11 +1120,11 @@ public sealed class AssetEditCapabilityRegistry
         }
 
         // 2. Endianness invariant
-        if (!query.IsLittleEndian)
+        if (!query.IsLittleEndian && !SupportsBigEndianQuery(query))
         {
             return Refused(
                 query,
-                "Big-endian SerializedFile editing is not supported; refusing write to preserve byte-order invariants.",
+                "Big-endian SerializedFile editing is not supported for this format or asset type; refusing write to preserve byte-order invariants.",
                 CoreSerializedFileInvariants);
         }
 
@@ -1124,7 +1156,7 @@ public sealed class AssetEditCapabilityRegistry
             case ContainerStorageKind.LegacyUnityWebOrRaw:
                 return Refused(
                     query,
-                    "Legacy UnityWeb/UnityRaw bundle formats are ReadOnly; only UnityFS v6-v8 containers support verified repacking.",
+                    "Legacy UnityWeb/UnityRaw bundle formats are ReadOnly; only UnityFS v6-v9 containers support verified repacking.",
                     UnityFsBundleInvariants);
 
             case ContainerStorageKind.WebFile:
@@ -1147,32 +1179,16 @@ public sealed class AssetEditCapabilityRegistry
                 CoreSerializedFileInvariants);
         }
 
-        switch (query.CompressionKind)
-        {
-            case ContainerCompressionKind.None:
-            case ContainerCompressionKind.Lz4:
-            case ContainerCompressionKind.Lz4HC:
-            case ContainerCompressionKind.Lzma:
-                break;
+        if (!SupportsSourceCompression(query.CompressionKind))
+            return Refused(query, $"Compression '{query.CompressionKind}' is not supported for verified repacking.",
+                UnityFsBundleInvariants);
 
-            case ContainerCompressionKind.Lzham:
-            case ContainerCompressionKind.Zstd:
-            case ContainerCompressionKind.GZip:
-            case ContainerCompressionKind.Brotli:
-            case ContainerCompressionKind.Unknown:
-            default:
-                return Refused(
-                    query,
-                    $"Container compression '{query.CompressionKind}' is not supported for invariant-preserving repacking; marked ReadOnly.",
-                    UnityFsBundleInvariants);
-        }
-
-        // 5. SerializedFile format version invariant (object splicing supports formats 22 and 23)
-        if (query.FormatVersion is not (SerializedFileFormatVersion.LargeFilesSupport or SerializedFileFormatVersion.ExtractableTypeTree))
+        // 5. SerializedFile format version invariant
+        if (!EditFormatCapabilities.SupportsSerializedFile(query.FormatVersion))
         {
             return Refused(
                 query,
-                $"SerializedFile format version {(uint)query.FormatVersion} ({query.FormatVersion}) is ReadOnly; verified object patching requires format 22 or 23.",
+                $"SerializedFile format version {(uint)query.FormatVersion} ({query.FormatVersion}) is ReadOnly; verified object patching requires format 22, 23, 26 or 28.",
                 CoreSerializedFileInvariants);
         }
 
@@ -1185,11 +1201,11 @@ public sealed class AssetEditCapabilityRegistry
                 CoreSerializedFileInvariants);
         }
 
-        if (!IsSupportedEngineVersion(query.UnityVersion, out bool isTuanjie))
+        if (!EditFormatCapabilities.SupportsEngine(query.UnityVersion, query.FormatVersion, out bool isTuanjie))
         {
             return Refused(
                 query,
-                $"Unity version '{query.UnityVersion}' is stripped or outside the verified editing range (Unity 2020-2023, 6000.x, or supported Tuanjie releases).",
+                $"Unity version '{query.UnityVersion}' is stripped or incompatible with serialized format {(uint)query.FormatVersion} for editing.",
                 CoreSerializedFileInvariants);
         }
 
@@ -1202,6 +1218,10 @@ public sealed class AssetEditCapabilityRegistry
         if (query.CompressionKind == ContainerCompressionKind.Lzma)
         {
             invariants.Add("LZMA source bundles are repacked into verified UnityFS chunk-based LZ4/LZ4HC or uncompressed storage blocks.");
+        }
+        else if (query.CompressionKind == ContainerCompressionKind.Zstd)
+        {
+            invariants.Add("Zstd source bundles are repacked into verified UnityFS chunk-based Zstd, LZ4/LZ4HC, or uncompressed storage blocks.");
         }
 
         // 7. Command- and class-specific invariants
@@ -1400,7 +1420,7 @@ public sealed class AssetEditCapabilityRegistry
                 $"Legacy {signature} v{version} bundle is ReadOnly.");
         }
 
-        if (signature != "UnityFS" || version is < 6 or > 8)
+        if (signature != "UnityFS" || !EditFormatCapabilities.SupportsUnityFS(version))
         {
             return new ContainerCapabilityProbeResult(
                 fullPath,
@@ -1409,12 +1429,12 @@ public sealed class AssetEditCapabilityRegistry
                 version,
                 signature,
                 reEncryptProfileId,
-                $"Unsupported bundle format '{signature}' v{version} (supported writable formats: UnityFS v6-v8).");
+                $"Unsupported bundle format '{signature}' v{version} (supported writable formats: UnityFS v6-v9).");
         }
 
         long headerSize = reader.ReadInt64();
-        uint compressedBlocksInfoSize = reader.ReadUInt32();
-        uint uncompressedBlocksInfoSize = reader.ReadUInt32();
+        _ = reader.ReadUInt32();
+        _ = reader.ReadUInt32();
         ArchiveFlags flags = (ArchiveFlags)reader.ReadUInt32();
 
         if (TuanjieDetector.HasUnityCnEncryptionFlags(flags))
@@ -1429,10 +1449,51 @@ public sealed class AssetEditCapabilityRegistry
                 $"UnityFS container uses non-reversible encryption flags (0x{(uint)flags:X}).");
         }
 
-        ContainerCompressionKind compression = MapArchiveCompression(flags, stream, reader, version, compressedBlocksInfoSize, uncompressedBlocksInfoSize);
         ContainerStorageKind storage = isEncrypted
             ? ContainerStorageKind.EncryptedUnityFsReversible
             : ContainerStorageKind.UnityFsBundle;
+
+        ContainerCompressionKind compression;
+        try
+        {
+            stream.Position = 0;
+            using var plain = FileReader.OpenPlain(fullPath, new SubStream(stream, 0, stream.Length, leaveOpen: true));
+            using var bundle = UnityFsBundleRepacker.OpenMetadataProbe(plain, stream.Length);
+            compression = ClassifyUnityFsCompression(bundle, out bool hasEncryptedBlocks);
+            if (hasEncryptedBlocks)
+            {
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    ContainerStorageKind.EncryptedUnityFsReadOnly,
+                    ContainerCompressionKind.Unknown,
+                    version,
+                    signature,
+                    reEncryptProfileId,
+                    "UnityFS container has encrypted storage block flags without reversible re-encryption support.");
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or IOException or OverflowException)
+        {
+            var headerCodec = (CompressionType)(flags & ArchiveFlags.CompressionTypeMask);
+            if (headerCodec == CompressionType.Lzham
+                && headerSize == stream.Length
+                && (flags & ArchiveFlags.BlocksAndDirectoryInfoCombined) != 0)
+            {
+                return new ContainerCapabilityProbeResult(
+                    fullPath,
+                    storage,
+                    ContainerCompressionKind.Lzham,
+                    version,
+                    signature,
+                    reEncryptProfileId,
+                    string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"UnityFS v{version} container ({ContainerCompressionKind.Lzham}, headerSize={headerSize})."));
+            }
+
+            return new ContainerCapabilityProbeResult(fullPath, ContainerStorageKind.Unknown,
+                ContainerCompressionKind.Unknown, version, signature, reEncryptProfileId, ex.Message);
+        }
 
         return new ContainerCapabilityProbeResult(
             fullPath,
@@ -1446,149 +1507,111 @@ public sealed class AssetEditCapabilityRegistry
                 $"UnityFS v{version} container ({compression}, headerSize={headerSize})."));
     }
 
-    private static ContainerCompressionKind MapArchiveCompression(
-        ArchiveFlags flags,
-        Stream stream,
-        EndianBinaryReader reader,
-        uint version,
-        uint compressedBlocksInfoSize,
-        uint uncompressedBlocksInfoSize)
+    private static bool SupportsBigEndianQuery(AssetEditCapabilityQuery query)
     {
-        var headerComp = (CompressionType)(flags & ArchiveFlags.CompressionTypeMask);
-        ContainerCompressionKind resolved = MapCompressionType(headerComp);
-
-        // Inspect storage blocks inside blocksInfo to accurately detect LZMA / Zstd / Lzham payload blocks
-        // even when blocksInfo itself is LZ4HC or uncompressed.
-        try
+        if (!EditFormatCapabilities.SupportsBigEndianSerializedFile(query.FormatVersion))
         {
-            if (version >= 7)
-            {
-                reader.AlignStream(16);
-            }
+            return false;
+        }
 
-            if (compressedBlocksInfoSize == 0
-                || compressedBlocksInfoSize > int.MaxValue
-                || uncompressedBlocksInfoSize > 16 * 1024 * 1024)
-            {
-                return resolved;
-            }
+        if (query.CommandKind.HasValue)
+        {
+            return query.CommandKind.Value is
+                AssetEditCommandKind.ReplaceTextAsset
+                or AssetEditCommandKind.ReplaceTexture2D
+                or AssetEditCommandKind.ModifyMaterialProperty
+                or AssetEditCommandKind.ModifyTransform
+                or AssetEditCommandKind.ModifyMonoBehaviourField
+                or AssetEditCommandKind.ReplaceRawObjectPayload
+                or AssetEditCommandKind.ReplaceAudioClip
+                or AssetEditCommandKind.ModifyAnimationClip
+                or AssetEditCommandKind.GenericSerializedField
+                or AssetEditCommandKind.ModifyManagedReferences;
+        }
 
-            if ((flags & ArchiveFlags.BlocksInfoAtTheEnd) != 0)
-            {
-                if (stream.Length < compressedBlocksInfoSize)
-                {
-                    return ContainerCompressionKind.Unknown;
-                }
-                stream.Position = stream.Length - compressedBlocksInfoSize;
-            }
+        return query.ClassId is
+            ClassIDType.TextAsset
+            or ClassIDType.Texture2D
+            or ClassIDType.Material
+            or ClassIDType.Transform
+            or ClassIDType.RectTransform
+            or ClassIDType.GameObject
+            or ClassIDType.Mesh
+            or ClassIDType.AudioClip
+            or ClassIDType.AnimationClip
+            or ClassIDType.MonoBehaviour
+            || (query.HasObjectTypeTree ?? query.HasTypeTrees)
+            || query.HasExternalTypeTree;
+    }
 
-            if (stream.Length - stream.Position < compressedBlocksInfoSize)
+    private static ContainerCompressionKind ClassifyUnityFsCompression(BundleFile bundle, out bool hasEncryptedBlocks)
+    {
+        hasEncryptedBlocks = false;
+        bool hasLzham = false;
+        bool hasUnknown = false;
+        bool hasZstd = bundle.IsBlocksInfoZstd || bundle.HasZstdStorageBlocks;
+        bool hasLzma = false;
+        bool hasLz4HC = false;
+        bool hasLz4 = false;
+
+        foreach (var block in bundle.StorageBlocks)
+        {
+            if (TuanjieDetector.HasUnityCnBlockEncryptionFlag(block.flags))
             {
+                hasEncryptedBlocks = true;
                 return ContainerCompressionKind.Unknown;
             }
 
-            byte[] compBytes = reader.ReadBytes(checked((int)compressedBlocksInfoSize));
-
-            // Check Zstd magic (0xFD2FB528 LE) on blocksInfo when compression type is non-standard
-            if (headerComp is not (CompressionType.None or CompressionType.Lzma or CompressionType.Lz4 or CompressionType.Lz4HC))
-            {
-                if (compBytes.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(compBytes) == 0xFD2FB528u)
-                {
-                    return ContainerCompressionKind.Zstd;
-                }
-                return headerComp == CompressionType.Lzham
-                    ? ContainerCompressionKind.Lzham
-                    : ContainerCompressionKind.Unknown;
-            }
-
-            byte[]? uncompressedTable = null;
-            switch (headerComp)
+            var codec = (CompressionType)(block.flags & StorageBlockFlags.CompressionTypeMask);
+            switch (codec)
             {
                 case CompressionType.None:
-                    uncompressedTable = compBytes;
-                    break;
-                case CompressionType.Lz4:
-                case CompressionType.Lz4HC:
-                    uncompressedTable = new byte[checked((int)uncompressedBlocksInfoSize)];
-                    int decoded = LZ4Codec.Decode(compBytes, 0, compBytes.Length, uncompressedTable, 0, uncompressedTable.Length);
-                    if (decoded != uncompressedTable.Length)
-                    {
-                        return ContainerCompressionKind.Unknown;
-                    }
                     break;
                 case CompressionType.Lzma:
-                    using (var inMs = new MemoryStream(compBytes, writable: false))
-                    using (var outMs = new MemoryStream(checked((int)uncompressedBlocksInfoSize)))
+                    hasLzma = true;
+                    break;
+                case CompressionType.Lz4:
+                    hasLz4 = true;
+                    break;
+                case CompressionType.Lz4HC:
+                    hasLz4HC = true;
+                    break;
+                case CompressionType.Lzham:
+                    if (bundle.HasUnsupportedStorageBlocks || bundle.DetectedZstdCodecId != (int)CompressionType.Lzham)
                     {
-                        SevenZipHelper.StreamDecompress(inMs, outMs, compressedBlocksInfoSize, uncompressedBlocksInfoSize);
-                        uncompressedTable = outMs.ToArray();
+                        hasLzham = true;
+                    }
+                    else
+                    {
+                        hasZstd = true;
+                    }
+                    break;
+                default:
+                    if (bundle.HasUnsupportedStorageBlocks || bundle.DetectedZstdCodecId != (int)codec)
+                    {
+                        hasUnknown = true;
+                    }
+                    else
+                    {
+                        hasZstd = true;
                     }
                     break;
             }
-
-            if (uncompressedTable == null || uncompressedTable.Length < 20)
-            {
-                return resolved;
-            }
-
-            using var tableMs = new MemoryStream(uncompressedTable, writable: false);
-            using var tableReader = new EndianBinaryReader(tableMs, EndianType.BigEndian);
-            _ = tableReader.ReadBytes(16); // UncompressedDataHash
-            int blockCount = tableReader.ReadInt32();
-            if (blockCount < 0 || (long)blockCount * 10 > uncompressedTable.Length - tableMs.Position)
-            {
-                return resolved;
-            }
-
-            bool sawLzma = false;
-            bool sawLz4 = false;
-            bool sawLz4Hc = false;
-            for (int i = 0; i < blockCount; i++)
-            {
-                _ = tableReader.ReadUInt32(); // uncompressedSize
-                _ = tableReader.ReadUInt32(); // compressedSize
-                var blockFlags = (StorageBlockFlags)tableReader.ReadUInt16();
-                var blockComp = (CompressionType)(blockFlags & StorageBlockFlags.CompressionTypeMask);
-                switch (blockComp)
-                {
-                    case CompressionType.None:
-                        break;
-                    case CompressionType.Lzma:
-                        sawLzma = true;
-                        break;
-                    case CompressionType.Lz4:
-                        sawLz4 = true;
-                        break;
-                    case CompressionType.Lz4HC:
-                        sawLz4Hc = true;
-                        break;
-                    case CompressionType.Lzham:
-                        return ContainerCompressionKind.Lzham;
-                    default:
-                        return ContainerCompressionKind.Unknown;
-                }
-            }
-
-            if (sawLzma) return ContainerCompressionKind.Lzma;
-            if (sawLz4Hc) return ContainerCompressionKind.Lz4HC;
-            if (sawLz4) return ContainerCompressionKind.Lz4;
-            return blockCount > 0 ? ContainerCompressionKind.None : resolved;
         }
-        catch
+
+        if (bundle.HasUnsupportedStorageBlocks)
         {
-            return resolved;
+            return hasLzham ? ContainerCompressionKind.Lzham : ContainerCompressionKind.Unknown;
         }
-    }
 
-    private static ContainerCompressionKind MapCompressionType(CompressionType compressionType) => compressionType switch
-    {
-        CompressionType.None => ContainerCompressionKind.None,
-        CompressionType.Lzma => ContainerCompressionKind.Lzma,
-        CompressionType.Lz4 => ContainerCompressionKind.Lz4,
-        CompressionType.Lz4HC => ContainerCompressionKind.Lz4HC,
-        CompressionType.Lzham => ContainerCompressionKind.Lzham,
-        _ => ContainerCompressionKind.Unknown
-    };
+        if (hasLzham) return ContainerCompressionKind.Lzham;
+        if (hasUnknown) return ContainerCompressionKind.Unknown;
+        if (hasZstd) return ContainerCompressionKind.Zstd;
+        if (hasLzma) return ContainerCompressionKind.Lzma;
+        if (hasLz4HC) return ContainerCompressionKind.Lz4HC;
+        if (hasLz4) return ContainerCompressionKind.Lz4;
+        return ContainerCompressionKind.None;
+    }
 
     private static AssetEditCapabilityAssessment AssessCommandCapability(
         AssetEditCapabilityQuery query,
@@ -1605,7 +1628,7 @@ public sealed class AssetEditCapabilityRegistry
                 }
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "TextAsset replacement is verified for little-endian format 22/23 containers.",
+                    "TextAsset replacement is verified for validated player layouts.",
                     invariants,
                     query);
 
@@ -1621,7 +1644,7 @@ public sealed class AssetEditCapabilityRegistry
                 invariants.Add("Preserve inline or .resS sidecar streaming metadata and verify exact pixel payload read-back.");
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "Texture2D replacement is verified for both TypeTree and binary format 22/23 layouts.",
+                    "Texture2D replacement is verified for both TypeTree and binary format 22/23/26/28 layouts.",
                     invariants,
                     query);
 
@@ -1637,7 +1660,7 @@ public sealed class AssetEditCapabilityRegistry
                 invariants.Add("Preserve untouched shader properties, texture slots, keywords, and trailing variant fields.");
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "Material property editing is verified for both TypeTree and binary format 22/23 layouts.",
+                    "Material property editing is verified for both TypeTree and binary format 22/23/26/28 layouts.",
                     invariants,
                     query);
 
@@ -1704,7 +1727,7 @@ public sealed class AssetEditCapabilityRegistry
                 invariants.Add("Preserve AudioClip streaming resource offsets and verify audio payload bytes on read-back.");
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "AudioClip replacement is verified for format 22/23 containers.",
+                    "AudioClip replacement is verified for format 22/23/26/28 containers.",
                     invariants,
                     query);
 
@@ -1726,7 +1749,7 @@ public sealed class AssetEditCapabilityRegistry
                 }
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
-                    "AnimationClip editing is verified for standard Unity format 22/23 layouts.",
+                    "AnimationClip editing is verified for standard Unity format 22/23/26/28 layouts.",
                     invariants,
                     query);
 
@@ -1761,6 +1784,7 @@ public sealed class AssetEditCapabilityRegistry
             case ClassIDType.Transform:
             case ClassIDType.RectTransform:
             case ClassIDType.GameObject:
+            case ClassIDType.Mesh:
             case ClassIDType.AudioClip:
                 return new AssetEditCapabilityAssessment(
                     EditSupportLevel.Supported,
@@ -1816,52 +1840,6 @@ public sealed class AssetEditCapabilityRegistry
         string reason,
         IReadOnlyList<string> invariants) =>
         new(EditSupportLevel.ReadOnly, reason, invariants.ToArray(), query);
-
-    private static bool IsSupportedEngineVersion(string? unityVersion, out bool isTuanjie)
-    {
-        isTuanjie = false;
-        if (string.IsNullOrWhiteSpace(unityVersion))
-        {
-            return false;
-        }
-
-        string trimmed = unityVersion.Trim();
-        if (string.Equals(trimmed, "0.0.0", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (TuanjieDetector.TryParseTuanjieVersion(trimmed, out _))
-        {
-            isTuanjie = true;
-            return true;
-        }
-
-        int dot = trimmed.IndexOf('.');
-        if (dot <= 0 || !int.TryParse(trimmed.AsSpan(0, dot), NumberStyles.None, CultureInfo.InvariantCulture, out int major))
-        {
-            return false;
-        }
-
-        if (major is >= 2020 and <= 2023)
-        {
-            return true;
-        }
-
-        if (major == 6000)
-        {
-            int secondDot = trimmed.IndexOf('.', dot + 1);
-            if (secondDot > dot + 1
-                && int.TryParse(trimmed.AsSpan(dot + 1, secondDot - dot - 1), NumberStyles.None, CultureInfo.InvariantCulture, out int minor))
-            {
-                return minor <= 9;
-            }
-            return true;
-        }
-
-        return false;
-    }
-
 }
 
 public sealed class AssetEditValidationResult
@@ -2473,8 +2451,7 @@ public sealed class AssetEditCommand
         // Verify original object SHA-256 hasn't drifted if captured
         if (!string.IsNullOrWhiteSpace(Target.OriginalObjectSha256))
         {
-            byte[] currentRaw = AssetEditTarget.ReadRawObjectBytes(sourceFile, objInfo);
-            string currentSha = AssetEditTarget.ComputeSha256Hex(currentRaw);
+            string currentSha = AssetEditTarget.ComputeObjectSha256(sourceFile, objInfo);
             if (!string.Equals(currentSha, Target.OriginalObjectSha256, StringComparison.OrdinalIgnoreCase))
             {
                 issues.Add(new AssetEditValidationIssue(
@@ -2615,13 +2592,6 @@ public sealed class AssetEditCommand
             return;
         }
 
-        if (bytes.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            issues.Add(new AssetEditValidationIssue(
-                "PAYLOAD_TOO_LARGE",
-                AssetEditValidationSeverity.Error,
-                $"TextAsset replacement size ({bytes.Length} bytes) exceeds the {SerializedFileObjectPatcher.DefaultSizeLimit} byte editing limit."));
-        }
 
         if (AfterState.Metadata.TryGetValue("requireValidUtf8", out string? reqUtf8)
             && string.Equals(reqUtf8, "true", StringComparison.OrdinalIgnoreCase))
@@ -2729,14 +2699,6 @@ public sealed class AssetEditCommand
                 "EMPTY_TEXTURE_PAYLOAD",
                 AssetEditValidationSeverity.Error,
                 "Texture2D replacement image data cannot be empty.",
-                "image data"));
-        }
-        else if (imageData.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            issues.Add(new AssetEditValidationIssue(
-                "PAYLOAD_TOO_LARGE",
-                AssetEditValidationSeverity.Error,
-                $"Texture2D image data ({imageData.Length} bytes) exceeds the {SerializedFileObjectPatcher.DefaultSizeLimit} byte editing limit.",
                 "image data"));
         }
         else if (width > 0 && height > 0 && mipCount >= 1
@@ -3106,13 +3068,6 @@ public sealed class AssetEditCommand
             return;
         }
 
-        if (spec.PayloadBytes.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            issues.Add(new AssetEditValidationIssue(
-                "PAYLOAD_TOO_LARGE",
-                AssetEditValidationSeverity.Error,
-                $"AudioClip replacement size ({spec.PayloadBytes.Length} bytes) exceeds editing limit."));
-        }
     }
 
     private void ValidateAnimationClipCommand(Object obj, List<AssetEditValidationIssue> issues)
@@ -3160,23 +3115,15 @@ public sealed class AssetEditCommand
             return;
         }
 
-        if (rawPayload.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            issues.Add(new AssetEditValidationIssue(
-                "PAYLOAD_TOO_LARGE",
-                AssetEditValidationSeverity.Error,
-                $"Raw payload size ({rawPayload.Length} bytes) exceeds editing limit ({SerializedFileObjectPatcher.DefaultSizeLimit} bytes)."));
-            return;
-        }
 
         var typeTree = ExternalTypeTree ?? objInfo.serializedType?.m_Type;
         if (typeTree is { m_Nodes.Count: > 0 })
         {
             try
             {
-                using var ms = new MemoryStream(rawPayload, writable: false);
+                using var ms = new ReadOnlyMemoryStream(rawPayload);
                 using var fr = FileReader.OpenPlain("validate_raw.assets", ms);
-                fr.Endian = EndianType.LittleEndian;
+                fr.Endian = ManagedReferenceEditor.IsBigEndian(sourceFile) ? EndianType.BigEndian : EndianType.LittleEndian;
                 var syntheticInfo = new ObjectInfo
                 {
                     byteStart = 0,
@@ -3809,12 +3756,12 @@ internal static class TypeTreeFieldPatcher
     private static TypeTree BindManagedReferences(TypeTree tree, ObjectReader reader, SerializedFile file,
         Dictionary<string, GenericSerializedFieldPatch> patches)
     {
-        if (!tree.m_Nodes.Any(n => n.m_Type == "ManagedReferencesRegistry" && n.m_Level == 1)) return tree;
+        if (!ManagedReferenceEditLayout.HasRegistry(file, tree)) return tree;
         var parsed = TypeTreeHelper.ReadType(tree, reader);
         var layout = ManagedReferenceEditLayout.Resolve(file, tree, parsed)
             ?? throw new InvalidDataException("Missing managed reference registry.");
         reader.Reset();
-        return layout.Bind(tree, patches);
+        return layout.Bind(tree, patches, reader);
     }
 
     public static bool TryReadFieldText(
@@ -3981,20 +3928,8 @@ internal static class TypeTreeFieldPatcher
         IReadOnlyList<GenericSerializedFieldPatch> patches,
         TypeTree? externalTypeTree = null)
     {
-        if (patches == null || patches.Count == 0)
-        {
-            throw new ArgumentException("At least one generic serialized field patch is required.", nameof(patches));
-        }
-
-        var patchMap = new Dictionary<string, GenericSerializedFieldPatch>(StringComparer.Ordinal);
-        foreach (var p in patches)
-        {
-            if (p == null || string.IsNullOrWhiteSpace(p.FieldPath))
-            {
-                throw new ArgumentException("Every generic serialized field patch must specify a non-empty FieldPath.", nameof(patches));
-            }
-            patchMap[p.FieldPath.Trim()] = p;
-        }
+        var patchMap = BuildPatchMap(patches);
+        bool allowBigEndian = AllowBigEndianForHeader(originalSerializedBytes);
 
         return SerializedFileObjectPatcher.PatchSingleObject(
             originalSerializedBytes,
@@ -4024,26 +3959,149 @@ internal static class TypeTreeFieldPatcher
             {
                 var typeTree = externalTypeTree ?? verifiedCtx.TargetInfo.serializedType?.m_Type
                     ?? throw new NotSupportedException("Missing TypeTree during generic serialized field verification.");
-                using var ms = new MemoryStream(verifiedCtx.FileBytes, writable: false);
+                using var ms = new ReadOnlyMemoryStream(verifiedCtx.FileBytes);
                 using var fr = FileReader.OpenPlain("verify_generic.assets", ms);
-                fr.Endian = EndianType.LittleEndian;
-                var objReader = new ObjectReader(fr, verifiedCtx.SerializedFile, verifiedCtx.TargetInfo);
-                var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
-                if (objReader.Position - verifiedCtx.TargetInfo.byteStart != verifiedCtx.TargetInfo.byteSize)
+                fr.Endian = ManagedReferenceEditor.IsBigEndian(verifiedCtx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+                VerifyEditedObjectCore(verifiedCtx.SerializedFile, verifiedCtx.TargetInfo, fr, typeTree, patchMap);
+            },
+            allowBigEndian: allowBigEndian);
+    }
+
+    internal static SerializedFilePatchResult PatchSingleObjectFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        ClassIDType expectedClassId,
+        IReadOnlyList<GenericSerializedFieldPatch> patches,
+        TypeTree? externalTypeTree = null,
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default)
+    {
+        var patchMap = BuildPatchMap(patches);
+        bool allowBigEndian = AllowBigEndianForFile(sourcePath);
+
+        return SerializedFileObjectPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            expectedClassId,
+            ctx =>
+            {
+                var typeTree = externalTypeTree ?? ctx.TargetInfo.serializedType?.m_Type;
+                if (typeTree == null || typeTree.m_Nodes.Count == 0)
                 {
-                    throw new InvalidDataException(
-                        $"Edited object TypeTree consumed {objReader.Position - verifiedCtx.TargetInfo.byteStart} of {verifiedCtx.TargetInfo.byteSize} bytes.");
+                    throw new NotSupportedException(
+                        $"Generic serialized field editing for {(ClassIDType)ctx.TargetInfo.classID} PathID {pathId} requires a complete TypeTree.");
                 }
 
-                var layout = ManagedReferenceEditLayout.Resolve(verifiedCtx.SerializedFile, typeTree, parsed);
-                foreach (var kv in patchMap)
+                var preValidationIssues = new List<AssetEditValidationIssue>();
+                ValidatePatches(ctx.SerializedFile, ctx.TargetInfo, typeTree, patches, preValidationIssues);
+                var preErrors = preValidationIssues.Where(static issue => issue.Severity == AssetEditValidationSeverity.Error).ToList();
+                if (preErrors.Count > 0)
                 {
-                    if (layout != null && layout.TryGetPayload(kv.Key, out var entry, out string member))
-                        VerifyPatchedValue(entry!.Schema, entry.Data, member, kv.Value.ValueText);
-                    else
-                        VerifyPatchedValue(typeTree, parsed, kv.Key, kv.Value.ValueText);
+                    throw new InvalidDataException(
+                        $"Refusing serialized field patch ({preErrors.Count} error(s)): {string.Join("; ", preErrors.Select(static e => $"[{e.Code}] {e.Message}"))}");
                 }
-            });
+
+                byte[] objectBytes = ctx.ReadTargetObjectBytes();
+                var localInfo = new ObjectInfo
+                {
+                    byteStart = 0,
+                    byteSize = checked((uint)objectBytes.Length),
+                    classID = ctx.TargetInfo.classID,
+                    typeID = ctx.TargetInfo.typeID,
+                    m_PathID = ctx.TargetInfo.m_PathID,
+                    serializedType = ctx.TargetInfo.serializedType
+                };
+                return RewriteObjectBytesByTypeTree(ctx.SerializedFile, localInfo, objectBytes, typeTree, patchMap);
+            },
+            verifyEditedObject: verifiedCtx =>
+            {
+                var typeTree = externalTypeTree ?? verifiedCtx.TargetInfo.serializedType?.m_Type
+                    ?? throw new NotSupportedException("Missing TypeTree during generic serialized field verification.");
+                using var fr = verifiedCtx.SerializedFile.reader.Clone();
+                fr.Endian = ManagedReferenceEditor.IsBigEndian(verifiedCtx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+                VerifyEditedObjectCore(verifiedCtx.SerializedFile, verifiedCtx.TargetInfo, fr, typeTree, patchMap);
+            },
+            overwriteOutput: overwriteOutput,
+            cancellationToken: cancellationToken,
+            allowBigEndian: allowBigEndian);
+    }
+
+    private static Dictionary<string, GenericSerializedFieldPatch> BuildPatchMap(IReadOnlyList<GenericSerializedFieldPatch> patches)
+    {
+        if (patches == null || patches.Count == 0)
+        {
+            throw new ArgumentException("At least one generic serialized field patch is required.", nameof(patches));
+        }
+
+        var patchMap = new Dictionary<string, GenericSerializedFieldPatch>(StringComparer.Ordinal);
+        foreach (var p in patches)
+        {
+            if (p == null || string.IsNullOrWhiteSpace(p.FieldPath))
+            {
+                throw new ArgumentException("Every generic serialized field patch must specify a non-empty FieldPath.", nameof(patches));
+            }
+            patchMap[p.FieldPath.Trim()] = p;
+        }
+        return patchMap;
+    }
+
+    private static void VerifyEditedObjectCore(
+        SerializedFile serializedFile,
+        ObjectInfo targetInfo,
+        FileReader fr,
+        TypeTree typeTree,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap)
+    {
+        var objReader = new ObjectReader(fr, serializedFile, targetInfo);
+        objReader.Reset();
+        var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
+        if (objReader.Position - targetInfo.byteStart != targetInfo.byteSize)
+        {
+            throw new InvalidDataException(
+                $"Edited object TypeTree consumed {objReader.Position - targetInfo.byteStart} of {targetInfo.byteSize} bytes.");
+        }
+
+        var layout = ManagedReferenceEditLayout.Resolve(serializedFile, typeTree, parsed);
+        foreach (var kv in patchMap)
+        {
+            if (layout != null && layout.TryGetPayload(kv.Key, out var entry, out string member))
+                VerifyPatchedValue(entry!.Schema, entry.Data, member, kv.Value.ValueText);
+            else
+                VerifyPatchedValue(typeTree, parsed, kv.Key, kv.Value.ValueText);
+        }
+    }
+
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
+    {
+        if (header.Length < 12)
+        {
+            return false;
+        }
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
+    }
+
+    private static bool AllowBigEndianForFile(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            return false;
+        }
+        string fullPath = Path.GetFullPath(sourcePath);
+        if (!File.Exists(fullPath))
+        {
+            return false;
+        }
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < 12)
+        {
+            return false;
+        }
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        return AllowBigEndianForHeader(header);
     }
 
     private static void ValidateNode(
@@ -4366,31 +4424,40 @@ internal static class TypeTreeFieldPatcher
     private static byte[] RewriteObjectByTypeTree(
         SerializedObjectContext ctx,
         TypeTree typeTree,
+        Dictionary<string, GenericSerializedFieldPatch> patchMap) =>
+        RewriteObjectBytesByTypeTree(ctx.SerializedFile, ctx.TargetInfo, ctx.FileBytes, typeTree, patchMap);
+
+    private static byte[] RewriteObjectBytesByTypeTree(
+        SerializedFile serializedFile,
+        ObjectInfo targetInfo,
+        byte[] sourceBytes,
+        TypeTree typeTree,
         Dictionary<string, GenericSerializedFieldPatch> patchMap)
     {
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
         var appliedPaths = new HashSet<string>(StringComparer.Ordinal);
+        bool bigEndian = ManagedReferenceEditor.IsBigEndian(serializedFile);
 
-        using var inMs = new MemoryStream(ctx.FileBytes, writable: false);
+        using var inMs = new ReadOnlyMemoryStream(sourceBytes);
         using var inFr = FileReader.OpenPlain("generic.assets", inMs);
-        inFr.Endian = EndianType.LittleEndian;
-        var reader = new ObjectReader(inFr, ctx.SerializedFile, ctx.TargetInfo);
+        inFr.Endian = bigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var reader = new ObjectReader(inFr, serializedFile, targetInfo);
         reader.Reset();
-        nodes = BindManagedReferences(typeTree, reader, ctx.SerializedFile, patchMap).m_Nodes;
+        nodes = BindManagedReferences(typeTree, reader, serializedFile, patchMap).m_Nodes;
         nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
-        using var outMs = new MemoryStream(checked((int)ctx.TargetInfo.byteSize) + 128);
-        long objStart = ctx.TargetInfo.byteStart;
+        using var outMs = new MemoryStream(checked((int)targetInfo.byteSize) + 128);
+        long objStart = targetInfo.byteStart;
 
         for (int i = 1; i < nodes.Count; i++)
         {
-            RewriteNode(nodes, nextSibling, reader, ctx.SerializedFile, ctx.TargetInfo, ctx.FileBytes, outMs, objStart, ref i, string.Empty, patchMap, appliedPaths, depth: 0);
+            RewriteNode(nodes, nextSibling, reader, serializedFile, targetInfo, sourceBytes, outMs, objStart, bigEndian, ref i, string.Empty, patchMap, appliedPaths, depth: 0);
         }
 
-        if (reader.Position != objStart + ctx.TargetInfo.byteSize)
+        if (reader.Position != objStart + targetInfo.byteSize)
         {
-            throw new InvalidDataException($"TypeTree consumed {reader.Position - objStart} of {ctx.TargetInfo.byteSize} bytes.");
+            throw new InvalidDataException($"TypeTree consumed {reader.Position - objStart} of {targetInfo.byteSize} bytes.");
         }
 
         var missing = patchMap.Keys.Where(k => !appliedPaths.Contains(k)).ToList();
@@ -4399,6 +4466,7 @@ internal static class TypeTreeFieldPatcher
             throw new InvalidDataException($"Serialized field path(s) not found: {string.Join(", ", missing)}.");
         }
 
+        ManagedReferenceEditLayout.FinalizeRewrite(serializedFile, targetInfo, typeTree, nodes, outMs);
         return outMs.ToArray();
     }
 
@@ -4411,6 +4479,7 @@ internal static class TypeTreeFieldPatcher
         byte[] sourceBytes,
         MemoryStream outMs,
         long alignmentBaseOffset,
+        bool bigEndian,
         ref int i,
         string parentPath,
         Dictionary<string, GenericSerializedFieldPatch> patchMap,
@@ -4420,7 +4489,7 @@ internal static class TypeTreeFieldPatcher
         TypeTreeHelper.ValidateDepth(depth);
         var node = nodes[i];
         string currentPath = string.IsNullOrEmpty(parentPath) ? node.m_Name : $"{parentPath}.{node.m_Name}";
-        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref i, currentPath, patchMap, appliedPaths, depth);
+        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, bigEndian, ref i, currentPath, patchMap, appliedPaths, depth);
     }
 
     private static void RewriteArrayElement(
@@ -4432,6 +4501,7 @@ internal static class TypeTreeFieldPatcher
         byte[] sourceBytes,
         MemoryStream outMs,
         long alignmentBaseOffset,
+        bool bigEndian,
         ref int elemIndex,
         string elemPath,
         Dictionary<string, GenericSerializedFieldPatch> patchMap,
@@ -4439,7 +4509,7 @@ internal static class TypeTreeFieldPatcher
         int depth)
     {
         TypeTreeHelper.ValidateDepth(depth);
-        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref elemIndex, elemPath, patchMap, appliedPaths, depth);
+        RewriteNodeCore(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, bigEndian, ref elemIndex, elemPath, patchMap, appliedPaths, depth);
     }
 
     private static void RewriteNodeCore(
@@ -4451,6 +4521,7 @@ internal static class TypeTreeFieldPatcher
         byte[] sourceBytes,
         MemoryStream outMs,
         long alignmentBaseOffset,
+        bool bigEndian,
         ref int i,
         string currentPath,
         Dictionary<string, GenericSerializedFieldPatch> patchMap,
@@ -4459,16 +4530,24 @@ internal static class TypeTreeFieldPatcher
     {
         var node = nodes[i];
         bool align = (node.m_MetaFlag & 0x4000) != 0;
+        bool alignmentShifted = ((outMs.Position + alignmentBaseOffset) & 3L) != (reader.Position & 3L);
 
         if (IsPPtrType(node.m_Type))
         {
-            int nodeIndex = i;
-            long fieldStart = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            long fieldEnd = reader.Position;
+            foreach (string componentPath in patchMap.Keys.Where(k =>
+                         k.StartsWith(currentPath + ".", StringComparison.Ordinal)
+                         || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
+            {
+                throw new NotSupportedException($"PPtr field '{currentPath}' must be edited as a complete value. Component path '{componentPath}' is not supported.");
+            }
 
             if (patchMap.TryGetValue(currentPath, out var patch))
             {
+                int nodeIndex = i;
+                long fieldStart = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                long fieldEnd = reader.Position;
+
                 if (!TryGetPPtrLayout(nodes, nextSibling, nodeIndex, fieldStart, out var layout, out string layoutError))
                 {
                     throw new NotSupportedException($"PPtr field '{currentPath}' has an unsupported TypeTree layout: {layoutError}");
@@ -4480,19 +4559,18 @@ internal static class TypeTreeFieldPatcher
                     throw new InvalidDataException($"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
                 }
 
-                WritePPtrValue(outMs, sourceBytes, fieldStart, fieldEnd, layout, patch.ValueText, currentPath);
+                WritePPtrValue(outMs, sourceBytes, fieldStart, fieldEnd, nodes, nextSibling, nodeIndex, layout, patch.ValueText, currentPath, alignmentBaseOffset, alignmentShifted, bigEndian);
                 appliedPaths.Add(currentPath);
+            }
+            else if (alignmentShifted)
+            {
+                ManagedReferenceEditor.RealignNode(nodes, nextSibling, reader, sourceBytes, outMs, alignmentBaseOffset, ref i, depth);
             }
             else
             {
-                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
-            }
-
-            foreach (string componentPath in patchMap.Keys.Where(k =>
-                         k.StartsWith(currentPath + ".", StringComparison.Ordinal)
-                         || k.StartsWith(currentPath + "[", StringComparison.Ordinal)))
-            {
-                throw new NotSupportedException($"PPtr field '{currentPath}' must be edited as a complete value. Component path '{componentPath}' is not supported.");
+                long fieldStart = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(reader.Position - fieldStart)));
             }
 
             return;
@@ -4500,27 +4578,30 @@ internal static class TypeTreeFieldPatcher
 
         if (IsScalarOrStringType(node.m_Type))
         {
-            long fieldStart = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            long fieldEnd = reader.Position;
-
             if (patchMap.TryGetValue(currentPath, out var patch))
             {
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                 if (!string.IsNullOrWhiteSpace(patch.ExpectedTypeTreeType)
                     && !string.Equals(patch.ExpectedTypeTreeType.Trim(), node.m_Type, StringComparison.Ordinal))
                 {
                     throw new InvalidDataException($"Field '{currentPath}' has TypeTree type '{node.m_Type}', expected '{patch.ExpectedTypeTreeType}'.");
                 }
-                WriteScalarValue(outMs, node, patch.ValueText, currentPath, alignmentBaseOffset);
+                WriteScalarValue(outMs, node, patch.ValueText, currentPath, alignmentBaseOffset, bigEndian);
                 if (node.m_Type != "string" && align)
                 {
                     AlignStream4(outMs, alignmentBaseOffset);
                 }
                 appliedPaths.Add(currentPath);
             }
+            else if (alignmentShifted)
+            {
+                ManagedReferenceEditor.RealignNode(nodes, nextSibling, reader, sourceBytes, outMs, alignmentBaseOffset, ref i, depth);
+            }
             else
             {
-                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
+                long fieldStart = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                outMs.Write(sourceBytes, checked((int)fieldStart), checked((int)(reader.Position - fieldStart)));
             }
             return;
         }
@@ -4535,9 +4616,16 @@ internal static class TypeTreeFieldPatcher
                     $"Direct editing of '{node.m_Type}' field '{currentPath}' requires an explicit managed-reference contract.");
             }
 
-            long startPos = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            if (alignmentShifted)
+            {
+                ManagedReferenceEditor.RealignNode(nodes, nextSibling, reader, sourceBytes, outMs, alignmentBaseOffset, ref i, depth);
+            }
+            else
+            {
+                long startPos = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            }
             return;
         }
 
@@ -4547,9 +4635,16 @@ internal static class TypeTreeFieldPatcher
             {
                 throw new NotSupportedException($"Direct editing of '{node.m_Type}' field '{currentPath}' is not supported.");
             }
-            long startPos = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            if (alignmentShifted)
+            {
+                ManagedReferenceEditor.RealignNode(nodes, nextSibling, reader, sourceBytes, outMs, alignmentBaseOffset, ref i, depth);
+            }
+            else
+            {
+                long startPos = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            }
             return;
         }
 
@@ -4562,9 +4657,16 @@ internal static class TypeTreeFieldPatcher
                 {
                     throw new NotSupportedException($"Map container '{currentPath}' is missing its explicit Array/pair layout.");
                 }
-                long startPos = reader.Position;
-                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+                if (alignmentShifted)
+                {
+                    ManagedReferenceEditor.RealignNode(nodes, nextSibling, reader, sourceBytes, outMs, alignmentBaseOffset, ref i, depth);
+                }
+                else
+                {
+                    long startPos = reader.Position;
+                    TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                    outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+                }
                 return;
             }
         }
@@ -4613,7 +4715,11 @@ internal static class TypeTreeFieldPatcher
                     layout,
                     flatContract,
                     atomicPatch.ValueText,
-                    currentPath);
+                    currentPath,
+                    align,
+                    alignmentBaseOffset,
+                    alignmentShifted,
+                    bigEndian);
                 appliedPaths.Add(currentPath);
                 return;
             }
@@ -4641,7 +4747,7 @@ internal static class TypeTreeFieldPatcher
             }
 
             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            StructuredContractValueCodec.WriteBinary(outMs, contract, parsedValue, currentPath, alignmentBaseOffset);
+            StructuredContractValueCodec.WriteBinary(outMs, contract, parsedValue, currentPath, alignmentBaseOffset, bigEndian);
             appliedPaths.Add(currentPath);
             return;
         }
@@ -4655,15 +4761,22 @@ internal static class TypeTreeFieldPatcher
             string arrPrefix = currentPath + "[";
             if (!patchMap.Keys.Any(k => k.StartsWith(arrPrefix, StringComparison.Ordinal)))
             {
-                long startPos = reader.Position;
-                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+                if (alignmentShifted)
+                {
+                    ManagedReferenceEditor.RealignNode(nodes, nextSibling, reader, sourceBytes, outMs, alignmentBaseOffset, ref i, depth);
+                }
+                else
+                {
+                    long startPos = reader.Position;
+                    TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                    outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+                }
                 return;
             }
 
             int size = reader.ReadInt32();
             reader.CheckArrayLength(size);
-            WriteInt32LE(outMs, size);
+            EndianWriteHelper.WriteInt32(outMs, size, bigEndian);
 
             int elemNodeIdx = i + 3;
             if (elemNodeIdx >= arrayEnd)
@@ -4675,7 +4788,7 @@ internal static class TypeTreeFieldPatcher
             {
                 int tmp = elemNodeIdx;
                 string elemPath = $"{currentPath}[{elem}]";
-                RewriteArrayElement(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref tmp, elemPath, patchMap, appliedPaths, depth + 1);
+                RewriteArrayElement(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, bigEndian, ref tmp, elemPath, patchMap, appliedPaths, depth + 1);
             }
 
             if (align || arrayAlign)
@@ -4691,15 +4804,22 @@ internal static class TypeTreeFieldPatcher
         string structPrefix = currentPath + ".";
         if (!patchMap.Keys.Any(k => k.StartsWith(structPrefix, StringComparison.Ordinal)))
         {
-            long startPos = reader.Position;
-            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-            outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            if (alignmentShifted)
+            {
+                ManagedReferenceEditor.RealignNode(nodes, nextSibling, reader, sourceBytes, outMs, alignmentBaseOffset, ref i, depth);
+            }
+            else
+            {
+                long startPos = reader.Position;
+                TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
+                outMs.Write(sourceBytes, checked((int)startPos), checked((int)(reader.Position - startPos)));
+            }
             return;
         }
 
         for (int child = i + 1; child < nodeEnd; child++)
         {
-            RewriteNode(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, ref child, currentPath, patchMap, appliedPaths, depth + 1);
+            RewriteNode(nodes, nextSibling, reader, sourceFile, ownerInfo, sourceBytes, outMs, alignmentBaseOffset, bigEndian, ref child, currentPath, patchMap, appliedPaths, depth + 1);
         }
 
         if (align)
@@ -4840,12 +4960,29 @@ internal static class TypeTreeFieldPatcher
         CompositeFieldLayout layout,
         StructuredCompositeContract contract,
         string text,
-        string fieldPath)
+        string fieldPath,
+        bool align,
+        long alignmentBaseOffset,
+        bool alignmentShifted,
+        bool bigEndian)
     {
         if (!StructuredCompositeValue.TryParse(text, contract, out float[] values, out string error))
         {
             throw new InvalidDataException(
                 $"Cannot parse composite value for '{fieldPath}' ({contract.TypeName}): {error}");
+        }
+
+        if (alignmentShifted)
+        {
+            for (int i = 0; i < values.Length; i++)
+            {
+                EndianWriteHelper.WriteSingle(outMs, values[i], bigEndian);
+            }
+            if (align)
+            {
+                AlignStream4(outMs, alignmentBaseOffset);
+            }
+            return;
         }
 
         long fieldLength = layout.FieldEnd - layout.FieldStart;
@@ -4871,9 +5008,10 @@ internal static class TypeTreeFieldPatcher
                     $"Composite field '{fieldPath}' component '{contract.ComponentNames[i]}' is outside its serialized layout.");
             }
 
-            BinaryPrimitives.WriteSingleLittleEndian(
+            EndianWriteHelper.WriteSingle(
                 fieldBytes.AsSpan(offset, sizeof(float)),
-                values[i]);
+                values[i],
+                bigEndian);
         }
 
         outMs.Write(fieldBytes);
@@ -4889,7 +5027,7 @@ internal static class TypeTreeFieldPatcher
         Dictionary<string, GenericSerializedFieldPatch> patches) =>
         ManagedReferenceEditLayout.IsLink(nodes[index].m_Type)
         && ends[index] == index + 2 && ManagedReferenceEditLayout.IsLinkMember(nodes[index + 1])
-        && patches.ContainsKey(path + "." + nodes[index + 1].m_Name) && nodes.Any(n => n.m_Type == "BoundRegistry");
+        && patches.ContainsKey(path + "." + nodes[index + 1].m_Name) && nodes.Any(n => n.m_Type is "BoundRegistry" or "BoundRegistryFrame" or "BoundRawFrame");
 
     private static bool TryGetPPtrLayout(
         List<TypeTreeNode> nodes,
@@ -5130,13 +5268,43 @@ internal static class TypeTreeFieldPatcher
         byte[] sourceBytes,
         long fieldStart,
         long fieldEnd,
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        int nodeIndex,
         PPtrLayout layout,
         string text,
-        string fieldPath)
+        string fieldPath,
+        long alignmentBaseOffset,
+        bool alignmentShifted,
+        bool bigEndian)
     {
         if (!TryParsePPtrText(text, layout.PathIdByteSize, out int fileId, out long pathId, out string error))
         {
             throw new InvalidDataException($"Cannot parse PPtr value for '{fieldPath}': {error}");
+        }
+
+        if (alignmentShifted)
+        {
+            int fileIdIndex = nodeIndex + 1;
+            int pathIdIndex = nextSibling[fileIdIndex];
+            EndianWriteHelper.WriteInt32(outMs, fileId, bigEndian);
+            if ((nodes[fileIdIndex].m_MetaFlag & 0x4000) != 0)
+            {
+                AlignStream4(outMs, alignmentBaseOffset);
+            }
+            if (layout.PathIdByteSize == 8)
+            {
+                EndianWriteHelper.WriteInt64(outMs, pathId, bigEndian);
+            }
+            else
+            {
+                EndianWriteHelper.WriteInt32(outMs, checked((int)pathId), bigEndian);
+            }
+            if ((nodes[pathIdIndex].m_MetaFlag & 0x4000) != 0 || (nodes[nodeIndex].m_MetaFlag & 0x4000) != 0)
+            {
+                AlignStream4(outMs, alignmentBaseOffset);
+            }
+            return;
         }
 
         long fieldLength = fieldEnd - fieldStart;
@@ -5153,14 +5321,14 @@ internal static class TypeTreeFieldPatcher
         }
 
         byte[] fieldBytes = sourceBytes.AsSpan(start, length).ToArray();
-        BinaryPrimitives.WriteInt32LittleEndian(fieldBytes.AsSpan(layout.FileIdOffset, 4), fileId);
+        EndianWriteHelper.WriteInt32(fieldBytes.AsSpan(layout.FileIdOffset, 4), fileId, bigEndian);
         if (layout.PathIdByteSize == 8)
         {
-            BinaryPrimitives.WriteInt64LittleEndian(fieldBytes.AsSpan(layout.PathIdOffset, 8), pathId);
+            EndianWriteHelper.WriteInt64(fieldBytes.AsSpan(layout.PathIdOffset, 8), pathId, bigEndian);
         }
         else
         {
-            BinaryPrimitives.WriteInt32LittleEndian(fieldBytes.AsSpan(layout.PathIdOffset, 4), checked((int)pathId));
+            EndianWriteHelper.WriteInt32(fieldBytes.AsSpan(layout.PathIdOffset, 4), checked((int)pathId), bigEndian);
         }
 
         outMs.Write(fieldBytes);
@@ -5173,7 +5341,13 @@ internal static class TypeTreeFieldPatcher
         "long long" or "SInt64" or "UInt64" or "unsigned long long" or "FileSize" or
         "float" or "double" or "bool" or "string";
 
-    private static void WriteScalarValue(MemoryStream outMs, TypeTreeNode node, string text, string fieldPath, long alignmentBaseOffset = 0)
+    private static void WriteScalarValue(
+        MemoryStream outMs,
+        TypeTreeNode node,
+        string text,
+        string fieldPath,
+        long alignmentBaseOffset = 0,
+        bool bigEndian = false)
     {
         if (text == null)
         {
@@ -5186,10 +5360,10 @@ internal static class TypeTreeFieldPatcher
             switch (node.m_Type)
             {
                 case "SInt8":
-                    outMs.WriteByte(unchecked((byte)sbyte.Parse(text, inv)));
+                    EndianWriteHelper.WriteSByte(outMs, sbyte.Parse(text, inv));
                     break;
                 case "UInt8":
-                    outMs.WriteByte(ParseUInt8OrBool(text, inv));
+                    EndianWriteHelper.WriteByte(outMs, ParseUInt8OrBool(text, inv));
                     break;
                 case "char":
                     if (text.Length != 1)
@@ -5198,61 +5372,39 @@ internal static class TypeTreeFieldPatcher
                     }
                     if (node.m_ByteSize == 2)
                     {
-                        Span<byte> b2 = stackalloc byte[2];
-                        BinaryPrimitives.WriteUInt16LittleEndian(b2, text[0]);
-                        outMs.Write(b2);
+                        EndianWriteHelper.WriteUInt16(outMs, text[0], bigEndian);
                     }
                     else
                     {
-                        outMs.WriteByte(checked((byte)text[0]));
+                        EndianWriteHelper.WriteByte(outMs, checked((byte)text[0]));
                     }
                     break;
                 case "short":
                 case "SInt16":
-                    {
-                        Span<byte> b = stackalloc byte[2];
-                        BinaryPrimitives.WriteInt16LittleEndian(b, short.Parse(text, inv));
-                        outMs.Write(b);
-                        break;
-                    }
+                    EndianWriteHelper.WriteInt16(outMs, short.Parse(text, inv), bigEndian);
+                    break;
                 case "UInt16":
                 case "unsigned short":
-                    {
-                        Span<byte> b = stackalloc byte[2];
-                        BinaryPrimitives.WriteUInt16LittleEndian(b, ushort.Parse(text, inv));
-                        outMs.Write(b);
-                        break;
-                    }
+                    EndianWriteHelper.WriteUInt16(outMs, ushort.Parse(text, inv), bigEndian);
+                    break;
                 case "int":
                 case "SInt32":
-                    WriteInt32LE(outMs, int.Parse(text, inv));
+                    EndianWriteHelper.WriteInt32(outMs, int.Parse(text, inv), bigEndian);
                     break;
                 case "UInt32":
                 case "unsigned int":
                 case "Type*":
-                    {
-                        Span<byte> b = stackalloc byte[4];
-                        BinaryPrimitives.WriteUInt32LittleEndian(b, uint.Parse(text, inv));
-                        outMs.Write(b);
-                        break;
-                    }
+                    EndianWriteHelper.WriteUInt32(outMs, uint.Parse(text, inv), bigEndian);
+                    break;
                 case "long long":
                 case "SInt64":
-                    {
-                        Span<byte> b = stackalloc byte[8];
-                        BinaryPrimitives.WriteInt64LittleEndian(b, long.Parse(text, inv));
-                        outMs.Write(b);
-                        break;
-                    }
+                    EndianWriteHelper.WriteInt64(outMs, long.Parse(text, inv), bigEndian);
+                    break;
                 case "UInt64":
                 case "unsigned long long":
                 case "FileSize":
-                    {
-                        Span<byte> b = stackalloc byte[8];
-                        BinaryPrimitives.WriteUInt64LittleEndian(b, ulong.Parse(text, inv));
-                        outMs.Write(b);
-                        break;
-                    }
+                    EndianWriteHelper.WriteUInt64(outMs, ulong.Parse(text, inv), bigEndian);
+                    break;
                 case "float":
                     {
                         float f = float.Parse(text, inv);
@@ -5260,9 +5412,7 @@ internal static class TypeTreeFieldPatcher
                         {
                             throw new FormatException($"float field '{fieldPath}' requires a finite value (got '{text}').");
                         }
-                        Span<byte> b = stackalloc byte[4];
-                        BinaryPrimitives.WriteSingleLittleEndian(b, f);
-                        outMs.Write(b);
+                        EndianWriteHelper.WriteSingle(outMs, f, bigEndian);
                         break;
                     }
                 case "double":
@@ -5272,9 +5422,7 @@ internal static class TypeTreeFieldPatcher
                         {
                             throw new FormatException($"double field '{fieldPath}' requires a finite value (got '{text}').");
                         }
-                        Span<byte> b = stackalloc byte[8];
-                        BinaryPrimitives.WriteDoubleLittleEndian(b, d);
-                        outMs.Write(b);
+                        EndianWriteHelper.WriteDouble(outMs, d, bigEndian);
                         break;
                     }
                 case "bool":
@@ -5285,18 +5433,22 @@ internal static class TypeTreeFieldPatcher
                             "false" or "0" => false,
                             _ => throw new FormatException($"Invalid bool value '{text}'.")
                         };
-                        outMs.WriteByte(parsedBool ? (byte)1 : (byte)0);
+                        EndianWriteHelper.WriteBoolean(outMs, parsedBool);
                         break;
                     }
                 case "string":
                     {
                         byte[] utf8 = Encoding.UTF8.GetBytes(text);
-                        WriteInt32LE(outMs, utf8.Length);
+                        EndianWriteHelper.WriteInt32(outMs, utf8.Length, bigEndian);
                         if (utf8.Length > 0)
                         {
                             outMs.Write(utf8);
+                            AlignStream4(outMs, alignmentBaseOffset);
                         }
-                        AlignStream4(outMs, alignmentBaseOffset);
+                        else if ((node.m_MetaFlag & 0x4000) != 0)
+                        {
+                            AlignStream4(outMs, alignmentBaseOffset);
+                        }
                         break;
                     }
                 default:
@@ -5545,12 +5697,5 @@ internal static class TypeTreeFieldPatcher
         {
             ms.WriteByte(0);
         }
-    }
-
-    private static void WriteInt32LE(Stream s, int value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(buf, value);
-        s.Write(buf);
     }
 }

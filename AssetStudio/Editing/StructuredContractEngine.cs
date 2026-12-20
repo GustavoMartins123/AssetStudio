@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
@@ -1557,7 +1556,7 @@ public static class StructuredContractValueCodec
         StructuredContractValue value,
         string fieldPath)
     {
-        WriteBinary(outMs, contract, value, fieldPath, alignmentBaseOffset: 0);
+        WriteBinary(outMs, contract, value, fieldPath, alignmentBaseOffset: 0, bigEndian: false);
     }
 
     public static void WriteBinary(
@@ -1565,7 +1564,8 @@ public static class StructuredContractValueCodec
         StructuredTypeContract contract,
         StructuredContractValue value,
         string fieldPath,
-        long alignmentBaseOffset)
+        long alignmentBaseOffset,
+        bool bigEndian = false)
     {
         ArgumentNullException.ThrowIfNull(outMs);
         ArgumentNullException.ThrowIfNull(contract);
@@ -1578,7 +1578,7 @@ public static class StructuredContractValueCodec
                 {
                     throw new InvalidDataException($"Expected primitive value for '{fieldPath}' ({contract.TypeName}).");
                 }
-                WritePrimitiveBinary(outMs, contract.TypeName, contract.ByteSize, prim.Value, fieldPath);
+                WritePrimitiveBinary(outMs, contract.TypeName, contract.ByteSize, prim.Value, fieldPath, bigEndian);
                 if (contract.Align4)
                 {
                     AlignStream4(outMs, alignmentBaseOffset);
@@ -1591,12 +1591,16 @@ public static class StructuredContractValueCodec
                     throw new InvalidDataException($"Expected string value for '{fieldPath}'.");
                 }
                 byte[] utf8 = Encoding.UTF8.GetBytes(strVal.Text);
-                WriteInt32LE(outMs, utf8.Length);
+                EndianWriteHelper.WriteInt32(outMs, utf8.Length, bigEndian);
                 if (utf8.Length > 0)
                 {
                     outMs.Write(utf8);
+                    AlignStream4(outMs, alignmentBaseOffset);
                 }
-                AlignStream4(outMs, alignmentBaseOffset);
+                else if (contract.Align4)
+                {
+                    AlignStream4(outMs, alignmentBaseOffset);
+                }
                 break;
 
             case StructuredContractKind.PPtr:
@@ -1604,18 +1608,18 @@ public static class StructuredContractValueCodec
                 {
                     throw new InvalidDataException($"Expected PPtr value for '{fieldPath}'.");
                 }
-                WriteInt32LE(outMs, pptr.FileId);
+                EndianWriteHelper.WriteInt32(outMs, pptr.FileId, bigEndian);
                 if (contract.PPtrFileIdAlign4)
                 {
                     AlignStream4(outMs, alignmentBaseOffset);
                 }
                 if (contract.PPtrPathIdByteSize == 8)
                 {
-                    WriteInt64LE(outMs, pptr.PathId);
+                    EndianWriteHelper.WriteInt64(outMs, pptr.PathId, bigEndian);
                 }
                 else
                 {
-                    WriteInt32LE(outMs, checked((int)pptr.PathId));
+                    EndianWriteHelper.WriteInt32(outMs, checked((int)pptr.PathId), bigEndian);
                 }
                 if (contract.PPtrPathIdAlign4 || contract.Align4)
                 {
@@ -1635,7 +1639,7 @@ public static class StructuredContractValueCodec
                     {
                         throw new InvalidDataException($"Missing required field '{field.Name}' in '{fieldPath}' ({contract.TypeName}).");
                     }
-                    WriteBinary(outMs, field.Contract, childVal, $"{fieldPath}.{field.Name}", alignmentBaseOffset);
+                    WriteBinary(outMs, field.Contract, childVal, $"{fieldPath}.{field.Name}", alignmentBaseOffset, bigEndian);
                 }
                 if (contract.Align4)
                 {
@@ -1648,10 +1652,10 @@ public static class StructuredContractValueCodec
                 {
                     throw new InvalidDataException($"Expected array value for '{fieldPath}' ({contract.TypeName}).");
                 }
-                WriteInt32LE(outMs, arrVal.Elements.Count);
+                EndianWriteHelper.WriteInt32(outMs, arrVal.Elements.Count, bigEndian);
                 for (int idx = 0; idx < arrVal.Elements.Count; idx++)
                 {
-                    WriteBinary(outMs, contract.ElementContract, arrVal.Elements[idx], $"{fieldPath}[{idx}]", alignmentBaseOffset);
+                    WriteBinary(outMs, contract.ElementContract, arrVal.Elements[idx], $"{fieldPath}[{idx}]", alignmentBaseOffset, bigEndian);
                 }
                 if (contract.Align4 || contract.ArrayNodeAlign4)
                 {
@@ -2396,71 +2400,54 @@ public static class StructuredContractValueCodec
         string typeName,
         int byteSize,
         object value,
-        string fieldPath)
+        string fieldPath,
+        bool bigEndian)
     {
         switch (typeName)
         {
             case "SInt8":
-                outMs.WriteByte(unchecked((byte)(sbyte)value));
+                EndianWriteHelper.WriteSByte(outMs, (sbyte)value);
                 break;
             case "UInt8":
-                outMs.WriteByte((byte)value);
+                EndianWriteHelper.WriteByte(outMs, (byte)value);
                 break;
             case "char":
                 char ch = (char)value;
                 if (byteSize == 2)
                 {
-                    Span<byte> b2 = stackalloc byte[2];
-                    BinaryPrimitives.WriteUInt16LittleEndian(b2, ch);
-                    outMs.Write(b2);
+                    EndianWriteHelper.WriteUInt16(outMs, ch, bigEndian);
                 }
                 else
                 {
-                    outMs.WriteByte(checked((byte)ch));
+                    EndianWriteHelper.WriteByte(outMs, checked((byte)ch));
                 }
                 break;
             case "short":
             case "SInt16":
-                {
-                    Span<byte> b = stackalloc byte[2];
-                    BinaryPrimitives.WriteInt16LittleEndian(b, (short)value);
-                    outMs.Write(b);
-                    break;
-                }
+                EndianWriteHelper.WriteInt16(outMs, (short)value, bigEndian);
+                break;
             case "UInt16":
             case "unsigned short":
-                {
-                    Span<byte> b = stackalloc byte[2];
-                    BinaryPrimitives.WriteUInt16LittleEndian(b, (ushort)value);
-                    outMs.Write(b);
-                    break;
-                }
+                EndianWriteHelper.WriteUInt16(outMs, (ushort)value, bigEndian);
+                break;
             case "int":
             case "SInt32":
-                WriteInt32LE(outMs, (int)value);
+                EndianWriteHelper.WriteInt32(outMs, (int)value, bigEndian);
                 break;
             case "UInt32":
             case "unsigned int":
             case "Type*":
-                {
-                    Span<byte> b = stackalloc byte[4];
-                    BinaryPrimitives.WriteUInt32LittleEndian(b, (uint)value);
-                    outMs.Write(b);
-                    break;
-                }
+                EndianWriteHelper.WriteUInt32(outMs, (uint)value, bigEndian);
+                break;
             case "long long":
             case "SInt64":
-                WriteInt64LE(outMs, (long)value);
+                EndianWriteHelper.WriteInt64(outMs, (long)value, bigEndian);
                 break;
             case "UInt64":
             case "unsigned long long":
             case "FileSize":
-                {
-                    Span<byte> b = stackalloc byte[8];
-                    BinaryPrimitives.WriteUInt64LittleEndian(b, (ulong)value);
-                    outMs.Write(b);
-                    break;
-                }
+                EndianWriteHelper.WriteUInt64(outMs, (ulong)value, bigEndian);
+                break;
             case "float":
                 {
                     float f = (float)value;
@@ -2468,9 +2455,7 @@ public static class StructuredContractValueCodec
                     {
                         throw new InvalidDataException($"float field '{fieldPath}' requires a finite value.");
                     }
-                    Span<byte> b = stackalloc byte[4];
-                    BinaryPrimitives.WriteSingleLittleEndian(b, f);
-                    outMs.Write(b);
+                    EndianWriteHelper.WriteSingle(outMs, f, bigEndian);
                     break;
                 }
             case "double":
@@ -2480,13 +2465,11 @@ public static class StructuredContractValueCodec
                     {
                         throw new InvalidDataException($"double field '{fieldPath}' requires a finite value.");
                     }
-                    Span<byte> b = stackalloc byte[8];
-                    BinaryPrimitives.WriteDoubleLittleEndian(b, d);
-                    outMs.Write(b);
+                    EndianWriteHelper.WriteDouble(outMs, d, bigEndian);
                     break;
                 }
             case "bool":
-                outMs.WriteByte((bool)value ? (byte)1 : (byte)0);
+                EndianWriteHelper.WriteBoolean(outMs, (bool)value);
                 break;
             default:
                 throw new NotSupportedException($"Unsupported primitive type '{typeName}' at '{fieldPath}'.");
@@ -2688,19 +2671,5 @@ public static class StructuredContractValueCodec
         {
             ms.WriteByte(0);
         }
-    }
-
-    private static void WriteInt32LE(Stream s, int value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteInt64LE(Stream s, long value)
-    {
-        Span<byte> buf = stackalloc byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(buf, value);
-        s.Write(buf);
     }
 }

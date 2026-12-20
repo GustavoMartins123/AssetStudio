@@ -515,11 +515,11 @@ public sealed class TransactionalEditUseCasesAndCliTests
             Dispatch("tx-verify", sourceBundle, validEdited, "--no-op", "--expect-path-id", transformPathId.ToString(CultureInfo.InvariantCulture)).ExitCode);
 
         // 6. CommitVerifiedCopy deletes corrupt output file when post-write verification fails
-        TransactionalEditPreview validPreview = TransactionalEditUseCases.StageAndPreviewEdits(
+        using TransactionalEditPreview validPreview = TransactionalEditUseCases.StageAndPreviewEdits(
             sourceBundle,
             Array.Empty<TransactionalEditOperation>(),
             UnityFsCompressionMode.Lz4);
-        var corruptPreview = new TransactionalEditPreview
+        using var corruptPreview = new TransactionalEditPreview
         {
             SourceFilePath = validPreview.SourceFilePath,
             SourceFingerprint = validPreview.SourceFingerprint,
@@ -553,7 +553,7 @@ public sealed class TransactionalEditUseCasesAndCliTests
         }
 
         // Stage edit capturing original SHA-256 fingerprint
-        TransactionalEditPreview preview = TransactionalEditUseCases.StageAndPreviewEdits(
+        using TransactionalEditPreview preview = TransactionalEditUseCases.StageAndPreviewEdits(
             liveBundle,
             new[]
             {
@@ -605,7 +605,7 @@ public sealed class TransactionalEditUseCasesAndCliTests
         }
 
         // Part A: Fault during commit (BeforeJournalCommitWrite) triggers automatic rollback back to exact original SHA-256
-        TransactionalEditPreview previewA = TransactionalEditUseCases.StageAndPreviewEdits(
+        using TransactionalEditPreview previewA = TransactionalEditUseCases.StageAndPreviewEdits(
             liveBundle,
             new[]
             {
@@ -638,7 +638,7 @@ public sealed class TransactionalEditUseCasesAndCliTests
 
         // Part B: Fault during BOTH commit AND rollback leaves RecoveryRequired with preserved backup ->
         // CLI tx-recover --journal-dir <dir> inspects it, then --apply restores exact original SHA-256!
-        TransactionalEditPreview previewB = TransactionalEditUseCases.StageAndPreviewEdits(
+        using TransactionalEditPreview previewB = TransactionalEditUseCases.StageAndPreviewEdits(
             liveBundle,
             new[]
             {
@@ -756,7 +756,7 @@ public sealed class TransactionalEditUseCasesAndCliTests
         byte[] solidPixels = Enumerable.Repeat((byte)0x88, 4 * 4 * 4).ToArray();
         var texSpec = Texture2DReplacementSpec.FromRgba32(4, 4, solidPixels, generateMipmaps: false, writeToStreamedResS: true);
 
-        TransactionalEditPreview preview = TransactionalEditUseCases.StageAndPreviewEdits(
+        using TransactionalEditPreview preview = TransactionalEditUseCases.StageAndPreviewEdits(
             liveAssets,
             new[] { TransactionalEditOperation.ReplaceTexture2D(6L, texSpec) });
 

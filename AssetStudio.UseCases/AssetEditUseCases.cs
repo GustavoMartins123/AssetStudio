@@ -156,32 +156,31 @@ public static class AssetEditUseCases
 
         cancellationToken.ThrowIfCancellationRequested();
         var plan = EditedCopyEngine.Prepare(target, "TextAsset", "edited");
-        byte[] replacementBytes = ReadBoundedReplacement(Path.GetFullPath(replacementFilePath));
-        return EditTextAssetBytes(plan, replacementBytes, cancellationToken);
+        using var content = File.OpenRead(Path.GetFullPath(replacementFilePath));
+        return EditTextAssetStream(plan, content, cancellationToken);
     }
 
     public static TextAssetEditCopyResult EditTextAsset(EditedCopyTarget target, byte[] replacementBytes, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(replacementBytes);
-        if (replacementBytes.Length > MaxTextAssetEditBytes)
-        {
-            throw new NotSupportedException("Replacement file must be at most 128 MiB.");
-        }
-
         cancellationToken.ThrowIfCancellationRequested();
         var plan = EditedCopyEngine.Prepare(target, "TextAsset", "edited");
-        return EditTextAssetBytes(plan, replacementBytes, cancellationToken);
+        using var content = new ReadOnlyMemoryStream(replacementBytes);
+        return EditTextAssetStream(plan, content, cancellationToken);
     }
 
-    private static TextAssetEditCopyResult EditTextAssetBytes(EditedCopyPlan plan, byte[] replacementBytes, CancellationToken cancellationToken)
+    private static TextAssetEditCopyResult EditTextAssetStream(EditedCopyPlan plan, Stream content, CancellationToken cancellationToken)
     {
+        if (content.Length > MaxTextAssetEditBytes)
+            throw new NotSupportedException("A TextAsset script length must fit in a signed 32-bit field.");
+        int length = (int)content.Length;
         var outcome = EditedCopyEngine.Execute(
             plan,
             stage =>
             {
                 if (stage.IsBundle)
                 {
-                    var repack = BundleTextAssetEditor.WriteRepackedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, replacementBytes, stage.StagedEdited, stage.Compression);
+                    var repack = BundleTextAssetEditor.WriteRepackedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, content, stage.StagedEdited, stage.Compression, cancellationToken);
                     if (!string.IsNullOrWhiteSpace(repack.ReEncryptedProfileId))
                     {
                         stage.ReEncryptedProfileId = repack.ReEncryptedProfileId;
@@ -189,13 +188,13 @@ public static class AssetEditUseCases
                 }
                 else
                 {
-                    TextAssetEditor.WriteEditedCopy(stage.StagedBackup, plan.Target.PathId, replacementBytes, stage.StagedEdited);
+                    TextAssetEditor.WriteEditedCopy(stage.StagedBackup, plan.Target.PathId, content, stage.StagedEdited, cancellationToken);
                 }
-                return replacementBytes.Length;
+                return length;
             },
             cancellationToken);
 
-        EditedCopyEngine.RecordHistory(outcome, "TextAsset", string.Create(CultureInfo.InvariantCulture, $"{replacementBytes.Length:N0} byte(s)"));
+        EditedCopyEngine.RecordHistory(outcome, "TextAsset", string.Create(CultureInfo.InvariantCulture, $"{length:N0} byte(s)"));
         return new TextAssetEditCopyResult(
             outcome.EditedFilePath,
             outcome.BackupFilePath,
@@ -203,7 +202,7 @@ public static class AssetEditUseCases
             outcome.IsUnityFsBundle,
             outcome.SerializedEntryName,
             plan.Target.PathId,
-            replacementBytes.Length,
+            length,
             plan.EffectiveCompression,
             outcome.CatalogUpdate)
         {
@@ -405,10 +404,16 @@ public static class AssetEditUseCases
             throw new FileNotFoundException($"Replacement audio file not found: '{fullAudio}'.", fullAudio);
         }
 
-        byte[] audioBytes = File.ReadAllBytes(fullAudio);
-        var spec = AudioExportTranscoding.IsFsb5Header(audioBytes)
-            ? AudioClipReplacementSpec.FromFsb5Bytes(audioBytes, writeToStreamedResource)
-            : AudioClipReplacementSpec.FromWavBytes(audioBytes, writeToStreamedResource);
+        byte[] audioHeader = new byte[4];
+        int headerRead;
+        using (var headerStream = new FileStream(fullAudio, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            headerRead = headerStream.Read(audioHeader, 0, audioHeader.Length);
+        }
+
+        var spec = headerRead == 4 && AudioExportTranscoding.IsFsb5Header(audioHeader)
+            ? AudioClipReplacementSpec.FromFsb5File(fullAudio, writeToStreamedResource)
+            : AudioClipReplacementSpec.FromWavFile(fullAudio, writeToStreamedResource);
 
         var outcome = EditedCopyEngine.Execute(
             plan,
@@ -722,22 +727,5 @@ public static class AssetEditUseCases
         {
             throw new ArgumentException("Destination directory is required.", nameof(destinationRootDirectory));
         }
-    }
-
-    private static byte[] ReadBoundedReplacement(string fullReplacement)
-    {
-        if (!File.Exists(fullReplacement))
-        {
-            throw new FileNotFoundException($"Replacement file not found: '{fullReplacement}'.", fullReplacement);
-        }
-
-        using var replacementStream = File.Open(fullReplacement, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (replacementStream.Length > MaxTextAssetEditBytes)
-        {
-            throw new NotSupportedException("Replacement file must be at most 128 MiB.");
-        }
-        var replacementBytes = new byte[checked((int)replacementStream.Length)];
-        replacementStream.ReadExactly(replacementBytes);
-        return replacementBytes;
     }
 }

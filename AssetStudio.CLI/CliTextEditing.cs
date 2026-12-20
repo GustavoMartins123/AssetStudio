@@ -50,20 +50,9 @@ internal static class CliTextEditing
         try
         {
             token.ThrowIfCancellationRequested();
-            byte[] content;
-            using (var replacement = File.Open(args[2], FileMode.Open, FileAccess.Read, FileShare.Read))
-            {
-                if (replacement.Length > AssetEditUseCases.MaxTextAssetEditBytes)
-                {
-                    throw new NotSupportedException("Inputs must be at most 128 MiB.");
-                }
-                content = new byte[checked((int)replacement.Length)];
-                replacement.ReadExactly(content);
-            }
-
             var result = AssetEditUseCases.EditTextAsset(
                 CliEditTarget.Create(args[0], args[3], entry, pathId, compression, catalogPath, bundleName),
-                content,
+                args[2],
                 token);
 
             stdout.WriteLine($"Created {result.EditedFilePath} and its .bak backup.");

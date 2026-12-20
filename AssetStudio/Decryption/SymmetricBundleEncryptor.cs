@@ -1,8 +1,10 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio
 {
@@ -18,6 +20,7 @@ namespace AssetStudio
         private const int ChaChaBlockSize = 64;
         private const int Block512HeaderSize = 26;
         private const int Block512ChunkSize = 512;
+        private const int StreamingChunkSize = 128 * 1024;
 
         public static bool CanEncrypt(DecryptionProfile profile, out string? unsupportedReason)
         {
@@ -225,6 +228,865 @@ namespace AssetStudio
 
             error = $"Unsupported encryption algorithm '{algo}'.";
             return false;
+        }
+
+        public static bool TryEncryptStream(
+            Stream plaintext,
+            Stream destination,
+            DecryptionProfile profile,
+            string targetFilePath,
+            ReadOnlySpan<byte> originalEncryptedPrefix,
+            out long bytesWritten,
+            out string? error,
+            CancellationToken cancellationToken = default)
+        {
+            bytesWritten = 0;
+            error = null;
+
+            if (plaintext == null)
+            {
+                error = "Plaintext stream cannot be null.";
+                return false;
+            }
+
+            if (destination == null)
+            {
+                error = "Destination stream cannot be null.";
+                return false;
+            }
+
+            if (!plaintext.CanRead)
+            {
+                error = "Plaintext stream must be readable.";
+                return false;
+            }
+
+            if (!plaintext.CanSeek)
+            {
+                error = "Plaintext stream must be seekable.";
+                return false;
+            }
+
+            if (!destination.CanWrite)
+            {
+                error = "Destination stream must be writable.";
+                return false;
+            }
+
+            if (!CanEncrypt(profile, out string? unsupportedReason))
+            {
+                error = unsupportedReason;
+                return false;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            long plaintextLength = checked(plaintext.Length - plaintext.Position);
+            if (plaintextLength < 0)
+            {
+                error = "Plaintext stream position exceeds stream length.";
+                return false;
+            }
+
+            StreamCipherAlgorithm algo = profile.ResolveAlgorithm();
+            string fileName = string.IsNullOrEmpty(targetFilePath) ? string.Empty : Path.GetFileName(targetFilePath);
+            string fileToken = ResolveFileToken(profile, fileName);
+
+            if (algo == StreamCipherAlgorithm.Block512)
+            {
+                return TryEncryptBlock512Stream(
+                    plaintext,
+                    plaintextLength,
+                    destination,
+                    profile,
+                    targetFilePath,
+                    originalEncryptedPrefix,
+                    out bytesWritten,
+                    out error,
+                    cancellationToken);
+            }
+
+            int skipBytes = checked((int)Math.Max(0L, profile.SkipBytes));
+            byte[] skipPrefix = BuildSkipPrefix(profile, skipBytes, originalEncryptedPrefix);
+
+            if (algo == StreamCipherAlgorithm.None)
+            {
+                if (skipPrefix.Length > 0)
+                {
+                    destination.Write(skipPrefix);
+                }
+
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingChunkSize);
+                try
+                {
+                    long remaining = plaintextLength;
+                    while (remaining > 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int toRead = (int)Math.Min(StreamingChunkSize, remaining);
+                        ReadExactFromStream(plaintext, buffer.AsSpan(0, toRead), cancellationToken);
+                        destination.Write(buffer, 0, toRead);
+                        remaining -= toRead;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                bytesWritten = checked(skipPrefix.Length + plaintextLength);
+                return true;
+            }
+
+            byte[]? keyBytes = DeclarativeProfileTransformProvider.TryResolveKeyBytes(profile, algo, out string? keyError, fileToken);
+            if (keyBytes == null || keyBytes.Length == 0)
+            {
+                error = keyError ?? "Unable to resolve encryption key bytes from profile.";
+                return false;
+            }
+
+            if (algo == StreamCipherAlgorithm.Xor)
+            {
+                return TryEncryptXorStream(
+                    plaintext,
+                    plaintextLength,
+                    destination,
+                    profile,
+                    keyBytes,
+                    skipPrefix,
+                    out bytesWritten,
+                    out error,
+                    cancellationToken);
+            }
+
+            if (!TryResolveIvOrNonce(
+                profile,
+                algo,
+                fileToken,
+                skipBytes,
+                originalEncryptedPrefix,
+                out byte[] ivOrNonce,
+                out byte[]? ivPrefixToWrite,
+                out string? ivError))
+            {
+                error = ivError;
+                return false;
+            }
+
+            bool pkcs7 = string.Equals(profile.Padding?.Trim(), "pkcs7", StringComparison.OrdinalIgnoreCase);
+
+            if (algo == StreamCipherAlgorithm.RijndaelCbc)
+            {
+                return TryEncryptRijndaelCbcStream(
+                    plaintext,
+                    plaintextLength,
+                    destination,
+                    profile,
+                    keyBytes,
+                    ivOrNonce,
+                    pkcs7,
+                    skipPrefix,
+                    ivPrefixToWrite,
+                    out bytesWritten,
+                    out error,
+                    cancellationToken);
+            }
+
+            if (algo is StreamCipherAlgorithm.AesCbc or StreamCipherAlgorithm.AesEcb)
+            {
+                return TryEncryptAesBlockStream(
+                    plaintext,
+                    plaintextLength,
+                    destination,
+                    profile,
+                    algo,
+                    keyBytes,
+                    ivOrNonce,
+                    pkcs7,
+                    skipPrefix,
+                    ivPrefixToWrite,
+                    out bytesWritten,
+                    out error,
+                    cancellationToken);
+            }
+
+            if (algo == StreamCipherAlgorithm.AesCtr)
+            {
+                return TryEncryptAesCtrStream(
+                    plaintext,
+                    plaintextLength,
+                    destination,
+                    profile,
+                    keyBytes,
+                    ivOrNonce,
+                    skipPrefix,
+                    ivPrefixToWrite,
+                    out bytesWritten,
+                    out error,
+                    cancellationToken);
+            }
+
+            if (algo == StreamCipherAlgorithm.ChaCha20)
+            {
+                return TryEncryptChaCha20Stream(
+                    plaintext,
+                    plaintextLength,
+                    destination,
+                    profile,
+                    keyBytes,
+                    ivOrNonce,
+                    skipPrefix,
+                    ivPrefixToWrite,
+                    out bytesWritten,
+                    out error,
+                    cancellationToken);
+            }
+
+            error = $"Unsupported encryption algorithm '{algo}'.";
+            return false;
+        }
+
+        private static bool TryEncryptBlock512Stream(
+            Stream plaintext,
+            long plaintextLength,
+            Stream destination,
+            DecryptionProfile profile,
+            string targetFilePath,
+            ReadOnlySpan<byte> originalEncryptedPrefix,
+            out long bytesWritten,
+            out string? error,
+            CancellationToken cancellationToken)
+        {
+            bytesWritten = 0;
+            error = null;
+
+            string? token = !string.IsNullOrWhiteSpace(profile.Block512Token)
+                ? profile.Block512Token!.Trim()
+                : (!string.IsNullOrEmpty(profile.KeyUtf8)
+                    ? profile.KeyUtf8
+                    : DecryptionHelper.TryResolveBlock512Token(targetFilePath, profile.CatalogPath));
+
+            if (string.IsNullOrWhiteSpace(token))
+            {
+                error = "Unable to resolve Block512 stream token for encryption.";
+                return false;
+            }
+
+            byte[] header = new byte[Block512HeaderSize];
+            if (originalEncryptedPrefix.Length >= Block512HeaderSize)
+            {
+                originalEncryptedPrefix.Slice(0, Block512HeaderSize).CopyTo(header);
+            }
+            else if (originalEncryptedPrefix.IsEmpty)
+            {
+                DecryptionHelper.EncryptionMagicBytes.CopyTo(header);
+            }
+            else
+            {
+                error = $"Original Block512 prefix must be at least {Block512HeaderSize} bytes (got {originalEncryptedPrefix.Length}).";
+                return false;
+            }
+
+            destination.Write(header);
+
+            var keyGen = new Block512KeyGenerator(token);
+            byte[] keyBlock = new byte[Block512ChunkSize];
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingChunkSize);
+            try
+            {
+                long offset = 0;
+                long remaining = plaintextLength;
+                while (remaining > 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int chunkLen = (int)Math.Min(StreamingChunkSize, remaining);
+                    ReadExactFromStream(plaintext, buffer.AsSpan(0, chunkLen), cancellationToken);
+
+                    int local = 0;
+                    while (local < chunkLen)
+                    {
+                        uint blockIndex = checked((uint)((offset + local) / Block512ChunkSize));
+                        keyGen.FillKey(blockIndex, keyBlock);
+                        int count = Math.Min(Block512ChunkSize, chunkLen - local);
+                        UnityHeaderProbe.XorBytes(buffer, local, keyBlock, 0, count);
+                        local += count;
+                    }
+
+                    destination.Write(buffer, 0, chunkLen);
+                    offset += chunkLen;
+                    remaining -= chunkLen;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            bytesWritten = checked(Block512HeaderSize + plaintextLength);
+            return true;
+        }
+
+        private static bool TryEncryptXorStream(
+            Stream plaintext,
+            long plaintextLength,
+            Stream destination,
+            DecryptionProfile profile,
+            byte[] keyBytes,
+            byte[] skipPrefix,
+            out long bytesWritten,
+            out string? error,
+            CancellationToken cancellationToken)
+        {
+            bytesWritten = 0;
+            error = null;
+
+            if (!TryCreateHeaderMask(profile, keyBytes, plaintextLength, out byte[]? headerMask, out error))
+            {
+                return false;
+            }
+
+            if (skipPrefix.Length > 0)
+            {
+                destination.Write(skipPrefix);
+            }
+
+            long rangeStart = Math.Max(0L, profile.RangeStart);
+            long xorStart = Math.Min(rangeStart, plaintextLength);
+            long xorEnd = profile.RangeLength < 0
+                ? plaintextLength
+                : Math.Min(plaintextLength, rangeStart + profile.RangeLength);
+
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingChunkSize);
+            try
+            {
+                long pos = 0;
+                while (pos < plaintextLength)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int chunkLen = (int)Math.Min(StreamingChunkSize, plaintextLength - pos);
+                    Span<byte> span = buffer.AsSpan(0, chunkLen);
+                    ReadExactFromStream(plaintext, span, cancellationToken);
+                    ApplyHeaderMask(span, pos, headerMask);
+
+                    long ovStart = Math.Max(pos, xorStart);
+                    long ovEnd = Math.Min(pos + chunkLen, xorEnd);
+                    if (ovEnd > ovStart)
+                    {
+                        UnityHeaderProbe.XorBytesRepeating(
+                            span.Slice((int)(ovStart - pos), (int)(ovEnd - ovStart)),
+                            ovStart - xorStart,
+                            keyBytes);
+                    }
+
+                    destination.Write(span);
+                    pos += chunkLen;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            bytesWritten = checked(skipPrefix.Length + plaintextLength);
+            return true;
+        }
+
+        private static bool TryEncryptAesBlockStream(
+            Stream plaintext,
+            long plaintextLength,
+            Stream destination,
+            DecryptionProfile profile,
+            StreamCipherAlgorithm algo,
+            byte[] keyBytes,
+            byte[] ivOrNonce,
+            bool pkcs7,
+            byte[] skipPrefix,
+            byte[]? ivPrefixToWrite,
+            out long bytesWritten,
+            out string? error,
+            CancellationToken cancellationToken)
+        {
+            bytesWritten = 0;
+            error = null;
+
+            long rangeStart = Math.Min(Math.Max(0L, profile.RangeStart), plaintextLength);
+            long tailLen = plaintextLength - rangeStart;
+            int candidatePad = (int)(AesBlockSize - (tailLen % AesBlockSize));
+
+            bool applyPkcs7 = pkcs7 && (profile.RangeLength < 0 || rangeStart + profile.RangeLength >= plaintextLength + candidatePad);
+            long cipherLength = applyPkcs7 ? checked(plaintextLength + candidatePad) : plaintextLength;
+
+            if (!TryCreateHeaderMask(profile, keyBytes, cipherLength, out byte[]? headerMask, out error))
+            {
+                return false;
+            }
+
+            WritePrefixes(destination, skipPrefix, ivPrefixToWrite);
+
+            using var aes = Aes.Create();
+            aes.KeySize = keyBytes.Length * 8;
+            aes.Key = keyBytes;
+
+            byte[] plainBuf = ArrayPool<byte>.Shared.Rent(StreamingChunkSize + AesBlockSize);
+            byte[] cipherBuf = ArrayPool<byte>.Shared.Rent(StreamingChunkSize + AesBlockSize);
+            try
+            {
+                CopyPlainWithHeaderMask(plaintext, destination, 0, rangeStart, headerMask, plainBuf, cancellationToken);
+
+                Span<byte> currentIv = stackalloc byte[AesBlockSize];
+                if (algo == StreamCipherAlgorithm.AesCbc)
+                {
+                    ivOrNonce.AsSpan(0, AesBlockSize).CopyTo(currentIv);
+                }
+
+                if (applyPkcs7)
+                {
+                    if (tailLen == 0)
+                    {
+                        plainBuf.AsSpan(0, candidatePad).Fill((byte)candidatePad);
+                        EncryptAesChunk(aes, algo, plainBuf.AsSpan(0, candidatePad), cipherBuf.AsSpan(0, candidatePad), currentIv);
+                        destination.Write(cipherBuf, 0, candidatePad);
+                    }
+                    else
+                    {
+                        long pos = rangeStart;
+                        long remaining = tailLen;
+                        while (remaining > 0)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            int toRead = (int)Math.Min(StreamingChunkSize, remaining);
+                            ReadExactFromStream(plaintext, plainBuf.AsSpan(0, toRead), cancellationToken);
+                            ApplyHeaderMask(plainBuf.AsSpan(0, toRead), pos, headerMask);
+                            pos += toRead;
+                            remaining -= toRead;
+
+                            int encLen = toRead;
+                            if (remaining == 0)
+                            {
+                                plainBuf.AsSpan(toRead, candidatePad).Fill((byte)candidatePad);
+                                encLen += candidatePad;
+                            }
+
+                            EncryptAesChunk(aes, algo, plainBuf.AsSpan(0, encLen), cipherBuf.AsSpan(0, encLen), currentIv);
+                            destination.Write(cipherBuf, 0, encLen);
+                        }
+                    }
+                }
+                else
+                {
+                    long rangeEnd = profile.RangeLength < 0
+                        ? plaintextLength
+                        : Math.Min(plaintextLength, rangeStart + profile.RangeLength);
+                    long rangeBytes = Math.Max(0L, rangeEnd - rangeStart);
+                    long fullBlockBytes = (rangeBytes / AesBlockSize) * AesBlockSize;
+
+                    long pos = rangeStart;
+                    long remaining = fullBlockBytes;
+                    while (remaining > 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int toRead = (int)Math.Min(StreamingChunkSize, remaining);
+                        ReadExactFromStream(plaintext, plainBuf.AsSpan(0, toRead), cancellationToken);
+                        ApplyHeaderMask(plainBuf.AsSpan(0, toRead), pos, headerMask);
+                        EncryptAesChunk(aes, algo, plainBuf.AsSpan(0, toRead), cipherBuf.AsSpan(0, toRead), currentIv);
+                        destination.Write(cipherBuf, 0, toRead);
+                        pos += toRead;
+                        remaining -= toRead;
+                    }
+
+                    long afterFullBlocks = rangeStart + fullBlockBytes;
+                    if (afterFullBlocks < plaintextLength)
+                    {
+                        CopyPlainWithHeaderMask(plaintext, destination, afterFullBlocks, plaintextLength - afterFullBlocks, headerMask, plainBuf, cancellationToken);
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(plainBuf);
+                ArrayPool<byte>.Shared.Return(cipherBuf);
+            }
+
+            bytesWritten = checked(skipPrefix.Length + (ivPrefixToWrite?.Length ?? 0) + cipherLength);
+            return true;
+        }
+
+        private static void EncryptAesChunk(
+            Aes aes,
+            StreamCipherAlgorithm algo,
+            ReadOnlySpan<byte> plain,
+            Span<byte> cipher,
+            Span<byte> currentIv)
+        {
+            if (algo == StreamCipherAlgorithm.AesCbc)
+            {
+                aes.EncryptCbc(plain, currentIv, cipher, PaddingMode.None);
+                cipher.Slice(cipher.Length - AesBlockSize, AesBlockSize).CopyTo(currentIv);
+            }
+            else
+            {
+                aes.EncryptEcb(plain, cipher, PaddingMode.None);
+            }
+        }
+
+        private static bool TryEncryptAesCtrStream(
+            Stream plaintext,
+            long plaintextLength,
+            Stream destination,
+            DecryptionProfile profile,
+            byte[] keyBytes,
+            byte[] ivOrNonce,
+            byte[] skipPrefix,
+            byte[]? ivPrefixToWrite,
+            out long bytesWritten,
+            out string? error,
+            CancellationToken cancellationToken)
+        {
+            bytesWritten = 0;
+            error = null;
+
+            if (!TryCreateHeaderMask(profile, keyBytes, plaintextLength, out byte[]? headerMask, out error))
+            {
+                return false;
+            }
+
+            WritePrefixes(destination, skipPrefix, ivPrefixToWrite);
+
+            long rangeStart = Math.Min(Math.Max(0L, profile.RangeStart), plaintextLength);
+            long rangeEnd = profile.RangeLength < 0
+                ? plaintextLength
+                : Math.Min(plaintextLength, rangeStart + profile.RangeLength);
+
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingChunkSize);
+            try
+            {
+                CopyPlainWithHeaderMask(plaintext, destination, 0, rangeStart, headerMask, buffer, cancellationToken);
+
+                if (rangeEnd > rangeStart)
+                {
+                    using var aes = Aes.Create();
+                    aes.KeySize = keyBytes.Length * 8;
+                    aes.Key = keyBytes;
+
+                    Span<byte> ctrBlock = stackalloc byte[AesBlockSize];
+                    Span<byte> keystream = stackalloc byte[AesBlockSize];
+                    long total = rangeEnd - rangeStart;
+                    long processed = 0;
+
+                    while (processed < total)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int chunkLen = (int)Math.Min(StreamingChunkSize, total - processed);
+                        Span<byte> span = buffer.AsSpan(0, chunkLen);
+                        ReadExactFromStream(plaintext, span, cancellationToken);
+                        ApplyHeaderMask(span, rangeStart + processed, headerMask);
+
+                        int local = 0;
+                        while (local < chunkLen)
+                        {
+                            long blockIndex = (processed + local) / AesBlockSize;
+                            BuildAesCounterBlock(ivOrNonce, blockIndex, profile.CounterStart, profile.CounterLittleEndian, ctrBlock);
+                            aes.EncryptEcb(ctrBlock, keystream, PaddingMode.None);
+
+                            int count = Math.Min(AesBlockSize, chunkLen - local);
+                            for (int i = 0; i < count; i++)
+                            {
+                                span[local + i] ^= keystream[i];
+                            }
+                            local += count;
+                        }
+
+                        destination.Write(span);
+                        processed += chunkLen;
+                    }
+                }
+
+                if (rangeEnd < plaintextLength)
+                {
+                    CopyPlainWithHeaderMask(plaintext, destination, rangeEnd, plaintextLength - rangeEnd, headerMask, buffer, cancellationToken);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            bytesWritten = checked(skipPrefix.Length + (ivPrefixToWrite?.Length ?? 0) + plaintextLength);
+            return true;
+        }
+
+        private static bool TryEncryptChaCha20Stream(
+            Stream plaintext,
+            long plaintextLength,
+            Stream destination,
+            DecryptionProfile profile,
+            byte[] keyBytes,
+            byte[] nonce12,
+            byte[] skipPrefix,
+            byte[]? ivPrefixToWrite,
+            out long bytesWritten,
+            out string? error,
+            CancellationToken cancellationToken)
+        {
+            bytesWritten = 0;
+            error = null;
+
+            if (!TryCreateHeaderMask(profile, keyBytes, plaintextLength, out byte[]? headerMask, out error))
+            {
+                return false;
+            }
+
+            WritePrefixes(destination, skipPrefix, ivPrefixToWrite);
+
+            long rangeStart = Math.Min(Math.Max(0L, profile.RangeStart), plaintextLength);
+            long rangeEnd = profile.RangeLength < 0
+                ? plaintextLength
+                : Math.Min(plaintextLength, rangeStart + profile.RangeLength);
+
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingChunkSize);
+            try
+            {
+                CopyPlainWithHeaderMask(plaintext, destination, 0, rangeStart, headerMask, buffer, cancellationToken);
+
+                if (rangeEnd > rangeStart)
+                {
+                    Span<byte> keystream = stackalloc byte[ChaChaBlockSize];
+                    long total = rangeEnd - rangeStart;
+                    long processed = 0;
+
+                    while (processed < total)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int chunkLen = (int)Math.Min(StreamingChunkSize, total - processed);
+                        Span<byte> span = buffer.AsSpan(0, chunkLen);
+                        ReadExactFromStream(plaintext, span, cancellationToken);
+                        ApplyHeaderMask(span, rangeStart + processed, headerMask);
+
+                        int local = 0;
+                        while (local < chunkLen)
+                        {
+                            uint blockCounter = unchecked(profile.CounterStart + (uint)((processed + local) / ChaChaBlockSize));
+                            CipherTransformStream.GenerateChaCha20Block(keyBytes, nonce12, blockCounter, keystream);
+
+                            int count = Math.Min(ChaChaBlockSize, chunkLen - local);
+                            for (int i = 0; i < count; i++)
+                            {
+                                span[local + i] ^= keystream[i];
+                            }
+                            local += count;
+                        }
+
+                        destination.Write(span);
+                        processed += chunkLen;
+                    }
+                }
+
+                if (rangeEnd < plaintextLength)
+                {
+                    CopyPlainWithHeaderMask(plaintext, destination, rangeEnd, plaintextLength - rangeEnd, headerMask, buffer, cancellationToken);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            bytesWritten = checked(skipPrefix.Length + (ivPrefixToWrite?.Length ?? 0) + plaintextLength);
+            return true;
+        }
+
+        private static bool TryEncryptRijndaelCbcStream(
+            Stream plaintext,
+            long plaintextLength,
+            Stream destination,
+            DecryptionProfile profile,
+            byte[] keyBytes,
+            byte[] iv,
+            bool pkcs7,
+            byte[] skipPrefix,
+            byte[]? ivPrefixToWrite,
+            out long bytesWritten,
+            out string? error,
+            CancellationToken cancellationToken)
+        {
+            bytesWritten = 0;
+            error = null;
+
+            int blockSizeBits = DeclarativeProfileTransformProvider.ResolveBlockSizeBits(profile);
+            int blockSize = blockSizeBits / 8;
+
+            int pad = pkcs7 ? (int)(blockSize - (plaintextLength % blockSize)) : 0;
+            if (!pkcs7 && (plaintextLength % blockSize) != 0)
+            {
+                error = $"Unpadded Rijndael-CBC requires plaintext length ({plaintextLength}) to be a multiple of the block size ({blockSize} bytes).";
+                return false;
+            }
+
+            long cipherLength = checked(plaintextLength + pad);
+            if (!TryCreateHeaderMask(profile, keyBytes, cipherLength, out byte[]? headerMask, out error))
+            {
+                return false;
+            }
+
+            WritePrefixes(destination, skipPrefix, ivPrefixToWrite);
+
+            var cipher = new RijndaelBlockCipher(keyBytes, blockSizeBits);
+            int chunkCapacity = (StreamingChunkSize / blockSize) * blockSize;
+            byte[] plainBuf = ArrayPool<byte>.Shared.Rent(chunkCapacity + blockSize);
+            byte[] cipherBuf = ArrayPool<byte>.Shared.Rent(chunkCapacity + blockSize);
+            Span<byte> previous = stackalloc byte[blockSize];
+            Span<byte> xored = stackalloc byte[blockSize];
+            iv.AsSpan(0, blockSize).CopyTo(previous);
+
+            try
+            {
+                if (plaintextLength == 0)
+                {
+                    if (pkcs7)
+                    {
+                        plainBuf.AsSpan(0, pad).Fill((byte)pad);
+                        for (int i = 0; i < blockSize; i++)
+                        {
+                            xored[i] = (byte)(plainBuf[i] ^ previous[i]);
+                        }
+                        cipher.EncryptBlock(xored, cipherBuf.AsSpan(0, blockSize));
+                        destination.Write(cipherBuf, 0, blockSize);
+                    }
+                }
+                else
+                {
+                    long pos = 0;
+                    long remaining = plaintextLength;
+                    while (remaining > 0)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        int toRead = (int)Math.Min(chunkCapacity, remaining);
+                        ReadExactFromStream(plaintext, plainBuf.AsSpan(0, toRead), cancellationToken);
+                        ApplyHeaderMask(plainBuf.AsSpan(0, toRead), pos, headerMask);
+                        pos += toRead;
+                        remaining -= toRead;
+
+                        int encLen = toRead;
+                        if (remaining == 0 && pkcs7)
+                        {
+                            plainBuf.AsSpan(toRead, pad).Fill((byte)pad);
+                            encLen += pad;
+                        }
+
+                        for (int offset = 0; offset < encLen; offset += blockSize)
+                        {
+                            for (int i = 0; i < blockSize; i++)
+                            {
+                                xored[i] = (byte)(plainBuf[offset + i] ^ previous[i]);
+                            }
+                            Span<byte> outBlock = cipherBuf.AsSpan(offset, blockSize);
+                            cipher.EncryptBlock(xored, outBlock);
+                            outBlock.CopyTo(previous);
+                        }
+
+                        destination.Write(cipherBuf, 0, encLen);
+                    }
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(plainBuf);
+                ArrayPool<byte>.Shared.Return(cipherBuf);
+            }
+
+            bytesWritten = checked(skipPrefix.Length + (ivPrefixToWrite?.Length ?? 0) + cipherLength);
+            return true;
+        }
+
+        private static bool TryCreateHeaderMask(
+            DecryptionProfile profile,
+            byte[] keyBytes,
+            long cipherLength,
+            out byte[]? mask,
+            out string? error)
+        {
+            error = null;
+            mask = null;
+            if (profile.HeaderMask == null)
+            {
+                return true;
+            }
+
+            if (!profile.HeaderMask.TryCreate(keyBytes, cipherLength, out byte[] created))
+            {
+                error = "Failed to generate header mask for encryption.";
+                return false;
+            }
+
+            mask = created;
+            return true;
+        }
+
+        private static void ApplyHeaderMask(Span<byte> chunk, long chunkPlaintextStart, byte[]? headerMask)
+        {
+            if (headerMask == null || chunkPlaintextStart >= headerMask.Length)
+            {
+                return;
+            }
+
+            int maskStart = (int)chunkPlaintextStart;
+            int overlap = (int)Math.Min(chunk.Length, headerMask.Length - maskStart);
+            for (int i = 0; i < overlap; i++)
+            {
+                chunk[i] ^= headerMask[maskStart + i];
+            }
+        }
+
+        private static void CopyPlainWithHeaderMask(
+            Stream plaintext,
+            Stream destination,
+            long startOffset,
+            long count,
+            byte[]? headerMask,
+            byte[] buffer,
+            CancellationToken cancellationToken)
+        {
+            long pos = startOffset;
+            long remaining = count;
+            while (remaining > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int toRead = (int)Math.Min(StreamingChunkSize, remaining);
+                Span<byte> span = buffer.AsSpan(0, toRead);
+                ReadExactFromStream(plaintext, span, cancellationToken);
+                ApplyHeaderMask(span, pos, headerMask);
+                destination.Write(span);
+                pos += toRead;
+                remaining -= toRead;
+            }
+        }
+
+        private static void WritePrefixes(Stream destination, byte[] skipPrefix, byte[]? ivPrefix)
+        {
+            if (skipPrefix.Length > 0)
+            {
+                destination.Write(skipPrefix);
+            }
+
+            if (ivPrefix is { Length: > 0 })
+            {
+                destination.Write(ivPrefix);
+            }
+        }
+
+        private static void ReadExactFromStream(Stream source, Span<byte> destination, CancellationToken cancellationToken)
+        {
+            int total = 0;
+            while (total < destination.Length)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int read = source.Read(destination.Slice(total));
+                if (read <= 0)
+                {
+                    throw new EndOfStreamException($"Unexpected end of plaintext stream while encrypting ({destination.Length - total} bytes remaining).");
+                }
+                total += read;
+            }
         }
 
         private static bool TryEncryptBlock512(

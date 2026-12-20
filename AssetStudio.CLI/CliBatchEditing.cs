@@ -393,17 +393,18 @@ internal static class CliBatchEditing
             throw new InvalidDataException($"Text operation at index {index} must specify either 'file' or inline 'text'.");
         }
 
-        byte[] payload;
         if (hasFile)
         {
             string fullPath = ResolveRelativePath(baseDir, fileRel!);
-            payload = ReadBoundedPayload(fullPath);
-        }
-        else
-        {
-            payload = Encoding.UTF8.GetBytes(textEl.GetString() ?? string.Empty);
+            if (!File.Exists(fullPath))
+            {
+                throw new FileNotFoundException($"Referenced batch payload file not found: '{fullPath}'.", fullPath);
+            }
+
+            return BatchTextAssetEdit.FromFile(entry, pathId, fullPath);
         }
 
+        byte[] payload = Encoding.UTF8.GetBytes(textEl.GetString() ?? string.Empty);
         return new BatchTextAssetEdit(entry, pathId, payload);
     }
 
@@ -569,17 +570,21 @@ internal static class CliBatchEditing
 
         bool? streamed = ReadOptionalBool(opEl, "streamed", index);
         string audioPath = ResolveRelativePath(baseDir, fileRel!);
-        byte[] audioBytes = ReadBoundedPayload(audioPath);
+        if (!File.Exists(audioPath))
+        {
+            throw new FileNotFoundException($"Referenced batch payload file not found: '{audioPath}'.", audioPath);
+        }
 
-        bool isFsb5 = audioBytes.Length >= 4
-            && audioBytes[0] == 'F'
-            && audioBytes[1] == 'S'
-            && audioBytes[2] == 'B'
-            && audioBytes[3] == '5';
+        bool isFsb5;
+        using (var fs = new FileStream(audioPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Span<byte> header = stackalloc byte[4];
+            isFsb5 = fs.Read(header) == 4 && header.SequenceEqual("FSB5"u8);
+        }
 
         var spec = isFsb5
-            ? AudioClipReplacementSpec.FromFsb5Bytes(audioBytes, streamed)
-            : AudioClipReplacementSpec.FromWavBytes(audioBytes, streamed);
+            ? AudioClipReplacementSpec.FromFsb5File(audioPath, streamed)
+            : AudioClipReplacementSpec.FromWavFile(audioPath, streamed);
         return new BatchAudioClipEdit(entry, pathId, spec);
     }
 
@@ -935,23 +940,5 @@ internal static class CliBatchEditing
         return Path.IsPathRooted(path)
             ? Path.GetFullPath(path)
             : Path.GetFullPath(Path.Combine(baseDir, path));
-    }
-
-    private static byte[] ReadBoundedPayload(string path)
-    {
-        if (!File.Exists(path))
-        {
-            throw new FileNotFoundException($"Referenced batch payload file not found: '{path}'.", path);
-        }
-
-        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            throw new NotSupportedException($"Payload file '{Path.GetFileName(path)}' exceeds 128 MiB limit.");
-        }
-
-        byte[] bytes = new byte[checked((int)fs.Length)];
-        fs.ReadExactly(bytes);
-        return bytes;
     }
 }

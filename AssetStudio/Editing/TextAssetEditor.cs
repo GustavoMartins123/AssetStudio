@@ -1,77 +1,180 @@
+#nullable enable
 using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
 using System.IO;
-using System.Linq;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
-/// <summary>Creates a verified standalone format-22 player file with one changed TextAsset.</summary>
+/// <summary>Rewrites the script field only. The shared patcher owns the serialized file layout.</summary>
 public static class TextAssetEditor
 {
-    internal const int SizeLimit = 128 * 1024 * 1024;
-
     public static void WriteEditedCopy(string sourcePath, long pathId, ReadOnlySpan<byte> content, string outputPath)
     {
-        sourcePath = Path.GetFullPath(sourcePath);
-        outputPath = Path.GetFullPath(outputPath);
-        if (File.Exists(outputPath)) throw new IOException($"Output already exists: '{outputPath}'.");
-        using var source = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (source.Length > SizeLimit || content.Length > SizeLimit)
-            throw new NotSupportedException("The standalone editor supports files and replacements up to 128 MiB.");
-        var original = new byte[(int)source.Length];
-        source.ReadExactly(original);
-        byte[] edited = ReplacePayload(original, pathId, content);
-        WriteNewFile(outputPath, edited);
+        WriteEditedCopy(sourcePath, pathId, (ReadOnlyMemory<byte>)content.ToArray(), outputPath);
     }
 
-    internal static byte[] ReplacePayload(byte[] original, long pathId, ReadOnlySpan<byte> content)
+    public static void WriteEditedCopy(string sourcePath, long pathId, ReadOnlyMemory<byte> content, string outputPath,
+        CancellationToken cancellationToken = default)
     {
-        if (original.Length > SizeLimit || content.Length > SizeLimit)
-            throw new NotSupportedException("The standalone editor supports files and replacements up to 128 MiB.");
-        var layout = ReadLayout(original, pathId);
-        var target = layout.Target;
-        int start = checked((int)target.byteStart);
-        int end = checked(start + (int)target.byteSize);
-        int lengthField = layout.LengthField;
-        int newEnd = Align(checked(lengthField + 4 + content.Length), 4);
-        int tail = end == original.Length ? end : Align(end, 8);
-        if (tail > original.Length || original.AsSpan(end, tail - end).ContainsAnyExcept((byte)0))
-            throw new InvalidDataException("Unsupported padding after TextAsset.");
-        int newTail = tail == end && end == original.Length ? newEnd : Align(newEnd, 8);
-        int shift = newTail - tail;
-        int size = checked(original.Length + shift);
-        if (size > SizeLimit) throw new NotSupportedException("Edited file exceeds 128 MiB.");
+        using var input = new ReadOnlyMemoryStream(content);
+        WriteEditedCopy(sourcePath, pathId, input, outputPath, cancellationToken);
+    }
 
-        var edited = new byte[size];
-        original.AsSpan(0, lengthField).CopyTo(edited);
-        BinaryPrimitives.WriteInt32LittleEndian(edited.AsSpan(lengthField), content.Length);
-        content.CopyTo(edited.AsSpan(lengthField + 4));
-        original.AsSpan(tail).CopyTo(edited.AsSpan(newTail));
-        BinaryPrimitives.WriteInt64BigEndian(edited.AsSpan(24), size);
-        foreach (var info in layout.Objects)
+    public static void WriteEditedCopy(string sourcePath, long pathId, Stream content, string outputPath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        if (content.CanSeek)
         {
-            int field = checked((int)layout.Fields[info.m_PathID]);
-            if (info == target)
-                BinaryPrimitives.WriteInt32LittleEndian(edited.AsSpan(field + 8), newEnd - start);
-            else if (info.byteStart >= tail)
-                BinaryPrimitives.WriteInt64LittleEndian(edited.AsSpan(field), info.byteStart - layout.DataOffset + shift);
+            _ = checked((int)content.Length);
         }
 
-        var verified = ReadLayout(edited, pathId);
-        if (!content.SequenceEqual(edited.AsSpan(verified.LengthField + 4, verified.ContentLength)))
-            throw new InvalidDataException("Edited TextAsset failed verification.");
-        for (int i = 0; i < layout.Objects.Count; i++)
+        int writtenLength = 0;
+        bool allowBigEndian = AllowBigEndianForFile(sourcePath);
+        SerializedFileObjectPatcher.PatchSingleObjectFile(sourcePath, outputPath, pathId, ClassIDType.TextAsset,
+            ctx =>
+            {
+                var staged = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+                    FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, UnityFsBundleRepacker.DefaultChunkSize,
+                    FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+                try
+                {
+                    writtenLength = Rewrite(ctx.FileStream, ctx.TargetInfo, ctx.SerializedFile, content, staged, cancellationToken);
+                    return staged;
+                }
+                catch
+                {
+                    staged.Dispose();
+                    throw;
+                }
+            },
+            ctx =>
+            {
+                var layout = ReadLayout(ctx.FileStream, ctx.TargetInfo, ctx.SerializedFile);
+                if (layout.Length != writtenLength)
+                    throw new InvalidDataException("Reopened TextAsset has an unexpected script length.");
+            },
+            cancellationToken: cancellationToken,
+            allowBigEndian: allowBigEndian);
+    }
+
+    internal static byte[] ReplacePayload(byte[] original, long pathId, byte[] content)
+    {
+        bool allowBigEndian = AllowBigEndianForHeader(original);
+        return SerializedFileObjectPatcher.PatchSingleObject(original, pathId, ClassIDType.TextAsset,
+            ctx =>
+            {
+                using var source = new ReadOnlyMemoryStream(ctx.FileBytes);
+                using var input = new ReadOnlyMemoryStream(content);
+                using var output = new MemoryStream();
+                _ = Rewrite(source, ctx.TargetInfo, ctx.SerializedFile, input, output, default);
+                return output.ToArray();
+            },
+            (ctx, _) =>
+            {
+                using var stream = new ReadOnlyMemoryStream(ctx.FileBytes);
+                var layout = ReadLayout(stream, ctx.TargetInfo, ctx.SerializedFile);
+                if (layout.Length != content.Length ||
+                    !content.AsSpan().SequenceEqual(ctx.FileBytes.AsSpan(checked((int)layout.Field + 4), layout.Length)))
+                    throw new InvalidDataException("Edited TextAsset failed verification.");
+            }, allowBigEndian: allowBigEndian);
+    }
+
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
+    {
+        if (header.Length < 12)
+            return false;
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianText(format);
+    }
+
+    private static bool AllowBigEndianForFile(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return false;
+        string fullPath = Path.GetFullPath(sourcePath);
+        if (!File.Exists(fullPath))
+            return false;
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < 12)
+            return false;
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        return AllowBigEndianForHeader(header);
+    }
+
+    private static (long Field, int Length) ReadLayout(Stream source, ObjectInfo target, SerializedFile file)
+    {
+        bool bigEndian = file.header.m_Endianess != 0;
+        if (bigEndian && !EditFormatCapabilities.SupportsBigEndianText(file.header.m_Version))
+            throw new NotSupportedException("Unsupported big-endian TextAsset layout.");
+        long end = checked(target.byteStart + target.byteSize);
+        if (target.byteSize < 8) throw new InvalidDataException("Truncated TextAsset.");
+        source.Position = target.byteStart;
+        int nameLength = ReadLength(source, bigEndian);
+        if (nameLength < 0 || nameLength > end - source.Position - 4)
+            throw new InvalidDataException("Invalid TextAsset name length.");
+        long field = SerializedFileObjectPatcher.Align64(source.Position + nameLength, 4);
+        if (field > end - 4) throw new InvalidDataException("Invalid TextAsset name length.");
+        source.Position = field;
+        int length = ReadLength(source, bigEndian);
+        if (length < 0 || SerializedFileObjectPatcher.Align64(source.Position + length, 4) != end)
+            throw new InvalidDataException("Unsupported TextAsset layout.");
+        return (field, length);
+    }
+
+    private static int ReadLength(Stream source, bool bigEndian)
+    {
+        Span<byte> field = stackalloc byte[4];
+        source.ReadExactly(field);
+        return bigEndian ? BinaryPrimitives.ReadInt32BigEndian(field) : BinaryPrimitives.ReadInt32LittleEndian(field);
+    }
+
+    private static int Rewrite(Stream source, ObjectInfo target, SerializedFile file, Stream content, Stream output,
+        CancellationToken cancellationToken)
+    {
+        var (field, oldLength) = ReadLayout(source, target, file);
+        bool bigEndian = file.header.m_Endianess != 0;
+        long prefixLength = field - target.byteStart;
+        source.Position = target.byteStart;
+        StreamCopyHelper.CopyExactPooled(source, output, prefixLength, cancellationToken);
+
+        int length;
+        if (content.CanSeek)
         {
-            var before = layout.Objects[i];
-            var after = verified.Objects[i];
-            if (before.m_PathID != after.m_PathID || before.typeID != after.typeID ||
-                (before != target && !original.AsSpan((int)before.byteStart, (int)before.byteSize)
-                    .SequenceEqual(edited.AsSpan((int)after.byteStart, (int)after.byteSize))))
-                throw new InvalidDataException("An unaffected object changed during verification.");
+            length = checked((int)content.Length);
+            EndianWriteHelper.WriteInt32(output, length, bigEndian);
+            content.Position = 0;
+            long copied = StreamCopyHelper.CopyPooled(content, output, cancellationToken);
+            if (copied != length || output.Position != prefixLength + 4L + length)
+                throw new InvalidDataException("TextAsset replacement length changed during writing.");
+        }
+        else
+        {
+            long lengthFieldPos = output.Position;
+            EndianWriteHelper.WriteInt32(output, 0, bigEndian);
+            long copied = StreamCopyHelper.CopyPooled(content, output, cancellationToken);
+            length = checked((int)copied);
+            long endPos = output.Position;
+            if (endPos != lengthFieldPos + 4L + length)
+                throw new InvalidDataException("TextAsset replacement length changed during writing.");
+            output.Position = lengthFieldPos;
+            EndianWriteHelper.WriteInt32(output, length, bigEndian);
+            output.Position = endPos;
         }
 
-        return edited;
+        int padding = -length & 3;
+        if (padding != 0)
+        {
+            Span<byte> buffer = stackalloc byte[4];
+            buffer.Clear();
+            source.Position = field + 4 + oldLength;
+            source.ReadExactly(buffer[..Math.Min(padding, -oldLength & 3)]);
+            output.Write(buffer[..padding]);
+        }
+
+        return length;
     }
 
     internal static void WriteNewFile(string outputPath, byte[] edited)
@@ -89,55 +192,4 @@ public static class TextAssetEditor
         }
         finally { File.Delete(temporary); }
     }
-
-    private sealed record Layout(List<ObjectInfo> Objects, Dictionary<long, long> Fields, ObjectInfo Target,
-        long DataOffset, int LengthField, int ContentLength);
-
-    private static Layout ReadLayout(byte[] bytes, long pathId)
-    {
-        uint format = bytes.Length >= 12 ? BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(8)) : 0;
-        if (!UnityHeaderProbe.IsSerializedFileHeader(bytes, bytes.Length) ||
-            format is not (22 or 23) || bytes[16] != 0)
-            throw new NotSupportedException("Editing requires a little-endian standalone serialized file of format 22 or 23.");
-        var manager = new AssetsManager();
-        using var stream = new MemoryStream(bytes, writable: false);
-        using var reader = FileReader.OpenPlain("input.assets", stream);
-        try
-        {
-            var fields = new Dictionary<long, long>();
-            var file = new SerializedFile(reader, manager, requireKnownFormat: true, fields);
-            if (!file.HasStandardReleaseVersion || file.version[0] is < 2020 or > 2023 && file.version[0] != 6000 ||
-                file.version[0] == 6000 && file.version[1] > 9 ||
-                file.m_TargetPlatform is BuildTarget.NoTarget or BuildTarget.UnknownPlatform)
-                throw new NotSupportedException("Unsupported engine version or target platform for editing.");
-            if (reader.Position > file.header.m_DataOffset || file.header.m_DataOffset % 8 != 0 ||
-                reader.Position > 48L + file.header.m_MetadataSize || 48L + file.header.m_MetadataSize > file.header.m_DataOffset)
-                throw new InvalidDataException("Inconsistent serialized metadata bounds.");
-            long previousEnd = file.header.m_DataOffset;
-            foreach (var info in file.m_Objects.OrderBy(info => info.byteStart))
-            {
-                if (info.byteSize == 0 || info.byteStart < previousEnd || info.byteStart % 8 != 0 ||
-                    info.byteStart > bytes.Length - (long)info.byteSize)
-                    throw new InvalidDataException("Invalid or overlapping object range.");
-                previousEnd = info.byteStart + info.byteSize;
-            }
-            if (!file.ObjectInfoDic.TryGetValue(pathId, out var target) || target.classID != (int)ClassIDType.TextAsset)
-                throw new InvalidDataException($"PathID {pathId} does not identify a TextAsset.");
-            var obj = new ObjectReader(reader, file, target);
-            var text = new TextAsset(obj);
-            int start = checked((int)target.byteStart);
-            int nameLength = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(start));
-            if (nameLength < 0 || nameLength > (long)target.byteSize - 8)
-                throw new InvalidDataException("Invalid TextAsset name length.");
-            int field = Align(checked(start + 4 + nameLength), 4);
-            int dataLength = BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(field));
-            if (dataLength != text.m_Script.Length || Align(checked(field + 4 + dataLength), 4) != start + target.byteSize ||
-                obj.Position != start + target.byteSize)
-                throw new InvalidDataException("Unsupported TextAsset layout.");
-            return new Layout(file.m_Objects, fields, target, file.header.m_DataOffset, field, dataLength);
-        }
-        finally { manager.Clear(resetSharedState: false); }
-    }
-
-    private static int Align(int value, int alignment) => checked(value + alignment - 1) & -alignment;
 }

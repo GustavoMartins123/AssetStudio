@@ -1,11 +1,11 @@
 #nullable enable
 using System;
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -14,7 +14,7 @@ internal sealed record SerializedObjectContext(
     SerializedFile SerializedFile,
     ObjectInfo TargetInfo,
     long DataOffset,
-    List<ObjectInfo> Objects,
+    IReadOnlyList<ObjectInfo> Objects,
     Dictionary<long, long> OffsetFields);
 
 public sealed class SerializedFileStreamObjectContext
@@ -25,7 +25,7 @@ public sealed class SerializedFileStreamObjectContext
         SerializedFile serializedFile,
         ObjectInfo targetInfo,
         long dataOffset,
-        List<ObjectInfo> objects,
+        IReadOnlyList<ObjectInfo> objects,
         Dictionary<long, long> offsetFields)
     {
         SourcePath = sourcePath;
@@ -76,14 +76,14 @@ public sealed record UnaffectedObjectsVerificationResult(
     string? FailureReason = null);
 
 /// <summary>
-/// Verified object-splicing engine for little-endian Unity SerializedFiles (formats 22 and 23).
+/// Verified object splicing for extended-header Unity SerializedFiles.
 /// Supports both in-memory splicing and file-backed streaming splicing/verification that preserves
 /// alignment, updates m_FileSize and object offsets, and verifies byte-for-byte identity of every
 /// unaffected object without duplicating entire files into RAM.
 /// </summary>
-public static class SerializedFileObjectPatcher
+public static partial class SerializedFileObjectPatcher
 {
-    public const int DefaultSizeLimit = 128 * 1024 * 1024;
+    public const int DefaultSizeLimit = int.MaxValue;
     private const int StreamingBufferSize = 128 * 1024;
 
     public static SerializedFilePatchResult PatchSingleObjectFile(
@@ -93,7 +93,9 @@ public static class SerializedFileObjectPatcher
         ClassIDType expectedClassId,
         Func<SerializedFileStreamObjectContext, byte[]> buildReplacementObjectBytes,
         Action<SerializedFileStreamObjectContext>? verifyEditedObject = null,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default,
+        bool allowBigEndian = false)
     {
         ArgumentNullException.ThrowIfNull(buildReplacementObjectBytes);
         return PatchSingleObjectFile(
@@ -108,10 +110,12 @@ public static class SerializedFileObjectPatcher
                 {
                     throw new InvalidDataException("Replacement object payload cannot be empty.");
                 }
-                return new MemoryStream(bytes, writable: false);
+                return new ReadOnlyMemoryStream(bytes);
             },
             verifyEditedObject,
-            overwriteOutput);
+            overwriteOutput,
+            cancellationToken,
+            allowBigEndian);
     }
 
     public static SerializedFilePatchResult PatchSingleObjectFile(
@@ -121,7 +125,9 @@ public static class SerializedFileObjectPatcher
         ClassIDType expectedClassId,
         Func<SerializedFileStreamObjectContext, Stream> buildReplacementObjectStream,
         Action<SerializedFileStreamObjectContext>? verifyEditedObject = null,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default,
+        bool allowBigEndian = false)
     {
         if (string.IsNullOrWhiteSpace(sourcePath))
         {
@@ -132,12 +138,17 @@ public static class SerializedFileObjectPatcher
             throw new ArgumentException("Output path is required.", nameof(outputPath));
         }
         ArgumentNullException.ThrowIfNull(buildReplacementObjectStream);
+        cancellationToken.ThrowIfCancellationRequested();
 
         string fullSource = Path.GetFullPath(sourcePath);
         string fullOutput = Path.GetFullPath(outputPath);
         if (!File.Exists(fullSource))
         {
             throw new FileNotFoundException($"Serialized file not found: '{fullSource}'.", fullSource);
+        }
+        if (string.Equals(fullSource, fullOutput, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        {
+            throw new IOException("The edited copy must have a different path from its source.");
         }
         if (!overwriteOutput && File.Exists(fullOutput))
         {
@@ -164,31 +175,19 @@ public static class SerializedFileObjectPatcher
             int verifiedObjectCount;
             int verifiedUnaffectedCount;
 
-            List<ObjectInfo> beforeObjects;
-            Dictionary<long, long> beforeFields;
-            ObjectInfo target;
-            long dataOffset;
+            IReadOnlyList<ObjectInfo> beforeObjects;
             long replacementLen;
 
-            using (var initial = OpenAndValidateFile(fullSource, pathId, expectedClassId))
+            using (var initial = OpenAndValidateFile(fullSource, pathId, expectedClassId, allowBigEndian))
             {
-                beforeObjects = initial.Context.Objects.ToList();
-                beforeFields = new Dictionary<long, long>(initial.Context.OffsetFields);
-                target = initial.Context.TargetInfo;
-                dataOffset = initial.Context.DataOffset;
+                beforeObjects = initial.Context.Objects;
+                var target = initial.Context.TargetInfo;
                 originalFileSize = initial.Stream.Length;
                 originalObjectSize = target.byteSize;
                 resolvedClassId = (ClassIDType)target.classID;
 
                 long start = target.byteStart;
-                long end = checked(start + target.byteSize);
-                long tail = end == originalFileSize ? end : Align64(end, 8);
-                if (tail > originalFileSize)
-                {
-                    throw new InvalidDataException("Unsupported padding after target object.");
-                }
-                VerifyZeroPadding(initial.Stream, end, tail - end);
-
+                cancellationToken.ThrowIfCancellationRequested();
                 using Stream replacementStream = buildReplacementObjectStream(initial.Context)
                     ?? throw new InvalidDataException("Replacement object stream cannot be null.");
                 if (!replacementStream.CanRead)
@@ -207,9 +206,10 @@ public static class SerializedFileObjectPatcher
                 else
                 {
                     tempReplacementPath = $"{fullOutput}.{runId}.obj.tmp";
-                    using var repFs = new FileStream(tempReplacementPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamingBufferSize, FileOptions.SequentialScan);
-                    replacementLen = CopyStreamPooled(replacementStream, repFs, null);
-                    repFs.Flush();
+                    using (var repFs = new FileStream(tempReplacementPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamingBufferSize, FileOptions.SequentialScan))
+                    {
+                        replacementLen = StreamCopyHelper.CopyPooled(replacementStream, repFs, cancellationToken);
+                    }
                     effectiveReplacement = new FileStream(tempReplacementPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamingBufferSize, FileOptions.SequentialScan);
                 }
 
@@ -225,10 +225,8 @@ public static class SerializedFileObjectPatcher
                     }
 
                     patchedObjectSize = checked((uint)replacementLen);
-                    long newEnd = checked(start + replacementLen);
-                    long newTail = (tail == end && end == originalFileSize) ? newEnd : Align64(newEnd, 8);
-                    long shift = newTail - tail;
-                    patchedFileSize = checked(originalFileSize + shift);
+                    var splice = PlanSplice(initial.Stream, target, patchedObjectSize);
+                    patchedFileSize = splice.FileSize;
 
                     using (var tempFs = new FileStream(
                         tempOutputPath,
@@ -238,13 +236,12 @@ public static class SerializedFileObjectPatcher
                         StreamingBufferSize,
                         FileOptions.SequentialScan))
                     {
-                        // 1. Copy header + metadata + pre-target objects [0..start).
-                        CopyStreamRangePooled(initial.Stream, 0, start, tempFs);
+                        initial.Stream.Position = 0;
+                        StreamCopyHelper.CopyExactPooled(initial.Stream, tempFs, start, cancellationToken);
 
-                        // 2. Stream replacement object bytes at start while computing edited object SHA-256.
                         using (var objHasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
                         {
-                            long writtenObjBytes = CopyStreamPooled(effectiveReplacement, tempFs, objHasher);
+                            long writtenObjBytes = StreamCopyHelper.CopyPooled(effectiveReplacement, tempFs, objHasher, cancellationToken);
                             if (writtenObjBytes != replacementLen)
                             {
                                 throw new InvalidDataException($"Replacement object length mismatch: expected {replacementLen}, wrote {writtenObjBytes}.");
@@ -252,46 +249,17 @@ public static class SerializedFileObjectPatcher
                             editedObjectSha = Convert.ToHexStringLower(objHasher.GetHashAndReset());
                         }
 
-                        // 3. Write 8-byte alignment zero padding after edited object.
-                        long padLen = newTail - newEnd;
-                        if (padLen > 0)
+                        if (splice.Padding != 0)
                         {
                             Span<byte> zeros = stackalloc byte[8];
                             zeros.Clear();
-                            tempFs.Write(zeros[..(int)padLen]);
+                            tempFs.Write(zeros[..splice.Padding]);
                         }
 
-                        // 4. Copy post-target objects [tail..originalFileSize).
-                        long suffixLen = originalFileSize - tail;
-                        if (suffixLen > 0)
-                        {
-                            CopyStreamRangePooled(initial.Stream, tail, suffixLen, tempFs);
-                        }
-
-                        // 5. Patch 64-bit BE m_FileSize at offset 24 and updated object table offset/size fields in-place.
-                        Span<byte> buf8 = stackalloc byte[8];
-                        Span<byte> buf4 = stackalloc byte[4];
-                        tempFs.Position = 24;
-                        BinaryPrimitives.WriteInt64BigEndian(buf8, patchedFileSize);
-                        tempFs.Write(buf8);
-
-                        foreach (var info in beforeObjects)
-                        {
-                            long fieldPos = beforeFields[info.m_PathID];
-                            if (info == target)
-                            {
-                                tempFs.Position = fieldPos + 8;
-                                BinaryPrimitives.WriteUInt32LittleEndian(buf4, patchedObjectSize);
-                                tempFs.Write(buf4);
-                            }
-                            else if (info.byteStart >= tail)
-                            {
-                                tempFs.Position = fieldPos;
-                                BinaryPrimitives.WriteInt64LittleEndian(buf8, info.byteStart - dataOffset + shift);
-                                tempFs.Write(buf8);
-                            }
-                        }
-
+                        initial.Stream.Position = splice.Tail;
+                        StreamCopyHelper.CopyExactPooled(initial.Stream, tempFs, originalFileSize - splice.Tail, cancellationToken);
+                        PatchMetadata(tempFs, beforeObjects, initial.Context.OffsetFields, target, patchedObjectSize,
+                            initial.Context.DataOffset, initial.Context.SerializedFile.header.m_Endianess == 1, splice, cancellationToken);
                         tempFs.Flush(flushToDisk: true);
                     }
                 }
@@ -304,8 +272,8 @@ public static class SerializedFileObjectPatcher
                 }
             }
 
-            // 6. Mandatory file-backed streaming verification of edited object + EVERY unaffected object.
-            using (var verified = OpenAndValidateFile(tempOutputPath, pathId, expectedClassId))
+            cancellationToken.ThrowIfCancellationRequested();
+            using (var verified = OpenAndValidateFile(tempOutputPath, pathId, expectedClassId, allowBigEndian))
             {
                 if (verified.Stream.Length != patchedFileSize)
                 {
@@ -320,7 +288,7 @@ public static class SerializedFileObjectPatcher
                 string actualEditedSha = ExternalResourceStreamPatcher.ComputeRangeSha256(
                     verified.Stream,
                     verified.Context.TargetInfo.byteStart,
-                    verified.Context.TargetInfo.byteSize);
+                    verified.Context.TargetInfo.byteSize, cancellationToken);
                 if (!string.Equals(actualEditedSha, editedObjectSha, StringComparison.Ordinal)
                     || verified.Context.TargetInfo.byteSize != patchedObjectSize)
                 {
@@ -329,15 +297,16 @@ public static class SerializedFileObjectPatcher
 
                 using (var origFs = new FileStream(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read, StreamingBufferSize, FileOptions.SequentialScan))
                 {
-                    VerifyUnaffectedObjectsStreamCore(origFs, beforeObjects, verified.Stream, verified.Context.Objects, new HashSet<long> { pathId });
+                    VerifyUnaffectedObjectsStreamCore(origFs, beforeObjects, verified.Stream, verified.Context.Objects, new HashSet<long> { pathId }, cancellationToken);
                 }
 
                 verifyEditedObject?.Invoke(verified.Context);
                 verifiedObjectCount = verified.Context.Objects.Count;
                 verifiedUnaffectedCount = verifiedObjectCount - 1;
-                outputFileSha = ExternalResourceStreamPatcher.ComputeRangeSha256(verified.Stream, 0, verified.Stream.Length);
+                outputFileSha = ExternalResourceStreamPatcher.ComputeRangeSha256(verified.Stream, 0, verified.Stream.Length, cancellationToken);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(tempOutputPath, fullOutput, overwrite: overwriteOutput);
 
             return new SerializedFilePatchResult(
@@ -418,7 +387,8 @@ public static class SerializedFileObjectPatcher
         ClassIDType expectedClassId,
         Func<SerializedObjectContext, byte[]> buildReplacementObjectBytes,
         Action<SerializedObjectContext, byte[]>? verifyEditedObject = null,
-        int sizeLimit = DefaultSizeLimit)
+        int sizeLimit = DefaultSizeLimit,
+        bool allowBigEndian = false)
     {
         ArgumentNullException.ThrowIfNull(original);
         ArgumentNullException.ThrowIfNull(buildReplacementObjectBytes);
@@ -427,13 +397,15 @@ public static class SerializedFileObjectPatcher
             throw new NotSupportedException($"Serialized file exceeds the {sizeLimit / (1024 * 1024)} MiB editing limit.");
         }
 
+        sizeLimit = Math.Min(sizeLimit, Array.MaxLength);
         byte[] newObjectBytes;
-        List<ObjectInfo> beforeObjects;
+        IReadOnlyList<ObjectInfo> beforeObjects;
         Dictionary<long, long> beforeFields;
         ObjectInfo target;
         long dataOffset;
+        Splice splice;
 
-        using (var initial = OpenAndValidate(original, pathId, expectedClassId))
+        using (var initial = OpenAndValidate(original, pathId, expectedClassId, allowBigEndian))
         {
             newObjectBytes = buildReplacementObjectBytes(initial.Context);
             if (newObjectBytes == null || newObjectBytes.Length == 0)
@@ -449,47 +421,27 @@ public static class SerializedFileObjectPatcher
             beforeFields = initial.Context.OffsetFields;
             target = initial.Context.TargetInfo;
             dataOffset = initial.Context.DataOffset;
+            splice = PlanSplice(initial.Context.SerializedFile.reader.BaseStream, target, (uint)newObjectBytes.Length);
         }
 
         int start = checked((int)target.byteStart);
-        int end = checked(start + (int)target.byteSize);
-        int tail = end == original.Length ? end : Align(end, 8);
-        if (tail > original.Length || original.AsSpan(end, tail - end).ContainsAnyExcept((byte)0))
-        {
-            throw new InvalidDataException("Unsupported non-zero padding after target object.");
-        }
-
-        int newEnd = checked(start + newObjectBytes.Length);
-        int newTail = tail == end && end == original.Length ? newEnd : Align(newEnd, 8);
-        int shift = newTail - tail;
-        int newSize = checked(original.Length + shift);
+        long newSize = splice.FileSize;
         if (newSize > sizeLimit)
         {
             throw new NotSupportedException($"Edited serialized file exceeds the {sizeLimit / (1024 * 1024)} MiB editing limit.");
         }
 
-        var edited = new byte[newSize];
+        var edited = new byte[(int)newSize];
         original.AsSpan(0, start).CopyTo(edited);
         newObjectBytes.CopyTo(edited.AsSpan(start));
-        original.AsSpan(tail).CopyTo(edited.AsSpan(newTail));
-
-        // Format 22 & 23: 64-bit big-endian m_FileSize sits at offset 24.
-        BinaryPrimitives.WriteInt64BigEndian(edited.AsSpan(24), newSize);
-
-        foreach (var info in beforeObjects)
+        original.AsSpan((int)splice.Tail).CopyTo(edited.AsSpan((int)splice.NewTail));
+        using (var output = new WritableMemoryStream(edited))
         {
-            int field = checked((int)beforeFields[info.m_PathID]);
-            if (info == target)
-            {
-                BinaryPrimitives.WriteUInt32LittleEndian(edited.AsSpan(field + 8), checked((uint)newObjectBytes.Length));
-            }
-            else if (info.byteStart >= tail)
-            {
-                BinaryPrimitives.WriteInt64LittleEndian(edited.AsSpan(field), info.byteStart - dataOffset + shift);
-            }
+            PatchMetadata(output, beforeObjects, beforeFields, target, (uint)newObjectBytes.Length,
+                dataOffset, original[16] == 1, splice);
         }
 
-        using (var verified = OpenAndValidate(edited, pathId, expectedClassId))
+        using (var verified = OpenAndValidate(edited, pathId, expectedClassId, allowBigEndian))
         {
             if (verified.Context.Objects.Count != beforeObjects.Count)
             {
@@ -528,21 +480,13 @@ public static class SerializedFileObjectPatcher
         return edited;
     }
 
-    internal static OpenedSerializedScope OpenAndValidate(byte[] bytes, long pathId, ClassIDType expectedClassId)
+    internal static OpenedSerializedScope OpenAndValidate(
+        byte[] bytes, long pathId, ClassIDType expectedClassId, bool allowBigEndian = false)
     {
-        if (!UnityHeaderProbe.IsSerializedFileHeader(bytes, bytes.Length))
-        {
-            throw new NotSupportedException("Input is not a valid Unity SerializedFile.");
-        }
-
-        uint formatVersion = BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(8));
-        if (formatVersion is not (22 or 23) || bytes[16] != 0)
-        {
-            throw new NotSupportedException($"Editing requires a little-endian serialized file of format 22 or 23 (found format {formatVersion}, endian {bytes[16]}).");
-        }
+        ValidateHeader(bytes, bytes.Length, allowBigEndian);
 
         var manager = new AssetsManager();
-        var stream = new MemoryStream(bytes, writable: false);
+        var stream = new MemoryStream(bytes, 0, bytes.Length, writable: false, publiclyVisible: true);
         var reader = FileReader.OpenPlain("input.assets", stream);
         try
         {
@@ -572,14 +516,14 @@ public static class SerializedFileObjectPatcher
         }
     }
 
-    private static OpenedFileSerializedScope OpenAndValidateFile(string fullPath, long pathId, ClassIDType expectedClassId)
+    private static OpenedFileSerializedScope OpenAndValidateFile(string fullPath, long pathId, ClassIDType expectedClassId, bool allowBigEndian)
     {
         var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamingBufferSize, FileOptions.SequentialScan);
         var manager = new AssetsManager();
         FileReader? reader = null;
         try
         {
-            ValidateStreamSerializedHeader(fs);
+            ValidateStreamSerializedHeader(fs, allowBigEndian);
             reader = FileReader.OpenPlain(fullPath, fs);
             var fields = new Dictionary<long, long>();
             var file = new SerializedFile(reader, manager, requireKnownFormat: true, fields);
@@ -614,7 +558,7 @@ public static class SerializedFileObjectPatcher
         FileReader? reader = null;
         try
         {
-            ValidateStreamSerializedHeader(fs);
+            ValidateStreamSerializedHeader(fs, allowBigEndian: true);
             reader = FileReader.OpenPlain(fullPath, fs);
             var file = new SerializedFile(reader, manager, requireKnownFormat: true);
             ValidateSerializedFileStructure(file, reader, fs.Length);
@@ -629,35 +573,24 @@ public static class SerializedFileObjectPatcher
         }
     }
 
-    private static void ValidateStreamSerializedHeader(Stream stream)
+    private static void ValidateStreamSerializedHeader(Stream stream, bool allowBigEndian)
     {
-        if (stream.Length < 48)
-        {
+        if (stream.Length < ExtendedHeaderSize)
             throw new NotSupportedException("Input is not a valid Unity SerializedFile.");
-        }
 
-        byte[] headerProbe = new byte[Math.Min(512, (int)stream.Length)];
+        Span<byte> header = stackalloc byte[ExtendedHeaderSize];
         stream.Position = 0;
-        stream.ReadExactly(headerProbe);
+        stream.ReadExactly(header);
         stream.Position = 0;
-
-        if (!UnityHeaderProbe.IsSerializedFileHeader(headerProbe, stream.Length))
-        {
-            throw new NotSupportedException("Input is not a valid Unity SerializedFile.");
-        }
-
-        uint formatVersion = BinaryPrimitives.ReadUInt32BigEndian(headerProbe.AsSpan(8, 4));
-        if (formatVersion is not (22 or 23) || headerProbe[16] != 0)
-        {
-            throw new NotSupportedException($"Editing requires a little-endian serialized file of format 22 or 23 (found format {formatVersion}, endian {headerProbe[16]}).");
-        }
+        ValidateHeader(header, stream.Length, allowBigEndian);
     }
 
     private static void ValidateSerializedFileStructure(SerializedFile file, FileReader reader, long streamLength)
     {
-        bool hasSupportedVersion = file.HasStandardReleaseVersion
-            || file.HasTuanjieReleaseVersion
-            || (file.version.Length >= 2 && (file.version[0] is >= 2020 and <= 2023 || file.version[0] == 6000));
+        if (file.HasMismatchedSharedTreeVersion)
+            throw new InvalidDataException($"Incompatible tthm encoding for serialized file format {(uint)file.header.m_Version}.");
+
+        bool hasSupportedVersion = EditFormatCapabilities.SupportsEngine(file.unityVersion, file.header.m_Version, out _);
         if (!hasSupportedVersion
             || file.m_TargetPlatform is BuildTarget.NoTarget or BuildTarget.UnknownPlatform)
         {
@@ -665,21 +598,30 @@ public static class SerializedFileObjectPatcher
         }
 
         if (reader.Position > file.header.m_DataOffset || file.header.m_DataOffset % 8 != 0
-            || reader.Position > 48L + file.header.m_MetadataSize
-            || 48L + file.header.m_MetadataSize > file.header.m_DataOffset)
+            || reader.Position > (long)ExtendedHeaderSize + file.header.m_MetadataSize
+            || (long)ExtendedHeaderSize + file.header.m_MetadataSize > file.header.m_DataOffset)
         {
             throw new InvalidDataException("Inconsistent serialized metadata bounds.");
         }
 
-        long previousEnd = file.header.m_DataOffset;
-        foreach (var info in file.m_Objects.OrderBy(static info => info.byteStart))
+        // Table order is independent of file order. Keep only the ranges for
+        // overlap detection instead of materializing a sorted ObjectInfo graph.
+        var ranges = new (long Start, uint Size)[file.m_Objects.Count];
+        int index = 0;
+        foreach (var info in file.m_Objects)
         {
-            if (info.byteSize == 0 || info.byteStart < previousEnd || info.byteStart % 8 != 0
+            if (info.byteSize == 0 || info.byteStart < file.header.m_DataOffset || info.byteStart % 8 != 0
                 || info.byteStart > streamLength - (long)info.byteSize)
             {
-                throw new InvalidDataException($"Invalid or overlapping object range for PathID {info.m_PathID}.");
+                throw new InvalidDataException($"Invalid object range for PathID {info.m_PathID}.");
             }
-            previousEnd = info.byteStart + info.byteSize;
+            ranges[index++] = (info.byteStart, info.byteSize);
+        }
+        Array.Sort(ranges);
+        for (int i = 1; i < ranges.Length; i++)
+        {
+            if (ranges[i].Start < ranges[i - 1].Start + ranges[i - 1].Size)
+                throw new InvalidDataException($"Overlapping serialized object ranges at {ranges[i].Start}.");
         }
     }
 
@@ -688,7 +630,8 @@ public static class SerializedFileObjectPatcher
         IReadOnlyList<ObjectInfo> beforeObjects,
         Stream patchedStream,
         IReadOnlyList<ObjectInfo> afterObjects,
-        IReadOnlySet<long> editedPathIds)
+        IReadOnlySet<long> editedPathIds,
+        CancellationToken cancellationToken = default)
     {
         byte[] origBuf = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
         byte[] patchBuf = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
@@ -696,6 +639,7 @@ public static class SerializedFileObjectPatcher
         {
             for (int i = 0; i < beforeObjects.Count; i++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var before = beforeObjects[i];
                 var after = afterObjects[i];
                 if (before.m_PathID != after.m_PathID || before.typeID != after.typeID || before.classID != after.classID)
@@ -718,6 +662,7 @@ public static class SerializedFileObjectPatcher
                 long remaining = before.byteSize;
                 while (remaining > 0)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     int toRead = (int)Math.Min(StreamingBufferSize, remaining);
                     originalStream.ReadExactly(origBuf, 0, toRead);
                     patchedStream.ReadExactly(patchBuf, 0, toRead);
@@ -733,74 +678,6 @@ public static class SerializedFileObjectPatcher
         {
             ArrayPool<byte>.Shared.Return(origBuf);
             ArrayPool<byte>.Shared.Return(patchBuf);
-        }
-    }
-
-    private static void VerifyZeroPadding(Stream stream, long offset, long length)
-    {
-        if (length <= 0)
-        {
-            return;
-        }
-
-        Span<byte> buf = stackalloc byte[8];
-        stream.Position = offset;
-        long remaining = length;
-        while (remaining > 0)
-        {
-            int chunk = (int)Math.Min(buf.Length, remaining);
-            stream.ReadExactly(buf[..chunk]);
-            if (buf[..chunk].ContainsAnyExcept((byte)0))
-            {
-                throw new InvalidDataException("Unsupported non-zero padding after target object.");
-            }
-            remaining -= chunk;
-        }
-    }
-
-    private static void CopyStreamRangePooled(Stream source, long offset, long length, Stream destination)
-    {
-        source.Position = offset;
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
-        try
-        {
-            long remaining = length;
-            while (remaining > 0)
-            {
-                int toRead = (int)Math.Min(buffer.Length, remaining);
-                int read = source.Read(buffer, 0, toRead);
-                if (read <= 0)
-                {
-                    throw new EndOfStreamException("Unexpected end of stream while splicing serialized file.");
-                }
-                destination.Write(buffer, 0, read);
-                remaining -= read;
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-    }
-
-    private static long CopyStreamPooled(Stream source, Stream destination, IncrementalHash? hasher)
-    {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamingBufferSize);
-        long total = 0;
-        try
-        {
-            int read;
-            while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                destination.Write(buffer, 0, read);
-                hasher?.AppendData(buffer, 0, read);
-                total += read;
-            }
-            return total;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -875,7 +752,7 @@ public static class SerializedFileObjectPatcher
         private readonly AssetsManager _manager;
         private readonly FileReader _reader;
 
-        public OpenedFileHeaderScope(AssetsManager manager, FileStream stream, FileReader reader, List<ObjectInfo> objects)
+        public OpenedFileHeaderScope(AssetsManager manager, FileStream stream, FileReader reader, IReadOnlyList<ObjectInfo> objects)
         {
             _manager = manager;
             Stream = stream;

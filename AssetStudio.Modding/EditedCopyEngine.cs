@@ -180,7 +180,7 @@ public static class EditedCopyEngine
                 }
 
                 // Pass fullSource so name/path/Block512Catalog decryption profiles match the original bundle path instead of the staged .bak copy.
-                var result = BatchAssetEditor.WriteBundleBatchEditedCopy(stage.FullSource, operations, stage.StagedEdited, stage.Compression);
+                var result = BatchAssetEditor.WriteBundleBatchEditedCopy(stage.FullSource, operations, stage.StagedEdited, stage.Compression, cancellationToken);
                 if (!string.IsNullOrWhiteSpace(result.BundleRepackResult?.ReEncryptedProfileId))
                 {
                     stage.ReEncryptedProfileId = result.BundleRepackResult!.ReEncryptedProfileId;
@@ -212,7 +212,7 @@ public static class EditedCopyEngine
         AddressablesCatalogUpdateResult? stagedCatalog;
         try
         {
-            EditedCopyFiles.CopyExactBackup(plan.FullSource, stage.StagedBackup);
+            EditedCopyFiles.CopyExactBackup(plan.FullSource, stage.StagedBackup, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
 
             result = edit(stage);
@@ -292,15 +292,11 @@ public static class EditedCopyEngine
 
 public static class EditedCopyFiles
 {
-    public const int MaxEditableFileBytes = 128 * 1024 * 1024;
+    public const int MaxEditableFileBytes = int.MaxValue;
 
     public static bool ProbeIsUnityFsBundle(string fullSource)
     {
         using var sourceStream = File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (sourceStream.Length > MaxEditableFileBytes)
-        {
-            throw new NotSupportedException("Source file must be at most 128 MiB.");
-        }
         int probeLen = (int)Math.Min(256, sourceStream.Length);
         byte[] headerBytes = new byte[probeLen];
         if (probeLen > 0)
@@ -442,15 +438,11 @@ public static class EditedCopyFiles
         }
     }
 
-    public static void CopyExactBackup(string fullSource, string stagedBackup)
+    public static void CopyExactBackup(string fullSource, string stagedBackup, CancellationToken cancellationToken = default)
     {
         using var sourceStream = File.Open(fullSource, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (sourceStream.Length > MaxEditableFileBytes)
-        {
-            throw new NotSupportedException("Source file exceeds 128 MiB limit.");
-        }
         using var backupStream = new FileStream(stagedBackup, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        sourceStream.CopyTo(backupStream);
+        StreamCopyHelper.CopyPooled(sourceStream, backupStream, cancellationToken);
         backupStream.Flush(flushToDisk: true);
     }
 

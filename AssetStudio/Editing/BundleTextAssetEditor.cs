@@ -1,50 +1,58 @@
 #nullable enable
 using System;
 using System.IO;
-using System.Linq;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
 public static class BundleTextAssetEditor
 {
-    /// <summary>Repackages a standalone UnityFS bundle into a new uncompressed bundle. All entry names are exact.</summary>
     public static void WriteUncompressedCopy(string sourcePath, string serializedFile, long pathId,
-        ReadOnlySpan<byte> content, string outputPath)
-    {
+        ReadOnlySpan<byte> content, string outputPath) =>
         WriteRepackedCopy(sourcePath, serializedFile, pathId, content, outputPath, UnityFsCompressionMode.None);
+
+    public static void WriteUncompressedCopy(string sourcePath, string serializedFile, long pathId,
+        ReadOnlyMemory<byte> content, string outputPath, CancellationToken cancellationToken = default) =>
+        WriteRepackedCopy(sourcePath, serializedFile, pathId, content, outputPath, UnityFsCompressionMode.None, cancellationToken);
+
+    public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
+        ReadOnlySpan<byte> content, string outputPath, UnityFsCompressionMode compression = UnityFsCompressionMode.None)
+    {
+        return WriteRepackedCopy(sourcePath, serializedFile, pathId, (ReadOnlyMemory<byte>)content.ToArray(), outputPath, compression);
     }
 
-    /// <summary>Repackages a standalone UnityFS bundle with one replaced TextAsset using None, LZ4, or LZ4HC compression.</summary>
-    public static UnityFsRepackResult WriteRepackedCopy(
-        string sourcePath,
-        string serializedFile,
-        long pathId,
-        ReadOnlySpan<byte> content,
-        string outputPath,
-        UnityFsCompressionMode compression = UnityFsCompressionMode.None)
+    public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
+        ReadOnlyMemory<byte> content, string outputPath, UnityFsCompressionMode compression = UnityFsCompressionMode.None,
+        CancellationToken cancellationToken = default)
     {
-        byte[] replacementContent = content.ToArray();
-        return UnityFsBundleRepacker.RepackBundle(
-            sourcePath,
-            outputPath,
-            (bundle, payload) =>
+        using var input = new ReadOnlyMemoryStream(content);
+        return WriteRepackedCopy(sourcePath, serializedFile, pathId, input, outputPath, compression, cancellationToken);
+    }
+
+    public static UnityFsRepackResult WriteRepackedCopy(string sourcePath, string serializedFile, long pathId,
+        Stream content, string outputPath, UnityFsCompressionMode compression = UnityFsCompressionMode.None,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var staging = Directory.CreateTempSubdirectory("AssetStudioText-");
+        try
+        {
+            return UnityFsBundleRepacker.RepackBundleStreaming(sourcePath, outputPath, bundle =>
             {
-                var target = bundle.DirectoryNodes.SingleOrDefault(n => n.path == serializedFile)
-                    ?? throw new InvalidDataException($"No UnityFS entry named '{serializedFile}'.");
-                if ((target.flags & 4) == 0)
-                {
-                    throw new InvalidDataException("The selected entry is not marked as serialized.");
-                }
+                var target = UnityFsEditEntries.SerializedNode(bundle, serializedFile);
+                string original = Path.Combine(staging.FullName, "original.assets");
+                string edited = Path.Combine(staging.FullName, "edited.assets");
+                using (var entry = new SubStream(bundle.BlocksStream!, target.offset, target.size))
+                using (var file = new FileStream(original, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    StreamCopyHelper.CopyPooled(entry, file, cancellationToken);
 
-                int start = checked((int)target.offset);
-                int size = checked((int)target.size);
-                byte[] replacedSerialized = TextAssetEditor.ReplacePayload(
-                    payload.Slice(start, size).ToArray(),
-                    pathId,
-                    replacementContent);
-
-                return new[] { new UnityFsEntryMutation(serializedFile, replacedSerialized) };
-            },
-            compression);
+                TextAssetEditor.WriteEditedCopy(original, pathId, content, edited, cancellationToken);
+                return new[] { UnityFsStreamEntryMutation.FromFile(serializedFile, edited) };
+            }, compression, cancellationToken: cancellationToken);
+        }
+        finally
+        {
+            staging.Delete(recursive: true);
+        }
     }
 }

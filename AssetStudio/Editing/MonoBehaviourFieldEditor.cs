@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -16,7 +17,7 @@ public sealed record MonoBehaviourEditResult(
 
 /// <summary>
 /// TypeTree-driven verified MonoBehaviour field editor supporting scalar, string, nested struct,
-/// and indexed array/vector fields across standalone SerializedFiles (formats 22/23) and UnityFS bundles.
+/// and indexed array/vector fields across standalone SerializedFiles (formats 22/23/26/28) and UnityFS bundles.
 /// </summary>
 public static class MonoBehaviourFieldEditor
 {
@@ -35,9 +36,14 @@ public static class MonoBehaviourFieldEditor
             throw new IOException($"Output already exists: '{outputPath}'.");
         }
 
-        byte[] original = ReadBoundedFile(sourcePath);
-        byte[] edited = PatchSerializedFileBytes(original, pathId, patches, externalTypeTree);
-        TextAssetEditor.WriteNewFile(outputPath, edited);
+        var genericPatches = ToGenericPatches(patches);
+        TypeTreeFieldPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.MonoBehaviour,
+            genericPatches,
+            externalTypeTree);
 
         return new MonoBehaviourEditResult(outputPath, pathId, patches.Count);
     }
@@ -57,25 +63,63 @@ public static class MonoBehaviourFieldEditor
             throw new ArgumentException("Serialized entry name is required.", nameof(serializedEntryName));
         }
 
-        var repack = UnityFsBundleRepacker.RepackBundle(
-            sourceBundlePath,
-            outputBundlePath,
-            (bundle, payload) =>
-            {
-                var target = bundle.DirectoryNodes.SingleOrDefault(n => n.path == serializedEntryName)
-                    ?? throw new InvalidDataException($"No UnityFS entry named '{serializedEntryName}'.");
-                if ((target.flags & 4) == 0)
+        var genericPatches = ToGenericPatches(patches);
+        var staging = Directory.CreateTempSubdirectory("AssetStudioMono-");
+        try
+        {
+            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+                sourceBundlePath,
+                outputBundlePath,
+                bundle =>
                 {
-                    throw new InvalidDataException("The selected entry is not marked as serialized.");
-                }
+                    var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
+                    string original = Path.Combine(staging.FullName, "original.assets");
+                    string edited = Path.Combine(staging.FullName, "edited.assets");
+                    using (var entry = new SubStream(bundle.BlocksStream!, target.offset, target.size))
+                    using (var file = new FileStream(original, FileMode.CreateNew, FileAccess.Write, FileShare.None, UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan))
+                    {
+                        StreamCopyHelper.CopyPooled(entry, file);
+                    }
 
-                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                byte[] editedSerialized = PatchSerializedFileBytes(serializedBytes, pathId, patches, externalTypeTree);
-                return new[] { new UnityFsEntryMutation(serializedEntryName, editedSerialized) };
-            },
-            compression);
+                    TypeTreeFieldPatcher.PatchSingleObjectFile(
+                        original,
+                        edited,
+                        pathId,
+                        ClassIDType.MonoBehaviour,
+                        genericPatches,
+                        externalTypeTree);
+                    return new[] { UnityFsStreamEntryMutation.FromFile(serializedEntryName, edited) };
+                },
+                compression);
 
-        return new MonoBehaviourEditResult(outputBundlePath, pathId, patches.Count, repack);
+            return new MonoBehaviourEditResult(outputBundlePath, pathId, patches.Count, repack);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
+    }
+
+    internal static void PatchSerializedFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        IReadOnlyList<MonoBehaviourFieldPatch> patches,
+        TypeTree? externalTypeTree = null,
+        CancellationToken cancellationToken = default)
+    {
+        ValidatePatches(patches);
+        var genericPatches = ToGenericPatches(patches);
+
+        TypeTreeFieldPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.MonoBehaviour,
+            genericPatches,
+            externalTypeTree,
+            overwriteOutput: true,
+            cancellationToken: cancellationToken);
     }
 
     internal static byte[] PatchSerializedFileBytes(
@@ -85,9 +129,7 @@ public static class MonoBehaviourFieldEditor
         TypeTree? externalTypeTree = null)
     {
         ValidatePatches(patches);
-        var genericPatches = patches
-            .Select(static p => new GenericSerializedFieldPatch(NormalizePath(p.FieldPath), p.ValueText))
-            .ToArray();
+        var genericPatches = ToGenericPatches(patches);
 
         return TypeTreeFieldPatcher.PatchSerializedFileBytes(
             originalSerializedBytes,
@@ -115,6 +157,11 @@ public static class MonoBehaviourFieldEditor
             externalTypeTree);
     }
 
+    private static GenericSerializedFieldPatch[] ToGenericPatches(IReadOnlyList<MonoBehaviourFieldPatch> patches) =>
+        patches
+            .Select(static p => new GenericSerializedFieldPatch(NormalizePath(p.FieldPath), p.ValueText))
+            .ToArray();
+
     private static void ValidatePatches(IReadOnlyList<MonoBehaviourFieldPatch> patches)
     {
         if (patches == null || patches.Count == 0)
@@ -132,16 +179,4 @@ public static class MonoBehaviourFieldEditor
     }
 
     private static string NormalizePath(string path) => path.Trim();
-
-    private static byte[] ReadBoundedFile(string path)
-    {
-        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
-        }
-        byte[] bytes = new byte[checked((int)fs.Length)];
-        fs.ReadExactly(bytes);
-        return bytes;
-    }
 }

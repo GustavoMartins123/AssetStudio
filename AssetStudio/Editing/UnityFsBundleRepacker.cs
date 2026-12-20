@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 using K4os.Compression.LZ4;
 
 namespace AssetStudio.Editing;
@@ -15,7 +16,8 @@ public enum UnityFsCompressionMode
 {
     None = 0,
     Lz4 = 2,
-    Lz4HC = 3
+    Lz4HC = 3,
+    Zstd = 5
 }
 
 public sealed record UnityFsEntryMutation(
@@ -38,7 +40,7 @@ public sealed class UnityFsStreamEntryMutation
         Func<Stream> openReadStream,
         uint? flagsIfAdded, bool removeUnusedResource = false)
     {
-        if (string.IsNullOrEmpty(entryPath) || entryPath.Contains('\uFFFD') || entryPath.Length >= 32767)
+        if (string.IsNullOrEmpty(entryPath) || entryPath.Contains('\uFFFD') || entryPath.Contains('\0'))
         {
             throw new InvalidDataException($"Invalid UnityFS entry name '{entryPath}'.");
         }
@@ -83,7 +85,7 @@ public sealed class UnityFsStreamEntryMutation
         return new UnityFsStreamEntryMutation(
             entryPath,
             newBytes.LongLength,
-            () => new MemoryStream(newBytes, writable: false),
+            () => new ReadOnlyMemoryStream(newBytes),
             flagsIfAdded);
     }
 
@@ -134,11 +136,11 @@ public sealed record UnityFsRepackResult(
 }
 
 /// <summary>
-/// Repacks standalone UnityFS v6-v8 bundles with verified streaming read-back supporting None, LZ4,
+/// Repacks standalone UnityFS v6-v9 bundles with verified streaming read-back supporting None, LZ4,
 /// and LZ4HC chunk-based storage compression (128 KiB pooled chunks) and multi-entry mutations without
 /// materializing whole bundles in memory.
 /// </summary>
-public static class UnityFsBundleRepacker
+public static partial class UnityFsBundleRepacker
 {
     public const int DefaultChunkSize = 128 * 1024;
     public const int SizeLimit = SerializedFileObjectPatcher.DefaultSizeLimit;
@@ -170,6 +172,10 @@ public static class UnityFsBundleRepacker
             case "hc":
                 mode = UnityFsCompressionMode.Lz4HC;
                 return true;
+            case "zstd":
+            case "zstandard":
+                mode = UnityFsCompressionMode.Zstd;
+                return true;
             default:
                 mode = UnityFsCompressionMode.None;
                 return false;
@@ -182,7 +188,8 @@ public static class UnityFsBundleRepacker
         IReadOnlyList<UnityFsStreamEntryMutation> mutations,
         UnityFsCompressionMode compression = UnityFsCompressionMode.None,
         int chunkSize = DefaultChunkSize,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(mutations);
         return RepackBundleStreaming(
@@ -191,7 +198,8 @@ public static class UnityFsBundleRepacker
             _ => mutations,
             compression,
             chunkSize,
-            overwriteOutput);
+            overwriteOutput,
+            cancellationToken);
     }
 
     public static UnityFsRepackResult RepackBundleStreaming(
@@ -200,7 +208,8 @@ public static class UnityFsBundleRepacker
         Func<BundleFile, IReadOnlyList<UnityFsStreamEntryMutation>> buildMutations,
         UnityFsCompressionMode compression = UnityFsCompressionMode.None,
         int chunkSize = DefaultChunkSize,
-        bool overwriteOutput = false)
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(buildMutations);
         sourcePath = Path.GetFullPath(sourcePath);
@@ -209,7 +218,8 @@ public static class UnityFsBundleRepacker
         {
             throw new IOException($"Output already exists: '{outputPath}'.");
         }
-        ValidateChunkSize(chunkSize);
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateCompressionAndChunkSize(compression, chunkSize);
 
         long sourceLength;
         string? verifiedTempContainer = null;
@@ -235,7 +245,8 @@ public static class UnityFsBundleRepacker
                     compression,
                     chunkSize,
                     allowEmptyMutations: false,
-                    out verifiedTempContainer);
+                    out verifiedTempContainer,
+                    cancellationToken);
                 handledPlain = true;
             }
         }
@@ -244,6 +255,7 @@ public static class UnityFsBundleRepacker
         {
             try
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 File.Move(verifiedTempContainer!, outputPath, overwrite: overwriteOutput);
                 return stagedResult!;
             }
@@ -260,7 +272,8 @@ public static class UnityFsBundleRepacker
             buildMutations,
             compression,
             chunkSize,
-            overwriteOutput);
+            overwriteOutput,
+            cancellationToken);
     }
 
     public static UnityFsRepackResult RepackBundle(
@@ -268,65 +281,31 @@ public static class UnityFsBundleRepacker
         string outputPath,
         Func<BundleFile, ReadOnlySpan<byte>, IReadOnlyList<UnityFsEntryMutation>> buildMutations,
         UnityFsCompressionMode compression = UnityFsCompressionMode.None,
-        int chunkSize = DefaultChunkSize)
+        int chunkSize = DefaultChunkSize,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(buildMutations);
-        sourcePath = Path.GetFullPath(sourcePath);
-        outputPath = Path.GetFullPath(outputPath);
-        if (File.Exists(outputPath))
+        return RepackBundleStreaming(sourcePath, outputPath, bundle =>
         {
-            throw new IOException($"Output already exists: '{outputPath}'.");
-        }
-        ValidateChunkSize(chunkSize);
-
-        long sourceLength;
-        using (var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan))
-        {
-            sourceLength = source.Length;
-            using var plainReader = FileReader.OpenPlain(sourcePath, source);
-            if (plainReader.FileType == FileType.BundleFile)
-            {
-                using var bundle = OpenStreamingBundle(plainReader, sourceLength);
-                var originalPayload = GetBundlePayload(bundle);
-                ValidateDirectoryNodes(bundle.DirectoryNodes, originalPayload.Length);
-
-                var rawMutations = buildMutations(bundle, originalPayload);
-                if (rawMutations == null || rawMutations.Count == 0)
-                {
-                    throw new InvalidDataException("At least one UnityFS directory entry mutation is required.");
-                }
-
-                var streamMutations = ConvertToStreamMutations(rawMutations);
-                return RepackPlainBundleToFileStreaming(
-                    bundle,
-                    streamMutations,
-                    outputPath,
-                    compression,
-                    chunkSize,
-                    overwriteOutput: false);
-            }
-        }
-
-        return RepackEncryptedBundle(
-            sourcePath,
-            outputPath,
-            sourceLength,
-            buildMutations,
-            compression,
-            chunkSize);
+            var mutations = buildMutations(bundle, GetBundlePayload(bundle, cancellationToken));
+            if (mutations == null || mutations.Count == 0)
+                throw new InvalidDataException("At least one UnityFS directory entry mutation is required.");
+            return ConvertToStreamMutations(mutations);
+        }, compression, chunkSize, cancellationToken: cancellationToken);
     }
 
     internal static byte[] BuildAndVerifyRepackedBundleBytes(
         BundleFile bundle,
-        ReadOnlySpan<byte> originalPayload,
         IReadOnlyList<UnityFsEntryMutation> mutations,
         UnityFsCompressionMode compression,
         int chunkSize,
         out long uncompressedPayloadSize,
         out int storageBlockCount,
-        out uint uncompressedCrc32)
+        out uint uncompressedCrc32,
+        CancellationToken cancellationToken = default)
     {
-        ValidateChunkSize(chunkSize);
+        cancellationToken.ThrowIfCancellationRequested();
+        ValidateCompressionAndChunkSize(compression, chunkSize);
         var streamMutations = ConvertToStreamMutations(mutations);
         string tempDir = Path.Combine(Path.GetTempPath(), "AssetStudioRepack");
         Directory.CreateDirectory(tempDir);
@@ -340,6 +319,7 @@ public static class UnityFsBundleRepacker
                 compression,
                 chunkSize,
                 overwriteOutput: true,
+                cancellationToken,
                 allowEmptyMutations: mutations.Count == 0);
             uncompressedPayloadSize = result.UncompressedPayloadSize;
             storageBlockCount = result.StorageBlockCount;
@@ -359,6 +339,7 @@ public static class UnityFsBundleRepacker
         UnityFsCompressionMode compression,
         int chunkSize,
         bool overwriteOutput,
+        CancellationToken cancellationToken,
         bool allowEmptyMutations = false)
     {
         var result = RepackPlainBundleToVerifiedTempStreaming(
@@ -368,9 +349,11 @@ public static class UnityFsBundleRepacker
             compression,
             chunkSize,
             allowEmptyMutations,
-            out string containerTempPath);
+            out string containerTempPath,
+            cancellationToken);
         try
         {
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(containerTempPath, outputPath, overwrite: overwriteOutput);
             return result;
         }
@@ -387,9 +370,12 @@ public static class UnityFsBundleRepacker
         UnityFsCompressionMode compression,
         int chunkSize,
         bool allowEmptyMutations,
-        out string verifiedContainerTempPath)
+        out string verifiedContainerTempPath,
+        CancellationToken cancellationToken)
     {
         verifiedContainerTempPath = string.Empty;
+        cancellationToken.ThrowIfCancellationRequested();
+        var layout = bundle.EditLayout ?? throw new InvalidOperationException("UnityFS layout was not captured for editing.");
         if (bundle.BlocksStream == null || !bundle.BlocksStream.CanSeek)
         {
             throw new InvalidDataException("Source UnityFS bundle does not expose a seekable payload stream.");
@@ -402,7 +388,7 @@ public static class UnityFsBundleRepacker
         bool hashed = bundle.UncompressedDataHash.AsSpan().ContainsAnyExcept((byte)0);
         if (hashed)
         {
-            byte[] sourceMd5 = ComputeStreamMd5(bundle.BlocksStream, 0, originalPayloadLength);
+            byte[] sourceMd5 = ComputeStreamMd5(bundle.BlocksStream, 0, originalPayloadLength, cancellationToken);
             if (!sourceMd5.AsSpan().SequenceEqual(bundle.UncompressedDataHash))
             {
                 throw new NotSupportedException("Unrecognized UnityFS block hash.");
@@ -414,7 +400,7 @@ public static class UnityFsBundleRepacker
             throw new InvalidDataException("At least one UnityFS directory entry mutation is required.");
         }
 
-        var mutationMap = new Dictionary<string, UnityFsStreamEntryMutation>(StringComparer.Ordinal);
+        Dictionary<string, UnityFsStreamEntryMutation> mutationMap = [with(capacity: mutations.Count, comparer: StringComparer.Ordinal)];
         foreach (var m in mutations)
         {
             if (m == null)
@@ -429,15 +415,16 @@ public static class UnityFsBundleRepacker
 
         // Build virtual payload segment plan (no payload bytes materialized in RAM).
         var orderedExisting = nodes.OrderBy(static n => n.offset).ToList();
-        var segments = new List<PayloadSegment>(orderedExisting.Count * 2 + mutations.Count + 2);
-        var updatedNodeByPath = new Dictionary<string, PlannedNode>(nodes.Count + mutations.Count, StringComparer.Ordinal);
-        var addedNodeOrder = new List<string>();
+        List<PayloadSegment> segments = [with(capacity: orderedExisting.Count * 2 + mutations.Count + 2)];
+        Dictionary<string, PlannedNode> updatedNodeByPath = [with(capacity: nodes.Count + mutations.Count, comparer: StringComparer.Ordinal)];
+        List<string> addedNodeOrder = [];
 
         long virtualPos = 0;
         long prevOrigEnd = 0;
         bool prevRemoved = false;
         foreach (var node in orderedExisting)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (mutationMap.Remove(node.path, out var mut) && mut.RemovesUnusedResource)
             {
                 if ((node.flags & 4) != 0 || !node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
@@ -447,24 +434,15 @@ public static class UnityFsBundleRepacker
                 continue;
             }
 
-            if (prevRemoved)
-            {
-                if (virtualPos % 16 != 0 && node.offset % 16 == 0)
-                {
-                    int pad = (int)(16 - (virtualPos % 16));
-                    segments.Add(PayloadSegment.FromZeroPad(pad));
-                    virtualPos = checked(virtualPos + pad);
-                }
-            }
-            else if (node.offset > prevOrigEnd)
+            if (!prevRemoved && node.offset > prevOrigEnd)
             {
                 long gap = node.offset - prevOrigEnd;
                 segments.Add(PayloadSegment.FromSource(prevOrigEnd, gap, nodePath: null));
                 virtualPos = checked(virtualPos + gap);
             }
-            else if (virtualPos % 16 != 0 && node.offset % 16 == 0)
+            if (virtualPos % 16 != 0 && node.offset % 16 == 0)
             {
-                int pad = (int)(16 - (virtualPos % 16));
+                int pad = UnityFsEditLayout.Padding16(virtualPos);
                 segments.Add(PayloadSegment.FromZeroPad(pad));
                 virtualPos = checked(virtualPos + pad);
             }
@@ -472,7 +450,7 @@ public static class UnityFsBundleRepacker
             long newOffset = virtualPos;
             if (mut != null)
             {
-                segments.Add(PayloadSegment.FromMutation(mut, node.path));
+                segments.Add(PayloadSegment.FromMutation(mut, node.path, node));
                 virtualPos = checked(virtualPos + mut.ByteLength);
                 updatedNodeByPath[node.path] = new PlannedNode(node.path, node.flags, newOffset, mut.ByteLength);
             }
@@ -487,7 +465,7 @@ public static class UnityFsBundleRepacker
             prevRemoved = false;
         }
 
-        if (prevOrigEnd < originalPayloadLength)
+        if (!prevRemoved && prevOrigEnd < originalPayloadLength)
         {
             long trailing = originalPayloadLength - prevOrigEnd;
             segments.Add(PayloadSegment.FromSource(prevOrigEnd, trailing, nodePath: null));
@@ -519,7 +497,7 @@ public static class UnityFsBundleRepacker
         }
 
         // Preserve original directory listing order, appending newly added entries at the end.
-        var finalNodeList = new List<PlannedNode>(updatedNodeByPath.Count);
+        List<PlannedNode> finalNodeList = [with(capacity: updatedNodeByPath.Count)];
         foreach (var orig in nodes)
         {
             if (updatedNodeByPath.TryGetValue(orig.path, out var retained)) finalNodeList.Add(retained);
@@ -539,8 +517,8 @@ public static class UnityFsBundleRepacker
 
         try
         {
-            var blocks = new List<(uint UncompressedSize, uint CompressedSize, ushort Flags)>();
-            var expectedNodeSha256 = new Dictionary<string, string>(finalNodeList.Count, StringComparer.Ordinal);
+            List<WrittenBlock> blocks = [with(capacity: bundle.StorageBlocks.Count)];
+            Dictionary<string, string> expectedNodeSha256 = [with(capacity: finalNodeList.Count, comparer: StringComparer.Ordinal)];
             var uncompressedCrc = new SevenZip.CRC();
             using var uncompressedMd5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
 
@@ -554,7 +532,7 @@ public static class UnityFsBundleRepacker
                 FileOptions.SequentialScan))
             {
                 StreamPayloadToCompressedBlocks(
-                    bundle.BlocksStream,
+                    bundle,
                     segments,
                     blocksFs,
                     compression,
@@ -562,7 +540,8 @@ public static class UnityFsBundleRepacker
                     blocks,
                     uncompressedCrc,
                     uncompressedMd5,
-                    expectedNodeSha256);
+                    expectedNodeSha256,
+                    cancellationToken);
                 blocksFs.Flush();
             }
 
@@ -571,87 +550,12 @@ public static class UnityFsBundleRepacker
             string md5Hex = Convert.ToHexStringLower(computedMd5Bytes);
             long compressedBlocksLength = new FileInfo(blocksTempPath).Length;
 
-            // Build blocks-info and directory table.
-            byte[] uncompressedTable = BuildBlocksAndDirectoryTable(
-                hashed ? computedMd5Bytes : new byte[16],
-                blocks,
-                finalNodeList);
-
-            byte[] finalTable = uncompressedTable;
-            ArchiveFlags tableCompressionFlag = ArchiveFlags.BlocksAndDirectoryInfoCombined;
-            if (compression != UnityFsCompressionMode.None)
-            {
-                var lz4Level = compression == UnityFsCompressionMode.Lz4HC ? LZ4Level.L09_HC : LZ4Level.L00_FAST;
-                int maxCompLen = LZ4Codec.MaximumOutputSize(uncompressedTable.Length);
-                byte[] compBuf = ArrayPool<byte>.Shared.Rent(maxCompLen);
-                try
-                {
-                    int compTableLen = LZ4Codec.Encode(uncompressedTable.AsSpan(), compBuf.AsSpan(0, maxCompLen), lz4Level);
-                    if (compTableLen > 0 && compTableLen < uncompressedTable.Length)
-                    {
-                        finalTable = compBuf.AsSpan(0, compTableLen).ToArray();
-                        tableCompressionFlag |= (ArchiveFlags)compression;
-                    }
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(compBuf);
-                }
-            }
-
-            // Assemble final UnityFS container header + table + streamed storage blocks into containerTempPath.
-            uint fileCrc32;
-            long totalFileLength;
-            using (var containerFs = new FileStream(
-                containerTempPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                DefaultChunkSize,
-                FileOptions.SequentialScan))
-            {
-                byte[] headerBytes = BuildUnityFsHeaderBytes(
-                    bundle.m_Header,
-                    finalTable.Length,
-                    uncompressedTable.Length,
-                    tableCompressionFlag,
-                    compressedBlocksLength,
-                    out totalFileLength);
-
-                var fileCrc = new SevenZip.CRC();
-                containerFs.Write(headerBytes, 0, headerBytes.Length);
-                fileCrc.Update(headerBytes, 0, (uint)headerBytes.Length);
-
-                containerFs.Write(finalTable, 0, finalTable.Length);
-                fileCrc.Update(finalTable, 0, (uint)finalTable.Length);
-
-                using (var blocksReadFs = new FileStream(
-                    blocksTempPath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read,
-                    DefaultChunkSize,
-                    FileOptions.SequentialScan))
-                {
-                    byte[] copyBuf = ArrayPool<byte>.Shared.Rent(DefaultChunkSize);
-                    try
-                    {
-                        int read;
-                        while ((read = blocksReadFs.Read(copyBuf, 0, copyBuf.Length)) > 0)
-                        {
-                            containerFs.Write(copyBuf, 0, read);
-                            fileCrc.Update(copyBuf, 0, (uint)read);
-                        }
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(copyBuf);
-                    }
-                }
-
-                containerFs.Flush(flushToDisk: true);
-                fileCrc32 = fileCrc.GetDigest();
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            var table = BuildBlocksAndDirectoryTable(
+                bundle, hashed ? computedMd5Bytes : new byte[16], blocks, finalNodeList, cancellationToken);
+            uint fileCrc32 = WriteContainer(
+                containerTempPath, blocksTempPath, bundle.m_Header.flags, layout, table, compression,
+                compressedBlocksLength, cancellationToken, out long totalFileLength);
 
             TryDeleteQuietly(blocksTempPath);
 
@@ -663,7 +567,11 @@ public static class UnityFsBundleRepacker
                 uncompressedCrc32,
                 hashed ? computedMd5Bytes : null,
                 finalNodeList,
-                expectedNodeSha256);
+                expectedNodeSha256,
+                bundle,
+                blocks,
+                compression,
+                cancellationToken);
 
             verifiedContainerTempPath = containerTempPath;
             return new UnityFsRepackResult(
@@ -690,153 +598,6 @@ public static class UnityFsBundleRepacker
         }
     }
 
-    private static void StreamPayloadToCompressedBlocks(
-        Stream sourcePayloadStream,
-        List<PayloadSegment> segments,
-        Stream blocksDestination,
-        UnityFsCompressionMode compression,
-        int chunkSize,
-        List<(uint UncompressedSize, uint CompressedSize, ushort Flags)> blocks,
-        SevenZip.CRC uncompressedCrc,
-        IncrementalHash uncompressedMd5,
-        Dictionary<string, string> expectedNodeSha256)
-    {
-        byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(chunkSize);
-        byte[]? encodeScratch = compression != UnityFsCompressionMode.None
-            ? ArrayPool<byte>.Shared.Rent(LZ4Codec.MaximumOutputSize(chunkSize))
-            : null;
-        byte[]? zeroBuf = null;
-
-        int buffered = 0;
-        var lz4Level = compression == UnityFsCompressionMode.Lz4HC ? LZ4Level.L09_HC : LZ4Level.L00_FAST;
-        ushort blockCompressionFlag = (ushort)compression;
-
-        void FlushChunk(int count)
-        {
-            if (count <= 0)
-            {
-                return;
-            }
-
-            uncompressedCrc.Update(chunkBuf, 0, (uint)count);
-            uncompressedMd5.AppendData(chunkBuf, 0, count);
-
-            if (compression == UnityFsCompressionMode.None)
-            {
-                blocks.Add((checked((uint)count), checked((uint)count), 0));
-                blocksDestination.Write(chunkBuf, 0, count);
-                return;
-            }
-
-            int encodedLen = LZ4Codec.Encode(
-                chunkBuf.AsSpan(0, count),
-                encodeScratch!.AsSpan(),
-                lz4Level);
-
-            if (encodedLen > 0 && encodedLen < count)
-            {
-                blocks.Add((checked((uint)count), checked((uint)encodedLen), blockCompressionFlag));
-                blocksDestination.Write(encodeScratch!, 0, encodedLen);
-            }
-            else
-            {
-                blocks.Add((checked((uint)count), checked((uint)count), 0));
-                blocksDestination.Write(chunkBuf, 0, count);
-            }
-        }
-
-        void FeedStream(Stream input, long expectedLength, IncrementalHash? nodeHasher)
-        {
-            long remaining = expectedLength;
-            while (remaining > 0)
-            {
-                int space = chunkSize - buffered;
-                int toRead = (int)Math.Min(space, remaining);
-                int read = input.Read(chunkBuf, buffered, toRead);
-                if (read <= 0)
-                {
-                    throw new EndOfStreamException($"Unexpected end of stream while repacking UnityFS payload ({remaining} bytes remaining).");
-                }
-
-                nodeHasher?.AppendData(chunkBuf, buffered, read);
-                buffered += read;
-                remaining -= read;
-
-                if (buffered == chunkSize)
-                {
-                    FlushChunk(buffered);
-                    buffered = 0;
-                }
-            }
-        }
-
-        try
-        {
-            for (int s = 0; s < segments.Count; s++)
-            {
-                var seg = segments[s];
-                IncrementalHash? nodeHasher = seg.NodePath != null
-                    ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256)
-                    : null;
-
-                try
-                {
-                    if (seg.Kind == PayloadSegmentKind.ZeroPad)
-                    {
-                        zeroBuf ??= new byte[16];
-                        int remaining = checked((int)seg.Length);
-                        while (remaining > 0)
-                        {
-                            int space = chunkSize - buffered;
-                            int toCopy = Math.Min(space, Math.Min(remaining, zeroBuf.Length));
-                            Array.Clear(chunkBuf, buffered, toCopy);
-                            buffered += toCopy;
-                            remaining -= toCopy;
-                            if (buffered == chunkSize)
-                            {
-                                FlushChunk(buffered);
-                                buffered = 0;
-                            }
-                        }
-                    }
-                    else if (seg.Kind == PayloadSegmentKind.SourceRange)
-                    {
-                        sourcePayloadStream.Position = seg.SourceOffset;
-                        FeedStream(sourcePayloadStream, seg.Length, nodeHasher);
-                    }
-                    else
-                    {
-                        using var mutStream = seg.Mutation!.OpenReadStream();
-                        FeedStream(mutStream, seg.Length, nodeHasher);
-                    }
-
-                    if (nodeHasher != null && seg.NodePath != null)
-                    {
-                        expectedNodeSha256[seg.NodePath] = Convert.ToHexStringLower(nodeHasher.GetHashAndReset());
-                    }
-                }
-                finally
-                {
-                    nodeHasher?.Dispose();
-                }
-            }
-
-            if (buffered > 0)
-            {
-                FlushChunk(buffered);
-                buffered = 0;
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(chunkBuf);
-            if (encodeScratch != null)
-            {
-                ArrayPool<byte>.Shared.Return(encodeScratch);
-            }
-        }
-    }
-
     private static void VerifyRepackedBundleFileStreaming(
         string bundlePath,
         long expectedFileSize,
@@ -844,7 +605,11 @@ public static class UnityFsBundleRepacker
         uint expectedUncompressedCrc32,
         byte[]? expectedUncompressedMd5,
         List<PlannedNode> expectedNodes,
-        Dictionary<string, string> expectedNodeSha256)
+        Dictionary<string, string> expectedNodeSha256,
+        BundleFile source,
+        List<WrittenBlock> expectedBlocks,
+        UnityFsCompressionMode compression,
+        CancellationToken cancellationToken)
     {
         using var checkFs = new FileStream(bundlePath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan);
         if (checkFs.Length != expectedFileSize)
@@ -859,6 +624,7 @@ public static class UnityFsBundleRepacker
         }
 
         using var checkBundle = OpenStreamingBundle(checkReader, expectedFileSize);
+        VerifyLayout(source, checkBundle, expectedBlocks, compression, expectedUncompressedMd5);
         if (checkBundle.DirectoryNodes.Count != expectedNodes.Count)
         {
             throw new InvalidDataException($"Repacked UnityFS directory node count mismatch: expected {expectedNodes.Count}, found {checkBundle.DirectoryNodes.Count}.");
@@ -883,7 +649,8 @@ public static class UnityFsBundleRepacker
             expectedUncompressedCrc32,
             expectedUncompressedMd5,
             expectedNodes,
-            expectedNodeSha256);
+            expectedNodeSha256,
+            cancellationToken);
     }
 
     private static void VerifyBundlePayloadStream(
@@ -892,7 +659,8 @@ public static class UnityFsBundleRepacker
         uint expectedUncompressedCrc32,
         byte[]? expectedUncompressedMd5,
         List<PlannedNode> expectedNodes,
-        Dictionary<string, string> expectedNodeSha256)
+        Dictionary<string, string> expectedNodeSha256,
+        CancellationToken cancellationToken)
     {
         if (payloadStream.Length != expectedUncompressedSize)
         {
@@ -915,6 +683,7 @@ public static class UnityFsBundleRepacker
             payloadStream.Position = 0;
             while (pos < expectedUncompressedSize)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int toRead = (int)Math.Min(buffer.Length, expectedUncompressedSize - pos);
                 int read = payloadStream.Read(buffer, 0, toRead);
                 if (read <= 0)
@@ -922,7 +691,7 @@ public static class UnityFsBundleRepacker
                     throw new InvalidDataException("Repacked UnityFS payload stream ended prematurely during read-back verification.");
                 }
 
-                crc.Update(buffer, 0, (uint)read);
+                crc.Update(buffer.AsSpan(0, read));
                 md5?.AppendData(buffer, 0, read);
 
                 int bufCursor = 0;
@@ -1009,38 +778,35 @@ public static class UnityFsBundleRepacker
         }
     }
 
-    private static BundleFile OpenStreamingBundle(FileReader plainReader, long streamLength)
+    internal static BundleFile OpenStreamingBundle(FileReader plainReader, long streamLength)
     {
-        var bundle = new BundleFile(
-            plainReader,
-            decompressionCache: null,
-            allowParallelDecompression: false,
-            lowMemoryThresholdOverride: 0L,
-            serializedFilesOnly: false,
-            lazyBlockDecompression: true,
-            limits: UnlimitedReaderLimits);
+        if (streamLength != plainReader.BaseStream.Length)
+            throw new InvalidDataException("UnityFS input length changed during editing.");
+
+        var bundle = BundleFile.OpenForStreamingEdit(plainReader, UnlimitedReaderLimits);
         try
         {
-            if (bundle.m_Header.signature != "UnityFS" || bundle.m_Header.version is < 6 or > 8)
-            {
-                throw new NotSupportedException("Editing requires a UnityFS version 6, 7 or 8 container.");
-            }
-
-            if (bundle.m_Header.size != streamLength
-                || (bundle.m_Header.flags & ArchiveFlags.BlocksAndDirectoryInfoCombined) == 0
-                || (bundle.m_Header.flags & ~(ArchiveFlags.CompressionTypeMask
-                    | ArchiveFlags.BlocksAndDirectoryInfoCombined
-                    | ArchiveFlags.BlocksInfoAtTheEnd
-                    | ArchiveFlags.BlockInfoNeedPaddingAtStart)) != 0)
-            {
-                throw new NotSupportedException("Unsupported UnityFS flags, metadata size or multi-bundle input.");
-            }
-
             if (bundle.BlocksStream == null)
-            {
                 throw new InvalidDataException("UnityFS bundle payload stream is unavailable.");
-            }
+            ValidateDirectoryNodes(bundle.DirectoryNodes, bundle.BlocksStream.Length);
+            return bundle;
+        }
+        catch
+        {
+            bundle.Dispose();
+            throw;
+        }
+    }
 
+    internal static BundleFile OpenMetadataProbe(FileReader plainReader, long streamLength)
+    {
+        if (streamLength != plainReader.BaseStream.Length)
+            throw new InvalidDataException("UnityFS input length changed during probing.");
+
+        var bundle = BundleFile.OpenForMetadataProbe(plainReader, UnlimitedReaderLimits, validateEditLayout: true);
+        try
+        {
+            ValidateDirectoryNodes(bundle.DirectoryNodes, bundle.TotalUncompressedBytes);
             return bundle;
         }
         catch
@@ -1057,7 +823,8 @@ public static class UnityFsBundleRepacker
         Func<BundleFile, IReadOnlyList<UnityFsStreamEntryMutation>> buildMutations,
         UnityFsCompressionMode compression,
         int chunkSize,
-        bool overwriteOutput)
+        bool overwriteOutput,
+        CancellationToken cancellationToken)
     {
         DecryptionProfile matchedProfile = ResolveReversibleProfileOrThrow(sourcePath);
 
@@ -1074,7 +841,7 @@ public static class UnityFsBundleRepacker
 
         try
         {
-            DecryptSourceToTempFile(sourcePath, matchedProfile, originalEncryptedPrefix, decryptedTempPath);
+            DecryptSourceToTempFile(sourcePath, matchedProfile, originalEncryptedPrefix, decryptedTempPath, cancellationToken);
 
             UnityFsRepackResult plainResult;
             List<PlannedNode> expectedNodes;
@@ -1100,31 +867,37 @@ public static class UnityFsBundleRepacker
                     repackedPlainTempPath,
                     compression,
                     chunkSize,
-                    overwriteOutput: true);
+                    overwriteOutput: true,
+                    cancellationToken);
             }
 
-            CaptureBundleNodeHashes(repackedPlainTempPath, out expectedNodes, out expectedNodeSha);
-
-            byte[] repackedPlainBytes = File.ReadAllBytes(repackedPlainTempPath);
-            if (!SymmetricBundleEncryptor.TryEncrypt(
-                    repackedPlainBytes,
-                    matchedProfile,
-                    outputPath,
-                    originalEncryptedPrefix,
-                    out byte[] reEncryptedBytes,
-                    out string? encryptError))
-            {
-                throw new InvalidDataException(
-                    $"Failed to re-encrypt repacked bundle with profile '{matchedProfile.Id}': {encryptError}");
-            }
+            CaptureBundleNodeHashes(repackedPlainTempPath, out expectedNodes, out expectedNodeSha, cancellationToken);
 
             string encTempPath = $"{outputPath}.{runId}.enc.tmp";
+            long encryptedFileSize;
+            uint encryptedFileCrc32;
             try
             {
-                using (var fs = new FileStream(encTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, DefaultChunkSize, FileOptions.SequentialScan))
+                using (var plainFs = new FileStream(repackedPlainTempPath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan))
+                using (var encFs = new FileStream(encTempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, DefaultChunkSize, FileOptions.SequentialScan))
+                using (var crcStream = new Crc32WriteStream(encFs))
                 {
-                    fs.Write(reEncryptedBytes);
-                    fs.Flush(flushToDisk: true);
+                    if (!SymmetricBundleEncryptor.TryEncryptStream(
+                            plainFs,
+                            crcStream,
+                            matchedProfile,
+                            outputPath,
+                            originalEncryptedPrefix,
+                            out encryptedFileSize,
+                            out string? encryptError,
+                            cancellationToken))
+                    {
+                        throw new InvalidDataException(
+                            $"Failed to re-encrypt repacked bundle with profile '{matchedProfile.Id}': {encryptError}");
+                    }
+
+                    encFs.Flush(flushToDisk: true);
+                    encryptedFileCrc32 = crcStream.GetDigest();
                 }
 
                 VerifyEncryptedBundleRoundtripStreaming(
@@ -1133,8 +906,10 @@ public static class UnityFsBundleRepacker
                     plainResult.UncompressedPayloadSize,
                     plainResult.UncompressedPayloadCrc32,
                     expectedNodes,
-                    expectedNodeSha);
+                    expectedNodeSha,
+                    cancellationToken);
 
+                cancellationToken.ThrowIfCancellationRequested();
                 File.Move(encTempPath, outputPath, overwrite: overwriteOutput);
             }
             finally
@@ -1145,11 +920,11 @@ public static class UnityFsBundleRepacker
             return new UnityFsRepackResult(
                 OutputPath: outputPath,
                 CompressionMode: compression,
-                CompressedFileSize: reEncryptedBytes.LongLength,
+                CompressedFileSize: encryptedFileSize,
                 UncompressedPayloadSize: plainResult.UncompressedPayloadSize,
                 StorageBlockCount: plainResult.StorageBlockCount,
                 UncompressedPayloadCrc32: plainResult.UncompressedPayloadCrc32,
-                FileCrc32: ComputeCrc32(reEncryptedBytes))
+                FileCrc32: encryptedFileCrc32)
             {
                 ReEncryptedProfileId = matchedProfile.Id,
                 UncompressedPayloadMd5Hex = plainResult.UncompressedPayloadMd5Hex,
@@ -1161,34 +936,6 @@ public static class UnityFsBundleRepacker
             TryDeleteQuietly(decryptedTempPath);
             TryDeleteQuietly(repackedPlainTempPath);
         }
-    }
-
-    private static UnityFsRepackResult RepackEncryptedBundle(
-        string sourcePath,
-        string outputPath,
-        long sourceLength,
-        Func<BundleFile, ReadOnlySpan<byte>, IReadOnlyList<UnityFsEntryMutation>> buildMutations,
-        UnityFsCompressionMode compression,
-        int chunkSize)
-    {
-        return RepackEncryptedBundleStreaming(
-            sourcePath,
-            outputPath,
-            sourceLength,
-            bundle =>
-            {
-                var originalPayload = GetBundlePayload(bundle);
-                ValidateDirectoryNodes(bundle.DirectoryNodes, originalPayload.Length);
-                var rawMutations = buildMutations(bundle, originalPayload);
-                if (rawMutations == null || rawMutations.Count == 0)
-                {
-                    throw new InvalidDataException("At least one UnityFS directory entry mutation is required.");
-                }
-                return ConvertToStreamMutations(rawMutations);
-            },
-            compression,
-            chunkSize,
-            overwriteOutput: false);
     }
 
     private static DecryptionProfile ResolveReversibleProfileOrThrow(string sourcePath)
@@ -1219,7 +966,8 @@ public static class UnityFsBundleRepacker
         string sourcePath,
         DecryptionProfile matchedProfile,
         byte[] originalEncryptedPrefix,
-        string decryptedTempPath)
+        string decryptedTempPath,
+        CancellationToken cancellationToken)
     {
         using var encryptedStream = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         encryptedStream.ReadExactly(originalEncryptedPrefix);
@@ -1242,6 +990,7 @@ public static class UnityFsBundleRepacker
                 int read;
                 while ((read = transformed.Read(buf, 0, buf.Length)) > 0)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     dst.Write(buf, 0, read);
                 }
             }
@@ -1256,7 +1005,8 @@ public static class UnityFsBundleRepacker
     private static void CaptureBundleNodeHashes(
         string plainBundlePath,
         out List<PlannedNode> plannedNodes,
-        out Dictionary<string, string> nodeSha256)
+        out Dictionary<string, string> nodeSha256,
+        CancellationToken cancellationToken)
     {
         using var fs = new FileStream(plainBundlePath, FileMode.Open, FileAccess.Read, FileShare.Read, DefaultChunkSize, FileOptions.SequentialScan);
         using var reader = FileReader.OpenPlain(plainBundlePath, fs);
@@ -1265,6 +1015,7 @@ public static class UnityFsBundleRepacker
         nodeSha256 = new Dictionary<string, string>(bundle.DirectoryNodes.Count, StringComparer.Ordinal);
         foreach (var n in bundle.DirectoryNodes)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             plannedNodes.Add(new PlannedNode(n.path, n.flags, n.offset, n.size));
             nodeSha256[n.path] = ExternalResourceStreamPatcher.ComputeRangeSha256(bundle.BlocksStream!, n.offset, n.size);
         }
@@ -1276,7 +1027,8 @@ public static class UnityFsBundleRepacker
         long expectedUncompressedSize,
         uint expectedUncompressedCrc32,
         List<PlannedNode> expectedNodes,
-        Dictionary<string, string> expectedNodeSha256)
+        Dictionary<string, string> expectedNodeSha256,
+        CancellationToken cancellationToken)
     {
         using var fs = File.Open(encryptedFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         Stream? decrypted = DecryptionHelper.CheckAndDecryptStream(fs, logicalOutputPath, out string? providerId, out _);
@@ -1322,70 +1074,11 @@ public static class UnityFsBundleRepacker
             expectedUncompressedCrc32,
             expectedUncompressedMd5: null,
             expectedNodes,
-            expectedNodeSha256);
+            expectedNodeSha256,
+            cancellationToken);
     }
 
-    private static byte[] BuildBlocksAndDirectoryTable(
-        byte[] hash16Bytes,
-        List<(uint UncompressedSize, uint CompressedSize, ushort Flags)> blocks,
-        List<PlannedNode> finalNodeList)
-    {
-        using var tableMs = new MemoryStream(16 + 8 + blocks.Count * 10 + finalNodeList.Count * 64);
-        tableMs.Write(hash16Bytes, 0, 16);
-        WriteInt32BE(tableMs, blocks.Count);
-        foreach (var blk in blocks)
-        {
-            WriteUInt32BE(tableMs, blk.UncompressedSize);
-            WriteUInt32BE(tableMs, blk.CompressedSize);
-            WriteUInt16BE(tableMs, blk.Flags);
-        }
-
-        WriteInt32BE(tableMs, finalNodeList.Count);
-        foreach (var node in finalNodeList)
-        {
-            WriteInt64BE(tableMs, node.Offset);
-            WriteInt64BE(tableMs, node.Size);
-            WriteUInt32BE(tableMs, node.Flags);
-            WriteNullTerminatedUtf8(tableMs, node.Path);
-        }
-
-        return tableMs.ToArray();
-    }
-
-    private static byte[] BuildUnityFsHeaderBytes(
-        BundleFile.Header sourceHeader,
-        int finalTableLength,
-        int uncompressedTableLength,
-        ArchiveFlags tableCompressionFlag,
-        long compressedBlocksLength,
-        out long totalFileLength)
-    {
-        using var headerMs = new MemoryStream(128);
-        headerMs.Write("UnityFS\0"u8);
-        WriteUInt32BE(headerMs, sourceHeader.version);
-        WriteNullTerminatedUtf8(headerMs, sourceHeader.unityVersion);
-        WriteNullTerminatedUtf8(headerMs, sourceHeader.unityRevision);
-        long sizeFieldPos = headerMs.Position;
-        WriteInt64BE(headerMs, 0);
-        WriteUInt32BE(headerMs, checked((uint)finalTableLength));
-        WriteUInt32BE(headerMs, checked((uint)uncompressedTableLength));
-        WriteUInt32BE(headerMs, (uint)tableCompressionFlag);
-
-        if (sourceHeader.version >= 7)
-        {
-            while (headerMs.Position % 16 != 0)
-            {
-                headerMs.WriteByte(0);
-            }
-        }
-
-        totalFileLength = checked(headerMs.Length + finalTableLength + compressedBlocksLength);
-        headerMs.Position = sizeFieldPos;
-        WriteInt64BE(headerMs, totalFileLength);
-        return headerMs.ToArray();
-    }
-
-    private static List<UnityFsStreamEntryMutation> ConvertToStreamMutations(IReadOnlyList<UnityFsEntryMutation> rawMutations)
+    internal static List<UnityFsStreamEntryMutation> ConvertToStreamMutations(IReadOnlyList<UnityFsEntryMutation> rawMutations)
     {
         var result = new List<UnityFsStreamEntryMutation>(rawMutations.Count);
         foreach (var m in rawMutations)
@@ -1408,7 +1101,7 @@ public static class UnityFsBundleRepacker
         return result;
     }
 
-    private static byte[] ComputeStreamMd5(Stream stream, long offset, long length)
+    private static byte[] ComputeStreamMd5(Stream stream, long offset, long length, CancellationToken cancellationToken)
     {
         stream.Position = offset;
         using var md5 = IncrementalHash.CreateHash(HashAlgorithmName.MD5);
@@ -1418,6 +1111,7 @@ public static class UnityFsBundleRepacker
             long remaining = length;
             while (remaining > 0)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int toRead = (int)Math.Min(buffer.Length, remaining);
                 int read = stream.Read(buffer, 0, toRead);
                 if (read <= 0)
@@ -1435,16 +1129,16 @@ public static class UnityFsBundleRepacker
         }
     }
 
-    internal static ReadOnlySpan<byte> GetBundlePayload(BundleFile bundle)
+    internal static ReadOnlySpan<byte> GetBundlePayload(BundleFile bundle, CancellationToken cancellationToken = default)
     {
-        if (bundle.BlocksStream is MemoryStream ms)
+        if (bundle.BlocksStream is MemoryStream ms && ms.TryGetBuffer(out var buffer))
         {
-            return ms.GetBuffer().AsSpan(0, checked((int)ms.Length));
+            return buffer.AsSpan();
         }
 
         if (bundle.BlocksStream == null)
         {
-            return ReadOnlySpan<byte>.Empty;
+            throw new InvalidDataException("UnityFS bundle payload stream is unavailable.");
         }
 
         long len = bundle.BlocksStream.Length;
@@ -1455,7 +1149,13 @@ public static class UnityFsBundleRepacker
 
         byte[] bytes = new byte[(int)len];
         bundle.BlocksStream.Position = 0;
-        bundle.BlocksStream.ReadExactly(bytes);
+        for (int offset = 0; offset < bytes.Length;)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int count = Math.Min(DefaultChunkSize, bytes.Length - offset);
+            bundle.BlocksStream.ReadExactly(bytes.AsSpan(offset, count));
+            offset += count;
+        }
         return bytes;
     }
 
@@ -1473,7 +1173,7 @@ public static class UnityFsBundleRepacker
         long previousEnd = 0;
         foreach (var node in nodes.OrderBy(static n => n.offset))
         {
-            if (string.IsNullOrEmpty(node.path) || node.path.Contains('\uFFFD') || node.path.Length >= 32767)
+            if (string.IsNullOrEmpty(node.path) || node.path.Contains('\uFFFD') || node.path.Contains('\0'))
             {
                 throw new InvalidDataException("Invalid UnityFS entry name.");
             }
@@ -1485,28 +1185,7 @@ public static class UnityFsBundleRepacker
         }
     }
 
-    public static uint ComputeCrc32(ReadOnlySpan<byte> data)
-    {
-        var crc = new SevenZip.CRC();
-        int bufLen = Math.Min(DefaultChunkSize, Math.Max(1, data.Length));
-        byte[] chunk = ArrayPool<byte>.Shared.Rent(bufLen);
-        try
-        {
-            int offset = 0;
-            while (offset < data.Length)
-            {
-                int count = Math.Min(bufLen, data.Length - offset);
-                data.Slice(offset, count).CopyTo(chunk);
-                crc.Update(chunk, 0, (uint)count);
-                offset += count;
-            }
-            return crc.GetDigest();
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(chunk);
-        }
-    }
+    public static uint ComputeCrc32(ReadOnlySpan<byte> data) => SevenZip.CRC.CalculateDigest(data);
 
     public static uint ComputeCrc32(Stream stream)
     {
@@ -1523,7 +1202,7 @@ public static class UnityFsBundleRepacker
             int read;
             while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
             {
-                crc.Update(buffer, 0, (uint)read);
+                crc.Update(buffer.AsSpan(0, read));
             }
             return crc.GetDigest();
         }
@@ -1556,11 +1235,50 @@ public static class UnityFsBundleRepacker
         return ComputeCrc32(decryptedBundle.BlocksStream!);
     }
 
-    private static void ValidateChunkSize(int chunkSize)
+    private static void ValidateCompressionAndChunkSize(UnityFsCompressionMode compression, int chunkSize)
     {
+        if (compression is not (UnityFsCompressionMode.None or UnityFsCompressionMode.Lz4 or UnityFsCompressionMode.Lz4HC or UnityFsCompressionMode.Zstd))
+            throw new ArgumentOutOfRangeException(nameof(compression), "Unsupported UnityFS compression mode.");
         if (chunkSize < 4096 || chunkSize > 16 * 1024 * 1024)
         {
             throw new ArgumentOutOfRangeException(nameof(chunkSize), "Chunk size must be between 4 KiB and 16 MiB.");
+        }
+    }
+
+    private sealed class Crc32WriteStream(Stream inner) : Stream
+    {
+        private readonly SevenZip.CRC _crc = new();
+
+        public uint GetDigest() => _crc.GetDigest();
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Write(buffer.AsSpan(offset, count));
+        }
+
+        public override void Write(ReadOnlySpan<byte> buffer)
+        {
+            if (buffer.IsEmpty)
+            {
+                return;
+            }
+            inner.Write(buffer);
+            _crc.Update(buffer);
+        }
+
+        public override void WriteByte(byte value)
+        {
+            inner.WriteByte(value);
+            _crc.UpdateByte(value);
         }
     }
 
@@ -1624,10 +1342,11 @@ public static class UnityFsBundleRepacker
 
     private readonly struct PayloadSegment
     {
-        private PayloadSegment(PayloadSegmentKind kind, long sourceOffset, long length, UnityFsStreamEntryMutation? mutation, string? nodePath)
+        private PayloadSegment(PayloadSegmentKind kind, long sourceOffset, long length, UnityFsStreamEntryMutation? mutation, string? nodePath, long originalLength = 0)
         {
             Kind = kind;
             SourceOffset = sourceOffset;
+            OriginalLength = originalLength;
             Length = length;
             Mutation = mutation;
             NodePath = nodePath;
@@ -1635,17 +1354,18 @@ public static class UnityFsBundleRepacker
 
         public PayloadSegmentKind Kind { get; }
         public long SourceOffset { get; }
+        public long OriginalLength { get; }
         public long Length { get; }
         public UnityFsStreamEntryMutation? Mutation { get; }
         public string? NodePath { get; }
 
         public static PayloadSegment FromSource(long sourceOffset, long length, string? nodePath) =>
-            new(PayloadSegmentKind.SourceRange, sourceOffset, length, null, nodePath);
+            new(PayloadSegmentKind.SourceRange, sourceOffset, length, null, nodePath, length);
 
         public static PayloadSegment FromZeroPad(int padLength) =>
             new(PayloadSegmentKind.ZeroPad, 0, padLength, null, null);
 
-        public static PayloadSegment FromMutation(UnityFsStreamEntryMutation mutation, string nodePath) =>
-            new(PayloadSegmentKind.Mutation, 0, mutation.ByteLength, mutation, nodePath);
+        public static PayloadSegment FromMutation(UnityFsStreamEntryMutation mutation, string nodePath, BundleFile.Node? source = null) =>
+            new(PayloadSegmentKind.Mutation, source?.offset ?? 0, mutation.ByteLength, mutation, nodePath, source?.size ?? 0);
     }
 }

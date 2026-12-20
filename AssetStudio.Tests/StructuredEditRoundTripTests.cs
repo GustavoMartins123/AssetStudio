@@ -1191,7 +1191,7 @@ public sealed class StructuredEditRoundTripTests
     {
         var reg = AssetEditCapabilityRegistry.Default;
 
-        // Unsupported SerializedFile format versions (17 / 21 / 28)
+        // Legacy formats remain read-only. SharedTypeTrees requires a matching engine generation.
         var fmt17 = reg.Assess(ClassIDType.TextAsset, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, true, ContainerCompressionKind.Lz4, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ReplaceTextAsset);
         Assert.Equal(EditSupportLevel.ReadOnly, fmt17.SupportLevel);
 
@@ -1199,10 +1199,20 @@ public sealed class StructuredEditRoundTripTests
         Assert.Equal(EditSupportLevel.ReadOnly, fmt21.SupportLevel);
 
         var fmt28 = reg.Assess(ClassIDType.TextAsset, "7000.0.0a22", SerializedFileFormatVersion.SharedTypeTrees, true, ContainerCompressionKind.Lz4, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ReplaceTextAsset);
-        Assert.Equal(EditSupportLevel.ReadOnly, fmt28.SupportLevel);
+        Assert.Equal(EditSupportLevel.Supported, fmt28.SupportLevel);
+        foreach (int unsupported in new[] { 24, 25, 27, 29 })
+        {
+            var assessment = reg.Assess(ClassIDType.TextAsset, "7000.0.0a22", (SerializedFileFormatVersion)unsupported,
+                true, ContainerCompressionKind.Lz4, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ReplaceTextAsset);
+            Assert.Equal(EditSupportLevel.ReadOnly, assessment.SupportLevel);
+        }
+        Assert.Equal(EditSupportLevel.ReadOnly, reg.Assess(fmt28.Query with { UnityVersion = "6000.7.1f1" }).SupportLevel);
 
-        // Unsupported compression kinds
-        foreach (var badComp in new[] { ContainerCompressionKind.Unknown, ContainerCompressionKind.Lzham, ContainerCompressionKind.Zstd, ContainerCompressionKind.GZip, ContainerCompressionKind.Brotli })
+        // Zstd repacking is now natively supported; other unsupported compression kinds remain ReadOnly
+        var zstdComp = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.Zstd, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ReplaceTextAsset);
+        Assert.Equal(EditSupportLevel.Supported, zstdComp.SupportLevel);
+
+        foreach (var badComp in new[] { ContainerCompressionKind.Unknown, ContainerCompressionKind.Lzham, ContainerCompressionKind.GZip, ContainerCompressionKind.Brotli })
         {
             var res = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, badComp, ContainerStorageKind.UnityFsBundle, AssetEditCommandKind.ReplaceTextAsset);
             Assert.Equal(EditSupportLevel.ReadOnly, res.SupportLevel);
@@ -1224,9 +1234,18 @@ public sealed class StructuredEditRoundTripTests
             Assert.Equal(EditSupportLevel.ReadOnly, res.SupportLevel);
         }
 
-        // Big-endian, editor NoTarget, and negative/out-of-bounds object ranges
-        var bigEndian = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ReplaceTextAsset, isLittleEndian: false);
-        Assert.Equal(EditSupportLevel.ReadOnly, bigEndian.SupportLevel);
+        // Big-endian edits are supported on formats 22/23/26/28 across specialized editors; legacy formats remain ReadOnly
+        var bigEndianText = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ReplaceTextAsset, isLittleEndian: false);
+        Assert.Equal(EditSupportLevel.Supported, bigEndianText.SupportLevel);
+
+        var bigEndianTransformSupported = reg.Assess(ClassIDType.Transform, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ModifyTransform, isLittleEndian: false);
+        Assert.Equal(EditSupportLevel.Supported, bigEndianTransformSupported.SupportLevel);
+
+        var bigEndianLegacy17 = reg.Assess(ClassIDType.Transform, "5.6.7f1", SerializedFileFormatVersion.RefactorTypeData, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ModifyTransform, isLittleEndian: false);
+        Assert.Equal(EditSupportLevel.ReadOnly, bigEndianLegacy17.SupportLevel);
+
+        var bigEndianLegacy21 = reg.Assess(ClassIDType.Transform, "2019.4.41f2", SerializedFileFormatVersion.StoresTypeDependencies, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ModifyTransform, isLittleEndian: false);
+        Assert.Equal(EditSupportLevel.ReadOnly, bigEndianLegacy21.SupportLevel);
 
         var noTarget = reg.Assess(ClassIDType.TextAsset, "6000.5.10f1", SerializedFileFormatVersion.ExtractableTypeTree, true, ContainerCompressionKind.None, ContainerStorageKind.StandaloneSerializedFile, AssetEditCommandKind.ReplaceTextAsset, targetPlatform: BuildTarget.NoTarget);
         Assert.Equal(EditSupportLevel.ReadOnly, noTarget.SupportLevel);

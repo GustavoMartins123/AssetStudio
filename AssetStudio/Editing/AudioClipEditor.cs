@@ -1,11 +1,12 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
-using System.Text;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -52,6 +53,10 @@ public sealed class AudioClipReplacementSpec
         0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
     };
 
+    private byte[]? _payloadBytes;
+    private readonly string? _payloadFilePath;
+    private readonly long _payloadLength;
+
     public AudioClipReplacementSpec(
         int channels,
         int frequency,
@@ -61,6 +66,59 @@ public sealed class AudioClipReplacementSpec
         byte[] payloadBytes,
         bool? writeToStreamedResource = null,
         string? resourceFileName = null)
+    {
+        ValidateCommonAudioParameters(channels, frequency, bitsPerSample, lengthSeconds);
+        if (payloadBytes == null || payloadBytes.Length == 0)
+        {
+            throw new ArgumentException("Replacement audio payload cannot be empty.", nameof(payloadBytes));
+        }
+
+        Channels = channels;
+        Frequency = frequency;
+        BitsPerSample = bitsPerSample;
+        LengthSeconds = lengthSeconds;
+        CompressionFormat = compressionFormat;
+        _payloadBytes = payloadBytes;
+        _payloadFilePath = null;
+        _payloadLength = payloadBytes.LongLength;
+        WriteToStreamedResource = writeToStreamedResource;
+        ResourceFileName = resourceFileName;
+    }
+
+    private AudioClipReplacementSpec(
+        int channels,
+        int frequency,
+        int bitsPerSample,
+        float lengthSeconds,
+        AudioCompressionFormat compressionFormat,
+        string payloadFilePath,
+        long payloadLength,
+        bool? writeToStreamedResource,
+        string? resourceFileName)
+    {
+        ValidateCommonAudioParameters(channels, frequency, bitsPerSample, lengthSeconds);
+        if (string.IsNullOrWhiteSpace(payloadFilePath))
+        {
+            throw new ArgumentException("Replacement audio file path cannot be empty.", nameof(payloadFilePath));
+        }
+        if (payloadLength <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(payloadLength), "Replacement audio payload cannot be empty.");
+        }
+
+        Channels = channels;
+        Frequency = frequency;
+        BitsPerSample = bitsPerSample;
+        LengthSeconds = lengthSeconds;
+        CompressionFormat = compressionFormat;
+        _payloadBytes = null;
+        _payloadFilePath = payloadFilePath;
+        _payloadLength = payloadLength;
+        WriteToStreamedResource = writeToStreamedResource;
+        ResourceFileName = resourceFileName;
+    }
+
+    private static void ValidateCommonAudioParameters(int channels, int frequency, int bitsPerSample, float lengthSeconds)
     {
         if (channels < 1 || channels > 16)
         {
@@ -78,19 +136,6 @@ public sealed class AudioClipReplacementSpec
         {
             throw new ArgumentOutOfRangeException(nameof(lengthSeconds), "Audio clip duration must be a finite positive number.");
         }
-        if (payloadBytes == null || payloadBytes.Length == 0)
-        {
-            throw new ArgumentException("Replacement audio payload cannot be empty.", nameof(payloadBytes));
-        }
-
-        Channels = channels;
-        Frequency = frequency;
-        BitsPerSample = bitsPerSample;
-        LengthSeconds = lengthSeconds;
-        CompressionFormat = compressionFormat;
-        PayloadBytes = payloadBytes;
-        WriteToStreamedResource = writeToStreamedResource;
-        ResourceFileName = resourceFileName;
     }
 
     public int Channels { get; }
@@ -98,9 +143,39 @@ public sealed class AudioClipReplacementSpec
     public int BitsPerSample { get; }
     public float LengthSeconds { get; }
     public AudioCompressionFormat CompressionFormat { get; }
-    public byte[] PayloadBytes { get; }
+    public string? PayloadFilePath => _payloadFilePath;
+    public long PayloadLength => _payloadLength;
+    public byte[] PayloadBytes => _payloadBytes ??= LoadPayloadBytesFromFile();
     public bool? WriteToStreamedResource { get; }
     public string? ResourceFileName { get; }
+
+    internal bool IsFileBacked => _payloadFilePath != null;
+
+    internal Stream OpenPayloadStream()
+    {
+        if (_payloadFilePath != null)
+        {
+            return new FileStream(
+                _payloadFilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read,
+                StreamCopyHelper.DefaultBufferSize,
+                FileOptions.SequentialScan);
+        }
+
+        return new ReadOnlyMemoryStream(_payloadBytes!);
+    }
+
+    private byte[] LoadPayloadBytesFromFile()
+    {
+        byte[] bytes = AudioClipEditor.ReadBoundedFile(_payloadFilePath!);
+        if (bytes.LongLength != _payloadLength)
+        {
+            throw new InvalidDataException($"FSB5 payload file length changed ({bytes.LongLength} vs expected {_payloadLength}).");
+        }
+        return bytes;
+    }
 
     public static AudioClipReplacementSpec FromWavFile(
         string wavFilePath,
@@ -310,6 +385,48 @@ public sealed class AudioClipReplacementSpec
     }
 
     /// <summary>
+    /// Parses only the header of an FMOD FSB5 file on disk without reading the sample payload into memory,
+    /// storing a file-backed reference so sidecar/CAB patching streams directly from disk.
+    /// </summary>
+    public static AudioClipReplacementSpec FromFsb5File(
+        string fsb5FilePath,
+        bool? writeToStreamedResource = null,
+        string? resourceFileName = null)
+    {
+        if (string.IsNullOrWhiteSpace(fsb5FilePath))
+        {
+            throw new ArgumentException("FSB5 file path is required.", nameof(fsb5FilePath));
+        }
+
+        string fullPath = Path.GetFullPath(fsb5FilePath);
+        using var fs = new FileStream(
+            fullPath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.Read,
+            4096,
+            FileOptions.SequentialScan);
+        if (fs.Length <= 0)
+        {
+            throw new InvalidDataException("FSB5 audio file cannot be empty.");
+        }
+
+        var parsed = ParseFsb5Header(fs, subsoundIndex: 0);
+        float lengthSeconds = (float)((double)parsed.SampleCount / parsed.Frequency);
+
+        return new AudioClipReplacementSpec(
+            channels: parsed.Channels,
+            frequency: parsed.Frequency,
+            bitsPerSample: parsed.BitsPerSample,
+            lengthSeconds: lengthSeconds,
+            compressionFormat: parsed.CompressionFormat,
+            payloadFilePath: fullPath,
+            payloadLength: fs.Length,
+            writeToStreamedResource: writeToStreamedResource,
+            resourceFileName: resourceFileName);
+    }
+
+    /// <summary>
     /// Parses an existing FMOD FSB5 container header and extracts channel count, sample rate,
     /// sample duration, bits per sample, and Unity <see cref="AudioCompressionFormat"/>.
     /// </summary>
@@ -341,8 +458,75 @@ public sealed class AudioClipReplacementSpec
         int Channels,
         int Frequency,
         uint SampleCount,
-        int SampleDataOffset,
-        int SampleDataSize);
+        long SampleDataOffset,
+        long SampleDataSize);
+
+    private const int MaxFsb5SampleHeadersBytes = 64 * 1024 * 1024;
+
+    internal static ParsedFsb5Info ParseFsb5Header(Stream stream, int subsoundIndex)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (!stream.CanSeek)
+        {
+            throw new ArgumentException("FSB5 stream must be seekable.", nameof(stream));
+        }
+
+        long totalLength = stream.Length;
+        if (totalLength < 60)
+        {
+            throw new InvalidDataException("Input is not a valid FSB5 audio container.");
+        }
+
+        stream.Position = 0;
+        Span<byte> fixedHeader = stackalloc byte[64];
+        stream.ReadExactly(fixedHeader.Slice(0, 60));
+
+        if (BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(0, 4)) != Fsb5Magic)
+        {
+            throw new InvalidDataException("Input is not a valid FSB5 audio container.");
+        }
+
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(4, 4));
+        if (version > 1)
+        {
+            throw new NotSupportedException($"Unsupported FSB5 version {version}.");
+        }
+
+        int headerSize = version == 0 ? 64 : 60;
+        if (totalLength < headerSize)
+        {
+            throw new InvalidDataException("FSB5 header is truncated.");
+        }
+        if (headerSize == 64)
+        {
+            stream.ReadExactly(fixedHeader.Slice(60, 4));
+        }
+
+        uint sizeOfSampleHeaders = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(12, 4));
+        long sampleHeadersEnd = (long)headerSize + sizeOfSampleHeaders;
+        if (sizeOfSampleHeaders > MaxFsb5SampleHeadersBytes || sampleHeadersEnd > totalLength)
+        {
+            throw new InvalidDataException("FSB5 container header bounds are invalid.");
+        }
+
+        int shLen = checked((int)sizeOfSampleHeaders);
+        byte[] rented = shLen > 0 ? ArrayPool<byte>.Shared.Rent(shLen) : Array.Empty<byte>();
+        try
+        {
+            if (shLen > 0)
+            {
+                stream.ReadExactly(rented.AsSpan(0, shLen));
+            }
+            return ParseFsb5HeaderCore(fixedHeader.Slice(0, headerSize), rented.AsSpan(0, shLen), totalLength, subsoundIndex);
+        }
+        finally
+        {
+            if (shLen > 0)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
 
     internal static ParsedFsb5Info ParseFsb5Header(ReadOnlySpan<byte> fsb5Bytes, int subsoundIndex)
     {
@@ -357,17 +541,54 @@ public sealed class AudioClipReplacementSpec
             throw new NotSupportedException($"Unsupported FSB5 version {version}.");
         }
 
-        uint headerSize = version == 0 ? 64u : 60u;
+        int headerSize = version == 0 ? 64 : 60;
         if (fsb5Bytes.Length < headerSize)
         {
             throw new InvalidDataException("FSB5 header is truncated.");
         }
 
-        uint numSamples = BinaryPrimitives.ReadUInt32LittleEndian(fsb5Bytes.Slice(8, 4));
         uint sizeOfSampleHeaders = BinaryPrimitives.ReadUInt32LittleEndian(fsb5Bytes.Slice(12, 4));
-        uint sizeOfNameTable = BinaryPrimitives.ReadUInt32LittleEndian(fsb5Bytes.Slice(16, 4));
-        uint sizeOfData = BinaryPrimitives.ReadUInt32LittleEndian(fsb5Bytes.Slice(20, 4));
-        uint codec = BinaryPrimitives.ReadUInt32LittleEndian(fsb5Bytes.Slice(24, 4));
+        long sampleHeadersEnd = (long)headerSize + sizeOfSampleHeaders;
+        if (sampleHeadersEnd > fsb5Bytes.Length)
+        {
+            throw new InvalidDataException("FSB5 container header bounds or subsound index are invalid.");
+        }
+
+        return ParseFsb5HeaderCore(
+            fsb5Bytes.Slice(0, headerSize),
+            fsb5Bytes.Slice(headerSize, checked((int)sizeOfSampleHeaders)),
+            fsb5Bytes.Length,
+            subsoundIndex);
+    }
+
+    internal static ParsedFsb5Info ParseFsb5HeaderCore(
+        ReadOnlySpan<byte> fixedHeader,
+        ReadOnlySpan<byte> sampleHeaders,
+        long totalContainerLength,
+        int subsoundIndex)
+    {
+        if (fixedHeader.Length < 60 || BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(0, 4)) != Fsb5Magic)
+        {
+            throw new InvalidDataException("Input is not a valid FSB5 audio container.");
+        }
+
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(4, 4));
+        if (version > 1)
+        {
+            throw new NotSupportedException($"Unsupported FSB5 version {version}.");
+        }
+
+        uint headerSize = version == 0 ? 64u : 60u;
+        if (fixedHeader.Length < headerSize)
+        {
+            throw new InvalidDataException("FSB5 header is truncated.");
+        }
+
+        uint numSamples = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(8, 4));
+        uint sizeOfSampleHeaders = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(12, 4));
+        uint sizeOfNameTable = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(16, 4));
+        uint sizeOfData = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(20, 4));
+        uint codec = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.Slice(24, 4));
 
         long sampleHeadersEnd = (long)headerSize + sizeOfSampleHeaders;
         long audioDataStart = sampleHeadersEnd + sizeOfNameTable;
@@ -375,8 +596,9 @@ public sealed class AudioClipReplacementSpec
             || subsoundIndex < 0
             || subsoundIndex >= numSamples
             || (long)numSamples * 8 > sizeOfSampleHeaders
-            || sampleHeadersEnd > fsb5Bytes.Length
-            || audioDataStart > fsb5Bytes.Length)
+            || sampleHeaders.Length < sizeOfSampleHeaders
+            || sampleHeadersEnd > totalContainerLength
+            || audioDataStart > totalContainerLength)
         {
             throw new InvalidDataException("FSB5 container header bounds or subsound index are invalid.");
         }
@@ -399,24 +621,24 @@ public sealed class AudioClipReplacementSpec
             _ => throw new NotSupportedException($"Unsupported FSB5 audio codec id {codec}.")
         };
 
-        int cursor = checked((int)headerSize);
-        int sampleHeadersEndInt = checked((int)sampleHeadersEnd);
-        var entries = new (int Channels, int Frequency, uint SampleCount, uint DataOffset)[numSamples];
+        int cursor = 0;
+        int sampleHeadersLen = checked((int)sizeOfSampleHeaders);
+        var entries = new (int Channels, int Frequency, uint SampleCount, ulong DataOffset)[numSamples];
 
         for (int i = 0; i < numSamples; i++)
         {
-            if (cursor + 8 > sampleHeadersEndInt)
+            if (cursor + 8 > sampleHeadersLen)
             {
                 throw new InvalidDataException("FSB5 sample header table is truncated.");
             }
 
-            ulong raw = BinaryPrimitives.ReadUInt64LittleEndian(fsb5Bytes.Slice(cursor, 8));
+            ulong raw = BinaryPrimitives.ReadUInt64LittleEndian(sampleHeaders.Slice(cursor, 8));
             cursor += 8;
 
             bool hasAnyChunks = (raw & 1UL) != 0;
             uint freqId = (uint)((raw >> 1) & 0xFu);
             int chBits = (int)((raw >> 5) & 0x3u);
-            uint dataOffset = checked((uint)(((raw >> 7) & 0x7FFFFFFUL) * 32UL));
+            ulong dataOffset = ((raw >> 7) & 0x7FFFFFFUL) * 32UL;
             uint sampleCount = (uint)((raw >> 34) & 0x3FFFFFFFUL);
 
             int channels = chBits switch
@@ -437,23 +659,23 @@ public sealed class AudioClipReplacementSpec
                 bool moreChunks = true;
                 while (moreChunks)
                 {
-                    if (cursor + 4 > sampleHeadersEndInt)
+                    if (cursor + 4 > sampleHeadersLen)
                     {
                         throw new InvalidDataException("FSB5 sample metadata chunk header is truncated.");
                     }
 
-                    uint rawChunk = BinaryPrimitives.ReadUInt32LittleEndian(fsb5Bytes.Slice(cursor, 4));
+                    uint rawChunk = BinaryPrimitives.ReadUInt32LittleEndian(sampleHeaders.Slice(cursor, 4));
                     cursor += 4;
 
                     moreChunks = (rawChunk & 1u) != 0;
                     uint chunkSize = (rawChunk >> 1) & 0xFFFFFFu;
                     uint chunkType = (rawChunk >> 25) & 0x7Fu;
-                    if (chunkSize > (uint)(sampleHeadersEndInt - cursor))
+                    if (chunkSize > (uint)(sampleHeadersLen - cursor))
                     {
                         throw new InvalidDataException("FSB5 sample metadata chunk exceeds sample header table.");
                     }
 
-                    var chunkData = fsb5Bytes.Slice(cursor, checked((int)chunkSize));
+                    var chunkData = sampleHeaders.Slice(cursor, checked((int)chunkSize));
                     cursor += checked((int)chunkSize);
 
                     if (chunkType == Fsb5ChunkChannels && chunkData.Length >= 1)
@@ -476,13 +698,13 @@ public sealed class AudioClipReplacementSpec
             throw new InvalidDataException("FSB5 subsound metadata contains invalid channel count, frequency, or sample count.");
         }
 
-        long sampleOffset64 = audioDataStart + selected.DataOffset;
+        long sampleOffset64 = checked(audioDataStart + (long)selected.DataOffset);
         long nextOffset = subsoundIndex + 1 < entries.Length
-            ? entries[subsoundIndex + 1].DataOffset
+            ? checked((long)entries[subsoundIndex + 1].DataOffset)
             : sizeOfData;
-        long sampleSize64 = nextOffset - selected.DataOffset;
+        long sampleSize64 = nextOffset - checked((long)selected.DataOffset);
 
-        if (sampleSize64 <= 0 || sampleOffset64 > fsb5Bytes.Length - sampleSize64)
+        if (sampleSize64 <= 0 || sampleOffset64 > totalContainerLength - sampleSize64)
         {
             throw new InvalidDataException("FSB5 sample data range falls outside the container buffer.");
         }
@@ -505,8 +727,8 @@ public sealed class AudioClipReplacementSpec
             Channels: selected.Channels,
             Frequency: selected.Frequency,
             SampleCount: selected.SampleCount,
-            SampleDataOffset: checked((int)sampleOffset64),
-            SampleDataSize: checked((int)sampleSize64));
+            SampleDataOffset: sampleOffset64,
+            SampleDataSize: sampleSize64);
     }
 
     private static byte[] BuildFsb5Pcm16Container(byte[] pcm16Bytes, int channels, int frequency, uint sampleFrames)
@@ -612,7 +834,7 @@ public sealed record AudioClipEditResult(
     UnityFsRepackResult? BundleRepackResult = null);
 
 /// <summary>
-/// Creates verified edited copies of Unity SerializedFiles (formats 22/23) and UnityFS bundles
+/// Creates verified edited copies of Unity SerializedFiles (formats 22/23/26/28) and UnityFS bundles
 /// with replaced <see cref="AudioClip"/> payloads, supporting both streamed <c>.resource</c> sidecars
 /// (appending 16-byte-aligned payloads so sibling clips remain untouched) and inline audio payloads.
 /// </summary>
@@ -633,63 +855,86 @@ public static class AudioClipEditor
             throw new IOException($"Output already exists: '{outputPath}'.");
         }
 
-        byte[] original = ReadBoundedFile(sourcePath);
         string sourceDir = Path.GetDirectoryName(sourcePath) ?? string.Empty;
         string outputDir = Path.GetDirectoryName(outputPath) ?? string.Empty;
         string defaultResName = DeriveDefaultStandaloneResourceName(outputPath);
 
-        byte[] edited = PatchSerializedFileBytes(
-            original,
-            pathId,
-            replacement,
-            bundleEntryName: null,
-            resolveExistingResourceBytes: resName =>
-            {
-                string fileOnly = Path.GetFileName(resName);
-                string candidate = Path.Combine(sourceDir, fileOnly);
-                return File.Exists(candidate) ? ReadBoundedFile(candidate) : null;
-            },
-            defaultResourceFileName: defaultResName,
-            out bool isStreamed,
-            out string? resourceFileName,
-            out byte[]? updatedResourceBytes);
-
-        string? sidecarOutputPath = null;
-        if (isStreamed && !string.IsNullOrEmpty(resourceFileName) && updatedResourceBytes != null)
-        {
-            sidecarOutputPath = Path.Combine(outputDir, Path.GetFileName(resourceFileName));
-            if (File.Exists(sidecarOutputPath))
-            {
-                throw new IOException($"Sidecar .resource output already exists: '{sidecarOutputPath}'.");
-            }
-            TextAssetEditor.WriteNewFile(sidecarOutputPath, updatedResourceBytes);
-        }
-
+        var staging = Directory.CreateTempSubdirectory("AssetStudioAudio-");
         try
         {
-            TextAssetEditor.WriteNewFile(outputPath, edited);
-            VerifyAudioClipOnDisk(outputPath, pathId, replacement, expectStreamed: isStreamed);
-        }
-        catch
-        {
-            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
-            if (sidecarOutputPath != null)
-            {
-                try { if (File.Exists(sidecarOutputPath)) File.Delete(sidecarOutputPath); } catch { }
-            }
-            throw;
-        }
+            string stagedCabPath = Path.Combine(staging.FullName, "edited.assets");
+            int sidecarCounter = 0;
 
-        return new AudioClipEditResult(
-            OutputFilePath: outputPath,
-            SidecarResourcePath: sidecarOutputPath,
-            PathId: pathId,
-            Channels: replacement.Channels,
-            Frequency: replacement.Frequency,
-            BitsPerSample: replacement.BitsPerSample,
-            LengthSeconds: replacement.LengthSeconds,
-            CompressionFormat: replacement.CompressionFormat,
-            IsStreamed: isStreamed);
+            PatchSerializedFile(
+                sourcePath,
+                stagedCabPath,
+                pathId,
+                replacement,
+                bundleEntryName: null,
+                resolveExistingResourceFile: resName =>
+                {
+                    string candidate = Path.Combine(sourceDir, Path.GetFileName(resName));
+                    return File.Exists(candidate) ? candidate : null;
+                },
+                allocateOutputResourceFile: _ => Path.Combine(staging.FullName, $"sidecar_{sidecarCounter++}.resource"),
+                defaultResourceFileName: defaultResName,
+                out bool isStreamed,
+                out string? resourceFileName,
+                out string? stagedResourcePath);
+
+            string? sidecarOutputPath = null;
+            if (isStreamed && !string.IsNullOrEmpty(resourceFileName) && stagedResourcePath != null)
+            {
+                sidecarOutputPath = Path.Combine(outputDir, Path.GetFileName(resourceFileName));
+                if (File.Exists(sidecarOutputPath))
+                {
+                    throw new IOException($"Sidecar .resource output already exists: '{sidecarOutputPath}'.");
+                }
+            }
+
+            bool publishedSidecar = false;
+            bool publishedOutput = false;
+            try
+            {
+                if (sidecarOutputPath != null && stagedResourcePath != null)
+                {
+                    Texture2DEditor.PublishStagedFileAtomic(stagedResourcePath, sidecarOutputPath);
+                    publishedSidecar = true;
+                }
+
+                Texture2DEditor.PublishStagedFileAtomic(stagedCabPath, outputPath);
+                publishedOutput = true;
+
+                VerifyAudioClipOnDisk(outputPath, pathId, replacement, expectStreamed: isStreamed);
+            }
+            catch
+            {
+                if (publishedOutput)
+                {
+                    try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
+                }
+                if (publishedSidecar && sidecarOutputPath != null)
+                {
+                    try { if (File.Exists(sidecarOutputPath)) File.Delete(sidecarOutputPath); } catch { }
+                }
+                throw;
+            }
+
+            return new AudioClipEditResult(
+                OutputFilePath: outputPath,
+                SidecarResourcePath: sidecarOutputPath,
+                PathId: pathId,
+                Channels: replacement.Channels,
+                Frequency: replacement.Frequency,
+                BitsPerSample: replacement.BitsPerSample,
+                LengthSeconds: replacement.LengthSeconds,
+                CompressionFormat: replacement.CompressionFormat,
+                IsStreamed: isStreamed);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
     }
 
     public static AudioClipEditResult WriteBundleEditedCopy(
@@ -709,87 +954,248 @@ public static class AudioClipEditor
         bool isStreamed = false;
         string? resourceEntryName = null;
 
-        var repack = UnityFsBundleRepacker.RepackBundle(
-            sourceBundlePath,
-            outputBundlePath,
-            (bundle, payload) =>
-            {
-                var target = bundle.DirectoryNodes.SingleOrDefault(n => n.path == serializedEntryName)
-                    ?? throw new InvalidDataException($"No UnityFS entry named '{serializedEntryName}'.");
-                if ((target.flags & 4) == 0)
+        var staging = Directory.CreateTempSubdirectory("AssetStudioAudio-");
+        try
+        {
+            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+                sourceBundlePath,
+                outputBundlePath,
+                bundle =>
                 {
-                    throw new InvalidDataException("The selected entry is not marked as serialized.");
+                    string runDir = Path.Combine(staging.FullName, Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(runDir);
+
+                    var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
+                    string stagedOriginalCab = Path.Combine(runDir, "original.assets");
+                    string stagedEditedCab = Path.Combine(runDir, "edited.assets");
+                    using (var entryStream = new SubStream(bundle.BlocksStream!, target.offset, target.size, leaveOpen: true))
+                    using (var cabFs = new FileStream(stagedOriginalCab, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+                    {
+                        StreamCopyHelper.CopyPooled(entryStream, cabFs);
+                    }
+
+                    int sidecarCounter = 0;
+                    string? existingResEntryPath = null;
+
+                    PatchSerializedFile(
+                        stagedOriginalCab,
+                        stagedEditedCab,
+                        pathId,
+                        replacement,
+                        bundleEntryName: serializedEntryName,
+                        resolveExistingResourceFile: resName =>
+                        {
+                            string fileOnly = Path.GetFileName(resName);
+                            var existingRes = UnityFsEditEntries.FindResource(bundle, fileOnly);
+                            if (existingRes == null)
+                            {
+                                return null;
+                            }
+
+                            existingResEntryPath = existingRes.path;
+                            string stagedSrcRes = Path.Combine(runDir, $"source_{sidecarCounter++}.resource");
+                            using var resStream = new SubStream(bundle.BlocksStream!, existingRes.offset, existingRes.size, leaveOpen: true);
+                            using var resFs = new FileStream(stagedSrcRes, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan);
+                            StreamCopyHelper.CopyPooled(resStream, resFs);
+                            return stagedSrcRes;
+                        },
+                        allocateOutputResourceFile: _ => Path.Combine(runDir, $"updated_{sidecarCounter++}.resource"),
+                        defaultResourceFileName: serializedEntryName + ".resource",
+                        out bool wroteStreamed,
+                        out string? resolvedResourceName,
+                        out string? updatedResourcePath);
+
+                    isStreamed = wroteStreamed;
+                    resourceEntryName = resolvedResourceName;
+
+                    var mutations = new List<UnityFsStreamEntryMutation>(2)
+                    {
+                        UnityFsStreamEntryMutation.FromFile(serializedEntryName, stagedEditedCab)
+                    };
+
+                    if (wroteStreamed && !string.IsNullOrEmpty(resolvedResourceName) && updatedResourcePath != null)
+                    {
+                        string fileOnly = Path.GetFileName(resolvedResourceName);
+                        string entryPath = existingResEntryPath
+                            ?? UnityFsEditEntries.FindResource(bundle, fileOnly)?.path
+                            ?? fileOnly;
+                        mutations.Add(UnityFsStreamEntryMutation.FromFile(entryPath, updatedResourcePath, flagsIfAdded: 0u));
+                    }
+
+                    return mutations;
+                },
+                compression);
+
+            try
+            {
+                VerifyAudioClipOnDisk(outputBundlePath, pathId, replacement, expectStreamed: isStreamed);
+            }
+            catch
+            {
+                try { if (File.Exists(outputBundlePath)) File.Delete(outputBundlePath); } catch { }
+                throw;
+            }
+
+            return new AudioClipEditResult(
+                OutputFilePath: outputBundlePath,
+                SidecarResourcePath: isStreamed ? resourceEntryName : null,
+                PathId: pathId,
+                Channels: replacement.Channels,
+                Frequency: replacement.Frequency,
+                BitsPerSample: replacement.BitsPerSample,
+                LengthSeconds: replacement.LengthSeconds,
+                CompressionFormat: replacement.CompressionFormat,
+                IsStreamed: isStreamed,
+                BundleRepackResult: repack);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
+    }
+
+    internal static void PatchSerializedFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        AudioClipReplacementSpec replacement,
+        string? bundleEntryName,
+        Func<string, string?> resolveExistingResourceFile,
+        Func<string, string> allocateOutputResourceFile,
+        string defaultResourceFileName,
+        out bool wroteStreamed,
+        out string? resourceEntryFileName,
+        out string? updatedResourceFilePath,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(replacement);
+        ArgumentNullException.ThrowIfNull(resolveExistingResourceFile);
+        ArgumentNullException.ThrowIfNull(allocateOutputResourceFile);
+
+        bool localStreamed = false;
+        string? localResourceName = null;
+        string? localResourcePath = null;
+
+        SerializedFileObjectPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.AudioClip,
+            ctx =>
+            {
+                if (ctx.SerializedFile.version[0] < 5)
+                {
+                    throw new NotSupportedException("AudioClip editing requires Unity 5.0 or newer.");
                 }
 
-                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                var resourceEntries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-                foreach (var node in bundle.DirectoryNodes)
+                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
+                byte[] objBytes = ctx.ReadTargetObjectBytes();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
+                var typeTree = ctx.TargetInfo.serializedType?.m_Type;
+                bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+
+                AudioClip currentClip = InspectAudioClip(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
+                bool existingStreamed = !string.IsNullOrEmpty(currentClip.m_Source);
+                bool useStreamed = replacement.WriteToStreamedResource ?? existingStreamed;
+                localStreamed = useStreamed;
+
+                string streamSource;
+                ulong streamOffset;
+                ulong streamSize;
+
+                if (useStreamed)
                 {
-                    if ((node.flags & 4) == 0)
+                    string existingSourcePath = currentClip.m_Source ?? string.Empty;
+                    string targetResFileName = ResolveTargetResourceFileName(replacement, existingSourcePath, defaultResourceFileName);
+                    localResourceName = targetResFileName;
+                    streamSource = ResolveResourceDescriptorPath(bundleEntryName, existingSourcePath, targetResFileName);
+
+                    string? existingResFile = resolveExistingResourceFile(targetResFileName);
+                    string outputResFile = allocateOutputResourceFile(targetResFileName);
+
+                    ExternalResourcePatchRequest patchRequest = replacement.PayloadFilePath != null
+                        ? new ExternalResourcePatchRequest
+                        {
+                            SourceResourcePath = existingResFile,
+                            OutputResourcePath = outputResFile,
+                            PayloadFilePath = replacement.PayloadFilePath,
+                            ExpectedPayloadLength = replacement.PayloadLength,
+                            AssetKind = ExternalResourceAssetKind.AudioClip,
+                            WriteMode = ExternalResourceWriteMode.AppendAligned,
+                            Alignment = 16,
+                            DescriptorPath = streamSource,
+                            BundleEntryName = bundleEntryName,
+                            OverwriteOutput = true
+                        }
+                        : ExternalResourcePatchRequest.FromBytes(
+                            sourceResourcePath: existingResFile,
+                            outputResourcePath: outputResFile,
+                            payloadBytes: replacement.PayloadBytes,
+                            assetKind: ExternalResourceAssetKind.AudioClip,
+                            writeMode: ExternalResourceWriteMode.AppendAligned,
+                            alignment: 16,
+                            descriptorPath: streamSource,
+                            bundleEntryName: bundleEntryName,
+                            overwriteOutput: true);
+
+                    var patchResult = ExternalResourceStreamPatcher.PatchResource(patchRequest);
+                    localResourcePath = patchResult.OutputResourcePath;
+                    streamOffset = checked((ulong)patchResult.Descriptor.Offset);
+                    streamSize = checked((ulong)patchResult.Descriptor.Size);
+                }
+                else
+                {
+                    streamSource = string.Empty;
+                    streamOffset = 0UL;
+                    streamSize = checked((ulong)replacement.PayloadLength);
+                }
+
+                byte[] metadataBytes = hasTypeTree
+                    ? RewriteAudioClipMetadataByTypeTree(ctx.SerializedFile, localInfo, typeTree!, currentClip, objBytes, replacement, streamSource, streamOffset, streamSize, isBigEndian)
+                    : RewriteAudioClipMetadataBinary(currentClip, objBytes, replacement, streamSource, streamOffset, streamSize, isBigEndian);
+
+                if (useStreamed)
+                {
+                    return new ReadOnlyMemoryStream(metadataBytes);
+                }
+
+                if (replacement.IsFileBacked)
+                {
+                    var staged = new FileStream(
+                        Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+                        FileMode.CreateNew,
+                        FileAccess.ReadWrite,
+                        FileShare.None,
+                        StreamCopyHelper.DefaultBufferSize,
+                        FileOptions.DeleteOnClose | FileOptions.SequentialScan);
+                    try
                     {
-                        byte[] entryBytes = payload.Slice(checked((int)node.offset), checked((int)node.size)).ToArray();
-                        resourceEntries[node.path] = entryBytes;
-                        resourceEntries[Path.GetFileName(node.path)] = entryBytes;
+                        staged.Write(metadataBytes);
+                        using var payloadStream = replacement.OpenPayloadStream();
+                        StreamCopyHelper.CopyExactPooled(payloadStream, staged, replacement.PayloadLength, cancellationToken);
+                        staged.Position = 0;
+                        return staged;
+                    }
+                    catch
+                    {
+                        staged.Dispose();
+                        throw;
                     }
                 }
 
-                byte[] editedSerialized = PatchSerializedFileBytes(
-                    serializedBytes,
-                    pathId,
-                    replacement,
-                    bundleEntryName: serializedEntryName,
-                    resolveExistingResourceBytes: resName =>
-                        resourceEntries.TryGetValue(resName, out var exact)
-                            ? exact
-                            : (resourceEntries.TryGetValue(Path.GetFileName(resName), out var byFile) ? byFile : null),
-                    defaultResourceFileName: serializedEntryName + ".resource",
-                    out bool wroteStreamed,
-                    out string? resolvedResourceName,
-                    out byte[]? updatedResourceBytes);
-
-                isStreamed = wroteStreamed;
-                resourceEntryName = resolvedResourceName;
-
-                var mutations = new List<UnityFsEntryMutation>(2)
-                {
-                    new(serializedEntryName, editedSerialized)
-                };
-
-                if (wroteStreamed && !string.IsNullOrEmpty(resolvedResourceName) && updatedResourceBytes != null)
-                {
-                    string fileOnly = Path.GetFileName(resolvedResourceName);
-                    var existingRes = bundle.DirectoryNodes.FirstOrDefault(n =>
-                        string.Equals(n.path, resolvedResourceName, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(Path.GetFileName(n.path), fileOnly, StringComparison.OrdinalIgnoreCase));
-                    string entryPath = existingRes?.path ?? fileOnly;
-                    mutations.Add(new UnityFsEntryMutation(entryPath, updatedResourceBytes, FlagsIfAdded: 0u));
-                }
-
-                return mutations;
+                byte[] inlinePayload = replacement.PayloadBytes;
+                byte[] combined = new byte[checked(metadataBytes.Length + inlinePayload.Length)];
+                metadataBytes.CopyTo(combined, 0);
+                inlinePayload.CopyTo(combined, metadataBytes.Length);
+                return new ReadOnlyMemoryStream(combined);
             },
-            compression);
+            overwriteOutput: true,
+            cancellationToken: cancellationToken,
+            allowBigEndian: AllowBigEndianForFile(sourcePath));
 
-        try
-        {
-            VerifyAudioClipOnDisk(outputBundlePath, pathId, replacement, expectStreamed: isStreamed);
-        }
-        catch
-        {
-            try { if (File.Exists(outputBundlePath)) File.Delete(outputBundlePath); } catch { }
-            throw;
-        }
-
-        return new AudioClipEditResult(
-            OutputFilePath: outputBundlePath,
-            SidecarResourcePath: isStreamed ? resourceEntryName : null,
-            PathId: pathId,
-            Channels: replacement.Channels,
-            Frequency: replacement.Frequency,
-            BitsPerSample: replacement.BitsPerSample,
-            LengthSeconds: replacement.LengthSeconds,
-            CompressionFormat: replacement.CompressionFormat,
-            IsStreamed: isStreamed,
-            BundleRepackResult: repack);
+        wroteStreamed = localStreamed;
+        resourceEntryFileName = localResourceName;
+        updatedResourceFilePath = localResourcePath;
     }
 
     internal static byte[] PatchSerializedFileBytes(
@@ -818,18 +1224,13 @@ public static class AudioClipEditor
                     throw new NotSupportedException("AudioClip editing requires Unity 5.0 or newer.");
                 }
 
+                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
                 byte[] objBytes = ctx.FileBytes.AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize)).ToArray();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
                 var typeTree = ctx.TargetInfo.serializedType?.m_Type;
                 bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
 
-                AudioClip currentClip;
-                using (var objMs = new MemoryStream(ctx.FileBytes, writable: false))
-                using (var objFr = FileReader.OpenPlain("inspect.assets", objMs))
-                {
-                    objFr.Endian = EndianType.LittleEndian;
-                    var objReader = new ObjectReader(objFr, ctx.SerializedFile, ctx.TargetInfo);
-                    currentClip = new AudioClip(objReader);
-                }
+                AudioClip currentClip = InspectAudioClip(ctx.SerializedFile, localInfo, objBytes, isBigEndian);
 
                 bool existingStreamed = !string.IsNullOrEmpty(currentClip.m_Source);
                 bool useStreamed = replacement.WriteToStreamedResource ?? existingStreamed;
@@ -838,16 +1239,12 @@ public static class AudioClipEditor
                 string streamSource;
                 ulong streamOffset;
                 ulong streamSize;
+                byte[] payloadBytes = replacement.PayloadBytes;
 
                 if (useStreamed)
                 {
                     string existingSourcePath = currentClip.m_Source ?? string.Empty;
-                    string targetResFileName = !string.IsNullOrWhiteSpace(replacement.ResourceFileName)
-                        ? Path.GetFileName(replacement.ResourceFileName!)
-                        : (!string.IsNullOrWhiteSpace(existingSourcePath)
-                            ? Path.GetFileName(existingSourcePath)
-                            : Path.GetFileName(defaultResourceFileName));
-
+                    string targetResFileName = ResolveTargetResourceFileName(replacement, existingSourcePath, defaultResourceFileName);
                     localResourceName = targetResFileName;
 
                     byte[]? existingResBytes = resolveExistingResourceBytes(targetResFileName);
@@ -855,10 +1252,10 @@ public static class AudioClipEditor
                         ? SerializedFileObjectPatcher.Align64(existingResBytes.LongLength, 16)
                         : 0L;
 
-                    long newResLength = checked(appendOffset + replacement.PayloadBytes.LongLength);
-                    if (newResLength > SerializedFileObjectPatcher.DefaultSizeLimit)
+                    long newResLength = checked(appendOffset + payloadBytes.LongLength);
+                    if (newResLength > Array.MaxLength)
                     {
-                        throw new NotSupportedException("Updated .resource sidecar exceeds 128 MiB limit.");
+                        throw new NotSupportedException("Updated .resource sidecar cannot fit in a single byte array.");
                     }
 
                     var newResBytes = new byte[checked((int)newResLength)];
@@ -866,36 +1263,35 @@ public static class AudioClipEditor
                     {
                         existingResBytes.CopyTo(newResBytes, 0);
                     }
-                    replacement.PayloadBytes.CopyTo(newResBytes, checked((int)appendOffset));
+                    payloadBytes.CopyTo(newResBytes, checked((int)appendOffset));
 
                     localResourceBytes = newResBytes;
                     streamOffset = checked((ulong)appendOffset);
-                    streamSize = checked((ulong)replacement.PayloadBytes.LongLength);
-
-                    if (!string.IsNullOrWhiteSpace(bundleEntryName))
-                    {
-                        streamSource = !string.IsNullOrWhiteSpace(existingSourcePath)
-                            && existingSourcePath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
-                            && string.Equals(Path.GetFileName(existingSourcePath), targetResFileName, StringComparison.OrdinalIgnoreCase)
-                                ? existingSourcePath
-                                : $"archive:/{bundleEntryName}/{targetResFileName}";
-                    }
-                    else
-                    {
-                        streamSource = targetResFileName;
-                    }
+                    streamSize = checked((ulong)payloadBytes.LongLength);
+                    streamSource = ResolveResourceDescriptorPath(bundleEntryName, existingSourcePath, targetResFileName);
                 }
                 else
                 {
                     streamSource = string.Empty;
                     streamOffset = 0UL;
-                    streamSize = checked((ulong)replacement.PayloadBytes.LongLength);
+                    streamSize = checked((ulong)payloadBytes.LongLength);
                 }
 
-                return hasTypeTree
-                    ? RewriteAudioClipByTypeTree(ctx, typeTree!, currentClip, objBytes, replacement, useStreamed, streamSource, streamOffset, streamSize)
-                    : RewriteAudioClipBinary(currentClip, objBytes, replacement, useStreamed, streamSource, streamOffset, streamSize);
-            });
+                byte[] metadataBytes = hasTypeTree
+                    ? RewriteAudioClipMetadataByTypeTree(ctx.SerializedFile, localInfo, typeTree!, currentClip, objBytes, replacement, streamSource, streamOffset, streamSize, isBigEndian)
+                    : RewriteAudioClipMetadataBinary(currentClip, objBytes, replacement, streamSource, streamOffset, streamSize, isBigEndian);
+
+                if (useStreamed)
+                {
+                    return metadataBytes;
+                }
+
+                byte[] combined = new byte[checked(metadataBytes.Length + payloadBytes.Length)];
+                metadataBytes.CopyTo(combined, 0);
+                payloadBytes.CopyTo(combined, metadataBytes.Length);
+                return combined;
+            },
+            allowBigEndian: AllowBigEndianForHeader(originalSerializedBytes));
 
         wroteStreamed = localStreamed;
         resourceEntryFileName = localResourceName;
@@ -903,29 +1299,79 @@ public static class AudioClipEditor
         return edited;
     }
 
-    private static byte[] RewriteAudioClipByTypeTree(
-        SerializedObjectContext ctx,
+    private static bool ValidateEndianness(SerializedFile file)
+    {
+        bool isBigEndian = file.header.m_Endianess != 0;
+        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(file.header.m_Version))
+        {
+            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)file.header.m_Version} for AudioClip editing.");
+        }
+        return isBigEndian;
+    }
+
+    private static AudioClip InspectAudioClip(SerializedFile file, ObjectInfo localInfo, byte[] objBytes, bool isBigEndian)
+    {
+        using var objMs = new ReadOnlyMemoryStream(objBytes);
+        using var objFr = FileReader.OpenPlain("inspect.assets", objMs);
+        objFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var objReader = new ObjectReader(objFr, file, localInfo);
+        return new AudioClip(objReader);
+    }
+
+    private static ObjectInfo CreateLocalObjectInfo(ObjectInfo target) => new()
+    {
+        byteStart = 0,
+        byteSize = target.byteSize,
+        typeID = target.typeID,
+        classID = target.classID,
+        isDestroyed = target.isDestroyed,
+        stripped = target.stripped,
+        m_PathID = target.m_PathID,
+        serializedType = target.serializedType
+    };
+
+    private static string ResolveTargetResourceFileName(AudioClipReplacementSpec replacement, string existingSourcePath, string defaultResourceFileName) =>
+        !string.IsNullOrWhiteSpace(replacement.ResourceFileName)
+            ? Path.GetFileName(replacement.ResourceFileName!)
+            : (!string.IsNullOrWhiteSpace(existingSourcePath)
+                ? Path.GetFileName(existingSourcePath)
+                : Path.GetFileName(defaultResourceFileName));
+
+    private static string ResolveResourceDescriptorPath(string? bundleEntryName, string existingSourcePath, string targetResFileName)
+    {
+        if (!string.IsNullOrWhiteSpace(bundleEntryName))
+        {
+            return !string.IsNullOrWhiteSpace(existingSourcePath)
+                && existingSourcePath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(Path.GetFileName(existingSourcePath), targetResFileName, StringComparison.OrdinalIgnoreCase)
+                    ? existingSourcePath
+                    : $"archive:/{bundleEntryName}/{targetResFileName}";
+        }
+        return targetResFileName;
+    }
+
+    private static byte[] RewriteAudioClipMetadataByTypeTree(
+        SerializedFile file,
+        ObjectInfo localInfo,
         TypeTree typeTree,
         AudioClip currentClip,
         byte[] originalObjectBytes,
         AudioClipReplacementSpec replacement,
-        bool useStreamed,
         string streamSource,
         ulong streamOffset,
-        ulong streamSize)
+        ulong streamSize,
+        bool isBigEndian)
     {
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
-        using var inMs = new MemoryStream(ctx.FileBytes, writable: false);
+        using var inMs = new ReadOnlyMemoryStream(originalObjectBytes);
         using var inFr = FileReader.OpenPlain("audio.assets", inMs);
-        inFr.Endian = EndianType.LittleEndian;
-        var reader = new ObjectReader(inFr, ctx.SerializedFile, ctx.TargetInfo);
+        inFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var reader = new ObjectReader(inFr, file, localInfo);
         reader.Reset();
 
-        int extraCapacity = useStreamed ? 128 : replacement.PayloadBytes.Length + 128;
-        using var outMs = new MemoryStream(originalObjectBytes.Length + extraCapacity);
-        long objStart = ctx.TargetInfo.byteStart;
+        using var outMs = new MemoryStream(originalObjectBytes.Length + 128);
 
         for (int i = 1; i < nodes.Count; i++)
         {
@@ -936,48 +1382,43 @@ public static class AudioClipEditor
             {
                 case "m_Channels":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, replacement.Channels);
+                    EndianWriteHelper.WriteInt32(outMs, replacement.Channels, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_Frequency":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, replacement.Frequency);
+                    EndianWriteHelper.WriteInt32(outMs, replacement.Frequency, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_BitsPerSample":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, replacement.BitsPerSample);
+                    EndianWriteHelper.WriteInt32(outMs, replacement.BitsPerSample, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_Length":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteSingleLE(outMs, replacement.LengthSeconds);
+                    EndianWriteHelper.WriteSingle(outMs, replacement.LengthSeconds, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 case "m_Resource":
-                    WriteStreamedResourceFromTypeTree(nodes, nextSibling, reader, ref i, outMs, streamSource, streamOffset, streamSize);
+                    WriteStreamedResourceFromTypeTree(nodes, nextSibling, reader, ref i, outMs, streamSource, streamOffset, streamSize, isBigEndian);
                     break;
                 case "m_CompressionFormat":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, (int)replacement.CompressionFormat);
+                    EndianWriteHelper.WriteInt32(outMs, (int)replacement.CompressionFormat, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     break;
                 default:
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                     long fieldEnd = reader.Position;
-                    outMs.Write(ctx.FileBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
+                    outMs.Write(originalObjectBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
                     break;
             }
         }
 
-        long consumed = reader.Position - objStart;
-        long remaining = ctx.TargetInfo.byteSize - consumed;
-        ValidateAudioClipTailBytes(currentClip, remaining, consumed, ctx.TargetInfo.byteSize);
-
-        if (!useStreamed)
-        {
-            outMs.Write(replacement.PayloadBytes);
-        }
+        long consumed = reader.Position;
+        long remaining = localInfo.byteSize - consumed;
+        ValidateAudioClipTailBytes(currentClip, remaining, consumed, localInfo.byteSize);
 
         return outMs.ToArray();
     }
@@ -990,7 +1431,8 @@ public static class AudioClipEditor
         MemoryStream outMs,
         string source,
         ulong offset,
-        ulong size)
+        ulong size,
+        bool isBigEndian)
     {
         var root = nodes[nodeIndex];
         int end = nextSibling[nodeIndex];
@@ -1001,17 +1443,17 @@ public static class AudioClipEditor
             {
                 case "m_Source":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteAlignedStringLE(outMs, source);
+                    EndianWriteHelper.WriteAlignedString(outMs, source, isBigEndian);
                     break;
                 case "m_Offset":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
                     if (child.m_Type is "UInt64" or "unsigned long long" or "FileSize" or "SInt64" or "long long")
                     {
-                        WriteUInt64LE(outMs, offset);
+                        EndianWriteHelper.WriteUInt64(outMs, offset, isBigEndian);
                     }
                     else
                     {
-                        WriteUInt32LE(outMs, checked((uint)offset));
+                        EndianWriteHelper.WriteUInt32(outMs, checked((uint)offset), isBigEndian);
                     }
                     AlignOutputIfNeeded(outMs, child);
                     break;
@@ -1019,11 +1461,11 @@ public static class AudioClipEditor
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
                     if (child.m_Type is "UInt64" or "unsigned long long" or "FileSize" or "SInt64" or "long long")
                     {
-                        WriteUInt64LE(outMs, size);
+                        EndianWriteHelper.WriteUInt64(outMs, size, isBigEndian);
                     }
                     else
                     {
-                        WriteUInt32LE(outMs, checked((uint)size));
+                        EndianWriteHelper.WriteUInt32(outMs, checked((uint)size), isBigEndian);
                     }
                     AlignOutputIfNeeded(outMs, child);
                     break;
@@ -1041,24 +1483,23 @@ public static class AudioClipEditor
         if ((root.m_MetaFlag & 0x4000) != 0)
         {
             reader.AlignStream();
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
         nodeIndex = end - 1;
     }
 
-    private static byte[] RewriteAudioClipBinary(
+    private static byte[] RewriteAudioClipMetadataBinary(
         AudioClip currentClip,
         byte[] objBytes,
         AudioClipReplacementSpec replacement,
-        bool useStreamed,
         string streamSource,
         ulong streamOffset,
-        ulong streamSize)
+        ulong streamSize,
+        bool isBigEndian)
     {
-        using var inMs = new MemoryStream(objBytes, writable: false);
-        using var br = new BinaryReader(inMs, Encoding.UTF8, leaveOpen: true);
-        int extraCapacity = useStreamed ? 128 : replacement.PayloadBytes.Length + 128;
-        using var outMs = new MemoryStream(objBytes.Length + extraCapacity);
+        using var inMs = new ReadOnlyMemoryStream(objBytes);
+        using var br = new EndianBinaryReader(inMs, isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian);
+        using var outMs = new MemoryStream(objBytes.Length + 128);
 
         // 1) m_Name (aligned string) - preserve verbatim
         int nameLen = br.ReadInt32();
@@ -1068,28 +1509,28 @@ public static class AudioClipEditor
         }
         byte[] nameBytes = br.ReadBytes(nameLen);
         AlignReader4(inMs);
-        WriteInt32LE(outMs, nameLen);
+        EndianWriteHelper.WriteInt32(outMs, nameLen, isBigEndian);
         outMs.Write(nameBytes);
-        AlignStream4(outMs);
+        EndianWriteHelper.WriteAlign4(outMs);
 
         // 2) m_LoadType - preserve verbatim
-        WriteInt32LE(outMs, br.ReadInt32());
+        EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
 
         // 3) m_Channels, m_Frequency, m_BitsPerSample, m_Length - replace
         _ = br.ReadInt32();
         _ = br.ReadInt32();
         _ = br.ReadInt32();
         _ = br.ReadSingle();
-        WriteInt32LE(outMs, replacement.Channels);
-        WriteInt32LE(outMs, replacement.Frequency);
-        WriteInt32LE(outMs, replacement.BitsPerSample);
-        WriteSingleLE(outMs, replacement.LengthSeconds);
+        EndianWriteHelper.WriteInt32(outMs, replacement.Channels, isBigEndian);
+        EndianWriteHelper.WriteInt32(outMs, replacement.Frequency, isBigEndian);
+        EndianWriteHelper.WriteInt32(outMs, replacement.BitsPerSample, isBigEndian);
+        EndianWriteHelper.WriteSingle(outMs, replacement.LengthSeconds, isBigEndian);
 
         // 4) m_IsTrackerFormat + optional m_Ambisonic (Unity 2017.1+) + pad to 4-byte boundary (always 4 bytes total)
         outMs.Write(br.ReadBytes(4));
 
         // 5) m_SubsoundIndex - preserve verbatim
-        WriteInt32LE(outMs, br.ReadInt32());
+        EndianWriteHelper.WriteInt32(outMs, br.ReadInt32(), isBigEndian);
 
         // 6) m_PreloadAudioData + m_LoadInBackground + m_Legacy3D + 1-byte pad (4 bytes total)
         outMs.Write(br.ReadBytes(4));
@@ -1105,21 +1546,16 @@ public static class AudioClipEditor
         _ = br.ReadUInt64(); // old m_Offset
         _ = br.ReadUInt64(); // old m_Size
 
-        WriteAlignedStringLE(outMs, streamSource);
-        WriteUInt64LE(outMs, streamOffset);
-        WriteUInt64LE(outMs, streamSize);
+        EndianWriteHelper.WriteAlignedString(outMs, streamSource, isBigEndian);
+        EndianWriteHelper.WriteUInt64(outMs, streamOffset, isBigEndian);
+        EndianWriteHelper.WriteUInt64(outMs, streamSize, isBigEndian);
 
         // 8) m_CompressionFormat - replace
         _ = br.ReadInt32();
-        WriteInt32LE(outMs, (int)replacement.CompressionFormat);
+        EndianWriteHelper.WriteInt32(outMs, (int)replacement.CompressionFormat, isBigEndian);
 
         long remaining = objBytes.Length - inMs.Position;
         ValidateAudioClipTailBytes(currentClip, remaining, inMs.Position, objBytes.Length);
-
-        if (!useStreamed)
-        {
-            outMs.Write(replacement.PayloadBytes);
-        }
 
         return outMs.ToArray();
     }
@@ -1183,22 +1619,12 @@ public static class AudioClipEditor
             throw new InvalidDataException($"Edited AudioClip streaming state mismatch (expected streamed={expectStreamed}, actual={actualStreamed}).");
         }
 
-        byte[] readBack = clip.m_AudioData.GetData();
-        if (!readBack.AsSpan().SequenceEqual(expected.PayloadBytes))
+        if (clip.m_AudioData.LongSize != expected.PayloadLength)
         {
-            throw new InvalidDataException("Edited AudioClip payload bytes failed read-back verification.");
+            throw new InvalidDataException($"Edited AudioClip payload length mismatch ({clip.m_AudioData.LongSize} vs expected {expected.PayloadLength}).");
         }
 
-        if (readBack.AsSpan().StartsWith("FSB5"u8))
-        {
-            var parsed = AudioClipReplacementSpec.ParseFsb5Header(readBack, clip.m_SubsoundIndex);
-            if (parsed.Channels != expected.Channels
-                || parsed.Frequency != expected.Frequency
-                || parsed.CompressionFormat != expected.CompressionFormat)
-            {
-                throw new InvalidDataException("Edited AudioClip FSB5 header failed read-back metadata verification.");
-            }
-        }
+        VerifyAudioPayloadStreaming(clip, expected);
 
         // Verify TypeTree exact byte consumption when TypeTree is present and payload is streamed.
         if (expectStreamed
@@ -1216,6 +1642,95 @@ public static class AudioClipEditor
         }
     }
 
+    private static void VerifyAudioPayloadStreaming(AudioClip clip, AudioClipReplacementSpec expected)
+    {
+        using var session = clip.m_AudioData.OpenReadSession();
+        if (session.Size != expected.PayloadLength)
+        {
+            throw new InvalidDataException($"Edited AudioClip session size mismatch ({session.Size} vs expected {expected.PayloadLength}).");
+        }
+
+        using var expectedStream = expected.OpenPayloadStream();
+        byte[] actualBuf = ArrayPool<byte>.Shared.Rent(StreamCopyHelper.DefaultBufferSize);
+        byte[] expectedBuf = ArrayPool<byte>.Shared.Rent(StreamCopyHelper.DefaultBufferSize);
+        bool startsWithFsb5 = false;
+        try
+        {
+            long offset = 0;
+            long remaining = session.Size;
+            while (remaining > 0)
+            {
+                int chunk = (int)Math.Min(StreamCopyHelper.DefaultBufferSize, remaining);
+                int readActual = session.ReadSegment(offset, actualBuf, 0, chunk);
+                if (readActual != chunk)
+                {
+                    throw new InvalidDataException("Edited AudioClip read-back ended prematurely.");
+                }
+                expectedStream.ReadExactly(expectedBuf, 0, chunk);
+                if (offset == 0 && chunk >= 4)
+                {
+                    startsWithFsb5 = actualBuf.AsSpan(0, 4).SequenceEqual("FSB5"u8);
+                }
+                if (!actualBuf.AsSpan(0, chunk).SequenceEqual(expectedBuf.AsSpan(0, chunk)))
+                {
+                    throw new InvalidDataException("Edited AudioClip payload bytes failed read-back verification.");
+                }
+                offset += chunk;
+                remaining -= chunk;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(actualBuf);
+            ArrayPool<byte>.Shared.Return(expectedBuf);
+        }
+
+        if (startsWithFsb5 && session.Size >= 60)
+        {
+            byte[] fixedHeader = new byte[64];
+            int fixedRead = session.ReadSegment(0, fixedHeader, 0, (int)Math.Min(64L, session.Size));
+            if (fixedRead < 60)
+            {
+                throw new InvalidDataException("Edited AudioClip FSB5 header is truncated.");
+            }
+            uint version = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(4, 4));
+            int headerSize = version == 0 ? 64 : 60;
+            uint sizeOfSampleHeaders = BinaryPrimitives.ReadUInt32LittleEndian(fixedHeader.AsSpan(12, 4));
+            if ((long)headerSize + sizeOfSampleHeaders > session.Size)
+            {
+                throw new InvalidDataException("Edited AudioClip FSB5 header bounds are invalid.");
+            }
+
+            int shLen = checked((int)sizeOfSampleHeaders);
+            byte[] shBuf = shLen > 0 ? ArrayPool<byte>.Shared.Rent(shLen) : Array.Empty<byte>();
+            try
+            {
+                if (shLen > 0 && session.ReadSegment(headerSize, shBuf, 0, shLen) != shLen)
+                {
+                    throw new InvalidDataException("Edited AudioClip FSB5 sample headers are truncated.");
+                }
+                var parsed = AudioClipReplacementSpec.ParseFsb5HeaderCore(
+                    fixedHeader.AsSpan(0, headerSize),
+                    shBuf.AsSpan(0, shLen),
+                    session.Size,
+                    clip.m_SubsoundIndex);
+                if (parsed.Channels != expected.Channels
+                    || parsed.Frequency != expected.Frequency
+                    || parsed.CompressionFormat != expected.CompressionFormat)
+                {
+                    throw new InvalidDataException("Edited AudioClip FSB5 header failed read-back metadata verification.");
+                }
+            }
+            finally
+            {
+                if (shLen > 0)
+                {
+                    ArrayPool<byte>.Shared.Return(shBuf);
+                }
+            }
+        }
+    }
+
     private static string DeriveDefaultStandaloneResourceName(string outputPath)
     {
         string fileName = Path.GetFileName(outputPath);
@@ -1229,76 +1744,52 @@ public static class AudioClipEditor
     internal static byte[] ReadBoundedFile(string path)
     {
         using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        if (fs.Length > Array.MaxLength)
         {
-            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
+            throw new NotSupportedException("Serialized file cannot fit in a single byte array.");
         }
         byte[] bytes = new byte[checked((int)fs.Length)];
         fs.ReadExactly(bytes);
         return bytes;
     }
 
-    private static void AlignReader4(MemoryStream ms)
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
     {
-        long mod = ms.Position & 3;
+        if (header.Length < 12)
+            return false;
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
+    }
+
+    private static bool AllowBigEndianForFile(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return false;
+        string fullPath = Path.GetFullPath(sourcePath);
+        if (!File.Exists(fullPath))
+            return false;
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < 12)
+            return false;
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        return AllowBigEndianForHeader(header);
+    }
+
+    private static void AlignReader4(Stream s)
+    {
+        long mod = s.Position & 3;
         if (mod != 0)
         {
-            ms.Position += 4 - mod;
+            s.Position += 4 - mod;
         }
     }
 
-    private static void AlignStream4(MemoryStream ms)
-    {
-        while ((ms.Position & 3) != 0)
-        {
-            ms.WriteByte(0);
-        }
-    }
-
-    private static void AlignOutputIfNeeded(MemoryStream outMs, TypeTreeNode node)
+    private static void AlignOutputIfNeeded(Stream outMs, TypeTreeNode node)
     {
         if ((node.m_MetaFlag & 0x4000) != 0)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
-    }
-
-    private static void WriteInt32LE(Stream s, int value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteUInt32LE(Stream s, uint value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteUInt64LE(Stream s, ulong value)
-    {
-        Span<byte> buf = stackalloc byte[8];
-        BinaryPrimitives.WriteUInt64LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteSingleLE(Stream s, float value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteSingleLittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteAlignedStringLE(MemoryStream s, string value)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
-        WriteInt32LE(s, bytes.Length);
-        if (bytes.Length > 0)
-        {
-            s.Write(bytes);
-        }
-        AlignStream4(s);
     }
 }

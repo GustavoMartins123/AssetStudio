@@ -1,11 +1,14 @@
 #nullable enable
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -77,14 +80,194 @@ public sealed class EditRoundTripVerificationReport
     }
 }
 
+public sealed class StagedContainerPatch : IDisposable
+{
+    private readonly DirectoryInfo? _ownedTempDirectory;
+    private readonly IReadOnlyList<string> _ownedTempFiles;
+    private int _disposed;
+
+    internal StagedContainerPatch(
+        string containerFilePath,
+        long containerLength,
+        string containerSha256,
+        IReadOnlyDictionary<string, string> stagedSidecarFiles,
+        int appliedCommandCount,
+        IReadOnlyList<AssetEditValidationResult> validationResults,
+        UnityFsCompressionMode? appliedBundleCompression,
+        string? reEncryptedProfileId,
+        DirectoryInfo? ownedTempDirectory = null,
+        IReadOnlyList<string>? ownedTempFiles = null)
+    {
+        ContainerFilePath = containerFilePath;
+        ContainerLength = containerLength;
+        ContainerSha256 = containerSha256;
+        StagedSidecarFiles = stagedSidecarFiles;
+        AppliedCommandCount = appliedCommandCount;
+        ValidationResults = validationResults;
+        AppliedBundleCompression = appliedBundleCompression;
+        ReEncryptedProfileId = reEncryptedProfileId;
+        _ownedTempDirectory = ownedTempDirectory;
+        _ownedTempFiles = ownedTempFiles ?? Array.Empty<string>();
+    }
+
+    ~StagedContainerPatch()
+    {
+        DisposeCore();
+    }
+
+    public string ContainerFilePath { get; }
+    public long ContainerLength { get; }
+    public string ContainerSha256 { get; }
+    public IReadOnlyDictionary<string, string> StagedSidecarFiles { get; }
+    public int AppliedCommandCount { get; }
+    public IReadOnlyList<AssetEditValidationResult> ValidationResults { get; }
+    public UnityFsCompressionMode? AppliedBundleCompression { get; }
+    public string? ReEncryptedProfileId { get; }
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public ContainerPatchResult ToInMemoryResult()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        byte[] containerBytes = EditRoundTripVerifier.ReadBoundedFile(ContainerFilePath);
+        var sidecars = new Dictionary<string, byte[]>(StagedSidecarFiles.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in StagedSidecarFiles)
+        {
+            sidecars[Path.GetFileName(kv.Key)] = EditRoundTripVerifier.ReadBoundedFile(kv.Value);
+        }
+
+        return new ContainerPatchResult
+        {
+            ContainerBytes = containerBytes,
+            UpdatedSidecarFiles = sidecars,
+            AppliedCommandCount = AppliedCommandCount,
+            ValidationResults = ValidationResults,
+            AppliedBundleCompression = AppliedBundleCompression,
+            ReEncryptedProfileId = ReEncryptedProfileId
+        };
+    }
+
+    public void Dispose()
+    {
+        DisposeCore();
+        GC.SuppressFinalize(this);
+    }
+
+    private void DisposeCore()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < _ownedTempFiles.Count; i++)
+        {
+            try
+            {
+                if (File.Exists(_ownedTempFiles[i]))
+                {
+                    File.Delete(_ownedTempFiles[i]);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        if (_ownedTempDirectory != null)
+        {
+            try
+            {
+                if (_ownedTempDirectory.Exists)
+                {
+                    _ownedTempDirectory.Delete(recursive: true);
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+}
+
 public sealed class ContainerPatchResult
 {
-    public byte[] ContainerBytes { get; init; } = Array.Empty<byte>();
-    public IReadOnlyDictionary<string, byte[]> UpdatedSidecarFiles { get; init; } = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+    private static readonly IReadOnlyDictionary<string, byte[]> EmptySidecars =
+        new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+
+    private byte[]? _containerBytes;
+    private readonly Func<byte[]>? _containerBytesLoader;
+    private IReadOnlyDictionary<string, byte[]>? _updatedSidecarFiles;
+    private readonly Func<IReadOnlyDictionary<string, byte[]>>? _sidecarFilesLoader;
+
+    public ContainerPatchResult()
+    {
+    }
+
+    private ContainerPatchResult(
+        Func<byte[]> containerBytesLoader,
+        Func<IReadOnlyDictionary<string, byte[]>> sidecarFilesLoader)
+    {
+        _containerBytesLoader = containerBytesLoader;
+        _sidecarFilesLoader = sidecarFilesLoader;
+    }
+
+    public byte[] ContainerBytes
+    {
+        get => _containerBytes ??= _containerBytesLoader?.Invoke() ?? Array.Empty<byte>();
+        init => _containerBytes = value ?? Array.Empty<byte>();
+    }
+
+    public IReadOnlyDictionary<string, byte[]> UpdatedSidecarFiles
+    {
+        get => _updatedSidecarFiles ??= _sidecarFilesLoader?.Invoke() ?? EmptySidecars;
+        init => _updatedSidecarFiles = value ?? EmptySidecars;
+    }
+
     public int AppliedCommandCount { get; init; }
     public IReadOnlyList<AssetEditValidationResult> ValidationResults { get; init; } = Array.Empty<AssetEditValidationResult>();
     public UnityFsCompressionMode? AppliedBundleCompression { get; init; }
     public string? ReEncryptedProfileId { get; init; }
+
+    internal static ContainerPatchResult FromWrittenOutput(
+        string writtenContainerPath,
+        IReadOnlyDictionary<string, string> writtenSidecarPaths,
+        int appliedCommandCount,
+        IReadOnlyList<AssetEditValidationResult> validationResults,
+        UnityFsCompressionMode? appliedBundleCompression,
+        string? reEncryptedProfileId,
+        bool isSplitArchive = false)
+    {
+        var sidecarSnapshot = new Dictionary<string, string>(writtenSidecarPaths, StringComparer.OrdinalIgnoreCase);
+        return new ContainerPatchResult(
+            containerBytesLoader: () =>
+            {
+                if (isSplitArchive)
+                {
+                    using var split = UnitySplitArchive.Open(writtenContainerPath);
+                    return EditRoundTripVerifier.ReadBoundedFile(split.LogicalPath);
+                }
+                return EditRoundTripVerifier.ReadBoundedFile(writtenContainerPath);
+            },
+            sidecarFilesLoader: () =>
+            {
+                if (sidecarSnapshot.Count == 0)
+                {
+                    return EmptySidecars;
+                }
+                var loaded = new Dictionary<string, byte[]>(sidecarSnapshot.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (var kv in sidecarSnapshot)
+                {
+                    loaded[kv.Key] = EditRoundTripVerifier.ReadBoundedFile(kv.Value);
+                }
+                return loaded;
+            })
+        {
+            AppliedCommandCount = appliedCommandCount,
+            ValidationResults = validationResults,
+            AppliedBundleCompression = appliedBundleCompression,
+            ReEncryptedProfileId = reEncryptedProfileId
+        };
+    }
 }
 
 /// <summary>
@@ -123,15 +306,20 @@ public static class EditRoundTripVerifier
         return report;
     }
 
-    public static byte[] BuildNoOpRepackedContainerBytes(
+    private static readonly IReadOnlyDictionary<string, string> EmptyStagedSidecars =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+    public static StagedContainerPatch BuildNoOpRepackedContainerToFile(
         string sourceFilePath,
-        UnityFsCompressionMode? bundleCompression = null)
+        UnityFsCompressionMode? bundleCompression = null,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(sourceFilePath))
         {
             throw new ArgumentException("Source file path is required.", nameof(sourceFilePath));
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         string fullSourcePath = Path.GetFullPath(sourceFilePath);
         if (!File.Exists(fullSourcePath))
         {
@@ -141,29 +329,108 @@ public static class EditRoundTripVerifier
         if (UnitySplitArchive.IsFragment(fullSourcePath))
         {
             using var split = UnitySplitArchive.Open(fullSourcePath);
-            return BuildNoOpRepackedContainerBytes(split.LogicalPath, bundleCompression);
+            return BuildNoOpRepackedContainerToFile(split.LogicalPath, bundleCompression, cancellationToken);
         }
+
         var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullSourcePath);
         if (probe.StorageKind == ContainerStorageKind.StandaloneSerializedFile)
         {
-            byte[] standaloneBytes = ReadBoundedFile(fullSourcePath);
-            ValidateStandaloneSerializedBytesReadable(standaloneBytes, Path.GetFileName(fullSourcePath));
-            return standaloneBytes;
+            ValidateStandaloneSerializedFileReadable(fullSourcePath);
+            var tempDir = Directory.CreateTempSubdirectory("as-staged-patch-");
+            try
+            {
+                string stagedOutPath = Path.Combine(tempDir.FullName, Path.GetFileName(fullSourcePath));
+                long copiedLength;
+                string sha256;
+                using (var src = new FileStream(fullSourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+                    UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan))
+                using (var dst = new FileStream(stagedOutPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan))
+                using (var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256))
+                {
+                    copiedLength = StreamCopyHelper.CopyPooled(src, dst, hasher, cancellationToken);
+                    dst.Flush(flushToDisk: true);
+                    sha256 = Convert.ToHexStringLower(hasher.GetHashAndReset());
+                }
+
+                return new StagedContainerPatch(
+                    stagedOutPath,
+                    copiedLength,
+                    sha256,
+                    EmptyStagedSidecars,
+                    appliedCommandCount: 0,
+                    validationResults: Array.Empty<AssetEditValidationResult>(),
+                    appliedBundleCompression: null,
+                    reEncryptedProfileId: null,
+                    ownedTempDirectory: tempDir);
+            }
+            catch
+            {
+                TryDeleteDirectoryQuietly(tempDir);
+                throw;
+            }
         }
 
         if (probe.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible)
         {
             UnityFsCompressionMode compression = bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind);
-            return RepackBundleBytes(
-                fullSourcePath,
-                probe,
-                compression,
-                static (_, _) => Array.Empty<UnityFsEntryMutation>(),
-                out _);
+            var tempDir = Directory.CreateTempSubdirectory("as-staged-patch-");
+            try
+            {
+                string stagedOutPath = Path.Combine(tempDir.FullName, Path.GetFileName(fullSourcePath));
+                UnityFsRepackResult repack = UnityFsEditEntries.RepackStreaming(
+                    fullSourcePath,
+                    stagedOutPath,
+                    static bundle =>
+                    {
+                        if (bundle.DirectoryNodes.Count == 0)
+                        {
+                            throw new InvalidDataException("UnityFS bundle contains zero directory entries.");
+                        }
+
+                        var first = bundle.DirectoryNodes[0];
+                        return new[]
+                        {
+                            UnityFsStreamEntryMutation.FromStreamFactory(
+                                first.path,
+                                first.size,
+                                () => UnityFsEditEntries.OpenEntryStream(bundle, first))
+                        };
+                    },
+                    compression,
+                    overwriteOutput: true,
+                    cancellationToken: cancellationToken);
+
+                long fileLength = new FileInfo(stagedOutPath).Length;
+                string sha256 = ComputeFileSha256(stagedOutPath, cancellationToken);
+                return new StagedContainerPatch(
+                    stagedOutPath,
+                    fileLength,
+                    sha256,
+                    EmptyStagedSidecars,
+                    appliedCommandCount: 0,
+                    validationResults: Array.Empty<AssetEditValidationResult>(),
+                    appliedBundleCompression: compression,
+                    reEncryptedProfileId: repack.ReEncryptedProfileId,
+                    ownedTempDirectory: tempDir);
+            }
+            catch
+            {
+                TryDeleteDirectoryQuietly(tempDir);
+                throw;
+            }
         }
 
         throw new NotSupportedException(
             $"Cannot no-op repack container '{fullSourcePath}' ({probe.StorageKind}, {probe.CompressionKind}): {probe.DiagnosticReason}");
+    }
+
+    public static byte[] BuildNoOpRepackedContainerBytes(
+        string sourceFilePath,
+        UnityFsCompressionMode? bundleCompression = null)
+    {
+        using var staged = BuildNoOpRepackedContainerToFile(sourceFilePath, bundleCompression);
+        return ReadBoundedFile(staged.ContainerFilePath);
     }
 
     public static ContainerPatchResult ApplyStagedCommandsToBytes(
@@ -257,17 +524,19 @@ public static class EditRoundTripVerifier
         };
     }
 
-    public static ContainerPatchResult BuildPatchedContainerBytes(
+    public static StagedContainerPatch BuildPatchedContainerToFile(
         string sourceContainerPath,
         IReadOnlyList<AssetEditCommand> commands,
         UnityFsCompressionMode? bundleCompression = null,
-        AssetEditCapabilityRegistry? registry = null)
+        AssetEditCapabilityRegistry? registry = null,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(sourceContainerPath))
         {
             throw new ArgumentException("Source container path is required.", nameof(sourceContainerPath));
         }
         ArgumentNullException.ThrowIfNull(commands);
+        cancellationToken.ThrowIfCancellationRequested();
 
         string fullSourcePath = Path.GetFullPath(sourceContainerPath);
         if (!File.Exists(fullSourcePath))
@@ -279,23 +548,16 @@ public static class EditRoundTripVerifier
         if (UnitySplitArchive.IsFragment(fullSourcePath))
         {
             using var split = UnitySplitArchive.Open(fullSourcePath);
-            return split.Build(commands, bundleCompression, effectiveRegistry);
+            return split.BuildStaged(commands, bundleCompression, effectiveRegistry, cancellationToken);
         }
-        var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullSourcePath);
 
+        var probe = AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullSourcePath);
         if (commands.Count == 0)
         {
             UnityFsCompressionMode? chosenComp = probe.StorageKind is ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible
                 ? (bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind))
                 : null;
-            byte[] noOpBytes = BuildNoOpRepackedContainerBytes(fullSourcePath, chosenComp);
-            return new ContainerPatchResult
-            {
-                ContainerBytes = noOpBytes,
-                AppliedCommandCount = 0,
-                AppliedBundleCompression = chosenComp,
-                ReEncryptedProfileId = probe.ReEncryptProfileId
-            };
+            return BuildNoOpRepackedContainerToFile(fullSourcePath, chosenComp, cancellationToken);
         }
 
         if (probe.StorageKind is not (ContainerStorageKind.StandaloneSerializedFile or ContainerStorageKind.UnityFsBundle or ContainerStorageKind.EncryptedUnityFsReversible))
@@ -306,242 +568,437 @@ public static class EditRoundTripVerifier
 
         if (probe.StorageKind == ContainerStorageKind.StandaloneSerializedFile)
         {
-            byte[] original = ReadBoundedFile(fullSourcePath);
-            string sourceDir = Path.GetDirectoryName(fullSourcePath) ?? string.Empty;
-            string sourceFileName = Path.GetFileName(fullSourcePath);
-
-            return ApplyStagedCommandsToBytes(
-                original,
+            return BuildStandalonePatchedContainerToFile(
+                fullSourcePath,
                 commands,
-                serializedEntryName: sourceFileName,
-                resolveSidecar: resName =>
-                {
-                    string candidate = Path.Combine(sourceDir, Path.GetFileName(resName));
-                    return File.Exists(candidate) ? ReadBoundedFile(candidate) : null;
-                },
-                storeSidecar: null,
-                defaultResSFileName: sourceFileName + ".resS",
-                defaultResourceFileName: DeriveDefaultResourceName(sourceFileName),
+                sidecarSourceDirectory: Path.GetDirectoryName(fullSourcePath) ?? string.Empty,
                 registry: effectiveRegistry,
                 compressionKind: probe.CompressionKind,
-                storageKind: probe.StorageKind);
+                storageKind: probe.StorageKind,
+                cancellationToken: cancellationToken);
         }
 
         UnityFsCompressionMode targetCompression = bundleCompression ?? ChooseDefaultRepackCompression(probe.CompressionKind);
         var allValidations = new List<AssetEditValidationResult>(commands.Count);
+        var tempDir = Directory.CreateTempSubdirectory("as-staged-patch-");
+        string workDir = Path.Combine(tempDir.FullName, ".work");
 
-        byte[] repackedBundle = RepackBundleBytes(
-            fullSourcePath,
-            probe,
-            targetCompression,
-            (bundle, payload) =>
-            {
-                allValidations.Clear();
-
-                var nodesByPath = new Dictionary<string, BundleFile.Node>(bundle.DirectoryNodes.Count, StringComparer.Ordinal);
-                var serializedNodes = new List<BundleFile.Node>();
-                var sidecarPathByFileName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (var node in bundle.DirectoryNodes)
-                {
-                    nodesByPath[node.path] = node;
-                    if ((node.flags & 4) != 0)
-                    {
-                        serializedNodes.Add(node);
-                    }
-                    else
-                    {
-                        sidecarPathByFileName.TryAdd(node.path, node.path);
-                        sidecarPathByFileName.TryAdd(Path.GetFileName(node.path), node.path);
-                    }
-                }
-
-                string ResolveEntry(string? requested)
-                {
-                    if (string.IsNullOrWhiteSpace(requested))
-                    {
-                        if (serializedNodes.Count == 1)
-                        {
-                            return serializedNodes[0].path;
-                        }
-                        throw new InvalidDataException(
-                            $"Bundle contains {serializedNodes.Count} serialized entries; each command must specify SerializedFileName.");
-                    }
-
-                    string trimmed = requested.Trim();
-                    if (nodesByPath.TryGetValue(trimmed, out var exact))
-                    {
-                        if ((exact.flags & 4) == 0)
-                        {
-                            throw new InvalidDataException($"UnityFS entry '{trimmed}' is not marked as serialized.");
-                        }
-                        return exact.path;
-                    }
-
-                    var byFileName = serializedNodes.FirstOrDefault(n =>
-                        string.Equals(Path.GetFileName(n.path), trimmed, StringComparison.OrdinalIgnoreCase));
-                    if (byFileName != null)
-                    {
-                        return byFileName.path;
-                    }
-
-                    throw new InvalidDataException($"No serialized UnityFS entry named '{trimmed}' was found.");
-                }
-
-                // Group commands by serialized entry while preserving exact execution order per entry
-                var entryOrder = new List<string>();
-                var commandsByEntry = new Dictionary<string, List<AssetEditCommand>>(StringComparer.Ordinal);
-                foreach (var cmd in commands)
-                {
-                    string entryPath = ResolveEntry(cmd.Target.SerializedFileName);
-                    if (!commandsByEntry.TryGetValue(entryPath, out var list))
-                    {
-                        list = new List<AssetEditCommand>();
-                        commandsByEntry[entryPath] = list;
-                        entryOrder.Add(entryPath);
-                    }
-                    list.Add(cmd);
-                }
-
-                // Validate all entries up-front before mutating anything
-                var rawEntryBytes = new Dictionary<string, byte[]>(entryOrder.Count, StringComparer.Ordinal);
-                var allBlocking = new List<string>();
-                foreach (string entryPath in entryOrder)
-                {
-                    var node = nodesByPath[entryPath];
-                    byte[] entryBytes = payload.Slice(checked((int)node.offset), checked((int)node.size)).ToArray();
-                    rawEntryBytes[entryPath] = entryBytes;
-
-                    var entryValidations = ValidateCommandsAgainstSerializedBytes(
-                        entryBytes,
-                        entryPath,
-                        commandsByEntry[entryPath],
-                        effectiveRegistry,
-                        probe.CompressionKind,
-                        probe.StorageKind);
-                    allValidations.AddRange(entryValidations);
-
-                    foreach (var v in entryValidations)
-                    {
-                        if (!v.IsValid)
-                        {
-                            allBlocking.AddRange(v.BlockingReasons);
-                        }
-                    }
-                }
-
-                if (allBlocking.Count > 0)
-                {
-                    throw new InvalidOperationException(
-                        $"Refusing bundle edit before mutation ({allBlocking.Count} blocking validation issue(s)): {string.Join("; ", allBlocking)}");
-                }
-
-                // Apply verified mutations after all validations succeed
-                var workingSidecars = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-                var modifiedSidecarPaths = new HashSet<string>(StringComparer.Ordinal);
-                var addedSidecarOrder = new List<string>();
-                var addedSidecarSet = new HashSet<string>(StringComparer.Ordinal);
-
-                foreach (var node in bundle.DirectoryNodes)
-                {
-                    if ((node.flags & 4) == 0)
-                    {
-                        workingSidecars[node.path] = payload.Slice(checked((int)node.offset), checked((int)node.size)).ToArray();
-                    }
-                }
-
-                byte[]? ResolveBundleSidecar(string name)
-                {
-                    string fileOnly = Path.GetFileName(name);
-                    if (sidecarPathByFileName.TryGetValue(name, out var exact) && workingSidecars.TryGetValue(exact, out var eb))
-                    {
-                        return eb;
-                    }
-                    if (sidecarPathByFileName.TryGetValue(fileOnly, out var mapped) && workingSidecars.TryGetValue(mapped, out var mb))
-                    {
-                        return mb;
-                    }
-                    return null;
-                }
-
-                void StoreBundleSidecar(string name, byte[] bytes)
-                {
-                    string fileOnly = Path.GetFileName(name);
-                    string targetPath;
-                    if (sidecarPathByFileName.TryGetValue(name, out var exact))
-                    {
-                        targetPath = exact;
-                    }
-                    else if (sidecarPathByFileName.TryGetValue(fileOnly, out var mapped))
-                    {
-                        targetPath = mapped;
-                    }
-                    else
-                    {
-                        targetPath = fileOnly;
-                        if (addedSidecarSet.Add(targetPath))
-                        {
-                            addedSidecarOrder.Add(targetPath);
-                        }
-                    }
-
-                    workingSidecars[targetPath] = bytes;
-                    sidecarPathByFileName[name] = targetPath;
-                    sidecarPathByFileName[fileOnly] = targetPath;
-                    modifiedSidecarPaths.Add(targetPath);
-                }
-
-                var updatedEntries = new Dictionary<string, byte[]>(entryOrder.Count, StringComparer.Ordinal);
-                foreach (string entryPath in entryOrder)
-                {
-                    byte[] current = rawEntryBytes[entryPath];
-                    foreach (var cmd in commandsByEntry[entryPath])
-                    {
-                        current = ApplySingleCommandToSerializedBytes(
-                            current,
-                            cmd,
-                            bundleEntryName: entryPath,
-                            resolveSidecar: ResolveBundleSidecar,
-                            storeSidecar: StoreBundleSidecar,
-                            defaultResSFileName: entryPath + ".resS",
-                            defaultResourceFileName: entryPath + ".resource");
-                    }
-                    updatedEntries[entryPath] = current;
-                }
-
-                var mutations = new List<UnityFsEntryMutation>(updatedEntries.Count + modifiedSidecarPaths.Count);
-                foreach (var node in bundle.DirectoryNodes)
-                {
-                    if (updatedEntries.TryGetValue(node.path, out var editedSerialized))
-                    {
-                        mutations.Add(new UnityFsEntryMutation(node.path, editedSerialized));
-                    }
-                    else if (modifiedSidecarPaths.Contains(node.path))
-                    {
-                        mutations.Add(new UnityFsEntryMutation(node.path, workingSidecars[node.path]));
-                    }
-                }
-
-                foreach (string addedPath in addedSidecarOrder)
-                {
-                    if (modifiedSidecarPaths.Contains(addedPath))
-                    {
-                        mutations.Add(new UnityFsEntryMutation(addedPath, workingSidecars[addedPath], FlagsIfAdded: 0u));
-                    }
-                }
-
-                return mutations;
-            },
-            out string? reEncryptProfileId);
-
-        return new ContainerPatchResult
+        try
         {
-            ContainerBytes = repackedBundle,
-            AppliedCommandCount = commands.Count,
-            ValidationResults = allValidations,
-            AppliedBundleCompression = targetCompression,
-            ReEncryptedProfileId = reEncryptProfileId
-        };
+            Directory.CreateDirectory(workDir);
+            string stagedOutPath = Path.Combine(tempDir.FullName, Path.GetFileName(fullSourcePath));
+
+            UnityFsRepackResult repack = UnityFsEditEntries.RepackStreaming(
+                fullSourcePath,
+                stagedOutPath,
+                bundle =>
+                {
+                    allValidations.Clear();
+
+                    var nodesByPath = new Dictionary<string, BundleFile.Node>(bundle.DirectoryNodes.Count, StringComparer.Ordinal);
+                    var serializedNodes = new List<BundleFile.Node>();
+                    var sidecarPathByFileName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                    foreach (var node in bundle.DirectoryNodes)
+                    {
+                        nodesByPath[node.path] = node;
+                        if ((node.flags & 4) != 0)
+                        {
+                            serializedNodes.Add(node);
+                        }
+                        else
+                        {
+                            sidecarPathByFileName.TryAdd(node.path, node.path);
+                            sidecarPathByFileName.TryAdd(Path.GetFileName(node.path), node.path);
+                        }
+                    }
+
+                    string ResolveEntry(string? requested)
+                    {
+                        if (string.IsNullOrWhiteSpace(requested))
+                        {
+                            if (serializedNodes.Count == 1)
+                            {
+                                return serializedNodes[0].path;
+                            }
+                            throw new InvalidDataException(
+                                $"Bundle contains {serializedNodes.Count} serialized entries; each command must specify SerializedFileName.");
+                        }
+
+                        string trimmed = requested.Trim();
+                        if (nodesByPath.TryGetValue(trimmed, out var exact))
+                        {
+                            if ((exact.flags & 4) == 0)
+                            {
+                                throw new InvalidDataException($"UnityFS entry '{trimmed}' is not marked as serialized.");
+                            }
+                            return exact.path;
+                        }
+
+                        var byFileName = serializedNodes.FirstOrDefault(n =>
+                            string.Equals(Path.GetFileName(n.path), trimmed, StringComparison.OrdinalIgnoreCase));
+                        if (byFileName != null)
+                        {
+                            return byFileName.path;
+                        }
+
+                        throw new InvalidDataException($"No serialized UnityFS entry named '{trimmed}' was found.");
+                    }
+
+                    // Group commands by serialized entry while preserving exact execution order per entry
+                    var entryOrder = new List<string>();
+                    var commandsByEntry = new Dictionary<string, List<AssetEditCommand>>(StringComparer.Ordinal);
+                    foreach (var cmd in commands)
+                    {
+                        string entryPath = ResolveEntry(cmd.Target.SerializedFileName);
+                        if (!commandsByEntry.TryGetValue(entryPath, out var list))
+                        {
+                            list = new List<AssetEditCommand>();
+                            commandsByEntry[entryPath] = list;
+                            entryOrder.Add(entryPath);
+                        }
+                        list.Add(cmd);
+                    }
+
+                    int tempStep = 0;
+                    var workingEntryFiles = new Dictionary<string, string>(entryOrder.Count, StringComparer.Ordinal);
+                    var allBlocking = new List<string>();
+
+                    // Extract targeted entries to temp files and validate all entries up-front before mutating anything
+                    foreach (string entryPath in entryOrder)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var node = nodesByPath[entryPath];
+                        string entryTempPath = AllocateWorkFile(workDir, ref tempStep, "cab");
+                        UnityFsEditEntries.ExtractEntryToFile(bundle, node, entryTempPath, overwrite: false, cancellationToken);
+                        workingEntryFiles[entryPath] = entryTempPath;
+
+                        var entryValidations = ValidateCommandsAgainstSerializedFile(
+                            entryTempPath,
+                            entryPath,
+                            commandsByEntry[entryPath],
+                            effectiveRegistry,
+                            probe.CompressionKind,
+                            probe.StorageKind);
+                        allValidations.AddRange(entryValidations);
+
+                        foreach (var v in entryValidations)
+                        {
+                            if (!v.IsValid)
+                            {
+                                allBlocking.AddRange(v.BlockingReasons);
+                            }
+                        }
+                    }
+
+                    if (allBlocking.Count > 0)
+                    {
+                        throw new InvalidOperationException(
+                            $"Refusing bundle edit before mutation ({allBlocking.Count} blocking validation issue(s)): {string.Join("; ", allBlocking)}");
+                    }
+
+                    // Apply verified mutations after all validations succeed
+                    var workingSidecarFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+                    var modifiedSidecarPaths = new HashSet<string>(StringComparer.Ordinal);
+                    var addedSidecarOrder = new List<string>();
+                    var addedSidecarSet = new HashSet<string>(StringComparer.Ordinal);
+
+                    string? ResolveBundleSidecarFile(string name)
+                    {
+                        string fileOnly = Path.GetFileName(name);
+                        if (sidecarPathByFileName.TryGetValue(name, out string? exactPath)
+                            && workingSidecarFiles.TryGetValue(exactPath, out string? stagedExact))
+                        {
+                            return stagedExact;
+                        }
+                        if (sidecarPathByFileName.TryGetValue(fileOnly, out string? mappedPath)
+                            && workingSidecarFiles.TryGetValue(mappedPath, out string? stagedMapped))
+                        {
+                            return stagedMapped;
+                        }
+
+                        var existingNode = UnityFsEditEntries.FindResource(bundle, name);
+                        if (existingNode == null)
+                        {
+                            return null;
+                        }
+
+                        string extractedPath = AllocateWorkFile(workDir, ref tempStep, "res");
+                        UnityFsEditEntries.ExtractEntryToFile(bundle, existingNode, extractedPath, overwrite: false, cancellationToken);
+                        workingSidecarFiles[existingNode.path] = extractedPath;
+                        sidecarPathByFileName[existingNode.path] = existingNode.path;
+                        sidecarPathByFileName[Path.GetFileName(existingNode.path)] = existingNode.path;
+                        return extractedPath;
+                    }
+
+                    string AllocateBundleSidecarFile(string _) => AllocateWorkFile(workDir, ref tempStep, "res");
+
+                    void StoreBundleSidecarFile(string name, string stagedFilePath)
+                    {
+                        string fileOnly = Path.GetFileName(name);
+                        string targetPath;
+                        if (sidecarPathByFileName.TryGetValue(name, out string? exact))
+                        {
+                            targetPath = exact;
+                        }
+                        else if (sidecarPathByFileName.TryGetValue(fileOnly, out string? mapped))
+                        {
+                            targetPath = mapped;
+                        }
+                        else
+                        {
+                            targetPath = fileOnly;
+                            if (addedSidecarSet.Add(targetPath))
+                            {
+                                addedSidecarOrder.Add(targetPath);
+                            }
+                        }
+
+                        if (workingSidecarFiles.TryGetValue(targetPath, out string? previous)
+                            && !string.Equals(previous, stagedFilePath, SafePathValidator.PathComparison))
+                        {
+                            TryDeleteFileQuietly(previous);
+                        }
+
+                        workingSidecarFiles[targetPath] = stagedFilePath;
+                        sidecarPathByFileName[name] = targetPath;
+                        sidecarPathByFileName[fileOnly] = targetPath;
+                        modifiedSidecarPaths.Add(targetPath);
+                    }
+
+                    foreach (string entryPath in entryOrder)
+                    {
+                        string currentFile = workingEntryFiles[entryPath];
+                        foreach (var cmd in commandsByEntry[entryPath])
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            string nextFile = AllocateWorkFile(workDir, ref tempStep, "cab");
+                            ApplySingleCommandToSerializedFile(
+                                currentFile,
+                                nextFile,
+                                cmd,
+                                bundleEntryName: entryPath,
+                                resolveSidecarFile: ResolveBundleSidecarFile,
+                                allocateSidecarFile: AllocateBundleSidecarFile,
+                                storeSidecarFile: StoreBundleSidecarFile,
+                                defaultResSFileName: entryPath + ".resS",
+                                defaultResourceFileName: entryPath + ".resource",
+                                cancellationToken: cancellationToken);
+                            TryDeleteFileQuietly(currentFile);
+                            currentFile = nextFile;
+                        }
+                        workingEntryFiles[entryPath] = currentFile;
+                    }
+
+                    var mutations = new List<UnityFsStreamEntryMutation>(workingEntryFiles.Count + modifiedSidecarPaths.Count);
+                    foreach (var node in bundle.DirectoryNodes)
+                    {
+                        if (workingEntryFiles.TryGetValue(node.path, out string? editedSerializedPath))
+                        {
+                            mutations.Add(UnityFsStreamEntryMutation.FromFile(node.path, editedSerializedPath));
+                        }
+                        else if (modifiedSidecarPaths.Contains(node.path))
+                        {
+                            mutations.Add(UnityFsStreamEntryMutation.FromFile(node.path, workingSidecarFiles[node.path]));
+                        }
+                    }
+
+                    foreach (string addedPath in addedSidecarOrder)
+                    {
+                        if (modifiedSidecarPaths.Contains(addedPath))
+                        {
+                            mutations.Add(UnityFsStreamEntryMutation.FromFile(addedPath, workingSidecarFiles[addedPath], flagsIfAdded: 0u));
+                        }
+                    }
+
+                    return mutations;
+                },
+                targetCompression,
+                overwriteOutput: true,
+                cancellationToken: cancellationToken);
+
+            TryDeleteDirectoryQuietly(workDir);
+
+            long containerLength = new FileInfo(stagedOutPath).Length;
+            string containerSha = ComputeFileSha256(stagedOutPath, cancellationToken);
+            return new StagedContainerPatch(
+                stagedOutPath,
+                containerLength,
+                containerSha,
+                EmptyStagedSidecars,
+                appliedCommandCount: commands.Count,
+                validationResults: allValidations,
+                appliedBundleCompression: targetCompression,
+                reEncryptedProfileId: repack.ReEncryptedProfileId,
+                ownedTempDirectory: tempDir);
+        }
+        catch
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+            throw;
+        }
+    }
+
+    internal static StagedContainerPatch BuildStandalonePatchedContainerToFile(
+        string sourceSerializedPath,
+        IReadOnlyList<AssetEditCommand> commands,
+        string sidecarSourceDirectory,
+        AssetEditCapabilityRegistry? registry = null,
+        ContainerCompressionKind compressionKind = ContainerCompressionKind.None,
+        ContainerStorageKind storageKind = ContainerStorageKind.StandaloneSerializedFile,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(commands);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string fullSourcePath = Path.GetFullPath(sourceSerializedPath);
+        string sourceFileName = Path.GetFileName(fullSourcePath);
+        var effectiveRegistry = registry ?? AssetEditCapabilityRegistry.Default;
+
+        if (commands.Count == 0)
+        {
+            return BuildNoOpRepackedContainerToFile(fullSourcePath, bundleCompression: null, cancellationToken);
+        }
+
+        var validationResults = ValidateCommandsAgainstSerializedFile(
+            fullSourcePath,
+            sourceFileName,
+            commands,
+            effectiveRegistry,
+            compressionKind,
+            storageKind);
+
+        var blockingErrors = validationResults
+            .Where(static r => !r.IsValid)
+            .SelectMany(static r => r.BlockingReasons)
+            .ToList();
+        if (blockingErrors.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"Refusing staged edit before mutation ({blockingErrors.Count} blocking validation issue(s)): {string.Join("; ", blockingErrors)}");
+        }
+
+        var tempDir = Directory.CreateTempSubdirectory("as-staged-patch-");
+        string workDir = Path.Combine(tempDir.FullName, ".work");
+        try
+        {
+            Directory.CreateDirectory(workDir);
+            int tempStep = 0;
+
+            var workingSidecarFiles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var modifiedSidecarOrder = new List<string>();
+            var modifiedSidecarSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            string? ResolveStandaloneSidecarFile(string name)
+            {
+                string fileOnly = Path.GetFileName(name);
+                if (workingSidecarFiles.TryGetValue(fileOnly, out string? staged))
+                {
+                    return staged;
+                }
+                if (!string.IsNullOrEmpty(sidecarSourceDirectory))
+                {
+                    string candidate = Path.Combine(sidecarSourceDirectory, fileOnly);
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+                return null;
+            }
+
+            string AllocateStandaloneSidecarFile(string _) => AllocateWorkFile(workDir, ref tempStep, "res");
+
+            void StoreStandaloneSidecarFile(string name, string stagedFilePath)
+            {
+                string fileOnly = Path.GetFileName(name);
+                if (workingSidecarFiles.TryGetValue(fileOnly, out string? previous)
+                    && !string.Equals(previous, stagedFilePath, SafePathValidator.PathComparison))
+                {
+                    TryDeleteFileQuietly(previous);
+                }
+
+                workingSidecarFiles[fileOnly] = stagedFilePath;
+                if (modifiedSidecarSet.Add(fileOnly))
+                {
+                    modifiedSidecarOrder.Add(fileOnly);
+                }
+            }
+
+            string currentFile = fullSourcePath;
+            bool ownsCurrentFile = false;
+            string effectiveResS = sourceFileName + ".resS";
+            string effectiveResource = DeriveDefaultResourceName(sourceFileName);
+
+            for (int i = 0; i < commands.Count; i++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string nextFile = AllocateWorkFile(workDir, ref tempStep, "cab");
+                ApplySingleCommandToSerializedFile(
+                    currentFile,
+                    nextFile,
+                    commands[i],
+                    bundleEntryName: storageKind == ContainerStorageKind.StandaloneSerializedFile ? null : sourceFileName,
+                    resolveSidecarFile: ResolveStandaloneSidecarFile,
+                    allocateSidecarFile: AllocateStandaloneSidecarFile,
+                    storeSidecarFile: StoreStandaloneSidecarFile,
+                    defaultResSFileName: effectiveResS,
+                    defaultResourceFileName: effectiveResource,
+                    cancellationToken: cancellationToken);
+
+                if (ownsCurrentFile)
+                {
+                    TryDeleteFileQuietly(currentFile);
+                }
+                currentFile = nextFile;
+                ownsCurrentFile = true;
+            }
+
+            string stagedMainPath = Path.Combine(tempDir.FullName, sourceFileName);
+            File.Move(currentFile, stagedMainPath, overwrite: false);
+
+            var stagedSidecars = new Dictionary<string, string>(modifiedSidecarOrder.Count, StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < modifiedSidecarOrder.Count; i++)
+            {
+                string fileOnly = modifiedSidecarOrder[i];
+                string stagedSidecarPath = Path.Combine(tempDir.FullName, fileOnly);
+                File.Move(workingSidecarFiles[fileOnly], stagedSidecarPath, overwrite: false);
+                string originalKey = !string.IsNullOrEmpty(sidecarSourceDirectory)
+                    ? Path.Combine(sidecarSourceDirectory, fileOnly)
+                    : fileOnly;
+                stagedSidecars[originalKey] = stagedSidecarPath;
+            }
+
+            TryDeleteDirectoryQuietly(workDir);
+
+            long containerLength = new FileInfo(stagedMainPath).Length;
+            string containerSha = ComputeFileSha256(stagedMainPath, cancellationToken);
+            return new StagedContainerPatch(
+                stagedMainPath,
+                containerLength,
+                containerSha,
+                stagedSidecars,
+                appliedCommandCount: commands.Count,
+                validationResults: validationResults,
+                appliedBundleCompression: null,
+                reEncryptedProfileId: null,
+                ownedTempDirectory: tempDir);
+        }
+        catch
+        {
+            TryDeleteDirectoryQuietly(tempDir);
+            throw;
+        }
+    }
+
+    public static ContainerPatchResult BuildPatchedContainerBytes(
+        string sourceContainerPath,
+        IReadOnlyList<AssetEditCommand> commands,
+        UnityFsCompressionMode? bundleCompression = null,
+        AssetEditCapabilityRegistry? registry = null)
+    {
+        using var staged = BuildPatchedContainerToFile(sourceContainerPath, commands, bundleCompression, registry);
+        return staged.ToInMemoryResult();
     }
 
     public static ContainerPatchResult WritePatchedContainerCopy(
@@ -565,42 +1022,60 @@ public static class EditRoundTripVerifier
         if (UnitySplitArchive.IsFragment(sourceContainerPath))
         {
             using var split = UnitySplitArchive.Open(sourceContainerPath);
-            var patch = split.Build(commands, bundleCompression, registry);
-            var transaction = split.WriteAsync(patch, commands, fullOutputPath, new AssetEditTransactionOptions
-            {
-                JournalDirectory = Path.Combine(Path.GetDirectoryName(fullOutputPath)!, ".assetstudio-transactions")
-            }, false, null, default).GetAwaiter().GetResult();
-            if (!transaction.IsSuccess)
-                throw new IOException($"Split archive write failed ({transaction.Status}): {transaction.FailureReason} " +
-                    string.Join(" ", transaction.ValidationErrors.Concat(transaction.VerificationFailures.Select(f => f.Reason))));
-            return patch;
+            using var stagedSplit = split.BuildStaged(commands, bundleCompression, registry);
+            var writtenSplitSidecars = split.WriteCopyFromStagedPatch(stagedSplit, commands, fullOutputPath);
+            return ContainerPatchResult.FromWrittenOutput(
+                fullOutputPath,
+                writtenSplitSidecars,
+                stagedSplit.AppliedCommandCount,
+                stagedSplit.ValidationResults,
+                stagedSplit.AppliedBundleCompression,
+                stagedSplit.ReEncryptedProfileId,
+                isSplitArchive: true);
         }
         if (UnitySplitArchive.IsFragment(fullOutputPath))
             throw new InvalidDataException("A single container cannot be written as one fragment of a split archive.");
-        var patchResult = BuildPatchedContainerBytes(sourceContainerPath, commands, bundleCompression, registry);
+
+        using var staged = BuildPatchedContainerToFile(sourceContainerPath, commands, bundleCompression, registry);
 
         string outputDir = Path.GetDirectoryName(fullOutputPath)
             ?? throw new ArgumentException($"Invalid output path: '{fullOutputPath}'.", nameof(outputContainerPath));
         Directory.CreateDirectory(outputDir);
 
-        var writtenSidecars = new List<string>();
+        var sidecarDestinations = new Dictionary<string, string>(staged.StagedSidecarFiles.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in staged.StagedSidecarFiles)
+        {
+            string fileOnly = Path.GetFileName(kv.Key);
+            string sidecarPath = Path.Combine(outputDir, fileOnly);
+            if (File.Exists(sidecarPath))
+            {
+                throw new IOException($"Sidecar output already exists: '{sidecarPath}'.");
+            }
+            sidecarDestinations[fileOnly] = sidecarPath;
+        }
+
+        var writtenSidecars = new List<string>(sidecarDestinations.Count);
         bool wroteMainOutput = false;
         try
         {
-            foreach (var kv in patchResult.UpdatedSidecarFiles)
+            foreach (var kv in staged.StagedSidecarFiles)
             {
-                string sidecarPath = Path.Combine(outputDir, Path.GetFileName(kv.Key));
-                if (File.Exists(sidecarPath))
-                {
-                    throw new IOException($"Sidecar output already exists: '{sidecarPath}'.");
-                }
-                TextAssetEditor.WriteNewFile(sidecarPath, kv.Value);
+                string fileOnly = Path.GetFileName(kv.Key);
+                string sidecarPath = sidecarDestinations[fileOnly];
+                CopyFileAtomicNew(kv.Value, sidecarPath);
                 writtenSidecars.Add(sidecarPath);
             }
 
-            TextAssetEditor.WriteNewFile(fullOutputPath, patchResult.ContainerBytes);
+            CopyFileAtomicNew(staged.ContainerFilePath, fullOutputPath);
             wroteMainOutput = true;
-            return patchResult;
+
+            return ContainerPatchResult.FromWrittenOutput(
+                fullOutputPath,
+                sidecarDestinations,
+                staged.AppliedCommandCount,
+                staged.ValidationResults,
+                staged.AppliedBundleCompression,
+                staged.ReEncryptedProfileId);
         }
         catch
         {
@@ -772,6 +1247,10 @@ public static class EditRoundTripVerifier
                 continue;
             }
 
+            if (origSf.header.m_Version != writtenSf.header.m_Version || origSf.header.m_Endianess != writtenSf.header.m_Endianess
+                || origSf.header.m_DataOffset != writtenSf.header.m_DataOffset || origSf.header.m_MetadataSize != writtenSf.header.m_MetadataSize
+                || origSf.unityVersion != writtenSf.unityVersion || origSf.SharedTypeTreeDefinitionCount != writtenSf.SharedTypeTreeDefinitionCount)
+                issues.Add(new RoundTripVerificationIssue("SERIALIZED_LAYOUT_CHANGED", sfName, null, "Serialized file identity or metadata layout changed."));
             VerifySerializedFileLayout(writtenSf, issues);
             VerifyExternalsIdentical(origSf, writtenSf, issues);
 
@@ -812,10 +1291,10 @@ public static class EditRoundTripVerifier
 
                 totalObjectsVerified++;
 
-                byte[] origRaw = AssetEditTarget.ReadRawObjectBytes(origSf, origInfo);
-                byte[] writtenRaw = AssetEditTarget.ReadRawObjectBytes(writtenSf, writtenInfo);
-                string origSha = AssetEditTarget.ComputeSha256Hex(origRaw);
-                string writtenSha = AssetEditTarget.ComputeSha256Hex(writtenRaw);
+                if (origInfo.classID != writtenInfo.classID || origInfo.typeID != writtenInfo.typeID)
+                    issues.Add(new RoundTripVerificationIssue("OBJECT_TYPE_CHANGED", sfName, pathId, "The object table type changed."));
+                string origSha = ExternalResourceStreamPatcher.ComputeRangeSha256(origSf.reader.BaseStream, origInfo.byteStart, origInfo.byteSize);
+                string writtenSha = ExternalResourceStreamPatcher.ComputeRangeSha256(writtenSf.reader.BaseStream, writtenInfo.byteStart, writtenInfo.byteSize);
 
                 var matchingExp = FindExpectation(expectationList, sfName, writtenSf.fileName, pathId, origFileCount == 1);
                 if (matchingExp != null)
@@ -1046,9 +1525,7 @@ public static class EditRoundTripVerifier
 
             try
             {
-                byte[] origData = origTex.image_data.GetData();
-                byte[] writtenData = writtenTex.image_data.GetData();
-                if (!origData.AsSpan().SequenceEqual(writtenData))
+                if (!StreamedDataMatches(origTex.image_data, writtenTex.image_data))
                 {
                     issues.Add(new RoundTripVerificationIssue(
                         "UNTOUCHED_STREAMED_DATA_CHANGED",
@@ -1080,9 +1557,7 @@ public static class EditRoundTripVerifier
 
             try
             {
-                byte[] origData = origClip.m_AudioData.GetData();
-                byte[] writtenData = writtenClip.m_AudioData.GetData();
-                if (!origData.AsSpan().SequenceEqual(writtenData))
+                if (!StreamedDataMatches(origClip.m_AudioData, writtenClip.m_AudioData))
                 {
                     issues.Add(new RoundTripVerificationIssue(
                         "UNTOUCHED_STREAMED_DATA_CHANGED",
@@ -1104,6 +1579,27 @@ public static class EditRoundTripVerifier
         }
 
         return true;
+    }
+
+    private static bool StreamedDataMatches(ResourceReader original, ResourceReader written)
+    {
+        using var before = original.OpenReadSession();
+        using var after = written.OpenReadSession();
+        if (before.Size != after.Size) return false;
+        const int chunk = UnityFsBundleRepacker.DefaultChunkSize;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(2 * chunk);
+        try
+        {
+            for (long offset = 0; offset < before.Size; offset += chunk)
+            {
+                int count = (int)Math.Min(before.Size - offset, chunk);
+                if (before.ReadSegment(offset, buffer, 0, count) != count
+                    || after.ReadSegment(offset, buffer, chunk, count) != count
+                    || !buffer.AsSpan(0, count).SequenceEqual(buffer.AsSpan(chunk, count))) return false;
+            }
+            return true;
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     private static bool ShouldVerifyStreamedSidecar(
@@ -1195,8 +1691,8 @@ public static class EditRoundTripVerifier
 
             if (writtenReader.FileType == FileType.BundleFile)
             {
-                using var origBundle = new BundleFile(origReader, UnityFsBundleRepacker.SizeLimit);
-                using var writtenBundle = new BundleFile(writtenReader, UnityFsBundleRepacker.SizeLimit);
+                using var origBundle = UnityFsBundleRepacker.OpenStreamingBundle(origReader, origReader.BaseStream.Length);
+                using var writtenBundle = UnityFsBundleRepacker.OpenStreamingBundle(writtenReader, writtenReader.BaseStream.Length);
 
                 if (writtenBundle.m_Header.signature != "UnityFS")
                 {
@@ -1216,9 +1712,12 @@ public static class EditRoundTripVerifier
                         $"Written UnityFS header size ({writtenBundle.m_Header.size}) does not match file length ({writtenFs.Length})."));
                 }
 
-                var origPayload = UnityFsBundleRepacker.GetBundlePayload(origBundle);
-                var writtenPayload = UnityFsBundleRepacker.GetBundlePayload(writtenBundle);
-                UnityFsBundleRepacker.ValidateDirectoryNodes(writtenBundle.DirectoryNodes, writtenPayload.Length);
+                if (origBundle.m_Header.version != writtenBundle.m_Header.version ||
+                    origBundle.m_Header.unityVersion != writtenBundle.m_Header.unityVersion ||
+                    origBundle.m_Header.unityRevision != writtenBundle.m_Header.unityRevision ||
+                    (origBundle.m_Header.flags & ~ArchiveFlags.CompressionTypeMask) !=
+                    (writtenBundle.m_Header.flags & ~ArchiveFlags.CompressionTypeMask))
+                    issues.Add(new RoundTripVerificationIssue("BUNDLE_HEADER_CHANGED", null, null, "UnityFS header identity or flags changed."));
 
                 var origNodes = origBundle.DirectoryNodes;
                 var writtenNodes = writtenBundle.DirectoryNodes;
@@ -1275,15 +1774,13 @@ public static class EditRoundTripVerifier
                             $"UnityFS directory entry '{origNode.path}' flags changed: original=0x{origNode.flags:X}, written=0x{writtenNode.flags:X}."));
                     }
 
-                    var origSpan = origPayload.Slice(checked((int)origNode.offset), checked((int)origNode.size));
-                    var writtenSpan = writtenPayload.Slice(checked((int)writtenNode.offset), checked((int)writtenNode.size));
                     bool isSerialized = (origNode.flags & 4) != 0;
 
                     if (isNoOp)
                     {
                         bool sameSize = origNode.size == writtenNode.size;
-                        string origSha = AssetEditTarget.ComputeSha256Hex(origSpan);
-                        string writtenSha = AssetEditTarget.ComputeSha256Hex(writtenSpan);
+                        string origSha = ExternalResourceStreamPatcher.ComputeRangeSha256(origBundle.BlocksStream!, origNode.offset, origNode.size);
+                        string writtenSha = ExternalResourceStreamPatcher.ComputeRangeSha256(writtenBundle.BlocksStream!, writtenNode.offset, writtenNode.size);
                         if (!sameSize || !string.Equals(origSha, writtenSha, StringComparison.Ordinal))
                         {
                             issues.Add(new RoundTripVerificationIssue(
@@ -1305,8 +1802,8 @@ public static class EditRoundTripVerifier
 
                         if (!sidecarMutationAllowed)
                         {
-                            string origSha = AssetEditTarget.ComputeSha256Hex(origSpan);
-                            string writtenSha = AssetEditTarget.ComputeSha256Hex(writtenSpan);
+                            string origSha = ExternalResourceStreamPatcher.ComputeRangeSha256(origBundle.BlocksStream!, origNode.offset, origNode.size);
+                            string writtenSha = ExternalResourceStreamPatcher.ComputeRangeSha256(writtenBundle.BlocksStream!, writtenNode.offset, writtenNode.size);
                             if (origNode.size != writtenNode.size || !string.Equals(origSha, writtenSha, StringComparison.Ordinal))
                             {
                                 issues.Add(new RoundTripVerificationIssue(
@@ -1334,8 +1831,8 @@ public static class EditRoundTripVerifier
                         // Untouched serialized entry inside a multi-entry bundle must remain bit-for-bit identical
                         if (!IsSerializedEntryTargeted(origNode.path, expectations, origSerializedNodeCount == 1))
                         {
-                            string origSha = AssetEditTarget.ComputeSha256Hex(origSpan);
-                            string writtenSha = AssetEditTarget.ComputeSha256Hex(writtenSpan);
+                            string origSha = ExternalResourceStreamPatcher.ComputeRangeSha256(origBundle.BlocksStream!, origNode.offset, origNode.size);
+                            string writtenSha = ExternalResourceStreamPatcher.ComputeRangeSha256(writtenBundle.BlocksStream!, writtenNode.offset, writtenNode.size);
                             if (origNode.size != writtenNode.size || !string.Equals(origSha, writtenSha, StringComparison.Ordinal))
                             {
                                 issues.Add(new RoundTripVerificationIssue(
@@ -1643,8 +2140,38 @@ public static class EditRoundTripVerifier
         return list;
     }
 
+    private static List<AssetEditValidationResult> ValidateCommandsAgainstSerializedFile(
+        string serializedFilePath,
+        string entryName,
+        IReadOnlyList<AssetEditCommand> commands,
+        AssetEditCapabilityRegistry registry,
+        ContainerCompressionKind compressionKind,
+        ContainerStorageKind storageKind)
+    {
+        using var fs = new FileStream(
+            serializedFilePath,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite,
+            UnityFsBundleRepacker.DefaultChunkSize,
+            FileOptions.SequentialScan);
+        return ValidateCommandsAgainstSerializedStream(fs, entryName, commands, registry, compressionKind, storageKind);
+    }
+
     private static List<AssetEditValidationResult> ValidateCommandsAgainstSerializedBytes(
         byte[] serializedBytes,
+        string entryName,
+        IReadOnlyList<AssetEditCommand> commands,
+        AssetEditCapabilityRegistry registry,
+        ContainerCompressionKind compressionKind,
+        ContainerStorageKind storageKind)
+    {
+        using var ms = new ReadOnlyMemoryStream(serializedBytes);
+        return ValidateCommandsAgainstSerializedStream(ms, entryName, commands, registry, compressionKind, storageKind);
+    }
+
+    private static List<AssetEditValidationResult> ValidateCommandsAgainstSerializedStream(
+        Stream serializedStream,
         string entryName,
         IReadOnlyList<AssetEditCommand> commands,
         AssetEditCapabilityRegistry registry,
@@ -1654,8 +2181,7 @@ public static class EditRoundTripVerifier
         var results = new List<AssetEditValidationResult>(commands.Count);
 
         using var manager = CreateIsolatedAssetsManager();
-        using var ms = new MemoryStream(serializedBytes, writable: false);
-        using var reader = FileReader.OpenPlain(entryName, ms);
+        using var reader = FileReader.OpenPlain(entryName, serializedStream);
         var sf = new SerializedFile(reader, manager);
         var seenPathIds = new HashSet<long>();
 
@@ -1879,114 +2405,168 @@ public static class EditRoundTripVerifier
         }
     }
 
-    private static byte[] RepackBundleBytes(
-        string sourcePath,
-        ContainerCapabilityProbeResult probe,
-        UnityFsCompressionMode compression,
-        Func<BundleFile, ReadOnlySpan<byte>, IReadOnlyList<UnityFsEntryMutation>> buildMutations,
-        out string? reEncryptProfileId)
+    private static void ApplySingleCommandToSerializedFile(
+        string currentSerializedPath,
+        string outputSerializedPath,
+        AssetEditCommand command,
+        string? bundleEntryName,
+        Func<string, string?> resolveSidecarFile,
+        Func<string, string> allocateSidecarFile,
+        Action<string, string> storeSidecarFile,
+        string defaultResSFileName,
+        string defaultResourceFileName,
+        CancellationToken cancellationToken)
     {
-        reEncryptProfileId = null;
-        if (probe.StorageKind == ContainerStorageKind.UnityFsBundle)
+        long pathId = command.Target.PathId;
+        switch (command.Kind)
         {
-            using var source = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            if (source.Length > UnityFsBundleRepacker.SizeLimit)
-            {
-                throw new NotSupportedException("Bundle exceeds 128 MiB editing limit.");
-            }
-            using var plainReader = FileReader.OpenPlain(sourcePath, source);
-            using var bundle = new BundleFile(plainReader, UnityFsBundleRepacker.SizeLimit);
-            var originalPayload = UnityFsBundleRepacker.GetBundlePayload(bundle);
-            UnityFsBundleRepacker.ValidateDirectoryNodes(bundle.DirectoryNodes, originalPayload.Length);
-
-            var mutations = buildMutations(bundle, originalPayload);
-            return UnityFsBundleRepacker.BuildAndVerifyRepackedBundleBytes(
-                bundle,
-                originalPayload,
-                mutations,
-                compression,
-                UnityFsBundleRepacker.DefaultChunkSize,
-                out _,
-                out _,
-                out _);
-        }
-
-        // Reversible encrypted UnityFS bundle path
-        if (!DecryptionHelper.TryFindMatchingProfile(sourcePath, out DecryptionProfile? matchedProfile, out _)
-            || matchedProfile == null
-            || !SymmetricBundleEncryptor.CanEncrypt(matchedProfile, out string? unsupportedReason))
-        {
-            throw new NotSupportedException($"Encrypted bundle '{Path.GetFileName(sourcePath)}' does not support reversible re-encryption.");
-        }
-
-        byte[] originalEncryptedPrefix;
-        byte[] decryptedSourceBytes;
-        using (var encryptedStream = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            int prefixLength = (int)Math.Min(encryptedStream.Length, Math.Max(256L, matchedProfile.SkipBytes + 64L));
-            originalEncryptedPrefix = new byte[prefixLength];
-            encryptedStream.ReadExactly(originalEncryptedPrefix);
-            encryptedStream.Position = 0;
-
-            Stream? transformed = DecryptionHelper.CheckAndDecryptStream(encryptedStream, sourcePath, out _, out _);
-            if (transformed == null || ReferenceEquals(transformed, encryptedStream))
-            {
-                throw new NotSupportedException($"Failed to decrypt bundle '{Path.GetFileName(sourcePath)}' with profile '{matchedProfile.Id}'.");
-            }
-            using (transformed)
-            {
-                if (transformed.Length > UnityFsBundleRepacker.SizeLimit)
+            case AssetEditCommandKind.ReplaceTextAsset:
                 {
-                    throw new NotSupportedException("Decrypted bundle exceeds 128 MiB editing limit.");
+                    byte[] payload = command.AfterState.TypedValue as byte[]
+                        ?? command.AfterState.GetRawBytesCopy()
+                        ?? throw new InvalidDataException("ReplaceTextAsset command is missing replacement bytes.");
+                    using var payloadStream = new ReadOnlyMemoryStream(payload);
+                    TextAssetEditor.WriteEditedCopy(currentSerializedPath, pathId, payloadStream, outputSerializedPath, cancellationToken);
+                    return;
                 }
-                using var ms = new MemoryStream(checked((int)transformed.Length));
-                transformed.Position = 0;
-                transformed.CopyTo(ms);
-                decryptedSourceBytes = ms.ToArray();
-            }
-        }
 
-        byte[] repackedPlainBytes;
-        using (var decMs = new MemoryStream(decryptedSourceBytes, writable: false))
-        using (var decReader = FileReader.OpenPlain(sourcePath, decMs))
-        using (var bundle = new BundleFile(decReader, UnityFsBundleRepacker.SizeLimit))
-        {
-            var originalPayload = UnityFsBundleRepacker.GetBundlePayload(bundle);
-            UnityFsBundleRepacker.ValidateDirectoryNodes(bundle.DirectoryNodes, originalPayload.Length);
-            var mutations = buildMutations(bundle, originalPayload);
-            repackedPlainBytes = UnityFsBundleRepacker.BuildAndVerifyRepackedBundleBytes(
-                bundle,
-                originalPayload,
-                mutations,
-                compression,
-                UnityFsBundleRepacker.DefaultChunkSize,
-                out _,
-                out _,
-                out _);
-        }
+            case AssetEditCommandKind.ReplaceTexture2D:
+                {
+                    Texture2DReplacementSpec spec = command.AfterState.TypedValue switch
+                    {
+                        Texture2DReplacementSpec s => s,
+                        Texture2DEditRequest r => r.ToReplacementSpec(),
+                        _ => throw new InvalidDataException("ReplaceTexture2D command is missing a Texture2DReplacementSpec.")
+                    };
 
-        if (!SymmetricBundleEncryptor.TryEncrypt(
-                repackedPlainBytes,
-                matchedProfile,
-                sourcePath,
-                originalEncryptedPrefix,
-                out byte[] reEncryptedBytes,
-                out string? encryptError))
-        {
-            throw new InvalidDataException($"Failed to re-encrypt bundle with profile '{matchedProfile.Id}': {encryptError}");
-        }
+                    Texture2DEditor.PatchSerializedFile(
+                        currentSerializedPath,
+                        outputSerializedPath,
+                        pathId,
+                        spec,
+                        bundleEntryName,
+                        resolveSidecarFile,
+                        allocateSidecarFile,
+                        defaultResSFileName,
+                        out bool wroteStreamed,
+                        out string? resSName,
+                        out string? updatedResSPath,
+                        cancellationToken);
 
-        reEncryptProfileId = matchedProfile.Id;
-        return reEncryptedBytes;
+                    if (wroteStreamed && !string.IsNullOrEmpty(resSName) && !string.IsNullOrEmpty(updatedResSPath))
+                    {
+                        storeSidecarFile(resSName, updatedResSPath);
+                    }
+                    return;
+                }
+
+            case AssetEditCommandKind.ModifyMaterialProperty:
+                {
+                    if (command.AfterState.TypedValue is not MaterialEditSpec spec)
+                    {
+                        throw new InvalidDataException("ModifyMaterialProperty command is missing a MaterialEditSpec.");
+                    }
+                    MaterialEditor.PatchSerializedFile(currentSerializedPath, outputSerializedPath, pathId, spec, cancellationToken);
+                    return;
+                }
+
+            case AssetEditCommandKind.ReplaceAudioClip:
+                {
+                    if (command.AfterState.TypedValue is not AudioClipReplacementSpec spec)
+                    {
+                        throw new InvalidDataException("ReplaceAudioClip command is missing an AudioClipReplacementSpec.");
+                    }
+
+                    AudioClipEditor.PatchSerializedFile(
+                        currentSerializedPath,
+                        outputSerializedPath,
+                        pathId,
+                        spec,
+                        bundleEntryName,
+                        resolveSidecarFile,
+                        allocateSidecarFile,
+                        defaultResourceFileName,
+                        out bool wroteStreamed,
+                        out string? resourceName,
+                        out string? updatedResourcePath,
+                        cancellationToken);
+
+                    if (wroteStreamed && !string.IsNullOrEmpty(resourceName) && !string.IsNullOrEmpty(updatedResourcePath))
+                    {
+                        storeSidecarFile(resourceName, updatedResourcePath);
+                    }
+                    return;
+                }
+
+            case AssetEditCommandKind.ModifyAnimationClip:
+                {
+                    if (command.AfterState.TypedValue is not AnimationClipReplacementSpec spec)
+                    {
+                        throw new InvalidDataException("ModifyAnimationClip command is missing an AnimationClipReplacementSpec.");
+                    }
+                    AnimationClipEditor.PatchSerializedFile(
+                        currentSerializedPath,
+                        outputSerializedPath,
+                        pathId,
+                        spec,
+                        out _,
+                        out _,
+                        out _,
+                        cancellationToken);
+                    return;
+                }
+
+            case AssetEditCommandKind.ReplaceRawObjectPayload:
+                {
+                    byte[] payload = command.AfterState.TypedValue as byte[]
+                        ?? command.AfterState.GetRawBytesCopy()
+                        ?? throw new InvalidDataException("ReplaceRawObjectPayload command is missing raw bytes.");
+                    bool allowBigEndian = SupportsBigEndianForSerializedFile(currentSerializedPath);
+                    SerializedFileObjectPatcher.PatchSingleObjectFile(
+                        currentSerializedPath,
+                        outputSerializedPath,
+                        pathId,
+                        command.Target.ClassId,
+                        _ => new ReadOnlyMemoryStream(payload),
+                        overwriteOutput: true,
+                        cancellationToken: cancellationToken,
+                        allowBigEndian: allowBigEndian);
+                    return;
+                }
+
+            default:
+                {
+                    byte[] currentBytes = ReadBoundedFile(currentSerializedPath);
+                    byte[] edited = ApplySingleCommandToSerializedBytes(
+                        currentBytes,
+                        command,
+                        bundleEntryName,
+                        resolveSidecar: name =>
+                        {
+                            string? path = resolveSidecarFile(name);
+                            return path != null ? ReadBoundedFile(path) : null;
+                        },
+                        storeSidecar: (name, bytes) =>
+                        {
+                            string stagedSidecar = allocateSidecarFile(name);
+                            WriteBytesToFile(stagedSidecar, bytes);
+                            storeSidecarFile(name, stagedSidecar);
+                        },
+                        defaultResSFileName: defaultResSFileName,
+                        defaultResourceFileName: defaultResourceFileName);
+                    WriteBytesToFile(outputSerializedPath, edited);
+                    return;
+                }
+        }
     }
 
     public sealed class InMemorySerializedObjectLease : IDisposable
     {
-        private readonly MemoryStream _stream;
+        private readonly Stream _stream;
         private readonly FileReader _reader;
         private readonly AssetsManager _manager;
 
-        internal InMemorySerializedObjectLease(MemoryStream stream, FileReader reader, AssetsManager manager, SerializedFile serializedFile, Object obj)
+        internal InMemorySerializedObjectLease(Stream stream, FileReader reader, AssetsManager manager, SerializedFile serializedFile, Object obj)
         {
             _stream = stream;
             _reader = reader;
@@ -2013,7 +2593,7 @@ public static class EditRoundTripVerifier
     {
         ArgumentNullException.ThrowIfNull(serializedBytes);
         string safeEntry = string.IsNullOrWhiteSpace(entryName) ? "preview.assets" : entryName;
-        var ms = new MemoryStream(serializedBytes, writable: false);
+        var ms = new ReadOnlyMemoryStream(serializedBytes);
         FileReader? reader = null;
         AssetsManager? manager = null;
         try
@@ -2041,6 +2621,31 @@ public static class EditRoundTripVerifier
         }
     }
 
+    private static void ValidateStandaloneSerializedFileReadable(string filePath)
+    {
+        string fileName = Path.GetFileName(filePath);
+        using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+            UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan);
+        int headerLen = (int)Math.Min(64L, fs.Length);
+        Span<byte> header = stackalloc byte[headerLen];
+        fs.ReadExactly(header);
+        if (!UnityHeaderProbe.IsSerializedFileHeader(header, fs.Length))
+        {
+            throw new NotSupportedException($"'{fileName}' is not a valid Unity SerializedFile.");
+        }
+
+        fs.Position = 0;
+        using var manager = CreateIsolatedAssetsManager();
+        using var reader = FileReader.OpenPlain(fileName, fs);
+        var sf = new SerializedFile(reader, manager);
+        var issues = new List<RoundTripVerificationIssue>();
+        VerifySerializedFileLayout(sf, issues);
+        if (issues.Count > 0)
+        {
+            throw new InvalidDataException($"SerializedFile '{fileName}' failed layout validation: {issues[0].Message}");
+        }
+    }
+
     private static void ValidateStandaloneSerializedBytesReadable(byte[] bytes, string fileName)
     {
         if (!UnityHeaderProbe.IsSerializedFileHeader(bytes, bytes.Length))
@@ -2049,7 +2654,7 @@ public static class EditRoundTripVerifier
         }
 
         using var manager = CreateIsolatedAssetsManager();
-        using var ms = new MemoryStream(bytes, writable: false);
+        using var ms = new ReadOnlyMemoryStream(bytes);
         using var reader = FileReader.OpenPlain(fileName, ms);
         var sf = new SerializedFile(reader, manager);
         var issues = new List<RoundTripVerificationIssue>();
@@ -2065,7 +2670,9 @@ public static class EditRoundTripVerifier
         {
             ContainerCompressionKind.None => UnityFsCompressionMode.None,
             ContainerCompressionKind.Lz4 => UnityFsCompressionMode.Lz4,
-            _ => UnityFsCompressionMode.Lz4HC
+            ContainerCompressionKind.Lz4HC or ContainerCompressionKind.Lzma => UnityFsCompressionMode.Lz4HC,
+            ContainerCompressionKind.Zstd => UnityFsCompressionMode.Zstd,
+            _ => throw new NotSupportedException($"Unsupported source compression {sourceCompression}.")
         };
 
     internal static string DeriveDefaultResourceName(string fileName)
@@ -2076,15 +2683,111 @@ public static class EditRoundTripVerifier
             : nameOnly + ".resource";
     }
 
-    private static byte[] ReadBoundedFile(string path)
+    internal static byte[] ReadBoundedFile(string path)
     {
         using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        if (fs.Length > Array.MaxLength)
         {
-            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
+            throw new NotSupportedException("Source file cannot fit in a single byte array.");
         }
         byte[] bytes = new byte[checked((int)fs.Length)];
         fs.ReadExactly(bytes);
         return bytes;
+    }
+
+    internal static string ComputeFileSha256(string path, CancellationToken cancellationToken = default)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+            UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan);
+        return ExternalResourceStreamPatcher.ComputeRangeSha256(fs, 0, fs.Length, cancellationToken);
+    }
+
+    private static bool SupportsBigEndianForSerializedFile(string path)
+    {
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        if (fs.Length < 12)
+        {
+            return false;
+        }
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
+    }
+
+    private static string AllocateWorkFile(string workDir, ref int counter, string prefix) =>
+        Path.Combine(workDir, string.Create(CultureInfo.InvariantCulture, $"{prefix}_{++counter:D6}.tmp"));
+
+    private static void WriteBytesToFile(string path, byte[] bytes)
+    {
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None,
+            UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan);
+        fs.Write(bytes, 0, bytes.Length);
+        fs.Flush();
+    }
+
+    private static void CopyFileAtomicNew(string sourcePath, string destinationPath, CancellationToken cancellationToken = default)
+    {
+        string destDir = Path.GetDirectoryName(destinationPath)!;
+        string tempPath = Path.Combine(destDir, Path.GetRandomFileName());
+        try
+        {
+            using (var src = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan))
+            using (var dst = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan))
+            {
+                StreamCopyHelper.CopyPooled(src, dst, cancellationToken);
+                dst.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, destinationPath, overwrite: false);
+        }
+        finally
+        {
+            TryDeleteFileQuietly(tempPath);
+        }
+    }
+
+    private static void TryDeleteFileQuietly(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void TryDeleteDirectoryQuietly(DirectoryInfo dir)
+    {
+        try
+        {
+            if (dir.Exists)
+            {
+                dir.Delete(recursive: true);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void TryDeleteDirectoryQuietly(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
+            }
+        }
+        catch
+        {
+        }
     }
 }

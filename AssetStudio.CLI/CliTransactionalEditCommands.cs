@@ -899,7 +899,7 @@ public static class CliTransactionalEditCommands
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            TransactionalEditPreview preview = TransactionalEditUseCases.StageAndPreviewEdits(
+            using TransactionalEditPreview preview = TransactionalEditUseCases.StageAndPreviewEdits(
                 fullInputPath,
                 operations,
                 commitOpts.Compression);

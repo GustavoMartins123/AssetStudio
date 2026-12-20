@@ -2,7 +2,7 @@
 
 `AssetStudio.CLI` reads the same Unity files as the GUI, without a window. Use it to inventory a game folder, look at one asset, or export many assets from a script.
 
-> **Availability:** `AssetStudio.CLI` is packaged in GitHub Releases as self-contained archives for Windows x64 (`AssetStudio.CLI-win-x64-<version>.zip`) and Linux x64 (`AssetStudio.CLI-linux-x64-<version>.tar.gz`), plus framework-dependent .NET 10 archives for macOS (`osx-arm64`, `osx-x64`), Linux ARM64 (`linux-arm64`), and Windows ARM64 (`win-arm64`) starting in `v0.21.1`. You can also build it from source (see below).
+> **Availability:** `AssetStudio.CLI` is packaged in GitHub Releases as self-contained archives for Windows x64 (`AssetStudio.CLI-win-x64-<version>.zip`) and Linux x64 (`AssetStudio.CLI-linux-x64-<version>.tar.gz`), plus framework-dependent .NET 11 archives for macOS (`osx-arm64`, `osx-x64`), Linux ARM64 (`linux-arm64`), and Windows ARM64 (`win-arm64`) starting in `v0.21.1`. You can also build it from source (see below).
 
 ## Getting the CLI
 
@@ -57,7 +57,7 @@ The read commands accept a file or folder. The editing command takes a single fi
 | `recipe <validate\|run> <recipe.json> [options]` | Validates and runs multi-step headless automation recipes with dry-run and resume manifests. |
 | `tx-probe \| tx-repack \| tx-edit-field \| tx-edit-transform \| tx-verify \| tx-recover` | Journaled transactional editing, verification, and crash-recovery commands. |
 | `diagnostics-report [--input <logFile>] --output <outFile> [--format json\|text]` | Generates redacted diagnostic reports for troubleshooting and bug triage. |
-| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>]` | Creates a verified edited standalone file or UnityFS bundle (uncompressed, LZ4, or LZ4HC; re-encrypted automatically when matched by a reversible `DecryptionProfile`) and an exact `.bak` of its source (`v0.21.0`–`v0.22.0`). |
+| `edit-text <input> <path-id> <replacement-file> <new-output-directory> [--entry <serialized-entry>] [--compression none\|lz4\|lz4hc\|zstd] [--catalog <catalog.json\|catalog.bin>] [--bundle-name <name>]` | Writes a verified TextAsset copy and an exact `.bak` of the source. Reversible decryption profiles support streaming re-encryption. |
 | `edit-texture <input> <path-id> <image-file> <new-output-directory> [options]` | Creates a verified edited copy replacing a `Texture2D` payload (inline or `.resS`) with optional UnityFS LZ4/LZ4HC repacking and Addressables catalog update (`v0.21.1`). |
 | `edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [options]` | Creates a verified edited copy updating TypeTree-backed `MonoBehaviour` fields (supports embedded or external `--type-tree` schemas; `v0.21.1`–`v0.22.0`). |
 | `edit-mesh <input> <path-id> <glb-or-gltf-file> <new-output-directory> [options]` | Reimports an edited `.glb` / `.gltf` into a verified `Mesh` copy preserving Unity coordinates and submeshes (`v0.21.1`). |
@@ -90,15 +90,37 @@ AssetStudio.CLI edit-text data.assets 42 replacement.txt edited
 AssetStudio.CLI edit-text input.bundle 42 replacement.txt edited-bundle --entry CAB-example
 ```
 
-The command stages a byte-for-byte backup and an edited copy, reopens the
-edited data, verifies the replacement and neighboring objects, then moves the
-completed directory into place. The destination must be new. Standalone edits
-require little-endian player format 22 and standard TextAsset layout. The
-128 MiB limit applies to input, output and decompressed data. Bundle input can
-use uncompressed or LZ4/LZ4HC blocks in UnityFS versions 6 through 8. Output
-uses uncompressed blocks. Use these files independently of Addressables.
-Catalog hashes, CRCs, texture payloads and script fields are outside the scope
-of this command.
+The destination must be new. The command stages a byte-for-byte backup and an
+edited copy, verifies the replacement and the untouched objects after reopening,
+then moves the completed directory into place. The input remains unchanged.
+Use `--catalog` for a companion Addressables catalog and `--bundle-name` to
+identify its bundle entry.
+
+Specialized editors (`TextAsset`, `Material`, `MonoBehaviour`, `ManagedReference`,
+`Transform`/`RectTransform`, `GameObject`, `AnimationClip`, `AudioClip`, `Mesh`,
+and `Texture2D`) support both little-endian and big-endian serialized formats 22,
+23, 26 (`6000.7`), and 28 (`7000.0`); big-endian `Texture2D` pixel replacement
+allows byte-ordered and block-compressed formats and fails closed on multi-byte
+texel formats. UnityFS versions 6–9 support uncompressed, LZ4, LZ4HC, and native
+`.NET 11` Zstd blocks (`--compression none|lz4|lz4hc|zstd`, default `none` for
+`edit-text` and `lz4hc` for other `edit-*` commands). Plain files, bundles,
+streamed sidecars (`.resS`/`.resource` via `ExternalResourceStreamPatcher`),
+transactional commits (`StagedContainerPatch`), batch operations, and reversible
+bundle encryption (`SymmetricBundleEncryptor.TryEncryptStream`) stream end-to-end
+through staging files without full-container `byte[]` buffering. Unity stores the
+TextAsset byte count as a signed 32-bit integer and the object size as an unsigned
+32-bit integer.
+
+To reproduce the two Editor fixture edits, run these commands from the repository
+root with a replacement file and two unused destination paths. Use `list --json`
+on each output to inspect the reopened objects.
+
+```text
+AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/6000.7/fixture/StandaloneWindows64/lz4/fixture -3065419377853565065 replacement.txt edited-6000 --entry CAB-5976fa93cd5840156543c9067460ab4e --compression lz4
+AssetStudio.CLI edit-text AssetStudio.Tests/Fixtures/Unity/7000.0.0a22/fixture/StandaloneWindows64/lz4/fixture 6303944943797351950 replacement.txt edited-7000 --entry CAB-5976fa93cd5840156543c9067460ab4e --compression lz4hc
+AssetStudio.CLI list edited-6000/fixture --json
+AssetStudio.CLI list edited-7000/fixture --json
+```
 
 ```text
 $ AssetStudio.CLI scan fixture

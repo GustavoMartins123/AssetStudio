@@ -14,18 +14,23 @@ public static partial class MeshEditor
         uint[] IndexData, uint[] VariableWeights, float[] TopWeights);
 
     // Non-optimized Unity rigs store the authoritative slot order on SkinnedMeshRenderer.m_Bones.
-    private static uint[] ReadRendererSlots(SerializedObjectContext context, int boneCount)
+    private static uint[] ReadRendererSlots(
+        Stream cabStream,
+        SerializedFile serializedFile,
+        IReadOnlyList<ObjectInfo> objectList,
+        ObjectInfo targetInfo,
+        int boneCount)
     {
-        var objects = context.Objects.ToDictionary(info => info.m_PathID);
-        using var bytes = new MemoryStream(context.FileBytes, writable: false);
-        using var file = FileReader.OpenPlain("rig.assets", bytes);
-        file.Endian = EndianType.LittleEndian;
+        var objects = objectList.ToDictionary(info => info.m_PathID);
+        using var sub = new SubStream(cabStream, 0, cabStream.Length, leaveOpen: true);
+        using var file = FileReader.OpenPlain("rig.assets", sub);
+        file.Endian = serializedFile.header.m_Endianess != 0 ? EndianType.BigEndian : EndianType.LittleEndian;
         ObjectReader Reader<T>(PPtr<T> pointer, ClassIDType type) where T : AssetStudio.Object
         {
             if (pointer.m_FileID != 0 || !objects.TryGetValue(pointer.m_PathID, out var info)
                 || (info.classID != (int)type && !(type == ClassIDType.Transform && info.classID == (int)ClassIDType.RectTransform)))
                 throw new InvalidDataException($"Cannot resolve rig {type} reference {pointer.m_FileID}:{pointer.m_PathID} in this file.");
-            return new ObjectReader(file, context.SerializedFile, info);
+            return new ObjectReader(file, serializedFile, info);
         }
         var names = new Dictionary<long, (string Name, PPtr<Transform> Parent)>();
         uint BoneHash(PPtr<Transform> bone)
@@ -52,12 +57,12 @@ public static partial class MeshEditor
             return UnityHash(string.Join("/", path));
         }
         uint[]? slots = null;
-        foreach (var info in context.Objects)
+        foreach (var info in objectList)
         {
             if (info.classID != (int)ClassIDType.SkinnedMeshRenderer) continue;
-            var renderer = new SkinnedMeshRenderer(new ObjectReader(file, context.SerializedFile, info));
+            var renderer = new SkinnedMeshRenderer(new ObjectReader(file, serializedFile, info));
             if (renderer.IsTruncated) throw new InvalidDataException("Cannot establish slot order for a truncated skinned renderer.");
-            if (renderer.m_Mesh.m_FileID != 0 || renderer.m_Mesh.m_PathID != context.TargetInfo.m_PathID) continue;
+            if (renderer.m_Mesh.m_FileID != 0 || renderer.m_Mesh.m_PathID != targetInfo.m_PathID) continue;
             if (renderer.m_Bones.Length != boneCount) throw new InvalidDataException("Renderer bone and bind pose counts differ.");
             var order = renderer.m_Bones.Select(BoneHash).ToArray();
             if (slots != null && !slots.SequenceEqual(order))
@@ -67,7 +72,13 @@ public static partial class MeshEditor
         return slots ?? throw new InvalidDataException("Mesh has no local renderer or bone hashes to establish joint order.");
     }
 
-    private static SkinPayload BuildSkin(MeshReplacementSpec spec, Mesh current, SerializedObjectContext? context = null)
+    private static SkinPayload BuildSkin(
+        MeshReplacementSpec spec,
+        Mesh current,
+        Stream? cabStream = null,
+        SerializedFile? serializedFile = null,
+        IReadOnlyList<ObjectInfo>? objectList = null,
+        ObjectInfo? targetInfo = null)
     {
         int bones = spec.BindPoses.Length;
         int oldBones = current.m_BindPose?.Length ?? 0;
@@ -79,8 +90,8 @@ public static partial class MeshEditor
         var destinations = new int[bones];
         var paths = new Dictionary<uint, int>();
         var sourceHashes = current.m_BoneNameHashes;
-        if (oldBones > 0 && sourceHashes.Length == 0 && context != null)
-            sourceHashes = ReadRendererSlots(context, oldBones);
+        if (oldBones > 0 && sourceHashes.Length == 0 && cabStream != null && serializedFile != null && objectList != null && targetInfo != null)
+            sourceHashes = ReadRendererSlots(cabStream, serializedFile, objectList, targetInfo, oldBones);
         for (int i = 0; i < sourceHashes.Length; i++)
             if (!paths.TryAdd(sourceHashes[i], i))
                 throw new InvalidDataException("Duplicate Unity bone hashes prevent a unique joint mapping.");
@@ -203,65 +214,65 @@ public static partial class MeshEditor
         return new(poses, hashes, rootHash, min, max, indexData, variableWeights.ToArray(), topWeights);
     }
 
-    private static void WriteGeometryField(MemoryStream output, string field, MeshReplacementSpec spec, SkinPayload skin)
+    private static void WriteGeometryField(MemoryStream output, string field, MeshReplacementSpec spec, SkinPayload skin, bool isBigEndian)
     {
         switch (field)
         {
             case "m_Shapes":
-                WriteShapes(output, spec);
+                WriteShapes(output, spec, isBigEndian);
                 break;
             case "m_BindPose":
-                WriteInt32LE(output, skin.Poses.Length);
+                EndianWriteHelper.WriteInt32(output, skin.Poses.Length, isBigEndian);
                 foreach (var pose in skin.Poses)
                     for (int row = 0; row < 4; row++)
                         for (int column = 0; column < 4; column++)
-                            WriteFloatLE(output, pose[row, column]);
+                            EndianWriteHelper.WriteSingle(output, pose[row, column], isBigEndian);
                 break;
             case "m_BoneNameHashes":
             case "m_VariableBoneCountWeights":
                 var values = field == "m_BoneNameHashes" ? skin.BoneHashes : skin.VariableWeights;
-                WriteInt32LE(output, values.Length);
-                foreach (uint value in values) WriteUInt32LE(output, value);
+                EndianWriteHelper.WriteInt32(output, values.Length, isBigEndian);
+                foreach (uint value in values) EndianWriteHelper.WriteUInt32(output, value, isBigEndian);
                 break;
             case "m_RootBoneNameHash":
-                WriteUInt32LE(output, skin.RootHash);
+                EndianWriteHelper.WriteUInt32(output, skin.RootHash, isBigEndian);
                 break;
             case "m_BonesAABB":
-                WriteInt32LE(output, skin.Poses.Length);
+                EndianWriteHelper.WriteInt32(output, skin.Poses.Length, isBigEndian);
                 for (int i = 0; i < skin.Poses.Length; i++)
                 {
-                    WriteVector(output, skin.Min[i]);
-                    WriteVector(output, skin.Max[i]);
+                    WriteVector(output, skin.Min[i], isBigEndian);
+                    WriteVector(output, skin.Max[i], isBigEndian);
                 }
                 break;
             case "m_BakedConvexCollisionMesh":
             case "m_BakedTriangleCollisionMesh":
-                WriteInt32LE(output, 0);
+                EndianWriteHelper.WriteInt32(output, 0, isBigEndian);
                 break;
             case "m_MeshMetrics[0]":
             case "m_MeshMetrics[1]":
-                WriteFloatLE(output, UvMetric(spec, field == "m_MeshMetrics[0]" ? spec.UV0 : spec.UV1));
+                EndianWriteHelper.WriteSingle(output, UvMetric(spec, field == "m_MeshMetrics[0]" ? spec.UV0 : spec.UV1), isBigEndian);
                 break;
             default:
                 throw new InvalidDataException($"Unknown geometry field '{field}'.");
         }
     }
 
-    private static void WriteVector(Stream output, Vector3 value)
+    private static void WriteVector(Stream output, Vector3 value, bool isBigEndian)
     {
-        WriteFloatLE(output, value.X);
-        WriteFloatLE(output, value.Y);
-        WriteFloatLE(output, value.Z);
+        EndianWriteHelper.WriteSingle(output, value.X, isBigEndian);
+        EndianWriteHelper.WriteSingle(output, value.Y, isBigEndian);
+        EndianWriteHelper.WriteSingle(output, value.Z, isBigEndian);
     }
 
     private static Vector3 VectorAt(float[]? data, int v) =>
         data == null ? Vector3.Zero : new Vector3(data[3 * v], data[3 * v + 1], data[3 * v + 2]);
 
-    private static void WriteShapes(MemoryStream output, MeshReplacementSpec spec)
+    private static void WriteShapes(MemoryStream output, MeshReplacementSpec spec, bool isBigEndian)
     {
         var shapes = spec.BlendShapes;
         long countPosition = output.Position;
-        WriteInt32LE(output, 0);
+        EndianWriteHelper.WriteInt32(output, 0, isBigEndian);
         var starts = new int[shapes.Length + 1];
         for (int s = 0; s < shapes.Length; s++)
         {
@@ -273,37 +284,37 @@ public static partial class MeshEditor
                 var normal = VectorAt(shape.Normals, v);
                 var tangent = VectorAt(shape.Tangents, v);
                 if (position.Equals(Vector3.Zero) && normal.Equals(Vector3.Zero) && tangent.Equals(Vector3.Zero)) continue;
-                WriteVector(output, position);
-                WriteVector(output, normal);
-                WriteVector(output, tangent);
-                WriteInt32LE(output, v);
+                WriteVector(output, position, isBigEndian);
+                WriteVector(output, normal, isBigEndian);
+                WriteVector(output, tangent, isBigEndian);
+                EndianWriteHelper.WriteInt32(output, v, isBigEndian);
                 starts[s + 1]++;
             }
         }
         long end = output.Position;
         output.Position = countPosition;
-        WriteInt32LE(output, starts[^1]);
+        EndianWriteHelper.WriteInt32(output, starts[^1], isBigEndian);
         output.Position = end;
-        WriteInt32LE(output, shapes.Length);
+        EndianWriteHelper.WriteInt32(output, shapes.Length, isBigEndian);
         for (int i = 0; i < shapes.Length; i++)
         {
-            WriteInt32LE(output, starts[i]);
-            WriteInt32LE(output, starts[i + 1] - starts[i]);
+            EndianWriteHelper.WriteInt32(output, starts[i], isBigEndian);
+            EndianWriteHelper.WriteInt32(output, starts[i + 1] - starts[i], isBigEndian);
             output.WriteByte(shapes[i].Normals == null ? (byte)0 : (byte)1);
             output.WriteByte(shapes[i].Tangents == null ? (byte)0 : (byte)1);
-            AlignStream4(output);
+            EndianWriteHelper.WriteAlign4(output);
         }
-        WriteInt32LE(output, shapes.Length);
+        EndianWriteHelper.WriteInt32(output, shapes.Length, isBigEndian);
         for (int i = 0; i < shapes.Length; i++)
         {
-            WriteAlignedStringLE(output, shapes[i].Name);
-            WriteUInt32LE(output, UnityHash(shapes[i].Name));
-            WriteInt32LE(output, i);
-            WriteInt32LE(output, 1);
+            EndianWriteHelper.WriteAlignedString(output, shapes[i].Name, isBigEndian);
+            EndianWriteHelper.WriteUInt32(output, UnityHash(shapes[i].Name), isBigEndian);
+            EndianWriteHelper.WriteInt32(output, i, isBigEndian);
+            EndianWriteHelper.WriteInt32(output, 1, isBigEndian);
         }
-        WriteInt32LE(output, shapes.Length);
+        EndianWriteHelper.WriteInt32(output, shapes.Length, isBigEndian);
         // A unit glTF morph influence is a 100% Unity blend-shape frame.
-        foreach (var _ in shapes) WriteFloatLE(output, 100f);
+        foreach (var _ in shapes) EndianWriteHelper.WriteSingle(output, 100f, isBigEndian);
     }
 
     private static float UvMetric(MeshReplacementSpec spec, float[]? uv)

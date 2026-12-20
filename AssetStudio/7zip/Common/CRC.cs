@@ -1,14 +1,20 @@
 // Common/CRC.cs
+using System;
+using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace SevenZip
 {
 	public class CRC
 	{
 		public static readonly uint[] Table;
+		private static readonly uint[] SliceTables;
 
 		static CRC()
 		{
 			Table = new uint[256];
+			SliceTables = new uint[8 * 256];
 			const uint kPoly = 0xEDB88320;
 			for (uint i = 0; i < 256; i++)
 			{
@@ -19,6 +25,18 @@ namespace SevenZip
 					else
 						r >>= 1;
 				Table[i] = r;
+				SliceTables[i] = r;
+			}
+
+			for (int t = 1; t < 8; t++)
+			{
+				int prevOffset = (t - 1) * 256;
+				int curOffset = t * 256;
+				for (int i = 0; i < 256; i++)
+				{
+					uint prev = SliceTables[prevOffset + i];
+					SliceTables[curOffset + i] = (prev >> 8) ^ Table[prev & 0xFF];
+				}
 			}
 		}
 
@@ -33,23 +51,76 @@ namespace SevenZip
 
 		public void Update(byte[] data, uint offset, uint size)
 		{
-			for (uint i = 0; i < size; i++)
-				_value = Table[(((byte)(_value)) ^ data[offset + i])] ^ (_value >> 8);
+			if (size == 0)
+			{
+				return;
+			}
+			_value = UpdateCore(_value, data.AsSpan(checked((int)offset), checked((int)size)));
+		}
+
+		public void Update(ReadOnlySpan<byte> data)
+		{
+			if (data.IsEmpty)
+			{
+				return;
+			}
+			_value = UpdateCore(_value, data);
 		}
 
 		public uint GetDigest() { return _value ^ 0xFFFFFFFF; }
 
+		public static uint CalculateDigest(ReadOnlySpan<byte> data)
+		{
+			return UpdateCore(0xFFFFFFFFu, data) ^ 0xFFFFFFFFu;
+		}
+
 		static uint CalculateDigest(byte[] data, uint offset, uint size)
 		{
-			CRC crc = new CRC();
-			// crc.Init();
-			crc.Update(data, offset, size);
-			return crc.GetDigest();
+			return CalculateDigest(data.AsSpan(checked((int)offset), checked((int)size)));
 		}
 
 		static bool VerifyDigest(uint digest, byte[] data, uint offset, uint size)
 		{
 			return (CalculateDigest(data, offset, size) == digest);
+		}
+
+		private static uint UpdateCore(uint crc, ReadOnlySpan<byte> data)
+		{
+			ref byte src = ref MemoryMarshal.GetReference(data);
+			nuint offset = 0;
+			nuint length = (nuint)data.Length;
+			ref uint tables = ref MemoryMarshal.GetArrayDataReference(SliceTables);
+
+			while (length - offset >= 8)
+			{
+				uint lo = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, offset));
+				uint hi = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, offset + 4));
+				if (!BitConverter.IsLittleEndian)
+				{
+					lo = BinaryPrimitives.ReverseEndianness(lo);
+					hi = BinaryPrimitives.ReverseEndianness(hi);
+				}
+
+				uint one = crc ^ lo;
+				crc =
+					Unsafe.Add(ref tables, (7 * 256) + (byte)one) ^
+					Unsafe.Add(ref tables, (6 * 256) + (byte)(one >> 8)) ^
+					Unsafe.Add(ref tables, (5 * 256) + (byte)(one >> 16)) ^
+					Unsafe.Add(ref tables, (4 * 256) + (one >> 24)) ^
+					Unsafe.Add(ref tables, (3 * 256) + (byte)hi) ^
+					Unsafe.Add(ref tables, (2 * 256) + (byte)(hi >> 8)) ^
+					Unsafe.Add(ref tables, (1 * 256) + (byte)(hi >> 16)) ^
+					Unsafe.Add(ref tables, hi >> 24);
+				offset += 8;
+			}
+
+			while (offset < length)
+			{
+				crc = Unsafe.Add(ref tables, (byte)(crc ^ Unsafe.Add(ref src, offset))) ^ (crc >> 8);
+				offset++;
+			}
+
+			return crc;
 		}
 	}
 }

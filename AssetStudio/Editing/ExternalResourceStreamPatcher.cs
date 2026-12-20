@@ -4,6 +4,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Security.Cryptography;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -214,7 +215,7 @@ public sealed record ExternalResourcePatchRequest
         {
             SourceResourcePath = sourceResourcePath,
             OutputResourcePath = outputResourcePath,
-            PayloadStreamFactory = () => new MemoryStream(payloadBytes, writable: false),
+            PayloadStreamFactory = () => new ReadOnlyMemoryStream(payloadBytes),
             ExpectedPayloadLength = payloadBytes.LongLength,
             AssetKind = assetKind,
             WriteMode = writeMode,
@@ -751,7 +752,7 @@ public static class ExternalResourceStreamPatcher
         return ComputeRangeSha256(fs, offset, length);
     }
 
-    internal static string ComputeRangeSha256(Stream stream, long offset, long length)
+    internal static string ComputeRangeSha256(Stream stream, long offset, long length, CancellationToken cancellationToken = default)
     {
         if (offset < 0 || length < 0 || offset > stream.Length - length)
         {
@@ -766,6 +767,7 @@ public static class ExternalResourceStreamPatcher
             long remaining = length;
             while (remaining > 0)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 int toRead = (int)Math.Min(buffer.Length, remaining);
                 int read = stream.Read(buffer, 0, toRead);
                 if (read <= 0)
@@ -1068,6 +1070,12 @@ public static class ExternalResourceStreamPatcher
         IncrementalHash? rangeHasher)
     {
         source.Position = sourceOffset;
+        if (rangeHasher == null)
+        {
+            StreamCopyHelper.CopyExactPooled(source, destination, length, destinationHasher, bufferSize: DefaultBufferSize);
+            return;
+        }
+
         byte[] buffer = ArrayPool<byte>.Shared.Rent(DefaultBufferSize);
         try
         {
@@ -1083,7 +1091,7 @@ public static class ExternalResourceStreamPatcher
 
                 destination.Write(buffer, 0, read);
                 destinationHasher?.AppendData(buffer, 0, read);
-                rangeHasher?.AppendData(buffer, 0, read);
+                rangeHasher.AppendData(buffer, 0, read);
                 remaining -= read;
             }
         }

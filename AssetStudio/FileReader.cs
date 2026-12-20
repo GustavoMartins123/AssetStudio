@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace AssetStudio
@@ -128,6 +130,33 @@ namespace AssetStudio
                 var newStream = PooledReadOnlyMemoryStream.Rent(cachedMemoryBuffer, 0, cachedMemoryBuffer.Length);
                 return new FileReader(FullPath, newStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
             }
+            else if (BaseStream is ReadOnlyMemoryStream romStream)
+            {
+                if (TryGetReadOnlyMemory(romStream, out var memory))
+                {
+                    var sharedStream = new ReadOnlyMemoryStream(memory);
+                    return new FileReader(FullPath, sharedStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
+                }
+
+                if (cachedMemoryBuffer == null)
+                {
+                    lock (cachedMemoryBufferLock)
+                    {
+                        if (cachedMemoryBuffer == null)
+                        {
+                            var buffer = new byte[checked((int)romStream.Length)];
+                            long savedPos = romStream.Position;
+                            romStream.Position = 0;
+                            romStream.ReadExactly(buffer);
+                            romStream.Position = savedPos;
+                            cachedMemoryBuffer = buffer;
+                        }
+                    }
+                }
+
+                var fallbackStream = new ReadOnlyMemoryStream(cachedMemoryBuffer);
+                return new FileReader(FullPath, fallbackStream, Endian, FileType, cachedMemoryBuffer, AppliedDecryptionProvider, EncryptionBarrier, DecryptionFingerprint);
+            }
             else if (BaseStream is DecryptedStream decStream)
             {
                 var clonedUnderlying = CloneStream(decStream.BaseStream);
@@ -210,6 +239,19 @@ namespace AssetStudio
                 var buffer = memStream.ToArray();
                 return PooledReadOnlyMemoryStream.Rent(buffer, 0, buffer.Length);
             }
+            if (src is ReadOnlyMemoryStream romStream)
+            {
+                if (TryGetReadOnlyMemory(romStream, out var memory))
+                {
+                    return new ReadOnlyMemoryStream(memory);
+                }
+                var buffer = new byte[checked((int)romStream.Length)];
+                long savedPos = romStream.Position;
+                romStream.Position = 0;
+                romStream.ReadExactly(buffer);
+                romStream.Position = savedPos;
+                return new ReadOnlyMemoryStream(buffer);
+            }
             if (src is SubStream subStream)
             {
                 if (subStream.BaseStream is UnityFsBlockStream or RegisteredCodecBlockStream)
@@ -245,10 +287,42 @@ namespace AssetStudio
             base.Dispose(disposing);
         }
 
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_memory")]
+        private static extern ref ReadOnlyMemory<byte> GetReadOnlyMemoryField(ReadOnlyMemoryStream stream);
+
+        internal static bool TryGetReadOnlyMemory(ReadOnlyMemoryStream stream, out ReadOnlyMemory<byte> memory)
+        {
+            if (!stream.CanRead)
+            {
+                throw new ObjectDisposedException(nameof(ReadOnlyMemoryStream));
+            }
+
+            try
+            {
+                memory = GetReadOnlyMemoryField(stream);
+                return true;
+            }
+            catch (MissingFieldException)
+            {
+                memory = default;
+                return false;
+            }
+        }
+
         internal static bool TryGetPooledMemoryBuffer(Stream stream, out byte[] buffer, out int offset, out int count)
         {
             if (stream is PooledReadOnlyMemoryStream pooled && pooled.TryGetBuffer(out buffer, out offset, out count))
             {
+                return true;
+            }
+            if (stream is ReadOnlyMemoryStream rom
+                && TryGetReadOnlyMemory(rom, out var memory)
+                && MemoryMarshal.TryGetArray(memory, out var segment)
+                && segment.Array != null)
+            {
+                buffer = segment.Array;
+                offset = segment.Offset;
+                count = segment.Count;
                 return true;
             }
             buffer = Array.Empty<byte>();

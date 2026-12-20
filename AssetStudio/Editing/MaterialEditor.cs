@@ -8,6 +8,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -41,7 +42,7 @@ public sealed record MaterialEditResult(
 
 /// <summary>
 /// Verified Unity <see cref="Material"/> property, texture-PPtr, keyword, shader, and render-state
-/// editor for standalone SerializedFiles (formats 22/23) and UnityFS bundles (None/LZ4/LZ4HC),
+/// editor for standalone SerializedFiles (formats 22/23/26/28) and UnityFS bundles (None/LZ4/LZ4HC),
 /// supporting both TypeTree-driven (preserving Material Variants and trailing fields) and stripped
 /// binary Unity 2019–7000 layouts with full read-back verification.
 /// </summary>
@@ -70,10 +71,7 @@ public static class MaterialEditor
             throw new IOException($"Output already exists: '{outputPath}'.");
         }
 
-        byte[] original = ReadBoundedFile(sourcePath);
-        byte[] edited = PatchSerializedFileBytes(original, pathId, spec, out int patchedCount);
-        TextAssetEditor.WriteNewFile(outputPath, edited);
-
+        int patchedCount = PatchSerializedFileCore(sourcePath, outputPath, pathId, spec, overwriteOutput: false, CancellationToken.None);
         return new MaterialEditResult(outputPath, pathId, patchedCount);
     }
 
@@ -102,25 +100,87 @@ public static class MaterialEditor
         outputBundlePath = Path.GetFullPath(outputBundlePath);
         int patchedCount = 0;
 
-        var repack = UnityFsBundleRepacker.RepackBundle(
-            sourceBundlePath,
-            outputBundlePath,
-            (bundle, payload) =>
-            {
-                var target = bundle.DirectoryNodes.SingleOrDefault(n => n.path == serializedEntryName)
-                    ?? throw new InvalidDataException($"No UnityFS entry named '{serializedEntryName}'.");
-                if ((target.flags & 4) == 0)
+        var staging = Directory.CreateTempSubdirectory("AssetStudioMat-");
+        try
+        {
+            var repack = UnityFsBundleRepacker.RepackBundleStreaming(
+                sourceBundlePath,
+                outputBundlePath,
+                bundle =>
                 {
-                    throw new InvalidDataException("The selected entry is not marked as serialized.");
-                }
+                    string runDir = Path.Combine(staging.FullName, Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(runDir);
 
-                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                byte[] editedSerialized = PatchSerializedFileBytes(serializedBytes, pathId, spec, out patchedCount);
-                return new[] { new UnityFsEntryMutation(serializedEntryName, editedSerialized) };
+                    var target = UnityFsEditEntries.SerializedNode(bundle, serializedEntryName);
+                    string stagedOriginalCab = Path.Combine(runDir, "original.assets");
+                    string stagedEditedCab = Path.Combine(runDir, "edited.assets");
+                    using (var entryStream = new SubStream(bundle.BlocksStream!, target.offset, target.size, leaveOpen: true))
+                    using (var cabFs = new FileStream(stagedOriginalCab, FileMode.CreateNew, FileAccess.Write, FileShare.None, StreamCopyHelper.DefaultBufferSize, FileOptions.SequentialScan))
+                    {
+                        StreamCopyHelper.CopyPooled(entryStream, cabFs);
+                    }
+
+                    patchedCount = PatchSerializedFile(stagedOriginalCab, stagedEditedCab, pathId, spec);
+                    return new[] { UnityFsStreamEntryMutation.FromFile(serializedEntryName, stagedEditedCab) };
+                },
+                compression);
+
+            return new MaterialEditResult(outputBundlePath, pathId, patchedCount, repack);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
+    }
+
+    internal static int PatchSerializedFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        MaterialEditSpec spec,
+        CancellationToken cancellationToken = default)
+    {
+        return PatchSerializedFileCore(sourcePath, outputPath, pathId, spec, overwriteOutput: true, cancellationToken);
+    }
+
+    private static int PatchSerializedFileCore(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        MaterialEditSpec spec,
+        bool overwriteOutput,
+        CancellationToken cancellationToken)
+    {
+        ValidateSpec(spec);
+        var state = new EditTrackingState();
+
+        SerializedFileObjectPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.Material,
+            ctx =>
+            {
+                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
+                byte[] objBytes = ctx.ReadTargetObjectBytes();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
+                var typeTree = ctx.TargetInfo.serializedType?.m_Type;
+                bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+                return hasTypeTree
+                    ? RewriteMaterialByTypeTree(ctx.SerializedFile, localInfo, objBytes, typeTree!, spec, state, isBigEndian)
+                    : RewriteMaterialBinary(ctx.SerializedFile, objBytes, spec, state, isBigEndian);
             },
-            compression);
+            verifyEditedObject: verifiedCtx =>
+            {
+                byte[] verifiedBytes = verifiedCtx.ReadTargetObjectBytes();
+                var verifiedLocalInfo = CreateLocalObjectInfo(verifiedCtx.TargetInfo);
+                VerifyEditedMaterial(verifiedCtx.SerializedFile, verifiedLocalInfo, verifiedBytes, spec, state);
+            },
+            overwriteOutput: overwriteOutput,
+            cancellationToken: cancellationToken,
+            allowBigEndian: AllowBigEndianForFile(sourcePath));
 
-        return new MaterialEditResult(outputBundlePath, pathId, patchedCount, repack);
+        return state.PatchedCount;
     }
 
     internal static byte[] PatchSerializedFileBytes(
@@ -146,17 +206,48 @@ public static class MaterialEditor
             ClassIDType.Material,
             ctx =>
             {
+                bool isBigEndian = ValidateEndianness(ctx.SerializedFile);
+                byte[] objBytes = ctx.FileBytes.AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize)).ToArray();
+                var localInfo = CreateLocalObjectInfo(ctx.TargetInfo);
                 var typeTree = ctx.TargetInfo.serializedType?.m_Type;
                 bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
                 return hasTypeTree
-                    ? RewriteMaterialByTypeTree(ctx, typeTree!, spec, state)
-                    : RewriteMaterialBinary(ctx, spec, state);
+                    ? RewriteMaterialByTypeTree(ctx.SerializedFile, localInfo, objBytes, typeTree!, spec, state, isBigEndian)
+                    : RewriteMaterialBinary(ctx.SerializedFile, objBytes, spec, state, isBigEndian);
             },
-            verifyEditedObject: (verifiedCtx, _) => VerifyEditedMaterial(verifiedCtx, spec, state));
+            verifyEditedObject: (verifiedCtx, _) =>
+            {
+                byte[] verifiedBytes = verifiedCtx.FileBytes.AsSpan(checked((int)verifiedCtx.TargetInfo.byteStart), checked((int)verifiedCtx.TargetInfo.byteSize)).ToArray();
+                var verifiedLocalInfo = CreateLocalObjectInfo(verifiedCtx.TargetInfo);
+                VerifyEditedMaterial(verifiedCtx.SerializedFile, verifiedLocalInfo, verifiedBytes, spec, state);
+            },
+            allowBigEndian: AllowBigEndianForHeader(originalSerializedBytes));
 
         patchedCount = state.PatchedCount;
         return edited;
     }
+
+    private static bool ValidateEndianness(SerializedFile file)
+    {
+        bool isBigEndian = file.header.m_Endianess != 0;
+        if (isBigEndian && !EditFormatCapabilities.SupportsBigEndianSerializedFile(file.header.m_Version))
+        {
+            throw new NotSupportedException($"Unsupported big-endian serialized file format {(uint)file.header.m_Version} for Material editing.");
+        }
+        return isBigEndian;
+    }
+
+    private static ObjectInfo CreateLocalObjectInfo(ObjectInfo target) => new()
+    {
+        byteStart = 0,
+        byteSize = target.byteSize,
+        typeID = target.typeID,
+        classID = target.classID,
+        isDestroyed = target.isDestroyed,
+        stripped = target.stripped,
+        m_PathID = target.m_PathID,
+        serializedType = target.serializedType
+    };
 
     private readonly record struct ResolvedTexEnv(int FileId, long PathId, Vector2 Scale, Vector2 Offset);
 
@@ -188,22 +279,24 @@ public static class MaterialEditor
     }
 
     private static byte[] RewriteMaterialByTypeTree(
-        SerializedObjectContext ctx,
+        SerializedFile file,
+        ObjectInfo localInfo,
+        byte[] objBytes,
         TypeTree typeTree,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         var nodes = typeTree.m_Nodes;
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
 
-        using var inMs = new MemoryStream(ctx.FileBytes, writable: false);
+        using var inMs = new ReadOnlyMemoryStream(objBytes);
         using var inFr = FileReader.OpenPlain("material.assets", inMs);
-        inFr.Endian = EndianType.LittleEndian;
-        var reader = new ObjectReader(inFr, ctx.SerializedFile, ctx.TargetInfo);
+        inFr.Endian = isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian;
+        var reader = new ObjectReader(inFr, file, localInfo);
         reader.Reset();
 
-        using var outMs = new MemoryStream(checked((int)ctx.TargetInfo.byteSize) + 256);
-        long objStart = ctx.TargetInfo.byteStart;
+        using var outMs = new MemoryStream(objBytes.Length + 256);
 
         bool editKeywords = (spec.AddValidKeywords is { Count: > 0 }) || (spec.RemoveValidKeywords is { Count: > 0 });
         bool editSavedProperties =
@@ -229,18 +322,18 @@ public static class MaterialEditor
             {
                 case "m_Shader" when spec.ShaderPPtr.HasValue:
                     sawShader = true;
-                    RewritePPtrByTypeTree(nodes, nextSibling, reader, ctx.FileBytes, ref i, outMs, spec.ShaderPPtr.Value.FileId, spec.ShaderPPtr.Value.PathId);
+                    RewritePPtrByTypeTree(nodes, nextSibling, reader, objBytes, ref i, outMs, spec.ShaderPPtr.Value.FileId, spec.ShaderPPtr.Value.PathId, isBigEndian);
                     state.PatchedCount++;
                     break;
 
                 case "m_ValidKeywords" when editKeywords:
                     sawKeywords = true;
-                    RewriteValidKeywordsArrayByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state);
+                    RewriteValidKeywordsArrayByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state, isBigEndian);
                     break;
 
                 case "m_ShaderKeywords" when editKeywords && node.m_Type == "string":
                     sawKeywords = true;
-                    RewriteShaderKeywordsStringByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state);
+                    RewriteShaderKeywordsStringByTypeTree(nodes, nextSibling, reader, ref i, outMs, spec, state, isBigEndian);
                     break;
 
                 case "m_EnableInstancingVariants" when spec.EnableInstancingVariants.HasValue:
@@ -262,27 +355,27 @@ public static class MaterialEditor
                 case "m_CustomRenderQueue" when spec.CustomRenderQueue.HasValue:
                     sawCustomRenderQueue = true;
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
-                    WriteInt32LE(outMs, spec.CustomRenderQueue.Value);
+                    EndianWriteHelper.WriteInt32(outMs, spec.CustomRenderQueue.Value, isBigEndian);
                     AlignOutputIfNeeded(outMs, node);
                     state.PatchedCount++;
                     break;
 
                 case "m_SavedProperties" when editSavedProperties:
                     sawSavedProperties = true;
-                    RewriteSavedPropertiesByTypeTree(nodes, nextSibling, reader, ctx.FileBytes, ref i, outMs, spec, state);
+                    RewriteSavedPropertiesByTypeTree(nodes, nextSibling, reader, objBytes, ref i, outMs, spec, state, isBigEndian);
                     break;
 
                 default:
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
                     long fieldEnd = reader.Position;
-                    outMs.Write(ctx.FileBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
+                    outMs.Write(objBytes, checked((int)fieldStart), checked((int)(fieldEnd - fieldStart)));
                     break;
             }
         }
 
-        if (reader.Position != objStart + ctx.TargetInfo.byteSize)
+        if (reader.Position != localInfo.byteSize)
         {
-            throw new InvalidDataException($"Material TypeTree consumed {reader.Position - objStart} of {ctx.TargetInfo.byteSize} bytes.");
+            throw new InvalidDataException($"Material TypeTree consumed {reader.Position} of {localInfo.byteSize} bytes.");
         }
 
         if (spec.ShaderPPtr.HasValue && !sawShader)
@@ -321,7 +414,8 @@ public static class MaterialEditor
         ref int nodeIndex,
         MemoryStream outMs,
         int fileId,
-        long pathId)
+        long pathId,
+        bool isBigEndian)
     {
         if (!TypeTreeHelper.IsClassNode(nodes, nodeIndex))
         {
@@ -337,7 +431,7 @@ public static class MaterialEditor
             {
                 case "m_FileID":
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
-                    WriteInt32LE(outMs, fileId);
+                    EndianWriteHelper.WriteInt32(outMs, fileId, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     break;
 
@@ -345,11 +439,11 @@ public static class MaterialEditor
                     TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref c);
                     if (Is64BitIntType(child.m_Type))
                     {
-                        WriteInt64LE(outMs, pathId);
+                        EndianWriteHelper.WriteInt64(outMs, pathId, isBigEndian);
                     }
                     else
                     {
-                        WriteInt32LE(outMs, checked((int)pathId));
+                        EndianWriteHelper.WriteInt32(outMs, checked((int)pathId), isBigEndian);
                     }
                     AlignOutputIfNeeded(outMs, child);
                     break;
@@ -367,7 +461,7 @@ public static class MaterialEditor
         if ((root.m_MetaFlag & 0x4000) != 0)
         {
             reader.AlignStream();
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         nodeIndex = end - 1;
@@ -380,7 +474,8 @@ public static class MaterialEditor
         ref int nodeIndex,
         MemoryStream outMs,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         var root = nodes[nodeIndex];
         int end = nextSibling[nodeIndex];
@@ -415,14 +510,14 @@ public static class MaterialEditor
         }
 
         var updated = ApplyKeywordEdits(existing, spec, state);
-        WriteInt32LE(outMs, updated.Count);
+        EndianWriteHelper.WriteInt32(outMs, updated.Count, isBigEndian);
         foreach (var kw in updated)
         {
-            WriteAlignedStringLE(outMs, kw);
+            EndianWriteHelper.WriteAlignedString(outMs, kw, isBigEndian);
         }
         if (align)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         nodeIndex = end - 1;
@@ -435,7 +530,8 @@ public static class MaterialEditor
         ref int nodeIndex,
         MemoryStream outMs,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         var node = nodes[nodeIndex];
         if (!TypeTreeHelper.TryReadString(nodes, nextSibling, reader, ref nodeIndex, out string rawKeywords, depth: 1))
@@ -446,7 +542,7 @@ public static class MaterialEditor
         var existing = SplitShaderKeywords(rawKeywords);
         var updated = ApplyKeywordEdits(existing, spec, state);
         string joined = string.Join(" ", updated);
-        WriteAlignedStringLE(outMs, joined);
+        EndianWriteHelper.WriteAlignedString(outMs, joined, isBigEndian);
         AlignOutputIfNeeded(outMs, node);
     }
 
@@ -458,7 +554,8 @@ public static class MaterialEditor
         ref int nodeIndex,
         MemoryStream outMs,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         if (!TypeTreeHelper.IsClassNode(nodes, nodeIndex))
         {
@@ -487,22 +584,22 @@ public static class MaterialEditor
             {
                 case "m_TexEnvs" when editTextures:
                     sawTexEnvs = true;
-                    RewriteTexEnvsMapByTypeTree(nodes, nextSibling, reader, sourceBytes, ref c, outMs, spec, state);
+                    RewriteTexEnvsMapByTypeTree(nodes, nextSibling, reader, sourceBytes, ref c, outMs, spec, state, isBigEndian);
                     break;
 
                 case "m_Ints" when editInts:
                     sawInts = true;
-                    RewriteIntMapByTypeTree(nodes, nextSibling, reader, ref c, outMs, spec, state);
+                    RewriteIntMapByTypeTree(nodes, nextSibling, reader, ref c, outMs, spec, state, isBigEndian);
                     break;
 
                 case "m_Floats" when editFloats:
                     sawFloats = true;
-                    RewriteFloatMapByTypeTree(nodes, nextSibling, reader, ref c, outMs, spec, state);
+                    RewriteFloatMapByTypeTree(nodes, nextSibling, reader, ref c, outMs, spec, state, isBigEndian);
                     break;
 
                 case "m_Colors" when editColors:
                     sawColors = true;
-                    RewriteColorMapByTypeTree(nodes, nextSibling, reader, ref c, outMs, spec, state);
+                    RewriteColorMapByTypeTree(nodes, nextSibling, reader, ref c, outMs, spec, state, isBigEndian);
                     break;
 
                 default:
@@ -515,7 +612,7 @@ public static class MaterialEditor
         if ((root.m_MetaFlag & 0x4000) != 0)
         {
             reader.AlignStream();
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         nodeIndex = end - 1;
@@ -546,7 +643,8 @@ public static class MaterialEditor
         ref int mapIndex,
         MemoryStream outMs,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         BeginMapTypeTree(nodes, nextSibling, reader, mapIndex, out int size, out int firstIndex, out int secondIndex, out bool mapAlign, out bool pairAlign, out int mapEnd);
         if (firstIndex >= mapEnd || secondIndex >= mapEnd || !TypeTreeHelper.IsClassNode(nodes, secondIndex))
@@ -584,10 +682,10 @@ public static class MaterialEditor
 
         ApplyTextureEdits(entries, spec, state);
 
-        WriteInt32LE(outMs, entries.Count);
+        EndianWriteHelper.WriteInt32(outMs, entries.Count, isBigEndian);
         foreach (var entry in entries)
         {
-            WriteAlignedStringLE(outMs, entry.Key);
+            EndianWriteHelper.WriteAlignedString(outMs, entry.Key, isBigEndian);
             AlignOutputIfNeeded(outMs, nodes[firstIndex]);
             if (entry.RawValueBytes != null)
             {
@@ -595,17 +693,17 @@ public static class MaterialEditor
             }
             else
             {
-                WriteUnityTexEnvFromSchema(nodes, nextSibling, secondIndex, outMs, entry);
+                WriteUnityTexEnvFromSchema(nodes, nextSibling, secondIndex, outMs, entry, isBigEndian);
             }
             if (pairAlign)
             {
-                AlignStream4(outMs);
+                EndianWriteHelper.WriteAlign4(outMs);
             }
         }
 
         if (mapAlign)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         mapIndex = mapEnd - 1;
@@ -618,7 +716,8 @@ public static class MaterialEditor
         ref int mapIndex,
         MemoryStream outMs,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         BeginMapTypeTree(nodes, nextSibling, reader, mapIndex, out int size, out int firstIndex, out int secondIndex, out bool mapAlign, out bool pairAlign, out int mapEnd);
         if (firstIndex >= mapEnd || secondIndex >= mapEnd)
@@ -653,23 +752,23 @@ public static class MaterialEditor
 
         ApplyScalarMapEdits(entries, spec.RemoveProperties, spec.Ints, state);
 
-        WriteInt32LE(outMs, entries.Count);
+        EndianWriteHelper.WriteInt32(outMs, entries.Count, isBigEndian);
         var valNode = nodes[secondIndex];
         foreach (var kv in entries)
         {
-            WriteAlignedStringLE(outMs, kv.Key);
+            EndianWriteHelper.WriteAlignedString(outMs, kv.Key, isBigEndian);
             AlignOutputIfNeeded(outMs, nodes[firstIndex]);
-            WriteInt32LE(outMs, kv.Value);
+            EndianWriteHelper.WriteInt32(outMs, kv.Value, isBigEndian);
             AlignOutputIfNeeded(outMs, valNode);
             if (pairAlign)
             {
-                AlignStream4(outMs);
+                EndianWriteHelper.WriteAlign4(outMs);
             }
         }
 
         if (mapAlign)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         mapIndex = mapEnd - 1;
@@ -682,7 +781,8 @@ public static class MaterialEditor
         ref int mapIndex,
         MemoryStream outMs,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         BeginMapTypeTree(nodes, nextSibling, reader, mapIndex, out int size, out int firstIndex, out int secondIndex, out bool mapAlign, out bool pairAlign, out int mapEnd);
         if (firstIndex >= mapEnd || secondIndex >= mapEnd)
@@ -717,23 +817,23 @@ public static class MaterialEditor
 
         ApplyScalarMapEdits(entries, spec.RemoveProperties, spec.Floats, state);
 
-        WriteInt32LE(outMs, entries.Count);
+        EndianWriteHelper.WriteInt32(outMs, entries.Count, isBigEndian);
         var valNode = nodes[secondIndex];
         foreach (var kv in entries)
         {
-            WriteAlignedStringLE(outMs, kv.Key);
+            EndianWriteHelper.WriteAlignedString(outMs, kv.Key, isBigEndian);
             AlignOutputIfNeeded(outMs, nodes[firstIndex]);
-            WriteFloatLE(outMs, kv.Value);
+            EndianWriteHelper.WriteSingle(outMs, kv.Value, isBigEndian);
             AlignOutputIfNeeded(outMs, valNode);
             if (pairAlign)
             {
-                AlignStream4(outMs);
+                EndianWriteHelper.WriteAlign4(outMs);
             }
         }
 
         if (mapAlign)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         mapIndex = mapEnd - 1;
@@ -746,7 +846,8 @@ public static class MaterialEditor
         ref int mapIndex,
         MemoryStream outMs,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
         BeginMapTypeTree(nodes, nextSibling, reader, mapIndex, out int size, out int firstIndex, out int secondIndex, out bool mapAlign, out bool pairAlign, out int mapEnd);
         if (firstIndex >= mapEnd || secondIndex >= mapEnd || !TypeTreeHelper.IsClassNode(nodes, secondIndex))
@@ -778,21 +879,21 @@ public static class MaterialEditor
 
         ApplyScalarMapEdits(entries, spec.RemoveProperties, spec.Colors, state);
 
-        WriteInt32LE(outMs, entries.Count);
+        EndianWriteHelper.WriteInt32(outMs, entries.Count, isBigEndian);
         foreach (var kv in entries)
         {
-            WriteAlignedStringLE(outMs, kv.Key);
+            EndianWriteHelper.WriteAlignedString(outMs, kv.Key, isBigEndian);
             AlignOutputIfNeeded(outMs, nodes[firstIndex]);
-            WriteColorFromSchema(nodes, nextSibling, secondIndex, outMs, kv.Value);
+            WriteColorFromSchema(nodes, nextSibling, secondIndex, outMs, kv.Value, isBigEndian);
             if (pairAlign)
             {
-                AlignStream4(outMs);
+                EndianWriteHelper.WriteAlign4(outMs);
             }
         }
 
         if (mapAlign)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
 
         mapIndex = mapEnd - 1;
@@ -1009,7 +1110,8 @@ public static class MaterialEditor
         int[] nextSibling,
         int texEnvIndex,
         MemoryStream outMs,
-        TexEnvEntry entry)
+        TexEnvEntry entry,
+        bool isBigEndian)
     {
         var root = nodes[texEnvIndex];
         int end = nextSibling[texEnvIndex];
@@ -1019,15 +1121,15 @@ public static class MaterialEditor
             switch (child.m_Name)
             {
                 case "m_Texture":
-                    WritePPtrFromSchema(nodes, nextSibling, c, outMs, entry.FileId, entry.PathId);
+                    WritePPtrFromSchema(nodes, nextSibling, c, outMs, entry.FileId, entry.PathId, isBigEndian);
                     c = nextSibling[c] - 1;
                     break;
                 case "m_Scale":
-                    WriteVector2FromSchema(nodes, nextSibling, c, outMs, entry.Scale);
+                    WriteVector2FromSchema(nodes, nextSibling, c, outMs, entry.Scale, isBigEndian);
                     c = nextSibling[c] - 1;
                     break;
                 case "m_Offset":
-                    WriteVector2FromSchema(nodes, nextSibling, c, outMs, entry.Offset);
+                    WriteVector2FromSchema(nodes, nextSibling, c, outMs, entry.Offset, isBigEndian);
                     c = nextSibling[c] - 1;
                     break;
                 default:
@@ -1043,7 +1145,8 @@ public static class MaterialEditor
         int pptrIndex,
         MemoryStream outMs,
         int fileId,
-        long pathId)
+        long pathId,
+        bool isBigEndian)
     {
         var root = nodes[pptrIndex];
         int end = nextSibling[pptrIndex];
@@ -1053,18 +1156,18 @@ public static class MaterialEditor
             switch (child.m_Name)
             {
                 case "m_FileID":
-                    WriteInt32LE(outMs, fileId);
+                    EndianWriteHelper.WriteInt32(outMs, fileId, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
                     break;
                 case "m_PathID":
                     if (Is64BitIntType(child.m_Type))
                     {
-                        WriteInt64LE(outMs, pathId);
+                        EndianWriteHelper.WriteInt64(outMs, pathId, isBigEndian);
                     }
                     else
                     {
-                        WriteInt32LE(outMs, checked((int)pathId));
+                        EndianWriteHelper.WriteInt32(outMs, checked((int)pathId), isBigEndian);
                     }
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
@@ -1081,7 +1184,8 @@ public static class MaterialEditor
         int[] nextSibling,
         int vecIndex,
         MemoryStream outMs,
-        Vector2 value)
+        Vector2 value,
+        bool isBigEndian)
     {
         var root = nodes[vecIndex];
         int end = nextSibling[vecIndex];
@@ -1091,12 +1195,12 @@ public static class MaterialEditor
             switch (child.m_Name)
             {
                 case "x":
-                    WriteFloatLE(outMs, value.X);
+                    EndianWriteHelper.WriteSingle(outMs, value.X, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
                     break;
                 case "y":
-                    WriteFloatLE(outMs, value.Y);
+                    EndianWriteHelper.WriteSingle(outMs, value.Y, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
                     break;
@@ -1112,7 +1216,8 @@ public static class MaterialEditor
         int[] nextSibling,
         int colorIndex,
         MemoryStream outMs,
-        Color value)
+        Color value,
+        bool isBigEndian)
     {
         var root = nodes[colorIndex];
         int end = nextSibling[colorIndex];
@@ -1122,22 +1227,22 @@ public static class MaterialEditor
             switch (child.m_Name)
             {
                 case "r":
-                    WriteFloatLE(outMs, value.R);
+                    EndianWriteHelper.WriteSingle(outMs, value.R, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
                     break;
                 case "g":
-                    WriteFloatLE(outMs, value.G);
+                    EndianWriteHelper.WriteSingle(outMs, value.G, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
                     break;
                 case "b":
-                    WriteFloatLE(outMs, value.B);
+                    EndianWriteHelper.WriteSingle(outMs, value.B, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
                     break;
                 case "a":
-                    WriteFloatLE(outMs, value.A);
+                    EndianWriteHelper.WriteSingle(outMs, value.A, isBigEndian);
                     AlignOutputIfNeeded(outMs, child);
                     c = nextSibling[c] - 1;
                     break;
@@ -1149,38 +1254,38 @@ public static class MaterialEditor
     }
 
     private static byte[] RewriteMaterialBinary(
-        SerializedObjectContext ctx,
+        SerializedFile file,
+        byte[] objBytes,
         MaterialEditSpec spec,
-        EditTrackingState state)
+        EditTrackingState state,
+        bool isBigEndian)
     {
-        var file = ctx.SerializedFile;
         var version = file.version;
         bool pathIdIs64 = file.header.m_Version >= SerializedFileFormatVersion.Unknown_14;
-        byte[] objBytes = ctx.FileBytes.AsSpan(checked((int)ctx.TargetInfo.byteStart), checked((int)ctx.TargetInfo.byteSize)).ToArray();
 
-        using var inMs = new MemoryStream(objBytes, writable: false);
-        using var br = new BinaryReader(inMs, Encoding.UTF8, leaveOpen: true);
+        using var inMs = new ReadOnlyMemoryStream(objBytes);
+        using var br = new EndianBinaryReader(inMs, isBigEndian ? EndianType.BigEndian : EndianType.LittleEndian);
         using var outMs = new MemoryStream(objBytes.Length + 256);
 
         // 1) m_Name (aligned string)
         string name = ReadAlignedStringChecked(br, inMs, objBytes.Length);
-        WriteAlignedStringLE(outMs, name);
+        EndianWriteHelper.WriteAlignedString(outMs, name, isBigEndian);
 
         // 2) m_Shader (PPtr<Shader>)
         int origShaderFileId = br.ReadInt32();
         long origShaderPathId = pathIdIs64 ? br.ReadInt64() : br.ReadInt32();
         if (spec.ShaderPPtr.HasValue)
         {
-            WriteInt32LE(outMs, spec.ShaderPPtr.Value.FileId);
-            if (pathIdIs64) WriteInt64LE(outMs, spec.ShaderPPtr.Value.PathId);
-            else WriteInt32LE(outMs, checked((int)spec.ShaderPPtr.Value.PathId));
+            EndianWriteHelper.WriteInt32(outMs, spec.ShaderPPtr.Value.FileId, isBigEndian);
+            if (pathIdIs64) EndianWriteHelper.WriteInt64(outMs, spec.ShaderPPtr.Value.PathId, isBigEndian);
+            else EndianWriteHelper.WriteInt32(outMs, checked((int)spec.ShaderPPtr.Value.PathId), isBigEndian);
             state.PatchedCount++;
         }
         else
         {
-            WriteInt32LE(outMs, origShaderFileId);
-            if (pathIdIs64) WriteInt64LE(outMs, origShaderPathId);
-            else WriteInt32LE(outMs, checked((int)origShaderPathId));
+            EndianWriteHelper.WriteInt32(outMs, origShaderFileId, isBigEndian);
+            if (pathIdIs64) EndianWriteHelper.WriteInt64(outMs, origShaderPathId, isBigEndian);
+            else EndianWriteHelper.WriteInt32(outMs, checked((int)origShaderPathId), isBigEndian);
         }
 
         // 3) Keywords
@@ -1189,18 +1294,18 @@ public static class MaterialEditor
         {
             var validKeywords = ReadStringArrayChecked(br, inMs, objBytes.Length);
             var updatedValid = editKeywords ? ApplyKeywordEdits(validKeywords, spec, state) : validKeywords;
-            WriteInt32LE(outMs, updatedValid.Count);
+            EndianWriteHelper.WriteInt32(outMs, updatedValid.Count, isBigEndian);
             foreach (var kw in updatedValid)
             {
-                WriteAlignedStringLE(outMs, kw);
+                EndianWriteHelper.WriteAlignedString(outMs, kw, isBigEndian);
             }
 
             // Preserve m_InvalidKeywords verbatim
             var invalidKeywords = ReadStringArrayChecked(br, inMs, objBytes.Length);
-            WriteInt32LE(outMs, invalidKeywords.Count);
+            EndianWriteHelper.WriteInt32(outMs, invalidKeywords.Count, isBigEndian);
             foreach (var kw in invalidKeywords)
             {
-                WriteAlignedStringLE(outMs, kw);
+                EndianWriteHelper.WriteAlignedString(outMs, kw, isBigEndian);
             }
         }
         else if (version[0] >= 5)
@@ -1209,11 +1314,11 @@ public static class MaterialEditor
             if (editKeywords)
             {
                 var updated = ApplyKeywordEdits(SplitShaderKeywords(rawKeywords), spec, state);
-                WriteAlignedStringLE(outMs, string.Join(" ", updated));
+                EndianWriteHelper.WriteAlignedString(outMs, string.Join(" ", updated), isBigEndian);
             }
             else
             {
-                WriteAlignedStringLE(outMs, rawKeywords);
+                EndianWriteHelper.WriteAlignedString(outMs, rawKeywords, isBigEndian);
             }
         }
         else if (editKeywords)
@@ -1224,7 +1329,7 @@ public static class MaterialEditor
         // 4) m_LightmapFlags (5.0+)
         if (version[0] >= 5)
         {
-            WriteUInt32LE(outMs, br.ReadUInt32());
+            EndianWriteHelper.WriteUInt32(outMs, br.ReadUInt32(), isBigEndian);
         }
 
         // 5) m_EnableInstancingVariants (5.6+) + m_DoubleSidedGI (2017+) + align4
@@ -1260,7 +1365,7 @@ public static class MaterialEditor
             }
 
             AlignReader4(inMs);
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
         else if (spec.EnableInstancingVariants.HasValue || spec.DoubleSidedGI.HasValue)
         {
@@ -1273,12 +1378,12 @@ public static class MaterialEditor
             int origQueue = br.ReadInt32();
             if (spec.CustomRenderQueue.HasValue)
             {
-                WriteInt32LE(outMs, spec.CustomRenderQueue.Value);
+                EndianWriteHelper.WriteInt32(outMs, spec.CustomRenderQueue.Value, isBigEndian);
                 state.PatchedCount++;
             }
             else
             {
-                WriteInt32LE(outMs, origQueue);
+                EndianWriteHelper.WriteInt32(outMs, origQueue, isBigEndian);
             }
         }
         else if (spec.CustomRenderQueue.HasValue)
@@ -1290,11 +1395,11 @@ public static class MaterialEditor
         if (version[0] > 5 || (version[0] == 5 && version[1] >= 1))
         {
             int tagCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 8);
-            WriteInt32LE(outMs, tagCount);
+            EndianWriteHelper.WriteInt32(outMs, tagCount, isBigEndian);
             for (int i = 0; i < tagCount; i++)
             {
-                WriteAlignedStringLE(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length));
-                WriteAlignedStringLE(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length));
+                EndianWriteHelper.WriteAlignedString(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length), isBigEndian);
+                EndianWriteHelper.WriteAlignedString(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length), isBigEndian);
             }
         }
 
@@ -1302,10 +1407,10 @@ public static class MaterialEditor
         if (version[0] > 5 || (version[0] == 5 && version[1] >= 6))
         {
             var disabledPasses = ReadStringArrayChecked(br, inMs, objBytes.Length);
-            WriteInt32LE(outMs, disabledPasses.Count);
+            EndianWriteHelper.WriteInt32(outMs, disabledPasses.Count, isBigEndian);
             foreach (var pass in disabledPasses)
             {
-                WriteAlignedStringLE(outMs, pass);
+                EndianWriteHelper.WriteAlignedString(outMs, pass, isBigEndian);
             }
         }
 
@@ -1324,17 +1429,17 @@ public static class MaterialEditor
         }
 
         ApplyTextureEdits(texEnvs, spec, state);
-        WriteInt32LE(outMs, texEnvs.Count);
+        EndianWriteHelper.WriteInt32(outMs, texEnvs.Count, isBigEndian);
         foreach (var entry in texEnvs)
         {
-            WriteAlignedStringLE(outMs, entry.Key);
-            WriteInt32LE(outMs, entry.FileId);
-            if (pathIdIs64) WriteInt64LE(outMs, entry.PathId);
-            else WriteInt32LE(outMs, checked((int)entry.PathId));
-            WriteFloatLE(outMs, entry.Scale.X);
-            WriteFloatLE(outMs, entry.Scale.Y);
-            WriteFloatLE(outMs, entry.Offset.X);
-            WriteFloatLE(outMs, entry.Offset.Y);
+            EndianWriteHelper.WriteAlignedString(outMs, entry.Key, isBigEndian);
+            EndianWriteHelper.WriteInt32(outMs, entry.FileId, isBigEndian);
+            if (pathIdIs64) EndianWriteHelper.WriteInt64(outMs, entry.PathId, isBigEndian);
+            else EndianWriteHelper.WriteInt32(outMs, checked((int)entry.PathId), isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, entry.Scale.X, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, entry.Scale.Y, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, entry.Offset.X, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, entry.Offset.Y, isBigEndian);
         }
 
         // 9b) m_Ints (2021.1+)
@@ -1350,11 +1455,11 @@ public static class MaterialEditor
             }
 
             ApplyScalarMapEdits(ints, spec.RemoveProperties, spec.Ints, state);
-            WriteInt32LE(outMs, ints.Count);
+            EndianWriteHelper.WriteInt32(outMs, ints.Count, isBigEndian);
             foreach (var kv in ints)
             {
-                WriteAlignedStringLE(outMs, kv.Key);
-                WriteInt32LE(outMs, kv.Value);
+                EndianWriteHelper.WriteAlignedString(outMs, kv.Key, isBigEndian);
+                EndianWriteHelper.WriteInt32(outMs, kv.Value, isBigEndian);
             }
         }
         else if (spec.Ints is { Count: > 0 })
@@ -1373,11 +1478,11 @@ public static class MaterialEditor
         }
 
         ApplyScalarMapEdits(floats, spec.RemoveProperties, spec.Floats, state);
-        WriteInt32LE(outMs, floats.Count);
+        EndianWriteHelper.WriteInt32(outMs, floats.Count, isBigEndian);
         foreach (var kv in floats)
         {
-            WriteAlignedStringLE(outMs, kv.Key);
-            WriteFloatLE(outMs, kv.Value);
+            EndianWriteHelper.WriteAlignedString(outMs, kv.Key, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, kv.Value, isBigEndian);
         }
 
         // 9d) m_Colors
@@ -1391,25 +1496,25 @@ public static class MaterialEditor
         }
 
         ApplyScalarMapEdits(colors, spec.RemoveProperties, spec.Colors, state);
-        WriteInt32LE(outMs, colors.Count);
+        EndianWriteHelper.WriteInt32(outMs, colors.Count, isBigEndian);
         foreach (var kv in colors)
         {
-            WriteAlignedStringLE(outMs, kv.Key);
-            WriteFloatLE(outMs, kv.Value.R);
-            WriteFloatLE(outMs, kv.Value.G);
-            WriteFloatLE(outMs, kv.Value.B);
-            WriteFloatLE(outMs, kv.Value.A);
+            EndianWriteHelper.WriteAlignedString(outMs, kv.Key, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, kv.Value.R, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, kv.Value.G, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, kv.Value.B, isBigEndian);
+            EndianWriteHelper.WriteSingle(outMs, kv.Value.A, isBigEndian);
         }
 
         // 10) m_BuildTextureStacks (2020.1+) — preserve verbatim
         if (version[0] >= 2020)
         {
             int stackCount = ReadCountChecked(br, inMs, objBytes.Length, minBytesPerElement: 8);
-            WriteInt32LE(outMs, stackCount);
+            EndianWriteHelper.WriteInt32(outMs, stackCount, isBigEndian);
             for (int i = 0; i < stackCount; i++)
             {
-                WriteAlignedStringLE(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length));
-                WriteAlignedStringLE(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length));
+                EndianWriteHelper.WriteAlignedString(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length), isBigEndian);
+                EndianWriteHelper.WriteAlignedString(outMs, ReadAlignedStringChecked(br, inMs, objBytes.Length), isBigEndian);
             }
         }
 
@@ -1535,26 +1640,29 @@ public static class MaterialEditor
     }
 
     private static void VerifyEditedMaterial(
-        SerializedObjectContext verifiedCtx,
+        SerializedFile file,
+        ObjectInfo localInfo,
+        byte[] objBytes,
         MaterialEditSpec spec,
         EditTrackingState state)
     {
-        var typeTree = verifiedCtx.TargetInfo.serializedType?.m_Type;
+        var typeTree = localInfo.serializedType?.m_Type;
         bool hasTypeTree = typeTree != null && typeTree.m_Nodes.Count > 0;
+        EndianType endian = file.header.m_Endianess != 0 ? EndianType.BigEndian : EndianType.LittleEndian;
 
-        using var ms = new MemoryStream(verifiedCtx.FileBytes, writable: false);
+        using var ms = new ReadOnlyMemoryStream(objBytes);
         using var fr = FileReader.OpenPlain("verify.assets", ms);
-        fr.Endian = EndianType.LittleEndian;
+        fr.Endian = endian;
 
         // 1) Parse via Material class constructor
-        var matReader = new ObjectReader(fr, verifiedCtx.SerializedFile, verifiedCtx.TargetInfo);
+        var matReader = new ObjectReader(fr, file, localInfo);
         var material = new Material(matReader);
         if (!hasTypeTree)
         {
-            long consumedBinary = matReader.Position - verifiedCtx.TargetInfo.byteStart;
-            if (consumedBinary != verifiedCtx.TargetInfo.byteSize)
+            long consumedBinary = matReader.Position;
+            if (consumedBinary != localInfo.byteSize)
             {
-                throw new InvalidDataException($"Edited Material binary verification consumed {consumedBinary} of {verifiedCtx.TargetInfo.byteSize} bytes.");
+                throw new InvalidDataException($"Edited Material binary verification consumed {consumedBinary} of {localInfo.byteSize} bytes.");
             }
         }
 
@@ -1562,12 +1670,12 @@ public static class MaterialEditor
         OrderedDictionary? parsedTree = null;
         if (hasTypeTree)
         {
-            var ttReader = new ObjectReader(fr, verifiedCtx.SerializedFile, verifiedCtx.TargetInfo);
+            var ttReader = new ObjectReader(fr, file, localInfo);
             parsedTree = TypeTreeHelper.ReadType(typeTree!, ttReader);
-            long consumedTree = ttReader.Position - verifiedCtx.TargetInfo.byteStart;
-            if (consumedTree != verifiedCtx.TargetInfo.byteSize)
+            long consumedTree = ttReader.Position;
+            if (consumedTree != localInfo.byteSize)
             {
-                throw new InvalidDataException($"Edited Material TypeTree verification consumed {consumedTree} of {verifiedCtx.TargetInfo.byteSize} bytes.");
+                throw new InvalidDataException($"Edited Material TypeTree verification consumed {consumedTree} of {localInfo.byteSize} bytes.");
             }
         }
 
@@ -1980,7 +2088,7 @@ public static class MaterialEditor
     private static bool ColorsBitEqual(Color a, Color b) =>
         FloatBitEqual(a.R, b.R) && FloatBitEqual(a.G, b.G) && FloatBitEqual(a.B, b.B) && FloatBitEqual(a.A, b.A);
 
-    private static int ReadCountChecked(BinaryReader br, MemoryStream inMs, int totalLength, int minBytesPerElement)
+    private static int ReadCountChecked(EndianBinaryReader br, Stream inMs, int totalLength, int minBytesPerElement)
     {
         if (totalLength - inMs.Position < 4)
         {
@@ -1995,7 +2103,7 @@ public static class MaterialEditor
         return count;
     }
 
-    private static string ReadAlignedStringChecked(BinaryReader br, MemoryStream inMs, int totalLength)
+    private static string ReadAlignedStringChecked(EndianBinaryReader br, Stream inMs, int totalLength)
     {
         if (totalLength - inMs.Position < 4)
         {
@@ -2019,7 +2127,7 @@ public static class MaterialEditor
         return Encoding.UTF8.GetString(bytes);
     }
 
-    private static List<string> ReadStringArrayChecked(BinaryReader br, MemoryStream inMs, int totalLength)
+    private static List<string> ReadStringArrayChecked(EndianBinaryReader br, Stream inMs, int totalLength)
     {
         int count = ReadCountChecked(br, inMs, totalLength, minBytesPerElement: 4);
         var result = new List<string>(count);
@@ -2030,79 +2138,43 @@ public static class MaterialEditor
         return result;
     }
 
-    private static byte[] ReadBoundedFile(string path)
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
     {
-        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
-        {
-            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
-        }
-        byte[] bytes = new byte[checked((int)fs.Length)];
-        fs.ReadExactly(bytes);
-        return bytes;
+        if (header.Length < 12)
+            return false;
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
     }
 
-    private static void AlignReader4(MemoryStream ms)
+    private static bool AllowBigEndianForFile(string sourcePath)
     {
-        long mod = ms.Position & 3;
+        if (string.IsNullOrWhiteSpace(sourcePath))
+            return false;
+        string fullPath = Path.GetFullPath(sourcePath);
+        if (!File.Exists(fullPath))
+            return false;
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < 12)
+            return false;
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        return AllowBigEndianForHeader(header);
+    }
+
+    private static void AlignReader4(Stream s)
+    {
+        long mod = s.Position & 3;
         if (mod != 0)
         {
-            ms.Position += 4 - mod;
+            s.Position += 4 - mod;
         }
     }
 
-    private static void AlignStream4(MemoryStream ms)
-    {
-        while ((ms.Position & 3) != 0)
-        {
-            ms.WriteByte(0);
-        }
-    }
-
-    private static void AlignOutputIfNeeded(MemoryStream outMs, TypeTreeNode node)
+    private static void AlignOutputIfNeeded(Stream outMs, TypeTreeNode node)
     {
         if ((node.m_MetaFlag & 0x4000) != 0)
         {
-            AlignStream4(outMs);
+            EndianWriteHelper.WriteAlign4(outMs);
         }
-    }
-
-    private static void WriteInt32LE(Stream s, int value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteUInt32LE(Stream s, uint value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteInt64LE(Stream s, long value)
-    {
-        Span<byte> buf = stackalloc byte[8];
-        BinaryPrimitives.WriteInt64LittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteFloatLE(Stream s, float value)
-    {
-        Span<byte> buf = stackalloc byte[4];
-        BinaryPrimitives.WriteSingleLittleEndian(buf, value);
-        s.Write(buf);
-    }
-
-    private static void WriteAlignedStringLE(MemoryStream s, string value)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
-        WriteInt32LE(s, bytes.Length);
-        if (bytes.Length > 0)
-        {
-            s.Write(bytes);
-        }
-        AlignStream4(s);
     }
 }

@@ -2400,15 +2400,27 @@ public partial class MainWindow
             {
                 var spec = await Task.Run(() =>
                 {
-                    byte[] audioBytes = File.ReadAllBytes(audioFiles[0]);
-                    bool isFsb5 = audioBytes.Length >= 4
-                        && audioBytes[0] == 'F'
-                        && audioBytes[1] == 'S'
-                        && audioBytes[2] == 'B'
-                        && audioBytes[3] == '5';
+                    Span<byte> header = stackalloc byte[4];
+                    int read = 0;
+                    using (var fs = new FileStream(audioFiles[0], FileMode.Open, FileAccess.Read, FileShare.Read))
+                    {
+                        while (read < header.Length)
+                        {
+                            int n = fs.Read(header[read..]);
+                            if (n <= 0)
+                                break;
+                            read += n;
+                        }
+                    }
+
+                    bool isFsb5 = read == 4
+                        && header[0] == (byte)'F'
+                        && header[1] == (byte)'S'
+                        && header[2] == (byte)'B'
+                        && header[3] == (byte)'5';
                     return isFsb5
-                        ? AudioClipReplacementSpec.FromFsb5Bytes(audioBytes, writeToStreamedResource: null)
-                        : AudioClipReplacementSpec.FromWavBytes(audioBytes, writeToStreamedResource: null);
+                        ? AudioClipReplacementSpec.FromFsb5File(audioFiles[0], writeToStreamedResource: null)
+                        : AudioClipReplacementSpec.FromWavFile(audioFiles[0], writeToStreamedResource: null);
                 });
 
                 string summary = string.Create(

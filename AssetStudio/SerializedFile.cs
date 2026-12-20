@@ -50,7 +50,7 @@ namespace AssetStudio
         public int ExternalTypeTreeCount;
         /// <summary>Number of stripped/empty types attached from externally loaded TypeTree schemas (.tpk / .json).</summary>
         public int ExternalSchemaAttachedCount { get; private set; }
-        /// <summary>Number of file-local shared TypeTree definitions loaded in format 28 (SharedTypeTrees) files.</summary>
+        /// <summary>Number of file-local shared TypeTree definitions in formats 26 and 28.</summary>
         public int SharedTypeTreeDefinitionCount { get; private set; }
         /// <summary>End byte offset of the declared metadata region.</summary>
         public long MetadataEndPosition { get; private set; }
@@ -199,7 +199,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"SerializedFile dataOffset {header.m_DataOffset} is outside the stream bounds ({reader.BaseStream.Length} bytes).");
             }
-            if (header.m_Version is SerializedFileFormatVersion.ExtractableTypeTree or (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees &&
+            if (header.m_Version is SerializedFileFormatVersion.ExtractableTypeTree or SerializedFileFormatVersion.SharedTypeTreesFormat26 or SerializedFileFormatVersion.SharedTypeTrees &&
                 48L + header.m_MetadataSize > header.m_DataOffset)
                 throw new InvalidDataException($"Unity format {(uint)header.m_Version} metadata overlaps the object data in {fileName}.");
 
@@ -299,12 +299,13 @@ namespace AssetStudio
                         pathId = reader.ReadInt64();
                     }
 
-                    objectOffsetFields?.Add(pathId, reader.Position);
+                    if (objectOffsetFields != null && !objectOffsetFields.TryAdd(pathId, reader.Position))
+                        throw new InvalidDataException($"Duplicate PathID {pathId} in {fileName}.");
                     long byteStart = header.m_Version >= SerializedFileFormatVersion.LargeFilesSupport
                         ? reader.ReadInt64()
                         : reader.ReadUInt32();
 
-                    byteStart += header.m_DataOffset;
+                    byteStart = checked(byteStart + header.m_DataOffset);
                     uint byteSize = reader.ReadUInt32();
                     int typeId = reader.ReadInt32();
                     int classId;
@@ -410,7 +411,7 @@ namespace AssetStudio
                 }
             }
 
-            if (header.m_Version is (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees)
+            if (header.m_Version is SerializedFileFormatVersion.SharedTypeTreesFormat26 or SerializedFileFormatVersion.SharedTypeTrees)
                 ReadSharedTypeTrees();
 
             if (header.m_Version >= SerializedFileFormatVersion.Unknown_5)
@@ -867,7 +868,7 @@ namespace AssetStudio
             {
                 return false;
             }
-            if (header.m_Version is (SerializedFileFormatVersion)26 or SerializedFileFormatVersion.SharedTypeTrees)
+            if (header.m_Version is SerializedFileFormatVersion.SharedTypeTreesFormat26 or SerializedFileFormatVersion.SharedTypeTrees)
                 ReadSharedTreeBlock(blockSize, m_Type);
             else
                 ReadTypeTreeData(reader, blockSize, m_Type, fileName);
@@ -879,9 +880,9 @@ namespace AssetStudio
         /// Used for TypeTrees inside format 23 files and for the entries of an extracted TypeTree data archive.
         /// </summary>
         internal static void ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName)
-            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false);
+            => ReadTypeTreeData(reader, blockSize, m_Type, sourceName, shared: false, out _);
 
-        private static Guid[] ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, bool shared)
+        private static Guid[] ReadTypeTreeData(EndianBinaryReader reader, long blockSize, TypeTree m_Type, string sourceName, bool shared, out uint dataVersion)
         {
             long blockStart = reader.Position;
             long remaining = reader.BaseStream.Length - blockStart;
@@ -894,7 +895,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException($"Invalid TypeTree data block in {sourceName}: expected 'tthm' header, found 0x{magic:X8}.");
             }
-            uint dataVersion = reader.ReadUInt32();
+            dataVersion = reader.ReadUInt32();
             bool validVersion = shared
                 ? dataVersion is 33u or 35u
                 : dataVersion == (uint)SerializedFileFormatVersion.ExtractableTypeTree;
@@ -1331,7 +1332,8 @@ namespace AssetStudio
         [GeneratedRegex(@"\A[0-9]+\.[0-9]+\.[0-9]+(?:[abfp][0-9]+)?\z", RegexOptions.CultureInvariant)]
         private static partial Regex StandardReleaseVersion();
 
-        internal bool HasStandardReleaseVersion => StandardReleaseVersion().IsMatch(unityVersion);
+        internal static bool IsStandardReleaseVersion(string version) => StandardReleaseVersion().IsMatch(version);
+        internal bool HasStandardReleaseVersion => IsStandardReleaseVersion(unityVersion);
         internal bool HasTuanjieReleaseVersion => TuanjieDetector.TryParseTuanjieVersion(unityVersion, out _);
 
         private const string strippedVersion = "0.0.0";

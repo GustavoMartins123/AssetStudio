@@ -2607,21 +2607,24 @@ public partial class MainWindow
         {
             try
             {
-                byte[] replacementBytes = await Task.Run(() =>
+                string fullReplacementPath = Path.GetFullPath(replacementFiles[0]);
+                long replacementLength = await Task.Run(() =>
                 {
-                    using var fs = File.Open(replacementFiles[0], FileMode.Open, FileAccess.Read, FileShare.Read);
-                    if (fs.Length > AssetEditUseCases.MaxTextAssetEditBytes)
+                    if (!File.Exists(fullReplacementPath))
                     {
-                        throw new NotSupportedException("Replacement file must be at most 128 MiB.");
+                        throw new FileNotFoundException($"Replacement TextAsset file not found: '{fullReplacementPath}'.", fullReplacementPath);
                     }
-                    byte[] data = new byte[checked((int)fs.Length)];
-                    fs.ReadExactly(data);
-                    return data;
+                    long length = new FileInfo(fullReplacementPath).Length;
+                    if (length > int.MaxValue)
+                    {
+                        throw new NotSupportedException("Queued TextAsset content length must fit in a signed 32-bit field.");
+                    }
+                    return length;
                 });
 
                 string textSummary = string.Create(
                     System.Globalization.CultureInfo.InvariantCulture,
-                    $"{replacementBytes.Length:N0} byte(s) ({Path.GetFileName(replacementFiles[0])})");
+                    $"{replacementLength:N0} byte(s) ({Path.GetFileName(fullReplacementPath)})");
                 await EnqueueBatchEditAndNotifyAsync(
                     sourcePath,
                     serializedEntryName,
@@ -2629,7 +2632,7 @@ public partial class MainWindow
                     assetName: item.Name,
                     pathId: item.PathID,
                     summary: textSummary,
-                    operation: new BatchTextAssetEdit(serializedEntryName, item.PathID, replacementBytes));
+                    operation: BatchTextAssetEdit.FromFile(serializedEntryName, item.PathID, fullReplacementPath));
             }
             catch (Exception ex)
             {

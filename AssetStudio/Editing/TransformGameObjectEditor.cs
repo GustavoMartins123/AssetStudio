@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 
 namespace AssetStudio.Editing;
 
@@ -39,7 +40,7 @@ public sealed record GameObjectEditResult(
 
 /// <summary>
 /// Verified binary editor for Unity <see cref="Transform"/>, <see cref="RectTransform"/>, and
-/// <see cref="GameObject"/> assets across standalone SerializedFiles (formats 22/23) and UnityFS
+/// <see cref="GameObject"/> assets across standalone SerializedFiles (formats 22/23/26/28) and UnityFS
 /// bundles (None/LZ4/LZ4HC, plaintext or reversible encrypted profiles), with optional Addressables
 /// catalog update and mandatory read-back verification.
 /// </summary>
@@ -251,10 +252,7 @@ public static class TransformGameObjectEditor
         ValidateTransformSpec(spec);
         ValidateStandalonePaths(ref sourcePath, ref outputPath);
 
-        byte[] original = ReadBoundedFile(sourcePath);
-        byte[] edited = PatchTransformSerializedFileBytes(original, pathId, spec);
-        TextAssetEditor.WriteNewFile(outputPath, edited);
-
+        PatchTransformSingleObjectFile(sourcePath, outputPath, pathId, spec);
         return new TransformEditResult(outputPath, pathId);
     }
 
@@ -270,17 +268,33 @@ public static class TransformGameObjectEditor
         ValidateTransformSpec(spec);
         ValidateBundlePaths(ref sourcePath, ref outputPath);
 
-        var repack = UnityFsBundleRepacker.RepackBundle(
-            sourcePath,
-            outputPath,
-            (bundle, payload) =>
-            {
-                var target = ResolveSerializedEntryNode(bundle, serializedEntryName);
-                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                byte[] editedSerialized = PatchTransformSerializedFileBytes(serializedBytes, pathId, spec);
-                return new[] { new UnityFsEntryMutation(target.path, editedSerialized) };
-            },
-            compression);
+        var staging = Directory.CreateTempSubdirectory("AssetStudioTransform-");
+        UnityFsRepackResult repack;
+        try
+        {
+            repack = UnityFsBundleRepacker.RepackBundleStreaming(
+                sourcePath,
+                outputPath,
+                bundle =>
+                {
+                    var target = ResolveSerializedEntryNode(bundle, serializedEntryName);
+                    string original = Path.Combine(staging.FullName, "original.assets");
+                    string edited = Path.Combine(staging.FullName, "edited.assets");
+                    using (var entry = new SubStream(bundle.BlocksStream!, target.offset, target.size))
+                    using (var file = new FileStream(original, FileMode.CreateNew, FileAccess.Write, FileShare.None, UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan))
+                    {
+                        StreamCopyHelper.CopyPooled(entry, file);
+                    }
+
+                    PatchTransformSingleObjectFile(original, edited, pathId, spec);
+                    return new[] { UnityFsStreamEntryMutation.FromFile(target.path, edited) };
+                },
+                compression);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
 
         AddressablesCatalogUpdateResult? catalogUpdate = TryUpdateCatalogOrRollback(outputPath, catalogPath);
         return new TransformEditResult(outputPath, pathId, repack, catalogUpdate);
@@ -295,10 +309,7 @@ public static class TransformGameObjectEditor
         ValidateGameObjectSpec(spec);
         ValidateStandalonePaths(ref sourcePath, ref outputPath);
 
-        byte[] original = ReadBoundedFile(sourcePath);
-        byte[] edited = PatchGameObjectSerializedFileBytes(original, pathId, spec);
-        TextAssetEditor.WriteNewFile(outputPath, edited);
-
+        PatchGameObjectSingleObjectFile(sourcePath, outputPath, pathId, spec);
         return new GameObjectEditResult(outputPath, pathId);
     }
 
@@ -314,20 +325,94 @@ public static class TransformGameObjectEditor
         ValidateGameObjectSpec(spec);
         ValidateBundlePaths(ref sourcePath, ref outputPath);
 
-        var repack = UnityFsBundleRepacker.RepackBundle(
-            sourcePath,
-            outputPath,
-            (bundle, payload) =>
-            {
-                var target = ResolveSerializedEntryNode(bundle, serializedEntryName);
-                byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                byte[] editedSerialized = PatchGameObjectSerializedFileBytes(serializedBytes, pathId, spec);
-                return new[] { new UnityFsEntryMutation(target.path, editedSerialized) };
-            },
-            compression);
+        var staging = Directory.CreateTempSubdirectory("AssetStudioGameObject-");
+        UnityFsRepackResult repack;
+        try
+        {
+            repack = UnityFsBundleRepacker.RepackBundleStreaming(
+                sourcePath,
+                outputPath,
+                bundle =>
+                {
+                    var target = ResolveSerializedEntryNode(bundle, serializedEntryName);
+                    string original = Path.Combine(staging.FullName, "original.assets");
+                    string edited = Path.Combine(staging.FullName, "edited.assets");
+                    using (var entry = new SubStream(bundle.BlocksStream!, target.offset, target.size))
+                    using (var file = new FileStream(original, FileMode.CreateNew, FileAccess.Write, FileShare.None, UnityFsBundleRepacker.DefaultChunkSize, FileOptions.SequentialScan))
+                    {
+                        StreamCopyHelper.CopyPooled(entry, file);
+                    }
+
+                    PatchGameObjectSingleObjectFile(original, edited, pathId, spec);
+                    return new[] { UnityFsStreamEntryMutation.FromFile(target.path, edited) };
+                },
+                compression);
+        }
+        finally
+        {
+            try { staging.Delete(recursive: true); } catch { }
+        }
 
         AddressablesCatalogUpdateResult? catalogUpdate = TryUpdateCatalogOrRollback(outputPath, catalogPath);
         return new GameObjectEditResult(outputPath, pathId, repack, catalogUpdate);
+    }
+
+    internal static void PatchTransformSingleObjectFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        TransformEditSpec spec,
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateTransformSpec(spec);
+        bool allowBigEndian = AllowBigEndianForFile(sourcePath);
+        SerializedFileObjectPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.UnknownType,
+            ctx =>
+            {
+                if (ctx.TargetInfo.classID is not ((int)ClassIDType.Transform or (int)ClassIDType.RectTransform))
+                {
+                    throw new InvalidDataException(
+                        $"PathID {pathId} has class {(ClassIDType)ctx.TargetInfo.classID}, expected Transform or RectTransform.");
+                }
+
+                byte[] objectBytes = ctx.ReadTargetObjectBytes();
+                return PatchTransformBytes(objectBytes, ctx.SerializedFile, ctx.TargetInfo, spec);
+            },
+            verifyEditedObject: verifiedCtx => VerifyEditedTransform(verifiedCtx, spec),
+            overwriteOutput: overwriteOutput,
+            cancellationToken: cancellationToken,
+            allowBigEndian: allowBigEndian);
+    }
+
+    internal static void PatchGameObjectSingleObjectFile(
+        string sourcePath,
+        string outputPath,
+        long pathId,
+        GameObjectEditSpec spec,
+        bool overwriteOutput = false,
+        CancellationToken cancellationToken = default)
+    {
+        ValidateGameObjectSpec(spec);
+        bool allowBigEndian = AllowBigEndianForFile(sourcePath);
+        SerializedFileObjectPatcher.PatchSingleObjectFile(
+            sourcePath,
+            outputPath,
+            pathId,
+            ClassIDType.GameObject,
+            ctx =>
+            {
+                byte[] objectBytes = ctx.ReadTargetObjectBytes();
+                return PatchGameObjectBytes(objectBytes, ctx.SerializedFile, ctx.TargetInfo, spec);
+            },
+            verifyEditedObject: verifiedCtx => VerifyEditedGameObject(verifiedCtx, spec),
+            overwriteOutput: overwriteOutput,
+            cancellationToken: cancellationToken,
+            allowBigEndian: allowBigEndian);
     }
 
     internal static byte[] PatchTransformSerializedFileBytes(
@@ -336,6 +421,7 @@ public static class TransformGameObjectEditor
         TransformEditSpec spec)
     {
         ValidateTransformSpec(spec);
+        bool allowBigEndian = AllowBigEndianForHeader(originalSerializedBytes);
 
         return SerializedFileObjectPatcher.PatchSingleObject(
             originalSerializedBytes,
@@ -354,7 +440,8 @@ public static class TransformGameObjectEditor
                     .ToArray();
                 return PatchTransformBytes(objectBytes, ctx.SerializedFile, ctx.TargetInfo, spec);
             },
-            verifyEditedObject: (verifiedCtx, _) => VerifyEditedTransform(verifiedCtx, spec));
+            verifyEditedObject: (verifiedCtx, _) => VerifyEditedTransform(verifiedCtx, spec),
+            allowBigEndian: allowBigEndian);
     }
 
     internal static byte[] PatchGameObjectSerializedFileBytes(
@@ -363,6 +450,7 @@ public static class TransformGameObjectEditor
         GameObjectEditSpec spec)
     {
         ValidateGameObjectSpec(spec);
+        bool allowBigEndian = AllowBigEndianForHeader(originalSerializedBytes);
 
         return SerializedFileObjectPatcher.PatchSingleObject(
             originalSerializedBytes,
@@ -375,7 +463,8 @@ public static class TransformGameObjectEditor
                     .ToArray();
                 return PatchGameObjectBytes(objectBytes, ctx.SerializedFile, ctx.TargetInfo, spec);
             },
-            verifyEditedObject: (verifiedCtx, _) => VerifyEditedGameObject(verifiedCtx, spec));
+            verifyEditedObject: (verifiedCtx, _) => VerifyEditedGameObject(verifiedCtx, spec),
+            allowBigEndian: allowBigEndian);
     }
 
     internal static void ValidateTransformSpec(TransformEditSpec spec)
@@ -531,46 +620,74 @@ public static class TransformGameObjectEditor
 
     private static void VerifyEditedTransform(SerializedObjectContext ctx, TransformEditSpec spec)
     {
-        using var ms = new MemoryStream(ctx.FileBytes, writable: false);
+        using var ms = new ReadOnlyMemoryStream(ctx.FileBytes);
         using var fr = FileReader.OpenPlain("transform_verify.assets", ms);
         fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
 
-        var objReader = new ObjectReader(fr, ctx.SerializedFile, ctx.TargetInfo);
-        Transform parsed = ctx.TargetInfo.classID == (int)ClassIDType.RectTransform
+        VerifyEditedTransform(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
+    }
+
+    private static void VerifyEditedTransform(SerializedFileStreamObjectContext ctx, TransformEditSpec spec)
+    {
+        using var fr = ctx.SerializedFile.reader.Clone();
+        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+
+        VerifyEditedTransform(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
+    }
+
+    private static void VerifyEditedTransform(SerializedFile serializedFile, ObjectInfo targetInfo, FileReader fr, TransformEditSpec spec)
+    {
+        var objReader = new ObjectReader(fr, serializedFile, targetInfo);
+        objReader.Reset();
+        Transform parsed = targetInfo.classID == (int)ClassIDType.RectTransform
             ? new RectTransform(objReader)
             : new Transform(objReader);
 
-        VerifyTransformMatchesSpec(parsed, spec, ctx.TargetInfo.m_PathID);
-        VerifyTypeTreeConsumptionIfPresent(ctx, fr);
+        VerifyTransformMatchesSpec(parsed, spec, targetInfo.m_PathID);
+        VerifyTypeTreeConsumptionIfPresent(serializedFile, targetInfo, fr);
     }
 
     private static void VerifyEditedGameObject(SerializedObjectContext ctx, GameObjectEditSpec spec)
     {
-        using var ms = new MemoryStream(ctx.FileBytes, writable: false);
+        using var ms = new ReadOnlyMemoryStream(ctx.FileBytes);
         using var fr = FileReader.OpenPlain("gameobject_verify.assets", ms);
         fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
 
-        var objReader = new ObjectReader(fr, ctx.SerializedFile, ctx.TargetInfo);
-        var parsed = new GameObject(objReader);
-
-        VerifyGameObjectMatchesSpec(parsed, spec, ctx.TargetInfo.m_PathID);
-        VerifyTypeTreeConsumptionIfPresent(ctx, fr);
+        VerifyEditedGameObject(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
     }
 
-    private static void VerifyTypeTreeConsumptionIfPresent(SerializedObjectContext ctx, FileReader fr)
+    private static void VerifyEditedGameObject(SerializedFileStreamObjectContext ctx, GameObjectEditSpec spec)
     {
-        if (ctx.TargetInfo.serializedType?.m_Type is not { m_Nodes.Count: > 0 } typeTree)
+        using var fr = ctx.SerializedFile.reader.Clone();
+        fr.Endian = IsBigEndian(ctx.SerializedFile) ? EndianType.BigEndian : EndianType.LittleEndian;
+
+        VerifyEditedGameObject(ctx.SerializedFile, ctx.TargetInfo, fr, spec);
+    }
+
+    private static void VerifyEditedGameObject(SerializedFile serializedFile, ObjectInfo targetInfo, FileReader fr, GameObjectEditSpec spec)
+    {
+        var objReader = new ObjectReader(fr, serializedFile, targetInfo);
+        objReader.Reset();
+        var parsed = new GameObject(objReader);
+
+        VerifyGameObjectMatchesSpec(parsed, spec, targetInfo.m_PathID);
+        VerifyTypeTreeConsumptionIfPresent(serializedFile, targetInfo, fr);
+    }
+
+    private static void VerifyTypeTreeConsumptionIfPresent(SerializedFile serializedFile, ObjectInfo targetInfo, FileReader fr)
+    {
+        if (targetInfo.serializedType?.m_Type is not { m_Nodes.Count: > 0 } typeTree)
         {
             return;
         }
 
-        var ttReader = new ObjectReader(fr, ctx.SerializedFile, ctx.TargetInfo);
+        var ttReader = new ObjectReader(fr, serializedFile, targetInfo);
         ttReader.Reset();
         TypeTreeHelper.ReadType(typeTree, ttReader);
-        if (ttReader.Position - ctx.TargetInfo.byteStart != ctx.TargetInfo.byteSize)
+        if (ttReader.Position - targetInfo.byteStart != targetInfo.byteSize)
         {
             throw new InvalidDataException(
-                $"Edited {(ClassIDType)ctx.TargetInfo.classID} PathID {ctx.TargetInfo.m_PathID} TypeTree consumed {ttReader.Position - ctx.TargetInfo.byteStart} of {ctx.TargetInfo.byteSize} bytes.");
+                $"Edited {(ClassIDType)targetInfo.classID} PathID {targetInfo.m_PathID} TypeTree consumed {ttReader.Position - targetInfo.byteStart} of {targetInfo.byteSize} bytes.");
         }
     }
 
@@ -747,15 +864,34 @@ public static class TransformGameObjectEditor
     private static bool QuaternionBitEqual(Quaternion a, Quaternion b) =>
         FloatBitEqual(a.X, b.X) && FloatBitEqual(a.Y, b.Y) && FloatBitEqual(a.Z, b.Z) && FloatBitEqual(a.W, b.W);
 
-    private static byte[] ReadBoundedFile(string path)
+    private static bool AllowBigEndianForHeader(ReadOnlySpan<byte> header)
     {
-        using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (fs.Length > SerializedFileObjectPatcher.DefaultSizeLimit)
+        if (header.Length < 12)
         {
-            throw new NotSupportedException("Source file exceeds 128 MiB editing limit.");
+            return false;
         }
-        byte[] bytes = new byte[checked((int)fs.Length)];
-        fs.ReadExactly(bytes);
-        return bytes;
+        var format = (SerializedFileFormatVersion)BinaryPrimitives.ReadUInt32BigEndian(header[8..]);
+        return EditFormatCapabilities.SupportsBigEndianSerializedFile(format);
+    }
+
+    private static bool AllowBigEndianForFile(string sourcePath)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            return false;
+        }
+        string fullPath = Path.GetFullPath(sourcePath);
+        if (!File.Exists(fullPath))
+        {
+            return false;
+        }
+        using var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (fs.Length < 12)
+        {
+            return false;
+        }
+        Span<byte> header = stackalloc byte[12];
+        fs.ReadExactly(header);
+        return AllowBigEndianForHeader(header);
     }
 }
