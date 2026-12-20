@@ -74,6 +74,7 @@ public partial class MainWindow
     {
         if (!_workspaceTabsInitialized || _workspaceTabsSavedForTeardown || _hasPendingPersistedWorkspaceTabRestore)
         {
+            ViewModel.WorkspaceTabs.FlushPendingSave();
             return;
         }
 
@@ -89,16 +90,22 @@ public partial class MainWindow
         {
             ViewModel.WorkspaceTabs.SaveToStore();
         }
+        else
+        {
+            ViewModel.WorkspaceTabs.FlushPendingSave();
+        }
     }
 
     private void TeardownWorkspaceTabs()
     {
         if (!_workspaceTabsInitialized)
         {
+            ViewModel.WorkspaceTabs.FlushPendingSave();
             return;
         }
 
         SnapshotAndSaveWorkspaceTabsIfReady();
+        ViewModel.WorkspaceTabs.FlushPendingSave();
         _workspaceTabsSavedForTeardown = true;
         _workspaceTabsInitialized = false;
         _hasPendingPersistedWorkspaceTabRestore = false;
@@ -293,7 +300,7 @@ public partial class MainWindow
         {
             // Memory-less invariant: capture only lightweight strings/IDs/camera pose, never decoded bitmaps, meshes, or GPU handles.
             SnapshotLightweightContextToTab(outgoingTab);
-            ViewModel.WorkspaceTabs.SaveToStore();
+            ViewModel.WorkspaceTabs.ScheduleSaveToStore();
         }
 
         CancelPendingPreview();
@@ -1025,7 +1032,7 @@ public partial class MainWindow
             activeTab.ApplyScene3DContext(captured, title, captured.EntireScene ? "Scene 3D" : "Subtree 3D");
             if (persist)
             {
-                ViewModel.WorkspaceTabs.SaveToStore();
+                ViewModel.WorkspaceTabs.ScheduleSaveToStore();
                 SyncWorkspaceTabsCheckpoint();
             }
         }

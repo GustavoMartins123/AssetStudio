@@ -5,6 +5,8 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.ProjectStorage;
 
@@ -1167,6 +1169,19 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     private readonly Dictionary<string, WorkspaceTabItemViewModel> _tabsByAssetKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<WorkspaceTabContext> _closedTabs = new();
 
+    private sealed record PendingTabSaveSnapshot(
+        string ProjectKey,
+        List<WorkspaceTabContext> Tabs,
+        string ActiveTabId);
+
+    private readonly object _saveSync = new();
+    private PendingTabSaveSnapshot? _pendingSaveSnapshot;
+    private CancellationTokenSource? _saveDelayCts;
+    private Task? _backgroundSaveTask;
+    private long _saveDueTickMs;
+    private int _completedBackgroundSaveCount;
+    private TimeSpan _saveDebounceDelay = TimeSpan.FromMilliseconds(120);
+
     private string _activeProjectKey = DefaultProjectKey;
     private WorkspaceTabItemViewModel? _activeTab;
     private int _activeTabIndex = -1;
@@ -1175,6 +1190,25 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     private bool _hasPendingPersist;
     private bool _hadPersistedTabsForActiveProject;
     private bool _disposed;
+
+    internal TimeSpan SaveDebounceDelay
+    {
+        get => _saveDebounceDelay;
+        set => _saveDebounceDelay = value < TimeSpan.Zero ? TimeSpan.Zero : value;
+    }
+
+    internal int CompletedBackgroundSaveCount => Volatile.Read(ref _completedBackgroundSaveCount);
+
+    internal bool HasPendingBackgroundSave
+    {
+        get
+        {
+            lock (_saveSync)
+            {
+                return _pendingSaveSnapshot != null || (_backgroundSaveTask != null && !_backgroundSaveTask.IsCompleted);
+            }
+        }
+    }
 
     public WorkspaceTabsViewModel(
         WorkspaceProductivityStore? store = null,
@@ -1949,6 +1983,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     public void LoadForProject(string projectKey, bool raiseActivatedEvent = true)
     {
         ThrowIfDisposed();
+        FlushPendingSave();
         var normalizedKey = string.IsNullOrWhiteSpace(projectKey)
             ? DefaultProjectKey
             : WorkspaceProductivityStore.NormalizeProjectKey(projectKey);
@@ -2037,12 +2072,167 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         if (!ShouldPersistState && !_hadPersistedTabsForActiveProject)
         {
             _hasPendingPersist = false;
+            FlushPendingSave();
             return;
         }
 
-        _store.SaveProjectWorkspaceTabsState(_activeProjectKey, ExportTabContexts(), ActiveTabId);
+        var projectKey = _activeProjectKey;
+        var contexts = ExportTabContexts();
+        var activeTabId = ActiveTabId;
         _hadPersistedTabsForActiveProject = ShouldPersistState;
         _hasPendingPersist = false;
+
+        // Drop any superseded queued snapshot for this project and drain any in-flight write
+        // so synchronous SaveToStore callers always observe the exact latest state on disk immediately.
+        Task? activeTask;
+        lock (_saveSync)
+        {
+            if (_pendingSaveSnapshot != null
+                && string.Equals(_pendingSaveSnapshot.ProjectKey, projectKey, StringComparison.OrdinalIgnoreCase))
+            {
+                _pendingSaveSnapshot = null;
+            }
+
+            _saveDueTickMs = 0;
+            try { _saveDelayCts?.Cancel(); } catch (ObjectDisposedException) { }
+            activeTask = _backgroundSaveTask;
+        }
+
+        activeTask?.GetAwaiter().GetResult();
+        _store.SaveProjectWorkspaceTabsState(projectKey, contexts, activeTabId);
+    }
+
+    public void ScheduleSaveToStore()
+    {
+        if (_disposed || _store == null)
+        {
+            return;
+        }
+
+        if (!ShouldPersistState && !_hadPersistedTabsForActiveProject)
+        {
+            _hasPendingPersist = false;
+            return;
+        }
+
+        var snapshot = new PendingTabSaveSnapshot(_activeProjectKey, ExportTabContexts(), ActiveTabId);
+        _hadPersistedTabsForActiveProject = ShouldPersistState;
+        _hasPendingPersist = false;
+
+        lock (_saveSync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _pendingSaveSnapshot = snapshot;
+            var delayMs = (long)Math.Max(0, _saveDebounceDelay.TotalMilliseconds);
+            _saveDueTickMs = Environment.TickCount64 + delayMs;
+            if (_backgroundSaveTask == null || _backgroundSaveTask.IsCompleted)
+            {
+                _backgroundSaveTask = Task.Run(RunBackgroundSaveLoopAsync);
+            }
+        }
+    }
+
+    public void FlushPendingSave()
+    {
+        if (_store == null)
+        {
+            return;
+        }
+
+        Task? activeTask;
+        lock (_saveSync)
+        {
+            _saveDueTickMs = 0;
+            try { _saveDelayCts?.Cancel(); } catch (ObjectDisposedException) { }
+            activeTask = _backgroundSaveTask;
+        }
+
+        activeTask?.GetAwaiter().GetResult();
+
+        PendingTabSaveSnapshot? remaining;
+        lock (_saveSync)
+        {
+            remaining = _pendingSaveSnapshot;
+            _pendingSaveSnapshot = null;
+        }
+
+        if (remaining != null)
+        {
+            _store.SaveProjectWorkspaceTabsState(remaining.ProjectKey, remaining.Tabs, remaining.ActiveTabId);
+        }
+    }
+
+    private async Task RunBackgroundSaveLoopAsync()
+    {
+        while (true)
+        {
+            CancellationToken delayToken;
+            long remainingMs;
+            lock (_saveSync)
+            {
+                if (_pendingSaveSnapshot == null)
+                {
+                    _backgroundSaveTask = null;
+                    return;
+                }
+
+                remainingMs = _saveDueTickMs - Environment.TickCount64;
+                if (remainingMs > 0)
+                {
+                    _saveDelayCts?.Dispose();
+                    _saveDelayCts = new CancellationTokenSource();
+                    delayToken = _saveDelayCts.Token;
+                }
+                else
+                {
+                    delayToken = CancellationToken.None;
+                }
+            }
+
+            if (remainingMs > 0)
+            {
+                try
+                {
+                    await Task.Delay((int)Math.Min(remainingMs, int.MaxValue), delayToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                continue;
+            }
+
+            PendingTabSaveSnapshot? toWrite;
+            lock (_saveSync)
+            {
+                if (_pendingSaveSnapshot == null)
+                {
+                    _backgroundSaveTask = null;
+                    return;
+                }
+
+                if (_saveDueTickMs - Environment.TickCount64 > 0)
+                {
+                    continue;
+                }
+
+                toWrite = _pendingSaveSnapshot;
+                _pendingSaveSnapshot = null;
+            }
+
+            try
+            {
+                _store!.SaveProjectWorkspaceTabsState(toWrite.ProjectKey, toWrite.Tabs, toWrite.ActiveTabId);
+                Interlocked.Increment(ref _completedBackgroundSaveCount);
+            }
+            catch (Exception)
+            {
+                // Avoid unobserved background exceptions on transient I/O errors during debounced persistence.
+            }
+        }
     }
 
     public IDisposable SuspendPersistence(bool persistOnDispose = true)
@@ -2111,7 +2301,14 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             return;
         }
 
+        FlushPendingSave();
+
         _disposed = true;
+        lock (_saveSync)
+        {
+            _saveDelayCts?.Dispose();
+            _saveDelayCts = null;
+        }
         _localization.CultureChanged -= OnLocalizationCultureChanged;
         NotifyCommandStates();
     }
@@ -2436,7 +2633,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        SaveToStore();
+        ScheduleSaveToStore();
     }
 
     private void EndPersistenceSuspension(bool persistOnDispose)

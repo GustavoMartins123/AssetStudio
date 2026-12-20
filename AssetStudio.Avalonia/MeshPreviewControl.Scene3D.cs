@@ -786,6 +786,19 @@ void main()
         private Scene3DPreviewSnapshot? sceneColliderIndexSnapshot;
         private bool sceneColliderIndexUsedVisualFallback;
         private bool sceneColliderIndexSkippedNativeColliders;
+        private readonly object colliderIndexAsyncLock = new();
+        private System.Threading.CancellationTokenSource? colliderIndexBuildCts;
+        private int colliderIndexBuildGeneration;
+        private bool colliderIndexBuildInFlight;
+        private Scene3DPreviewSnapshot? colliderIndexBuildSnapshot;
+        private bool colliderIndexBuildWantFullFallback;
+        private bool colliderIndexBuildSkipNativeColliders;
+        private Scene3DColliderIndex? pendingPreparedColliderIndex;
+        private Scene3DPreviewSnapshot? pendingPreparedColliderIndexSnapshot;
+        private bool pendingPreparedColliderIndexUsedVisualFallback;
+        private bool pendingPreparedColliderIndexSkippedNativeColliders;
+        private volatile bool hasPendingPreparedColliderIndex;
+        private bool sceneResizeLiveUpdatePending;
         private bool walkModeWasActive;
         private int lastWalkColliderSettingsHash;
         private bool walkStatusInitialized;
@@ -1591,13 +1604,44 @@ void main()
                 return;
             }
 
-            if (e.Property == BoundsProperty || (e.Property == IsVisibleProperty && IsVisible))
+            if (e.Property == BoundsProperty)
             {
                 RefreshScene3DShaderCameraNow();
                 MarkSceneShaderDirty();
-                RequestNextFrameRendering();
+                RequestOpenGlFrameIfNeeded();
+                ScheduleCoalescedResizeLiveUpdate();
+            }
+            else if (e.Property == IsVisibleProperty && IsVisible)
+            {
+                RefreshScene3DShaderCameraNow();
+                MarkSceneShaderDirty();
+                RequestOpenGlFrameIfNeeded();
                 SceneShaderLiveUpdateRequested?.Invoke();
             }
+        }
+
+        private void ScheduleCoalescedResizeLiveUpdate()
+        {
+            if (sceneResizeLiveUpdatePending)
+            {
+                return;
+            }
+
+            if (global::Avalonia.Controls.TopLevel.GetTopLevel(this) == null)
+            {
+                SceneShaderLiveUpdateRequested?.Invoke();
+                return;
+            }
+
+            sceneResizeLiveUpdatePending = true;
+            Dispatcher.UIThread.Post(() =>
+            {
+                sceneResizeLiveUpdatePending = false;
+                if (isScene3DMode && !scene3DSuspendedByHiddenTab)
+                {
+                    SceneShaderLiveUpdateRequested?.Invoke();
+                }
+            }, DispatcherPriority.Render);
         }
 
         private void OnScene3DPointerPressed(object? sender, PointerPressedEventArgs e)
@@ -2025,7 +2069,7 @@ void main()
                 }
                 else
                 {
-                    EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                    EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm, allowAsync: true);
                 }
                 sceneWalkController.ComputeCameraPose(
                     sceneColliderIndex,
@@ -2293,7 +2337,7 @@ void main()
             }
 
             MarkSceneShaderDirty();
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
             SceneShaderLiveUpdateRequested?.Invoke();
             MeshGeometryLoaded?.Invoke(false);
         }
@@ -2852,11 +2896,13 @@ void main()
 
             if (IsWalkModeActive)
             {
-                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, activeSceneViewModel);
-                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel, centerOverride: position);
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, activeSceneViewModel, allowAsync: true, initialBubbleCenter: position);
+                if (sceneColliderIndex != null)
+                {
+                    UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel, centerOverride: position, allowAsync: true, allowAsyncInitialBuild: true);
+                }
                 var filter = GetActiveWalkColliderFilter();
                 sceneWalkController.SyncFromFreeCamera(navCam, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
-                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, activeSceneViewModel);
                 sceneWalkController.InvalidateGroundSupport();
                 EnsureSceneFlyTimerRunning();
                 sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var walkEye, out _, out _);
@@ -2870,7 +2916,7 @@ void main()
             InvalidateSceneOcclusionCuller();
             RefreshScene3DShaderCameraNow();
             MarkSceneShaderDirty();
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
             SceneShaderLiveUpdateRequested?.Invoke();
             return true;
         }
@@ -2932,7 +2978,7 @@ void main()
             }
             RefreshScene3DShaderCameraNow();
             MarkSceneShaderDirty();
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
         }
 
         internal void ClearScene3DMode()
@@ -3003,7 +3049,7 @@ void main()
             sceneOpaqueDoubleSidedSpansScratch.Clear();
             sceneOverlaySpansScratch.Clear();
             sceneInstanceScratch = Array.Empty<float>();
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
         }
 
         private void InvalidateSceneOcclusionCuller()
@@ -5028,12 +5074,289 @@ void main()
             };
         }
 
-        private void EnsureWalkColliderIndexIfNeeded(Scene3DPreviewSnapshot? snapshot, Scene3DPreviewViewModel? vm)
+        internal bool IsWalkColliderPreparationPending
+        {
+            get
+            {
+                bool indexBusy;
+                lock (colliderIndexAsyncLock)
+                {
+                    indexBusy = colliderIndexBuildInFlight || hasPendingPreparedColliderIndex;
+                }
+                if (indexBusy)
+                {
+                    return true;
+                }
+
+                var vm = activeSceneViewModel;
+                if (vm is { CanUseWalkMode: true, IsWalkModeEnabled: true, UseVisualMeshColliders: true, HasAllLayersHidden: false }
+                    && sceneColliderIndex is not { HasVisualMeshProximityBubble: true })
+                {
+                    lock (visualBubbleAsyncLock)
+                    {
+                        return visualBubbleBuildInFlight || hasPendingPreparedVisualBubble;
+                    }
+                }
+
+                return false;
+            }
+        }
+
+        private bool ShouldUseAsyncWalkColliderBuild(bool allowAsync) =>
+            allowAsync && (global::Avalonia.Controls.TopLevel.GetTopLevel(this) != null || isScene3DStreamingLoad);
+
+        private void CancelAndDisposePendingColliderIndexBuild()
+        {
+            System.Threading.CancellationTokenSource? ctsToCancel;
+            Scene3DColliderIndex? stalePrepared;
+            lock (colliderIndexAsyncLock)
+            {
+                colliderIndexBuildGeneration++;
+                ctsToCancel = colliderIndexBuildCts;
+                colliderIndexBuildCts = null;
+                colliderIndexBuildInFlight = false;
+                colliderIndexBuildSnapshot = null;
+                stalePrepared = pendingPreparedColliderIndex;
+                pendingPreparedColliderIndex = null;
+                pendingPreparedColliderIndexSnapshot = null;
+                hasPendingPreparedColliderIndex = false;
+            }
+
+            if (ctsToCancel != null)
+            {
+                try { ctsToCancel.Cancel(); } catch { }
+            }
+            stalePrepared?.Dispose();
+        }
+
+        private bool TryApplyPendingColliderIndexOnUiThread(Scene3DPreviewViewModel? vm)
+        {
+            if (!hasPendingPreparedColliderIndex)
+            {
+                return false;
+            }
+
+            Scene3DColliderIndex? prepared;
+            Scene3DPreviewSnapshot? preparedSnapshot;
+            bool preparedFallback;
+            bool preparedSkipNative;
+            lock (colliderIndexAsyncLock)
+            {
+                prepared = pendingPreparedColliderIndex;
+                preparedSnapshot = pendingPreparedColliderIndexSnapshot;
+                preparedFallback = pendingPreparedColliderIndexUsedVisualFallback;
+                preparedSkipNative = pendingPreparedColliderIndexSkippedNativeColliders;
+                pendingPreparedColliderIndex = null;
+                pendingPreparedColliderIndexSnapshot = null;
+                hasPendingPreparedColliderIndex = false;
+            }
+
+            if (prepared == null)
+            {
+                return false;
+            }
+
+            bool walkActive = vm is { CanUseWalkMode: true, IsWalkModeEnabled: true };
+            bool needColliderOverlay = vm != null && (ResolveEffectiveSpatialOverlayFlags(vm) & Scene3DSpatialOverlayFlags.Colliders) != 0;
+            bool needIndex = walkActive || needColliderOverlay;
+            bool expectedSkipNative = walkActive && vm!.UseVisualMeshColliders && !needColliderOverlay;
+            bool expectedFallback = !(walkActive && vm!.UseVisualMeshColliders) && vm!.WalkUseVisualMeshFallback;
+
+            if (!needIndex
+                || !ReferenceEquals(activeSceneSnapshot, preparedSnapshot)
+                || preparedFallback != expectedFallback
+                || preparedSkipNative != expectedSkipNative)
+            {
+                prepared.Dispose();
+                return false;
+            }
+
+            CancelAndDisposePendingVisualMeshBubbleBuild();
+            if (sceneColliderIndex != null)
+            {
+                sceneColliderIndex.Dispose();
+            }
+
+            sceneColliderIndex = prepared;
+            sceneColliderIndexSnapshot = preparedSnapshot;
+            sceneColliderIndexUsedVisualFallback = preparedFallback;
+            sceneColliderIndexSkippedNativeColliders = preparedSkipNative;
+            sceneSpatialOverlayDirty = true;
+            if (walkActive)
+            {
+                sceneWalkController.InvalidateGroundSupport();
+                UpdateWalkStatusReadout(vm!);
+            }
+            return true;
+        }
+
+        private void ApplyPendingColliderIndexFromDispatcher()
+        {
+            var vm = activeSceneViewModel;
+            if (TryApplyPendingColliderIndexOnUiThread(vm) && vm != null && IsWalkModeActive)
+            {
+                EnsureSceneFlyTimerRunning();
+                RefreshScene3DShaderCameraNow();
+                MarkSceneShaderDirty();
+                RequestOpenGlFrameIfNeeded();
+                SceneShaderLiveUpdateRequested?.Invoke();
+            }
+        }
+
+        private void StartAsyncColliderIndexBuild(
+            Scene3DPreviewSnapshot snapshot,
+            bool wantFullFallback,
+            bool skipNativeColliders,
+            bool wantInitialVisualBubble,
+            System.Numerics.Vector3 initialBubbleCenter,
+            bool includeInactive,
+            uint layerMask)
+        {
+            System.Threading.CancellationTokenSource cts;
+            int buildGen;
+            lock (colliderIndexAsyncLock)
+            {
+                if (colliderIndexBuildInFlight
+                    && ReferenceEquals(colliderIndexBuildSnapshot, snapshot)
+                    && colliderIndexBuildWantFullFallback == wantFullFallback
+                    && colliderIndexBuildSkipNativeColliders == skipNativeColliders)
+                {
+                    return;
+                }
+            }
+
+            CancelAndDisposePendingColliderIndexBuild();
+            lock (colliderIndexAsyncLock)
+            {
+                colliderIndexBuildInFlight = true;
+                colliderIndexBuildSnapshot = snapshot;
+                colliderIndexBuildWantFullFallback = wantFullFallback;
+                colliderIndexBuildSkipNativeColliders = skipNativeColliders;
+                buildGen = ++colliderIndexBuildGeneration;
+                cts = new System.Threading.CancellationTokenSource();
+                colliderIndexBuildCts = cts;
+            }
+
+            var occArr = sceneOccluderMeshes;
+            IReadOnlyDictionary<int, Scene3DOccluderMesh>? occMap = occArr != null
+                ? new SceneOccluderArrayDictionary(occArr)
+                : null;
+            var scopeFactory = Scene3DBeginLazyResolveScope;
+            var fallbackResolveMesh = Scene3DResolveMeshForDebug;
+            var fallbackResolveTerrain = Scene3DResolveTerrainData;
+
+            _ = System.Threading.Tasks.Task.Run(() =>
+            {
+                Scene3DColliderIndex? built = null;
+                try
+                {
+                    using var resolveScope = scopeFactory != null
+                        ? scopeFactory(cts.Token)
+                        : new Scene3DLazyResolveScope(fallbackResolveMesh, fallbackResolveTerrain);
+
+                    built = Scene3DColliderIndex.BuildFromSnapshot(
+                        snapshot,
+                        includeVisualMeshFallbackWhenNoColliders: wantFullFallback,
+                        occluderMeshes: occMap,
+                        resolveTerrainData: resolveScope.ResolveTerrainData,
+                        skipNativeColliders: skipNativeColliders,
+                        resolveMesh: resolveScope.ResolveMesh);
+
+                    cts.Token.ThrowIfCancellationRequested();
+
+                    if (wantInitialVisualBubble)
+                    {
+                        var preparedBubble = built.PrepareVisualMeshProximityBubble(
+                            snapshot,
+                            initialBubbleCenter,
+                            Scene3DColliderIndex.DefaultVisualMeshBubbleRadius,
+                            occMap,
+                            resolveMesh: resolveScope.ResolveMesh,
+                            includeInactive: includeInactive,
+                            layerMask: layerMask,
+                            resolveTerrainData: resolveScope.ResolveTerrainData,
+                            cancellationToken: cts.Token);
+                        if (preparedBubble != null)
+                        {
+                            if (!built.ApplyPreparedVisualMeshProximityBubble(preparedBubble))
+                            {
+                                preparedBubble.Dispose();
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    built?.Dispose();
+                    built = null;
+                }
+                catch
+                {
+                    built?.Dispose();
+                    built = null;
+                }
+                finally
+                {
+                    Scene3DColliderIndex? toDispose = null;
+                    bool shouldNotifyUi = false;
+                    lock (colliderIndexAsyncLock)
+                    {
+                        if (ReferenceEquals(colliderIndexBuildCts, cts))
+                        {
+                            colliderIndexBuildCts = null;
+                            colliderIndexBuildInFlight = false;
+                        }
+
+                        if (built != null && buildGen == colliderIndexBuildGeneration && !cts.IsCancellationRequested)
+                        {
+                            toDispose = pendingPreparedColliderIndex;
+                            pendingPreparedColliderIndex = built;
+                            pendingPreparedColliderIndexSnapshot = snapshot;
+                            pendingPreparedColliderIndexUsedVisualFallback = wantFullFallback;
+                            pendingPreparedColliderIndexSkippedNativeColliders = skipNativeColliders;
+                            hasPendingPreparedColliderIndex = true;
+                            built = null;
+                            shouldNotifyUi = true;
+                        }
+                        else
+                        {
+                            toDispose = built;
+                            built = null;
+                        }
+                    }
+
+                    toDispose?.Dispose();
+                    cts.Dispose();
+
+                    if (shouldNotifyUi)
+                    {
+                        try
+                        {
+                            Dispatcher.UIThread.Post(ApplyPendingColliderIndexFromDispatcher, DispatcherPriority.Render);
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+            });
+        }
+
+        private void EnsureWalkColliderIndexIfNeeded(
+            Scene3DPreviewSnapshot? snapshot,
+            Scene3DPreviewViewModel? vm,
+            bool allowAsync = false,
+            System.Numerics.Vector3? initialBubbleCenter = null)
         {
             if (snapshot == null || vm == null)
             {
                 ReleaseSceneColliderIndex();
                 return;
+            }
+
+            if (hasPendingPreparedColliderIndex)
+            {
+                TryApplyPendingColliderIndexOnUiThread(vm);
             }
 
             bool walkActive = vm.CanUseWalkMode && vm.IsWalkModeEnabled;
@@ -5053,6 +5376,31 @@ void main()
                 && sceneColliderIndexUsedVisualFallback == wantFullFallback
                 && sceneColliderIndexSkippedNativeColliders == skipNativeColliders)
             {
+                return;
+            }
+
+            if (ShouldUseAsyncWalkColliderBuild(allowAsync))
+            {
+                if (sceneColliderIndex != null)
+                {
+                    CancelAndDisposePendingVisualMeshBubbleBuild();
+                    sceneColliderIndex.Dispose();
+                    sceneColliderIndex = null;
+                    sceneColliderIndexSnapshot = null;
+                    sceneColliderIndexUsedVisualFallback = false;
+                    sceneColliderIndexSkippedNativeColliders = false;
+                }
+
+                bool wantInitialBubble = walkActive && vm.UseVisualMeshColliders && !vm.HasAllLayersHidden;
+                var bubbleCenter = initialBubbleCenter ?? sceneWalkController.FeetPosition;
+                StartAsyncColliderIndexBuild(
+                    snapshot,
+                    wantFullFallback,
+                    skipNativeColliders,
+                    wantInitialBubble,
+                    bubbleCenter,
+                    vm.ShowInactiveObjects,
+                    vm.VisibleLayerMask);
                 return;
             }
 
@@ -5297,7 +5645,8 @@ void main()
             Scene3DPreviewSnapshot? snapshot,
             Scene3DPreviewViewModel? vm,
             System.Numerics.Vector3? centerOverride = null,
-            bool allowAsync = false)
+            bool allowAsync = false,
+            bool allowAsyncInitialBuild = false)
         {
             var index = sceneColliderIndex;
             if (index == null || index.IsDisposed || snapshot == null || vm == null)
@@ -5352,9 +5701,11 @@ void main()
                 return;
             }
 
-            // During active Walk Mode with an already-populated 48 m bubble, stream the recentered bubble on
-            // a single-flight background worker so 60 FPS collision continues uninterrupted with zero UI hitch.
-            if (allowAsync && centerOverride == null && index.HasVisualMeshProximityBubble)
+            // During active Walk Mode, stream both initial and recentered 48 m bubbles on a single-flight
+            // background worker so scene switches and 60 FPS navigation never hitch the UI thread.
+            bool useAsyncInitial = allowAsyncInitialBuild && ShouldUseAsyncWalkColliderBuild(allowAsync);
+            bool useAsyncRecenter = allowAsync && centerOverride == null && index.HasVisualMeshProximityBubble;
+            if (useAsyncInitial || useAsyncRecenter)
             {
                 if (visualBubbleBuildInFlight)
                 {
@@ -5362,14 +5713,17 @@ void main()
                 }
 
                 var targetCenter = bubbleCenter;
-                var horizVel = sceneWalkController.Velocity;
-                horizVel.Y = 0f;
-                float horizSpeedSq = horizVel.LengthSquared();
-                if (horizSpeedSq > 0.25f)
+                if (useAsyncRecenter && !useAsyncInitial)
                 {
-                    float horizSpeed = MathF.Sqrt(horizSpeedSq);
-                    float leadDist = MathF.Min(horizSpeed * 0.75f, 6.0f);
-                    targetCenter += horizVel * (leadDist / horizSpeed);
+                    var horizVel = sceneWalkController.Velocity;
+                    horizVel.Y = 0f;
+                    float horizSpeedSq = horizVel.LengthSquared();
+                    if (horizSpeedSq > 0.25f)
+                    {
+                        float horizSpeed = MathF.Sqrt(horizSpeedSq);
+                        float leadDist = MathF.Min(horizSpeed * 0.75f, 6.0f);
+                        targetCenter += horizVel * (leadDist / horizSpeed);
+                    }
                 }
 
                 StartAsyncVisualMeshBubbleBuild(
@@ -5378,7 +5732,7 @@ void main()
                     targetCenter,
                     vm.ShowInactiveObjects,
                     vm.VisibleLayerMask,
-                    invalidatesGround: false);
+                    invalidatesGround: !index.HasVisualMeshProximityBubble);
                 return;
             }
 
@@ -5408,6 +5762,7 @@ void main()
 
         private void ReleaseSceneColliderIndex()
         {
+            CancelAndDisposePendingColliderIndexBuild();
             CancelAndDisposePendingVisualMeshBubbleBuild();
             if (sceneColliderIndex != null)
             {
@@ -5486,11 +5841,13 @@ void main()
                         NavigationOrbit.Pitch,
                         NavigationOrbit.Distance);
                 }
-                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
-                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, centerOverride: NavigationCamera.Position);
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm, allowAsync: true, initialBubbleCenter: NavigationCamera.Position);
+                if (sceneColliderIndex != null)
+                {
+                    UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, centerOverride: NavigationCamera.Position, allowAsync: true, allowAsyncInitialBuild: true);
+                }
                 var filter = GetActiveWalkColliderFilter();
                 sceneWalkController.SyncFromFreeCamera(NavigationCamera, sceneColliderIndex, filter, snapToGroundIfWithinProbe: false);
-                UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm);
                 sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var eye, out _, out _);
                 UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
                 vm.UpdateCameraReadout(eye);
@@ -5546,8 +5903,11 @@ void main()
                 lastWalkColliderSettingsHash = colliderSettingsHash;
                 if (colliderSettingsChanged)
                 {
-                    EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
-                    UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: false);
+                    EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm, allowAsync: true, initialBubbleCenter: sceneWalkController.FeetPosition);
+                    if (sceneColliderIndex != null)
+                    {
+                        UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: true, allowAsyncInitialBuild: true);
+                    }
                     UpdateWalkCharacterAnimationAndFootIk(0f, notify: false);
                     // Re-verify gravity & ground support whenever layers, triggers, inactive, or visual-mesh settings change.
                     sceneWalkController.InvalidateGroundSupport();
@@ -5622,9 +5982,17 @@ void main()
                 return;
             }
 
-            EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
-            UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: true);
+            EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm, allowAsync: true);
+            UpdateWalkVisualMeshBubbleIfNeeded(activeSceneSnapshot, vm, allowAsync: true, allowAsyncInitialBuild: true);
             var filter = GetActiveWalkColliderFilter();
+            if (IsWalkColliderPreparationPending)
+            {
+                // Pause walk gravity while initial colliders / visual-mesh bubble are building off the UI thread.
+                sceneWalkController.ComputeCameraPose(sceneColliderIndex, filter, out var pendingEye, out _, out _);
+                vm.UpdateCameraReadout(pendingEye);
+                UpdateWalkStatusReadout(vm);
+                return;
+            }
             var input = new WalkInputState(fwd, right, jumpPressed, jumpHeld, sprintHeld, slowHeld);
             sceneWalkController.Step(sceneColliderIndex, in input, dt, filter);
             UpdateWalkCharacterAnimationAndFootIk(dt, notify: false);

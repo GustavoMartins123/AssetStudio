@@ -305,10 +305,7 @@ public partial class MainWindow : Window
                         {
                             SceneGpuPreviewHost.IsVisible = showNativeScene;
                         }
-                        if (SceneOverlayHost != null)
-                        {
-                            SceneOverlayHost.IsVisible = showNativeScene;
-                        }
+                        SyncSceneOverlayHostVisibility(allowOverlay: showNativeScene);
                     }
                     if (_scene3DShaderWorker != null)
                     {

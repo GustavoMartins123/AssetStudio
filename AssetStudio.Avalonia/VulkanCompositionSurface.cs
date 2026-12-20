@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -28,6 +29,7 @@ internal interface IVulkanCompositionBackend
         IImportedGpuResource waitForImageSubmittedSemaphore,
         IImportedGpuResource signalImagePresentedSemaphore);
     void SetVisualSize(double width, double height);
+    void SetVisualBounds(double offsetX, double offsetY, double width, double height);
     void SetVisualOpacity(float opacity);
     void DisposeSurface();
 }
@@ -104,10 +106,15 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
                     ((AvaloniaImportedSemaphore)waitForImageSubmittedSemaphore).Inner,
                     ((AvaloniaImportedSemaphore)signalImagePresentedSemaphore).Inner);
 
-        public void SetVisualSize(double width, double height)
+        public void SetVisualSize(double width, double height) => SetVisualBounds(0, 0, width, height);
+
+        public void SetVisualBounds(double offsetX, double offsetY, double width, double height)
         {
             if (_visual != null)
+            {
+                _visual.Offset = new Vector3D(offsetX, offsetY, 0);
                 _visual.Size = new Vector(width, height);
+            }
         }
 
         public void SetVisualOpacity(float opacity)
@@ -131,15 +138,25 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
 
     private readonly Control? _owner;
     private readonly Func<(double Width, double Height)>? _boundsProvider;
+    private readonly Func<double>? _renderScalingProvider;
     private IVulkanCompositionBackend? _backend;
     private SlotImportCache[] _slots = new SlotImportCache[InitialSlotCapacity];
     private SlotImportCache _singleTextureSlot;
     private Task _update = Task.CompletedTask;
     private readonly SemaphoreSlim _presentGate = new(1, 1);
+    private readonly object _staleDisposalSync = new();
+    private readonly List<Task> _pendingStaleDisposals = new();
     private bool _disposed;
     private bool _sizeHandlerAttached;
+    private double _lastVisualOffsetX = double.NaN;
+    private double _lastVisualOffsetY = double.NaN;
     private double _lastVisualWidth = -1;
     private double _lastVisualHeight = -1;
+    private int _presentedPixelWidth;
+    private int _presentedPixelHeight;
+    private double _presentedRenderScaling = 1.0;
+    private double _presentedSettledWidth;
+    private double _presentedSettledHeight;
     private bool? _lastVisible;
 
     internal VulkanCompositionSurface(Control owner)
@@ -149,10 +166,12 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
 
     internal VulkanCompositionSurface(
         IVulkanCompositionBackend backend,
-        Func<(double Width, double Height)>? boundsProvider = null)
+        Func<(double Width, double Height)>? boundsProvider = null,
+        Func<double>? renderScalingProvider = null)
     {
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _boundsProvider = boundsProvider;
+        _renderScalingProvider = renderScalingProvider;
     }
 
     internal bool IsReady => !_disposed && _backend is { IsReady: true };
@@ -170,6 +189,21 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             }
             return count;
         }
+    }
+
+    private double GetCurrentRenderScaling()
+    {
+        if (_owner != null)
+        {
+            double scale = TopLevel.GetTopLevel(_owner)?.RenderScaling ?? 1.0;
+            return double.IsFinite(scale) && scale > 0.01 ? scale : 1.0;
+        }
+        if (_renderScalingProvider != null)
+        {
+            double scale = _renderScalingProvider();
+            return double.IsFinite(scale) && scale > 0.01 ? scale : 1.0;
+        }
+        return 1.0;
     }
 
     internal void Resize()
@@ -193,14 +227,36 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             return;
         }
 
-        double width = Math.Max(1, rawWidth);
-        double height = Math.Max(1, rawHeight);
-        if (width == _lastVisualWidth && height == _lastVisualHeight)
-            return;
+        var (offsetX, offsetY, width, height, matchedHost) = PreviewGpuSurface.ComputeAspectPreservingVisualBounds(
+            rawWidth,
+            rawHeight,
+            GetCurrentRenderScaling(),
+            _presentedPixelWidth,
+            _presentedPixelHeight,
+            _presentedRenderScaling,
+            _presentedSettledWidth,
+            _presentedSettledHeight,
+            minDimension: 1.0);
 
+        if (matchedHost && _presentedPixelWidth > 0 && _presentedPixelHeight > 0)
+        {
+            _presentedSettledWidth = width;
+            _presentedSettledHeight = height;
+        }
+
+        if (offsetX == _lastVisualOffsetX
+            && offsetY == _lastVisualOffsetY
+            && width == _lastVisualWidth
+            && height == _lastVisualHeight)
+        {
+            return;
+        }
+
+        _lastVisualOffsetX = offsetX;
+        _lastVisualOffsetY = offsetY;
         _lastVisualWidth = width;
         _lastVisualHeight = height;
-        _backend.SetVisualSize(width, height);
+        _backend.SetVisualBounds(offsetX, offsetY, width, height);
     }
 
     internal async Task InitializeAsync()
@@ -226,8 +282,14 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         var surfaceVisual = compositor.CreateSurfaceVisual();
         surfaceVisual.Surface = surface;
         _backend = new AvaloniaVulkanCompositionBackend(_owner, interop, surface, surfaceVisual);
+        _lastVisualOffsetX = double.NaN;
+        _lastVisualOffsetY = double.NaN;
         _lastVisualWidth = -1;
         _lastVisualHeight = -1;
+        _presentedPixelWidth = 0;
+        _presentedPixelHeight = 0;
+        _presentedSettledWidth = 0;
+        _presentedSettledHeight = 0;
         _lastVisible = null;
         _owner.SizeChanged += Owner_SizeChanged;
         _sizeHandlerAttached = true;
@@ -250,6 +312,7 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         Func<VulkanZeroCopyFramePacket, Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)>> export,
         Func<VulkanZeroCopyFramePacket, bool, Task> complete)
     {
+        List<SlotImportCache>? detachedStale = null;
         await _presentGate.WaitAsync().ConfigureAwait(true);
         try
         {
@@ -289,14 +352,15 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             }
             else
             {
-                // Evict stale slots with mismatched dimensions (resize) and the replaced target slot.
+                // Detach stale slots immediately (without blocking on DisposeAsync) so the new frame imports & presents first.
                 if (slotIndex >= 0)
                 {
-                    await ReleaseMismatchedOrTargetSlotsAsync(slotIndex, packet.Width, packet.Height).ConfigureAwait(true);
+                    detachedStale = DetachMismatchedOrTargetSlots(slotIndex, packet.Width, packet.Height);
                 }
-                else
+                else if (_singleTextureSlot.HasAny)
                 {
-                    await ReleaseSingleTextureSlotAsync().ConfigureAwait(true);
+                    detachedStale = [_singleTextureSlot];
+                    _singleTextureSlot = default;
                 }
 
                 ObjectDisposedException.ThrowIf(_disposed, this);
@@ -384,6 +448,14 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
                 }
             }
 
+            if (_presentedPixelWidth != packet.Width || _presentedPixelHeight != packet.Height)
+            {
+                _presentedPixelWidth = packet.Width;
+                _presentedPixelHeight = packet.Height;
+                _presentedSettledWidth = 0;
+                _presentedSettledHeight = 0;
+            }
+            _presentedRenderScaling = GetCurrentRenderScaling();
             Resize();
             _update = backend.UpdateWithSemaphoresAsync(image, ready, completeSem);
             try
@@ -405,6 +477,10 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         finally
         {
             _presentGate.Release();
+            if (detachedStale is { Count: > 0 })
+            {
+                ScheduleStaleDisposals(detachedStale);
+            }
         }
     }
 
@@ -470,6 +546,10 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         try
         {
             SetVisible(false);
+            _presentedPixelWidth = 0;
+            _presentedPixelHeight = 0;
+            _presentedSettledWidth = 0;
+            _presentedSettledHeight = 0;
             if (!_update.IsCompletedSuccessfully)
             {
                 try
@@ -494,20 +574,105 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
                 _presentGate.Release();
             }
         }
+
+        await DrainPendingStaleDisposalsAsync().ConfigureAwait(true);
     }
 
-    private async Task ReleaseMismatchedOrTargetSlotsAsync(int targetSlotIndex, int width, int height)
+    private List<SlotImportCache>? DetachMismatchedOrTargetSlots(int targetSlotIndex, int width, int height)
     {
+        List<SlotImportCache>? detached = null;
         for (int i = 0; i < _slots.Length; i++)
         {
             if (!_slots[i].HasAny)
                 continue;
             if (i == targetSlotIndex || _slots[i].Width != width || _slots[i].Height != height)
             {
-                var old = _slots[i];
+                detached ??= new List<SlotImportCache>(4);
+                detached.Add(_slots[i]);
                 _slots[i] = default;
-                await DisposeImportedTupleAsync(old.Image, old.Ready, old.Complete).ConfigureAwait(true);
             }
+        }
+        return detached;
+    }
+
+    private void ScheduleStaleDisposals(List<SlotImportCache> detachedSlots)
+    {
+        List<Task>? asyncTasks = null;
+        for (int i = 0; i < detachedSlots.Count; i++)
+        {
+            var old = detachedSlots[i];
+            TryStartDisposeResource(old.Image, ref asyncTasks);
+            TryStartDisposeResource(old.Ready, ref asyncTasks);
+            TryStartDisposeResource(old.Complete, ref asyncTasks);
+        }
+
+        if (asyncTasks is not { Count: > 0 })
+        {
+            return;
+        }
+
+        Task combined = Task.WhenAll(asyncTasks);
+        lock (_staleDisposalSync)
+        {
+            _pendingStaleDisposals.Add(combined);
+        }
+
+        _ = combined.ContinueWith(
+            static (completed, state) =>
+            {
+                _ = completed.Exception;
+                var self = (VulkanCompositionSurface)state!;
+                lock (self._staleDisposalSync)
+                {
+                    self._pendingStaleDisposals.Remove(completed);
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static void TryStartDisposeResource(IImportedGpuResource? resource, ref List<Task>? asyncTasks)
+    {
+        if (resource == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var vt = resource.DisposeAsync();
+            if (!vt.IsCompletedSuccessfully)
+            {
+                asyncTasks ??= new List<Task>(6);
+                asyncTasks.Add(vt.AsTask());
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task DrainPendingStaleDisposalsAsync()
+    {
+        Task[]? pending;
+        lock (_staleDisposalSync)
+        {
+            if (_pendingStaleDisposals.Count == 0)
+            {
+                return;
+            }
+            pending = _pendingStaleDisposals.ToArray();
+            _pendingStaleDisposals.Clear();
+        }
+
+        try
+        {
+            await Task.WhenAll(pending).ConfigureAwait(true);
+        }
+        catch
+        {
         }
     }
 
@@ -587,8 +752,14 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             }
             _backend?.DisposeSurface();
             _backend = null;
+            _lastVisualOffsetX = double.NaN;
+            _lastVisualOffsetY = double.NaN;
             _lastVisualWidth = -1;
             _lastVisualHeight = -1;
+            _presentedPixelWidth = 0;
+            _presentedPixelHeight = 0;
+            _presentedSettledWidth = 0;
+            _presentedSettledHeight = 0;
             _lastVisible = null;
         }
     }

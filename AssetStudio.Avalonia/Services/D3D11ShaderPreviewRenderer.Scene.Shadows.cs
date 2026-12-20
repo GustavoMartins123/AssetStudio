@@ -1789,6 +1789,21 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void ResetShadowSceneState()
+        {
+            _staticShadowMapValid = false;
+            _shadowMapContainsWalkAvatar = false;
+            _lastWalkAvatarShadowKey = 0;
+            _shadowCastersScratch.Clear();
+            _dirShadowCulledIndices.Clear();
+            _dirShadowMinsScratch = Array.Empty<NumericsVector3>();
+            _dirShadowMaxsScratch = Array.Empty<NumericsVector3>();
+            _dirShadowLbvhCount = 0;
+            _dirShadowLbvhHash = 0;
+            _dirShadowCached = false;
+            _realShadowCasterPipelines.Clear();
+        }
+
         private void DisposeShadowResources()
         {
             ReleaseTexture(_shadowMap);

@@ -612,22 +612,138 @@ public partial class MainWindow
 
         internal static void RequestNonBlockingLohCompaction()
         {
-            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-            var gcInfo = GC.GetGCMemoryInfo();
-            long unusedCommittedBytes = gcInfo.TotalCommittedBytes - gcInfo.HeapSizeBytes;
-            if (unusedCommittedBytes >= 256L * 1024 * 1024)
+            // Strictly non-blocking background Gen2 collection on full Scene 3D exit:
+            // never arm LOH CompactOnce or invoke blocking/compacting STW GC.
+            GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+        }
+    }
+
+    internal sealed class Scene3DShaderResizeDebouncer
+    {
+        public const double DefaultDebounceMs = 65.0;
+
+        private readonly double _debounceMs;
+        private int _lastRenderedWidth;
+        private int _lastRenderedHeight;
+        private int _lastObservedWidth;
+        private int _lastObservedHeight;
+        private double _lastSizeChangeTimeMs = double.NaN;
+        private bool _continuousDragActive;
+
+        public Scene3DShaderResizeDebouncer(double debounceMs = DefaultDebounceMs)
+        {
+            _debounceMs = double.IsFinite(debounceMs) && debounceMs >= 0.0 ? debounceMs : DefaultDebounceMs;
+        }
+
+        public bool IsResizePending => _continuousDragActive;
+
+        public void Reset()
+        {
+            _lastRenderedWidth = 0;
+            _lastRenderedHeight = 0;
+            _lastObservedWidth = 0;
+            _lastObservedHeight = 0;
+            _lastSizeChangeTimeMs = double.NaN;
+            _continuousDragActive = false;
+        }
+
+        public bool ShouldDeferResize(int pixelWidth, int pixelHeight, double nowMs)
+        {
+            if (pixelWidth <= 0 || pixelHeight <= 0)
             {
-                // Return large empty committed GC regions back to the OS on the background teardown thread.
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                return false;
             }
-            else
+
+            if (_lastRenderedWidth <= 0 || _lastRenderedHeight <= 0)
             {
-                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+                _lastObservedWidth = pixelWidth;
+                _lastObservedHeight = pixelHeight;
+                _continuousDragActive = false;
+                return false;
+            }
+
+            bool matchesLastRendered = pixelWidth == _lastRenderedWidth && pixelHeight == _lastRenderedHeight;
+            bool sizeChangedSinceLastObserved = pixelWidth != _lastObservedWidth || pixelHeight != _lastObservedHeight;
+
+            if (sizeChangedSinceLastObserved)
+            {
+                bool changedWithinWindow = !double.IsNaN(_lastSizeChangeTimeMs)
+                    && (nowMs - _lastSizeChangeTimeMs) >= 0.0
+                    && (nowMs - _lastSizeChangeTimeMs) < _debounceMs;
+                _lastObservedWidth = pixelWidth;
+                _lastObservedHeight = pixelHeight;
+                _lastSizeChangeTimeMs = nowMs;
+
+                if (changedWithinWindow && !matchesLastRendered)
+                {
+                    _continuousDragActive = true;
+                    return true;
+                }
+
+                _continuousDragActive = false;
+                return false;
+            }
+
+            if (matchesLastRendered)
+            {
+                _continuousDragActive = false;
+                return false;
+            }
+
+            if (_continuousDragActive)
+            {
+                double elapsed = double.IsNaN(_lastSizeChangeTimeMs)
+                    ? double.PositiveInfinity
+                    : (nowMs - _lastSizeChangeTimeMs);
+                if (elapsed >= 0.0 && elapsed < _debounceMs)
+                {
+                    return true;
+                }
+
+                _continuousDragActive = false;
+            }
+
+            return false;
+        }
+
+        public void MarkRenderScheduled(int pixelWidth, int pixelHeight, double nowMs)
+        {
+            if (pixelWidth <= 0 || pixelHeight <= 0)
+            {
+                return;
+            }
+
+            if (_lastObservedWidth <= 0 || _lastObservedHeight <= 0)
+            {
+                _lastObservedWidth = pixelWidth;
+                _lastObservedHeight = pixelHeight;
+            }
+
+            bool targetSizeChanged = _lastRenderedWidth > 0 && _lastRenderedHeight > 0
+                && (pixelWidth != _lastRenderedWidth || pixelHeight != _lastRenderedHeight);
+            if (targetSizeChanged && double.IsNaN(_lastSizeChangeTimeMs))
+            {
+                _lastSizeChangeTimeMs = nowMs;
+            }
+
+            _lastRenderedWidth = pixelWidth;
+            _lastRenderedHeight = pixelHeight;
+            if (pixelWidth == _lastObservedWidth && pixelHeight == _lastObservedHeight)
+            {
+                _continuousDragActive = false;
             }
         }
     }
 
+    private sealed class Scene3DShaderRecycleResetState(Scene3DShaderViewWorker worker)
+    {
+        public Scene3DShaderViewWorker Worker { get; } = worker;
+        public bool Canceled { get; set; }
+        public Exception? Fault { get; set; }
+    }
+
     private readonly Scene3DShaderTransitionGate _scene3DShaderTransitionGate = new();
+    private readonly Scene3DShaderResizeDebouncer _scene3DShaderResizeDebouncer = new();
     private bool _deferScene3DShaderViewStartDuringSceneLoad;
     private Scene3DPreviewSnapshot? _scene3DShaderPendingTransitionSnapshot;
     private int _scene3DShaderPendingTransitionGeneration;
@@ -714,6 +830,7 @@ public partial class MainWindow
     private bool _scene3DShaderPendingOccluderDirtyFromWave;
     private bool _scene3DShaderWorkerCreatedWithSharedPresent;
     private bool _scene3DShaderWorkerUsesVulkanZeroCopy;
+    private ShaderPreviewBackendKind? _scene3DShaderWorkerBackendKind;
     private long? _scene3DShaderWorkerAdapterLuid;
     private int _scene3DShaderGeneration;
     private long _scene3DShaderRenderSequence;
@@ -992,10 +1109,91 @@ public partial class MainWindow
         TickScene3DShaderView();
     }
 
+    internal static bool ShouldDeferLiveUpdateToArmedRaf(
+        bool rafActive,
+        bool rafScheduled,
+        bool workerRenderBusy) =>
+        rafActive && rafScheduled && workerRenderBusy;
+
+    internal static bool CanRecycleScene3DShaderWorker(
+        bool hasWorker,
+        bool workerExited,
+        bool deviceFailed,
+        ShaderPreviewBackendKind? workerBackendKind,
+        ShaderPreviewBackendKind? preferredBackend,
+        bool workerOpenGlViewportMatches,
+        bool workerUsesVulkanZeroCopy,
+        bool workerCreatedWithSharedPresent,
+        bool desiredEnableSharedPresent,
+        long? workerAdapterLuid,
+        long? desiredAdapterLuid)
+    {
+        if (!hasWorker || workerExited || deviceFailed)
+        {
+            return false;
+        }
+
+        if (workerBackendKind != preferredBackend)
+        {
+            return false;
+        }
+
+        if (preferredBackend == ShaderPreviewBackendKind.OpenGL)
+        {
+            return workerOpenGlViewportMatches && !workerUsesVulkanZeroCopy;
+        }
+
+        if (!workerOpenGlViewportMatches)
+        {
+            return false;
+        }
+
+        if (preferredBackend == ShaderPreviewBackendKind.Vulkan)
+        {
+            return workerUsesVulkanZeroCopy && workerAdapterLuid == desiredAdapterLuid;
+        }
+
+        return !workerUsesVulkanZeroCopy
+            && workerCreatedWithSharedPresent == desiredEnableSharedPresent
+            && workerAdapterLuid == desiredAdapterLuid;
+    }
+
+    private void PauseScene3DShaderViewForSceneTransition()
+    {
+        _scene3DShaderGeneration++;
+        _scene3DShaderPendingTransitionSnapshot = null;
+        _scene3DShaderPendingTransitionGeneration = 0;
+        _scene3DShaderDeferredPresentRetry = false;
+        _scene3DShaderPreparing = false;
+        StopScene3DShaderFrameLoop();
+
+        var previousCts = Interlocked.Exchange(ref _scene3DShaderPrepCts, null);
+        if (previousCts != null)
+        {
+            try { previousCts.Cancel(); } catch (ObjectDisposedException) { }
+            previousCts.Dispose();
+        }
+
+        _scene3DShaderWorker?.ClearPendingWork();
+        GLPreviewControl?.SetScene3DShaderFrame(null);
+        GLPreviewControl?.NativeScenePresentationActive = false;
+        if (SceneGpuPreviewHost != null)
+        {
+            SceneGpuPreviewHost.IsVisible = false;
+        }
+        if (SceneOverlayHost != null)
+        {
+            SceneOverlayHost.IsVisible = false;
+        }
+        _sceneGpuSurface?.SetVisible(false);
+    }
+
     private void BeginScene3DShaderViewSceneTransition()
     {
         _deferScene3DShaderViewStartDuringSceneLoad = true;
-        StopScene3DShaderView();
+        // Pause the outgoing scene's RAF loop and background prep without destroying the healthy
+        // GPU worker/device or imported present slots; ResetWorkerForNewSnapshot recycles them in place.
+        PauseScene3DShaderViewForSceneTransition();
     }
 
     private void EndScene3DShaderViewSceneTransition()
@@ -1020,7 +1218,21 @@ public partial class MainWindow
             return;
         }
 
-        _scene3DShaderWorker?.NotifyInteractiveMotion();
+        var worker = _scene3DShaderWorker;
+        if (ShouldDeferLiveUpdateToArmedRaf(
+            _scene3DShaderRafActive,
+            _scene3DShaderRafScheduled,
+            worker is { IsRenderBusy: true }))
+        {
+            // Keep 1000 Hz mouse-look from re-capturing/wrapping the 8-slot item & walk-skin rings
+            // while a render is in flight; the armed VSync RAF tick or worker completion continuation
+            // will capture one fresh frame with zero idle bubble.
+            worker!.NotifyInteractiveMotion();
+            _scene3DShaderNeedsFrameRefresh = true;
+            return;
+        }
+
+        worker?.NotifyInteractiveMotion();
         EnsureScene3DShaderFrameLoopRunning();
         TickScene3DShaderView();
     }
@@ -1198,10 +1410,12 @@ public partial class MainWindow
         _scene3DShaderWorker = null;
         _scene3DShaderWorkerCreatedWithSharedPresent = false;
         _scene3DShaderWorkerUsesVulkanZeroCopy = false;
+        _scene3DShaderWorkerBackendKind = null;
         _scene3DShaderWorkerAdapterLuid = null;
         var session = _scene3DShaderAssetSession;
         _scene3DShaderAssetSession = null;
-        bool shouldCompactLoh = ShouldRequestLohCompactionOnSceneTeardown(worker, session);
+        bool shouldCompactLoh = !ViewModel.Scene3DPreview.IsSceneModeActive
+            && ShouldRequestLohCompactionOnSceneTeardown(worker, session);
 
         // Clear the GL control's pending frame synchronously BEFORE disposing the worker
         // so the GL render thread never dereferences a shared present handle from a torn-down device.
@@ -1346,6 +1560,7 @@ public partial class MainWindow
         _scene3DShaderLastCapturedWidth = 0;
         _scene3DShaderLastCapturedHeight = 0;
         _scene3DShaderLastCapturedGpuOcclusion = false;
+        _scene3DShaderResizeDebouncer.Reset();
         _scene3DShaderLastAnimatedRenderTimestamp = 0;
         _scene3DShaderLastStreamingRenderTimestamp = 0;
         _scene3DShaderLastStatusUpdateTimestamp = 0;
@@ -2224,9 +2439,34 @@ public partial class MainWindow
         {
             if (_scene3DShaderHasRenderedUnifiedFrame)
             {
-                SyncSceneOverlayHostVisibility(allowOverlay: true, invalidate: false);
+                SyncSceneOverlayHostVisibility(
+                    allowOverlay: GLPreviewControl.NativeScenePresentationActive,
+                    invalidate: false);
             }
             return;
+        }
+
+        // Coalesce GPU target & present-ring reallocations during continuous window/splitter drags:
+        // discrete size changes render immediately, while rapid consecutive changes defer until 65 ms settle.
+        if (_scene3DShaderWorker != null
+            && _scene3DShaderAssetSession != null
+            && _scene3DShaderSnapshot != null
+            && ReferenceEquals(_scene3DShaderSnapshot, ViewModel.Scene3DPreview.CurrentSnapshot)
+            && _scene3DShaderPendingTransitionSnapshot == null)
+        {
+            double renderScale = TopLevel.GetTopLevel(GLPreviewControl)?.RenderScaling ?? 1.0;
+            var (pendingW, pendingH) = MeshPreviewControl.ComputeSceneShaderTargetSize(
+                GLPreviewControl.Bounds.Width,
+                GLPreviewControl.Bounds.Height,
+                renderScale,
+                isInteractiveQuality: false);
+            double nowMs = Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency);
+            if (_scene3DShaderResizeDebouncer.ShouldDeferResize(pendingW, pendingH, nowMs))
+            {
+                _scene3DShaderNeedsFrameRefresh = true;
+                EnsureScene3DShaderFrameLoopRunning();
+                return;
+            }
         }
 
         // Mailbox coalescing: do NOT stall on worker.IsRenderBusy!
@@ -2240,13 +2480,12 @@ public partial class MainWindow
         }
 
         var worker = _scene3DShaderWorker;
-        if (worker == null
-            && _scene3DShaderPendingTransitionSnapshot != null
+        if (_scene3DShaderPendingTransitionSnapshot != null
             && ReferenceEquals(request.Snapshot, _scene3DShaderPendingTransitionSnapshot)
             && _scene3DShaderPendingTransitionGeneration == _scene3DShaderGeneration)
         {
-            // Serialized teardown of the previous scene is still draining off the UI thread;
-            // initialization will resume automatically via the continuation once teardown finishes.
+            // Serialized teardown or in-place GPU reset of the previous scene is still draining off the UI thread;
+            // initialization will resume automatically via the continuation once ready.
             return;
         }
 
@@ -2257,6 +2496,7 @@ public partial class MainWindow
             && GLPreviewControl.SharedOpenGlViewport == null)
             return;
 
+        bool backendChanged = worker != null && _scene3DShaderWorkerBackendKind != preferredBackend;
         bool zeroCopyUpgradedAfterGlInit = worker != null
             && !_scene3DShaderWorkerUsesVulkanZeroCopy
             && !isNativeD3D11Primary
@@ -2267,6 +2507,7 @@ public partial class MainWindow
         if (worker == null
             || _scene3DShaderAssetSession == null
             || !ReferenceEquals(request.Snapshot, _scene3DShaderSnapshot)
+            || backendChanged
             || (isOpenGlPrimary && !ReferenceEquals(worker.OpenGlViewport, GLPreviewControl.SharedOpenGlViewport))
             || zeroCopyUpgradedAfterGlInit)
         {
@@ -2388,6 +2629,10 @@ public partial class MainWindow
         bool requireVulkanPresent = _scene3DShaderWorkerUsesVulkanZeroCopy;
 
         long renderSequence = ++_scene3DShaderRenderSequence;
+        _scene3DShaderResizeDebouncer.MarkRenderScheduled(
+            request.PixelWidth,
+            request.PixelHeight,
+            nowTs * (1000.0 / Stopwatch.Frequency));
         float time = (float)_scene3DShaderClock.Elapsed.TotalSeconds;
         var renderedViewProj = request.ViewRightHanded * request.ProjectionOpenGl;
 
@@ -2533,7 +2778,7 @@ public partial class MainWindow
                             {
                                 SceneGpuPreviewHost.IsVisible = false;
                             }
-                            SyncSceneOverlayHostVisibility(allowOverlay: true);
+                            SyncSceneOverlayHostVisibility(allowOverlay: false);
                         }
                         UpdateScene3DShaderStatus(outcome.Frame?.RenderedItemIndices.Count ?? 0, force: false);
                         if (ReferenceEquals(worker, _scene3DShaderWorker)
@@ -3032,53 +3277,9 @@ public partial class MainWindow
         }
         var prepToken = _scene3DShaderPrepCts!.Token;
 
-        // Clear GL's pending frame synchronously BEFORE scheduling async worker disposal so
-        // the GL render thread never attempts to wrap or bind a shared handle from a disposed device.
+        // Clear GL's pending frame synchronously BEFORE scheduling async reset or disposal so
+        // the GL render thread never attempts to wrap or bind a stale shared handle.
         GLPreviewControl?.SetScene3DShaderFrame(null);
-        GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
-
-        var oldWorker = _scene3DShaderWorker;
-        _scene3DShaderWorker = null;
-        _scene3DShaderWorkerCreatedWithSharedPresent = false;
-        _scene3DShaderWorkerUsesVulkanZeroCopy = false;
-        _scene3DShaderWorkerAdapterLuid = null;
-        var oldSession = _scene3DShaderAssetSession;
-        _scene3DShaderAssetSession = null;
-        bool shouldCompactLoh = ShouldRequestLohCompactionOnSceneTeardown(oldWorker, oldSession);
-
-        Task teardownTask;
-        if (oldWorker != null || oldSession != null)
-        {
-            teardownTask = _scene3DShaderTransitionGate.EnqueueTeardown(
-                clearPending: oldWorker != null ? oldWorker.ClearPendingWork : null,
-                disposeResources: () =>
-                {
-                    if (oldWorker != null)
-                    {
-                        try { oldWorker.Dispose(); } catch { }
-                    }
-                },
-                awaitCompletion: async () =>
-                {
-                    if (oldWorker != null)
-                    {
-                        try { await oldWorker.Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
-                    }
-                    if (oldSession != null)
-                    {
-                        try { oldSession.Dispose(); } catch { }
-                    }
-                },
-                requestLohCompaction: shouldCompactLoh);
-        }
-        else
-        {
-            teardownTask = _scene3DShaderTransitionGate.CurrentTeardownTask;
-        }
-
-        bool preserveStreamCache = ReferenceEquals(_scene3DShaderStreamUsageMap?.Snapshot, snapshot);
-        ClearScene3DShaderSceneState(clearStreamCaches: !preserveStreamCache);
-        EnsureStreamCacheBoundToSnapshot(snapshot);
 
         var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
         Task<PreviewGpuSurface?>? surfaceInitTask = null;
@@ -3090,9 +3291,121 @@ public partial class MainWindow
             surfaceInitTask = TryPrepareSceneGpuSurfaceAsync(preferredBackend.Value);
         }
 
-        // Serialize new worker & session construction strictly AFTER previous scene teardown
+        bool useVulkan = preferredBackend == ShaderPreviewBackendKind.Vulkan;
+        long? desiredPreferredLuid = preferredBackend.HasValue
+            && _sceneGpuSurface is { AdapterLuid: > 0 } readyGpuSurface
+            && readyGpuSurface.BackendKind == preferredBackend
+            ? readyGpuSurface.AdapterLuid
+            : (useVulkan ? null : GLPreviewControl?.PreferredD3D11AdapterLuid);
+        bool desiredEnableSharedPresent = preferredBackend == ShaderPreviewBackendKind.Direct3D11
+            || GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
+        var currentOpenGlViewport = GLPreviewControl?.SharedOpenGlViewport;
+
+        var oldWorker = _scene3DShaderWorker;
+        var oldSession = _scene3DShaderAssetSession;
+        _scene3DShaderAssetSession = null;
+
+        bool canRecycleWorker = surfaceInitTask == null
+            && CanRecycleScene3DShaderWorker(
+                hasWorker: oldWorker != null,
+                workerExited: oldWorker?.Completion.IsCompleted == true,
+                deviceFailed: _scene3DShaderDeviceFailed,
+                workerBackendKind: _scene3DShaderWorkerBackendKind,
+                preferredBackend: preferredBackend,
+                workerOpenGlViewportMatches: preferredBackend != ShaderPreviewBackendKind.OpenGL
+                    ? oldWorker?.OpenGlViewport == null
+                    : (currentOpenGlViewport is { IsActive: true } && ReferenceEquals(oldWorker?.OpenGlViewport, currentOpenGlViewport)),
+                workerUsesVulkanZeroCopy: _scene3DShaderWorkerUsesVulkanZeroCopy,
+                workerCreatedWithSharedPresent: _scene3DShaderWorkerCreatedWithSharedPresent,
+                desiredEnableSharedPresent: desiredEnableSharedPresent,
+                workerAdapterLuid: _scene3DShaderWorkerAdapterLuid,
+                desiredAdapterLuid: desiredPreferredLuid);
+
+        Scene3DShaderRecycleResetState? recycleResetState = null;
+        Task teardownTask;
+        if (canRecycleWorker && oldWorker != null)
+        {
+            // Keep the healthy GPU worker, device, pipeline cache, builtin pipelines, and imported
+            // compositor present slots alive across scene-to-scene switches; reset only scene-scoped GPU state.
+            var recycledWorker = oldWorker;
+            recycleResetState = new Scene3DShaderRecycleResetState(recycledWorker);
+            var capturedResetState = recycleResetState;
+            teardownTask = _scene3DShaderTransitionGate.EnqueueTeardown(
+                clearPending: recycledWorker.ClearPendingWork,
+                disposeResources: null,
+                awaitCompletion: async () =>
+                {
+                    try
+                    {
+                        await recycledWorker.ResetSceneAsync().ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        capturedResetState.Canceled = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        capturedResetState.Fault = ex;
+                    }
+
+                    if (oldSession != null)
+                    {
+                        try { oldSession.Dispose(); } catch { }
+                    }
+                },
+                requestLohCompaction: false);
+        }
+        else
+        {
+            GLPreviewControl?.ClearVulkanZeroCopyCallbacks();
+            _scene3DShaderWorker = null;
+            _scene3DShaderWorkerCreatedWithSharedPresent = false;
+            _scene3DShaderWorkerUsesVulkanZeroCopy = false;
+            _scene3DShaderWorkerBackendKind = null;
+            _scene3DShaderWorkerAdapterLuid = null;
+
+            if (oldWorker != null)
+            {
+                _ = ResetSceneGpuSurfaceImportsAsync();
+            }
+
+            if (oldWorker != null || oldSession != null)
+            {
+                teardownTask = _scene3DShaderTransitionGate.EnqueueTeardown(
+                    clearPending: oldWorker != null ? oldWorker.ClearPendingWork : null,
+                    disposeResources: () =>
+                    {
+                        if (oldWorker != null)
+                        {
+                            try { oldWorker.Dispose(); } catch { }
+                        }
+                    },
+                    awaitCompletion: async () =>
+                    {
+                        if (oldWorker != null)
+                        {
+                            try { await oldWorker.Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+                        }
+                        if (oldSession != null)
+                        {
+                            try { oldSession.Dispose(); } catch { }
+                        }
+                    },
+                    requestLohCompaction: false);
+            }
+            else
+            {
+                teardownTask = _scene3DShaderTransitionGate.CurrentTeardownTask;
+            }
+        }
+
+        bool preserveStreamCache = ReferenceEquals(_scene3DShaderStreamUsageMap?.Snapshot, snapshot);
+        ClearScene3DShaderSceneState(clearStreamCaches: !preserveStreamCache);
+        EnsureStreamCacheBoundToSnapshot(snapshot);
+
+        // Serialize new worker & session construction strictly AFTER previous scene teardown/reset
         // and native compositor surface LUID initialization complete (zero UI thread blocking).
-        if (teardownTask.IsCompleted && surfaceInitTask == null)
+        if (teardownTask.IsCompleted && surfaceInitTask == null && recycleResetState == null)
         {
             _scene3DShaderPendingTransitionSnapshot = null;
             _scene3DShaderPendingTransitionGeneration = 0;
@@ -3104,7 +3417,7 @@ public partial class MainWindow
         _scene3DShaderPendingTransitionGeneration = generation;
         ViewModel.Scene3DPreview.ShaderViewStatusText = "Switching scene...";
 
-        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request, generation, prepToken)
+        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request, generation, prepToken, recycleResetState)
             .ContinueWith(static task => _ = task.Exception, TaskContinuationOptions.OnlyOnFaulted);
     }
 
@@ -3114,7 +3427,8 @@ public partial class MainWindow
         Scene3DPreviewSnapshot snapshot,
         Scene3DShaderViewRequest request,
         int generation,
-        CancellationToken prepToken)
+        CancellationToken prepToken,
+        Scene3DShaderRecycleResetState? recycleResetState = null)
     {
         if (!teardownTask.IsCompleted)
         {
@@ -3141,18 +3455,74 @@ public partial class MainWindow
             return;
         }
 
+        Scene3DShaderViewWorker? recycledWorker = null;
+        if (recycleResetState != null)
+        {
+            if (recycleResetState.Fault != null)
+            {
+                if (IsFatalShaderDeviceException(recycleResetState.Fault))
+                {
+                    HandleFatalScene3DShaderDeviceFailure(generation, recycleResetState.Fault.Message);
+                    return;
+                }
+
+                LogScene3DShaderWarningOnce(
+                    "scene-recycle-reset",
+                    recycleResetState.Fault.Message,
+                    $"Scene shader view worker recycle reset failed, recreating worker: {recycleResetState.Fault.Message}");
+                if (ReferenceEquals(_scene3DShaderWorker, recycleResetState.Worker))
+                {
+                    _scene3DShaderWorker = null;
+                    _scene3DShaderWorkerCreatedWithSharedPresent = false;
+                    _scene3DShaderWorkerUsesVulkanZeroCopy = false;
+                    _scene3DShaderWorkerBackendKind = null;
+                    _scene3DShaderWorkerAdapterLuid = null;
+                    _ = ResetSceneGpuSurfaceImportsAsync();
+                    var failedWorker = recycleResetState.Worker;
+                    _ = _scene3DShaderTransitionGate.EnqueueTeardown(
+                        clearPending: failedWorker.ClearPendingWork,
+                        disposeResources: () =>
+                        {
+                            try { failedWorker.Dispose(); } catch { }
+                        },
+                        awaitCompletion: async () =>
+                        {
+                            try { await failedWorker.Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+                        },
+                        requestLohCompaction: false);
+                }
+            }
+            else if (!recycleResetState.Canceled
+                && ReferenceEquals(_scene3DShaderWorker, recycleResetState.Worker)
+                && !recycleResetState.Worker.Completion.IsCompleted)
+            {
+                recycledWorker = recycleResetState.Worker;
+            }
+            else if (ReferenceEquals(_scene3DShaderWorker, recycleResetState.Worker)
+                && recycleResetState.Worker.Completion.IsCompleted)
+            {
+                _scene3DShaderWorker = null;
+                _scene3DShaderWorkerCreatedWithSharedPresent = false;
+                _scene3DShaderWorkerUsesVulkanZeroCopy = false;
+                _scene3DShaderWorkerBackendKind = null;
+                _scene3DShaderWorkerAdapterLuid = null;
+            }
+        }
+
         var freshRequest = GLPreviewControl?.CaptureScene3DShaderViewRequest();
         CompleteWorkerInitializationForSnapshot(
             freshRequest != null && ReferenceEquals(freshRequest.Snapshot, snapshot) ? freshRequest : request,
             generation,
-            prepToken);
+            prepToken,
+            recycledWorker);
         TickScene3DShaderView();
     }
 
     private void CompleteWorkerInitializationForSnapshot(
         Scene3DShaderViewRequest request,
         int generation,
-        CancellationToken prepToken)
+        CancellationToken prepToken,
+        Scene3DShaderViewWorker? recycledWorker = null)
     {
         if (generation != _scene3DShaderGeneration || prepToken.IsCancellationRequested || IsWindowClosingOrClosed)
         {
@@ -3160,37 +3530,52 @@ public partial class MainWindow
         }
 
         var snapshot = request.Snapshot;
-        var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
-        bool useVulkan = preferredBackend == ShaderPreviewBackendKind.Vulkan;
-        long? preferredLuid = preferredBackend.HasValue
-            && _sceneGpuSurface is { AdapterLuid: > 0 } gpuSurface
-            && gpuSurface.BackendKind == preferredBackend
-            ? gpuSurface.AdapterLuid
-            : (useVulkan ? null : GLPreviewControl?.PreferredD3D11AdapterLuid);
-        bool enableSharedPresent = preferredBackend == ShaderPreviewBackendKind.Direct3D11
-            || GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
-        if (useVulkan)
+        if (recycledWorker != null
+            && ReferenceEquals(_scene3DShaderWorker, recycledWorker)
+            && !recycledWorker.Completion.IsCompleted)
         {
-            var vulkanWorker = Scene3DShaderViewWorker.CreateForVulkan(
-                new VulkanContextOptions(PreferredAdapterLuid: preferredLuid),
-                enableZeroCopyPresent: true);
-            _scene3DShaderWorker = vulkanWorker;
-            _scene3DShaderWorkerCreatedWithSharedPresent = false;
-            _scene3DShaderWorkerAdapterLuid = preferredLuid;
-            _scene3DShaderWorkerUsesVulkanZeroCopy = true;
-        }
-        else if (preferredBackend == ShaderPreviewBackendKind.OpenGL)
-        {
-            if (GLPreviewControl?.SharedOpenGlViewport is not { IsActive: true } viewport)
-                return;
-            _scene3DShaderWorker = new Scene3DShaderViewWorker(viewport);
+            // Reuse the healthy worker and its GPU device/pipelines/present slots directly.
         }
         else
         {
-            _scene3DShaderWorkerCreatedWithSharedPresent = enableSharedPresent;
-            _scene3DShaderWorkerUsesVulkanZeroCopy = false;
-            _scene3DShaderWorkerAdapterLuid = preferredLuid;
-            _scene3DShaderWorker = new Scene3DShaderViewWorker(() => CreateScene3DShaderRenderer(preferredLuid, enableSharedPresent));
+            var preferredBackend = ShaderPreviewRendererFactory.Default.PreferredBackend;
+            bool useVulkan = preferredBackend == ShaderPreviewBackendKind.Vulkan;
+            long? preferredLuid = preferredBackend.HasValue
+                && _sceneGpuSurface is { AdapterLuid: > 0 } gpuSurface
+                && gpuSurface.BackendKind == preferredBackend
+                ? gpuSurface.AdapterLuid
+                : (useVulkan ? null : GLPreviewControl?.PreferredD3D11AdapterLuid);
+            bool enableSharedPresent = preferredBackend == ShaderPreviewBackendKind.Direct3D11
+                || GLPreviewControl?.SupportsZeroCopyD3D11Interop == true;
+            if (useVulkan)
+            {
+                var vulkanWorker = Scene3DShaderViewWorker.CreateForVulkan(
+                    new VulkanContextOptions(PreferredAdapterLuid: preferredLuid),
+                    enableZeroCopyPresent: true);
+                _scene3DShaderWorker = vulkanWorker;
+                _scene3DShaderWorkerBackendKind = ShaderPreviewBackendKind.Vulkan;
+                _scene3DShaderWorkerCreatedWithSharedPresent = false;
+                _scene3DShaderWorkerAdapterLuid = preferredLuid;
+                _scene3DShaderWorkerUsesVulkanZeroCopy = true;
+            }
+            else if (preferredBackend == ShaderPreviewBackendKind.OpenGL)
+            {
+                if (GLPreviewControl?.SharedOpenGlViewport is not { IsActive: true } viewport)
+                    return;
+                _scene3DShaderWorker = new Scene3DShaderViewWorker(viewport);
+                _scene3DShaderWorkerBackendKind = ShaderPreviewBackendKind.OpenGL;
+                _scene3DShaderWorkerCreatedWithSharedPresent = false;
+                _scene3DShaderWorkerUsesVulkanZeroCopy = false;
+                _scene3DShaderWorkerAdapterLuid = null;
+            }
+            else
+            {
+                _scene3DShaderWorkerBackendKind = preferredBackend;
+                _scene3DShaderWorkerCreatedWithSharedPresent = enableSharedPresent;
+                _scene3DShaderWorkerUsesVulkanZeroCopy = false;
+                _scene3DShaderWorkerAdapterLuid = preferredLuid;
+                _scene3DShaderWorker = new Scene3DShaderViewWorker(() => CreateScene3DShaderRenderer(preferredLuid, enableSharedPresent));
+            }
         }
         _scene3DShaderAssetSession = new Scene3DShaderAssetSession(
             assetsManager,
@@ -3371,6 +3756,11 @@ public partial class MainWindow
         {
             return;
         }
+        if (surface.CachedSlotCount == 0)
+        {
+            surface.SetVisible(false);
+            return;
+        }
         try
         {
             await surface.ResetAsync().ConfigureAwait(true);
@@ -3430,7 +3820,7 @@ public partial class MainWindow
             }
             await surface.Vulkan.PresentAsync(
                 packet,
-                frame => Task.Run(() => TryExportVulkanPresentSlotSafe(worker, frame)),
+                frame => worker.TryExportVulkanPresentSlotAsync(frame),
                 (frame, signaled) =>
                 {
                     NotifyVulkanPresentConsumerCompletedSafe(worker, frame, signaled);
@@ -3484,46 +3874,6 @@ public partial class MainWindow
         }
         catch (ObjectDisposedException)
         {
-        }
-    }
-
-    private static (bool Success, PreviewZeroCopyExportInfo ExportInfo) TryExportVulkanPresentSlotSafe(
-        Scene3DShaderViewWorker worker,
-        VulkanZeroCopyFramePacket packet)
-    {
-        try
-        {
-            Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)> exportTask = worker.TryExportVulkanPresentSlotAsync(packet);
-            if (exportTask.Wait(TimeSpan.FromSeconds(2)))
-            {
-                return exportTask.Result;
-            }
-
-            _ = exportTask.ContinueWith(static t =>
-            {
-                if (t.IsCompletedSuccessfully && t.Result.Success)
-                {
-                    var info = t.Result.ExportInfo;
-                    VulkanZeroCopyHandleTracker.CloseExportInfoHandles(ref info);
-                }
-                else
-                {
-                    _ = t.Exception;
-                }
-            }, TaskScheduler.Default);
-            return (false, default);
-        }
-        catch (AggregateException ex) when (ex.InnerExceptions.All(static inner => inner is OperationCanceledException or ObjectDisposedException))
-        {
-            return (false, default);
-        }
-        catch (OperationCanceledException)
-        {
-            return (false, default);
-        }
-        catch (ObjectDisposedException)
-        {
-            return (false, default);
         }
     }
 
@@ -3658,7 +4008,7 @@ public partial class MainWindow
         }
 
         Volatile.Write(ref lastTrimAllocatedBytes, allocatedNow);
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: false);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false, compacting: false);
         return true;
     }
 
@@ -3694,12 +4044,11 @@ public partial class MainWindow
                     _ = session.ReleaseIdleStandaloneFileHeaders();
                 }
 
-                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
             }
             catch
             {
-                // Best-effort idle header release and LOH decommit; session transparently re-opens on demand.
+                // Best-effort idle header release and background GC; session transparently re-opens on demand.
             }
         });
     }

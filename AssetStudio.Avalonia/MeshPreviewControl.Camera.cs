@@ -711,6 +711,7 @@ namespace AssetStudio.Avalonia
         private bool sceneFlyRafScheduled;
         private long sceneFlyLoopGeneration;
         private long sceneFlyLastTickTimestamp;
+        private long sceneFlyLastSteppedTimestamp;
 
         internal bool IsSceneNavigationLoopActive => sceneFlyLoopActive;
 
@@ -723,6 +724,7 @@ namespace AssetStudio.Avalonia
 
             sceneFlyLoopActive = true;
             sceneFlyLastTickTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
+            sceneFlyLastSteppedTimestamp = 0;
             ScheduleNextSceneFlyFrame();
         }
 
@@ -796,6 +798,7 @@ namespace AssetStudio.Avalonia
             sceneFlyLoopActive = false;
             sceneFlyRafScheduled = false;
             sceneFlyLoopGeneration++;
+            sceneFlyLastSteppedTimestamp = 0;
             pressedFlyKeys.Clear();
             flyShiftHeld = false;
             flyAltHeld = false;
@@ -835,13 +838,15 @@ namespace AssetStudio.Avalonia
             if (IsWalkModeActive)
             {
                 long nowWalk = System.Diagnostics.Stopwatch.GetTimestamp();
-                double rawWalkDt = (nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
-                if (invokedFromHost && rawWalkDt < 0.002)
+                if (sceneFlyLastSteppedTimestamp != 0
+                    && (nowWalk - sceneFlyLastSteppedTimestamp) < (long)(0.002 * System.Diagnostics.Stopwatch.Frequency))
                 {
                     return;
                 }
+                double rawWalkDt = (nowWalk - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
                 float walkDt = (float)Math.Clamp(rawWalkDt, 0.001, 0.05);
                 sceneFlyLastTickTimestamp = nowWalk;
+                sceneFlyLastSteppedTimestamp = nowWalk;
 
                 float walkFwd = 0f, walkRight = 0f;
                 if (pressedFlyKeys.Contains(Key.W) || pressedFlyKeys.Contains(Key.Up)) walkFwd += 1f;
@@ -869,6 +874,7 @@ namespace AssetStudio.Avalonia
                             MarkSceneShaderDirty();
                             RequestOpenGlFrameIfNeeded();
                         }
+                        sceneFlyLastSteppedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                         return;
                     }
 
@@ -886,6 +892,7 @@ namespace AssetStudio.Avalonia
                 }
 
                 StepWalkControllerFromTimer(walkDt, walkFwd, walkRight, jumpPressed, jumpHeld, flyShiftHeld, flyAltHeld, deferLiveUpdateToHost: invokedFromHost);
+                sceneFlyLastSteppedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
                 return;
             }
 
@@ -896,13 +903,15 @@ namespace AssetStudio.Avalonia
             }
 
             long now = System.Diagnostics.Stopwatch.GetTimestamp();
-            double rawDt = (now - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
-            if (invokedFromHost && rawDt < 0.002)
+            if (sceneFlyLastSteppedTimestamp != 0
+                && (now - sceneFlyLastSteppedTimestamp) < (long)(0.002 * System.Diagnostics.Stopwatch.Frequency))
             {
                 return;
             }
+            double rawDt = (now - sceneFlyLastTickTimestamp) / (double)System.Diagnostics.Stopwatch.Frequency;
             float dt = (float)Math.Clamp(rawDt, 0.004, 0.08);
             sceneFlyLastTickTimestamp = now;
+            sceneFlyLastSteppedTimestamp = now;
 
             float fwd = 0f, right = 0f, up = 0f;
             if (pressedFlyKeys.Contains(Key.W) || pressedFlyKeys.Contains(Key.Up)) fwd += 1f;
@@ -922,6 +931,7 @@ namespace AssetStudio.Avalonia
             activeSceneViewModel?.UpdateCameraReadout(NavigationCamera.Position);
             NotifySceneCameraMoved(deferLiveUpdateToHost: invokedFromHost);
             RequestOpenGlFrameIfNeeded();
+            sceneFlyLastSteppedTimestamp = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
         protected override void OnKeyUp(KeyEventArgs e)

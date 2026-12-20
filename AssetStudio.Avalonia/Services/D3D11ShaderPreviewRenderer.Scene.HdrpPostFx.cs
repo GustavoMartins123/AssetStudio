@@ -2336,6 +2336,47 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 : Array.Empty<byte>();
         }
 
+        private void ResetHdrpPostFxSceneState()
+        {
+            _hdrpDistortionScratch.Clear();
+            _hdrpBlack2D = default;
+            _hdrpBlack2DArray = default;
+            if (_exposureHistories != null)
+            {
+                foreach (var history in _exposureHistories.Values)
+                {
+                    ReleaseTexture(history.Texture);
+                }
+                _exposureHistories.Clear();
+            }
+            _activeExposureHistory = null;
+            _hdrpExposureLastValue = float.NaN;
+
+            _planarDrawsScratch.Clear();
+            _planarTransparentScratch.Clear();
+            _planarRenderedScratch.Reset();
+
+            ReleaseBuffer(_hdrpFogCascades);
+            _hdrpFogCascades = default;
+
+            ReleaseTexture(_apvShL0Tex);
+            ReleaseTexture(_apvShL1XTex);
+            ReleaseTexture(_apvShL1YTex);
+            ReleaseTexture(_apvShL1ZTex);
+            _apvShL0Tex = default;
+            _apvShL1XTex = default;
+            _apvShL1YTex = default;
+            _apvShL1ZTex = default;
+            _apvUploadedGeneration = -1;
+
+            _hasPrevFrameViewProj = false;
+            _cameraTaaStates.Clear();
+            _volumetricLocalLightsScratch.Clear();
+            _volumetricFroxelHistoryValid = false;
+            _ssrHistoryValid = false;
+            _activeHdrpWaterState = Scene3DHdrpWaterCameraState.Disabled;
+        }
+
         private void DisposeAdvancedPostFxAndEffectsResources()
         {
             ReleaseBuffer(_advDofCb);

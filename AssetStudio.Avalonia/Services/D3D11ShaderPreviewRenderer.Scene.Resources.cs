@@ -12,6 +12,7 @@ using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -2885,6 +2886,229 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             if (handle.IsValid)
             {
                 _device.DestroySampler(handle);
+            }
+        }
+
+        /// <summary>
+        /// Releases 100% of scene-scoped GPU and CPU-mirror resources (meshes, materials, textures,
+        /// terrain layers, lightmaps, reflection probes, skybox, decal projectors, scene-compiled
+        /// pipelines, per-scene buffers, walk avatar geometry, shadow caches, and occlusion history)
+        /// while keeping the underlying graphics device, pipeline cache, builtin pipelines, viewport
+        /// targets, constant-buffer ring, and shared present slots warm for instant scene switching.
+        /// </summary>
+        internal void ResetScene()
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            _residentTextureStubs.Clear();
+
+            using (_device.EnterContextScope())
+            {
+                _device.ClearBindings();
+
+                for (int s = 0; s < _meshSlotHighWater; s++)
+                {
+                    if (_denseMeshOccupied[s])
+                    {
+                        ReleaseSceneMesh(in _denseMeshes[s]);
+                    }
+                }
+                Array.Clear(_denseMeshes, 0, _meshSlotHighWater);
+                Array.Clear(_denseMeshOccupied, 0, _meshSlotHighWater);
+                Array.Fill(_meshDirectSlots, -1);
+                _meshOverflowSlots.Clear();
+                _freeMeshSlots.Clear();
+                _meshSlotHighWater = 0;
+                _meshCount = 0;
+
+                for (int s = 0; s < _materialSlotHighWater; s++)
+                {
+                    if (_denseMaterials[s] is { } material)
+                    {
+                        foreach (var cb in material.OwnedConstantBuffers)
+                        {
+                            ReleaseBuffer(cb);
+                        }
+                    }
+                }
+                Array.Clear(_denseMaterials, 0, _materialSlotHighWater);
+                Array.Fill(_materialDirectSlots, -1);
+                _materialOverflowSlots.Clear();
+                _freeMaterialSlots.Clear();
+                _materialSlotHighWater = 0;
+                _materialCount = 0;
+                _stencilMaterialCount = 0;
+                _linearMaterials = false;
+
+                foreach (var pipeline in _pipelines.Values)
+                {
+                    if (pipeline.IsValid)
+                    {
+                        _device.DestroyGraphicsPipeline(pipeline);
+                    }
+                }
+                _pipelines.Clear();
+                _pipelineSortIds.Clear();
+                _nextPipelineSortId = 1;
+                _passes.Clear();
+                _expandedInstancedStages.Clear();
+                _expandedInstancedPasses.Clear();
+                _opaquePipelines.Clear();
+                _singlePassHdrpGBufferPipelines.Clear();
+                _transparentPipelines.Clear();
+                _depthOnlyPipelines.Clear();
+                _forwardAddPipelines.Clear();
+
+                if (_skyboxMaterial != null)
+                {
+                    foreach (var cb in _skyboxMaterial.OwnedConstantBuffers)
+                    {
+                        ReleaseBuffer(cb);
+                    }
+                    _skyboxMaterial = null;
+                }
+                InvalidateProbeAtlas();
+                ReleaseTexture(_skyboxRawCubemap);
+                ReleaseTexture(_bakedSkyboxCubemap);
+                _skyboxRawCubemap = default;
+                _bakedSkyboxCubemap = default;
+                _skyboxCubemapBaked = false;
+                _bakedSkyboxGeneration = -1;
+                _customEnvReflection = null;
+                _defaultEnvSpecCube = default;
+                _skyboxPipelines.Clear();
+                _reflectionProbes.Clear();
+                _planarReflectionProbes.Clear();
+                _autoPlanarReflectionProbes.Clear();
+                _adaptiveProbeVolume = null;
+                _adaptiveProbeVolumeGeneration++;
+                _hdrpProbeInfos = [];
+                _lightmaps.Clear();
+
+                ResetFallbackPbrSceneState();
+                ResetWalkAvatarSceneState();
+                ResetShadowSceneState();
+                ResetGpuCullingSceneBuffers();
+                ResetHdrpSceneState();
+                ResetHdrpPostFxSceneState();
+
+                foreach (var entry in _dynamicAdditionalLightsByStride.Values)
+                {
+                    ReleaseBuffer(entry.Handle);
+                }
+                _dynamicAdditionalLightsByStride.Clear();
+                ReleaseBuffer(_dynamicForwardPlusZBinSb);
+                _dynamicForwardPlusZBinSb = default;
+                _dynamicForwardPlusZBinSbByteLen = 0;
+                ReleaseBuffer(_dynamicForwardPlusTileSb);
+                _dynamicForwardPlusTileSb = default;
+                _dynamicForwardPlusTileSbByteLen = 0;
+
+                foreach (var sharedCb in _sharedPerFrameBuffers.Values)
+                {
+                    ReleaseBuffer(sharedCb.GpuBuffer);
+                }
+                _sharedPerFrameBuffers.Clear();
+                foreach (var bucket in _sharedPerDrawBuffers.Values)
+                {
+                    for (int i = 0; i < bucket.Count; i++)
+                    {
+                        ReleaseBuffer(bucket[i].GpuBuffer);
+                    }
+                }
+                _sharedPerDrawBuffers.Clear();
+                foreach (var slGroup in _sharedShadowLayerGroups.Values)
+                {
+                    foreach (var variant in slGroup.Variants.Values)
+                    {
+                        ReleaseBuffer(variant.GpuBuffer);
+                    }
+                    ReleaseBuffer(slGroup.FallbackGpuBuffer);
+                }
+                _sharedShadowLayerGroups.Clear();
+                foreach (var dynCb in _sharedDynamicPerDrawBuffers.Values)
+                {
+                    ReleaseBuffer(dynCb);
+                }
+                _sharedDynamicPerDrawBuffers.Clear();
+                foreach (var sb in _namedStructuredBuffers.Values)
+                {
+                    ReleaseBuffer(sb);
+                }
+                _namedStructuredBuffers.Clear();
+                foreach (var sb in _defaultStructuredBuffers.Values)
+                {
+                    ReleaseBuffer(sb);
+                }
+                _defaultStructuredBuffers.Clear();
+                foreach (var sampler in _inlineSamplers.Values)
+                {
+                    ReleaseSampler(sampler);
+                }
+                _inlineSamplers.Clear();
+
+                foreach (var gpu in _sharedTextures.Values)
+                {
+                    ReleaseTexture(gpu.Image);
+                    ReleaseSampler(gpu.Sampler);
+                }
+                _sharedTextures.Clear();
+                _texturesByReference.Clear();
+                _residentTextureStubs.Clear();
+                if (_terrainLayers != null)
+                {
+                    foreach (var layer in _terrainLayers.Values)
+                    {
+                        if (layer.Layer == 0)
+                        {
+                            ReleaseTexture(layer.Array.Image);
+                            ReleaseSampler(layer.Array.Sampler);
+                        }
+                    }
+                    _terrainLayers.Clear();
+                }
+
+                _hdrpLtcLutImage = default;
+                _hdrpFgdLutImage = default;
+                _decalInputs.Clear();
+
+                _sharedFrameValues.Clear();
+                _probeFrameValuesScratch.Clear();
+                _sharedShadowCasterFrameValues.Clear();
+                _perObjectLightIndicesCache.Clear();
+                _cachedAdditionalLightsSource = null;
+                _cachedAdditionalLightsProbeCount = -1;
+                _cachedAdditionalLightsClusterCamera = null;
+                _cachedAdditionalLightsClusterAtlas = null;
+                _cachedPackedAdditionalLinear = null;
+
+                _advancedPostFxStack = null;
+                _advancedPostFxOverride = null;
+                _hasLastFrameTime = false;
+                _hasPrevFrameViewProj = false;
+
+                for (int i = 0; i < _renderedSetRing.Length; i++)
+                {
+                    _renderedSetRing[i].Reset();
+                }
+                _visibleScratch.Clear();
+                _opaqueScratch.Clear();
+                _opaqueLinearScratch.Clear();
+                _opaqueDeferredScratch.Clear();
+                _builtinDeferredScratch.Clear();
+                _hdrpDeferredScratch.Clear();
+                _opaqueGammaScratch.Clear();
+                _transparentScratch.Clear();
+                _drawnTransparentsScratch.Clear();
+                _drawnUnblendedTransparentsScratch.Clear();
+                _drawnBlendedTransparentsScratch.Clear();
+                _forwardAddLightsScratch.Clear();
+                _urpDeferredBatchScratch.Clear();
+                _warnedPassErrors.Clear();
+
+                if (_device is VulkanPreviewDevice vkDevice)
+                {
+                    vkDevice.TrimUnusedMemory();
+                }
             }
         }
 

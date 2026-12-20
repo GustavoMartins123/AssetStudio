@@ -22,29 +22,69 @@ public sealed class WalkFramePacingAndPresentationTests
 {
     private sealed class FakeImportedImage : IImportedGpuResource
     {
+        private readonly TaskCompletionSource? _disposeGate;
+
+        public FakeImportedImage(TaskCompletionSource? disposeGate = null)
+        {
+            _disposeGate = disposeGate;
+        }
+
         public Task ImportCompleted { get; } = Task.CompletedTask;
+        public bool DisposeStarted { get; private set; }
         public bool IsDisposed { get; private set; }
         public int DisposeCount { get; private set; }
 
         public ValueTask DisposeAsync()
         {
-            IsDisposed = true;
+            DisposeStarted = true;
             DisposeCount++;
-            return ValueTask.CompletedTask;
+            if (_disposeGate == null || _disposeGate.Task.IsCompleted)
+            {
+                IsDisposed = true;
+                return ValueTask.CompletedTask;
+            }
+
+            return new ValueTask(CompleteAsync(_disposeGate.Task));
+        }
+
+        private async Task CompleteAsync(Task gate)
+        {
+            await gate.ConfigureAwait(false);
+            IsDisposed = true;
         }
     }
 
     private sealed class FakeImportedSemaphore : IImportedGpuResource
     {
+        private readonly TaskCompletionSource? _disposeGate;
+
+        public FakeImportedSemaphore(TaskCompletionSource? disposeGate = null)
+        {
+            _disposeGate = disposeGate;
+        }
+
         public Task ImportCompleted { get; } = Task.CompletedTask;
+        public bool DisposeStarted { get; private set; }
         public bool IsDisposed { get; private set; }
         public int DisposeCount { get; private set; }
 
         public ValueTask DisposeAsync()
         {
-            IsDisposed = true;
+            DisposeStarted = true;
             DisposeCount++;
-            return ValueTask.CompletedTask;
+            if (_disposeGate == null || _disposeGate.Task.IsCompleted)
+            {
+                IsDisposed = true;
+                return ValueTask.CompletedTask;
+            }
+
+            return new ValueTask(CompleteAsync(_disposeGate.Task));
+        }
+
+        private async Task CompleteAsync(Task gate)
+        {
+            await gate.ConfigureAwait(false);
+            IsDisposed = true;
         }
     }
 
@@ -55,8 +95,14 @@ public sealed class WalkFramePacingAndPresentationTests
         public int ImportSemaphoreCalls { get; private set; }
         public int UpdateCalls { get; private set; }
         public int SetVisualSizeCalls { get; private set; }
+        public int SetVisualBoundsCalls { get; private set; }
+        public double LastOffsetX { get; private set; }
+        public double LastOffsetY { get; private set; }
+        public double LastWidth { get; private set; }
+        public double LastHeight { get; private set; }
         public int SetVisualOpacityCalls { get; private set; }
         public bool FailNextUpdate { get; set; }
+        public TaskCompletionSource? NextDisposeGate { get; set; }
         public List<FakeImportedImage> ImportedImages { get; } = new();
         public List<FakeImportedSemaphore> ImportedSemaphores { get; } = new();
 
@@ -65,7 +111,7 @@ public sealed class WalkFramePacingAndPresentationTests
             PlatformGraphicsExternalImageProperties properties)
         {
             ImportImageCalls++;
-            var img = new FakeImportedImage();
+            var img = new FakeImportedImage(NextDisposeGate);
             ImportedImages.Add(img);
             return img;
         }
@@ -73,7 +119,7 @@ public sealed class WalkFramePacingAndPresentationTests
         public IImportedGpuResource ImportSemaphore(IPlatformHandle handle)
         {
             ImportSemaphoreCalls++;
-            var sem = new FakeImportedSemaphore();
+            var sem = new FakeImportedSemaphore(NextDisposeGate);
             ImportedSemaphores.Add(sem);
             return sem;
         }
@@ -92,7 +138,18 @@ public sealed class WalkFramePacingAndPresentationTests
             return Task.CompletedTask;
         }
 
-        public void SetVisualSize(double width, double height) => SetVisualSizeCalls++;
+        public void SetVisualSize(double width, double height) => SetVisualBounds(0, 0, width, height);
+
+        public void SetVisualBounds(double offsetX, double offsetY, double width, double height)
+        {
+            SetVisualSizeCalls++;
+            SetVisualBoundsCalls++;
+            LastOffsetX = offsetX;
+            LastOffsetY = offsetY;
+            LastWidth = width;
+            LastHeight = height;
+        }
+
         public void SetVisualOpacity(float opacity) => SetVisualOpacityCalls++;
         public void DisposeSurface() => IsReady = false;
     }
@@ -103,7 +160,13 @@ public sealed class WalkFramePacingAndPresentationTests
         public int ImportImageCalls { get; private set; }
         public int UpdateCalls { get; private set; }
         public int SetVisualSizeCalls { get; private set; }
+        public int SetVisualBoundsCalls { get; private set; }
+        public double LastOffsetX { get; private set; }
+        public double LastOffsetY { get; private set; }
+        public double LastWidth { get; private set; }
+        public double LastHeight { get; private set; }
         public int SetVisualOpacityCalls { get; private set; }
+        public TaskCompletionSource? NextDisposeGate { get; set; }
         public List<FakeImportedImage> ImportedImages { get; } = new();
 
         public IImportedGpuResource ImportImage(
@@ -111,7 +174,7 @@ public sealed class WalkFramePacingAndPresentationTests
             PlatformGraphicsExternalImageProperties properties)
         {
             ImportImageCalls++;
-            var img = new FakeImportedImage();
+            var img = new FakeImportedImage(NextDisposeGate);
             ImportedImages.Add(img);
             return img;
         }
@@ -122,7 +185,18 @@ public sealed class WalkFramePacingAndPresentationTests
             return Task.CompletedTask;
         }
 
-        public void SetVisualSize(double width, double height) => SetVisualSizeCalls++;
+        public void SetVisualSize(double width, double height) => SetVisualBounds(0, 0, width, height);
+
+        public void SetVisualBounds(double offsetX, double offsetY, double width, double height)
+        {
+            SetVisualSizeCalls++;
+            SetVisualBoundsCalls++;
+            LastOffsetX = offsetX;
+            LastOffsetY = offsetY;
+            LastWidth = width;
+            LastHeight = height;
+        }
+
         public void SetVisualOpacity(float opacity) => SetVisualOpacityCalls++;
         public void DisposeSurface() => IsReady = false;
     }
@@ -586,6 +660,451 @@ public sealed class WalkFramePacingAndPresentationTests
         vm.UseOriginalShaders = false;
         Assert.False(control.UsesNativeWalkAvatar);
         Assert.True(control.HasActiveSceneOverlayContent());
+    }
+
+    [Fact]
+    public void FirstPersonWalkMode_OverlaySnapshotNeverIncludesWalkAvatarEvenWithSelectedItem()
+    {
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => true);
+        var item = new Scene3DRenderItem
+        {
+            Index = 0,
+            MeshIndex = 0,
+            Name = "RoomFloor",
+            IsActive = true,
+            WorldMatrix = NMatrix.Identity,
+            WorldMin = new NVector3(-4f, -0.1f, -4f),
+            WorldMax = new NVector3(4f, 0.1f, 4f)
+        };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "FirstPersonOverlayTest",
+            UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0, Name = "RoomFloor", LocalMin = new NVector3(-4f, -0.1f, -4f), LocalMax = new NVector3(4f, 0.1f, 4f) }],
+            Items = [item],
+            BoundsMin = new NVector3(-4f, -0.1f, -4f),
+            BoundsMax = new NVector3(4f, 2.0f, 4f),
+            FocusBoundsMin = new NVector3(-4f, -0.1f, -4f),
+            FocusBoundsMax = new NVector3(4f, 2.0f, 4f),
+            RendererItemCount = 1
+        };
+        vm.LoadSnapshot(snapshot);
+        vm.IsWalkModeEnabled = true;
+        vm.IsThirdPersonWalkCamera = false;
+
+        var control = new MeshPreviewControl();
+        control.Arrange(new global::Avalonia.Rect(0, 0, 1280, 720));
+        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(MeshPreviewControl).GetField("isScene3DMode", privateInstance)!.SetValue(control, true);
+        typeof(MeshPreviewControl).GetField("activeSceneSnapshot", privateInstance)!.SetValue(control, snapshot);
+        typeof(MeshPreviewControl).GetField("activeSceneViewModel", privateInstance)!.SetValue(control, vm);
+        typeof(MeshPreviewControl).GetField("scene3DSelectedItemIndex", privateInstance)!.SetValue(control, 0);
+        control.NativeScenePresentationActive = true;
+        control.WalkController.IsThirdPerson = false;
+
+        Assert.True(control.IsWalkModeActive);
+        Assert.False(control.UsesNativeWalkAvatar);
+        Assert.True(control.HasActiveSceneOverlayContent());
+
+        var overlay = control.CaptureScene3DOverlaySnapshot(NMatrix.Identity, NVector3.Zero);
+        Assert.False(overlay.IncludesWalkAvatar);
+        Assert.Empty(overlay.Triangles);
+        Assert.Equal(12, overlay.Lines.Count); // Selection AABB wireframe still renders cleanly.
+
+        // Even in OpenGL mode (!NativeScenePresentationActive) in 3rd-person, CPU Skia overlay must never double-draw WalkAvatar.
+        control.WalkController.IsThirdPerson = true;
+        control.NativeScenePresentationActive = false;
+        var glOverlay = control.CaptureScene3DOverlaySnapshot(NMatrix.Identity, NVector3.Zero);
+        Assert.False(glOverlay.IncludesWalkAvatar);
+        Assert.Empty(glOverlay.Triangles);
+    }
+
+    [Fact]
+    public void WalkNavigationLoop_HostAndControlRafWithin2Ms_StepsPhysicsOnlyOnce()
+    {
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => true);
+        var floorItem = new Scene3DRenderItem
+        {
+            Index = 0,
+            MeshIndex = 0,
+            Name = "Ground",
+            IsActive = true,
+            IsCollider = true,
+            ColliderKind = AssetStudio.ColliderKind.Box,
+            WorldMatrix = NMatrix.Identity,
+            WorldMin = new NVector3(-20f, -1f, -20f),
+            WorldMax = new NVector3(20f, 0f, 20f)
+        };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "SingleStepTest",
+            UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0, Name = "Ground", LocalMin = new NVector3(-20f, -1f, -20f), LocalMax = new NVector3(20f, 0f, 20f) }],
+            Items = [floorItem],
+            BoundsMin = new NVector3(-20f, -1f, -20f),
+            BoundsMax = new NVector3(20f, 4f, 20f),
+            FocusBoundsMin = new NVector3(-20f, -1f, -20f),
+            FocusBoundsMax = new NVector3(20f, 4f, 20f),
+            RendererItemCount = 0,
+            ColliderItemCount = 1
+        };
+        vm.LoadSnapshot(snapshot);
+        vm.IsWalkModeEnabled = true;
+        vm.UseVisualMeshColliders = false;
+        vm.IsThirdPersonWalkCamera = false;
+
+        var control = new MeshPreviewControl();
+        control.Arrange(new global::Avalonia.Rect(0, 0, 1280, 720));
+        const BindingFlags privateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
+        typeof(MeshPreviewControl).GetField("isScene3DMode", privateInstance)!.SetValue(control, true);
+        typeof(MeshPreviewControl).GetField("activeSceneSnapshot", privateInstance)!.SetValue(control, snapshot);
+        typeof(MeshPreviewControl).GetField("activeSceneViewModel", privateInstance)!.SetValue(control, vm);
+        control.SyncScene3DSettingsFromViewModel();
+        control.WalkController.IsThirdPerson = false;
+        control.WalkController.Teleport(new NVector3(0f, 0.02f, 0f), yawRadians: 0f, pitchRadians: 0f);
+
+        var pressedKeys = (HashSet<global::Avalonia.Input.Key>)typeof(MeshPreviewControl).GetField("pressedFlyKeys", privateInstance)!.GetValue(control)!;
+        pressedKeys.Add(global::Avalonia.Input.Key.W);
+
+        var ensureMethod = typeof(MeshPreviewControl).GetMethod("EnsureSceneFlyTimerRunning", privateInstance)!;
+        var stepMethod = typeof(MeshPreviewControl).GetMethod("StepSceneFlyFrame", privateInstance)!;
+        var lastTickField = typeof(MeshPreviewControl).GetField("sceneFlyLastTickTimestamp", privateInstance)!;
+        var lastSteppedField = typeof(MeshPreviewControl).GetField("sceneFlyLastSteppedTimestamp", privateInstance)!;
+
+        ensureMethod.Invoke(control, null);
+        // Simulate 16.6ms elapsed since loop start.
+        long sixteenMsTicks = (long)(0.0166 * Stopwatch.Frequency);
+        lastTickField.SetValue(control, Stopwatch.GetTimestamp() - sixteenMsTicks);
+
+        int liveUpdates = 0;
+        control.SceneShaderLiveUpdateRequested += () => liveUpdates++;
+
+        // 1. Host RAF fires first (invokedFromHost: true), followed immediately (< 2ms) by control RAF (invokedFromHost: false).
+        control.StepActiveNavigationFrameFromHost();
+        var posAfterHost = control.WalkController.FeetPosition;
+        Assert.True(posAfterHost.Z > 0f, "First host VSync step must advance walk physics.");
+        Assert.Equal(0, liveUpdates); // Host defers live update to its own TickScene3DShaderView.
+
+        stepMethod.Invoke(control, [false]);
+        Assert.Equal(posAfterHost, control.WalkController.FeetPosition);
+        Assert.Equal(0, liveUpdates); // Duplicate control RAF tick within < 2ms MUST be skipped!
+
+        // 2. Simulate next VSync 16.6ms later, now control RAF fires first and host RAF follows immediately (< 2ms).
+        long prevTick = Stopwatch.GetTimestamp() - sixteenMsTicks;
+        lastTickField.SetValue(control, prevTick);
+        lastSteppedField.SetValue(control, prevTick);
+
+        stepMethod.Invoke(control, [false]);
+        var posAfterControl = control.WalkController.FeetPosition;
+        Assert.True(posAfterControl.Z > posAfterHost.Z, "Control RAF on next VSync must advance walk physics.");
+        Assert.Equal(1, liveUpdates);
+
+        control.StepActiveNavigationFrameFromHost();
+        Assert.Equal(posAfterControl, control.WalkController.FeetPosition);
+    }
+
+    [Fact]
+    public async Task PreviewGpuSurface_PreservesPresentedAspectAcrossResize_AndDisposesStaleSlotsNonBlocking()
+    {
+        double hostW = 1280;
+        double hostH = 720;
+        var backend = new FakeD3D11PreviewBackend();
+        await using var surface = new PreviewGpuSurface(backend, () => (hostW, hostH));
+
+        // Present 1280x720 settled frame (16:9).
+        var slowDisposeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.NextDisposeGate = slowDisposeGate;
+        await surface.PresentSharedHandleAsync((nint)0x7000, 1280, 720, slot: 0);
+        await surface.PresentSharedHandleAsync((nint)0x7001, 1280, 720, slot: 1);
+        Assert.Equal(0.0, backend.LastOffsetX);
+        Assert.Equal(0.0, backend.LastOffsetY);
+        Assert.Equal(1280.0, backend.LastWidth);
+        Assert.Equal(720.0, backend.LastHeight);
+        int writesBeforeDrag = backend.SetVisualBoundsCalls;
+
+        // Drag host wider (1600x720) and narrower (800x600) BEFORE new frame renders:
+        // visual MUST stay exact 1:1 native 1280x720 (never stretched to 1600x720 or squished to 800x600!).
+        hostW = 1600;
+        hostH = 720;
+        surface.Resize();
+        Assert.Equal(1280.0, backend.LastWidth);
+        Assert.Equal(720.0, backend.LastHeight);
+        Assert.Equal(writesBeforeDrag, backend.SetVisualBoundsCalls);
+
+        hostW = 800;
+        hostH = 600;
+        surface.Resize();
+        Assert.Equal(1280.0, backend.LastWidth);
+        Assert.Equal(720.0, backend.LastHeight);
+        Assert.Equal(writesBeforeDrag, backend.SetVisualBoundsCalls);
+
+        // Present matching 800x600 frame while old 1280x720 slots have slow async DisposeAsync:
+        // PresentSharedHandleAsync MUST return immediately without blocking on stale disposal!
+        backend.NextDisposeGate = null;
+        var presentTask = surface.PresentSharedHandleAsync((nint)0x8000, 800, 600, slot: 0);
+        await presentTask.WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(800.0, backend.LastWidth);
+        Assert.Equal(600.0, backend.LastHeight);
+        Assert.Equal(0.0, backend.LastOffsetX);
+        Assert.Equal(0.0, backend.LastOffsetY);
+        Assert.Equal(1, surface.CachedSlotCount);
+        Assert.True(backend.ImportedImages[0].DisposeStarted);
+        Assert.True(backend.ImportedImages[1].DisposeStarted);
+        Assert.False(backend.ImportedImages[0].IsDisposed); // Still awaiting slowDisposeGate off critical path.
+
+        // Release stale disposal gate and ensure ResetAsync/DisposeAsync drains all resources with 0 leaks.
+        slowDisposeGate.SetResult();
+        await surface.DisposeAsync();
+        Assert.All(backend.ImportedImages, img => Assert.True(img.IsDisposed));
+    }
+
+    [Fact]
+    public async Task VulkanCompositionSurface_PreservesPresentedAspectAcrossResize_AndDisposesStaleSlotsNonBlocking()
+    {
+        double hostW = 1280;
+        double hostH = 720;
+        var backend = new FakeVulkanCompositionBackend();
+        await using var surface = new VulkanCompositionSurface(backend, () => (hostW, hostH));
+
+        Task<(bool, PreviewZeroCopyExportInfo)> Export(VulkanZeroCopyFramePacket pkt) =>
+            Task.FromResult((true, MakeFakeExportInfo(pkt.GenerationId, pkt.Width, pkt.Height, pkt.SlotIndex)));
+        static Task Complete(VulkanZeroCopyFramePacket _, bool __) => Task.CompletedTask;
+
+        var slowDisposeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.NextDisposeGate = slowDisposeGate;
+        await surface.PresentAsync(MakeFakePacket(10, slot: 0, 1280, 720, 1), Export, Complete);
+        await surface.PresentAsync(MakeFakePacket(11, slot: 1, 1280, 720, 2), Export, Complete);
+        Assert.Equal(1280.0, backend.LastWidth);
+        Assert.Equal(720.0, backend.LastHeight);
+        int writesBeforeResize = backend.SetVisualBoundsCalls;
+
+        // Resize host BEFORE new frame arrives -> visual stays exact 1280x720 (zero aspect distortion).
+        hostW = 1920;
+        hostH = 720;
+        surface.Resize();
+        Assert.Equal(1280.0, backend.LastWidth);
+        Assert.Equal(720.0, backend.LastHeight);
+        Assert.Equal(writesBeforeResize, backend.SetVisualBoundsCalls);
+
+        // Present new matching 1920x720 frame -> completes immediately without blocking on slow stale DisposeAsync!
+        backend.NextDisposeGate = null;
+        await surface.PresentAsync(MakeFakePacket(20, slot: 0, 1920, 720, 3), Export, Complete)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(1920.0, backend.LastWidth);
+        Assert.Equal(720.0, backend.LastHeight);
+        Assert.Equal(1, surface.CachedSlotCount);
+        Assert.True(backend.ImportedImages[0].DisposeStarted);
+        Assert.True(backend.ImportedImages[1].DisposeStarted);
+        Assert.False(backend.ImportedImages[0].IsDisposed);
+
+        slowDisposeGate.SetResult();
+        await surface.DisposeAsync();
+        Assert.All(backend.ImportedImages, img => Assert.True(img.IsDisposed));
+        Assert.All(backend.ImportedSemaphores, sem => Assert.True(sem.IsDisposed));
+
+        // OpenGL fallback viewport preserves 1:1 top-left anchored pixels when frame != viewport.
+        var settledVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 1280, 720, 1280, 720, 1.0);
+        Assert.Equal((0, 0, 1280, 720), settledVp);
+        var tallerVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 1600, 900, 1280, 720, 1.0);
+        Assert.Equal((0, 180, 1280, 720), tallerVp);
+        var smallerVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 800, 600, 1280, 720, 1.0);
+        Assert.Equal((0, -120, 1280, 720), smallerVp);
+    }
+
+    [Fact]
+    public async Task StreamingSceneSwitchWithWalkMode_BuildsCollidersAsyncAndPausesGravityUntilReady()
+    {
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => true);
+        var floorItem = new Scene3DRenderItem
+        {
+            Index = 0,
+            MeshIndex = 0,
+            Name = "StreamingGround",
+            IsActive = true,
+            IsCollider = true,
+            ColliderKind = AssetStudio.ColliderKind.Box,
+            WorldMatrix = NMatrix.Identity,
+            WorldMin = new NVector3(-20f, -1f, -20f),
+            WorldMax = new NVector3(20f, 0f, 20f)
+        };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "AsyncWalkColliderTest",
+            UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0, Name = "StreamingGround", LocalMin = new NVector3(-20f, -1f, -20f), LocalMax = new NVector3(20f, 0f, 20f) }],
+            Items = [floorItem],
+            BoundsMin = new NVector3(-20f, -1f, -20f),
+            BoundsMax = new NVector3(20f, 4f, 20f),
+            FocusBoundsMin = new NVector3(-20f, -1f, -20f),
+            FocusBoundsMax = new NVector3(20f, 4f, 20f),
+            RendererItemCount = 0,
+            ColliderItemCount = 1
+        };
+        vm.LoadSnapshot(snapshot);
+        vm.IsWalkModeEnabled = true;
+        vm.UseVisualMeshColliders = false;
+
+        using var resolveStarted = new ManualResetEventSlim(false);
+        using var releaseResolve = new ManualResetEventSlim(false);
+
+        var control = new MeshPreviewControl
+        {
+            Scene3DBeginLazyResolveScope = _ =>
+            {
+                resolveStarted.Set();
+                releaseResolve.Wait(TimeSpan.FromSeconds(5));
+                return new MeshPreviewControl.Scene3DLazyResolveScope(null, null);
+            }
+        };
+        control.Arrange(new global::Avalonia.Rect(0, 0, 1280, 720));
+
+        // LoadFullScene3DStreaming MUST return immediately without blocking on lazy collider resolution!
+        control.LoadFullScene3DStreaming(snapshot, vm);
+        Assert.True(resolveStarted.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(control.IsWalkColliderPreparationPending);
+        Assert.Null(control.ActiveSceneColliderIndex);
+
+        // Stepping Walk physics while background collider build is in flight MUST pause gravity (no falling through floor!).
+        control.WalkController.Teleport(new NVector3(0f, 2.0f, 0f), yawRadians: 0f, pitchRadians: 0f);
+        var posBefore = control.WalkController.FeetPosition;
+        control.StepWalkControllerFromTimer(1f / 60f, 0f, 0f, false, false, false, false);
+        Assert.Equal(posBefore, control.WalkController.FeetPosition);
+
+        // Release background build and let the next step apply the prepared index atomically.
+        releaseResolve.Set();
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+        while (DateTime.UtcNow < deadline)
+        {
+            control.StepWalkControllerFromTimer(1f / 60f, 0f, 0f, false, false, false, false);
+            if (!control.IsWalkColliderPreparationPending && control.ActiveSceneColliderIndex != null)
+            {
+                break;
+            }
+            await Task.Delay(10);
+        }
+
+        Assert.False(control.IsWalkColliderPreparationPending);
+        Assert.NotNull(control.ActiveSceneColliderIndex);
+        Assert.Equal(1, control.ActiveSceneColliderIndex!.ColliderCount);
+
+        control.ClearScene3DMode();
+        Assert.Null(control.ActiveSceneColliderIndex);
+    }
+
+    [Fact]
+    public void LiveUpdateStorm_WhileRafArmedAndWorkerBusy_DoesNotRecaptureOrWrapRingBuffers()
+    {
+        // Only defer when VSync RAF is actively armed AND the worker is busy rendering.
+        Assert.True(MainWindow.ShouldDeferLiveUpdateToArmedRaf(rafActive: true, rafScheduled: true, workerRenderBusy: true));
+        Assert.False(MainWindow.ShouldDeferLiveUpdateToArmedRaf(rafActive: true, rafScheduled: true, workerRenderBusy: false));
+        Assert.False(MainWindow.ShouldDeferLiveUpdateToArmedRaf(rafActive: true, rafScheduled: false, workerRenderBusy: true));
+        Assert.False(MainWindow.ShouldDeferLiveUpdateToArmedRaf(rafActive: false, rafScheduled: true, workerRenderBusy: true));
+        Assert.False(MainWindow.ShouldDeferLiveUpdateToArmedRaf(rafActive: false, rafScheduled: false, workerRenderBusy: false));
+
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => true);
+        var items = new List<Scene3DRenderItem>(12);
+        var meshes = new List<Scene3DUniqueMesh>(12);
+        for (int i = 0; i < 12; i++)
+        {
+            var center = new NVector3((i - 6) * 1.5f, 1.0f, -5.0f);
+            meshes.Add(new Scene3DUniqueMesh
+            {
+                MeshIndex = i,
+                Name = $"Prop_{i}",
+                LocalMin = new NVector3(-0.5f),
+                LocalMax = new NVector3(0.5f)
+            });
+            items.Add(new Scene3DRenderItem
+            {
+                Index = i,
+                MeshIndex = i,
+                Name = $"Prop_{i}",
+                IsActive = true,
+                WorldMatrix = NMatrix.CreateTranslation(center),
+                WorldMin = center - new NVector3(0.5f),
+                WorldMax = center + new NVector3(0.5f)
+            });
+        }
+
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "MouseLookRingSafetyTest",
+            UniqueMeshes = meshes,
+            Items = items,
+            BoundsMin = new NVector3(-20f, -2f, -20f),
+            BoundsMax = new NVector3(20f, 10f, 20f),
+            FocusBoundsMin = new NVector3(-10f, 0f, -10f),
+            FocusBoundsMax = new NVector3(10f, 4f, 10f),
+            RendererItemCount = items.Count,
+            ColliderItemCount = 0
+        };
+
+        vm.LoadSnapshot(snapshot);
+        vm.UseOriginalShaders = true;
+        vm.IsWalkModeEnabled = true;
+        vm.IsThirdPersonWalkCamera = false;
+        vm.UseVisualMeshColliders = false;
+        Assert.True(vm.IsShaderViewEnabled);
+
+        var control = new MeshPreviewControl();
+        control.Arrange(new global::Avalonia.Rect(0, 0, 1280, 720));
+        control.LoadFullScene3DStreaming(snapshot, vm);
+        control.NativeScenePresentationActive = true;
+
+        // Capture frame 0 currently being iterated by the GPU worker thread.
+        var inFlightRequest = control.CaptureScene3DShaderViewRequest();
+        Assert.NotNull(inFlightRequest);
+        var inFlightItemsRef = inFlightRequest!.Items;
+        var inFlightSnapshotIds = new List<int>(inFlightItemsRef.Count);
+        for (int i = 0; i < inFlightItemsRef.Count; i++)
+        {
+            inFlightSnapshotIds.Add(inFlightItemsRef[i].Item.Index);
+        }
+        var initialView = inFlightRequest.ViewRightHanded;
+
+        // Simulate a 1000 Hz mouse-look storm (64 events >> 8-slot ring) while RAF is armed and worker is busy.
+        int liveUpdateEvents = 0;
+        int capturesDuringStorm = 0;
+        bool needsRefresh = false;
+        control.SceneShaderLiveUpdateRequested += () =>
+        {
+            liveUpdateEvents++;
+            if (MainWindow.ShouldDeferLiveUpdateToArmedRaf(rafActive: true, rafScheduled: true, workerRenderBusy: true))
+            {
+                needsRefresh = true;
+                return;
+            }
+
+            capturesDuringStorm++;
+            _ = control.CaptureScene3DShaderViewRequest();
+        };
+
+        var applyMouseLook = typeof(MeshPreviewControl).GetMethod(
+            "ApplyWalkMouseLookDelta",
+            BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (int i = 0; i < 64; i++)
+        {
+            applyMouseLook.Invoke(control, [2.0f, 0.25f, false]);
+        }
+
+        Assert.Equal(64, liveUpdateEvents);
+        Assert.Equal(0, capturesDuringStorm);
+        Assert.True(needsRefresh);
+
+        // In-flight items list MUST remain completely intact (never cleared or wrapped by the 64-event storm).
+        Assert.Equal(inFlightSnapshotIds.Count, inFlightItemsRef.Count);
+        for (int i = 0; i < inFlightSnapshotIds.Count; i++)
+        {
+            Assert.Equal(inFlightSnapshotIds[i], inFlightItemsRef[i].Item.Index);
+        }
+
+        // Once the worker completes / armed RAF fires, exactly ONE fresh capture reflects the accumulated mouse look
+        // and uses a distinct ring buffer slot without touching the previous frame's list.
+        var settledRequest = control.CaptureScene3DShaderViewRequest();
+        Assert.NotNull(settledRequest);
+        Assert.NotSame(inFlightItemsRef, settledRequest!.Items);
+        Assert.NotEqual(initialView, settledRequest.ViewRightHanded);
+
+        control.ClearScene3DMode();
     }
 
     private static void AssertMatricesClose(in NMatrix expected, in NMatrix actual, float tol)

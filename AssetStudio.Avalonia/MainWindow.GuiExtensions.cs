@@ -54,12 +54,22 @@ public partial class MainWindow
         };
         ViewModel.Scene3DPreview.ResetCameraRequested += () => GLPreviewControl.ResetSceneFreeCamera();
         ViewModel.Scene3DPreview.CameraChanged += () => GLPreviewControl.ApplySelectedSceneCamera();
-        ViewModel.Scene3DPreview.CancelLoadingRequested += CancelPendingScene3DPreview;
+        ViewModel.Scene3DPreview.CancelLoadingRequested += () =>
+        {
+            CancelPendingScene3DPreview();
+            if (!IsWindowClosingOrClosed
+                && ViewModel.Scene3DPreview.IsSceneModeActive
+                && ViewModel.Scene3DPreview.IsShaderViewEnabled
+                && ViewModel.Scene3DPreview.CurrentSnapshot != null)
+            {
+                StartScene3DShaderView();
+            }
+        };
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
             _activeScene3DTabState = null;
             CloseAllDockedEditors(restoreLivePreview: true);
-            ResetScene3DSessionEdits();
+            ResetScene3DSessionEdits(stopShaderView: false);
             CancelPendingScene3DPreview();
             GLPreviewControl.ClearScene3DMode();
             GLPreviewControl.IsVisible = false;
@@ -145,9 +155,10 @@ public partial class MainWindow
         _activeScene3DTabState = null;
         _scene3DAnimWasPlayingBeforeTabSwitch = false;
         CloseAllDockedEditors(restoreLivePreview: true);
-        ResetScene3DSessionEdits();
+        bool willClearScene = ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading;
+        ResetScene3DSessionEdits(stopShaderView: !willClearScene);
         CancelPendingScene3DPreview();
-        if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
+        if (willClearScene)
         {
             ViewModel.Scene3DPreview.ClearScene();
             GLPreviewControl?.ClearScene3DMode();
@@ -274,6 +285,7 @@ public partial class MainWindow
         ClearUiAndParticlePreviewState();
         GLPreviewControl.ClearNativeMeshPresentation();
         GLPreviewControl.StopAnimation();
+        PauseScene3DShaderViewForSceneTransition();
         if (SceneGpuPreviewHost != null)
         {
             SceneGpuPreviewHost.IsVisible = false;
@@ -362,6 +374,7 @@ public partial class MainWindow
                     {
                         loadedFromScene3DCache = true;
                         useStreamingGpuUpload = true;
+                        _ = Scene3DCullingAccelerator.GetOrCreate(metadataSnapshot);
                         return metadataSnapshot;
                     }
 
@@ -409,7 +422,16 @@ public partial class MainWindow
                         progressCallback: (pct, _, msg) => ReportPreviewLoading(pct, msg));
 
                     useStreamingGpuUpload = true;
-                    return lazyBuilt ?? throw new InvalidDataException($"Could not read the scene graph for '{title}'.");
+                    if (lazyBuilt == null)
+                    {
+                        throw new InvalidDataException($"Could not read the scene graph for '{title}'.");
+                    }
+
+                    if (lazyBuilt.CanPreview(entireScene, reportedRenderers))
+                    {
+                        _ = Scene3DCullingAccelerator.GetOrCreate(lazyBuilt);
+                    }
+                    return lazyBuilt;
                 }, token);
             }
 
@@ -1087,12 +1109,21 @@ public partial class MainWindow
                                 progressCallback: (pct, _, msg) => ReportPreviewLoading(35 + (int)(pct * 0.60), msg),
                                 surfaceResolver: ResolveScene3DPreviewSurface);
 
+                            if (built.CanPreview(entireScene, reportedRenderers))
+                            {
+                                _ = Scene3DCullingAccelerator.GetOrCreate(built);
+                            }
                             return built;
                         }
                     }
 
                     ReportPreviewLoading(40, $"Scanning {loadedFilesSnapshot.Count} loaded file(s)...");
-                    return Scene3DSceneBuilder.BuildFromSerializedFiles(loadedFilesSnapshot, title);
+                    var scannedBuilt = Scene3DSceneBuilder.BuildFromSerializedFiles(loadedFilesSnapshot, title);
+                    if (scannedBuilt.CanPreview(entireScene, reportedRenderers))
+                    {
+                        _ = Scene3DCullingAccelerator.GetOrCreate(scannedBuilt);
+                    }
+                    return scannedBuilt;
                 }, token);
             }
 
@@ -1104,6 +1135,7 @@ public partial class MainWindow
             if (!snapshot.CanPreview(entireScene, reportedRenderers))
             {
                 _activeScene3DTabState = null;
+                StopScene3DShaderView();
                 ViewModel.Scene3DPreview.EndLoading();
                 GLPreviewControl.IsVisible = false;
                 PreviewLabel.IsVisible = true;
@@ -1129,11 +1161,11 @@ public partial class MainWindow
             }
 
             Volatile.Write(ref previewFinishedLoading, true);
-            ResetScene3DSessionEdits();
+            ResetScene3DSessionEdits(stopShaderView: false);
             BeginScene3DShaderViewSceneTransition();
             try
             {
-                ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot);
+                ViewModel.Scene3DPreview.LoadSnapshot(snapshot, projectRoot, raiseFiltersChanged: false);
                 if (restoreSceneState != null)
                 {
                     if (ViewModel.Scene3DPreview.IsWalkModeEnabled && !restoreSceneState.IsWalkModeEnabled)
@@ -1195,6 +1227,16 @@ public partial class MainWindow
                 if (!IsWindowClosingOrClosed && cts != null && ReferenceEquals(Volatile.Read(ref _scene3DPreviewCts), cts))
                 {
                     ViewModel.Scene3DPreview.EndLoading();
+                    if (ViewModel.Scene3DPreview.IsSceneModeActive
+                        && ViewModel.Scene3DPreview.IsShaderViewEnabled
+                        && ViewModel.Scene3DPreview.CurrentSnapshot != null)
+                    {
+                        StartScene3DShaderView();
+                    }
+                    else
+                    {
+                        StopScene3DShaderView();
+                    }
                     StatusStripUpdate($"3D Scene Preview cancelled for '{title}'.");
                 }
             });
@@ -1204,6 +1246,16 @@ public partial class MainWindow
             Volatile.Write(ref previewFinishedLoading, true);
             Logger.Error("Error opening full-scene 3D preview", ex);
             ViewModel.Scene3DPreview.EndLoading();
+            if (ViewModel.Scene3DPreview.IsSceneModeActive
+                && ViewModel.Scene3DPreview.IsShaderViewEnabled
+                && ViewModel.Scene3DPreview.CurrentSnapshot != null)
+            {
+                StartScene3DShaderView();
+            }
+            else
+            {
+                StopScene3DShaderView();
+            }
             StatusStripUpdate($"Full-Scene 3D Preview failed: {ex.Message}");
             await ViewModel.DialogService.ShowErrorAsync("Full-Scene 3D Preview Failed", ex.Message);
         }
@@ -2135,7 +2187,7 @@ public partial class MainWindow
             _scene3DAnimWasPlayingBeforeTabSwitch = false;
             CancelPendingPreview();
             CloseAllDockedEditors(restoreLivePreview: false);
-            ResetScene3DSessionEdits();
+            ResetScene3DSessionEdits(stopShaderView: false);
             CancelPendingScene3DPreview();
             ViewModel.Scene3DPreview.ClearScene();
             GLPreviewControl.ClearScene3DMode();

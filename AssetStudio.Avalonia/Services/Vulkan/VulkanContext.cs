@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -292,6 +293,33 @@ internal sealed unsafe class VulkanMemoryAllocator : IDisposable
         }
     }
 
+    internal int TrimEmptySlabs()
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return 0;
+            }
+
+            int freedCount = 0;
+            foreach (var list in _slabsByType.Values)
+            {
+                for (int i = list.Count - 1; i >= 0; i--)
+                {
+                    if (list[i].ActiveAllocations == 0)
+                    {
+                        var slab = list[i];
+                        list.RemoveAt(i);
+                        DestroySlab(slab);
+                        freedCount++;
+                    }
+                }
+            }
+            return freedCount;
+        }
+    }
+
     private static ulong AlignUp(ulong value, ulong alignment)
     {
         if (alignment <= 1UL) return value;
@@ -416,7 +444,10 @@ internal sealed unsafe class VulkanContext : IDisposable
     private readonly ulong[] _slotBatchSeq = new ulong[CommandRingSlots];
     private int _activeCommandSlot;
     private bool _submissionFailed;
+    private static readonly object s_pipelineCacheWriteLock = new();
+
     private readonly ulong _pipelineCache;
+    private nuint _loadedPipelineCacheSize;
     private readonly uint _vendorId;
     private readonly uint _deviceId;
     private readonly byte[] _pipelineCacheUuid;
@@ -424,6 +455,7 @@ internal sealed unsafe class VulkanContext : IDisposable
     private readonly VulkanMemoryAllocator _memoryAllocator;
     private readonly InstanceDispatch _inst;
     private readonly DeviceDispatch _dev;
+    private int _pipelineCacheDirty;
     private int _scopeDepth;
     private bool _disposed;
     private long _submissionCount;
@@ -438,6 +470,9 @@ internal sealed unsafe class VulkanContext : IDisposable
     internal uint TimestampValidBits { get; private init; }
     internal GpuFrameProfiler? ActiveProfiler { get; set; }
     internal ulong PipelineCache => _pipelineCache;
+    internal bool IsPipelineCacheDirty => Volatile.Read(ref _pipelineCacheDirty) != 0;
+    internal void MarkPipelineCacheDirty() => Volatile.Write(ref _pipelineCacheDirty, 1);
+    internal int TrimEmptyMemorySlabs() => _memoryAllocator.TrimEmptySlabs();
     internal int ActiveCommandSlot => _activeCommandSlot;
     internal VulkanMemoryAllocator MemoryAllocator => _memoryAllocator;
     internal InstanceDispatch InstanceApi => _inst;
@@ -460,6 +495,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         nint[] commandBuffers,
         ulong[] submitFences,
         ulong pipelineCache,
+        nuint loadedPipelineCacheSize,
         uint vendorId,
         uint deviceId,
         byte[] pipelineCacheUuid,
@@ -483,6 +519,7 @@ internal sealed unsafe class VulkanContext : IDisposable
         _commandBuffers = commandBuffers;
         _submitFences = submitFences;
         _pipelineCache = pipelineCache;
+        _loadedPipelineCacheSize = loadedPipelineCacheSize;
         _vendorId = vendorId;
         _deviceId = deviceId;
         _pipelineCacheUuid = pipelineCacheUuid;
@@ -941,6 +978,7 @@ internal sealed unsafe class VulkanContext : IDisposable
                 selectedProps.DeviceID,
                 pipelineCacheUuid);
 
+            nuint loadedPipelineCacheSize = 0;
             if (initialCacheData != null && initialCacheData.Length > 0)
             {
                 fixed (byte* pCacheData = initialCacheData)
@@ -958,6 +996,10 @@ internal sealed unsafe class VulkanContext : IDisposable
                             SType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
                         };
                         CheckResult(dev.CreatePipelineCache(device, &emptyInfo, null, &pipelineCache), "vkCreatePipelineCache(Fallback)");
+                    }
+                    else
+                    {
+                        loadedPipelineCacheSize = (nuint)initialCacheData.Length;
                     }
                 }
             }
@@ -998,6 +1040,7 @@ internal sealed unsafe class VulkanContext : IDisposable
                 commandBuffers,
                 submitFences,
                 pipelineCache,
+                loadedPipelineCacheSize,
                 selectedProps.VendorID,
                 selectedProps.DeviceID,
                 pipelineCacheUuid,
@@ -1799,6 +1842,14 @@ internal sealed unsafe class VulkanContext : IDisposable
         }
     }
 
+    internal void WaitQueueIdle()
+    {
+        if (_queue != 0 && _dev.QueueWaitIdle != null)
+        {
+            _ = _dev.QueueWaitIdle(_queue);
+        }
+    }
+
     private void WaitSlotFenceIfInFlight(int slot)
     {
         if (!_slotInFlight[slot])
@@ -2096,18 +2147,22 @@ internal sealed unsafe class VulkanContext : IDisposable
         }
     }
 
-    internal bool TrySavePipelineCache(string? cachePathOverride = null)
+    private byte[]? ExtractPipelineCacheData(bool onlyIfDirtyOrGrown)
     {
         if (_device == 0 || _pipelineCache == 0 || _dev.GetPipelineCacheData == null)
         {
-            return false;
+            return null;
         }
         try
         {
             nuint dataSize = 0;
             if (_dev.GetPipelineCacheData(_device, _pipelineCache, &dataSize, null) != VK_SUCCESS || dataSize < 32)
             {
-                return false;
+                return null;
+            }
+            if (onlyIfDirtyOrGrown && Volatile.Read(ref _pipelineCacheDirty) == 0 && dataSize <= _loadedPipelineCacheSize)
+            {
+                return null;
             }
             byte[] data = new byte[checked((int)dataSize)];
             fixed (byte* pData = data)
@@ -2115,7 +2170,7 @@ internal sealed unsafe class VulkanContext : IDisposable
                 nuint written = dataSize;
                 if (_dev.GetPipelineCacheData(_device, _pipelineCache, &written, pData) != VK_SUCCESS || written < 32)
                 {
-                    return false;
+                    return null;
                 }
                 if ((int)written < data.Length)
                 {
@@ -2123,26 +2178,71 @@ internal sealed unsafe class VulkanContext : IDisposable
                 }
             }
 
-            if (!IsValidPipelineCacheHeader(data, _vendorId, _deviceId, _pipelineCacheUuid))
-            {
-                return false;
-            }
+            return IsValidPipelineCacheHeader(data, _vendorId, _deviceId, _pipelineCacheUuid)
+                ? data
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
 
-            string targetPath = string.IsNullOrWhiteSpace(cachePathOverride) ? GetDefaultPipelineCachePath() : cachePathOverride;
-            string? dir = Path.GetDirectoryName(targetPath);
-            if (!string.IsNullOrWhiteSpace(dir))
+    private static bool WritePipelineCacheAtomically(byte[] data, string targetPath)
+    {
+        try
+        {
+            lock (s_pipelineCacheWriteLock)
             {
-                Directory.CreateDirectory(dir);
+                string? dir = Path.GetDirectoryName(targetPath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                {
+                    Directory.CreateDirectory(dir);
+                }
+                string tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
+                File.WriteAllBytes(tempPath, data);
+                File.Move(tempPath, targetPath, overwrite: true);
+                return true;
             }
-            string tempPath = $"{targetPath}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllBytes(tempPath, data);
-            File.Move(tempPath, targetPath, overwrite: true);
-            return true;
         }
         catch
         {
             return false;
         }
+    }
+
+    internal bool TrySavePipelineCache(string? cachePathOverride = null)
+    {
+        byte[]? data = ExtractPipelineCacheData(onlyIfDirtyOrGrown: false);
+        if (data == null)
+        {
+            return false;
+        }
+        string targetPath = string.IsNullOrWhiteSpace(cachePathOverride) ? GetDefaultPipelineCachePath() : cachePathOverride;
+        bool saved = WritePipelineCacheAtomically(data, targetPath);
+        if (saved)
+        {
+            Interlocked.Exchange(ref _pipelineCacheDirty, 0);
+            _loadedPipelineCacheSize = (nuint)data.Length;
+        }
+        return saved;
+    }
+
+    internal bool TrySavePipelineCacheIfDirty(string? cachePathOverride = null)
+    {
+        byte[]? data = ExtractPipelineCacheData(onlyIfDirtyOrGrown: true);
+        if (data == null)
+        {
+            return false;
+        }
+        string targetPath = string.IsNullOrWhiteSpace(cachePathOverride) ? GetDefaultPipelineCachePath() : cachePathOverride;
+        bool saved = WritePipelineCacheAtomically(data, targetPath);
+        if (saved)
+        {
+            Interlocked.Exchange(ref _pipelineCacheDirty, 0);
+            _loadedPipelineCacheSize = (nuint)data.Length;
+        }
+        return saved;
     }
 
     // -------------------------------------------------------------------------
@@ -2151,6 +2251,7 @@ internal sealed unsafe class VulkanContext : IDisposable
 
     public void Dispose()
     {
+        byte[]? pipelineCacheBytesToSave = null;
         lock (_sync)
         {
             if (_disposed)
@@ -2162,7 +2263,7 @@ internal sealed unsafe class VulkanContext : IDisposable
             if (_device != 0)
             {
                 _ = _dev.DeviceWaitIdle(_device);
-                _ = TrySavePipelineCache();
+                pipelineCacheBytesToSave = ExtractPipelineCacheData(onlyIfDirtyOrGrown: true);
                 _memoryAllocator.Dispose();
 
                 foreach (ulong pool in _descriptorPools)
@@ -2208,6 +2309,12 @@ internal sealed unsafe class VulkanContext : IDisposable
             {
                 _inst.DestroyInstance(_instance, null);
             }
+        }
+
+        if (pipelineCacheBytesToSave != null)
+        {
+            string targetPath = GetDefaultPipelineCachePath();
+            _ = Task.Run(() => WritePipelineCacheAtomically(pipelineCacheBytesToSave, targetPath));
         }
     }
 }

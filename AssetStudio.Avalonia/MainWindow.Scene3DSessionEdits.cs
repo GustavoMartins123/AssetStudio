@@ -102,10 +102,13 @@ public partial class MainWindow
         }
     }
 
-    private void ResetScene3DSessionEdits()
+    private void ResetScene3DSessionEdits(bool stopShaderView = true)
     {
         StopScene3DAnimation();
-        ResetScene3DShaderViewForNewScene();
+        if (stopShaderView)
+        {
+            ResetScene3DShaderViewForNewScene();
+        }
         _dockedTransformSessionEdit = null;
         _dockedMaterialSessionEdit = null;
         _dockedAssetSessionEdit = null;
@@ -124,7 +127,7 @@ public partial class MainWindow
     private void DiscardScene3DSessionEdits()
     {
         CloseAllDockedEditors(restoreLivePreview: true);
-        ResetScene3DSessionEdits();
+        ResetScene3DSessionEdits(stopShaderView: false);
         GLPreviewControl?.ClearScene3DLiveTransformOverrides();
         GLPreviewControl?.ClearScene3DSessionMaterialOverrides();
         GLPreviewControl?.ClearScene3DSessionAssetOverrides();

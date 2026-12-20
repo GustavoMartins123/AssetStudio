@@ -2348,6 +2348,87 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
         }
 
+        private void ResetGpuCullingSceneBuffers()
+        {
+            InvalidateGpuOcclusionHistory();
+            _frameUsePrevHiZ = false;
+            _frameDirtyDepthSinceHiZ = false;
+
+            ReleaseBuffer(_cullInstancesBuffer);
+            ReleaseBuffer(_cullBatchesBuffer);
+            if (_cullIndirectArgsBuffer.IsValid)
+            {
+                _device.DestroyIndirectArgumentsBuffer(_cullIndirectArgsBuffer);
+            }
+            if (_cullVisibilityStateBuffer.IsValid)
+            {
+                _device.DestroyComputeBuffer(_cullVisibilityStateBuffer);
+            }
+            if (_cullVisibleIndicesBuffer.IsValid)
+            {
+                _device.DestroyComputeBuffer(_cullVisibleIndicesBuffer);
+            }
+            ReleaseBuffer(_cullFallbackInstancesBuffer);
+            ReleaseBuffer(_cullUnitySrcCbBuffer);
+            if (_cullUnityCompactedCbUav.IsValid)
+            {
+                _device.DestroyComputeBuffer(_cullUnityCompactedCbUav);
+            }
+            ReleaseBuffer(_cullUnityDefaultCbPool);
+            ReleaseBuffer(_cullUnityTasksBuffer);
+            ReleaseBuffer(_cullUnityArrayTasksBuffer);
+            ReleaseBuffer(_vkGpuCullMdiTemplateBuffer);
+            if (_vkGpuCullMdiOutBuffer.IsValid)
+            {
+                _device.DestroyIndirectArgumentsBuffer(_vkGpuCullMdiOutBuffer);
+            }
+            if (_vkGpuCullMdiCountsBuffer.IsValid)
+            {
+                _device.DestroyComputeBuffer(_vkGpuCullMdiCountsBuffer);
+            }
+
+            _vkGpuCullMdiTemplateBuffer = default;
+            _vkGpuCullMdiTemplateCapacity = 0;
+            _vkGpuCullMdiOutBuffer = default;
+            _vkGpuCullMdiOutCapacity = 0;
+            _vkGpuCullMdiCountsBuffer = default;
+            _vkGpuCullMdiCountsCapacity = 0;
+            _cpuGpuCullMdiTemplates = Array.Empty<uint>();
+
+            _cullInstancesBuffer = default;
+            _cullInstancesCapacity = 0;
+            _cullBatchesBuffer = default;
+            _cullBatchesCapacity = 0;
+            _cullIndirectArgsBuffer = default;
+            _cullIndirectBatchCapacity = 0;
+            _cullVisibilityStateBuffer = default;
+            _cullVisibilityCapacity = 0;
+            _cullVisibleIndicesBuffer = default;
+            _cullVisibleIndicesCapacity = 0;
+            _cullFallbackInstancesBuffer = default;
+            _cullFallbackInstancesCapacity = 0;
+            _cullUnitySrcCbBuffer = default;
+            _cullUnityCompactedCbUav = default;
+            _cullUnityDefaultCbPool = default;
+            _cullUnityCbPoolByteCapacity = 0;
+            _cullUnityTasksBuffer = default;
+            _cullUnityTasksCapacity = 0;
+            _cullUnityArrayTasksBuffer = default;
+            _cullUnityArrayTasksCapacity = 0;
+
+            _cpuCullInstances = Array.Empty<GpuCullInstanceInput>();
+            _cpuCullBatches = Array.Empty<GpuCullBatchDesc>();
+            _cpuIndirectInitArgs = Array.Empty<uint>();
+            _cpuFallbackInstances = Array.Empty<FallbackInstanceData>();
+            _cpuUnitySrcCbBytes = Array.Empty<byte>();
+            _cpuUnityTasks = Array.Empty<UnityCbCompactTask>();
+            _cpuUnityArrayTasks = Array.Empty<UnityCbArrayTask>();
+            _cpuBatchRecords = Array.Empty<GpuCullBatchRecord>();
+            _cpuUnityCbSlices = Array.Empty<UnityCbSliceRecord>();
+
+            ResetVulkanMdiSceneBuffers();
+        }
+
         private void DisposeGpuCullingResources()
         {
             ReleaseBuffer(_hiZBuildCb);

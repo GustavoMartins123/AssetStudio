@@ -1046,6 +1046,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _walkAvatarHasUploadedSkin = false;
         }
 
+        private void ResetWalkAvatarSceneState()
+        {
+            _activeWalkAvatar = null;
+            ReleaseWalkAvatarGeometryResources();
+            _walkAvatarSkinIdentityUploaded = false;
+            _walkAvatarHasUploadedSkin = false;
+            _walkAvatarUploadedSkinVersion = -1;
+            _walkAvatarUploadedSkinPoseHash = 0;
+        }
+
         private void DisposeWalkAvatarResources()
         {
             _activeWalkAvatar = null;

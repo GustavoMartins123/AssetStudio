@@ -539,6 +539,23 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     internal long CoalescedBarrierCalls => _coalescedBarrierCalls;
     internal VulkanMemoryAllocator MemoryAllocator => _context.MemoryAllocator;
     internal bool TrySavePipelineCache(string? pathOverride = null) => _context.TrySavePipelineCache(pathOverride);
+    internal bool TrySavePipelineCacheIfDirty(string? pathOverride = null) => _context.TrySavePipelineCacheIfDirty(pathOverride);
+    internal bool IsPipelineCacheDirty => _context.IsPipelineCacheDirty;
+
+    internal int TrimUnusedMemory()
+    {
+        if (_disposed)
+        {
+            return 0;
+        }
+
+        using (_context.EnterScope())
+        {
+            _context.PollCompletedSlots();
+            DrainDeferredDestroys(forceAll: false);
+            return _context.TrimEmptyMemorySlabs();
+        }
+    }
 
     private void OnContextSlotCompleted(int completedSlot, ulong completedBatchSeq)
     {
@@ -830,6 +847,16 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         WaitForCompute();
         FlushPendingCommands();
         _context.WaitAllInFlightSubmits();
+        if (_deferredDestroyTextures.Count > 0)
+        {
+            _context.WaitQueueIdle();
+            for (int i = 0; i < _deferredDestroyTextures.Count; i++)
+            {
+                DestroyTextureResource(_deferredDestroyTextures[i]);
+            }
+            _deferredDestroyTextures.Clear();
+        }
+        DrainDeferredDestroys(forceAll: true);
     }
 
     public nint GetTextureSharedHandle(GpuTextureHandle handle)
@@ -912,25 +939,35 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
     public void PrepareSharedTextureForPresent(GpuTextureHandle handle) => SubmitSharedTextureForPresent(handle);
 
-    internal void WaitForSharedTextureConsumer(GpuTextureHandle handle)
+    internal void WaitForSharedTextureConsumer(GpuTextureHandle handle) =>
+        _ = WaitForSharedTextureConsumerIfNeeded(handle);
+
+    internal bool WaitForSharedTextureConsumerIfNeeded(GpuTextureHandle handle)
     {
         var exp = GetTexture(handle).ExportedImage
             ?? throw new InvalidOperationException("The Vulkan present texture is not exportable.");
-        if (!exp.AwaitPresentCompleteSemaphore) return;
+        if (!exp.AwaitPresentCompleteSemaphore) return false;
         _context.EnqueueSemaphoreWait(exp.PresentCompleteSemaphore);
         exp.AwaitPresentCompleteSemaphore = false;
+        return true;
     }
 
-    internal void DiscardSharedTexturePresentation(GpuTextureHandle handle)
+    internal void DiscardSharedTexturePresentation(GpuTextureHandle handle) =>
+        _ = DiscardSharedTexturePresentationAndCheckWait(handle);
+
+    internal bool DiscardSharedTexturePresentationAndCheckWait(GpuTextureHandle handle)
     {
         var exp = GetTexture(handle).ExportedImage
             ?? throw new InvalidOperationException("The Vulkan present texture is not exportable.");
+        bool waited = false;
         if (exp.RenderFinishedSemaphorePendingWait)
         {
             _context.EnqueueSemaphoreWait(exp.RenderFinishedSemaphore);
             exp.RenderFinishedSemaphorePendingWait = false;
+            waited = true;
         }
         exp.State = VulkanPresentSlotState.Idle;
+        return waited;
     }
 
     internal bool SubmitSharedTextureForPresent(GpuTextureHandle handle)
@@ -954,6 +991,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             (uint)tex.Desc.MipLevels,
             tex.ArrayLayers);
         tex.CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        tex.LastUsedInBatchSeq = _batchSeq;
 
         bool useSemaphores = exp.CanUseExternalSemaphoreSync;
         ulong waitSem = useSemaphores && exp.AwaitPresentCompleteSemaphore ? exp.PresentCompleteSemaphore : 0UL;
@@ -2469,6 +2507,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
             CheckResult(_dev.CreateComputePipelines(_context.Device, _context.PipelineCache, 1, &createInfo, null, &pipeline),
                 "vkCreateComputePipelines");
+            _context.MarkPipelineCacheDirty();
 
             int id = _nextHandleId++;
             _computePipelines.Add(id, new VkComputePipelineResource(
@@ -5304,6 +5343,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 ulong vkPipe = 0;
                 CheckResult(_dev.CreateGraphicsPipelines(_context.Device, _context.PipelineCache, 1, &gpInfo, null, &vkPipe),
                     "vkCreateGraphicsPipelines");
+                _context.MarkPipelineCacheDirty();
                 pipeline.CompiledVariants[variantKey] = vkPipe;
                 return vkPipe;
             }
@@ -7658,14 +7698,8 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         });
     }
 
-    public void DestroyTexture(GpuTextureHandle handle)
+    private void DetachTextureFromActiveState(VkTextureResource resource)
     {
-        WaitForCompute();
-        if (_disposed || !handle.IsValid || !_textures.Remove(handle.Id, out var resource))
-        {
-            return;
-        }
-
         if (resource.HasPendingColorClear || resource.HasPendingDepthClear)
         {
             resource.HasPendingColorClear = false;
@@ -7697,6 +7731,46 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             InvalidatePersistentBindlessView(resource.AttachmentView);
         }
+    }
+
+    internal void DestroyExportedTextureDeferred(GpuTextureHandle handle, bool queuedFenceLessWait)
+    {
+        WaitForCompute();
+        if (_disposed || !handle.IsValid || !_textures.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        DetachTextureFromActiveState(resource);
+        if (queuedFenceLessWait)
+        {
+            // A fence-less semaphore wait was submitted after the last fenced batch; defer
+            // destruction until the next fenced batch completes (or explicit Flush/Dispose).
+            _deferredDestroyTextures.Add(resource);
+        }
+        else
+        {
+            EnqueueDeferredDestroy(new DeferredDestroyEntry
+            {
+                Kind = DeferredDestroyKind.Texture,
+                LastUsedBatchSeq = resource.LastUsedInBatchSeq,
+                Texture = resource
+            });
+        }
+        _bindingGeneration++;
+        _bindlessBindingGeneration++;
+    }
+
+    public void DestroyTexture(GpuTextureHandle handle)
+    {
+        WaitForCompute();
+        if (_disposed || !handle.IsValid || !_textures.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        DetachTextureFromActiveState(resource);
+        ulong retireSeq = resource.LastUsedInBatchSeq;
 
         // For exported zero-copy images, wait for GPU completion before destroying external sync/memory objects.
         if (resource.ExportedImage != null)

@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +21,7 @@ internal interface ID3D11PreviewSurfaceBackend
     IImportedGpuResource ImportImage(IPlatformHandle handle, PlatformGraphicsExternalImageProperties properties);
     Task UpdateWithKeyedMutexAsync(IImportedGpuResource image, uint acquireIndex, uint releaseIndex);
     void SetVisualSize(double width, double height);
+    void SetVisualBounds(double offsetX, double offsetY, double width, double height);
     void SetVisualOpacity(float opacity);
     void DisposeSurface();
 }
@@ -59,10 +61,15 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             (_surface ?? throw new ObjectDisposedException(nameof(PreviewGpuSurface)))
                 .UpdateWithKeyedMutexAsync(((AvaloniaImportedD3D11Image)image).Inner, acquireIndex, releaseIndex);
 
-        public void SetVisualSize(double width, double height)
+        public void SetVisualSize(double width, double height) => SetVisualBounds(0, 0, width, height);
+
+        public void SetVisualBounds(double offsetX, double offsetY, double width, double height)
         {
             if (_visual != null)
+            {
+                _visual.Offset = new Vector3D(offsetX, offsetY, 0);
                 _visual.Size = new Vector(width, height);
+            }
         }
 
         public void SetVisualOpacity(float opacity)
@@ -86,17 +93,27 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
 
     private readonly Control? _owner;
     private readonly Func<(double Width, double Height)>? _boundsProvider;
+    private readonly Func<double>? _renderScalingProvider;
     private ID3D11PreviewSurfaceBackend? _d3d11Backend;
     private (nint Handle, int Width, int Height, IImportedGpuResource? Image)[] _images =
         new (nint, int, int, IImportedGpuResource?)[InitialSlotCapacity];
     private VulkanCompositionSurface? _vulkan;
     private Task _update = Task.CompletedTask;
     private readonly SemaphoreSlim _presentGate = new(1, 1);
+    private readonly object _staleDisposalSync = new();
+    private readonly List<Task> _pendingStaleDisposals = new();
     private ShaderPreviewBackendKind? _backendKind;
     private bool _sizeHandlerAttached;
     private bool _disposed;
+    private double _lastVisualOffsetX = double.NaN;
+    private double _lastVisualOffsetY = double.NaN;
     private double _lastVisualWidth = -1;
     private double _lastVisualHeight = -1;
+    private int _presentedPixelWidth;
+    private int _presentedPixelHeight;
+    private double _presentedRenderScaling = 1.0;
+    private double _presentedSettledWidth;
+    private double _presentedSettledHeight;
     private bool? _lastVisible;
 
     internal PreviewGpuSurface(Control owner)
@@ -106,11 +123,13 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
 
     internal PreviewGpuSurface(
         ID3D11PreviewSurfaceBackend backend,
-        Func<(double Width, double Height)>? boundsProvider = null)
+        Func<(double Width, double Height)>? boundsProvider = null,
+        Func<double>? renderScalingProvider = null)
     {
         _d3d11Backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _backendKind = ShaderPreviewBackendKind.Direct3D11;
         _boundsProvider = boundsProvider;
+        _renderScalingProvider = renderScalingProvider;
     }
 
     internal long? AdapterLuid { get; private set; }
@@ -122,6 +141,11 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     {
         get
         {
+            if (_vulkan != null)
+            {
+                return _vulkan.CachedSlotCount;
+            }
+
             int count = 0;
             for (int i = 0; i < _images.Length; i++)
             {
@@ -178,8 +202,14 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         var visual = compositor.CreateSurfaceVisual();
         visual.Surface = surface;
         _d3d11Backend = new AvaloniaD3D11PreviewSurfaceBackend(_owner, interop, surface, visual);
+        _lastVisualOffsetX = double.NaN;
+        _lastVisualOffsetY = double.NaN;
         _lastVisualWidth = -1;
         _lastVisualHeight = -1;
+        _presentedPixelWidth = 0;
+        _presentedPixelHeight = 0;
+        _presentedSettledWidth = 0;
+        _presentedSettledHeight = 0;
         _lastVisible = null;
         _owner.SizeChanged += Owner_SizeChanged;
         _sizeHandlerAttached = true;
@@ -189,33 +219,121 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
 
     private void Owner_SizeChanged(object? sender, SizeChangedEventArgs e) => Resize();
 
+    private double GetCurrentRenderScaling()
+    {
+        if (_owner != null)
+        {
+            double scale = TopLevel.GetTopLevel(_owner)?.RenderScaling ?? 1.0;
+            return double.IsFinite(scale) && scale > 0.01 ? scale : 1.0;
+        }
+        if (_renderScalingProvider != null)
+        {
+            double scale = _renderScalingProvider();
+            return double.IsFinite(scale) && scale > 0.01 ? scale : 1.0;
+        }
+        return 1.0;
+    }
+
+    internal static (double OffsetX, double OffsetY, double Width, double Height, bool MatchedHost) ComputeAspectPreservingVisualBounds(
+        double hostWidth,
+        double hostHeight,
+        double currentRenderScaling,
+        int presentedPixelWidth,
+        int presentedPixelHeight,
+        double presentedRenderScaling,
+        double presentedSettledWidth,
+        double presentedSettledHeight,
+        double minDimension = 0.0)
+    {
+        double safeHostW = double.IsFinite(hostWidth) && hostWidth > 0 ? Math.Max(minDimension, hostWidth) : minDimension;
+        double safeHostH = double.IsFinite(hostHeight) && hostHeight > 0 ? Math.Max(minDimension, hostHeight) : minDimension;
+        if (presentedPixelWidth <= 0 || presentedPixelHeight <= 0)
+        {
+            return (0.0, 0.0, safeHostW, safeHostH, true);
+        }
+
+        double safeCurrentScale = double.IsFinite(currentRenderScaling) && currentRenderScaling > 0.01 ? currentRenderScaling : 1.0;
+        double safePresentedScale = double.IsFinite(presentedRenderScaling) && presentedRenderScaling > 0.01 ? presentedRenderScaling : safeCurrentScale;
+        double nativeW = Math.Max(minDimension, presentedPixelWidth / safePresentedScale);
+        double nativeH = Math.Max(minDimension, presentedPixelHeight / safePresentedScale);
+
+        if (safeHostW > 0 && safeHostH > 0)
+        {
+            var (expectedW, expectedH) = MeshPreviewControl.ComputeSceneShaderTargetSize(safeHostW, safeHostH, safeCurrentScale, isInteractiveQuality: false);
+            bool matchesClampedTarget = Math.Abs(expectedW - presentedPixelWidth) <= 1
+                && Math.Abs(expectedH - presentedPixelHeight) <= 1;
+            bool matchesDirectLogical = Math.Abs(nativeW - safeHostW) <= 1.5
+                && Math.Abs(nativeH - safeHostH) <= 1.5;
+            if (matchesClampedTarget || matchesDirectLogical)
+            {
+                return (0.0, 0.0, safeHostW, safeHostH, true);
+            }
+        }
+
+        if (presentedSettledWidth > 0 && presentedSettledHeight > 0)
+        {
+            double frameAspect = presentedPixelWidth / (double)presentedPixelHeight;
+            double settledAspect = presentedSettledWidth / presentedSettledHeight;
+            if (Math.Abs(frameAspect - settledAspect) / Math.Max(frameAspect, settledAspect) <= 0.015)
+            {
+                return (0.0, 0.0, Math.Max(minDimension, presentedSettledWidth), Math.Max(minDimension, presentedSettledHeight), false);
+            }
+        }
+
+        return (0.0, 0.0, nativeW, nativeH, false);
+    }
+
     internal void Resize()
     {
         if (_d3d11Backend == null)
             return;
 
-        double width;
-        double height;
+        double hostWidth;
+        double hostHeight;
         if (_owner != null)
         {
-            width = _owner.Bounds.Width;
-            height = _owner.Bounds.Height;
+            hostWidth = _owner.Bounds.Width;
+            hostHeight = _owner.Bounds.Height;
         }
         else if (_boundsProvider != null)
         {
-            (width, height) = _boundsProvider();
+            (hostWidth, hostHeight) = _boundsProvider();
         }
         else
         {
             return;
         }
 
-        if (width == _lastVisualWidth && height == _lastVisualHeight)
-            return;
+        var (offsetX, offsetY, width, height, matchedHost) = ComputeAspectPreservingVisualBounds(
+            hostWidth,
+            hostHeight,
+            GetCurrentRenderScaling(),
+            _presentedPixelWidth,
+            _presentedPixelHeight,
+            _presentedRenderScaling,
+            _presentedSettledWidth,
+            _presentedSettledHeight,
+            minDimension: 0.0);
 
+        if (matchedHost && _presentedPixelWidth > 0 && _presentedPixelHeight > 0)
+        {
+            _presentedSettledWidth = width;
+            _presentedSettledHeight = height;
+        }
+
+        if (offsetX == _lastVisualOffsetX
+            && offsetY == _lastVisualOffsetY
+            && width == _lastVisualWidth
+            && height == _lastVisualHeight)
+        {
+            return;
+        }
+
+        _lastVisualOffsetX = offsetX;
+        _lastVisualOffsetY = offsetY;
         _lastVisualWidth = width;
         _lastVisualHeight = height;
-        _d3d11Backend.SetVisualSize(width, height);
+        _d3d11Backend.SetVisualBounds(offsetX, offsetY, width, height);
     }
 
     internal void SetVisible(bool visible)
@@ -247,6 +365,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             throw new InvalidOperationException("The Direct3D 11 preview surface is unavailable.");
         if (handle == 0 || width < 1 || height < 1 || slot < 0)
             throw new ArgumentException("Invalid shared preview texture.");
+        List<IImportedGpuResource>? detachedStale = null;
         await _presentGate.WaitAsync().ConfigureAwait(true);
         try
         {
@@ -260,16 +379,16 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             var image = _images[slot];
             if (image.Image == null || image.Handle != handle || image.Width != width || image.Height != height)
             {
+                // Detach stale slots first without awaiting disposal so the new frame imports & presents immediately.
                 for (int i = 0; i < _images.Length; i++)
                 {
                     if (_images[i].Image == null)
                         continue;
                     if (i == slot || _images[i].Width != width || _images[i].Height != height)
                     {
-                        var stale = _images[i].Image;
+                        detachedStale ??= new List<IImportedGpuResource>(4);
+                        detachedStale.Add(_images[i].Image!);
                         _images[i] = default;
-                        await stale!.DisposeAsync().ConfigureAwait(true);
-                        ObjectDisposedException.ThrowIf(_disposed, this);
                     }
                 }
 
@@ -281,6 +400,15 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 var imported = backend.ImportImage(new PlatformHandle(handle, SharedTexture), properties);
                 _images[slot] = image = (handle, width, height, imported);
             }
+
+            if (_presentedPixelWidth != width || _presentedPixelHeight != height)
+            {
+                _presentedPixelWidth = width;
+                _presentedPixelHeight = height;
+                _presentedSettledWidth = 0;
+                _presentedSettledHeight = 0;
+            }
+            _presentedRenderScaling = GetCurrentRenderScaling();
             Resize();
             _update = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
             await _update.ConfigureAwait(true);
@@ -289,6 +417,78 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         finally
         {
             _presentGate.Release();
+            if (detachedStale is { Count: > 0 })
+            {
+                ScheduleStaleDisposals(detachedStale);
+            }
+        }
+    }
+
+    private void ScheduleStaleDisposals(List<IImportedGpuResource> staleResources)
+    {
+        List<Task>? asyncTasks = null;
+        for (int i = 0; i < staleResources.Count; i++)
+        {
+            try
+            {
+                var vt = staleResources[i].DisposeAsync();
+                if (!vt.IsCompletedSuccessfully)
+                {
+                    asyncTasks ??= new List<Task>(staleResources.Count);
+                    asyncTasks.Add(vt.AsTask());
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        if (asyncTasks is not { Count: > 0 })
+        {
+            return;
+        }
+
+        Task combined = Task.WhenAll(asyncTasks);
+        lock (_staleDisposalSync)
+        {
+            _pendingStaleDisposals.Add(combined);
+        }
+
+        _ = combined.ContinueWith(
+            static (completed, state) =>
+            {
+                _ = completed.Exception;
+                var self = (PreviewGpuSurface)state!;
+                lock (self._staleDisposalSync)
+                {
+                    self._pendingStaleDisposals.Remove(completed);
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private async Task DrainPendingStaleDisposalsAsync()
+    {
+        Task[]? pending;
+        lock (_staleDisposalSync)
+        {
+            if (_pendingStaleDisposals.Count == 0)
+            {
+                return;
+            }
+            pending = _pendingStaleDisposals.ToArray();
+            _pendingStaleDisposals.Clear();
+        }
+
+        try
+        {
+            await Task.WhenAll(pending).ConfigureAwait(true);
+        }
+        catch
+        {
         }
     }
 
@@ -303,6 +503,10 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         await _presentGate.WaitAsync().ConfigureAwait(true);
         try
         {
+            _presentedPixelWidth = 0;
+            _presentedPixelHeight = 0;
+            _presentedSettledWidth = 0;
+            _presentedSettledHeight = 0;
             if (!_update.IsCompleted)
             {
                 try
@@ -325,6 +529,8 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         {
             _presentGate.Release();
         }
+
+        await DrainPendingStaleDisposalsAsync().ConfigureAwait(true);
     }
 
     public async ValueTask DisposeAsync()
@@ -342,8 +548,14 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             _d3d11Backend?.DisposeSurface();
             _d3d11Backend = null;
             _backendKind = null;
+            _lastVisualOffsetX = double.NaN;
+            _lastVisualOffsetY = double.NaN;
             _lastVisualWidth = -1;
             _lastVisualHeight = -1;
+            _presentedPixelWidth = 0;
+            _presentedPixelHeight = 0;
+            _presentedSettledWidth = 0;
+            _presentedSettledHeight = 0;
             _lastVisible = null;
             if (_vulkan != null)
             {

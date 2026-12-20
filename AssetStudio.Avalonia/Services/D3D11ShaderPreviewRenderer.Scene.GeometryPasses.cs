@@ -587,14 +587,25 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
             }
-            else if (bindState.LastFallbackSampler != matSampler)
+            else
             {
-                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
-                bindState.LastFallbackSampler = matSampler;
+                if (bindState.LastFallbackSampler != matSampler)
+                {
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                    bindState.LastFallbackSampler = matSampler;
+                }
+                if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+                {
+                    BindCurrentFallbackFrameCb(ref bindState);
+                }
             }
 
             var specImg = firstDrawCtx.SpecCube.Image.IsValid ? firstDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
             BindPbrReflection(frameCtx, firstMat, in firstDrawCtx, specImg, ref bindState);
+            if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+            {
+                BindCurrentFallbackFrameCb(ref bindState);
+            }
             if (firstMat.HdrpLit is { } lit) BindHdrpLitMaterial(frameCtx, lit);
 
             _device.SetStructuredBuffer(ShaderPreviewProgramKind.Vertex, VulkanDxbcToSpirVTranslator.FallbackMdiDrawDataSlot, _vkMdiDrawDataBuffer);
@@ -652,6 +663,28 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 RecordVulkanMdiTelemetry(itemCount, bindlessActive: bindless, indirectCountActive: false, commandCount: drawCount);
             }
             LastFrameDrawCallCount++;
+        }
+
+        private void ResetVulkanMdiSceneBuffers()
+        {
+            if (_device is VulkanPreviewDevice vkDevice && _vkMdiIndirectBuffer.IsValid)
+            {
+                vkDevice.DestroyIndirectArgumentsBuffer(_vkMdiIndirectBuffer);
+            }
+            ReleaseBuffer(_vkMdiDrawDataBuffer);
+
+            _vkBindlessSlotByHandle.Clear();
+            _vkBindlessSlots.Clear();
+
+            _vkMdiDrawDataBuffer = default;
+            _vkMdiDrawCapacity = 0;
+            _vkMdiDrawCursor = 0;
+            _vkMdiIndirectBuffer = default;
+            _vkMdiCmdCapacity = 0;
+            _vkMdiCmdCursor = 0;
+            _vkMdiArenaFrameSeq = -1;
+            _cpuFallbackMdiDraws = Array.Empty<FallbackMdiDrawData>();
+            _cpuMdiCommands = Array.Empty<uint>();
         }
 
         private void DisposeVulkanMdiResources()
@@ -1060,6 +1093,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 SeedVulkanBindlessDefaultTextures(vkDevice!);
             }
             int fbSliceAlignedBytes = AlignCbRingSize(Unsafe.SizeOf<FallbackObjectCb>());
+            int frameCbHeadroomBytes = AlignCbRingSize(Unsafe.SizeOf<SceneFrameCb>()) * 4;
+            int chunkRingBudget = Math.Max(CbRingMaxSliceBytes, _cbRingCapacity - frameCbHeadroomBytes);
             int totalCount = span.Length;
             int cursor = 0;
 
@@ -1295,7 +1330,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
 
-                    if (chunkCount > 0 && chunkNeededBytes + itemBytes > _cbRingCapacity)
+                    if (chunkCount > 0 && chunkNeededBytes + itemBytes > chunkRingBudget)
                     {
                         if (isVulkanMdiBatch)
                         {
@@ -3332,6 +3367,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             bindState.LastFallbackMaterialKey = int.MinValue;
             bool rebindPerDrawCbSlot = _device.BackendKind == ShaderPreviewBackendKind.OpenGL;
             bool allowInstancing = UsesInstancedDrawing;
+            int frameCbHeadroomBytes = AlignCbRingSize(Unsafe.SizeOf<SceneFrameCb>()) * 4;
+            int chunkRingBudget = Math.Max(CbRingMaxSliceBytes, _cbRingCapacity - frameCbHeadroomBytes);
             var span = CollectionsMarshal.AsSpan(items);
             int totalCount = span.Length;
             int cursor = 0;
@@ -3407,7 +3444,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                         }
                     }
 
-                    if (chunkCount > 0 && chunkNeededBytes + itemBytes > _cbRingCapacity)
+                    if (chunkCount > 0 && chunkNeededBytes + itemBytes > chunkRingBudget)
                     {
                         break;
                     }

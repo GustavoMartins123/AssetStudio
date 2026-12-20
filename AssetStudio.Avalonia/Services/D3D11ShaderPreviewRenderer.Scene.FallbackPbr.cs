@@ -1298,10 +1298,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
             }
-            else if (bindState.LastFallbackSampler != matSampler)
+            else
             {
-                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
-                bindState.LastFallbackSampler = matSampler;
+                if (bindState.LastFallbackSampler != matSampler)
+                {
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                    bindState.LastFallbackSampler = matSampler;
+                }
+                if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+                {
+                    BindCurrentFallbackFrameCb(ref bindState);
+                }
             }
 
             // Bind per-material textures only when material key changes.
@@ -1322,6 +1329,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             // Bind SpecCube0 only when probe/environment cubemap changes.
             var specImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
             BindPbrReflection(frameCtx, material, in drawCtx, specImg, ref bindState);
+            if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+            {
+                BindCurrentFallbackFrameCb(ref bindState);
+            }
 
             // Bind Lightmap textures only when lightmap index changes.
             int effectiveLmIdx = drawCtx.Lightmap?.Index ?? -1;
@@ -1419,10 +1430,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
             }
-            else if (bindState.LastFallbackSampler != matSampler)
+            else
             {
-                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
-                bindState.LastFallbackSampler = matSampler;
+                if (bindState.LastFallbackSampler != matSampler)
+                {
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                    bindState.LastFallbackSampler = matSampler;
+                }
+                if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+                {
+                    BindCurrentFallbackFrameCb(ref bindState);
+                }
             }
 
             if (bindState.LastFallbackMaterialKey != first.MaterialKey)
@@ -1441,6 +1459,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var specImg = firstDrawCtx.SpecCube.Image.IsValid ? firstDrawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
             BindPbrReflection(frameCtx, material, in firstDrawCtx, specImg, ref bindState);
+            if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+            {
+                BindCurrentFallbackFrameCb(ref bindState);
+            }
 
             int effectiveLmIdx = firstDrawCtx.Lightmap?.Index ?? -1;
             if (bindState.LastLightmapIndex != effectiveLmIdx)
@@ -1631,10 +1653,17 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 bindState.LastLightmapIndex = int.MinValue;
                 bindState.LastSpecCubeImage = default;
             }
-            else if (bindState.LastFallbackSampler != matSampler)
+            else
             {
-                _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
-                bindState.LastFallbackSampler = matSampler;
+                if (bindState.LastFallbackSampler != matSampler)
+                {
+                    _device.SetSampler(ShaderPreviewProgramKind.Pixel, SceneRendererBuiltinShaders.FallbackLinearSamplerSlot, matSampler);
+                    bindState.LastFallbackSampler = matSampler;
+                }
+                if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+                {
+                    BindCurrentFallbackFrameCb(ref bindState);
+                }
             }
 
             if (bindState.LastFallbackMaterialKey != materialKey)
@@ -1653,6 +1682,10 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             var specImg = drawCtx.SpecCube.Image.IsValid ? drawCtx.SpecCube.Image : frameCtx.DefaultSpecCube.Image;
             BindPbrReflection(frameCtx, material, in drawCtx, specImg, ref bindState);
+            if (_fallbackFrameRingValidSeq != _renderCallSeq && EnsureCbRingBuffer())
+            {
+                BindCurrentFallbackFrameCb(ref bindState);
+            }
 
             int effectiveLmIdx = drawCtx.Lightmap?.Index ?? -1;
             if (bindState.LastLightmapIndex != effectiveLmIdx)
@@ -1883,6 +1916,29 @@ internal sealed partial class D3D11ShaderPreviewRenderer
                 [sub]);
             var sampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: wrapMode));
             return new ShaderPreviewRenderer.GpuTexture(img, sampler);
+        }
+
+        private void ResetFallbackPbrSceneState()
+        {
+            for (int slot = 0; slot < _fallbackSlotHighWater; slot++)
+            {
+                ReleaseHdrpLit(_denseFallbackMaterials[slot]);
+            }
+            foreach (var sampler in _fallbackMaterialSamplers.Values)
+            {
+                ReleaseSampler(sampler);
+            }
+            _fallbackMaterialSamplers.Clear();
+            Array.Clear(_denseFallbackMaterials, 0, _fallbackSlotHighWater);
+            Array.Fill(_fallbackPosDirectSlots, -1);
+            Array.Fill(_fallbackNegDirectSlots, -1);
+            _fallbackOverflowSlots.Clear();
+            _freeFallbackSlots.Clear();
+            _fallbackSlotHighWater = 0;
+            _fallbackMaterialCount = 0;
+            _fallbackSceneTextures.Clear();
+            _fallbackFrameRingSlice = default;
+            _fallbackFrameRingValidSeq = -1;
         }
 
         private void DisposeFallbackPbrResources()

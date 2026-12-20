@@ -517,6 +517,26 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         return next.Task;
     }
 
+    /// <summary>
+    /// Cancels pending uploads/renders for the outgoing scene and schedules an in-place GPU scene
+    /// reset on the worker thread, keeping the graphics device, pipeline cache, builtin pipelines,
+    /// viewport targets, and present ring alive for instant scene-to-scene switching.
+    /// </summary>
+    internal Task ResetSceneAsync(CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return Task.FromCanceled(cancellationToken);
+        }
+
+        ClearPendingWork();
+        return ScheduleInteractiveAsync(static renderer =>
+        {
+            renderer.ResetScene();
+            return true;
+        }, cancellationToken);
+    }
+
     public void ClearPendingWork()
     {
         List<UploadWorkItem>? canceledUploads = null;

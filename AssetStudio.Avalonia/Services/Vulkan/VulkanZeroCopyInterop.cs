@@ -979,10 +979,23 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
 {
     internal const int DefaultSlotCount = 3;
 
+    private sealed class RetiredSlotEntry(
+        GpuTextureHandle texture,
+        long generationId,
+        long frameSequence,
+        bool isZeroCopyMode)
+    {
+        public GpuTextureHandle Texture { get; } = texture;
+        public long GenerationId { get; } = generationId;
+        public long FrameSequence { get; set; } = frameSequence;
+        public bool IsZeroCopyMode { get; } = isZeroCopyMode;
+    }
+
     private readonly VulkanPreviewDevice _device;
     private readonly int _slotCount;
     private readonly GpuTextureHandle[] _slots;
     private readonly long[] _pendingFrames;
+    private readonly List<RetiredSlotEntry> _retiredSlots = new();
     private readonly byte[]?[] _fallbackBuffers;
     private int _width;
     private int _height;
@@ -1016,10 +1029,32 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
     internal int Width => _width;
     internal int Height => _height;
     internal int SlotCount => _slotCount;
+    internal int RetiredSlotCount => _retiredSlots.Count;
+    internal int PendingFrameCount => CountPendingFrames();
     internal bool IsZeroCopyActive => _isZeroCopyMode;
     internal bool UsesExternalSemaphores =>
         _isZeroCopyMode && _device.Capabilities.SupportsZeroCopyExternalSemaphores && _consumerSupportsExternalSemaphores;
     internal string? FallbackReason => _fallbackReason;
+
+    private int CountPendingFrames()
+    {
+        int pending = 0;
+        for (int i = 0; i < _pendingFrames.Length; i++)
+        {
+            if (_pendingFrames[i] != 0)
+            {
+                pending++;
+            }
+        }
+        for (int i = 0; i < _retiredSlots.Count; i++)
+        {
+            if (_retiredSlots[i].FrameSequence != 0)
+            {
+                pending++;
+            }
+        }
+        return pending;
+    }
 
     internal void SetConsumerExternalSemaphoreSupport(bool supported)
     {
@@ -1063,9 +1098,9 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             return;
         }
 
-        if (_pendingFrames.AsSpan().ContainsAnyExcept(0L))
+        if (CountPendingFrames() >= _slotCount)
             throw new VulkanPresentBusyException();
-        ReleaseSlotsInternal();
+        RetireActiveSlotsForResize();
         _resizeCount++;
 
         Array.Clear(_fallbackBuffers);
@@ -1083,6 +1118,10 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         if (_width <= 0 || _height <= 0)
         {
             throw new InvalidOperationException("Call EnsureSize before acquiring a Vulkan present slot.");
+        }
+        if (CountPendingFrames() >= _slotCount)
+        {
+            throw new VulkanPresentBusyException();
         }
 
         for (int i = 0; i < _slotCount; i++)
@@ -1115,10 +1154,41 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
         _slots[packet.SlotIndex] == packet.VulkanTexture && packet.GenerationId != 0 &&
         _device.GetZeroCopyGenerationId(packet.VulkanTexture) == packet.GenerationId;
 
+    private bool TryFindRetiredPendingIndex(in VulkanZeroCopyFramePacket packet, out int retiredIndex)
+    {
+        retiredIndex = -1;
+        if (_disposed || !packet.IsZeroCopy || packet.FrameSequence == 0 || packet.GenerationId == 0 || _retiredSlots.Count == 0)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < _retiredSlots.Count; i++)
+        {
+            var entry = _retiredSlots[i];
+            if (entry.IsZeroCopyMode
+                && entry.FrameSequence == packet.FrameSequence
+                && entry.Texture == packet.VulkanTexture
+                && entry.GenerationId == packet.GenerationId)
+            {
+                retiredIndex = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
     internal bool TryExportSlot(in VulkanZeroCopyFramePacket packet, out PreviewZeroCopyExportInfo exportInfo)
     {
         exportInfo = default;
-        return IsPending(packet) && _device.TryExportTextureZeroCopy(packet.VulkanTexture, out exportInfo);
+        if (IsPending(packet))
+        {
+            return _device.TryExportTextureZeroCopy(packet.VulkanTexture, out exportInfo);
+        }
+        if (TryFindRetiredPendingIndex(packet, out int retiredIdx))
+        {
+            return _device.TryExportTextureZeroCopy(_retiredSlots[retiredIdx].Texture, out exportInfo);
+        }
+        return false;
     }
 
     internal VulkanZeroCopyFramePacket EndFrameAndBuildPacket(int slotIndex)
@@ -1187,29 +1257,70 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
 
     internal bool FlushSlotForNonSemaphoreConsumer(in VulkanZeroCopyFramePacket packet)
     {
-        if (!IsPending(packet)) return false;
-        _device.FlushSharedTextureForFenceConsumer(packet.VulkanTexture);
-        _consumerSupportsExternalSemaphores = false;
-        DisableExternalSemaphoresOnAllSlots();
-        return true;
+        if (IsPending(packet))
+        {
+            _device.FlushSharedTextureForFenceConsumer(packet.VulkanTexture);
+            _consumerSupportsExternalSemaphores = false;
+            DisableExternalSemaphoresOnAllSlots();
+            return true;
+        }
+        if (TryFindRetiredPendingIndex(packet, out int retiredIdx))
+        {
+            _device.FlushSharedTextureForFenceConsumer(_retiredSlots[retiredIdx].Texture);
+            _consumerSupportsExternalSemaphores = false;
+            DisableExternalSemaphoresOnAllSlots();
+            return true;
+        }
+        return false;
     }
 
     internal bool NotifyConsumerCompleted(in VulkanZeroCopyFramePacket packet, bool consumerSignaledExternalSemaphore)
     {
-        if (!IsPending(packet)) return false;
-        if (consumerSignaledExternalSemaphore != (packet.UsesExternalSemaphores && _consumerSupportsExternalSemaphores))
-            throw new InvalidOperationException("The viewport did not use the agreed Vulkan synchronization mode.");
-        _device.CompleteSharedTexturePresent(packet.VulkanTexture, consumerSignaledExternalSemaphore);
-        _pendingFrames[packet.SlotIndex] = 0;
-        return true;
+        if (IsPending(packet))
+        {
+            if (consumerSignaledExternalSemaphore != (packet.UsesExternalSemaphores && _consumerSupportsExternalSemaphores))
+                throw new InvalidOperationException("The viewport did not use the agreed Vulkan synchronization mode.");
+            _device.CompleteSharedTexturePresent(packet.VulkanTexture, consumerSignaledExternalSemaphore);
+            _pendingFrames[packet.SlotIndex] = 0;
+            return true;
+        }
+
+        if (TryFindRetiredPendingIndex(packet, out int retiredIdx))
+        {
+            var entry = _retiredSlots[retiredIdx];
+            if (consumerSignaledExternalSemaphore != (packet.UsesExternalSemaphores && _consumerSupportsExternalSemaphores))
+                throw new InvalidOperationException("The viewport did not use the agreed Vulkan synchronization mode.");
+            _device.CompleteSharedTexturePresent(entry.Texture, consumerSignaledExternalSemaphore);
+            entry.FrameSequence = 0;
+            _retiredSlots.RemoveAt(retiredIdx);
+            bool waited = entry.IsZeroCopyMode && _device.WaitForSharedTextureConsumerIfNeeded(entry.Texture);
+            _device.DestroyExportedTextureDeferred(entry.Texture, waited);
+            return true;
+        }
+
+        return false;
     }
 
     internal bool DiscardFrame(in VulkanZeroCopyFramePacket packet)
     {
-        if (!IsPending(packet)) return false;
-        _device.DiscardSharedTexturePresentation(packet.VulkanTexture);
-        _pendingFrames[packet.SlotIndex] = 0;
-        return true;
+        if (IsPending(packet))
+        {
+            _device.DiscardSharedTexturePresentation(packet.VulkanTexture);
+            _pendingFrames[packet.SlotIndex] = 0;
+            return true;
+        }
+
+        if (TryFindRetiredPendingIndex(packet, out int retiredIdx))
+        {
+            var entry = _retiredSlots[retiredIdx];
+            bool waited = entry.IsZeroCopyMode && _device.DiscardSharedTexturePresentationAndCheckWait(entry.Texture);
+            entry.FrameSequence = 0;
+            _retiredSlots.RemoveAt(retiredIdx);
+            _device.DestroyExportedTextureDeferred(entry.Texture, waited);
+            return true;
+        }
+
+        return false;
     }
 
     private void DisableExternalSemaphoresOnAllSlots()
@@ -1221,26 +1332,103 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
                 _device.SetSharedTextureExternalSemaphoreSync(_slots[i], enabled: false);
             }
         }
+        for (int i = 0; i < _retiredSlots.Count; i++)
+        {
+            if (_retiredSlots[i].Texture.IsValid)
+            {
+                _device.SetSharedTextureExternalSemaphoreSync(_retiredSlots[i].Texture, enabled: false);
+            }
+        }
     }
 
     internal GpuTextureHandle GetSlotTexture(int slotIndex) => _slots[slotIndex];
 
-    private void ReleaseSlotsInternal()
+    private void RetireActiveSlotsForResize()
     {
         for (int i = 0; i < _slotCount; i++)
         {
-            if (_slots[i].IsValid)
+            var tex = _slots[i];
+            long pendingSeq = _pendingFrames[i];
+            _slots[i] = default;
+            _pendingFrames[i] = 0;
+            if (!tex.IsValid)
             {
-                if (_isZeroCopyMode)
-                {
-                    _device.WaitForSharedTextureConsumer(_slots[i]);
-                }
-                _device.DestroyTexture(_slots[i]);
-                _slots[i] = default;
+                continue;
+            }
+
+            if (pendingSeq != 0 && _isZeroCopyMode)
+            {
+                _retiredSlots.Add(new RetiredSlotEntry(
+                    tex,
+                    _device.GetZeroCopyGenerationId(tex),
+                    pendingSeq,
+                    _isZeroCopyMode));
+            }
+            else
+            {
+                bool waited = _isZeroCopyMode && _device.WaitForSharedTextureConsumerIfNeeded(tex);
+                _device.DestroyExportedTextureDeferred(tex, waited);
             }
         }
         _width = 0;
         _height = 0;
+    }
+
+    private void ReleaseAllSlotsOnDispose()
+    {
+        bool destroyedAnyExported = false;
+        for (int i = 0; i < _slotCount; i++)
+        {
+            var tex = _slots[i];
+            long pendingSeq = _pendingFrames[i];
+            _slots[i] = default;
+            _pendingFrames[i] = 0;
+            if (!tex.IsValid)
+            {
+                continue;
+            }
+
+            bool waited = false;
+            if (_isZeroCopyMode)
+            {
+                if (pendingSeq != 0)
+                {
+                    waited |= _device.DiscardSharedTexturePresentationAndCheckWait(tex);
+                }
+                waited |= _device.WaitForSharedTextureConsumerIfNeeded(tex);
+                destroyedAnyExported = true;
+            }
+            _device.DestroyExportedTextureDeferred(tex, waited);
+        }
+
+        for (int i = 0; i < _retiredSlots.Count; i++)
+        {
+            var entry = _retiredSlots[i];
+            if (!entry.Texture.IsValid)
+            {
+                continue;
+            }
+
+            bool waited = false;
+            if (entry.IsZeroCopyMode)
+            {
+                if (entry.FrameSequence != 0)
+                {
+                    waited |= _device.DiscardSharedTexturePresentationAndCheckWait(entry.Texture);
+                }
+                waited |= _device.WaitForSharedTextureConsumerIfNeeded(entry.Texture);
+                destroyedAnyExported = true;
+            }
+            _device.DestroyExportedTextureDeferred(entry.Texture, waited);
+        }
+        _retiredSlots.Clear();
+        _width = 0;
+        _height = 0;
+
+        if (destroyedAnyExported)
+        {
+            _device.Flush();
+        }
     }
 
     public void Dispose()
@@ -1250,7 +1438,7 @@ internal sealed class VulkanZeroCopyPresentRing : IDisposable
             return;
         }
         _disposed = true;
-        ReleaseSlotsInternal();
+        ReleaseAllSlotsOnDispose();
         Array.Clear(_fallbackBuffers);
     }
 }

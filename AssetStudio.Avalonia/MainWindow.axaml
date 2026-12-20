@@ -2414,6 +2414,7 @@
                                                   MaterialShaderFrame="{Binding PreviewSession.ShaderPreview.Frame}" />
                         <Border x:Name="SceneGpuPreviewHost"
                                 Background="Transparent"
+                                ClipToBounds="True"
                                 HorizontalAlignment="Stretch"
                                 VerticalAlignment="Stretch"
                                 IsVisible="False"

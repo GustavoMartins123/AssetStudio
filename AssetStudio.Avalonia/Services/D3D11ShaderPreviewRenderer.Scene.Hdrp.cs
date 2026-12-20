@@ -1242,6 +1242,9 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             _hdrpCookieScratchA = default;
             _hdrpCookieScratchB = default;
             _hdrpWhite2D = default;
+            if (_hdrpCookieBlit2DPipeline.IsValid) _device.DestroyGraphicsPipeline(_hdrpCookieBlit2DPipeline);
+            if (_hdrpCookieBlitCubeOctPipeline.IsValid) _device.DestroyGraphicsPipeline(_hdrpCookieBlitCubeOctPipeline);
+            if (_hdrpCookieDownsamplePipeline.IsValid) _device.DestroyGraphicsPipeline(_hdrpCookieDownsamplePipeline);
             _hdrpCookieBlit2DPipeline = default;
             _hdrpCookieBlitCubeOctPipeline = default;
             _hdrpCookieDownsamplePipeline = default;
@@ -7189,6 +7192,68 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             }
 
             _device.ClearBindings();
+        }
+
+        private void ResetHdrpSceneState()
+        {
+            ClearHdrpPrefilteredProbes();
+            _hdrpSkyCubemaps.Clear();
+            ReleaseHdrpDirectionalLights();
+            ReleaseBuffer(_hdrpLightBuffer);
+            ReleaseBuffer(_hdrpTileBuffer);
+            _hdrpLightBuffer = default;
+            _hdrpLightBufferBytes = 0;
+            _hdrpTileBuffer = default;
+            _hdrpTileBufferBytes = 0;
+            _hdrpTileLights = null;
+            _hdrpTileCamera = default;
+
+            ReleaseTexture(_hdrpActiveProbeCubeArray);
+            ReleaseBuffer(_hdrpActiveProbesBuffer);
+            _hdrpActiveProbeCubeArray = default;
+            _hdrpActiveProbesBuffer = default;
+            _hdrpActiveProbesBufferBytes = 0;
+            _hdrpProbeCandidatesScratch.Clear();
+
+            _hdrpBlackCube = default;
+            _hdrpBlackCubeArray = default;
+            _hdrpSkyBaked = false;
+            _hdrpSkyCacheKey = default;
+            _hdrpDpCachedSource = null;
+            _hdrpDpInitialized = false;
+
+            _hdrpDirShadowCached = false;
+            Array.Clear(_hdrpCascadeCache);
+            Array.Clear(_hdrpPunctualTileSlots);
+            _hdrpShadowCastersScratch.Clear();
+            _hdrpShadowLbvhCount = 0;
+            _hdrpShadowLbvhHash = 0;
+            for (int i = 0; i < _hdrpCascadeCulledIndices.Length; i++)
+            {
+                _hdrpCascadeCulledIndices[i].Clear();
+            }
+            for (int i = 0; i < _hdrpPunctualSphereIndices.Length; i++)
+            {
+                _hdrpPunctualSphereIndices[i].Clear();
+            }
+            _hdrpPunctualFaceIndices.Clear();
+            _hdrpShadowCasterPipelines.Clear();
+            _hdrpDepthPipelines.Clear();
+            _sharedHdrpShadowCasterFrameValues.Clear();
+            _hdrpPunctualCandidatesScratch.Clear();
+            _hdrpAllocatedPunctualScratch.Clear();
+
+            _hdrpDecalProjectors = [];
+            _visibleHdrpProjectorsScratch.Clear();
+            _anyVisibleHdrpEmissiveProjector = false;
+
+            _urpDecalProjectors = [];
+            _visibleUrpProjectorsScratch.Clear();
+            _urpDepthNormalsIndicesScratch.Clear();
+            _anyVisibleUrpDBufferProjector = false;
+            _anyVisibleUrpScreenSpaceProjector = false;
+            _anyVisibleUrpEmissiveProjector = false;
+            _urpDBufferDirty = false;
         }
 
         private void DisposeHdrpShadowAndDecalProjectorResources()

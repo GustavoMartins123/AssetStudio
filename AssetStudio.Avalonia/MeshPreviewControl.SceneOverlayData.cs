@@ -309,12 +309,10 @@ public partial class MeshPreviewControl
 
     private bool AppendNativeWalkAvatar()
     {
-        if (!IsWalkModeActive)
-        {
-            return false;
-        }
-
-        if (UsesNativeWalkAvatar)
+        if (!IsWalkModeActive
+            || !sceneWalkController.IsThirdPerson
+            || !NativeScenePresentationActive
+            || UsesNativeWalkAvatar)
         {
             return false;
         }
@@ -506,77 +504,80 @@ public partial class MeshPreviewControl
             var width = (float)Bounds.Width;
             var height = (float)Bounds.Height;
             projectedTriangles.Clear();
-            foreach (var triangle in overlays.Triangles)
+            if (overlays.Triangles.Count > 0)
             {
-                if (!TryProject(triangle.A, overlays.ViewProjection, width, height, out var a, out var za)
-                    || !TryProject(triangle.B, overlays.ViewProjection, width, height, out var b, out var zb)
-                    || !TryProject(triangle.C, overlays.ViewProjection, width, height, out var c, out var zc))
-                {
-                    continue;
-                }
-
-                float area = (float)((b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X));
-                if (MathF.Abs(area) < 0.01f)
-                {
-                    continue;
-                }
-
-                var normal = NumVec3.Cross(triangle.B - triangle.A, triangle.C - triangle.A);
-                if (normal.LengthSquared() < 1e-10f)
-                {
-                    continue;
-                }
-                normal = NumVec3.Normalize(normal);
-                var viewDirection = NumVec3.Normalize(overlays.CameraPosition - ((triangle.A + triangle.B + triangle.C) / 3f));
-                float facing = MathF.Max(0f, NumVec3.Dot(normal, viewDirection));
-                if (facing <= 0.0001f)
-                {
-                    normal = -normal;
-                }
                 owner.ResolveWalkCharacterLighting(
                     out var lightDirection,
                     out var lightColor,
                     out var ambientSky,
                     out var ambientGround);
-                float diffuse = MathF.Max(0f, NumVec3.Dot(normal, lightDirection));
-                var ambient = normal.Y >= 0f ? ambientSky : ambientGround;
-                float roughness = Math.Clamp(triangle.Roughness, 0.08f, 1f);
-                float metallic = Math.Clamp(triangle.Metallic, 0f, 1f);
-                var reflected = NumVec3.Reflect(-lightDirection, normal);
-                float specular = MathF.Pow(MathF.Max(0f, NumVec3.Dot(reflected, viewDirection)),
-                    8f + (1f - roughness) * 112f) * (0.04f + metallic * 0.92f);
-                var baseColor = new NumVec3(
-                    Math.Clamp(triangle.Color.X, 0f, 1f),
-                    Math.Clamp(triangle.Color.Y, 0f, 1f),
-                    Math.Clamp(triangle.Color.Z, 0f, 1f));
-                var shaded = new NumVec3(
-                    baseColor.X * (ambient.X * 0.62f + lightColor.X * diffuse * 0.72f) + specular * lightColor.X,
-                    baseColor.Y * (ambient.Y * 0.62f + lightColor.Y * diffuse * 0.72f) + specular * lightColor.Y,
-                    baseColor.Z * (ambient.Z * 0.62f + lightColor.Z * diffuse * 0.72f) + specular * lightColor.Z);
-                shaded = NumVec3.Clamp(shaded, NumVec3.Zero, NumVec3.One);
-                projectedTriangles.Add(new ProjectedOverlayTriangle(
-                    a,
-                    b,
-                    c,
-                    (za + zb + zc) / 3f,
-                    new NumVec4(shaded, Math.Clamp(triangle.Color.W, 0f, 1f)),
-                    triangle.Metallic,
-                    triangle.Roughness));
-            }
-
-            projectedTriangles.Sort(static (left, right) => right.Depth.CompareTo(left.Depth));
-            foreach (var triangle in projectedTriangles)
-            {
-                var geometry = new StreamGeometry();
-                using (var geometryContext = geometry.Open())
+                foreach (var triangle in overlays.Triangles)
                 {
-                    geometryContext.BeginFigure(triangle.A, isFilled: true);
-                    geometryContext.LineTo(triangle.B);
-                    geometryContext.LineTo(triangle.C);
-                    geometryContext.EndFigure(isClosed: true);
+                    if (!TryProject(triangle.A, overlays.ViewProjection, width, height, out var a, out var za)
+                        || !TryProject(triangle.B, overlays.ViewProjection, width, height, out var b, out var zb)
+                        || !TryProject(triangle.C, overlays.ViewProjection, width, height, out var c, out var zc))
+                    {
+                        continue;
+                    }
+
+                    float area = (float)((b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X));
+                    if (MathF.Abs(area) < 0.01f)
+                    {
+                        continue;
+                    }
+
+                    var normal = NumVec3.Cross(triangle.B - triangle.A, triangle.C - triangle.A);
+                    if (normal.LengthSquared() < 1e-10f)
+                    {
+                        continue;
+                    }
+                    normal = NumVec3.Normalize(normal);
+                    var viewDirection = NumVec3.Normalize(overlays.CameraPosition - ((triangle.A + triangle.B + triangle.C) / 3f));
+                    float facing = MathF.Max(0f, NumVec3.Dot(normal, viewDirection));
+                    if (facing <= 0.0001f)
+                    {
+                        normal = -normal;
+                    }
+                    float diffuse = MathF.Max(0f, NumVec3.Dot(normal, lightDirection));
+                    var ambient = normal.Y >= 0f ? ambientSky : ambientGround;
+                    float roughness = Math.Clamp(triangle.Roughness, 0.08f, 1f);
+                    float metallic = Math.Clamp(triangle.Metallic, 0f, 1f);
+                    var reflected = NumVec3.Reflect(-lightDirection, normal);
+                    float specular = MathF.Pow(MathF.Max(0f, NumVec3.Dot(reflected, viewDirection)),
+                        8f + (1f - roughness) * 112f) * (0.04f + metallic * 0.92f);
+                    var baseColor = new NumVec3(
+                        Math.Clamp(triangle.Color.X, 0f, 1f),
+                        Math.Clamp(triangle.Color.Y, 0f, 1f),
+                        Math.Clamp(triangle.Color.Z, 0f, 1f));
+                    var shaded = new NumVec3(
+                        baseColor.X * (ambient.X * 0.62f + lightColor.X * diffuse * 0.72f) + specular * lightColor.X,
+                        baseColor.Y * (ambient.Y * 0.62f + lightColor.Y * diffuse * 0.72f) + specular * lightColor.Y,
+                        baseColor.Z * (ambient.Z * 0.62f + lightColor.Z * diffuse * 0.72f) + specular * lightColor.Z);
+                    shaded = NumVec3.Clamp(shaded, NumVec3.Zero, NumVec3.One);
+                    projectedTriangles.Add(new ProjectedOverlayTriangle(
+                        a,
+                        b,
+                        c,
+                        (za + zb + zc) / 3f,
+                        new NumVec4(shaded, Math.Clamp(triangle.Color.W, 0f, 1f)),
+                        triangle.Metallic,
+                        triangle.Roughness));
                 }
 
-                context.DrawGeometry(CreateBrush(triangle.Color), null, geometry);
+                projectedTriangles.Sort(static (left, right) => right.Depth.CompareTo(left.Depth));
+                foreach (var triangle in projectedTriangles)
+                {
+                    var geometry = new StreamGeometry();
+                    using (var geometryContext = geometry.Open())
+                    {
+                        geometryContext.BeginFigure(triangle.A, isFilled: true);
+                        geometryContext.LineTo(triangle.B);
+                        geometryContext.LineTo(triangle.C);
+                        geometryContext.EndFigure(isClosed: true);
+                    }
+
+                    context.DrawGeometry(CreateBrush(triangle.Color), null, geometry);
+                }
             }
 
             foreach (var line in overlays.Lines)

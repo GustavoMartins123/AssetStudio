@@ -931,7 +931,7 @@ void main()
                     return;
                 ClearPendingScene3DShaderFrameLocked();
             }
-            RequestNextFrameRendering();
+            RequestOpenGlFrameIfNeeded();
         }
 
         internal Scene3DShaderViewRequest? CaptureScene3DShaderViewRequest()
@@ -2155,6 +2155,9 @@ void main()
                 return false;
             }
 
+            _activeUnifiedBlitFrameWidth = frame.Width;
+            _activeUnifiedBlitFrameHeight = frame.Height;
+
             if (frame.OpenGlPresentPacket is { } openGlPacket)
             {
                 return openGlPacket.Draw(SharedOpenGlViewport, _drawSharedOpenGlTexture ??= DrawSharedOpenGlTexture);
@@ -2352,33 +2355,101 @@ void main()
         }
 
         private Action<int>? _drawSharedOpenGlTexture;
+        private int _activeUnifiedBlitFrameWidth;
+        private int _activeUnifiedBlitFrameHeight;
+        private readonly int[] _unifiedBlitViewportScratch = new int[4];
+
+        internal static (int X, int Y, int Width, int Height) ComputeAspectPreservingOpenGlViewport(
+            int vpX,
+            int vpY,
+            int vpW,
+            int vpH,
+            int frameW,
+            int frameH,
+            double renderScaling = 1.0)
+        {
+            if (vpW <= 0 || vpH <= 0 || frameW <= 0 || frameH <= 0)
+            {
+                return (vpX, vpY, Math.Max(1, vpW), Math.Max(1, vpH));
+            }
+
+            double safeScale = double.IsFinite(renderScaling) && renderScaling > 0.01 ? renderScaling : 1.0;
+            var (expectedW, expectedH) = ComputeSceneShaderTargetSize(vpW / safeScale, vpH / safeScale, safeScale, isInteractiveQuality: false);
+            if ((Math.Abs(frameW - vpW) <= 1 && Math.Abs(frameH - vpH) <= 1)
+                || (Math.Abs(frameW - expectedW) <= 1 && Math.Abs(frameH - expectedH) <= 1))
+            {
+                return (vpX, vpY, vpW, vpH);
+            }
+
+            // Anchor 1:1 native frame pixels at top-left in OpenGL bottom-up coordinates (zero aspect stretch during resize).
+            int drawW = frameW;
+            int drawH = frameH;
+            int drawY = vpY + (vpH - drawH);
+            return (vpX, drawY, drawW, drawH);
+        }
+
         private void DrawSharedOpenGlTexture(int texture) => DrawUnifiedFullscreenBlit(texture, alreadyBoundOnUnit0: false);
 
         private void DrawUnifiedFullscreenBlit(int glTextureId, bool alreadyBoundOnUnit0)
         {
-            GL.UseProgram(sceneShaderUnifiedPresentProgram);
-            GL.ActiveTexture(TextureUnit.Texture0);
-            if (!alreadyBoundOnUnit0)
+            bool overrideViewport = false;
+            int savedVpX = 0, savedVpY = 0, savedVpW = 0, savedVpH = 0;
+            if (_activeUnifiedBlitFrameWidth > 0 && _activeUnifiedBlitFrameHeight > 0)
             {
-                GL.BindTexture(TextureTarget.Texture2D, glTextureId);
+                GL.GetInteger(GetPName.Viewport, _unifiedBlitViewportScratch);
+                savedVpX = _unifiedBlitViewportScratch[0];
+                savedVpY = _unifiedBlitViewportScratch[1];
+                savedVpW = _unifiedBlitViewportScratch[2];
+                savedVpH = _unifiedBlitViewportScratch[3];
+                double scale = global::Avalonia.Controls.TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
+                var (blitX, blitY, blitW, blitH) = ComputeAspectPreservingOpenGlViewport(
+                    savedVpX,
+                    savedVpY,
+                    savedVpW,
+                    savedVpH,
+                    _activeUnifiedBlitFrameWidth,
+                    _activeUnifiedBlitFrameHeight,
+                    scale);
+                if (blitX != savedVpX || blitY != savedVpY || blitW != savedVpW || blitH != savedVpH)
+                {
+                    GL.Viewport(blitX, blitY, blitW, blitH);
+                    overrideViewport = true;
+                }
             }
-            if (uniformSceneShaderUnifiedColor >= 0) GL.Uniform1(uniformSceneShaderUnifiedColor, 0);
-            GL.Disable(EnableCap.Blend);
-            GL.Disable(EnableCap.DepthTest);
-            GL.DepthMask(false);
-            GL.Disable(EnableCap.CullFace);
-            GL.BindVertexArray(sceneShaderCompositeVao);
-            GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
-            GL.BindVertexArray(0);
-            GL.DepthMask(true);
-            GL.Enable(EnableCap.DepthTest);
-            GL.Enable(EnableCap.Blend);
-            GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
-            if (!alreadyBoundOnUnit0)
+
+            try
             {
-                GL.BindTexture(TextureTarget.Texture2D, 0);
+                GL.UseProgram(sceneShaderUnifiedPresentProgram);
+                GL.ActiveTexture(TextureUnit.Texture0);
+                if (!alreadyBoundOnUnit0)
+                {
+                    GL.BindTexture(TextureTarget.Texture2D, glTextureId);
+                }
+                if (uniformSceneShaderUnifiedColor >= 0) GL.Uniform1(uniformSceneShaderUnifiedColor, 0);
+                GL.Disable(EnableCap.Blend);
+                GL.Disable(EnableCap.DepthTest);
+                GL.DepthMask(false);
+                GL.Disable(EnableCap.CullFace);
+                GL.BindVertexArray(sceneShaderCompositeVao);
+                GL.DrawArrays(PrimitiveType.Triangles, 0, 3);
+                GL.BindVertexArray(0);
+                GL.DepthMask(true);
+                GL.Enable(EnableCap.DepthTest);
+                GL.Enable(EnableCap.Blend);
+                GL.BlendFunc(BlendingFactor.SrcAlpha, BlendingFactor.OneMinusSrcAlpha);
+                if (!alreadyBoundOnUnit0)
+                {
+                    GL.BindTexture(TextureTarget.Texture2D, 0);
+                }
+                GL.UseProgram(0);
             }
-            GL.UseProgram(0);
+            finally
+            {
+                if (overrideViewport)
+                {
+                    GL.Viewport(savedVpX, savedVpY, savedVpW, savedVpH);
+                }
+            }
         }
 
         private bool TryGetOrWrapSceneShaderAngleSurface(nint shareHandle, int width, int height, out nint eglSurface)

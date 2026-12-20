@@ -1438,7 +1438,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
-    private void NotifyViewChanged()
+    private void NotifyViewChanged(bool raiseCameraChanged = true)
     {
         if (!CanUseWalkMode && _isWalkModeEnabled)
         {
@@ -1455,7 +1455,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         ToggleWalkModeCommand.NotifyCanExecuteChanged();
         OnPropertyChanged(nameof(CameraRendererOverrideText));
         OnPropertyChanged(nameof(CameraModeBadgeText));
-        CameraChanged?.Invoke();
+        if (raiseCameraChanged)
+        {
+            CameraChanged?.Invoke();
+        }
     }
 
     public bool IsStudioCamera => SelectedCamera.Camera == null;
@@ -1931,7 +1934,7 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         }
     }
 
-    public void LoadSnapshot(Scene3DPreviewSnapshot snapshot, string? projectRoot = null)
+    public void LoadSnapshot(Scene3DPreviewSnapshot snapshot, string? projectRoot = null, bool raiseFiltersChanged = true)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         ClearSelectionCore(raiseClearedEvent: false);
@@ -1959,10 +1962,20 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         // Keep scene loading in the navigable AssetStudio camera. A scene
         // camera is still available in the picker, but selecting it becomes
         // an explicit action instead of silently disabling free navigation.
-        SelectedCamera = Scene3DCameraChoice.Studio;
-        OnPropertyChanged(nameof(SelectedCamera));
-        OnPropertyChanged(nameof(CanUseFreeCamera));
-        OnPropertyChanged(nameof(CameraRendererOverrideText));
+        if (raiseFiltersChanged)
+        {
+            SelectedCamera = Scene3DCameraChoice.Studio;
+            OnPropertyChanged(nameof(SelectedCamera));
+            OnPropertyChanged(nameof(CanUseFreeCamera));
+            OnPropertyChanged(nameof(CameraRendererOverrideText));
+        }
+        else
+        {
+            _selectedCamera = Scene3DCameraChoice.Studio;
+            OnPropertyChanged(nameof(SelectedCamera));
+            OnPropertyChanged(nameof(IsStudioCamera));
+            NotifyViewChanged(raiseCameraChanged: false);
+        }
         SceneTitle = snapshot.SceneTitle;
         ShadingSummaryText = BuildShadingSummaryText(snapshot);
         TotalItemCount = snapshot.Items.Count;
@@ -1998,7 +2011,10 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         LoadingStatusText = string.Empty;
         IsSceneModeActive = true;
         ResetShaderViewForNewScene();
-        FiltersChanged?.Invoke();
+        if (raiseFiltersChanged)
+        {
+            FiltersChanged?.Invoke();
+        }
     }
 
     public void ClearScene(bool clearProjectCameras = false)
@@ -2008,7 +2024,13 @@ public sealed class Scene3DPreviewViewModel : ViewModelBase
         _currentSnapshot = null;
         if (clearProjectCameras) _projectCameras.Clear();
         CameraChoices.Clear();
-        SelectedCamera = Scene3DCameraChoice.Studio;
+        if (!ReferenceEquals(_selectedCamera, Scene3DCameraChoice.Studio))
+        {
+            _selectedCamera = Scene3DCameraChoice.Studio;
+            OnPropertyChanged(nameof(SelectedCamera));
+            OnPropertyChanged(nameof(IsStudioCamera));
+            NotifyViewChanged(raiseCameraChanged: false);
+        }
         SceneTitle = string.Empty;
         ShadingSummaryText = string.Empty;
         LightingSummaryText = "Lighting: Studio";
