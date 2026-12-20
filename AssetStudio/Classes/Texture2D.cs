@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace AssetStudio
 {
-    public class StreamingInfo
+    public sealed class StreamingInfo
     {
         public long offset; //ulong
         public uint size;
@@ -39,7 +39,7 @@ namespace AssetStudio
         }
     }
 
-    public class GLTextureSettings
+    public sealed class GLTextureSettings
     {
         public int m_FilterMode;
         public int m_Aniso;

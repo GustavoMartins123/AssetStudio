@@ -1614,7 +1614,7 @@ namespace AssetStudio
                 {
                     if (lzma)
                     {
-                        using var input = new MemoryStream(compressedBytes, 0, compressedSize, writable: false);
+                        using var input = new ReadOnlyMemoryStream(compressedBytes.AsMemory(0, compressedSize));
                         SevenZipHelper.StreamDecompress(input, decoded, compressedSize, uncompressedSize);
                     }
                     else
@@ -3154,7 +3154,7 @@ namespace AssetStudio
                                     }
                                     ReadExact(reader, compressedBuffer, compressedSize);
                                     blockTransform.TransformInPlace(compressedBuffer.AsSpan(0, compressedSize), blockIndex);
-                                    using var lzmaIn = new MemoryStream(compressedBuffer, 0, compressedSize, writable: false);
+                                    using var lzmaIn = new ReadOnlyMemoryStream(compressedBuffer.AsMemory(0, compressedSize));
                                     SevenZipHelper.StreamDecompress(lzmaIn, blocksStream, blockInfo.compressedSize, blockInfo.uncompressedSize);
                                 }
                                 else
@@ -3310,7 +3310,7 @@ namespace AssetStudio
                 uncompressed = buffer;
                 return true;
             }
-            catch (Exception ex) when (ex is IOException or ZstdSharp.ZstdException or ArgumentException)
+            catch (Exception ex) when (ex is IOException or ArgumentException)
             {
                 return false;
             }

@@ -297,14 +297,16 @@ namespace AssetStudio.Containers
                 return false;
             }
 
-            var catalogExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
+            HashSet<string> catalogExtensions =
+            [
+                with(StringComparer.OrdinalIgnoreCase),
                 ChunkedCatalogVfsProfile.DefaultCatalogExtension
-            };
-            var chunkExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
+            ];
+            HashSet<string> chunkExtensions =
+            [
+                with(StringComparer.OrdinalIgnoreCase),
                 ChunkedCatalogVfsProfile.DefaultChunkExtension
-            };
+            ];
 
             var profiles = GetEnabledProfilesSnapshot();
             for (int i = 0; i < profiles.Length; i++)

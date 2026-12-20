@@ -479,8 +479,8 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         out bool isDeferredGBuffer,
         out string errorReason)
     {
-        draws = new List<ShaderPreviewDraw>(scene.Operations.Count);
-        grabTextures = new HashSet<string>(StringComparer.Ordinal);
+        draws = [with(capacity: scene.Operations.Count)];
+        grabTextures = [with(StringComparer.Ordinal)];
         isDeferredGBuffer = false;
         errorReason = string.Empty;
 
@@ -494,7 +494,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             : builtIn ? "Deferred"
             : "UniversalGBuffer";
         var allDraws = scene.Operations.OfType<ShaderPreviewDraw>().ToArray();
-        bool hasOnlyDrawsAndGrabs = scene.Operations.All(static op => op is ShaderPreviewDraw or ShaderPreviewGrab);
+        bool hasOnlyDrawsAndGrabs = scene.Operations.All(static op => op switch
+        {
+            ShaderPreviewDraw or ShaderPreviewGrab => true,
+            ShaderPreviewDispatch or ShaderPreviewCopyMip or ShaderPreviewPresentSlice => false
+        });
         if (!hasOnlyDrawsAndGrabs)
         {
             errorReason = "the shader uses compute or copy passes";
@@ -515,10 +519,11 @@ internal sealed partial class D3D11ShaderPreviewRenderer
             int drawLimit = deferredWithResolve ? allDraws.Length - 1 : allDraws.Length;
             foreach (var op in scene.Operations)
             {
-                if (op is ShaderPreviewGrab grab)
+                _ = op switch
                 {
-                    grabTextures.Add(grab.TextureName);
-                }
+                    ShaderPreviewGrab grab => AddGrab(grabTextures, grab.TextureName),
+                    ShaderPreviewDraw or ShaderPreviewDispatch or ShaderPreviewCopyMip or ShaderPreviewPresentSlice => false
+                };
             }
             for (int i = 0; i < drawLimit; i++)
             {
@@ -529,14 +534,16 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
         foreach (var operation in scene.Operations)
         {
-            if (operation is ShaderPreviewGrab grab)
+            bool supported = operation switch
             {
-                grabTextures.Add(grab.TextureName);
-                continue;
-            }
-            if (operation is ShaderPreviewDraw draw)
+                ShaderPreviewGrab grab => AddGrab(grabTextures, grab.TextureName),
+                ShaderPreviewDraw draw => AddDraw(draws, draw),
+                ShaderPreviewDispatch or ShaderPreviewCopyMip or ShaderPreviewPresentSlice => false
+            };
+            if (!supported)
             {
-                draws.Add(draw);
+                errorReason = "the shader uses compute or copy passes";
+                return false;
             }
         }
 
@@ -547,6 +554,18 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         }
 
         return true;
+
+        static bool AddGrab(HashSet<string> set, string textureName)
+        {
+            set.Add(textureName);
+            return true;
+        }
+
+        static bool AddDraw(List<ShaderPreviewDraw> list, ShaderPreviewDraw draw)
+        {
+            list.Add(draw);
+            return true;
+        }
     }
 
     internal static bool SupportsSceneRendering(ShaderPreviewScene scene, out string reason)

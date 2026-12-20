@@ -465,8 +465,8 @@ namespace AssetStudio
             if (smolvVersion == 0)
             {
                 // Delegate SMOL-V format v0 directly to existing SmolvDecoder (stream overload supports SPIR-V 1.0..1.6).
-                using var inputStream = new MemoryStream(smolvOrSpirv.ToArray(), writable: false);
-                using var outputStream = new MemoryStream(output, writable: true);
+                using var inputStream = new ReadOnlyMemoryStream(smolvOrSpirv.ToArray());
+                using var outputStream = new WritableMemoryStream(output);
                 try
                 {
                     if (!SmolvDecoder.Decode(inputStream, smolvOrSpirv.Length, outputStream))
@@ -1873,7 +1873,7 @@ namespace AssetStudio
             }
 
             int entryOffset = sizeof(int) + (int)index * table.EntrySize;
-            using var entryReader = new BinaryReader(new MemoryStream(table.Segments[0].Value, entryOffset, table.EntrySize, writable: false));
+            using var entryReader = new BinaryReader(new ReadOnlyMemoryStream(table.Segments[0].Value.AsMemory(entryOffset, table.EntrySize)));
             var entry = new ShaderSubProgramEntry(entryReader, version);
             if ((uint)entry.Segment >= (uint)table.Segments.Length)
             {
@@ -1897,7 +1897,7 @@ namespace AssetStudio
                 return false;
             }
 
-            reader = new BinaryReader(new MemoryStream(segBytes, entry.Offset, entry.Length, writable: false));
+            reader = new BinaryReader(new ReadOnlyMemoryStream(segBytes.AsMemory(entry.Offset, entry.Length)));
             return true;
         }
 

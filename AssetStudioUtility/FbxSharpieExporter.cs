@@ -20,6 +20,7 @@ namespace AssetStudio
 
         private const int StreamBufferSize = 65536;
         private const int ArrayChunkSize = 65536;
+        private const int ZlibOutputChunkSize = 8192;
         private const int AsciiArrayMaxLineLength = 260;
         private const int BinaryCompressionThreshold = 1024;
         private const long Max32BitSafePayloadBytes = AutodeskBinaryWriter.Max32BitSafePayloadBytes;
@@ -3570,28 +3571,6 @@ namespace AssetStudio
             return value;
         }
 
-        private static void UpdateAdler32(ref uint a, ref uint b, ReadOnlySpan<byte> data)
-        {
-            const uint modAdler = 65521;
-            const int nmax = 5552;
-
-            int index = 0;
-            int len = data.Length;
-            while (len > 0)
-            {
-                int chunk = len < nmax ? len : nmax;
-                len -= chunk;
-                int end = index + chunk;
-                while (index < end)
-                {
-                    a += data[index++];
-                    b += a;
-                }
-                a %= modAdler;
-                b %= modAdler;
-            }
-        }
-
         private static string NormalizeBinaryObjectName(string strValue)
         {
             if (string.IsNullOrEmpty(strValue) || strValue.IndexOf('\0') >= 0)
@@ -3990,6 +3969,8 @@ namespace AssetStudio
             internal BufferedAsciiFbxStream? AsciiStream;
             private readonly OpenBinaryNode[] _binStack = new OpenBinaryNode[16];
             private int _depth;
+            private ZLibEncoder? _zlibEncoder;
+            private byte[]? _zlibOutputBuf;
 
             public int CurrentIndent => _baseIndent + _depth;
             public bool IsTopLevel => _depth == 0 && _baseIndent == 0;
@@ -4063,8 +4044,34 @@ namespace AssetStudio
                 AsciiStream?.Flush();
             }
 
+            internal ZLibEncoder AcquireZLibEncoder()
+            {
+                if (_zlibEncoder == null)
+                {
+                    _zlibEncoder = new ZLibEncoder(quality: 1);
+                }
+                else
+                {
+                    _zlibEncoder.Reset();
+                }
+
+                return _zlibEncoder;
+            }
+
+            internal byte[] GetZLibOutputBuffer()
+            {
+                return _zlibOutputBuf ??= ArrayPool<byte>.Shared.Rent(ZlibOutputChunkSize);
+            }
+
             public void Dispose()
             {
+                _zlibEncoder?.Dispose();
+                _zlibEncoder = null;
+                if (_zlibOutputBuf != null)
+                {
+                    ArrayPool<byte>.Shared.Return(_zlibOutputBuf);
+                    _zlibOutputBuf = null;
+                }
                 BinaryStream?.Dispose();
                 BinaryStream = null;
                 AsciiStream?.Dispose();
@@ -4733,13 +4740,9 @@ namespace AssetStudio
                         WriteRawInt32(0); // compressed length placeholder
                         long payloadStartPos = bin.Position;
 
-                        // RFC 1950 zlib header: CMF = 0x78 (32K window, deflate), FLG = 0x01 (fastest)
-                        bin.WriteByte(0x78);
-                        bin.WriteByte(0x01);
-
-                        var deflate = new DeflateStream(bin, CompressionLevel.Fastest, leaveOpen: true);
+                        var encoder = AcquireZLibEncoder();
                         byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(ArrayChunkSize);
-                        return new FbxArrayScope(this, isAscii: false, nodeStartPos, propStartPos, compLenPatchPos, payloadStartPos, true, deflate, chunkBuf, 0);
+                        return new FbxArrayScope(this, isAscii: false, nodeStartPos, propStartPos, compLenPatchPos, payloadStartPos, true, encoder, chunkBuf, 0);
                     }
                 }
             }
@@ -4988,12 +4991,10 @@ namespace AssetStudio
             private readonly long _compLenPatchPos;
             private readonly long _payloadStartPos;
             private readonly bool _compressed;
-            private DeflateStream? _deflate;
+            private ZLibEncoder? _zlibEncoder;
             private byte[]? _chunkBuf;
             private readonly int _chunkCapacity;
             private int _chunkPos;
-            private uint _adlerA;
-            private uint _adlerB;
             private int _lineLen;
             private bool _first;
             private bool _disposed;
@@ -5006,7 +5007,7 @@ namespace AssetStudio
                 long compLenPatchPos,
                 long payloadStartPos,
                 bool compressed,
-                DeflateStream? deflate,
+                ZLibEncoder? zlibEncoder,
                 byte[]? chunkBuf,
                 int initialLineLen)
             {
@@ -5017,12 +5018,10 @@ namespace AssetStudio
                 _compLenPatchPos = compLenPatchPos;
                 _payloadStartPos = payloadStartPos;
                 _compressed = compressed;
-                _deflate = deflate;
+                _zlibEncoder = zlibEncoder;
                 _chunkBuf = chunkBuf;
                 _chunkCapacity = chunkBuf != null ? Math.Min(chunkBuf.Length, ArrayChunkSize) : 0;
                 _chunkPos = 0;
-                _adlerA = 1;
-                _adlerB = 0;
                 _lineLen = initialLineLen;
                 _first = true;
                 _disposed = false;
@@ -5232,14 +5231,61 @@ namespace AssetStudio
                 var span = _chunkBuf.AsSpan(0, _chunkPos);
                 if (_compressed)
                 {
-                    UpdateAdler32(ref _adlerA, ref _adlerB, span);
-                    _deflate!.Write(span);
+                    CompressChunk(span);
                 }
                 else
                 {
                     _owner.BinaryStream!.Write(span);
                 }
                 _chunkPos = 0;
+            }
+
+            private void CompressChunk(ReadOnlySpan<byte> source)
+            {
+                var encoder = _zlibEncoder!;
+                var bin = _owner.BinaryStream!;
+                Span<byte> outSpan = _owner.GetZLibOutputBuffer().AsSpan(0, ZlibOutputChunkSize);
+
+                ReadOnlySpan<byte> remaining = source;
+                OperationStatus status;
+                do
+                {
+                    status = encoder.Compress(remaining, outSpan, out int consumed, out int written, isFinalBlock: false);
+                    if (written > 0)
+                    {
+                        bin.Write(outSpan.Slice(0, written));
+                    }
+                    remaining = remaining.Slice(consumed);
+                    if (status == OperationStatus.InvalidData)
+                    {
+                        throw new InvalidDataException("ZLibEncoder returned InvalidData while compressing FBX array.");
+                    }
+                }
+                while (!remaining.IsEmpty || status == OperationStatus.DestinationTooSmall);
+            }
+
+            private void FinishZLibStream()
+            {
+                var encoder = _zlibEncoder!;
+                var bin = _owner.BinaryStream!;
+                Span<byte> outSpan = _owner.GetZLibOutputBuffer().AsSpan(0, ZlibOutputChunkSize);
+
+                while (true)
+                {
+                    OperationStatus status = encoder.Compress(ReadOnlySpan<byte>.Empty, outSpan, out _, out int written, isFinalBlock: true);
+                    if (written > 0)
+                    {
+                        bin.Write(outSpan.Slice(0, written));
+                    }
+                    if (status == OperationStatus.Done)
+                    {
+                        break;
+                    }
+                    if (status != OperationStatus.DestinationTooSmall)
+                    {
+                        throw new InvalidDataException($"Unexpected ZLibEncoder finalization status: {status}.");
+                    }
+                }
             }
 
             public void Dispose()
@@ -5263,6 +5309,8 @@ namespace AssetStudio
                 {
                     if (_chunkPos > 0)
                         FlushBinaryChunk();
+                    if (_compressed && _zlibEncoder != null)
+                        FinishZLibStream();
                 }
                 finally
                 {
@@ -5271,21 +5319,12 @@ namespace AssetStudio
                         ArrayPool<byte>.Shared.Return(_chunkBuf);
                         _chunkBuf = null;
                     }
-                    if (_compressed && _deflate != null)
-                    {
-                        _deflate.Dispose();
-                        _deflate = null;
-                    }
+                    _zlibEncoder = null;
                 }
 
                 if (_compressed)
                 {
-                    uint checksum = (_adlerB << 16) | _adlerA;
-                    Span<byte> adlerBytes = stackalloc byte[4];
-                    BinaryPrimitives.WriteUInt32BigEndian(adlerBytes, checksum);
-                    _owner.BinaryStream!.Write(adlerBytes);
-
-                    long payloadEnd = _owner.BinaryStream.Position;
+                    long payloadEnd = _owner.BinaryStream!.Position;
                     int compressedLen = checked((int)(payloadEnd - _payloadStartPos));
                     _owner.PatchInt32(_compLenPatchPos, compressedLen);
                 }

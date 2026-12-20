@@ -6,7 +6,7 @@ param(
     [ValidateSet("x64", "x86")]
     [string]$Platform = "x64",
 
-    [string]$Framework = "net10.0",
+    [string]$Framework = "net11.0",
 
     [bool]$SelfContained = $true,
 

@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
     <Copyright>Copyright © Perfare 2018-2022</Copyright>
     <DebugType>embedded</DebugType>
@@ -9,7 +9,6 @@
 
   <ItemGroup>
     <PackageReference Include="K4os.Compression.LZ4" />
-    <PackageReference Include="ZstdSharp.Port" />
   </ItemGroup>
 
 </Project>

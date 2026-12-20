@@ -1451,7 +1451,7 @@ public static class TextAssetBinaryFormatDetector
         {
             try
             {
-                using var ms = new MemoryStream(data, headerSize, 8, writable: false);
+                using var ms = new ReadOnlyMemoryStream(data.AsMemory(headerSize, 8));
                 using var br = new BinaryReader(ms);
                 var meta = new UnityAudioSampleMetadata();
                 meta.Read(br);
@@ -2320,7 +2320,7 @@ public static class TextAssetBinaryFormatDetector
         {
             try
             {
-                using var ms = new MemoryStream(data, writable: false);
+                using var ms = new ReadOnlyMemoryStream(data);
                 using var archive = new ZipArchive(ms, ZipArchiveMode.Read, leaveOpen: false);
                 totalEntries = archive.Entries.Count;
                 foreach (var entry in archive.Entries)

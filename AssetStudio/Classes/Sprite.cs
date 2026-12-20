@@ -4,7 +4,7 @@ using System.IO;
 
 namespace AssetStudio
 {
-    public class SecondarySpriteTexture
+    public sealed class SecondarySpriteTexture
     {
         public PPtr<Texture2D> texture;
         public string name;
@@ -37,7 +37,7 @@ namespace AssetStudio
         Tight
     };
 
-    public class SpriteSettings
+    public sealed class SpriteSettings
     {
         public uint settingsRaw;
 
@@ -58,7 +58,7 @@ namespace AssetStudio
         }
     }
 
-    public class SpriteVertex
+    public sealed class SpriteVertex
     {
         public Vector3 pos;
         public Vector2 uv;
@@ -75,7 +75,7 @@ namespace AssetStudio
         }
     }
 
-    public class SpriteRenderData
+    public sealed class SpriteRenderData
     {
         public PPtr<Texture2D> texture;
         public PPtr<Texture2D>? alphaTexture;
@@ -186,7 +186,7 @@ namespace AssetStudio
         }
     }
 
-    public class Rectf
+    public sealed class Rectf
     {
         public float x;
         public float y;
@@ -202,7 +202,7 @@ namespace AssetStudio
         }
     }
 
-    public class SpriteBone
+    public sealed class SpriteBone
     {
         public string name;
         public string? guid;

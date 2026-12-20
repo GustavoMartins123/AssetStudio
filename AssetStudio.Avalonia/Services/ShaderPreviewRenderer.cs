@@ -312,94 +312,20 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 _device.ClearFrame(_target, _depth, _frameSize, _showBackgroundPattern, background: (_animatedEffect == null && !_scene.FlatUvBake) ? 0.18f : 0f,
                     depthValue: _scene.Geometry == ShaderPreviewGeometry.UiElements ? 0f : 1f);
             }
-            var capturedNames = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> capturedNames = [with(StringComparer.Ordinal)];
             var renderedTargets = new HashSet<ShaderPreviewRenderTarget>();
             bool pointsCollected = false;
             foreach (var operation in _scene.Operations)
             {
                 token.ThrowIfCancellationRequested();
-                if (operation is ShaderPreviewGrab grab)
+                _ = operation switch
                 {
-                    if (grab.Once && capturedNames.Contains(grab.TextureName))
-                    {
-                        continue;
-                    }
-                    _device.ClearBindings();
-                    if (!_grabs.TryGetValue(grab.TextureName, out var copy))
-                    {
-                        copy = _device.CreateTexture(_colorCopyDesc);
-                        _grabs.Add(grab.TextureName, copy);
-                    }
-                    _device.CopyColor(_target, copy, resolveMultisample: _multisampled);
-                    capturedNames.Add(grab.TextureName);
-                    if (!_grabSampler.IsValid)
-                    {
-                        _grabSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
-                    }
-                    continue;
-                }
-                if (operation is ShaderPreviewCopyMip mipCopy)
-                {
-                    if (!renderedTargets.Contains(mipCopy.Source))
-                    {
-                        throw new InvalidDataException($"Mip source '{mipCopy.Source.Name}' has not been rendered.");
-                    }
-                    _device.ClearBindings();
-                    _device.CopySubresource(GetRenderTarget(mipCopy.Source).Image, sourceMip: 0, sourceSlice: 0,
-                        GetRenderTarget(mipCopy.Destination).Image, destinationMip: mipCopy.Mip, destinationSlice: 0);
-                    renderedTargets.Add(mipCopy.Destination);
-                    continue;
-                }
-                if (operation is ShaderPreviewPresentSlice present)
-                {
-                    if (_multisampled || !_target.IsValid || !renderedTargets.Contains(present.Source))
-                    {
-                        throw new InvalidDataException($"The preview cannot display '{present.Source.Name}[{present.Slice}]'.");
-                    }
-                    _device.ClearBindings();
-                    _device.CopySubresource(GetRenderTarget(present.Source).Image, sourceMip: 0, sourceSlice: present.Slice,
-                        _target, destinationMip: 0, destinationSlice: 0);
-                    continue;
-                }
-                if (operation is ShaderPreviewDispatch dispatch)
-                {
-                    try
-                    {
-                        DispatchKernel(dispatch);
-                        foreach (var output in dispatch.Kernel.Outputs)
-                        {
-                            if (output.Dimension.HasValue)
-                            {
-                                renderedTargets.Add(dispatch.TextureOutputs![output.Name]);
-                            }
-                        }
-                    }
-                    catch (Exception error) when (error is NotSupportedException or InvalidOperationException or InvalidDataException)
-                    {
-                        throw new InvalidOperationException($"{dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}. {error.Message}", error);
-                    }
-                    continue;
-                }
-                var draw = (ShaderPreviewDraw)operation;
-                try
-                {
-                    DrawPass(draw);
-                    if (draw.Output is { } output)
-                    {
-                        renderedTargets.Add(output);
-                    }
-                    if (draw.AdditionalOutputs is { Count: > 0 } extraOutputs)
-                    {
-                        foreach (var extra in extraOutputs)
-                        {
-                            renderedTargets.Add(extra);
-                        }
-                    }
-                }
-                catch (Exception error) when (error is NotSupportedException or InvalidOperationException or InvalidDataException)
-                {
-                    throw new InvalidOperationException($"{draw.Pass.ShaderName} · {draw.Pass.LightMode} {draw.Pass.PassName}. {error.Message}", error);
-                }
+                    ShaderPreviewGrab grab => ExecuteGrab(grab),
+                    ShaderPreviewCopyMip mipCopy => ExecuteCopyMip(mipCopy),
+                    ShaderPreviewPresentSlice present => ExecutePresentSlice(present),
+                    ShaderPreviewDispatch dispatch => ExecuteDispatch(dispatch),
+                    ShaderPreviewDraw draw => ExecuteDraw(draw)
+                };
             }
             _device.ClearBindings();
             if (_multisampled)
@@ -429,6 +355,96 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 _historyReady = true;
             }
             return new ShaderPreviewFrame(_frameSize, _frameSize, pixels);
+
+            bool ExecuteGrab(ShaderPreviewGrab grab)
+            {
+                if (grab.Once && capturedNames.Contains(grab.TextureName))
+                {
+                    return false;
+                }
+                _device.ClearBindings();
+                if (!_grabs.TryGetValue(grab.TextureName, out var copy))
+                {
+                    copy = _device.CreateTexture(_colorCopyDesc);
+                    _grabs.Add(grab.TextureName, copy);
+                }
+                _device.CopyColor(_target, copy, resolveMultisample: _multisampled);
+                capturedNames.Add(grab.TextureName);
+                if (!_grabSampler.IsValid)
+                {
+                    _grabSampler = _device.CreateSampler(new PreviewSamplerDesc(FilterMode: 1, WrapMode: 1));
+                }
+                return true;
+            }
+
+            bool ExecuteCopyMip(ShaderPreviewCopyMip mipCopy)
+            {
+                if (!renderedTargets.Contains(mipCopy.Source))
+                {
+                    throw new InvalidDataException($"Mip source '{mipCopy.Source.Name}' has not been rendered.");
+                }
+                _device.ClearBindings();
+                _device.CopySubresource(GetRenderTarget(mipCopy.Source).Image, sourceMip: 0, sourceSlice: 0,
+                    GetRenderTarget(mipCopy.Destination).Image, destinationMip: mipCopy.Mip, destinationSlice: 0);
+                renderedTargets.Add(mipCopy.Destination);
+                return true;
+            }
+
+            bool ExecutePresentSlice(ShaderPreviewPresentSlice present)
+            {
+                if (_multisampled || !_target.IsValid || !renderedTargets.Contains(present.Source))
+                {
+                    throw new InvalidDataException($"The preview cannot display '{present.Source.Name}[{present.Slice}]'.");
+                }
+                _device.ClearBindings();
+                _device.CopySubresource(GetRenderTarget(present.Source).Image, sourceMip: 0, sourceSlice: present.Slice,
+                    _target, destinationMip: 0, destinationSlice: 0);
+                return true;
+            }
+
+            bool ExecuteDispatch(ShaderPreviewDispatch dispatch)
+            {
+                try
+                {
+                    DispatchKernel(dispatch);
+                    foreach (var output in dispatch.Kernel.Outputs)
+                    {
+                        if (output.Dimension.HasValue)
+                        {
+                            renderedTargets.Add(dispatch.TextureOutputs![output.Name]);
+                        }
+                    }
+                }
+                catch (Exception error) when (error is NotSupportedException or InvalidOperationException or InvalidDataException)
+                {
+                    throw new InvalidOperationException($"{dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}. {error.Message}", error);
+                }
+                return true;
+            }
+
+            bool ExecuteDraw(ShaderPreviewDraw draw)
+            {
+                try
+                {
+                    DrawPass(draw);
+                    if (draw.Output is { } output)
+                    {
+                        renderedTargets.Add(output);
+                    }
+                    if (draw.AdditionalOutputs is { Count: > 0 } extraOutputs)
+                    {
+                        foreach (var extra in extraOutputs)
+                        {
+                            renderedTargets.Add(extra);
+                        }
+                    }
+                }
+                catch (Exception error) when (error is NotSupportedException or InvalidOperationException or InvalidDataException)
+                {
+                    throw new InvalidOperationException($"{draw.Pass.ShaderName} · {draw.Pass.LightMode} {draw.Pass.PassName}. {error.Message}", error);
+                }
+                return true;
+            }
 
             void DrawPass(ShaderPreviewDraw draw)
             {

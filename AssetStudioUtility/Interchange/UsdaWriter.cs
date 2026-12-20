@@ -226,7 +226,7 @@ namespace AssetStudio.Interchange
             }
 
             var emittedMeshes = new HashSet<ImportedMesh>(ReferenceEqualityComparer.Instance);
-            var rootUsedNames = new HashSet<string>(StringComparer.Ordinal) { MaterialsScopeName };
+            HashSet<string> rootUsedNames = [with(StringComparer.Ordinal), MaterialsScopeName];
 
             if (imported.RootFrame != null)
             {

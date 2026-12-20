@@ -2974,7 +2974,7 @@ namespace AssetStudio
                         !string.IsNullOrEmpty(normalizedEntryPath)
                         && (!androidUnityPackage || IsInAndroidAssetsFolder(normalizedEntryPath));
 
-                    var splitFiles = new Dictionary<string, List<(int Index, ZipArchiveEntry Entry)>>(StringComparer.Ordinal);
+                    Dictionary<string, List<(int Index, ZipArchiveEntry Entry)>> splitFiles = [with(StringComparer.Ordinal)];
                     var validatedEntries = new List<(ZipArchiveEntry Entry, string NormalizedPath, string EntryName)>();
 
                     // Validate all entry paths against Zip-Slip before registering or opening any payload.
@@ -3405,7 +3405,7 @@ namespace AssetStudio
 
         private IEnumerable<string> EnumerateUnityVersionSearchDirectories(string sourcePath)
         {
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seen = [with(StringComparer.OrdinalIgnoreCase)];
 
             foreach (var root in EnumerateUnityVersionSearchRoots(sourcePath))
             {
@@ -3431,7 +3431,7 @@ namespace AssetStudio
 
         private IEnumerable<string> EnumerateUnityDataDirectoryCandidates(string sourcePath)
         {
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seen = [with(StringComparer.OrdinalIgnoreCase)];
 
             foreach (var root in EnumerateUnityVersionSearchRoots(sourcePath))
             {

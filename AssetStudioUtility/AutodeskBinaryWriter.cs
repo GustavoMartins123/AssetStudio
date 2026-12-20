@@ -15,6 +15,7 @@ namespace AssetStudio
         public const int DefaultWriteBufferSize = 256 * 1024; // 256 KiB
         public const long MaxInMemoryBufferBytes = 64L * 1024 * 1024; // 64 MiB
         public const long Max32BitSafePayloadBytes = 1_800_000_000L; // ~1.8 GiB safe threshold for 32-bit offsets
+        private const int ZlibOutputChunkSize = 8192;
 
         private static readonly byte[] HeadMagic = Encoding.ASCII.GetBytes("Kaydara FBX Binary  \0\u001a\0");
         private static readonly byte[] FootId = new byte[] { 0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e };
@@ -28,10 +29,31 @@ namespace AssetStudio
             public readonly MemoryStream RawStream = new MemoryStream(4096);
             public readonly BinaryWriter RawWriter;
             public readonly MemoryStream CompressedStream = new MemoryStream(4096);
+            private ZLibEncoder? _zlibEncoder;
+            private byte[]? _zlibOutputBuffer;
 
             public ArrayScratchBuffers()
             {
                 RawWriter = new BinaryWriter(RawStream, Encoding.UTF8, leaveOpen: true);
+            }
+
+            public ZLibEncoder GetResetZLibEncoder()
+            {
+                if (_zlibEncoder == null)
+                {
+                    _zlibEncoder = new ZLibEncoder(quality: 1);
+                }
+                else
+                {
+                    _zlibEncoder.Reset();
+                }
+
+                return _zlibEncoder;
+            }
+
+            public byte[] GetZLibOutputBuffer()
+            {
+                return _zlibOutputBuffer ??= ArrayPool<byte>.Shared.Rent(ZlibOutputChunkSize);
             }
 
             public void Dispose()
@@ -39,6 +61,13 @@ namespace AssetStudio
                 RawWriter.Dispose();
                 RawStream.Dispose();
                 CompressedStream.Dispose();
+                _zlibEncoder?.Dispose();
+                _zlibEncoder = null;
+                if (_zlibOutputBuffer != null)
+                {
+                    ArrayPool<byte>.Shared.Return(_zlibOutputBuffer);
+                    _zlibOutputBuffer = null;
+                }
             }
         }
 
@@ -399,7 +428,7 @@ namespace AssetStudio
                 var compMs = scratch.CompressedStream;
                 compMs.SetLength(0);
                 compMs.Position = 0;
-                CompressZlib(rawSpan, compMs);
+                CompressZlib(rawSpan, scratch);
 
                 ReadOnlySpan<byte> compSpan = compMs.TryGetBuffer(out var compSeg)
                     ? compSeg.AsSpan(0, (int)compMs.Length)
@@ -411,51 +440,45 @@ namespace AssetStudio
             }
         }
 
-        private static void CompressZlib(ReadOnlySpan<byte> rawData, MemoryStream compMs)
+        private static void CompressZlib(ReadOnlySpan<byte> rawData, ArrayScratchBuffers scratch)
         {
-            uint checksum = CalcAdler32(rawData);
+            var compMs = scratch.CompressedStream;
+            var encoder = scratch.GetResetZLibEncoder();
+            Span<byte> outSpan = scratch.GetZLibOutputBuffer().AsSpan(0, ZlibOutputChunkSize);
 
-            // Standard RFC 1950 zlib header: CMF = 0x78 (32K window, deflate), FLG = 0x01 (fastest)
-            compMs.WriteByte(0x78);
-            compMs.WriteByte(0x01);
-
-            using (var deflate = new DeflateStream(compMs, CompressionLevel.Fastest, leaveOpen: true))
+            ReadOnlySpan<byte> remaining = rawData;
+            OperationStatus status;
+            do
             {
-                deflate.Write(rawData);
-            }
-
-            // Adler-32 checksum (Big Endian)
-            compMs.WriteByte((byte)((checksum >> 24) & 0xFF));
-            compMs.WriteByte((byte)((checksum >> 16) & 0xFF));
-            compMs.WriteByte((byte)((checksum >> 8) & 0xFF));
-            compMs.WriteByte((byte)(checksum & 0xFF));
-        }
-
-        private static uint CalcAdler32(ReadOnlySpan<byte> data)
-        {
-            const uint modAdler = 65521;
-            const int nmax = 5552;
-
-            uint a = 1;
-            uint b = 0;
-            int index = 0;
-            int len = data.Length;
-
-            while (len > 0)
-            {
-                int chunk = len < nmax ? len : nmax;
-                len -= chunk;
-                int end = index + chunk;
-                while (index < end)
+                status = encoder.Compress(remaining, outSpan, out int consumed, out int written, isFinalBlock: false);
+                if (written > 0)
                 {
-                    a += data[index++];
-                    b += a;
+                    compMs.Write(outSpan.Slice(0, written));
                 }
-                a %= modAdler;
-                b %= modAdler;
+                remaining = remaining.Slice(consumed);
+                if (status == OperationStatus.InvalidData)
+                {
+                    throw new InvalidDataException("ZLibEncoder returned InvalidData while compressing FBX array.");
+                }
             }
+            while (!remaining.IsEmpty || status == OperationStatus.DestinationTooSmall);
 
-            return (b << 16) | a;
+            while (true)
+            {
+                status = encoder.Compress(ReadOnlySpan<byte>.Empty, outSpan, out _, out int written, isFinalBlock: true);
+                if (written > 0)
+                {
+                    compMs.Write(outSpan.Slice(0, written));
+                }
+                if (status == OperationStatus.Done)
+                {
+                    break;
+                }
+                if (status != OperationStatus.DestinationTooSmall)
+                {
+                    throw new InvalidDataException($"Unexpected ZLibEncoder finalization status: {status}.");
+                }
+            }
         }
 
         private static string NormalizeBinaryObjectName(string strValue)

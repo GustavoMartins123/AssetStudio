@@ -5,7 +5,7 @@ using System.Linq;
 
 namespace AssetStudio
 {
-    public class Hash128
+    public sealed class Hash128
     {
         public byte[] bytes;
 
@@ -15,7 +15,7 @@ namespace AssetStudio
         }
     }
 
-    public class StructParameter
+    public sealed class StructParameter
     {
         public int m_NameIndex;
         public int m_Index;
@@ -67,7 +67,7 @@ namespace AssetStudio
             };
     }
 
-    public class SamplerParameter
+    public sealed class SamplerParameter
     {
         public uint sampler;
         public int bindPoint;
@@ -94,7 +94,7 @@ namespace AssetStudio
         CubeArray = 6
     };
 
-    public class SerializedTextureProperty
+    public sealed class SerializedTextureProperty
     {
         public string m_DefaultName = string.Empty;
         public TextureDimension m_TexDim;
@@ -118,7 +118,7 @@ namespace AssetStudio
         Int = 5
     };
 
-    public class SerializedProperty
+    public sealed class SerializedProperty
     {
         public string m_Name = string.Empty;
         public string m_Description = string.Empty;
@@ -142,7 +142,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedProperties
+    public sealed class SerializedProperties
     {
         public SerializedProperty[] m_Props = Array.Empty<SerializedProperty>();
 
@@ -160,7 +160,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedShaderFloatValue
+    public sealed class SerializedShaderFloatValue
     {
         public float val;
         public string name = string.Empty;
@@ -174,7 +174,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedShaderRTBlendState
+    public sealed class SerializedShaderRTBlendState
     {
         public SerializedShaderFloatValue srcBlend = new();
         public SerializedShaderFloatValue destBlend = new();
@@ -198,7 +198,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedStencilOp
+    public sealed class SerializedStencilOp
     {
         public SerializedShaderFloatValue pass = new();
         public SerializedShaderFloatValue fail = new();
@@ -216,7 +216,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedShaderVectorValue
+    public sealed class SerializedShaderVectorValue
     {
         public SerializedShaderFloatValue x = new();
         public SerializedShaderFloatValue y = new();
@@ -245,7 +245,7 @@ namespace AssetStudio
         Exp2 = 3
     };
 
-    public class SerializedShaderState
+    public sealed class SerializedShaderState
     {
         public string m_Name = string.Empty;
         public SerializedShaderRTBlendState[] rtBlend = new SerializedShaderRTBlendState[8];
@@ -327,7 +327,7 @@ namespace AssetStudio
         }
     }
 
-    public class ShaderBindChannel
+    public sealed class ShaderBindChannel
     {
         public sbyte source;
         public sbyte target;
@@ -341,7 +341,7 @@ namespace AssetStudio
         }
     }
 
-    public class ParserBindChannels
+    public sealed class ParserBindChannels
     {
         public ShaderBindChannel[] m_Channels = Array.Empty<ShaderBindChannel>();
         public uint m_SourceMap;
@@ -363,7 +363,7 @@ namespace AssetStudio
         }
     }
 
-    public class VectorParameter
+    public sealed class VectorParameter
     {
         public int m_NameIndex;
         public int m_Index;
@@ -389,7 +389,7 @@ namespace AssetStudio
         }
     }
 
-    public class MatrixParameter
+    public sealed class MatrixParameter
     {
         public int m_NameIndex;
         public int m_Index;
@@ -415,7 +415,7 @@ namespace AssetStudio
         }
     }
 
-    public class TextureParameter
+    public sealed class TextureParameter
     {
         public int m_NameIndex;
         public int m_Index;
@@ -444,7 +444,7 @@ namespace AssetStudio
         }
     }
 
-    public class BufferBinding
+    public sealed class BufferBinding
     {
         public int m_NameIndex;
         public int m_Index;
@@ -472,7 +472,7 @@ namespace AssetStudio
         }
     }
 
-    public class ConstantBuffer
+    public sealed class ConstantBuffer
     {
         public int m_NameIndex;
         public MatrixParameter[] m_MatrixParams = Array.Empty<MatrixParameter>();
@@ -533,7 +533,7 @@ namespace AssetStudio
         }
     }
 
-    public class UAVParameter
+    public sealed class UAVParameter
     {
         public int m_NameIndex;
         public int m_Index;
@@ -603,7 +603,7 @@ namespace AssetStudio
         DX12DomainSM60 = 46
     };
 
-    public class SerializedProgramParameters
+    public sealed class SerializedProgramParameters
     {
         public (int NameIndex, ShaderResourceBinding Binding)[] m_SpecializationConstantParams = [];
         public VectorParameter[] m_VectorParams = Array.Empty<VectorParameter>();
@@ -693,7 +693,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedSubProgram
+    public sealed class SerializedSubProgram
     {
         public uint m_BlobIndex;
         public ParserBindChannels m_Channels = new();
@@ -833,7 +833,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedPlayerSubProgram
+    public sealed class SerializedPlayerSubProgram
     {
         public uint m_BlobIndex;
         public ushort[] m_KeywordIndices = Array.Empty<ushort>();
@@ -853,7 +853,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedProgram
+    public sealed class SerializedProgram
     {
         public SerializedSubProgram[] m_SubPrograms = Array.Empty<SerializedSubProgram>();
         public SerializedPlayerSubProgram[][] m_PlayerSubPrograms = Array.Empty<SerializedPlayerSubProgram[]>();
@@ -920,7 +920,7 @@ namespace AssetStudio
         Grab = 2
     };
 
-    public class SerializedPass
+    public sealed class SerializedPass
     {
         public ushort[] m_SerializedDynamicBranchKeywordMask = [];
         public Hash128[] m_EditorDataHash = Array.Empty<Hash128>();
@@ -1016,7 +1016,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedTagMap
+    public sealed class SerializedTagMap
     {
         public KeyValuePair<string, string>[] tags = Array.Empty<KeyValuePair<string, string>>();
 
@@ -1034,7 +1034,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedSubShader
+    public sealed class SerializedSubShader
     {
         public uint version;
         public SerializedPass[] m_Passes = Array.Empty<SerializedPass>();
@@ -1060,7 +1060,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedShaderDependency
+    public sealed class SerializedShaderDependency
     {
         public string from = string.Empty;
         public string to = string.Empty;
@@ -1074,7 +1074,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedCustomEditorForRenderPipeline
+    public sealed class SerializedCustomEditorForRenderPipeline
     {
         public string customEditorName = string.Empty;
         public string renderPipelineType = string.Empty;
@@ -1088,7 +1088,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedShader
+    public sealed class SerializedShader
     {
         public SerializedProperties m_PropInfo = new();
         public SerializedSubShader[] m_SubShaders = Array.Empty<SerializedSubShader>();
@@ -1186,7 +1186,7 @@ namespace AssetStudio
         D3D12 = 28
     };
 
-    public class Shader : NamedObject
+    public sealed class Shader : NamedObject
     {
         public byte[]? m_Script;
         //5.3 - 5.4
@@ -2705,7 +2705,7 @@ namespace AssetStudio
                 depth: 8);
     }
 
-    public class SerializedPackageRequirement
+    public sealed class SerializedPackageRequirement
     {
         public string name;
         public string version;
@@ -2720,7 +2720,7 @@ namespace AssetStudio
         }
     }
 
-    public class SerializedPackageRequirements
+    public sealed class SerializedPackageRequirements
     {
         public SerializedPackageRequirement[] m_Requirements;
         public string m_StatusMessage;

@@ -5,7 +5,7 @@ using System.Text;
 
 namespace AssetStudio
 {
-    public class StaticBatchInfo
+    public sealed class StaticBatchInfo
     {
         public ushort firstSubMesh;
         public ushort subMeshCount;

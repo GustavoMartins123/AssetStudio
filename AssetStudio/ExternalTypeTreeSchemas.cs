@@ -1028,7 +1028,7 @@ namespace AssetStudio
             {
                 throw new ArgumentNullException(nameof(data));
             }
-            using var ms = new MemoryStream(data, writable: false);
+            using var ms = new ReadOnlyMemoryStream(data);
             return Load(ms, sourceName);
         }
 
@@ -1146,7 +1146,7 @@ namespace AssetStudio
                     }
                     try
                     {
-                        using var inMs = new MemoryStream(compressed, writable: false);
+                        using var inMs = new ReadOnlyMemoryStream(compressed);
                         using var outMs = new MemoryStream(Math.Min(decompressedSize, 4 * 1024 * 1024));
                         SevenZipHelper.StreamDecompress(inMs, outMs, compressed.Length, decompressedSize);
                         return outMs.ToArray();
@@ -1178,7 +1178,7 @@ namespace AssetStudio
 
         private static TpkTypeTreePackage ParseTypeTreeBlob(byte[] blobBytes, TpkCompressionType compressionType, string sourceName)
         {
-            using var ms = new MemoryStream(blobBytes, writable: false);
+            using var ms = new ReadOnlyMemoryStream(blobBytes);
             using var reader = new BinaryReader(ms, Encoding.UTF8, leaveOpen: true);
 
             try
@@ -1402,7 +1402,7 @@ namespace AssetStudio
             }
         }
 
-        private static string ReadBoundedLengthPrefixedString(MemoryStream ms, BinaryReader reader, string sourceName)
+        private static string ReadBoundedLengthPrefixedString(Stream ms, BinaryReader reader, string sourceName)
         {
             int length = 0;
             int shift = 0;
@@ -1438,7 +1438,7 @@ namespace AssetStudio
             return Encoding.UTF8.GetString(bytes);
         }
 
-        private static void EnsureRemaining(MemoryStream ms, int requiredBytes, string fieldName, string sourceName)
+        private static void EnsureRemaining(Stream ms, int requiredBytes, string fieldName, string sourceName)
         {
             long remaining = ms.Length - ms.Position;
             if (remaining < requiredBytes)
@@ -1447,7 +1447,7 @@ namespace AssetStudio
             }
         }
 
-        private static void ValidateItemCount(MemoryStream ms, int count, int minBytesPerItem, string sectionName, string sourceName)
+        private static void ValidateItemCount(Stream ms, int count, int minBytesPerItem, string sectionName, string sourceName)
         {
             long remaining = ms.Length - ms.Position;
             if (count < 0 || (long)count * minBytesPerItem > remaining)

@@ -44,7 +44,7 @@ public sealed partial class MaterialEditorPanel : UserControl
             Bitmap? decoded = null;
             try
             {
-                using var ms = new MemoryStream(bytes, writable: false);
+                using var ms = new ReadOnlyMemoryStream(bytes);
                 decoded = new Bitmap(ms);
             }
             catch

@@ -5,7 +5,7 @@ set -euo pipefail
 export COPYFILE_DISABLE=1
 
 CONFIGURATION="Release"
-FRAMEWORK="net10.0"
+FRAMEWORK="net11.0"
 RID=""
 SELF_CONTAINED="true"
 OUTPUT_DIR=""
@@ -82,7 +82,7 @@ macOS AssetStudio.app bundle and .app.tar.gz when --package-app is specified).
 Options:
   --rid, -r, --runtime RID   Target RID: osx-arm64 or osx-x64 (default: host arch)
   -c, --configuration CFG    Build configuration: Release or Debug (default: Release)
-  -f, --framework TFM        Target framework (default: net10.0)
+  -f, --framework TFM        Target framework (default: net11.0)
   --self-contained BOOL      Publish self-contained: true or false (default: true)
   -o, --output DIR           GUI publish output directory
   --cli-output DIR           CLI publish output directory (default: dist-cli/AssetStudio.CLI-<rid>)

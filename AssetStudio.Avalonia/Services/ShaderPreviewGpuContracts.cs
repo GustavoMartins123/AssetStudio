@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -44,31 +46,259 @@ internal readonly record struct PreviewSpecializationConstantMetadata(
     ulong DefaultRawBits,
     string Name = "");
 
-internal readonly record struct PreviewSpecializationConstantOverride(
-    uint ConstantId,
-    PreviewSpecializationConstantType Type,
-    ulong RawBits)
+[Union]
+internal readonly struct PreviewSpecializationConstantValue : IUnion, IEquatable<PreviewSpecializationConstantValue>
 {
+    private const byte TagNone = 0;
+    private const byte TagBool = (byte)PreviewSpecializationConstantType.Bool + 1;
+    private const byte TagInt32 = (byte)PreviewSpecializationConstantType.Int32 + 1;
+    private const byte TagUInt32 = (byte)PreviewSpecializationConstantType.UInt32 + 1;
+    private const byte TagFloat32 = (byte)PreviewSpecializationConstantType.Float32 + 1;
+    private const byte TagInt64 = (byte)PreviewSpecializationConstantType.Int64 + 1;
+    private const byte TagUInt64 = (byte)PreviewSpecializationConstantType.UInt64 + 1;
+    private const byte TagFloat64 = (byte)PreviewSpecializationConstantType.Float64 + 1;
+
+    private readonly ulong _rawBits;
+    private readonly byte _type;
+
+    public PreviewSpecializationConstantValue(bool value)
+    {
+        _type = TagBool;
+        _rawBits = value ? 1UL : 0UL;
+    }
+
+    public PreviewSpecializationConstantValue(int value)
+    {
+        _type = TagInt32;
+        _rawBits = unchecked((uint)value);
+    }
+
+    public PreviewSpecializationConstantValue(uint value)
+    {
+        _type = TagUInt32;
+        _rawBits = value;
+    }
+
+    public PreviewSpecializationConstantValue(float value)
+    {
+        _type = TagFloat32;
+        _rawBits = BitConverter.SingleToUInt32Bits(value);
+    }
+
+    public PreviewSpecializationConstantValue(long value)
+    {
+        _type = TagInt64;
+        _rawBits = unchecked((ulong)value);
+    }
+
+    public PreviewSpecializationConstantValue(ulong value)
+    {
+        _type = TagUInt64;
+        _rawBits = value;
+    }
+
+    public PreviewSpecializationConstantValue(double value)
+    {
+        _type = TagFloat64;
+        _rawBits = BitConverter.DoubleToUInt64Bits(value);
+    }
+
+    public bool HasValue => _type != TagNone;
+
+    public object? Value => _type switch
+    {
+        TagBool => _rawBits != 0,
+        TagInt32 => unchecked((int)(uint)_rawBits),
+        TagUInt32 => unchecked((uint)_rawBits),
+        TagFloat32 => BitConverter.UInt32BitsToSingle(unchecked((uint)_rawBits)),
+        TagInt64 => unchecked((long)_rawBits),
+        TagUInt64 => _rawBits,
+        TagFloat64 => BitConverter.UInt64BitsToDouble(_rawBits),
+        _ => null
+    };
+
+    public PreviewSpecializationConstantType Type =>
+        _type == TagNone ? PreviewSpecializationConstantType.Bool : (PreviewSpecializationConstantType)(_type - 1);
+
+    public ulong RawBits => _rawBits;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetValue(out bool value)
+    {
+        if (_type == TagBool)
+        {
+            value = _rawBits != 0;
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetValue(out int value)
+    {
+        if (_type == TagInt32)
+        {
+            value = unchecked((int)(uint)_rawBits);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetValue(out uint value)
+    {
+        if (_type == TagUInt32)
+        {
+            value = unchecked((uint)_rawBits);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetValue(out float value)
+    {
+        if (_type == TagFloat32)
+        {
+            value = BitConverter.UInt32BitsToSingle(unchecked((uint)_rawBits));
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetValue(out long value)
+    {
+        if (_type == TagInt64)
+        {
+            value = unchecked((long)_rawBits);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetValue(out ulong value)
+    {
+        if (_type == TagUInt64)
+        {
+            value = _rawBits;
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetValue(out double value)
+    {
+        if (_type == TagFloat64)
+        {
+            value = BitConverter.UInt64BitsToDouble(_rawBits);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    internal static PreviewSpecializationConstantValue FromRaw(PreviewSpecializationConstantType type, ulong rawBits) => type switch
+    {
+        PreviewSpecializationConstantType.Bool => new(rawBits != 0),
+        PreviewSpecializationConstantType.Int32 => new(unchecked((int)(uint)rawBits)),
+        PreviewSpecializationConstantType.UInt32 => new(unchecked((uint)rawBits)),
+        PreviewSpecializationConstantType.Float32 => new(BitConverter.UInt32BitsToSingle(unchecked((uint)rawBits))),
+        PreviewSpecializationConstantType.Int64 => new(unchecked((long)rawBits)),
+        PreviewSpecializationConstantType.UInt64 => new(rawBits),
+        PreviewSpecializationConstantType.Float64 => new(BitConverter.UInt64BitsToDouble(rawBits)),
+        _ => throw new ArgumentOutOfRangeException(nameof(type), type, "Unsupported specialization constant type.")
+    };
+
+    public bool Equals(PreviewSpecializationConstantValue other) =>
+        _type == other._type && _rawBits == other._rawBits;
+
+    public override bool Equals(object? obj) =>
+        obj is PreviewSpecializationConstantValue other && Equals(other);
+
+    public override int GetHashCode() => HashCode.Combine(_type, _rawBits);
+
+    public override string ToString() => _type switch
+    {
+        TagBool => (_rawBits != 0).ToString(),
+        TagInt32 => unchecked((int)(uint)_rawBits).ToString(CultureInfo.InvariantCulture),
+        TagUInt32 => unchecked((uint)_rawBits).ToString(CultureInfo.InvariantCulture),
+        TagFloat32 => BitConverter.UInt32BitsToSingle(unchecked((uint)_rawBits)).ToString(CultureInfo.InvariantCulture),
+        TagInt64 => unchecked((long)_rawBits).ToString(CultureInfo.InvariantCulture),
+        TagUInt64 => _rawBits.ToString(CultureInfo.InvariantCulture),
+        TagFloat64 => BitConverter.UInt64BitsToDouble(_rawBits).ToString(CultureInfo.InvariantCulture),
+        _ => string.Empty
+    };
+
+    public static bool operator ==(PreviewSpecializationConstantValue left, PreviewSpecializationConstantValue right) =>
+        left.Equals(right);
+
+    public static bool operator !=(PreviewSpecializationConstantValue left, PreviewSpecializationConstantValue right) =>
+        !left.Equals(right);
+}
+
+internal readonly record struct PreviewSpecializationConstantOverride
+{
+    public PreviewSpecializationConstantOverride(
+        uint ConstantId,
+        PreviewSpecializationConstantValue OverrideValue)
+    {
+        this.ConstantId = ConstantId;
+        this.OverrideValue = OverrideValue;
+    }
+
+    public PreviewSpecializationConstantOverride(
+        uint ConstantId,
+        PreviewSpecializationConstantType Type,
+        ulong RawBits)
+    {
+        this.ConstantId = ConstantId;
+        OverrideValue = PreviewSpecializationConstantValue.FromRaw(Type, RawBits);
+    }
+
+    public uint ConstantId { get; init; }
+    public PreviewSpecializationConstantValue OverrideValue { get; init; }
+    public PreviewSpecializationConstantType Type => OverrideValue.Type;
+    public ulong RawBits => OverrideValue.RawBits;
+
+    public void Deconstruct(
+        out uint ConstantId,
+        out PreviewSpecializationConstantType Type,
+        out ulong RawBits)
+    {
+        ConstantId = this.ConstantId;
+        Type = this.Type;
+        RawBits = this.RawBits;
+    }
+
     internal static PreviewSpecializationConstantOverride FromBool(uint constantId, bool value) =>
-        new(constantId, PreviewSpecializationConstantType.Bool, value ? 1UL : 0UL);
+        new(constantId, new PreviewSpecializationConstantValue(value));
 
     internal static PreviewSpecializationConstantOverride FromInt32(uint constantId, int value) =>
-        new(constantId, PreviewSpecializationConstantType.Int32, unchecked((uint)value));
+        new(constantId, new PreviewSpecializationConstantValue(value));
 
     internal static PreviewSpecializationConstantOverride FromUInt32(uint constantId, uint value) =>
-        new(constantId, PreviewSpecializationConstantType.UInt32, value);
+        new(constantId, new PreviewSpecializationConstantValue(value));
 
     internal static PreviewSpecializationConstantOverride FromFloat(uint constantId, float value) =>
-        new(constantId, PreviewSpecializationConstantType.Float32, BitConverter.SingleToUInt32Bits(value));
+        new(constantId, new PreviewSpecializationConstantValue(value));
 
     internal static PreviewSpecializationConstantOverride FromInt64(uint constantId, long value) =>
-        new(constantId, PreviewSpecializationConstantType.Int64, unchecked((ulong)value));
+        new(constantId, new PreviewSpecializationConstantValue(value));
 
     internal static PreviewSpecializationConstantOverride FromUInt64(uint constantId, ulong value) =>
-        new(constantId, PreviewSpecializationConstantType.UInt64, value);
+        new(constantId, new PreviewSpecializationConstantValue(value));
 
     internal static PreviewSpecializationConstantOverride FromDouble(uint constantId, double value) =>
-        new(constantId, PreviewSpecializationConstantType.Float64, BitConverter.DoubleToUInt64Bits(value));
+        new(constantId, new PreviewSpecializationConstantValue(value));
 }
 
 internal sealed record PreviewNativeShaderStage(

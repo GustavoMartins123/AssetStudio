@@ -239,8 +239,8 @@ public sealed class AppUpdateAndAtomicApplyTests
 
             var devEnv = AppUpdateEnvironmentDetector.Detect(
                 SemanticVersion.Parse("0.24.0"),
-                Path.Combine(tempRoot, "repo", "AssetStudio.Avalonia", "bin", "Release", "net10.0"),
-                Path.Combine(tempRoot, "repo", "AssetStudio.Avalonia", "bin", "Release", "net10.0", "AssetStudio.Avalonia"),
+                Path.Combine(tempRoot, "repo", "AssetStudio.Avalonia", "bin", "Release", "net11.0"),
+                Path.Combine(tempRoot, "repo", "AssetStudio.Avalonia", "bin", "Release", "net11.0", "AssetStudio.Avalonia"),
                 appImagePath: null,
                 updatesRoot,
                 isWindows: false,

@@ -3,7 +3,7 @@
 set -euo pipefail
 
 CONFIGURATION="Release"
-FRAMEWORK="net10.0"
+FRAMEWORK="net11.0"
 RUNTIME="linux-x64"
 SELF_CONTAINED="true"
 OUTPUT_DIR=""
@@ -51,11 +51,11 @@ is_truthy() {
 
 print_usage() {
     cat <<EOF
-Usage: $0 [-c Release|Debug] [-f net10.0] [-r linux-x64] [--self-contained true|false] [-o output-dir] [--version VER] [--skip-native] [--no-restore] [--skip-ffmpeg] [--skip-ffmpeg-download] [--stage-ffmpeg-only] [--ffmpeg-dir DIR]
+Usage: $0 [-c Release|Debug] [-f net11.0] [-r linux-x64] [--self-contained true|false] [-o output-dir] [--version VER] [--skip-native] [--no-restore] [--skip-ffmpeg] [--skip-ffmpeg-download] [--stage-ffmpeg-only] [--ffmpeg-dir DIR]
 
 Options:
   -c, --configuration CFG   Build configuration (default: Release)
-  -f, --framework TFM       Target framework (default: net10.0)
+  -f, --framework TFM       Target framework (default: net11.0)
   -r, --runtime RID         Target runtime identifier (default: linux-x64)
   --self-contained BOOL     Publish self-contained (default: true)
   -o, --output DIR          Custom publish output directory

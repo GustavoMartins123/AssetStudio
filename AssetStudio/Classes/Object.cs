@@ -64,6 +64,24 @@ namespace AssetStudio
             return null;
         }
 
+        public TypeTreeObject? ToTypeTyped()
+        {
+            if (serializedType?.m_Type != null)
+            {
+                return ReadWithFreshReader(localReader => TypeTreeHelper.ReadTypeTyped(serializedType.m_Type, localReader));
+            }
+            return null;
+        }
+
+        public TypeTreeObject? ToTypeTyped(TypeTree? m_Type)
+        {
+            if (m_Type != null)
+            {
+                return ReadWithFreshReader(localReader => TypeTreeHelper.ReadTypeTyped(m_Type, localReader));
+            }
+            return null;
+        }
+
         public byte[] GetRawData()
         {
             return ReadWithFreshReader(localReader =>

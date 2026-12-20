@@ -13,7 +13,6 @@ using AssetStudio.BatchExport;
 using K4os.Compression.LZ4;
 using SkiaSharp;
 using Xunit;
-using ZstdSharp;
 
 namespace AssetStudio.Tests
 {
@@ -4308,9 +4307,8 @@ namespace AssetStudio.Tests
 
         private static byte[] CompressZstd(byte[] data)
         {
-            using var compressor = new Compressor(3);
-            var dst = new byte[Compressor.GetCompressBound(data.Length)];
-            int written = compressor.Wrap(data, 0, data.Length, dst, 0, dst.Length);
+            var dst = new byte[checked((int)ZstandardEncoder.GetMaxCompressedLength(data.Length))];
+            Assert.True(ZstandardEncoder.TryCompress(data, dst, out int written, quality: 3, windowLog2: ZstandardCompressionOptions.DefaultWindowLog2));
             return dst.AsSpan(0, written).ToArray();
         }
 

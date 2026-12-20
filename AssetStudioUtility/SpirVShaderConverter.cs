@@ -11,7 +11,7 @@ namespace AssetStudio
         public static string Convert(byte[] m_ProgramCode)
         {
             var sb = new StringBuilder();
-            using (var ms = new MemoryStream(m_ProgramCode))
+            using (var ms = new ReadOnlyMemoryStream(m_ProgramCode))
             {
                 using (var reader = new BinaryReader(ms))
                 {

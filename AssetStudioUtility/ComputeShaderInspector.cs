@@ -878,26 +878,9 @@ namespace AssetStudio
                     Diagnostics: diagnostics);
             }
 
-            byte[] segArray;
-            int segOffset;
-            int segCount;
-            if (MemoryMarshal.TryGetArray(payload, out ArraySegment<byte> seg) && seg.Array != null)
-            {
-                segArray = seg.Array;
-                segOffset = seg.Offset;
-                segCount = seg.Count;
-            }
-            else
-            {
-                segArray = payload.ToArray();
-                segOffset = 0;
-                segCount = segArray.Length;
-                payload = segArray;
-            }
-
-            using var ms = new MemoryStream(segArray, segOffset, segCount, writable: false);
+            using var ms = new ReadOnlyMemoryStream(payload);
             using var reader = new EndianBinaryReader(ms, endian);
-            long streamEnd = segCount;
+            long streamEnd = payload.Length;
 
             try
             {
@@ -2541,7 +2524,7 @@ namespace AssetStudio
 
             try
             {
-                using var ms = new MemoryStream(spirvBytes, writable: false);
+                using var ms = new ReadOnlyMemoryStream(spirvBytes);
                 var module = SpirV.Module.ReadFrom(ms);
                 cancellationToken.ThrowIfCancellationRequested();
                 var disassembler = new SpirV.Disassembler();

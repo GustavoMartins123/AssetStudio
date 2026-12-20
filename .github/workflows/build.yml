@@ -21,10 +21,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up .NET 10
+      - name: Set up .NET 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -57,7 +57,7 @@ jobs:
       - name: Verify Native Texture Decoder in Publish Output
         shell: pwsh
         run: |
-          $dll = "AssetStudio.Avalonia/bin/Release/net10.0/win-x64/publish/x64/Texture2DDecoderNative.dll"
+          $dll = "AssetStudio.Avalonia/bin/Release/net11.0/win-x64/publish/x64/Texture2DDecoderNative.dll"
           if (-not (Test-Path $dll)) {
             throw "Expected native texture decoder was not copied to '$dll'."
           }
@@ -87,7 +87,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: AssetStudio.Avalonia-win-x64
-          path: AssetStudio.Avalonia/bin/Release/net10.0/win-x64/publish
+          path: AssetStudio.Avalonia/bin/Release/net11.0/win-x64/publish
           if-no-files-found: error
 
       - name: Publish and smoke test AssetStudio.CLI (win-x64)
@@ -97,7 +97,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           dotnet restore AssetStudio.CLI/AssetStudio.CLI.csproj -p:RuntimeIdentifier=win-x64 --locked-mode
-          $cliDir = "AssetStudio.CLI/bin/Release/net10.0/win-x64/publish"
+          $cliDir = "AssetStudio.CLI/bin/Release/net11.0/win-x64/publish"
           dotnet publish AssetStudio.CLI/AssetStudio.CLI.csproj -c Release -p:RuntimeIdentifier=win-x64 --self-contained true --no-restore -o $cliDir
           if ($LASTEXITCODE -ne 0) { throw "dotnet publish AssetStudio.CLI failed with exit code $LASTEXITCODE." }
           New-Item -ItemType Directory -Force -Path "$cliDir/x64" | Out-Null
@@ -109,5 +109,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: AssetStudio.CLI-win-x64
-          path: AssetStudio.CLI/bin/Release/net10.0/win-x64/publish
+          path: AssetStudio.CLI/bin/Release/net11.0/win-x64/publish
           if-no-files-found: error

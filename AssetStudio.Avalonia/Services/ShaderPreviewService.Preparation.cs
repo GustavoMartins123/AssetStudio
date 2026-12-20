@@ -567,7 +567,7 @@ internal static partial class ShaderPreviewService
 
         operations = [.. pipelineProvider.PostProcessOperations(reader, subShader, operations, lights, values, textures, RenderSize)];
 
-        var cameraTextures = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> cameraTextures = [with(StringComparer.Ordinal)];
         if (geometry == ShaderPreviewGeometry.ScreenQuad && !ImageEffectPreview.HasAnimatedInput(imageEffect))
         {
             foreach (string name in operations.OfType<ShaderPreviewProgramOperation>()
@@ -620,94 +620,101 @@ internal static partial class ShaderPreviewService
             textures.Add(NoisePreview.GrainTexture, ReadTexture(noise.Grain, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: false, cache: cache));
             textures.Add(NoisePreview.ScratchTexture, ReadTexture(noise.Scratch, ShaderPreviewTextureDimension.Texture2D, linearColorSpace: false, cache: cache));
         }
-        var captures = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> captures = [with(StringComparer.Ordinal)];
         var renderedTargets = new HashSet<ShaderPreviewRenderTarget>();
         var writtenBuffers = new HashSet<ShaderPreviewComputeBuffer>();
         var copiedMips = new Dictionary<ShaderPreviewRenderTarget, HashSet<int>>();
         for (int opIndex = 0; opIndex < operations.Count; opIndex++)
         {
-            var operation = operations[opIndex];
-            if (operation is ShaderPreviewGrab grab)
+            _ = operations[opIndex] switch
             {
-                captures.Add(grab.TextureName);
-                continue;
-            }
+                ShaderPreviewGrab grab => captures.Add(grab.TextureName),
+                ShaderPreviewCopyMip copy => PrepareCopyMip(copy),
+                ShaderPreviewPresentSlice present => PreparePresentSlice(present),
+                ShaderPreviewDispatch dispatch => PrepareDispatch(dispatch),
+                ShaderPreviewDraw draw => PrepareDraw(draw, opIndex)
+            };
+        }
 
-            if (operation is ShaderPreviewCopyMip copy)
+        bool PrepareCopyMip(ShaderPreviewCopyMip copy)
+        {
+            if (!renderedTargets.Contains(copy.Source) || copy.Source == copy.Destination ||
+                copy.Source.ArraySize != 1 || copy.Destination.ArraySize != 1 || copy.Source.Format != copy.Destination.Format ||
+                copy.Destination.Size is <= 0 or > RenderSize || copy.Destination.Height != copy.Destination.Size ||
+                copy.Source.Height != copy.Source.Size ||
+                copy.Destination.MipLevels < 2 ||
+                copy.Destination.MipLevels > 1 + System.Numerics.BitOperations.Log2((uint)copy.Destination.Size) ||
+                (uint)copy.Mip >= (uint)copy.Destination.MipLevels || copy.Source.Size != copy.Destination.Size >> copy.Mip)
             {
-                if (!renderedTargets.Contains(copy.Source) || copy.Source == copy.Destination ||
-                    copy.Source.ArraySize != 1 || copy.Destination.ArraySize != 1 || copy.Source.Format != copy.Destination.Format ||
-                    copy.Destination.Size is <= 0 or > RenderSize || copy.Destination.Height != copy.Destination.Size ||
-                    copy.Source.Height != copy.Source.Size ||
-                    copy.Destination.MipLevels < 2 ||
-                    copy.Destination.MipLevels > 1 + System.Numerics.BitOperations.Log2((uint)copy.Destination.Size) ||
-                    (uint)copy.Mip >= (uint)copy.Destination.MipLevels || copy.Source.Size != copy.Destination.Size >> copy.Mip)
-                {
-                    throw new InvalidDataException($"Invalid mip copy to '{copy.Destination.Name}'.");
-                }
-                if (!copiedMips.TryGetValue(copy.Destination, out var mips))
-                {
-                    mips = [];
-                    copiedMips.Add(copy.Destination, mips);
-                }
-                mips.Add(copy.Mip);
-                if (mips.Count == copy.Destination.MipLevels)
-                {
-                    renderedTargets.Add(copy.Destination);
-                }
-                continue;
+                throw new InvalidDataException($"Invalid mip copy to '{copy.Destination.Name}'.");
             }
-            if (operation is ShaderPreviewPresentSlice present)
+            if (!copiedMips.TryGetValue(copy.Destination, out var mips))
             {
-                var source = present.Source;
-                if (!renderedTargets.Contains(source) ||
-                    source is not { ArraySize: > 1, MipLevels: 1, Size: RenderSize, Height: RenderSize, Format: PreviewTextureFormat.Rgba8Unorm } ||
-                    (uint)present.Slice >= (uint)source.ArraySize)
-                {
-                    throw new InvalidDataException($"Render target slice '{source.Name}[{present.Slice}]' cannot be displayed.");
-                }
-                continue;
+                mips = [];
+                copiedMips.Add(copy.Destination, mips);
             }
-            if (operation is ShaderPreviewDispatch dispatch)
+            mips.Add(copy.Mip);
+            if (mips.Count == copy.Destination.MipLevels)
             {
-                try
+                renderedTargets.Add(copy.Destination);
+            }
+            return true;
+        }
+
+        bool PreparePresentSlice(ShaderPreviewPresentSlice present)
+        {
+            var source = present.Source;
+            if (!renderedTargets.Contains(source) ||
+                source is not { ArraySize: > 1, MipLevels: 1, Size: RenderSize, Height: RenderSize, Format: PreviewTextureFormat.Rgba8Unorm } ||
+                (uint)present.Slice >= (uint)source.ArraySize)
+            {
+                throw new InvalidDataException($"Render target slice '{source.Name}[{present.Slice}]' cannot be displayed.");
+            }
+            return true;
+        }
+
+        bool PrepareDispatch(ShaderPreviewDispatch dispatch)
+        {
+            try
+            {
+                PrepareInputs(dispatch, output: null);
+                foreach (var binding in dispatch.Kernel.Outputs)
                 {
-                    PrepareInputs(dispatch, output: null);
-                    foreach (var binding in dispatch.Kernel.Outputs)
+                    if (binding.Dimension is ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Texture2DArray)
                     {
-                        if (binding.Dimension is ShaderPreviewTextureDimension.Texture2D or ShaderPreviewTextureDimension.Texture2DArray)
+                        var target = dispatch.TextureOutputs?.GetValueOrDefault(binding.Name);
+                        if (target is not { UnorderedAccess: true, MipLevels: 1 } || target.Size is <= 0 or > RenderSize ||
+                            target.Height != target.Size ||
+                            target.Dimension != binding.Dimension || target.ArraySize is <= 0 or > 2048 ||
+                            dispatch.Inputs?.Values.Contains(target) == true)
                         {
-                            var target = dispatch.TextureOutputs?.GetValueOrDefault(binding.Name);
-                            if (target is not { UnorderedAccess: true, MipLevels: 1 } || target.Size is <= 0 or > RenderSize ||
-                                target.Height != target.Size ||
-                                target.Dimension != binding.Dimension || target.ArraySize is <= 0 or > 2048 ||
-                                dispatch.Inputs?.Values.Contains(target) == true)
-                            {
-                                throw new InvalidDataException($"Invalid writable texture for '{binding.Name}'.");
-                            }
-                            renderedTargets.Add(target);
-                            continue;
+                            throw new InvalidDataException($"Invalid writable texture for '{binding.Name}'.");
                         }
-                        if (binding.Dimension.HasValue)
-                        {
-                            throw new NotSupportedException($"Compute output '{binding.Name}' requires an unsupported texture dimension.");
-                        }
-                        var buffer = dispatch.ComputeBuffers?.GetValueOrDefault(binding.Name)
-                            ?? throw new InvalidDataException($"No writable buffer is bound for '{binding.Name}'.");
-                        if (dispatch.Kernel.Stage.StructuredBuffers.Any(input => dispatch.ComputeBuffers!.GetValueOrDefault(input.Name) == buffer))
-                        {
-                            throw new InvalidDataException($"Compute buffer '{buffer.Name}' is bound for both read and write.");
-                        }
-                        writtenBuffers.Add(buffer);
+                        renderedTargets.Add(target);
+                        continue;
                     }
+                    if (binding.Dimension.HasValue)
+                    {
+                        throw new NotSupportedException($"Compute output '{binding.Name}' requires an unsupported texture dimension.");
+                    }
+                    var buffer = dispatch.ComputeBuffers?.GetValueOrDefault(binding.Name)
+                        ?? throw new InvalidDataException($"No writable buffer is bound for '{binding.Name}'.");
+                    if (dispatch.Kernel.Stage.StructuredBuffers.Any(input => dispatch.ComputeBuffers!.GetValueOrDefault(input.Name) == buffer))
+                    {
+                        throw new InvalidDataException($"Compute buffer '{buffer.Name}' is bound for both read and write.");
+                    }
+                    writtenBuffers.Add(buffer);
                 }
-                catch (Exception error) when (error is NotSupportedException or InvalidDataException)
-                {
-                    throw new NotSupportedException($"{dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}. {error.Message}", error);
-                }
-                continue;
             }
-            var draw = (ShaderPreviewDraw)operation;
+            catch (Exception error) when (error is NotSupportedException or InvalidDataException)
+            {
+                throw new NotSupportedException($"{dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}. {error.Message}", error);
+            }
+            return true;
+        }
+
+        bool PrepareDraw(ShaderPreviewDraw draw, int operationIndex)
+        {
             var pass = draw.Pass;
             try
             {
@@ -743,7 +750,7 @@ internal static partial class ShaderPreviewService
                     }
                     catch (Exception error) when (error is NotSupportedException or InvalidDataException or InvalidOperationException)
                     {
-                        operations[opIndex] = draw with { InstancedPass = null };
+                        operations[operationIndex] = draw with { InstancedPass = null };
                     }
                 }
                 if (draw.Output is { } output)
@@ -779,6 +786,7 @@ internal static partial class ShaderPreviewService
             {
                 throw new NotSupportedException($"{pass.ShaderName} · {pass.LightMode} {pass.PassName}. {error.Message}", error);
             }
+            return true;
         }
 
         ShaderPreviewDraw? shadowCasterDraw = null;

@@ -2612,7 +2612,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         }
 
         var merged = new List<PreviewSpecializationConstantOverride>(pipelineLevel!.Count + stageLevel.Count);
-        var overriddenIds = new HashSet<uint>();
+        HashSet<uint> overriddenIds = [with(capacity: stageLevel.Count)];
         for (int i = 0; i < stageLevel.Count; i++)
         {
             merged.Add(stageLevel[i]);

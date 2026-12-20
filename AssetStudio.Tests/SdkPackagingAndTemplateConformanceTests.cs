@@ -59,8 +59,8 @@ public sealed class SdkPackagingAndTemplateConformanceTests
 
         using var archive = ZipFile.OpenRead(expectedNupkgPath);
 
-        ZipArchiveEntry? dllEntry = archive.GetEntry("lib/net10.0/AssetStudio.Sdk.dll");
-        ZipArchiveEntry? xmlEntry = archive.GetEntry("lib/net10.0/AssetStudio.Sdk.xml");
+        ZipArchiveEntry? dllEntry = archive.GetEntry("lib/net11.0/AssetStudio.Sdk.dll");
+        ZipArchiveEntry? xmlEntry = archive.GetEntry("lib/net11.0/AssetStudio.Sdk.xml");
         ZipArchiveEntry? readmeEntry = archive.GetEntry("README.md");
         ZipArchiveEntry? nuspecEntry = archive.GetEntry("AssetStudio.Sdk.nuspec");
 
@@ -124,7 +124,7 @@ public sealed class SdkPackagingAndTemplateConformanceTests
 
             XElement? depGroup = metadata.Element(ns + "dependencies")?.Element(ns + "group");
             Assert.NotNull(depGroup);
-            Assert.Equal("net10.0", depGroup!.Attribute("targetFramework")?.Value);
+            Assert.Equal("net11.0", depGroup!.Attribute("targetFramework")?.Value);
             Assert.Empty(depGroup.Elements(ns + "dependency"));
         }
     }
@@ -382,10 +382,10 @@ public sealed class SdkPackagingAndTemplateConformanceTests
         exporterBuildSw.Stop();
         Assert.True(buildExporter.ExitCode == 0, $"Exporter template build failed:\n{buildExporter.StdOut}\n{buildExporter.StdErr}");
 
-        string analyzerPluginOutDir = Path.Combine(analyzerDir, "bin", "Release", "net10.0");
-        string exporterPluginOutDir = Path.Combine(exporterDir, "bin", "Release", "net10.0");
-        string analyzerConfDll = Path.Combine(analyzerDir, "tests", $"{analyzerProjectName}.Conformance", "bin", "Release", "net10.0", $"{analyzerProjectName}.Conformance.dll");
-        string exporterConfDll = Path.Combine(exporterDir, "tests", $"{exporterProjectName}.Conformance", "bin", "Release", "net10.0", $"{exporterProjectName}.Conformance.dll");
+        string analyzerPluginOutDir = Path.Combine(analyzerDir, "bin", "Release", "net11.0");
+        string exporterPluginOutDir = Path.Combine(exporterDir, "bin", "Release", "net11.0");
+        string analyzerConfDll = Path.Combine(analyzerDir, "tests", $"{analyzerProjectName}.Conformance", "bin", "Release", "net11.0", $"{analyzerProjectName}.Conformance.dll");
+        string exporterConfDll = Path.Combine(exporterDir, "tests", $"{exporterProjectName}.Conformance", "bin", "Release", "net11.0", $"{exporterProjectName}.Conformance.dll");
 
         // Confirm ExcludeAssets="runtime" kept AssetStudio.Sdk.dll out of plugin output folders (preserving shared host ALC identity).
         Assert.False(File.Exists(Path.Combine(analyzerPluginOutDir, "AssetStudio.Sdk.dll")));

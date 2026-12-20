@@ -3,9 +3,11 @@ using K4os.Compression.LZ4;
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -44,44 +46,12 @@ namespace AssetStudio
     {
         public const uint FrameMagic = 0xFD2FB528u;
         public const string LibraryPathEnvironmentVariable = "ASSETSTUDIO_ZSTD_LIB";
+        private const string BuiltInNativeLibraryDescription = "System.IO.Compression.Native (built-in ZstandardDecoder)";
+        private const int StreamingOutputChunkBytes = 128 * 1024;
 
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate nuint ZstdDecompressDelegate(IntPtr dst, nuint dstCapacity, IntPtr src, nuint compressedSize);
-
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate uint ZstdIsErrorDelegate(nuint code);
-
-        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-        private delegate IntPtr ZstdGetErrorNameDelegate(nuint code);
-
-        private sealed class NativeZstdBinding
-        {
-            public IntPtr LibraryHandle { get; }
-            public string LibraryPath { get; }
-            public ZstdDecompressDelegate Decompress { get; }
-            public ZstdIsErrorDelegate IsError { get; }
-            public ZstdGetErrorNameDelegate? GetErrorName { get; }
-
-            public NativeZstdBinding(
-                IntPtr libraryHandle,
-                string libraryPath,
-                ZstdDecompressDelegate decompress,
-                ZstdIsErrorDelegate isError,
-                ZstdGetErrorNameDelegate? getErrorName)
-            {
-                LibraryHandle = libraryHandle;
-                LibraryPath = libraryPath;
-                Decompress = decompress;
-                IsError = isError;
-                GetErrorName = getErrorName;
-            }
-        }
-
-        private static readonly object NativeProbeLock = new();
-        private static bool s_nativeProbed;
-        private static NativeZstdBinding? s_nativeBinding;
-        private static string? s_nativeProbeDiagnostic;
-        private static string? s_lastEnvOverride;
+        private static readonly int MaxPooledDecoders = Math.Max(4, Environment.ProcessorCount * 2);
+        private static readonly ConcurrentBag<ZstandardDecoder> DecoderPool = new();
+        private static int s_pooledDecoderCount;
 
         public static ZstdBlockCompressionProvider Instance { get; } = new(requireNativeLibrary: false);
 
@@ -96,37 +66,15 @@ namespace AssetStudio
 
         public string Name => _requireNativeLibrary ? "Zstd (Native)" : "Zstd";
 
-        public bool IsAvailable => !_requireNativeLibrary || GetNativeBinding() != null;
+        public bool IsAvailable => true;
 
-        public string? UnavailableDiagnostic
-        {
-            get
-            {
-                if (IsAvailable)
-                {
-                    return null;
-                }
-
-                GetNativeBinding();
-                return s_nativeProbeDiagnostic
-                    ?? $"Native libzstd library could not be loaded. Set {LibraryPathEnvironmentVariable} or install system libzstd.";
-            }
-        }
+        public string? UnavailableDiagnostic => null;
 
         public static bool TryProbeNativeLibrary(out string? loadedLibraryPath, out string? diagnostic)
         {
-            var binding = GetNativeBinding();
-            if (binding != null)
-            {
-                loadedLibraryPath = binding.LibraryPath;
-                diagnostic = null;
-                return true;
-            }
-
-            loadedLibraryPath = null;
-            diagnostic = s_nativeProbeDiagnostic
-                ?? $"Native libzstd library was not found. Set {LibraryPathEnvironmentVariable} to a valid libzstd library path.";
-            return false;
+            loadedLibraryPath = BuiltInNativeLibraryDescription;
+            diagnostic = null;
+            return true;
         }
 
         public static bool IsZstdFrame(ReadOnlySpan<byte> data)
@@ -217,21 +165,15 @@ namespace AssetStudio
 
             ValidateFrameContentSize(compressed, destination.Length);
 
-            var native = GetNativeBinding();
-            if (native != null)
+            var decoder = RentDecoder();
+            try
             {
-                return DecompressNative(native, compressed, destination);
+                return DecompressCore(decoder, compressed, destination);
             }
-
-            if (_requireNativeLibrary)
+            finally
             {
-                throw new BlockCompressionUnavailableException(
-                    Name,
-                    codecId,
-                    UnavailableDiagnostic ?? $"Native libzstd library is unavailable. Set {LibraryPathEnvironmentVariable} or install system libzstd.");
+                ReturnDecoder(decoder);
             }
-
-            return DecompressManaged(compressed, destination);
         }
 
         public void DecompressToStream(ReadOnlySpan<byte> compressed, Stream destination, long expectedUncompressedSize, int codecId)
@@ -249,89 +191,82 @@ namespace AssetStudio
                 return;
             }
 
-            // Use native one-shot when loaded and block fits within a modest pooled buffer;
-            // stream larger blocks through ZstdSharp.DecompressionStream to keep peak RAM bounded.
-            var native = GetNativeBinding();
-            if (native != null && expectedUncompressedSize <= 4L * 1024 * 1024)
-            {
-                int targetLen = (int)expectedUncompressedSize;
-                byte[] rented = BigArrayPool<byte>.Shared.Rent(targetLen);
-                try
-                {
-                    int written = DecompressNative(native, compressed, rented.AsSpan(0, targetLen));
-                    if (written != targetLen)
-                    {
-                        throw new IOException($"Zstd decompression error, write {written} bytes but expected {targetLen} bytes");
-                    }
-                    destination.Write(rented, 0, targetLen);
-                    return;
-                }
-                finally
-                {
-                    BigArrayPool<byte>.Shared.Return(rented);
-                }
-            }
-
-            if (_requireNativeLibrary)
-            {
-                if (native == null)
-                {
-                    throw new BlockCompressionUnavailableException(
-                        Name,
-                        codecId,
-                        UnavailableDiagnostic ?? $"Native libzstd library is unavailable. Set {LibraryPathEnvironmentVariable}.");
-                }
-
-                if (expectedUncompressedSize > int.MaxValue)
-                {
-                    throw new IOException($"Zstd block uncompressed size {expectedUncompressedSize} exceeds native one-shot buffer range.");
-                }
-
-                int targetLen = (int)expectedUncompressedSize;
-                byte[] rented = BigArrayPool<byte>.Shared.Rent(targetLen);
-                try
-                {
-                    int written = DecompressNative(native, compressed, rented.AsSpan(0, targetLen));
-                    if (written != targetLen)
-                    {
-                        throw new IOException($"Zstd decompression error, write {written} bytes but expected {targetLen} bytes");
-                    }
-                    destination.Write(rented, 0, targetLen);
-                    return;
-                }
-                finally
-                {
-                    BigArrayPool<byte>.Shared.Return(rented);
-                }
-            }
-
-            byte[] srcBuffer = BigArrayPool<byte>.Shared.Rent(compressed.Length);
-            byte[] copyBuffer = ArrayPool<byte>.Shared.Rent(128 * 1024);
+            var decoder = RentDecoder();
+            int chunkSize = (int)Math.Min(expectedUncompressedSize, StreamingOutputChunkBytes);
+            byte[] outputBuffer = ArrayPool<byte>.Shared.Rent(chunkSize);
             long totalWritten = 0;
             try
             {
-                compressed.CopyTo(srcBuffer);
-                using var input = new MemoryStream(srcBuffer, 0, compressed.Length, writable: false);
-                using var decompressor = new ZstdSharp.DecompressionStream(input);
-                int read;
-                while ((read = decompressor.Read(copyBuffer, 0, (int)Math.Min(copyBuffer.Length, expectedUncompressedSize - totalWritten + 1))) > 0)
+                int srcOffset = 0;
+                while (true)
                 {
-                    totalWritten += read;
-                    if (totalWritten > expectedUncompressedSize)
+                    long remaining = expectedUncompressedSize - totalWritten;
+                    int maxWrite = remaining >= outputBuffer.Length
+                        ? outputBuffer.Length
+                        : (int)Math.Min(outputBuffer.Length, remaining + 1);
+
+                    OperationStatus status = decoder.Decompress(
+                        compressed.Slice(srcOffset),
+                        outputBuffer.AsSpan(0, maxWrite),
+                        out int consumed,
+                        out int written);
+
+                    srcOffset += consumed;
+
+                    if (written > 0)
                     {
-                        throw new IOException($"Zstd decompression error, the block holds more than the expected {expectedUncompressedSize} bytes");
+                        totalWritten += written;
+                        if (totalWritten > expectedUncompressedSize)
+                        {
+                            throw new IOException($"Zstd decompression error, the block holds more than the expected {expectedUncompressedSize} bytes");
+                        }
+
+                        destination.Write(outputBuffer, 0, written);
                     }
-                    destination.Write(copyBuffer, 0, read);
+
+                    if (status == OperationStatus.Done)
+                    {
+                        if (srcOffset < compressed.Length)
+                        {
+                            if (consumed == 0)
+                            {
+                                throw new IOException($"Zstd decompression error: unexpected trailing data at offset {srcOffset}.");
+                            }
+
+                            decoder.Reset();
+                            continue;
+                        }
+
+                        break;
+                    }
+
+                    if (status == OperationStatus.DestinationTooSmall)
+                    {
+                        if (totalWritten >= expectedUncompressedSize && consumed == 0 && written == 0)
+                        {
+                            throw new IOException($"Zstd decompression error, the block holds more than the expected {expectedUncompressedSize} bytes");
+                        }
+
+                        if (consumed == 0 && written == 0)
+                        {
+                            throw new IOException($"Zstd decompression error: decoder made no progress at offset {srcOffset}.");
+                        }
+
+                        continue;
+                    }
+
+                    if (status == OperationStatus.NeedMoreData)
+                    {
+                        throw new IOException($"Zstd decompression error: truncated Zstd frame after consuming {srcOffset} of {compressed.Length} bytes.");
+                    }
+
+                    throw new IOException($"Zstd decompression error: invalid Zstd frame data at offset {srcOffset}.");
                 }
-            }
-            catch (Exception ex) when (ex is ZstdSharp.ZstdException or EndOfStreamException)
-            {
-                throw new IOException($"Zstd decompression error: {ex.Message}", ex);
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(copyBuffer);
-                BigArrayPool<byte>.Shared.Return(srcBuffer);
+                ArrayPool<byte>.Shared.Return(outputBuffer);
+                ReturnDecoder(decoder);
             }
 
             if (totalWritten != expectedUncompressedSize)
@@ -340,150 +275,121 @@ namespace AssetStudio
             }
         }
 
-        private static int DecompressManaged(ReadOnlySpan<byte> compressed, Span<byte> destination)
+        private static int DecompressCore(ZstandardDecoder decoder, ReadOnlySpan<byte> compressed, Span<byte> destination)
         {
-            int written;
-            try
-            {
-                using var decompressor = new ZstdSharp.Decompressor();
-                written = decompressor.Unwrap(compressed, destination);
-            }
-            catch (ZstdSharp.ZstdException ex)
-            {
-                throw new IOException($"Zstd decompression error: {ex.Message}", ex);
-            }
+            int srcOffset = 0;
+            int dstOffset = 0;
+            Span<byte> probe = stackalloc byte[1];
 
-            if (written != destination.Length)
+            while (true)
             {
-                throw new IOException($"Zstd decompression error, write {written} bytes but expected {destination.Length} bytes");
-            }
+                var remainingSrc = compressed.Slice(srcOffset);
+                var remainingDst = destination.Slice(dstOffset);
+                bool usingProbe = remainingDst.IsEmpty;
 
-            return written;
-        }
+                OperationStatus status = decoder.Decompress(
+                    remainingSrc,
+                    usingProbe ? probe : remainingDst,
+                    out int consumed,
+                    out int written);
 
-        private static int DecompressNative(NativeZstdBinding native, ReadOnlySpan<byte> compressed, Span<byte> destination)
-        {
-            byte[] srcArray = BigArrayPool<byte>.Shared.Rent(Math.Max(1, compressed.Length));
-            byte[] dstArray = BigArrayPool<byte>.Shared.Rent(Math.Max(1, destination.Length));
-            GCHandle srcPin = default;
-            GCHandle dstPin = default;
-            try
-            {
-                compressed.CopyTo(srcArray);
-                srcPin = GCHandle.Alloc(srcArray, GCHandleType.Pinned);
-                dstPin = GCHandle.Alloc(dstArray, GCHandleType.Pinned);
-                nuint code = native.Decompress(
-                    dstPin.AddrOfPinnedObject(),
-                    (nuint)destination.Length,
-                    srcPin.AddrOfPinnedObject(),
-                    (nuint)compressed.Length);
+                srcOffset += consumed;
 
-                if (native.IsError(code) != 0)
+                if (usingProbe)
                 {
-                    string errorName = "unknown error";
-                    if (native.GetErrorName != null)
+                    if (written > 0 || status == OperationStatus.DestinationTooSmall)
                     {
-                        IntPtr errPtr = native.GetErrorName(code);
-                        if (errPtr != IntPtr.Zero)
-                        {
-                            errorName = Marshal.PtrToStringUTF8(errPtr) ?? errorName;
-                        }
+                        throw new IOException($"Zstd decompression error, the block holds more than the expected {destination.Length} bytes");
                     }
-                    throw new IOException($"Zstd native decompression error: {errorName}");
+                }
+                else
+                {
+                    dstOffset += written;
                 }
 
-                if (code > (nuint)int.MaxValue || (int)code != destination.Length)
+                if (status == OperationStatus.Done)
                 {
-                    throw new IOException($"Zstd decompression error, write {code} bytes but expected {destination.Length} bytes");
-                }
-
-                int written = (int)code;
-                dstArray.AsSpan(0, written).CopyTo(destination);
-                return written;
-            }
-            finally
-            {
-                if (dstPin.IsAllocated) dstPin.Free();
-                if (srcPin.IsAllocated) srcPin.Free();
-                BigArrayPool<byte>.Shared.Return(dstArray);
-                BigArrayPool<byte>.Shared.Return(srcArray);
-            }
-        }
-
-        private static NativeZstdBinding? GetNativeBinding()
-        {
-            string? envPath = Environment.GetEnvironmentVariable(LibraryPathEnvironmentVariable);
-            lock (NativeProbeLock)
-            {
-                if (s_nativeProbed && string.Equals(s_lastEnvOverride, envPath, StringComparison.Ordinal))
-                {
-                    return s_nativeBinding;
-                }
-
-                s_lastEnvOverride = envPath;
-                s_nativeProbed = true;
-                s_nativeBinding = null;
-
-                var candidates = BuildCandidateLibraryNames(envPath);
-                var tried = new List<string>(candidates.Count);
-                foreach (var candidate in candidates)
-                {
-                    tried.Add(candidate);
-                    if (!NativeLibrary.TryLoad(candidate, out IntPtr handle))
+                    if (srcOffset < compressed.Length)
                     {
+                        if (consumed == 0)
+                        {
+                            throw new IOException($"Zstd decompression error: unexpected trailing data at offset {srcOffset}.");
+                        }
+
+                        decoder.Reset();
                         continue;
                     }
 
-                    if (NativeLibrary.TryGetExport(handle, "ZSTD_decompress", out IntPtr decPtr)
-                        && NativeLibrary.TryGetExport(handle, "ZSTD_isError", out IntPtr errPtr))
-                    {
-                        NativeLibrary.TryGetExport(handle, "ZSTD_getErrorName", out IntPtr errNamePtr);
-                        s_nativeBinding = new NativeZstdBinding(
-                            handle,
-                            candidate,
-                            Marshal.GetDelegateForFunctionPointer<ZstdDecompressDelegate>(decPtr),
-                            Marshal.GetDelegateForFunctionPointer<ZstdIsErrorDelegate>(errPtr),
-                            errNamePtr != IntPtr.Zero
-                                ? Marshal.GetDelegateForFunctionPointer<ZstdGetErrorNameDelegate>(errNamePtr)
-                                : null);
-                        s_nativeProbeDiagnostic = null;
-                        return s_nativeBinding;
-                    }
-
-                    NativeLibrary.Free(handle);
+                    break;
                 }
 
-                s_nativeProbeDiagnostic = $"Native libzstd library could not be loaded (searched: {string.Join(", ", tried)}). " +
-                    $"Set {LibraryPathEnvironmentVariable} to a valid libzstd library path.";
-                return null;
+                if (status == OperationStatus.DestinationTooSmall)
+                {
+                    if (dstOffset >= destination.Length)
+                    {
+                        if (consumed == 0 && written == 0)
+                        {
+                            throw new IOException($"Zstd decompression error, the block holds more than the expected {destination.Length} bytes");
+                        }
+
+                        continue;
+                    }
+
+                    if (consumed == 0 && written == 0)
+                    {
+                        throw new IOException($"Zstd decompression error: destination buffer of {destination.Length} bytes is too small.");
+                    }
+
+                    continue;
+                }
+
+                if (status == OperationStatus.NeedMoreData)
+                {
+                    throw new IOException($"Zstd decompression error: truncated Zstd frame after consuming {srcOffset} of {compressed.Length} bytes.");
+                }
+
+                throw new IOException($"Zstd decompression error: invalid Zstd frame data at offset {srcOffset}.");
             }
+
+            if (dstOffset != destination.Length)
+            {
+                throw new IOException($"Zstd decompression error, write {dstOffset} bytes but expected {destination.Length} bytes");
+            }
+
+            return dstOffset;
         }
 
-        private static List<string> BuildCandidateLibraryNames(string? envOverride)
+        private static ZstandardDecoder RentDecoder()
         {
-            var result = new List<string>(6);
-            if (!string.IsNullOrWhiteSpace(envOverride))
+            if (DecoderPool.TryTake(out var decoder))
             {
-                result.Add(envOverride.Trim());
+                Interlocked.Decrement(ref s_pooledDecoderCount);
+                return decoder;
             }
 
-            if (OperatingSystem.IsWindows())
+            return new ZstandardDecoder();
+        }
+
+        private static void ReturnDecoder(ZstandardDecoder decoder)
+        {
+            if (Interlocked.Increment(ref s_pooledDecoderCount) <= MaxPooledDecoders)
             {
-                result.Add("libzstd.dll");
-                result.Add("zstd.dll");
-            }
-            else if (OperatingSystem.IsMacOS())
-            {
-                result.Add("libzstd.1.dylib");
-                result.Add("libzstd.dylib");
-            }
-            else
-            {
-                result.Add("libzstd.so.1");
-                result.Add("libzstd.so");
+                try
+                {
+                    decoder.Reset();
+                    DecoderPool.Add(decoder);
+                    return;
+                }
+                catch
+                {
+                    Interlocked.Decrement(ref s_pooledDecoderCount);
+                    decoder.Dispose();
+                    return;
+                }
             }
 
-            return result;
+            Interlocked.Decrement(ref s_pooledDecoderCount);
+            decoder.Dispose();
         }
     }
 
@@ -1424,8 +1330,8 @@ namespace AssetStudio
                                 break;
 
                             case CompressionType.Lzma:
-                                using (var lzmaIn = new MemoryStream(compScratch, 0, compressedSize, writable: false))
-                                using (var lzmaOut = new MemoryStream(dstBuffer, 0, uncompressedSize, writable: true))
+                                using (var lzmaIn = new ReadOnlyMemoryStream(compScratch.AsMemory(0, compressedSize)))
+                                using (var lzmaOut = new WritableMemoryStream(dstBuffer.AsMemory(0, uncompressedSize)))
                                 {
                                     SevenZipHelper.StreamDecompress(lzmaIn, lzmaOut, compressedSize, uncompressedSize);
                                     if (lzmaOut.Position != uncompressedSize)

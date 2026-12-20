@@ -234,7 +234,7 @@ namespace AssetStudio
             // Read Types
             int typeCount = reader.ReadInt32();
             ValidateCount(typeCount, 4, "type");
-            m_Types = new List<SerializedType>(typeCount);
+            m_Types = [with(capacity: typeCount)];
             for (int i = 0; i < typeCount; i++)
             {
                 m_Types.Add(ReadSerializedType(false));
@@ -242,7 +242,7 @@ namespace AssetStudio
             Dictionary<int, SerializedType>? serializedTypeByClassId = null;
             if (header.m_Version < SerializedFileFormatVersion.RefactoredClassId)
             {
-                serializedTypeByClassId = new Dictionary<int, SerializedType>(typeCount);
+                serializedTypeByClassId = [with(capacity: typeCount)];
                 foreach (var serializedType in m_Types)
                 {
                     if (!serializedTypeByClassId.ContainsKey(serializedType.classID))
@@ -264,8 +264,8 @@ namespace AssetStudio
                 || assetsManager.LazyLoading
                 || !assetsManager.AutoLoadExternalDependencies
                 || objectOffsetFields != null;
-            Objects = deferObjectCollections ? new List<Object>(0) : new List<Object>(objectCount);
-            ObjectsDic = deferObjectCollections ? new Dictionary<long, Object>(0) : new Dictionary<long, Object>(objectCount);
+            Objects = deferObjectCollections ? [] : [with(capacity: objectCount)];
+            ObjectsDic = deferObjectCollections ? [] : [with(capacity: objectCount)];
             var objectStore = new CompactObjectInfoStore(objectCount, m_Types);
             m_Objects = new CompactObjectInfoList(objectStore);
             ObjectInfoDic = new CompactObjectInfoDictionary(objectStore);
@@ -358,7 +358,7 @@ namespace AssetStudio
             {
                 int scriptCount = reader.ReadInt32();
                 ValidateCount(scriptCount, 8, "script type");
-                m_ScriptTypes = new List<LocalSerializedObjectIdentifier>(scriptCount);
+                m_ScriptTypes = [with(capacity: scriptCount)];
                 for (int i = 0; i < scriptCount; i++)
                 {
                     var m_ScriptType = new LocalSerializedObjectIdentifier();
@@ -378,7 +378,7 @@ namespace AssetStudio
 
             int externalsCount = reader.ReadInt32();
             ValidateCount(externalsCount, 1, "external");
-            m_Externals = new List<FileIdentifier>(externalsCount);
+            m_Externals = [with(capacity: externalsCount)];
             Span<byte> guidBytes = stackalloc byte[16];
             for (int i = 0; i < externalsCount; i++)
             {
@@ -403,7 +403,7 @@ namespace AssetStudio
             {
                 int refTypesCount = reader.ReadInt32();
                 ValidateCount(refTypesCount, 4, "reference type");
-                m_RefTypes = new List<SerializedType>(refTypesCount);
+                m_RefTypes = [with(capacity: refTypesCount)];
                 for (int i = 0; i < refTypesCount; i++)
                 {
                     m_RefTypes.Add(ReadSerializedType(true));
@@ -766,7 +766,7 @@ namespace AssetStudio
             if (m_EnableTypeTree)
             {
                 type.m_Type = new TypeTree();
-                type.m_Type.m_Nodes = new List<TypeTreeNode>();
+                type.m_Type.m_Nodes = [];
                 if (header.m_Version >= SerializedFileFormatVersion.ExtractableTypeTree)
                 {
                     type.m_TypeTreeHash = reader.ReadBytes(16);

@@ -215,13 +215,13 @@ echo "[1/6] Checking macOS prerequisites..."
 missing_prereqs=0
 
 if ! command -v dotnet >/dev/null 2>&1; then
-    echo "  [MISSING] dotnet SDK 10.0+ not found. Install via: brew install --cask dotnet-sdk" >&2
+    echo "  [MISSING] dotnet SDK 11.0+ not found. Install via: brew install --cask dotnet-sdk" >&2
     missing_prereqs=1
 else
     DOTNET_VER="$(dotnet --version 2>/dev/null || echo unknown)"
     DOTNET_SDKS="$(dotnet --list-sdks 2>/dev/null || true)"
-    if ! grep -qE '^10\.' <<< "$DOTNET_SDKS"; then
-        echo "  [MISSING] .NET 10 SDK is required (active dotnet: $DOTNET_VER). Install .NET 10 SDK." >&2
+    if ! grep -qE '^11\.' <<< "$DOTNET_SDKS"; then
+        echo "  [MISSING] .NET 11 SDK is required (active dotnet: $DOTNET_VER). Install .NET 11 SDK." >&2
         missing_prereqs=1
     else
         echo "  [OK] dotnet SDK: $DOTNET_VER"
@@ -393,7 +393,7 @@ echo ""
 if [[ "$SKIP_TESTS" != "true" ]]; then
     echo "[4/6] Running xUnit MacOsRuntime + AppUpdateMacOsTests..."
     mkdir -p "$TRX_DIR"
-    TEST_BIN_DIR="$REPO_ROOT/AssetStudio.Tests/bin/$CONFIGURATION/net10.0"
+    TEST_BIN_DIR="$REPO_ROOT/AssetStudio.Tests/bin/$CONFIGURATION/net11.0"
 
     set +e
     (

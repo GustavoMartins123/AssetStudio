@@ -731,7 +731,7 @@ internal sealed class VulkanShaderTranslator
         }
 
         var resolved = new List<(PreviewSpecializationConstantMetadata Meta, ulong EffectiveBits)>(overrides.Count);
-        var seenOverrideIds = new HashSet<uint>();
+        HashSet<uint> seenOverrideIds = [with(capacity: overrides.Count)];
 
         for (int i = 0; i < overrides.Count; i++)
         {
@@ -749,17 +749,27 @@ internal sealed class VulkanShaderTranslator
                     $"Unknown Vulkan specialization SpecId {ov.ConstantId} for {stage} stage. Declared SpecIds: [{declaredIds}].");
             }
 
+            if (!ov.OverrideValue.HasValue)
+            {
+                throw new InvalidDataException(
+                    $"Uninitialized Vulkan specialization override for SpecId {ov.ConstantId} in {stage} stage.");
+            }
+
             if (ov.Type != meta.Type)
             {
                 throw new InvalidDataException(
                     $"Incompatible Vulkan specialization type for SpecId {ov.ConstantId} ('{meta.Name}') in {stage} stage: expected {meta.Type} ({meta.ByteSize} bytes), received {ov.Type}.");
             }
 
-            ulong normalizedBits = meta.Type switch
+            ulong normalizedBits = ov.OverrideValue switch
             {
-                PreviewSpecializationConstantType.Bool => ov.RawBits != 0 ? 1UL : 0UL,
-                PreviewSpecializationConstantType.Int32 or PreviewSpecializationConstantType.UInt32 or PreviewSpecializationConstantType.Float32 => ov.RawBits & 0xFFFF_FFFFUL,
-                _ => ov.RawBits
+                bool b => b ? 1UL : 0UL,
+                int iVal => unchecked((uint)iVal),
+                uint u => u,
+                float f => BitConverter.SingleToUInt32Bits(f),
+                long l => unchecked((ulong)l),
+                ulong ul => ul,
+                double d => BitConverter.DoubleToUInt64Bits(d)
             };
             resolved.Add((meta, normalizedBits));
         }

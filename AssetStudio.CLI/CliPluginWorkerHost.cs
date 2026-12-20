@@ -96,7 +96,7 @@ public static class CliPluginWorkerHost
             if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
             {
                 byte[] bytes = File.ReadAllBytes(resolved);
-                using var ms = new MemoryStream(bytes, writable: false);
+                using var ms = new ReadOnlyMemoryStream(bytes);
                 return LoadFromStream(ms);
             }
 
@@ -628,7 +628,7 @@ public static class CliPluginWorkerHost
             else
             {
                 loadContext = new WorkerPluginAssemblyLoadContext(resolvedEntryPath, $"WorkerPlugin:{manifest.Id}");
-                using var peStream = new MemoryStream(assemblyBytes, writable: false);
+                using var peStream = new ReadOnlyMemoryStream(assemblyBytes);
                 assembly = loadContext.LoadFromStream(peStream);
             }
 
@@ -1097,7 +1097,7 @@ public static class CliPluginWorkerHost
 
         string? b64 = GetOptionalString(payload, "inputBase64");
         byte[] bytes = string.IsNullOrEmpty(b64) ? Array.Empty<byte>() : Convert.FromBase64String(b64);
-        return new OwnedStreamLease(new MemoryStream(bytes, writable: false), leaveOpen: false);
+        return new OwnedStreamLease(new ReadOnlyMemoryStream(bytes), leaveOpen: false);
     }
 
     private static async ValueTask<OwnedBufferLease> LoadInputBufferLeaseAsync(

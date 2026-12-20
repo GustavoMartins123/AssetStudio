@@ -615,7 +615,7 @@ namespace AssetStudio.Indexing
             string serializedFileName)
         {
             var raw = LZ4Pickler.Unpickle(compressedBlob);
-            using var ms = new MemoryStream(raw, writable: false);
+            using var ms = new ReadOnlyMemoryStream(raw);
             using var br = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false);
 
             int magic = br.ReadInt32();
@@ -1265,7 +1265,7 @@ namespace AssetStudio.Indexing
         internal static CachedScene3DLayoutData? DeserializeScene3DLayoutBlob(byte[] compressedBlob, string sceneKey)
         {
             var raw = LZ4Pickler.Unpickle(compressedBlob);
-            using var ms = new MemoryStream(raw, writable: false);
+            using var ms = new ReadOnlyMemoryStream(raw);
             using var br = new BinaryReader(ms, Encoding.UTF8, leaveOpen: false);
 
             int magic = br.ReadInt32();

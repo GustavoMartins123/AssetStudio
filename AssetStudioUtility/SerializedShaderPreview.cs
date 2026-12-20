@@ -1192,7 +1192,7 @@ namespace AssetStudio
             }
             int entryOffset = (int)index * programs.EntrySize;
             ShaderSubProgramEntry entry;
-            using (var entryReader = new BinaryReader(new MemoryStream(programs.EntryTableBytes, entryOffset, programs.EntrySize, writable: false)))
+            using (var entryReader = new BinaryReader(new ReadOnlyMemoryStream(programs.EntryTableBytes.AsMemory(entryOffset, programs.EntrySize))))
             {
                 entry = new ShaderSubProgramEntry(entryReader, _version);
             }
@@ -1210,7 +1210,7 @@ namespace AssetStudio
                 {
                     throw new InvalidDataException($"Invalid bounds for serialized GPU program {index}.");
                 }
-                using var stream = new MemoryStream(bytes, entry.Offset, entry.Length, writable: false);
+                using var stream = new ReadOnlyMemoryStream(bytes.AsMemory(entry.Offset, entry.Length));
                 using var reader = new BinaryReader(stream);
                 return read(reader);
             }

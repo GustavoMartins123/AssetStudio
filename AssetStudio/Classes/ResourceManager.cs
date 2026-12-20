@@ -2,7 +2,7 @@ using System.Collections.Generic;
 
 namespace AssetStudio
 {
-    public class ResourceManager : Object
+    public sealed class ResourceManager : Object
     {
         public KeyValuePair<string, PPtr<Object>>[] m_Container;
 

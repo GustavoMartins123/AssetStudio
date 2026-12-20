@@ -108,7 +108,7 @@ internal static class Scene3DWalkAvatarMaterials
 
     private static ShaderPreviewTexture Decode(int index, byte[] bytes)
     {
-        using var stream = new MemoryStream(bytes, writable: false);
+        using var stream = new ReadOnlyMemoryStream(bytes);
         using var codec = SKCodec.Create(stream)
             ?? throw new InvalidDataException($"Walk image {index} could not be decoded.");
         var info = new SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);

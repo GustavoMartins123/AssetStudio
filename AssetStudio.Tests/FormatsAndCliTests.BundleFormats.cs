@@ -380,10 +380,8 @@ namespace AssetStudio.Tests
 
         private static byte[] CompressZstd(byte[] data)
         {
-            using var compressor = new ZstdSharp.Compressor(3);
-            var bound = ZstdSharp.Compressor.GetCompressBound(data.Length);
-            var output = new byte[bound];
-            var written = compressor.Wrap(data, 0, data.Length, output, 0, output.Length);
+            var output = new byte[checked((int)ZstandardEncoder.GetMaxCompressedLength(data.Length))];
+            Assert.True(ZstandardEncoder.TryCompress(data, output, out int written, quality: 3, windowLog2: ZstandardCompressionOptions.DefaultWindowLog2));
             return output.AsSpan(0, written).ToArray();
         }
 

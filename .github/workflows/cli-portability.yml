@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
       - name: Build a framework-dependent CLI and its native decoder
         env:
           PACKAGE_ARCH: ${{ matrix.arch }}

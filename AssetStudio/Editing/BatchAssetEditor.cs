@@ -183,7 +183,7 @@ public static class BatchAssetEditor
         IEnumerable<(string Name, byte[] Bytes)> sidecars, Action verify)
     {
         string directory = Path.GetDirectoryName(outputPath)!;
-        var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { outputPath };
+        HashSet<string> destinations = [with(StringComparer.OrdinalIgnoreCase), outputPath];
         var pending = new List<(string Path, byte[] Bytes)>();
         foreach (var (name, bytes) in sidecars)
         {
@@ -195,7 +195,7 @@ public static class BatchAssetEditor
             pending.Add((path, bytes));
         }
 
-        var written = new List<string>(pending.Count + 1);
+        List<string> written = [with(capacity: pending.Count + 1)];
         try
         {
             foreach (var (path, bytes) in pending)

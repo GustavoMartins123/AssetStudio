@@ -88,7 +88,7 @@ namespace Smolv
 				return false;
 			}
 
-			using (MemoryStream outputStream = new MemoryStream(output))
+			using (var outputStream = new WritableMemoryStream(output))
 			{
 				try
 				{
@@ -108,7 +108,7 @@ namespace Smolv
 			{
 				throw new ArgumentNullException(nameof(data));
 			}
-			using (MemoryStream inputStream = new MemoryStream(data))
+			using (var inputStream = new ReadOnlyMemoryStream(data))
 			{
 				return Decode(inputStream, data.Length, outputStream);
 			}

@@ -422,8 +422,8 @@ namespace AssetStudio
                     try
                     {
                         ReadExactFromSourceLocked(lzmaScratch.AsSpan(0, lzmaCompressedSize), readOffset);
-                        using var lzmaInput = new MemoryStream(lzmaScratch, 0, lzmaCompressedSize, writable: false);
-                        using var lzmaOutput = new MemoryStream(dstBuffer, 0, uncompressedSize, writable: true);
+                        using var lzmaInput = new ReadOnlyMemoryStream(lzmaScratch.AsMemory(0, lzmaCompressedSize));
+                        using var lzmaOutput = new WritableMemoryStream(dstBuffer.AsMemory(0, uncompressedSize));
                         SevenZipHelper.StreamDecompress(lzmaInput, lzmaOutput, lzmaCompressedSize, uncompressedSize);
                         if (lzmaOutput.Position != uncompressedSize)
                         {

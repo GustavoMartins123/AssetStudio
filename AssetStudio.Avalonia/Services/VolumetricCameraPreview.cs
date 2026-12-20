@@ -331,7 +331,7 @@ internal static class VolumetricCameraPreview
             {
                 throw new NotSupportedException($"The volumetric preview cannot select pass {index} of '{source}'.");
             }
-            var keywords = new HashSet<string>(StringComparer.Ordinal) { "SHADOWS_OFF", "UNITY_COLORSPACE_GAMMA" };
+            HashSet<string> keywords = [with(StringComparer.Ordinal), "SHADOWS_OFF", "UNITY_COLORSPACE_GAMMA"];
             return new ShaderPreviewDraw(reader.PreparePass(subShader, subShader.Passes[index], keywords, reader.Values), light);
         }
     }

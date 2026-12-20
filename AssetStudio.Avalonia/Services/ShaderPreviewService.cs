@@ -127,7 +127,7 @@ public sealed record Scene3DShaderPrepareOptions(
     }
 }
 
-internal abstract record ShaderPreviewOperation;
+internal closed record ShaderPreviewOperation;
 internal sealed record ShaderPreviewRenderTarget(string Name, int Size, int Filter = 1)
 {
     internal int Height { get; init; } = Size;
@@ -142,7 +142,7 @@ internal sealed record ShaderPreviewRenderTarget(string Name, int Size, int Filt
 }
 internal sealed record ShaderPreviewComputeBuffer(string Name, int Count, int Stride);
 internal enum ShaderPreviewPointPass { None, Collect, Draw }
-internal abstract record ShaderPreviewProgramOperation : ShaderPreviewOperation
+internal closed record ShaderPreviewProgramOperation : ShaderPreviewOperation
 {
     internal abstract IEnumerable<ShaderPreviewStage> Stages { get; }
     internal IReadOnlyDictionary<string, ShaderPreviewRenderTarget>? Inputs { get; init; }

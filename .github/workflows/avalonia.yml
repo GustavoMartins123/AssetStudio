@@ -21,10 +21,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up .NET 10
+      - name: Set up .NET 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Build Texture2DDecoderNative (Linux x64)
         run: |
@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          publish_dir="AssetStudio.Avalonia/bin/Release/net10.0/linux-x64/publish"
+          publish_dir="AssetStudio.Avalonia/bin/Release/net11.0/linux-x64/publish"
           if [[ ! -x "$publish_dir/AssetStudio.Avalonia" ]]; then
             echo "Expected published binary was not found or is not executable: '$publish_dir/AssetStudio.Avalonia'." >&2
             exit 1
@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           dotnet restore AssetStudio.CLI/AssetStudio.CLI.csproj -p:RuntimeIdentifier=linux-x64 --locked-mode
-          cli_dir="AssetStudio.CLI/bin/Release/net10.0/linux-x64/publish"
+          cli_dir="AssetStudio.CLI/bin/Release/net11.0/linux-x64/publish"
           dotnet publish AssetStudio.CLI/AssetStudio.CLI.csproj -c Release -p:RuntimeIdentifier=linux-x64 --self-contained true --no-restore -o "$cli_dir"
           mkdir -p "$cli_dir/x64"
           cp Texture2DDecoderNative/build/libTexture2DDecoderNative.so "$cli_dir/x64/"
@@ -112,5 +112,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: AssetStudio.CLI-linux-x64
-          path: AssetStudio.CLI/bin/Release/net10.0/linux-x64/publish
+          path: AssetStudio.CLI/bin/Release/net11.0/linux-x64/publish
           if-no-files-found: error

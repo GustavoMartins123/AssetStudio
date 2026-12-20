@@ -7,7 +7,7 @@ namespace AssetStudio
     // address of the offset field, and SIMD vectors occupy 16 bytes.
     internal sealed class MuscleClipBlobReader : EndianBinaryReader
     {
-        private MuscleClipBlobReader(byte[] data, EndianType endian) : base(new MemoryStream(data, false), endian) { }
+        private MuscleClipBlobReader(byte[] data, EndianType endian) : base(new ReadOnlyMemoryStream(data), endian) { }
 
         public static ClipMuscleConstant? Read(ObjectReader source, uint expectedSize)
         {

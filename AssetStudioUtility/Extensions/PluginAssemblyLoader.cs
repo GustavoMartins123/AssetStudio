@@ -139,7 +139,7 @@ public sealed class PluginAssemblyLoadContext : AssemblyLoadContext
         if (!string.IsNullOrWhiteSpace(resolvedPath) && File.Exists(resolvedPath))
         {
             byte[] bytes = File.ReadAllBytes(resolvedPath);
-            using var stream = new MemoryStream(bytes, writable: false);
+            using var stream = new ReadOnlyMemoryStream(bytes);
             return LoadFromStream(stream);
         }
 
@@ -659,7 +659,7 @@ public static class PluginAssemblyLoader
             else
             {
                 loadContext = new PluginAssemblyLoadContext(resolvedEntryPath, $"Plugin:{manifest.Id}");
-                using var peStream = new MemoryStream(assemblyBytes, writable: false);
+                using var peStream = new ReadOnlyMemoryStream(assemblyBytes);
                 assembly = loadContext.LoadFromStream(peStream);
             }
 

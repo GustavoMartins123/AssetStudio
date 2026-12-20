@@ -2,6 +2,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
@@ -60,11 +61,22 @@ public sealed class StructuredInspectorMetadata
 
 public sealed class StructuredInspectorNode
 {
+    private readonly TypeTreeValue _typedRawValue;
+
     public string DisplayName { get; init; } = string.Empty;
     public string CanonicalFieldPath { get; init; } = string.Empty;
     public string TypeName { get; init; } = string.Empty;
     public string ValueText { get; init; } = string.Empty;
-    public object? RawValue { get; init; }
+    public TypeTreeValue TypedRawValue
+    {
+        get => _typedRawValue;
+        init => _typedRawValue = value;
+    }
+    public object? RawValue
+    {
+        get => _typedRawValue.ToBoxedObject();
+        init => _typedRawValue = TypeTreeValue.FromObject(value);
+    }
     public bool IsComponentHeader { get; init; }
     public bool IsTruncationNotice { get; init; }
     public bool IsArrayContainer { get; init; }
@@ -157,7 +169,7 @@ public sealed class StructuredInspectorNode
             CanonicalFieldPath = CanonicalFieldPath,
             TypeName = TypeName,
             ValueText = ValueText,
-            RawValue = RawValue,
+            TypedRawValue = TypedRawValue,
             IsComponentHeader = IsComponentHeader,
             IsTruncationNotice = IsTruncationNotice,
             IsArrayContainer = IsArrayContainer,
@@ -202,7 +214,7 @@ public sealed class StructuredInspectorNode
             CanonicalFieldPath = CanonicalFieldPath,
             TypeName = TypeName,
             ValueText = ValueText,
-            RawValue = RawValue,
+            TypedRawValue = TypedRawValue,
             IsComponentHeader = IsComponentHeader,
             IsTruncationNotice = IsTruncationNotice,
             IsArrayContainer = IsArrayContainer,
@@ -363,10 +375,10 @@ public static class StructuredInspectorService
         }
         else
         {
-            var fields = TryReadObjectTypeTreeFields(target, monoBehaviourTypeTreeResolver);
+            var fields = TryReadObjectTypeTreeTyped(target, monoBehaviourTypeTreeResolver);
             if (fields != null && fields.Count > 0)
             {
-                AppendOrderedDictionaryNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
+                AppendTypedObjectNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
                 if (target.type == ClassIDType.ComputeShader)
                 {
                     AppendComputeShaderInspectionSummaryNode(target, parentPath: string.Empty, roots, state);
@@ -488,6 +500,51 @@ public static class StructuredInspectorService
         {
             AppendOrderedDictionaryNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
         }
+
+        return BuildFromFieldsDocument(meta, state, roots);
+    }
+
+    public static StructuredInspectorDocument BuildFromFields(
+        TypeTreeObject? fields,
+        StructuredInspectorMetadata? metadata = null,
+        Func<int, long, AssetReferenceItem?>? pptrResolver = null,
+        StructuredInspectorBuildOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var effectiveOptions = NormalizeOptions(options);
+        var meta = metadata ?? new StructuredInspectorMetadata();
+
+        Func<SerializedFile?, int, long, ClassIDType, string, AssetReferenceItem?>? wrappedResolver = null;
+        if (pptrResolver != null)
+        {
+            wrappedResolver = (_, fileId, pathId, _, _) => pptrResolver(fileId, pathId);
+        }
+
+        var state = new BuildState(
+            effectiveOptions,
+            sourceFile: null,
+            wrappedResolver,
+            projectIndex: null,
+            cancellationToken);
+
+        List<StructuredInspectorNode> roots = fields != null && fields.Count > 0
+            ? [with(capacity: Math.Min(fields.Count, effectiveOptions.MaxTotalNodes))]
+            : [];
+        if (fields != null && fields.Count > 0)
+        {
+            AppendTypedObjectNodes(fields, parentPath: string.Empty, depth: 0, roots, state);
+        }
+
+        return BuildFromFieldsDocument(meta, state, roots);
+    }
+
+    private static StructuredInspectorDocument BuildFromFieldsDocument(
+        StructuredInspectorMetadata meta,
+        BuildState state,
+        List<StructuredInspectorNode> roots)
+    {
 
         var sfName = meta.SerializedFileName;
         var assetIdentity = !string.IsNullOrWhiteSpace(meta.AssetIdentity)
@@ -633,7 +690,7 @@ public static class StructuredInspectorService
                 : identityPart;
         }
 
-        if (node.RawValue is string rawString)
+        if (node.TypedRawValue is string rawString)
         {
             return rawString;
         }
@@ -851,7 +908,7 @@ public static class StructuredInspectorService
         var typeName = node.TypeName;
         var value = node.IsPPtr
             ? FormatCopyPropertyValue(node)
-            : (node.RawValue is string rawStr ? rawStr : node.ValueText);
+            : (node.TypedRawValue is string rawStr ? rawStr : node.ValueText);
         var pptrTarget = node.IsPPtr ? node.PPtrTargetLabel : string.Empty;
         var pptrIdentity = node.IsPPtr ? node.PPtrIdentity : string.Empty;
 
@@ -933,16 +990,16 @@ public static class StructuredInspectorService
             return;
         }
 
-        WriteScalarJsonValue(writer, node.RawValue, node.ValueText, node.TypeName);
+        WriteScalarJsonValue(writer, node.TypedRawValue, node.ValueText, node.TypeName);
     }
 
-    private static void WriteScalarJsonValue(Utf8JsonWriter writer, object? rawValue, string valueText, string typeName)
+    private static void WriteScalarJsonValue(Utf8JsonWriter writer, TypeTreeValue rawValue, string valueText, string typeName)
     {
-        if (rawValue == null)
+        if (rawValue.TryGetRawObject(out var rawObj))
         {
-            if (string.Equals(typeName, "null", StringComparison.OrdinalIgnoreCase))
+            if (rawObj is decimal dec)
             {
-                writer.WriteNullValue();
+                writer.WriteNumberValue(dec);
             }
             else
             {
@@ -954,6 +1011,17 @@ public static class StructuredInspectorService
 
         switch (rawValue)
         {
+            case null:
+                if (string.Equals(typeName, "null", StringComparison.OrdinalIgnoreCase))
+                {
+                    writer.WriteNullValue();
+                }
+                else
+                {
+                    writer.WriteStringValue(valueText);
+                }
+
+                break;
             case bool b:
                 writer.WriteBooleanValue(b);
                 break;
@@ -1003,13 +1071,16 @@ public static class StructuredInspectorService
                 }
 
                 break;
-            case decimal dec:
-                writer.WriteNumberValue(dec);
-                break;
             case string str:
                 writer.WriteStringValue(str);
                 break;
-            default:
+            case char:
+            case byte[]:
+            case TypeTreeObject:
+            case List<TypeTreeValue>:
+            case List<KeyValuePair<TypeTreeValue, TypeTreeValue>>:
+            case TypeTreeZeroByteCollection:
+            case IList:
                 writer.WriteStringValue(valueText);
                 break;
         }
@@ -1050,17 +1121,17 @@ public static class StructuredInspectorService
         componentCount = 0;
 
         // Emit core GameObject fields first (preferring TypeTree when present, excluding raw m_Component list since resolved sections follow).
-        var goFields = TryReadObjectTypeTreeFields(gameObject, monoBehaviourTypeTreeResolver);
+        var goFields = TryReadObjectTypeTreeTyped(gameObject, monoBehaviourTypeTreeResolver);
         var goTypeTree = ResolveObjectTypeTree(gameObject, monoBehaviourTypeTreeResolver);
         var (goSupport, goReason) = AssessTargetEditCapability(gameObject, gameObject.assetsFile, capabilityRegistry);
         bool goEditable = goSupport is EditSupportLevel.Supported or EditSupportLevel.Experimental;
         if (goFields != null && goFields.Count > 0)
         {
-            var goFieldNodes = new List<StructuredInspectorNode>();
-            foreach (DictionaryEntry entry in goFields)
+            List<StructuredInspectorNode> goFieldNodes = [with(capacity: goFields.Count)];
+            foreach (var entry in goFields)
             {
                 state.CancellationToken.ThrowIfCancellationRequested();
-                var key = entry.Key?.ToString() ?? string.Empty;
+                var key = entry.Key ?? string.Empty;
                 if (string.Equals(key, "m_Component", StringComparison.Ordinal))
                 {
                     continue;
@@ -1075,7 +1146,7 @@ public static class StructuredInspectorService
                     return;
                 }
 
-                goFieldNodes.Add(BuildNodeFromValue(key, entry.Value, key, depth: 0, state));
+                goFieldNodes.Add(BuildNodeFromTypedValue(key, entry.Value, key, depth: 0, state));
             }
             AnnotateNodeListWithContracts(goFieldNodes, gameObject, goTypeTree, goFields, string.Empty, goEditable, goReason, ref editableFieldCount);
             roots.AddRange(goFieldNodes);
@@ -1210,10 +1281,10 @@ public static class StructuredInspectorService
         state.CurrentSourceFile = component.assetsFile ?? previousFile;
         try
         {
-            var fields = TryReadObjectTypeTreeFields(component, monoBehaviourTypeTreeResolver);
+            var fields = TryReadObjectTypeTreeTyped(component, monoBehaviourTypeTreeResolver);
             if (fields != null && fields.Count > 0)
             {
-                AppendOrderedDictionaryNodes(fields, parentPath: sectionPath, depth: 1, children, state);
+                AppendTypedObjectNodes(fields, parentPath: sectionPath, depth: 1, children, state);
                 AnnotateNodeListWithContracts(
                     children,
                     component,
@@ -1351,7 +1422,7 @@ public static class StructuredInspectorService
         return list;
     }
 
-    private static OrderedDictionary? TryReadObjectTypeTreeFields(
+    private static TypeTreeObject? TryReadObjectTypeTreeTyped(
         AssetStudio.Object target,
         Func<MonoBehaviour, TypeTree?>? monoBehaviourTypeTreeResolver)
     {
@@ -1360,12 +1431,12 @@ public static class StructuredInspectorService
             if (target is MonoBehaviour mb)
             {
                 var tree = mb.serializedType?.m_Type ?? monoBehaviourTypeTreeResolver?.Invoke(mb);
-                return tree != null ? mb.ToType(tree) : null;
+                return tree != null ? mb.ToTypeTyped(tree) : null;
             }
 
             if (target.serializedType?.m_Type != null)
             {
-                return target.ToType();
+                return target.ToTypeTyped();
             }
 
             return null;
@@ -1377,6 +1448,627 @@ public static class StructuredInspectorService
         catch
         {
             return null;
+        }
+    }
+
+    private static void AppendTypedObjectNodes(
+        TypeTreeObject fields,
+        string parentPath,
+        int depth,
+        List<StructuredInspectorNode> targetList,
+        BuildState state)
+    {
+        var processed = 0;
+        foreach (var entry in fields)
+        {
+            state.CancellationToken.ThrowIfCancellationRequested();
+            if (!state.TryConsumeNodeBudget())
+            {
+                state.MarkNodeBudgetExceeded();
+                var remaining = fields.Count - processed;
+                targetList.Add(CreateTruncationNoticeNode(
+                    $"... ({remaining.ToString(CultureInfo.InvariantCulture)} more fields truncated due to node budget)"));
+                break;
+            }
+
+            var key = entry.Key ?? string.Empty;
+            var childPath = CombineFieldPath(parentPath, key);
+            targetList.Add(BuildNodeFromTypedValue(key, entry.Value, childPath, depth, state));
+            processed++;
+        }
+    }
+
+    private static StructuredInspectorNode BuildNodeFromTypedValue(
+        string displayName,
+        TypeTreeValue value,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        state.CancellationToken.ThrowIfCancellationRequested();
+
+        if (value.TryGetRawObject(out var rawObj))
+        {
+            return BuildNodeFromValue(displayName, rawObj, canonicalPath, depth, state);
+        }
+
+        return value switch
+        {
+            null => new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "null",
+                ValueText = "null",
+                TypedRawValue = default
+            },
+            bool b => CreateTypedScalarNode(displayName, canonicalPath, "bool", b ? "true" : "false", value),
+            byte u8 => CreateTypedScalarNode(displayName, canonicalPath, "byte", u8.ToString(CultureInfo.InvariantCulture), value),
+            sbyte s8 => CreateTypedScalarNode(displayName, canonicalPath, "sbyte", s8.ToString(CultureInfo.InvariantCulture), value),
+            short s16 => CreateTypedScalarNode(displayName, canonicalPath, "short", s16.ToString(CultureInfo.InvariantCulture), value),
+            ushort u16 => CreateTypedScalarNode(displayName, canonicalPath, "ushort", u16.ToString(CultureInfo.InvariantCulture), value),
+            int s32 => CreateTypedScalarNode(displayName, canonicalPath, "int", s32.ToString(CultureInfo.InvariantCulture), value),
+            uint u32 => CreateTypedScalarNode(displayName, canonicalPath, "uint", u32.ToString(CultureInfo.InvariantCulture), value),
+            long s64 => CreateTypedScalarNode(displayName, canonicalPath, "long", s64.ToString(CultureInfo.InvariantCulture), value),
+            ulong u64 => CreateTypedScalarNode(displayName, canonicalPath, "ulong", u64.ToString(CultureInfo.InvariantCulture), value),
+            float f => CreateTypedScalarNode(displayName, canonicalPath, "float", f.ToString("G7", CultureInfo.InvariantCulture), value),
+            double d => CreateTypedScalarNode(displayName, canonicalPath, "double", d.ToString("G15", CultureInfo.InvariantCulture), value),
+            char c => CreateTypedScalarNode(displayName, canonicalPath, "char", $"'{c}'", value),
+            string str => BuildStringNodeTyped(displayName, str, canonicalPath, state),
+            byte[] bytes => BuildByteArrayNodeTyped(displayName, bytes, canonicalPath),
+            TypeTreeObject obj => BuildObjectNodeTyped(displayName, obj, canonicalPath, depth, state),
+            List<TypeTreeValue> list => BuildListNodeTyped(displayName, list, canonicalPath, depth, state),
+            List<KeyValuePair<TypeTreeValue, TypeTreeValue>> pairs => BuildPairListNodeTyped(displayName, pairs, canonicalPath, depth, state),
+            TypeTreeZeroByteCollection zero => BuildEnumerableNodeFromObject(displayName, zero, zero.Count, canonicalPath, depth, state),
+            IList typedArray => BuildTypedArrayNode(displayName, typedArray, canonicalPath, depth, state)
+        };
+    }
+
+    private static StructuredInspectorNode CreateTypedScalarNode(
+        string displayName,
+        string canonicalPath,
+        string typeName,
+        string valueText,
+        TypeTreeValue rawValue)
+    {
+        return new StructuredInspectorNode
+        {
+            DisplayName = displayName,
+            CanonicalFieldPath = canonicalPath,
+            TypeName = typeName,
+            ValueText = valueText,
+            TypedRawValue = rawValue
+        };
+    }
+
+    private static StructuredInspectorNode BuildStringNodeTyped(
+        string displayName,
+        string str,
+        string canonicalPath,
+        BuildState state)
+    {
+        var safeValue = str.Length > state.Options.MaxValueStringLength
+            ? str.Substring(0, state.Options.MaxValueStringLength) + $"... ({str.Length.ToString("N0", CultureInfo.InvariantCulture)} chars)"
+            : str;
+        return new StructuredInspectorNode
+        {
+            DisplayName = displayName,
+            CanonicalFieldPath = canonicalPath,
+            TypeName = "string",
+            ValueText = $"\"{safeValue}\"",
+            TypedRawValue = new TypeTreeValue(safeValue)
+        };
+    }
+
+    private static StructuredInspectorNode BuildByteArrayNodeTyped(
+        string displayName,
+        byte[] bytes,
+        string canonicalPath)
+    {
+        var preview = FormatByteArrayPreview(bytes);
+        return new StructuredInspectorNode
+        {
+            DisplayName = displayName,
+            CanonicalFieldPath = canonicalPath,
+            TypeName = "byte[]",
+            ValueText = preview,
+            TypedRawValue = new TypeTreeValue(preview)
+        };
+    }
+
+    private static StructuredInspectorNode BuildObjectNodeTyped(
+        string displayName,
+        TypeTreeObject obj,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        if (MonoBehaviourTreeBuilder.TryReadPPtr(obj, out var fileId, out var pathId))
+        {
+            return BuildPPtrNode(displayName, canonicalPath, fileId, pathId, ClassIDType.UnknownType, state);
+        }
+
+        if (!state.ActiveContainers.Add(obj))
+        {
+            state.MarkCycleDetected();
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Object",
+                ValueText = "{circular reference}",
+                IsTruncationNotice = true
+            };
+        }
+
+        try
+        {
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.MarkDepthCapped();
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Object",
+                    ValueText = $"{{{obj.Count.ToString(CultureInfo.InvariantCulture)} fields - max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached}}",
+                    Children = new[]
+                    {
+                        CreateTruncationNoticeNode($"... (max depth {state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)} reached)")
+                    }
+                };
+            }
+
+            List<StructuredInspectorNode> children = [with(capacity: Math.Min(obj.Count, 64))];
+            var processed = 0;
+            foreach (var entry in obj)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.MarkNodeBudgetExceeded();
+                    var remaining = obj.Count - processed;
+                    children.Add(CreateTruncationNoticeNode(
+                        $"... ({remaining.ToString(CultureInfo.InvariantCulture)} more fields truncated due to node budget)"));
+                    break;
+                }
+
+                var childKey = entry.Key ?? string.Empty;
+                var childPath = CombineFieldPath(canonicalPath, childKey);
+                children.Add(BuildNodeFromTypedValue(childKey, entry.Value, childPath, depth + 1, state));
+                processed++;
+            }
+
+            var summary = TryFormatCompactStructSummary(obj)
+                ?? $"{{{obj.Count.ToString(CultureInfo.InvariantCulture)} {(obj.Count == 1 ? "field" : "fields")}}}";
+
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = InferStructTypeName(obj),
+                ValueText = summary,
+                Children = children
+            };
+        }
+        finally
+        {
+            state.ActiveContainers.Remove(obj);
+        }
+    }
+
+    private static StructuredInspectorNode BuildListNodeTyped(
+        string displayName,
+        List<TypeTreeValue> list,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        if (!state.ActiveContainers.Add(list))
+        {
+            state.MarkCycleDetected();
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = "[circular reference]",
+                IsArrayContainer = true,
+                IsTruncationNotice = true
+            };
+        }
+
+        try
+        {
+            var count = list.Count;
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.MarkDepthCapped();
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Array",
+                    ValueText = $"[{count.ToString(CultureInfo.InvariantCulture)} items - max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached]",
+                    IsArrayContainer = true,
+                    Children = new[]
+                    {
+                        CreateTruncationNoticeNode($"... (max depth {state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)} reached)")
+                    }
+                };
+            }
+
+            List<StructuredInspectorNode> children = [with(capacity: Math.Min(count, Math.Min(state.Options.MaxArrayElements, 256)))];
+            for (var index = 0; index < count; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    state.MarkArrayCapped();
+                    var msg = $"... ({(count - index).ToString(CultureInfo.InvariantCulture)} more items truncated)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.MarkNodeBudgetExceeded();
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node budget)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(canonicalPath) ? indexLabel : $"{canonicalPath}{indexLabel}";
+                children.Add(BuildNodeFromTypedValue(indexLabel, list[index], childPath, depth + 1, state));
+            }
+
+            var countDisplay = count.ToString(CultureInfo.InvariantCulture);
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                IsArrayContainer = true,
+                Children = children
+            };
+        }
+        finally
+        {
+            state.ActiveContainers.Remove(list);
+        }
+    }
+
+    private static StructuredInspectorNode BuildPairListNodeTyped(
+        string displayName,
+        List<KeyValuePair<TypeTreeValue, TypeTreeValue>> pairs,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        if (!state.ActiveContainers.Add(pairs))
+        {
+            state.MarkCycleDetected();
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = "[circular reference]",
+                IsArrayContainer = true,
+                IsTruncationNotice = true
+            };
+        }
+
+        try
+        {
+            var count = pairs.Count;
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.MarkDepthCapped();
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Array",
+                    ValueText = $"[{count.ToString(CultureInfo.InvariantCulture)} items - max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached]",
+                    IsArrayContainer = true,
+                    Children = new[]
+                    {
+                        CreateTruncationNoticeNode($"... (max depth {state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)} reached)")
+                    }
+                };
+            }
+
+            List<StructuredInspectorNode> children = [with(capacity: Math.Min(count, Math.Min(state.Options.MaxArrayElements, 256)))];
+            for (var index = 0; index < count; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    state.MarkArrayCapped();
+                    var msg = $"... ({(count - index).ToString(CultureInfo.InvariantCulture)} more items truncated)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.MarkNodeBudgetExceeded();
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node budget)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(canonicalPath) ? indexLabel : $"{canonicalPath}{indexLabel}";
+                children.Add(BuildPairNodeTyped(indexLabel, pairs[index], childPath, depth + 1, state));
+            }
+
+            var countDisplay = count.ToString(CultureInfo.InvariantCulture);
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                IsArrayContainer = true,
+                Children = children
+            };
+        }
+        finally
+        {
+            state.ActiveContainers.Remove(pairs);
+        }
+    }
+
+    private static StructuredInspectorNode BuildPairNodeTyped(
+        string displayName,
+        KeyValuePair<TypeTreeValue, TypeTreeValue> kvp,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        if (depth >= state.Options.MaxDepth)
+        {
+            state.MarkDepthCapped();
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Pair",
+                ValueText = "{pair - max depth reached}"
+            };
+        }
+
+        List<StructuredInspectorNode> children = [with(capacity: 2)];
+        if (state.TryConsumeNodeBudget())
+        {
+            children.Add(BuildNodeFromTypedValue("Key", kvp.Key, CombineFieldPath(canonicalPath, "Key"), depth + 1, state));
+        }
+        else
+        {
+            state.MarkNodeBudgetExceeded();
+        }
+
+        if (state.TryConsumeNodeBudget())
+        {
+            children.Add(BuildNodeFromTypedValue("Value", kvp.Value, CombineFieldPath(canonicalPath, "Value"), depth + 1, state));
+        }
+        else
+        {
+            state.MarkNodeBudgetExceeded();
+        }
+
+        var pairSummary = children.Count == 2
+            ? $"{children[0].ValueText} => {children[1].ValueText}"
+            : "{pair}";
+
+        return new StructuredInspectorNode
+        {
+            DisplayName = displayName,
+            CanonicalFieldPath = canonicalPath,
+            TypeName = "Pair",
+            ValueText = pairSummary,
+            Children = children
+        };
+    }
+
+    private static StructuredInspectorNode BuildTypedArrayNode(
+        string displayName,
+        IList typedArray,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        if (!state.ActiveContainers.Add(typedArray))
+        {
+            state.MarkCycleDetected();
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = "[circular reference]",
+                IsArrayContainer = true,
+                IsTruncationNotice = true
+            };
+        }
+
+        try
+        {
+            var count = typedArray.Count;
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.MarkDepthCapped();
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Array",
+                    ValueText = $"[{count.ToString(CultureInfo.InvariantCulture)} items - max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached]",
+                    IsArrayContainer = true,
+                    Children = new[]
+                    {
+                        CreateTruncationNoticeNode($"... (max depth {state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)} reached)")
+                    }
+                };
+            }
+
+            List<StructuredInspectorNode> children = [with(capacity: Math.Min(count, Math.Min(state.Options.MaxArrayElements, 256)))];
+            for (var index = 0; index < count; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    state.MarkArrayCapped();
+                    var msg = $"... ({(count - index).ToString(CultureInfo.InvariantCulture)} more items truncated)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.MarkNodeBudgetExceeded();
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node budget)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(canonicalPath) ? indexLabel : $"{canonicalPath}{indexLabel}";
+                children.Add(typedArray switch
+                {
+                    int[] arr => CreateTypedScalarNode(indexLabel, childPath, "int", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    uint[] arr => CreateTypedScalarNode(indexLabel, childPath, "uint", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    float[] arr => CreateTypedScalarNode(indexLabel, childPath, "float", arr[index].ToString("G7", CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    double[] arr => CreateTypedScalarNode(indexLabel, childPath, "double", arr[index].ToString("G15", CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    short[] arr => CreateTypedScalarNode(indexLabel, childPath, "short", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    ushort[] arr => CreateTypedScalarNode(indexLabel, childPath, "ushort", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    long[] arr => CreateTypedScalarNode(indexLabel, childPath, "long", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    ulong[] arr => CreateTypedScalarNode(indexLabel, childPath, "ulong", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    sbyte[] arr => CreateTypedScalarNode(indexLabel, childPath, "sbyte", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    bool[] arr => CreateTypedScalarNode(indexLabel, childPath, "bool", arr[index] ? "true" : "false", new TypeTreeValue(arr[index])),
+                    char[] arr => CreateTypedScalarNode(indexLabel, childPath, "char", $"'{arr[index]}'", new TypeTreeValue(arr[index])),
+                    Collection<byte> arr => CreateTypedScalarNode(indexLabel, childPath, "byte", arr[index].ToString(CultureInfo.InvariantCulture), new TypeTreeValue(arr[index])),
+                    _ => BuildNodeFromValue(indexLabel, typedArray[index], childPath, depth + 1, state)
+                });
+            }
+
+            var countDisplay = count.ToString(CultureInfo.InvariantCulture);
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                IsArrayContainer = true,
+                Children = children
+            };
+        }
+        finally
+        {
+            state.ActiveContainers.Remove(typedArray);
+        }
+    }
+
+    private static StructuredInspectorNode BuildEnumerableNodeFromObject(
+        string displayName,
+        IEnumerable enumerable,
+        int? knownCount,
+        string canonicalPath,
+        int depth,
+        BuildState state)
+    {
+        if (!state.ActiveContainers.Add(enumerable))
+        {
+            state.MarkCycleDetected();
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = "[circular reference]",
+                IsArrayContainer = true,
+                IsTruncationNotice = true
+            };
+        }
+
+        try
+        {
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.MarkDepthCapped();
+                var depthLabel = knownCount.HasValue
+                    ? $"[{knownCount.Value.ToString(CultureInfo.InvariantCulture)} items - max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached]"
+                    : $"[... max depth ({state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)}) reached]";
+                return new StructuredInspectorNode
+                {
+                    DisplayName = displayName,
+                    CanonicalFieldPath = canonicalPath,
+                    TypeName = "Array",
+                    ValueText = depthLabel,
+                    IsArrayContainer = true,
+                    Children = new[]
+                    {
+                        CreateTruncationNoticeNode($"... (max depth {state.Options.MaxDepth.ToString(CultureInfo.InvariantCulture)} reached)")
+                    }
+                };
+            }
+
+            List<StructuredInspectorNode> children = [with(capacity: knownCount.HasValue
+                ? Math.Min(knownCount.Value, Math.Min(state.Options.MaxArrayElements, 256))
+                : 16)];
+            var index = 0;
+            var truncatedByCount = false;
+
+            foreach (var elem in enumerable)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    truncatedByCount = true;
+                    state.MarkArrayCapped();
+                    var msg = knownCount.HasValue
+                        ? $"... ({(knownCount.Value - index).ToString(CultureInfo.InvariantCulture)} more items truncated)"
+                        : $"... (array truncated at {state.Options.MaxArrayElements.ToString(CultureInfo.InvariantCulture)} items)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    truncatedByCount = true;
+                    state.MarkNodeBudgetExceeded();
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node budget)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(canonicalPath) ? indexLabel : $"{canonicalPath}{indexLabel}";
+                children.Add(BuildNodeFromValue(indexLabel, elem, childPath, depth + 1, state));
+                index++;
+            }
+
+            var countDisplay = knownCount.HasValue
+                ? knownCount.Value.ToString(CultureInfo.InvariantCulture)
+                : (truncatedByCount ? $"{index.ToString(CultureInfo.InvariantCulture)}+" : index.ToString(CultureInfo.InvariantCulture));
+
+            return new StructuredInspectorNode
+            {
+                DisplayName = displayName,
+                CanonicalFieldPath = canonicalPath,
+                TypeName = "Array",
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                IsArrayContainer = true,
+                Children = children
+            };
+        }
+        finally
+        {
+            state.ActiveContainers.Remove(enumerable);
         }
     }
 
@@ -3289,6 +3981,111 @@ public static class StructuredInspectorService
         };
     }
 
+    private static string InferStructTypeName(TypeTreeObject obj)
+    {
+        if (obj.Count == 2 && obj.TryGetValue("x", out var x2) && obj.TryGetValue("y", out var y2)
+            && IsNumericValue(x2) && IsNumericValue(y2))
+        {
+            return "Vector2";
+        }
+
+        if (obj.Count == 3 && obj.TryGetValue("x", out var x3) && obj.TryGetValue("y", out var y3) && obj.TryGetValue("z", out var z3)
+            && IsNumericValue(x3) && IsNumericValue(y3) && IsNumericValue(z3))
+        {
+            return "Vector3";
+        }
+
+        if (obj.Count == 4 && obj.TryGetValue("x", out var x4) && obj.TryGetValue("y", out var y4) && obj.TryGetValue("z", out var z4) && obj.TryGetValue("w", out var w4)
+            && IsNumericValue(x4) && IsNumericValue(y4) && IsNumericValue(z4) && IsNumericValue(w4))
+        {
+            return "Vector4";
+        }
+
+        if (obj.Count == 4 && obj.TryGetValue("r", out var r) && obj.TryGetValue("g", out var g) && obj.TryGetValue("b", out var b) && obj.TryGetValue("a", out var a)
+            && IsNumericValue(r) && IsNumericValue(g) && IsNumericValue(b) && IsNumericValue(a))
+        {
+            return "Color";
+        }
+
+        return "Object";
+    }
+
+    private static string? TryFormatCompactStructSummary(TypeTreeObject obj)
+    {
+        if (obj.Count is < 2 or > 4)
+        {
+            return null;
+        }
+
+        if (obj.Count == 2 && obj.TryGetValue("x", out var x2) && obj.TryGetValue("y", out var y2)
+            && IsNumericValue(x2) && IsNumericValue(y2))
+        {
+            return $"({FormatCompactNumber(x2)}, {FormatCompactNumber(y2)})";
+        }
+
+        if (obj.Count == 3 && obj.TryGetValue("x", out var x3) && obj.TryGetValue("y", out var y3) && obj.TryGetValue("z", out var z3)
+            && IsNumericValue(x3) && IsNumericValue(y3) && IsNumericValue(z3))
+        {
+            return $"({FormatCompactNumber(x3)}, {FormatCompactNumber(y3)}, {FormatCompactNumber(z3)})";
+        }
+
+        if (obj.Count == 4 && obj.TryGetValue("x", out var x4) && obj.TryGetValue("y", out var y4) && obj.TryGetValue("z", out var z4) && obj.TryGetValue("w", out var w4)
+            && IsNumericValue(x4) && IsNumericValue(y4) && IsNumericValue(z4) && IsNumericValue(w4))
+        {
+            return $"({FormatCompactNumber(x4)}, {FormatCompactNumber(y4)}, {FormatCompactNumber(z4)}, {FormatCompactNumber(w4)})";
+        }
+
+        if (obj.Count == 4 && obj.TryGetValue("r", out var r) && obj.TryGetValue("g", out var g) && obj.TryGetValue("b", out var b) && obj.TryGetValue("a", out var a)
+            && IsNumericValue(r) && IsNumericValue(g) && IsNumericValue(b) && IsNumericValue(a))
+        {
+            return $"RGBA({FormatCompactNumber(r)}, {FormatCompactNumber(g)}, {FormatCompactNumber(b)}, {FormatCompactNumber(a)})";
+        }
+
+        return null;
+    }
+
+    private static bool IsNumericValue(TypeTreeValue value)
+    {
+        if (value.TryGetRawObject(out var raw))
+        {
+            return IsNumericValue(raw);
+        }
+
+        return value.Kind is TypeTreeValueKind.Byte
+            or TypeTreeValueKind.SByte
+            or TypeTreeValueKind.Int16
+            or TypeTreeValueKind.UInt16
+            or TypeTreeValueKind.Int32
+            or TypeTreeValueKind.UInt32
+            or TypeTreeValueKind.Int64
+            or TypeTreeValueKind.UInt64
+            or TypeTreeValueKind.Single
+            or TypeTreeValueKind.Double;
+    }
+
+    private static string FormatCompactNumber(TypeTreeValue value)
+    {
+        if (value.TryGetRawObject(out var raw))
+        {
+            return FormatCompactNumber(raw);
+        }
+
+        return value switch
+        {
+            float f => f.ToString("0.###", CultureInfo.InvariantCulture),
+            double d => d.ToString("0.###", CultureInfo.InvariantCulture),
+            byte u8 => u8.ToString(CultureInfo.InvariantCulture),
+            sbyte s8 => s8.ToString(CultureInfo.InvariantCulture),
+            short s16 => s16.ToString(CultureInfo.InvariantCulture),
+            ushort u16 => u16.ToString(CultureInfo.InvariantCulture),
+            int s32 => s32.ToString(CultureInfo.InvariantCulture),
+            uint u32 => u32.ToString(CultureInfo.InvariantCulture),
+            long s64 => s64.ToString(CultureInfo.InvariantCulture),
+            ulong u64 => u64.ToString(CultureInfo.InvariantCulture),
+            _ => value.ToString()
+        };
+    }
+
     private static string InferStructTypeName(IDictionary dict)
     {
         if (dict.Count == 2 && dict.Contains("x") && dict.Contains("y")
@@ -3509,11 +4306,24 @@ public static class StructuredInspectorService
         return target.serializedType?.m_Type;
     }
 
+    private static bool HasManagedReferencesRegistryNode(TypeTree typeTree)
+    {
+        var nodes = typeTree.m_Nodes;
+        for (int i = 0; i < nodes.Count; i++)
+        {
+            if (nodes[i].m_Level == 1 && nodes[i].m_Type == "ManagedReferencesRegistry")
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void AnnotateNodeListWithContracts(
         List<StructuredInspectorNode> nodes,
         AssetStudio.Object ownerObject,
         TypeTree? typeTree,
-        OrderedDictionary? parsedFields,
+        TypeTreeObject? parsedFields,
         string pathPrefix,
         bool ownerSupportsEditing,
         string ownerReadOnlyReason,
@@ -3523,9 +4333,10 @@ public static class StructuredInspectorService
         int[]? nextSibling = ttNodes is { Count: > 1 } ? TypeTreeHelper.GetNextSiblingTable(ttNodes) : null;
         string ownerSfName = ownerObject.assetsFile?.fileName ?? string.Empty;
         ManagedReferenceEditLayout? managed = null;
-        if (ownerObject.assetsFile != null && typeTree != null && parsedFields != null)
+        if (ownerObject.assetsFile != null && typeTree != null && parsedFields != null
+            && HasManagedReferencesRegistryNode(typeTree))
         {
-            try { managed = ManagedReferenceEditLayout.Resolve(ownerObject.assetsFile, typeTree, parsedFields); }
+            try { managed = ManagedReferenceEditLayout.Resolve(ownerObject.assetsFile, typeTree, parsedFields.ToOrderedDictionary()); }
             catch (InvalidDataException ex)
             {
                 ownerSupportsEditing = false;
@@ -3557,7 +4368,7 @@ public static class StructuredInspectorService
         ManagedReferenceEditLayout? managed,
         List<TypeTreeNode>? ttNodes,
         int[]? nextSibling,
-        OrderedDictionary? parsedFields,
+        TypeTreeObject? parsedFields,
         string pathPrefix,
         bool ownerSupportsEditing,
         string ownerReadOnlyReason,
@@ -3636,14 +4447,14 @@ public static class StructuredInspectorService
                         isEditable = ownerSupportsEditing;
                     }
                     else if (parsedFields != null
-                             && TryResolveParsedFieldValue(parsedFields, editablePath, out object? parsedVal)
-                             && StructuredContractValueCodec.TryFormat(parsedVal, contract, out string formatted))
+                             && TryResolveParsedFieldValueTyped(parsedFields, editablePath, out TypeTreeValue parsedVal)
+                             && TryFormatContractValueTyped(parsedVal, contract, out string formatted))
                     {
                         editValueText = formatted;
                         isEditable = ownerSupportsEditing;
                     }
-                    else if (node.RawValue != null
-                             && StructuredContractValueCodec.TryFormat(node.RawValue, contract, out string scalarFormatted))
+                    else if (node.TypedRawValue.HasValue
+                             && TryFormatContractValueTyped(node.TypedRawValue, contract, out string scalarFormatted))
                     {
                         editValueText = scalarFormatted;
                         isEditable = ownerSupportsEditing;
@@ -3686,6 +4497,78 @@ public static class StructuredInspectorService
             editValueText: editValueText,
             readOnlyReason: isEditable ? string.Empty : readOnlyReason,
             children: annotatedChildren);
+    }
+
+    private static bool TryFormatContractValueTyped(
+        TypeTreeValue parsedValue,
+        StructuredTypeContract contract,
+        out string formattedText)
+    {
+        formattedText = string.Empty;
+        if (contract == null)
+        {
+            return false;
+        }
+
+        switch (contract.Kind)
+        {
+            case StructuredContractKind.Primitive:
+                formattedText = FormatPrimitiveContractText(contract.TypeName, parsedValue);
+                return true;
+
+            case StructuredContractKind.String:
+                if (parsedValue is string str)
+                {
+                    formattedText = str;
+                    return true;
+                }
+                return StructuredContractValueCodec.TryFormat(parsedValue.ToBoxedObject(), contract, out formattedText);
+
+            case StructuredContractKind.PPtr:
+                if (parsedValue is TypeTreeObject pptrObj && MonoBehaviourTreeBuilder.TryReadPPtr(pptrObj, out int fileId, out long pathId))
+                {
+                    formattedText = string.Create(CultureInfo.InvariantCulture, $"fileID={fileId},pathID={pathId}");
+                    return true;
+                }
+                return StructuredContractValueCodec.TryFormat(parsedValue.ToBoxedObject(), contract, out formattedText);
+
+            default:
+                return StructuredContractValueCodec.TryFormat(parsedValue.ToBoxedObject(), contract, out formattedText);
+        }
+    }
+
+    private static string FormatPrimitiveContractText(string fieldType, TypeTreeValue value)
+    {
+        if (value.TryGetRawObject(out var rawObj))
+        {
+            return rawObj is IFormattable formattable
+                ? formattable.ToString(null, CultureInfo.InvariantCulture)
+                : rawObj.ToString() ?? string.Empty;
+        }
+
+        return value switch
+        {
+            null => fieldType == "bool" ? "false" : string.Empty,
+            bool b => b ? "true" : "false",
+            char c => c.ToString(),
+            float f => f.ToString("G9", CultureInfo.InvariantCulture),
+            double d => d.ToString("G17", CultureInfo.InvariantCulture),
+            sbyte s8 => s8.ToString(CultureInfo.InvariantCulture),
+            byte u8 => u8.ToString(CultureInfo.InvariantCulture),
+            short s16 => s16.ToString(CultureInfo.InvariantCulture),
+            ushort u16 => u16.ToString(CultureInfo.InvariantCulture),
+            int s32 => s32.ToString(CultureInfo.InvariantCulture),
+            uint u32 => u32.ToString(CultureInfo.InvariantCulture),
+            long s64 => s64.ToString(CultureInfo.InvariantCulture),
+            ulong u64 => u64.ToString(CultureInfo.InvariantCulture),
+            string s => s,
+            byte[] => typeof(byte[]).ToString(),
+            TypeTreeObject => typeof(OrderedDictionary).ToString(),
+            List<TypeTreeValue> => typeof(List<object>).ToString(),
+            List<KeyValuePair<TypeTreeValue, TypeTreeValue>> => typeof(List<KeyValuePair<object, object>>).ToString(),
+            TypeTreeZeroByteCollection zero => zero.ToString() ?? string.Empty,
+            IList ilist => ilist.ToString() ?? string.Empty
+        };
     }
 
     private static string NormalizeMapPairAliases(List<TypeTreeNode> nodes, int[] nextSibling, string fieldPath)
@@ -3871,9 +4754,12 @@ public static class StructuredInspectorService
         return matchedNode >= 1;
     }
 
-    private static bool TryResolveParsedFieldValue(OrderedDictionary root, string fieldPath, out object? value)
+    private static bool TryResolveParsedFieldValueTyped(TypeTreeObject root, string fieldPath, out TypeTreeValue value)
     {
-        object? current = root;
+        var current = new TypeTreeValue(root);
+        bool isPair = false;
+        KeyValuePair<TypeTreeValue, TypeTreeValue> currentPair = default;
+
         foreach (var rawSegment in fieldPath.Split('.'))
         {
             int firstBracket = rawSegment.IndexOf('[');
@@ -3881,30 +4767,60 @@ public static class StructuredInspectorService
 
             if (name.Length > 0)
             {
-                if (current is KeyValuePair<object, object> kvp)
+                if (isPair)
                 {
                     if (string.Equals(name, "first", StringComparison.Ordinal) || string.Equals(name, "Key", StringComparison.Ordinal))
                     {
-                        current = kvp.Key;
+                        current = currentPair.Key;
+                        isPair = false;
                     }
                     else if (string.Equals(name, "second", StringComparison.Ordinal) || string.Equals(name, "Value", StringComparison.Ordinal))
                     {
-                        current = kvp.Value;
+                        current = currentPair.Value;
+                        isPair = false;
                     }
                     else
                     {
-                        value = null;
+                        value = default;
                         return false;
                     }
                 }
-                else if (current is not OrderedDictionary dict || !dict.Contains(name))
+                else if (current is TypeTreeObject dict && dict.TryGetValue(name, out var memberValue))
                 {
-                    value = null;
-                    return false;
+                    current = memberValue;
+                }
+                else if (current.TryGetRawObject(out var rawCurrent))
+                {
+                    if (rawCurrent is KeyValuePair<object, object> rawKvp)
+                    {
+                        if (string.Equals(name, "first", StringComparison.Ordinal) || string.Equals(name, "Key", StringComparison.Ordinal))
+                        {
+                            current = TypeTreeValue.FromObject(rawKvp.Key);
+                        }
+                        else if (string.Equals(name, "second", StringComparison.Ordinal) || string.Equals(name, "Value", StringComparison.Ordinal))
+                        {
+                            current = TypeTreeValue.FromObject(rawKvp.Value);
+                        }
+                        else
+                        {
+                            value = default;
+                            return false;
+                        }
+                    }
+                    else if (rawCurrent is OrderedDictionary rawDict && rawDict.Contains(name))
+                    {
+                        current = TypeTreeValue.FromObject(rawDict[name]);
+                    }
+                    else
+                    {
+                        value = default;
+                        return false;
+                    }
                 }
                 else
                 {
-                    current = dict[name];
+                    value = default;
+                    return false;
                 }
             }
 
@@ -3913,31 +4829,79 @@ public static class StructuredInspectorService
                 int cursor = firstBracket;
                 while (cursor < rawSegment.Length)
                 {
-                    if (rawSegment[cursor] != '[')
+                    if (isPair || rawSegment[cursor] != '[')
                     {
-                        value = null;
+                        value = default;
                         return false;
                     }
                     int close = rawSegment.IndexOf(']', cursor + 1);
                     if (close < 0
                         || !int.TryParse(rawSegment.AsSpan(cursor + 1, close - cursor - 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out int idx))
                     {
-                        value = null;
+                        value = default;
                         return false;
                     }
 
-                    if (current is not IList list || idx < 0 || idx >= list.Count)
+                    if (current is List<TypeTreeValue> list)
                     {
-                        value = null;
+                        if (idx < 0 || idx >= list.Count)
+                        {
+                            value = default;
+                            return false;
+                        }
+                        current = list[idx];
+                    }
+                    else if (current is List<KeyValuePair<TypeTreeValue, TypeTreeValue>> pairList)
+                    {
+                        if (idx < 0 || idx >= pairList.Count)
+                        {
+                            value = default;
+                            return false;
+                        }
+                        currentPair = pairList[idx];
+                        isPair = true;
+                    }
+                    else if (current is byte[] bytes)
+                    {
+                        if (idx < 0 || idx >= bytes.Length)
+                        {
+                            value = default;
+                            return false;
+                        }
+                        current = new TypeTreeValue(bytes[idx]);
+                    }
+                    else if (current is TypeTreeZeroByteCollection zero)
+                    {
+                        if (idx < 0 || idx >= zero.Count)
+                        {
+                            value = default;
+                            return false;
+                        }
+                        current = TypeTreeValue.FromObject(zero[idx]);
+                    }
+                    else if (current is IList ilist)
+                    {
+                        if (idx < 0 || idx >= ilist.Count)
+                        {
+                            value = default;
+                            return false;
+                        }
+                        current = TypeTreeValue.FromObject(ilist[idx]);
+                    }
+                    else
+                    {
+                        value = default;
                         return false;
                     }
-                    current = list[idx];
+
                     cursor = close + 1;
                 }
             }
         }
 
-        value = current;
+        value = isPair
+            ? TypeTreeValue.FromRawObject(new KeyValuePair<object, object>(currentPair.Key.ToBoxedObject()!, currentPair.Value.ToBoxedObject()!))
+            : current;
         return true;
     }
 

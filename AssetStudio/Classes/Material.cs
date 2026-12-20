@@ -4,7 +4,7 @@ using System.IO;
 
 namespace AssetStudio
 {
-    public class UnityTexEnv
+    public sealed class UnityTexEnv
     {
         public PPtr<Texture> m_Texture;
         public Vector2 m_Scale;
@@ -25,7 +25,7 @@ namespace AssetStudio
         }
     }
 
-    public class UnityPropertySheet
+    public sealed class UnityPropertySheet
     {
         public KeyValuePair<string, UnityTexEnv>[] m_TexEnvs = System.Array.Empty<KeyValuePair<string, UnityTexEnv>>();
         public KeyValuePair<string, int>[] m_Ints = System.Array.Empty<KeyValuePair<string, int>>();
@@ -75,7 +75,7 @@ namespace AssetStudio
         }
     }
 
-    public class BuildTextureStackReference
+    public sealed class BuildTextureStackReference
     {
         public string groupName;
         public string itemName;

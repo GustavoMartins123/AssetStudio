@@ -5,10 +5,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 namespace AssetStudio
 {
-    public class MinMaxAABB
+    public sealed class MinMaxAABB
     {
         public Vector3 m_Min;
         public Vector3 m_Max;
@@ -20,7 +23,7 @@ namespace AssetStudio
         }
     }
 
-    public class CompressedMesh
+    public sealed class CompressedMesh
     {
         public PackedFloatVector m_Vertices;
         public PackedFloatVector m_UV;
@@ -84,7 +87,7 @@ namespace AssetStudio
         }
     }
 
-    public class StreamInfo
+    public sealed class StreamInfo
     {
         public uint channelMask;
         public uint offset;
@@ -116,7 +119,7 @@ namespace AssetStudio
         }
     }
 
-    public class ChannelInfo
+    public sealed class ChannelInfo
     {
         public byte stream;
         public byte offset;
@@ -146,7 +149,7 @@ namespace AssetStudio
         }
     }
 
-    public class VertexData
+    public sealed class VertexData
     {
         public uint m_CurrentChannels;
         public uint m_VertexCount;
@@ -356,7 +359,7 @@ namespace AssetStudio
         }
     }
 
-    public class BoneWeights4
+    public sealed class BoneWeights4
     {
         public float[] weight;
         public int[] boneIndex;
@@ -374,7 +377,7 @@ namespace AssetStudio
         }
     }
 
-    public class BlendShapeVertex
+    public sealed class BlendShapeVertex
     {
         public Vector3 vertex;
         public Vector3 normal;
@@ -392,7 +395,7 @@ namespace AssetStudio
         }
     }
 
-    public class MeshBlendShape
+    public sealed class MeshBlendShape
     {
         public uint firstVertex;
         public uint vertexCount;
@@ -425,7 +428,7 @@ namespace AssetStudio
         }
     }
 
-    public class MeshBlendShapeChannel
+    public sealed class MeshBlendShapeChannel
     {
         public string name;
         public uint nameHash;
@@ -446,7 +449,7 @@ namespace AssetStudio
         }
     }
 
-    public class BlendShapeData
+    public sealed class BlendShapeData
     {
         public BlendShapeVertex[] vertices = Array.Empty<BlendShapeVertex>();
         public MeshBlendShape[] shapes = Array.Empty<MeshBlendShape>();
@@ -518,7 +521,7 @@ namespace AssetStudio
         Points = 5
     };
 
-    public class SubMesh
+    public sealed class SubMesh
     {
         public uint firstByte;
         public uint indexCount;
@@ -3132,6 +3135,342 @@ namespace AssetStudio
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector256<int> ReverseEndianness256(Vector256<int> value)
+        {
+            if (Avx2.IsSupported)
+            {
+                Vector256<byte> mask = Vector256.Create(
+                    (byte)3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+                    3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                return Avx2.Shuffle(value.AsByte(), mask).AsInt32();
+            }
+
+            Vector256<uint> u = value.AsUInt32();
+            Vector256<uint> b0 = Vector256.ShiftLeft(u, 24);
+            Vector256<uint> b1 = Vector256.ShiftLeft(u & Vector256.Create(0x0000FF00u), 8);
+            Vector256<uint> b2 = Vector256.ShiftRightLogical(u & Vector256.Create(0x00FF0000u), 8);
+            Vector256<uint> b3 = Vector256.ShiftRightLogical(u, 24);
+            return (b0 | b1 | b2 | b3).AsInt32();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static Vector128<int> ReverseEndianness128(Vector128<int> value)
+        {
+            if (Ssse3.IsSupported)
+            {
+                Vector128<byte> mask = Vector128.Create(
+                    (byte)3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+                return Ssse3.Shuffle(value.AsByte(), mask).AsInt32();
+            }
+
+            Vector128<uint> u = value.AsUInt32();
+            Vector128<uint> b0 = Vector128.ShiftLeft(u, 24);
+            Vector128<uint> b1 = Vector128.ShiftLeft(u & Vector128.Create(0x0000FF00u), 8);
+            Vector128<uint> b2 = Vector128.ShiftRightLogical(u & Vector128.Create(0x00FF0000u), 8);
+            Vector128<uint> b3 = Vector128.ShiftRightLogical(u, 24);
+            return (b0 | b1 | b2 | b3).AsInt32();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void StoreInterleaved4(
+            Vector128<float> x,
+            Vector128<float> y,
+            Vector128<float> z,
+            ref float dst,
+            nuint dstOffset)
+        {
+            if (Sse.IsSupported)
+            {
+                Vector128<float> xyLo = Sse.UnpackLow(x, y);
+                Vector128<float> xyHi = Sse.UnpackHigh(x, y);
+                Vector128<float> zx = Sse.Shuffle(z, x, 0b_11_01_10_00);
+                Vector128<float> yz = Sse.Shuffle(y, z, 0b_11_01_11_01);
+
+                Vector128<float> out0 = Sse.Shuffle(xyLo, zx, 0b_10_00_01_00);
+                Vector128<float> out1 = Sse.Shuffle(yz, xyHi, 0b_01_00_10_00);
+                Vector128<float> out2 = Sse.Shuffle(zx, yz, 0b_11_01_11_01);
+
+                Vector128.StoreUnsafe(out0, ref dst, dstOffset);
+                Vector128.StoreUnsafe(out1, ref dst, dstOffset + 4);
+                Vector128.StoreUnsafe(out2, ref dst, dstOffset + 8);
+                return;
+            }
+
+            ref float p = ref Unsafe.Add(ref dst, dstOffset);
+            Unsafe.Add(ref p, 0) = x.GetElement(0);
+            Unsafe.Add(ref p, 1) = y.GetElement(0);
+            Unsafe.Add(ref p, 2) = z.GetElement(0);
+            Unsafe.Add(ref p, 3) = x.GetElement(1);
+            Unsafe.Add(ref p, 4) = y.GetElement(1);
+            Unsafe.Add(ref p, 5) = z.GetElement(1);
+            Unsafe.Add(ref p, 6) = x.GetElement(2);
+            Unsafe.Add(ref p, 7) = y.GetElement(2);
+            Unsafe.Add(ref p, 8) = z.GetElement(2);
+            Unsafe.Add(ref p, 9) = x.GetElement(3);
+            Unsafe.Add(ref p, 10) = y.GetElement(3);
+            Unsafe.Add(ref p, 11) = z.GetElement(3);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void StoreInterleaved8(
+            Vector256<float> x,
+            Vector256<float> y,
+            Vector256<float> z,
+            ref float dst,
+            nuint dstOffset)
+        {
+            if (Avx.IsSupported)
+            {
+                Vector256<float> xyLo = Avx.UnpackLow(x, y);
+                Vector256<float> xyHi = Avx.UnpackHigh(x, y);
+                Vector256<float> zx = Avx.Shuffle(z, x, 0b_11_01_10_00);
+                Vector256<float> yz = Avx.Shuffle(y, z, 0b_11_01_11_01);
+
+                Vector256<float> out0 = Avx.Shuffle(xyLo, zx, 0b_10_00_01_00);
+                Vector256<float> out1 = Avx.Shuffle(yz, xyHi, 0b_01_00_10_00);
+                Vector256<float> out2 = Avx.Shuffle(zx, yz, 0b_11_01_11_01);
+
+                Vector256<float> s0 = Avx.Permute2x128(out0, out1, 0x20);
+                Vector256<float> s1 = Avx.Permute2x128(out2, out0, 0x30);
+                Vector256<float> s2 = Avx.Permute2x128(out1, out2, 0x31);
+
+                Vector256.StoreUnsafe(s0, ref dst, dstOffset);
+                Vector256.StoreUnsafe(s1, ref dst, dstOffset + 8);
+                Vector256.StoreUnsafe(s2, ref dst, dstOffset + 16);
+                return;
+            }
+
+            StoreInterleaved4(x.GetLower(), y.GetLower(), z.GetLower(), ref dst, dstOffset);
+            StoreInterleaved4(x.GetUpper(), y.GetUpper(), z.GetUpper(), ref dst, dstOffset + 12);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void DecodeOctahedralBlock8(Vector256<int> bits, ref float dst, nuint dstOffset)
+        {
+            Vector256<float> vInvScale = Vector256.Create(1.0f / 511.0f);
+            Vector256<float> vOne = Vector256<float>.One;
+            Vector256<float> vNegOne = Vector256.Create(-1.0f);
+            Vector256<float> vZero = Vector256<float>.Zero;
+            Vector256<float> vEps = Vector256.Create(1e-12f);
+            Vector256<int> vSignBit = Vector256.Create(unchecked((int)0x80000000));
+
+            Vector256<int> sx = Vector256.ShiftRightArithmetic(Vector256.ShiftLeft(bits, 22), 22);
+            Vector256<int> sy = Vector256.ShiftRightArithmetic(Vector256.ShiftLeft(bits, 12), 22);
+
+            Vector256<float> ox = Vector256.ClampNative(Vector256.ConvertToSingle(sx) * vInvScale, vNegOne, vOne);
+            Vector256<float> oy = Vector256.ClampNative(Vector256.ConvertToSingle(sy) * vInvScale, vNegOne, vOne);
+
+            Vector256<float> absOx = Vector256.Abs(ox);
+            Vector256<float> absOy = Vector256.Abs(oy);
+            Vector256<float> oz = (vOne - absOx) - absOy;
+
+            Vector256<float> foldMask = Vector256.LessThan(oz, vZero);
+            Vector256<float> foldedX = Vector256.BitwiseOr(vOne - absOy, Vector256.BitwiseAnd(sx, vSignBit).AsSingle());
+            Vector256<float> foldedY = Vector256.BitwiseOr(vOne - absOx, Vector256.BitwiseAnd(sy, vSignBit).AsSingle());
+
+            Vector256<float> nx = Vector256.ConditionalSelect(foldMask, foldedX, ox);
+            Vector256<float> ny = Vector256.ConditionalSelect(foldMask, foldedY, oy);
+
+            Vector256<float> lenSq = (nx * nx + ny * ny) + oz * oz;
+            Vector256<float> validMask = Vector256.GreaterThan(lenSq, vEps);
+            Vector256<float> invLen = vOne / Vector256.Sqrt(Vector256.ConditionalSelect(validMask, lenSq, vOne));
+
+            nx = Vector256.ConditionalSelect(validMask, nx * invLen, vZero);
+            ny = Vector256.ConditionalSelect(validMask, ny * invLen, vZero);
+            Vector256<float> nz = Vector256.ConditionalSelect(validMask, oz * invLen, vOne);
+
+            StoreInterleaved8(nx, ny, nz, ref dst, dstOffset);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void DecodeOctahedralBlock4(Vector128<int> bits, ref float dst, nuint dstOffset)
+        {
+            Vector128<float> vInvScale = Vector128.Create(1.0f / 511.0f);
+            Vector128<float> vOne = Vector128<float>.One;
+            Vector128<float> vNegOne = Vector128.Create(-1.0f);
+            Vector128<float> vZero = Vector128<float>.Zero;
+            Vector128<float> vEps = Vector128.Create(1e-12f);
+            Vector128<int> vSignBit = Vector128.Create(unchecked((int)0x80000000));
+
+            Vector128<int> sx = Vector128.ShiftRightArithmetic(Vector128.ShiftLeft(bits, 22), 22);
+            Vector128<int> sy = Vector128.ShiftRightArithmetic(Vector128.ShiftLeft(bits, 12), 22);
+
+            Vector128<float> ox = Vector128.ClampNative(Vector128.ConvertToSingle(sx) * vInvScale, vNegOne, vOne);
+            Vector128<float> oy = Vector128.ClampNative(Vector128.ConvertToSingle(sy) * vInvScale, vNegOne, vOne);
+
+            Vector128<float> absOx = Vector128.Abs(ox);
+            Vector128<float> absOy = Vector128.Abs(oy);
+            Vector128<float> oz = (vOne - absOx) - absOy;
+
+            Vector128<float> foldMask = Vector128.LessThan(oz, vZero);
+            Vector128<float> foldedX = Vector128.BitwiseOr(vOne - absOy, Vector128.BitwiseAnd(sx, vSignBit).AsSingle());
+            Vector128<float> foldedY = Vector128.BitwiseOr(vOne - absOx, Vector128.BitwiseAnd(sy, vSignBit).AsSingle());
+
+            Vector128<float> nx = Vector128.ConditionalSelect(foldMask, foldedX, ox);
+            Vector128<float> ny = Vector128.ConditionalSelect(foldMask, foldedY, oy);
+
+            Vector128<float> lenSq = (nx * nx + ny * ny) + oz * oz;
+            Vector128<float> validMask = Vector128.GreaterThan(lenSq, vEps);
+            Vector128<float> invLen = vOne / Vector128.Sqrt(Vector128.ConditionalSelect(validMask, lenSq, vOne));
+
+            nx = Vector128.ConditionalSelect(validMask, nx * invLen, vZero);
+            ny = Vector128.ConditionalSelect(validMask, ny * invLen, vZero);
+            Vector128<float> nz = Vector128.ConditionalSelect(validMask, oz * invLen, vOne);
+
+            StoreInterleaved4(nx, ny, nz, ref dst, dstOffset);
+        }
+
+        private static void DecodePackedOctahedralNormals10_10_10_2ByteSwapped(ReadOnlySpan<int> packed, Span<float> destination)
+        {
+            ref int srcRef = ref MemoryMarshal.GetReference(packed);
+            ref float dstRef = ref MemoryMarshal.GetReference(destination);
+            nuint count = (nuint)packed.Length;
+            nuint i = 0;
+
+            if (Vector256.IsHardwareAccelerated)
+            {
+                for (; i + 8 <= count; i += 8)
+                {
+                    Vector256<int> bits = ReverseEndianness256(Vector256.LoadUnsafe(ref srcRef, i));
+                    DecodeOctahedralBlock8(bits, ref dstRef, i * 3);
+                }
+            }
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                for (; i + 4 <= count; i += 4)
+                {
+                    Vector128<int> bits = ReverseEndianness128(Vector128.LoadUnsafe(ref srcRef, i));
+                    DecodeOctahedralBlock4(bits, ref dstRef, i * 3);
+                }
+            }
+
+            for (; i < count; i++)
+            {
+                int bits = BinaryPrimitives.ReverseEndianness(Unsafe.Add(ref srcRef, i));
+                DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out float nx, out float ny, out float nz);
+                nuint outOff = i * 3;
+                Unsafe.Add(ref dstRef, outOff) = nx;
+                Unsafe.Add(ref dstRef, outOff + 1) = ny;
+                Unsafe.Add(ref dstRef, outOff + 2) = nz;
+            }
+        }
+
+        private static void DecodeStridedPackedOctahedralNormals10_10_10_2(
+            byte[] data,
+            int vertexCount,
+            int baseOffset,
+            int streamStride,
+            bool needsByteSwap,
+            float[] result)
+        {
+            ref byte baseRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(data), baseOffset);
+            ref float dstRef = ref MemoryMarshal.GetArrayDataReference(result);
+            nuint count = (nuint)vertexCount;
+            nuint stride1 = (nuint)streamStride;
+            nuint stride2 = stride1 * 2;
+            nuint stride3 = stride1 * 3;
+            nuint stride4 = stride1 * 4;
+            nuint stride8 = stride1 * 8;
+            nuint i = 0;
+            nuint byteOffset = 0;
+
+            if (!needsByteSwap)
+            {
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    for (; i + 8 <= count; i += 8, byteOffset += stride8)
+                    {
+                        ref byte p0 = ref Unsafe.AddByteOffset(ref baseRef, byteOffset);
+                        ref byte p4 = ref Unsafe.AddByteOffset(ref p0, stride4);
+                        Vector128<int> lo = Vector128.Create(
+                            Unsafe.ReadUnaligned<int>(ref p0),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride1)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride2)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride3)));
+                        Vector128<int> hi = Vector128.Create(
+                            Unsafe.ReadUnaligned<int>(ref p4),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p4, stride1)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p4, stride2)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p4, stride3)));
+                        DecodeOctahedralBlock8(Vector256.Create(lo, hi), ref dstRef, i * 3);
+                    }
+                }
+
+                if (Vector128.IsHardwareAccelerated)
+                {
+                    for (; i + 4 <= count; i += 4, byteOffset += stride4)
+                    {
+                        ref byte p0 = ref Unsafe.AddByteOffset(ref baseRef, byteOffset);
+                        Vector128<int> bits = Vector128.Create(
+                            Unsafe.ReadUnaligned<int>(ref p0),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride1)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride2)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride3)));
+                        DecodeOctahedralBlock4(bits, ref dstRef, i * 3);
+                    }
+                }
+
+                for (; i < count; i++, byteOffset += stride1)
+                {
+                    int bits = Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref baseRef, byteOffset));
+                    DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out float nx, out float ny, out float nz);
+                    nuint outOff = i * 3;
+                    Unsafe.Add(ref dstRef, outOff) = nx;
+                    Unsafe.Add(ref dstRef, outOff + 1) = ny;
+                    Unsafe.Add(ref dstRef, outOff + 2) = nz;
+                }
+            }
+            else
+            {
+                if (Vector256.IsHardwareAccelerated)
+                {
+                    for (; i + 8 <= count; i += 8, byteOffset += stride8)
+                    {
+                        ref byte p0 = ref Unsafe.AddByteOffset(ref baseRef, byteOffset);
+                        ref byte p4 = ref Unsafe.AddByteOffset(ref p0, stride4);
+                        Vector128<int> lo = Vector128.Create(
+                            Unsafe.ReadUnaligned<int>(ref p0),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride1)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride2)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride3)));
+                        Vector128<int> hi = Vector128.Create(
+                            Unsafe.ReadUnaligned<int>(ref p4),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p4, stride1)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p4, stride2)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p4, stride3)));
+                        DecodeOctahedralBlock8(ReverseEndianness256(Vector256.Create(lo, hi)), ref dstRef, i * 3);
+                    }
+                }
+
+                if (Vector128.IsHardwareAccelerated)
+                {
+                    for (; i + 4 <= count; i += 4, byteOffset += stride4)
+                    {
+                        ref byte p0 = ref Unsafe.AddByteOffset(ref baseRef, byteOffset);
+                        Vector128<int> bits = Vector128.Create(
+                            Unsafe.ReadUnaligned<int>(ref p0),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride1)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride2)),
+                            Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref p0, stride3)));
+                        DecodeOctahedralBlock4(ReverseEndianness128(bits), ref dstRef, i * 3);
+                    }
+                }
+
+                for (; i < count; i++, byteOffset += stride1)
+                {
+                    int bits = BinaryPrimitives.ReverseEndianness(
+                        Unsafe.ReadUnaligned<int>(ref Unsafe.AddByteOffset(ref baseRef, byteOffset)));
+                    DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out float nx, out float ny, out float nz);
+                    nuint outOff = i * 3;
+                    Unsafe.Add(ref dstRef, outOff) = nx;
+                    Unsafe.Add(ref dstRef, outOff + 1) = ny;
+                    Unsafe.Add(ref dstRef, outOff + 2) = nz;
+                }
+            }
+        }
+
         /// <summary>
         /// Decodes signed 10-10-10-2 packed octahedral normals (bits 0..9 = X, bits 10..19 = Y)
         /// into unit-length 3-component float vectors <c>(nx, ny, nz)</c> with zero heap allocations.
@@ -3144,13 +3483,41 @@ namespace AssetStudio
                 throw new ArgumentException($"Destination span length ({destination.Length}) must be at least {required}.", nameof(destination));
             }
 
-            for (int i = 0; i < packed.Length; i++)
+            if (packed.IsEmpty)
             {
-                DecodeSinglePackedOctahedralNormal10_10_10_2(packed[i], out float nx, out float ny, out float nz);
-                int outOff = i * 3;
-                destination[outOff] = nx;
-                destination[outOff + 1] = ny;
-                destination[outOff + 2] = nz;
+                return;
+            }
+
+            ref int srcRef = ref MemoryMarshal.GetReference(packed);
+            ref float dstRef = ref MemoryMarshal.GetReference(destination);
+            nuint count = (nuint)packed.Length;
+            nuint i = 0;
+
+            if (Vector256.IsHardwareAccelerated)
+            {
+                for (; i + 8 <= count; i += 8)
+                {
+                    Vector256<int> bits = Vector256.LoadUnsafe(ref srcRef, i);
+                    DecodeOctahedralBlock8(bits, ref dstRef, i * 3);
+                }
+            }
+
+            if (Vector128.IsHardwareAccelerated)
+            {
+                for (; i + 4 <= count; i += 4)
+                {
+                    Vector128<int> bits = Vector128.LoadUnsafe(ref srcRef, i);
+                    DecodeOctahedralBlock4(bits, ref dstRef, i * 3);
+                }
+            }
+
+            for (; i < count; i++)
+            {
+                DecodeSinglePackedOctahedralNormal10_10_10_2(Unsafe.Add(ref srcRef, i), out float nx, out float ny, out float nz);
+                nuint outOff = i * 3;
+                Unsafe.Add(ref dstRef, outOff) = nx;
+                Unsafe.Add(ref dstRef, outOff + 1) = ny;
+                Unsafe.Add(ref dstRef, outOff + 2) = nz;
             }
         }
 
@@ -3172,19 +3539,23 @@ namespace AssetStudio
             }
 
             var result = new float[checked(vertexCount * 3)];
-            ReadOnlySpan<byte> src = data;
-            int outIdx = 0;
-            for (int v = 0; v < vertexCount; v++)
+            bool needsByteSwap = bigEndian == BitConverter.IsLittleEndian;
+
+            if (streamStride == 4)
             {
-                int off = baseOffset + streamStride * v;
-                int bits = bigEndian
-                    ? BinaryPrimitives.ReadInt32BigEndian(src.Slice(off, 4))
-                    : BinaryPrimitives.ReadInt32LittleEndian(src.Slice(off, 4));
-                DecodeSinglePackedOctahedralNormal10_10_10_2(bits, out float nx, out float ny, out float nz);
-                result[outIdx++] = nx;
-                result[outIdx++] = ny;
-                result[outIdx++] = nz;
+                ReadOnlySpan<int> packed = MemoryMarshal.Cast<byte, int>(data.AsSpan(baseOffset, checked(vertexCount * 4)));
+                if (needsByteSwap)
+                {
+                    DecodePackedOctahedralNormals10_10_10_2ByteSwapped(packed, result);
+                }
+                else
+                {
+                    DecodePackedOctahedralNormals10_10_10_2(packed, result);
+                }
+                return result;
             }
+
+            DecodeStridedPackedOctahedralNormals10_10_10_2(data, vertexCount, baseOffset, streamStride, needsByteSwap, result);
             return result;
         }
 

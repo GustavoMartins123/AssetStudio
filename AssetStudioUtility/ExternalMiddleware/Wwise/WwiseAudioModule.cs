@@ -1631,7 +1631,7 @@ namespace AssetStudio.ExternalMiddleware.Wwise
             {
                 limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
                 length = input.HeaderSignatureBytes.Length;
-                return new MemoryStream(input.HeaderSignatureBytes.ToArray(), writable: false);
+                return new ReadOnlyMemoryStream(input.HeaderSignatureBytes);
             }
 
             error = $"Wwise input file not found: '{input.FilePath}'.";

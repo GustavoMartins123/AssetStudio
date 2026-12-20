@@ -48,7 +48,7 @@ internal static class MeshPreviewGeometryCacheSerializer
 
     public static MeshPreviewGeometryCache Deserialize(byte[] data)
     {
-        using var stream = new MemoryStream(data, writable: false);
+        using var stream = new ReadOnlyMemoryStream(data);
         using var reader = new BinaryReader(stream);
 
         var magic = reader.ReadInt32();

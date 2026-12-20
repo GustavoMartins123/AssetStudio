@@ -281,7 +281,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException("The Unity shader program blob could not be decompressed.");
             }
-            using var reader = new BinaryReader(new MemoryStream(bytes, writable: false));
+            using var reader = new BinaryReader(new ReadOnlyMemoryStream(bytes));
             var entries = new (int Offset, int Length)[ReadCount(reader, bytes.Length / 8)];
             int tableEnd = checked(sizeof(int) + entries.Length * 2 * sizeof(int));
             for (int i = 0; i < entries.Length; i++)
@@ -308,7 +308,7 @@ namespace AssetStudio
                 throw new InvalidDataException($"Invalid GpuProgramIndex {index}.");
             }
             var (offset, length) = entries[index];
-            using var reader = new BinaryReader(new MemoryStream(bytes, offset, length, writable: false));
+            using var reader = new BinaryReader(new ReadOnlyMemoryStream(bytes.AsMemory(offset, length)));
             int programVersion = reader.ReadInt32();
             if (programVersion is not (201509030 or 201510240))
             {
@@ -330,7 +330,7 @@ namespace AssetStudio
 
         private static ShaderPreviewStage ReadStage(byte[] bytes, ProgramHeader header)
         {
-            using var reader = new BinaryReader(new MemoryStream(bytes, header.Offset, header.Length, writable: false));
+            using var reader = new BinaryReader(new ReadOnlyMemoryStream(bytes.AsMemory(header.Offset, header.Length)));
             reader.BaseStream.Position = header.CodePosition;
             var code = ReadField(reader, MaxBlobBytes);
             int unityDxbcPrefixBytes = header.Version == 201509030 ? 5 : 6;

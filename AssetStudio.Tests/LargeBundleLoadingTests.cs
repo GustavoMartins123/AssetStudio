@@ -563,8 +563,9 @@ namespace AssetStudio.Tests
                 case BlockEncoding.SingleZstd:
                 {
                     var encoded = new MemoryStream();
-                    using (var zstd = new ZstdSharp.CompressionStream(encoded, 3, leaveOpen: true))
+                    using (var zstd = new ZstandardStream(encoded, new ZstandardCompressionOptions { Quality = 3 }, leaveOpen: true))
                     {
+                        zstd.SetSourceLength(layout.TotalSize);
                         layout.CopyTo(zstd);
                     }
                     var payload = encoded.ToArray();

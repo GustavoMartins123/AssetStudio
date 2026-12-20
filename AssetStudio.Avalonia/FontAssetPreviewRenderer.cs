@@ -59,7 +59,7 @@ internal static class FontAssetPreviewRenderer
         var pngBytes = RenderToPngBytes(fontName, fontData, isCancelled, out var infoText);
         if (isCancelled()) throw new OperationCanceledException();
 
-        using var ms = new MemoryStream(pngBytes, writable: false);
+        using var ms = new ReadOnlyMemoryStream(pngBytes);
         return (new AvaloniaBitmap(ms), infoText);
     }
 

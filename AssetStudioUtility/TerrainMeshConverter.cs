@@ -525,8 +525,7 @@ namespace AssetStudio
 
             if (meshData.BakedAlbedoBytes is { Length: > 0 })
             {
-                using var ms = new MemoryStream(meshData.BakedAlbedoBytes, writable: false);
-                importedTexture = new ImportedTexture(ms, textureName);
+                importedTexture = new ImportedTexture(meshData.BakedAlbedoBytes, textureName);
                 importedMaterial.Textures.Add(new ImportedMaterialTexture
                 {
                     Name = textureName,
@@ -539,8 +538,7 @@ namespace AssetStudio
 
             if (meshData.BakedNormalBytes is { Length: > 0 })
             {
-                using var ms = new MemoryStream(meshData.BakedNormalBytes, writable: false);
-                importedNormalTexture = new ImportedTexture(ms, normalTextureName);
+                importedNormalTexture = new ImportedTexture(meshData.BakedNormalBytes, normalTextureName);
                 importedMaterial.Textures.Add(new ImportedMaterialTexture
                 {
                     Name = normalTextureName,
@@ -555,8 +553,7 @@ namespace AssetStudio
 
             if (meshData.BakedMaskMapBytes is { Length: > 0 })
             {
-                using var ms = new MemoryStream(meshData.BakedMaskMapBytes, writable: false);
-                importedMaskTexture = new ImportedTexture(ms, maskTextureName);
+                importedMaskTexture = new ImportedTexture(meshData.BakedMaskMapBytes, maskTextureName);
                 importedMaterial.Textures.Add(new ImportedMaterialTexture
                 {
                     Name = maskTextureName,

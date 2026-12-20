@@ -920,7 +920,7 @@ namespace AssetStudio
                         }
                         break;
                     case CompressionType.Lzma:
-                        using (var inMs = new MemoryStream(blocksInfoBytes))
+                        using (var inMs = new ReadOnlyMemoryStream(blocksInfoBytes))
                         using (var outMs = new MemoryStream((int)uncompressedBlocksInfoSize))
                         {
                             SevenZipHelper.StreamDecompress(inMs, outMs, compressedBlocksInfoSize, uncompressedBlocksInfoSize);
@@ -935,7 +935,7 @@ namespace AssetStudio
                         break;
                 }
 
-                using var infoStream = new MemoryStream(uncompressedBytes, writable: false);
+                using var infoStream = new ReadOnlyMemoryStream(uncompressedBytes);
                 using var infoReader = new EndianBinaryReader(infoStream);
                 if (infoStream.Length < 24)
                 {

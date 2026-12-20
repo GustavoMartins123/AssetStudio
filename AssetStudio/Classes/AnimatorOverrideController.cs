@@ -5,7 +5,7 @@ using System.Text;
 
 namespace AssetStudio
 {
-    public class AnimationClipOverride
+    public sealed class AnimationClipOverride
     {
         public PPtr<AnimationClip> m_OriginalClip;
         public PPtr<AnimationClip> m_OverrideClip;

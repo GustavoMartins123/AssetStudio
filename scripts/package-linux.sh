@@ -3,7 +3,7 @@
 set -euo pipefail
 
 CONFIGURATION="Release"
-FRAMEWORK="net10.0"
+FRAMEWORK="net11.0"
 RUNTIME="linux-x64"
 SELF_CONTAINED="true"
 

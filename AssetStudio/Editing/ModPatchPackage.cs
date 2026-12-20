@@ -2498,7 +2498,7 @@ public static class ModPatchPackage
             case NestedArchiveFormat.Gzip:
                 try
                 {
-                    using var rawMs = new MemoryStream(payloadBytes, writable: false);
+                    using var rawMs = new ReadOnlyMemoryStream(payloadBytes);
                     using var gz = new GZipStream(rawMs, CompressionMode.Decompress);
                     InspectGzipStreamBounded(gz, Math.Max(1, compressedSize), scopedPath, limits, state, nestedDepth);
                 }
@@ -2513,7 +2513,7 @@ public static class ModPatchPackage
                 break;
 
             case NestedArchiveFormat.Tar:
-                using (var tarMs = new MemoryStream(payloadBytes, writable: false))
+                using (var tarMs = new ReadOnlyMemoryStream(payloadBytes))
                 {
                     InspectTarStreamBounded(tarMs, scopedPath, limits, state, nestedDepth, accountBytesToState: false);
                 }
@@ -2530,8 +2530,8 @@ public static class ModPatchPackage
     {
         try
         {
-            using var archiveMs = new MemoryStream(zipBytes, writable: false);
-            using var rawMs = new MemoryStream(zipBytes, writable: false);
+            using var archiveMs = new ReadOnlyMemoryStream(zipBytes);
+            using var rawMs = new ReadOnlyMemoryStream(zipBytes);
             using var nestedArchive = new ZipArchive(archiveMs, ZipArchiveMode.Read, leaveOpen: true);
             byte[]? ignoredManifest = null;
             InspectZipArchiveEntries(

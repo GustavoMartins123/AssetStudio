@@ -2021,8 +2021,9 @@ namespace AssetStudio.Tests
 
             public static byte[] CompressZstd(byte[] raw)
             {
-                using var compressor = new ZstdSharp.Compressor(level: 3);
-                return compressor.Wrap(raw).ToArray();
+                var dst = new byte[checked((int)ZstandardEncoder.GetMaxCompressedLength(raw.Length))];
+                Assert.True(ZstandardEncoder.TryCompress(raw, dst, out int written, quality: 3, windowLog2: ZstandardCompressionOptions.DefaultWindowLog2));
+                return dst.AsSpan(0, written).ToArray();
             }
 
             public static byte[] CompressLz4(byte[] raw)

@@ -2,7 +2,7 @@ using System.IO;
 
 namespace AssetStudio
 {
-    public class StreamedResource
+    public sealed class StreamedResource
     {
         public string m_Source;
         public long m_Offset; //ulong

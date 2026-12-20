@@ -5,7 +5,7 @@ using System.Text;
 
 namespace AssetStudio
 {
-    public class HumanPoseMask
+    public sealed class HumanPoseMask
     {
         public uint word0;
         public uint word1;
@@ -26,7 +26,7 @@ namespace AssetStudio
         }
     }
 
-    public class SkeletonMaskElement
+    public sealed class SkeletonMaskElement
     {
         public uint m_PathHash;
         public float m_Weight;
@@ -40,7 +40,7 @@ namespace AssetStudio
         }
     }
 
-    public class SkeletonMask
+    public sealed class SkeletonMask
     {
         public SkeletonMaskElement[] m_Data = Array.Empty<SkeletonMaskElement>();
 
@@ -58,7 +58,7 @@ namespace AssetStudio
         }
     }
 
-    public class LayerConstant
+    public sealed class LayerConstant
     {
         public uint m_StateMachineIndex;
         public uint m_StateMachineMotionSetIndex;
@@ -95,7 +95,7 @@ namespace AssetStudio
         }
     }
 
-    public class ConditionConstant
+    public sealed class ConditionConstant
     {
         public uint m_ConditionMode;
         public uint m_EventID;
@@ -113,7 +113,7 @@ namespace AssetStudio
         }
     }
 
-    public class TransitionConstant
+    public sealed class TransitionConstant
     {
         public ConditionConstant[] m_ConditionConstantArray = Array.Empty<ConditionConstant>();
         public uint m_DestinationState;
@@ -195,7 +195,7 @@ namespace AssetStudio
         }
     }
 
-    public class LeafInfoConstant
+    public sealed class LeafInfoConstant
     {
         public uint[] m_IDArray = Array.Empty<uint>();
         public uint m_IndexOffset;
@@ -209,7 +209,7 @@ namespace AssetStudio
         }
     }
 
-    public class MotionNeighborList
+    public sealed class MotionNeighborList
     {
         public uint[] m_NeighborArray = Array.Empty<uint>();
 
@@ -221,7 +221,7 @@ namespace AssetStudio
         }
     }
 
-    public class Blend2dDataConstant
+    public sealed class Blend2dDataConstant
     {
         public Vector2[] m_ChildPositionArray = Array.Empty<Vector2>();
         public float[] m_ChildMagnitudeArray = Array.Empty<float>();
@@ -248,7 +248,7 @@ namespace AssetStudio
         }
     }
 
-    public class Blend1dDataConstant // wrong labeled
+    public sealed class Blend1dDataConstant // wrong labeled
     {
         public float[] m_ChildThresholdArray = Array.Empty<float>();
 
@@ -260,7 +260,7 @@ namespace AssetStudio
         }
     }
 
-    public class BlendDirectDataConstant
+    public sealed class BlendDirectDataConstant
     {
         public uint[] m_ChildBlendEventIDArray = Array.Empty<uint>();
         public bool m_NormalizedBlendValues;
@@ -275,7 +275,7 @@ namespace AssetStudio
         }
     }
 
-    public class BlendTreeNodeConstant
+    public sealed class BlendTreeNodeConstant
     {
         public uint m_BlendType;
         public uint m_BlendEventID;
@@ -342,7 +342,7 @@ namespace AssetStudio
         }
     }
 
-    public class BlendTreeConstant
+    public sealed class BlendTreeConstant
     {
         public BlendTreeNodeConstant[] m_NodeArray = Array.Empty<BlendTreeNodeConstant>();
         public ValueArrayConstant? m_BlendEventArrayConstant;
@@ -369,7 +369,7 @@ namespace AssetStudio
     }
 
 
-    public class StateConstant
+    public sealed class StateConstant
     {
         public TransitionConstant[] m_TransitionConstantArray = Array.Empty<TransitionConstant>();
         public int[] m_BlendTreeConstantIndexArray = Array.Empty<int>();
@@ -477,7 +477,7 @@ namespace AssetStudio
         }
     }
 
-    public class SelectorTransitionConstant
+    public sealed class SelectorTransitionConstant
     {
         public uint m_Destination;
         public ConditionConstant[] m_ConditionConstantArray = Array.Empty<ConditionConstant>();
@@ -498,7 +498,7 @@ namespace AssetStudio
         }
     }
 
-    public class SelectorStateConstant
+    public sealed class SelectorStateConstant
     {
         public SelectorTransitionConstant[] m_TransitionConstantArray = Array.Empty<SelectorTransitionConstant>();
         public uint m_FullPathID;
@@ -522,7 +522,7 @@ namespace AssetStudio
         }
     }
 
-    public class StateMachineConstant
+    public sealed class StateMachineConstant
     {
         public StateConstant[] m_StateConstantArray = Array.Empty<StateConstant>();
         public TransitionConstant[] m_AnyStateTransitionConstantArray = Array.Empty<TransitionConstant>();
@@ -573,7 +573,7 @@ namespace AssetStudio
         }
     }
 
-    public class ValueArray
+    public sealed class ValueArray
     {
         public bool[] m_BoolValues = Array.Empty<bool>();
         public int[] m_IntValues = Array.Empty<int>();
@@ -644,7 +644,7 @@ namespace AssetStudio
         }
     }
 
-    public class StateKey
+    public sealed class StateKey
     {
         public uint m_StateID;
         public int m_LayerIndex;
@@ -658,7 +658,7 @@ namespace AssetStudio
         }
     }
 
-    public class StateRange
+    public sealed class StateRange
     {
         public uint m_StartIndex;
         public uint m_Count;
@@ -672,7 +672,7 @@ namespace AssetStudio
         }
     }
 
-    public class StateMachineBehaviourVectorDescription
+    public sealed class StateMachineBehaviourVectorDescription
     {
         public KeyValuePair<StateKey, StateRange>[] m_StateMachineBehaviourRanges = Array.Empty<KeyValuePair<StateKey, StateRange>>();
         public uint[] m_StateMachineBehaviourIndices = Array.Empty<uint>();
@@ -692,7 +692,7 @@ namespace AssetStudio
         }
     }
 
-    public class ControllerConstant
+    public sealed class ControllerConstant
     {
         public LayerConstant[] m_LayerArray = Array.Empty<LayerConstant>();
         public StateMachineConstant[] m_StateMachineArray = Array.Empty<StateMachineConstant>();

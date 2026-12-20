@@ -5,7 +5,7 @@ using System.Text;
 
 namespace AssetStudio
 {
-    public abstract class Texture : NamedObject
+    public closed class Texture : NamedObject
     {
         protected Texture(ObjectReader reader) : base(reader)
         {

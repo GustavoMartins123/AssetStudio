@@ -1731,7 +1731,7 @@ public sealed class UnityEditorRoundtripAutomationService
             var sb = new StringBuilder(1024);
             sb.AppendLine("<Project Sdk=\"Microsoft.NET.Sdk\">");
             sb.AppendLine("  <PropertyGroup>");
-            sb.AppendLine("    <TargetFramework>net10.0</TargetFramework>");
+            sb.AppendLine("    <TargetFramework>net11.0</TargetFramework>");
             sb.AppendLine("    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>");
             sb.AppendLine("    <Nullable>disable</Nullable>");
             sb.AppendLine("    <WarningLevel>0</WarningLevel>");

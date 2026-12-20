@@ -415,8 +415,8 @@ namespace AssetStudio
                     }
                     else if (blocksInfoCompression == CompressionType.Lzma)
                     {
-                        using var lzmaIn = new MemoryStream(compRented, 0, compSize, writable: false);
-                        using var lzmaOut = new MemoryStream(uncompRented, 0, uncompSize, writable: true);
+                        using var lzmaIn = new ReadOnlyMemoryStream(compRented.AsMemory(0, compSize));
+                        using var lzmaOut = new WritableMemoryStream(uncompRented.AsMemory(0, uncompSize));
                         SevenZipHelper.StreamDecompress(lzmaIn, lzmaOut, compSize, uncompSize);
                         if (lzmaOut.Position != uncompSize)
                         {

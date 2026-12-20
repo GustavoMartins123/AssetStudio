@@ -38,10 +38,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up .NET 10
+      - name: Set up .NET 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
@@ -191,7 +191,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $publishDir = "AssetStudio.Avalonia/bin/Release/net10.0/win-x64/publish"
+          $publishDir = "AssetStudio.Avalonia/bin/Release/net11.0/win-x64/publish"
           foreach ($required in @(
             (Join-Path $publishDir "AssetStudio.Avalonia.exe"),
             (Join-Path $publishDir "x64/Texture2DDecoderNative.dll")
@@ -249,10 +249,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up .NET 10
+      - name: Set up .NET 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Install Linux build and packaging tools
         run: |
@@ -405,7 +405,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          publish_dir="AssetStudio.Avalonia/bin/Release/net10.0/linux-x64/publish"
+          publish_dir="AssetStudio.Avalonia/bin/Release/net11.0/linux-x64/publish"
 
           if [[ ! -x "$publish_dir/AssetStudio.Avalonia" ]]; then
             echo "Expected published executable was not found: '$publish_dir/AssetStudio.Avalonia'." >&2
@@ -485,10 +485,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up .NET 10
+      - name: Set up .NET 11
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Verify runner architecture and macOS packaging scripts
         shell: bash

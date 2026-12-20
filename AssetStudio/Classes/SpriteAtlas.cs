@@ -3,7 +3,7 @@ using System.Collections.Generic;
 
 namespace AssetStudio
 {
-    public class SpriteAtlasData
+    public sealed class SpriteAtlasData
     {
         public PPtr<Texture2D> texture;
         public PPtr<Texture2D> alphaTexture;

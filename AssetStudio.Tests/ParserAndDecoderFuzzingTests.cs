@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -1393,9 +1394,8 @@ namespace AssetStudio.Tests
 
         private static byte[] CompressZstd(byte[] input)
         {
-            using var compressor = new ZstdSharp.Compressor(1);
-            var output = new byte[ZstdSharp.Compressor.GetCompressBound(input.Length)];
-            int written = compressor.Wrap(input, 0, input.Length, output, 0, output.Length);
+            var output = new byte[checked((int)ZstandardEncoder.GetMaxCompressedLength(input.Length))];
+            Assert.True(ZstandardEncoder.TryCompress(input, output, out int written, quality: 1, windowLog2: ZstandardCompressionOptions.DefaultWindowLog2));
             return output.AsSpan(0, written).ToArray();
         }
 

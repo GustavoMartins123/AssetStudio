@@ -1107,15 +1107,15 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
             Add(Path.Combine(binRoot.FullName, "AssetStudio.CLI", "debug"));
         }
 
-        // Standard repo layout: <repo>/AssetStudio.CLI/bin/<Config>/net10.0/
+        // Standard repo layout: <repo>/AssetStudio.CLI/bin/<Config>/net11.0/
         DirectoryInfo? probe = current;
         for (int depth = 0; depth < 7 && probe is not null; depth++)
         {
             string cliProjDir = Path.Combine(probe.FullName, "AssetStudio.CLI");
             if (Directory.Exists(cliProjDir))
             {
-                Add(Path.Combine(cliProjDir, "bin", "Release", "net10.0"));
-                Add(Path.Combine(cliProjDir, "bin", "Debug", "net10.0"));
+                Add(Path.Combine(cliProjDir, "bin", "Release", "net11.0"));
+                Add(Path.Combine(cliProjDir, "bin", "Debug", "net11.0"));
             }
 
             probe = probe.Parent;

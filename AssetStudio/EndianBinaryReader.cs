@@ -80,7 +80,7 @@ namespace AssetStudio
                 return;
             }
 
-            if (stream is FileStream)
+            if (stream is FileStream or ReadOnlyMemoryStream or WritableMemoryStream)
             {
                 stream.ReadExactly(destination);
                 return;

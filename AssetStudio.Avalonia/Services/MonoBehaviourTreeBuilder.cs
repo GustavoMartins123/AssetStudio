@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Globalization;
@@ -195,6 +196,58 @@ namespace AssetStudio.Avalonia.Services
             };
         }
 
+        public static MonoBehaviourTreeBuildResult Build(
+            TypeTreeObject? fields,
+            Func<int, long, AssetReferenceItem?>? pptrResolver = null,
+            string? scriptTitle = null,
+            MonoBehaviourTreeBuildOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            var effectiveOptions = options ?? MonoBehaviourTreeBuildOptions.Default;
+            var title = scriptTitle ?? string.Empty;
+
+            if (fields == null || fields.Count == 0)
+            {
+                return new MonoBehaviourTreeBuildResult
+                {
+                    Roots = Array.Empty<AssetPropertyNode>(),
+                    TotalNodeCount = 0,
+                    PPtrCount = 0,
+                    WasTruncated = false,
+                    ScriptTitle = title,
+                    SummaryText = "0 fields"
+                };
+            }
+
+            var state = new BuildState(effectiveOptions, pptrResolver, cancellationToken);
+            List<AssetPropertyNode> roots = [with(capacity: Math.Min(fields.Count, effectiveOptions.MaxTotalNodes))];
+
+            foreach (var entry in fields)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.WasTruncated = true;
+                    roots.Add(CreateTruncationNoticeNode("... (remaining root fields truncated due to node limit)"));
+                    break;
+                }
+
+                var key = entry.Key ?? string.Empty;
+                roots.Add(BuildNodeTyped(key, entry.Value, path: key, depth: 0, state));
+            }
+
+            var summary = BuildSummaryText(roots.Count, state.TotalNodes, state.PPtrCount, state.WasTruncated);
+            return new MonoBehaviourTreeBuildResult
+            {
+                Roots = roots,
+                TotalNodeCount = state.TotalNodes,
+                PPtrCount = state.PPtrCount,
+                WasTruncated = state.WasTruncated,
+                ScriptTitle = title,
+                SummaryText = summary
+            };
+        }
+
         public static IReadOnlyList<AssetPropertyNode> FilterTree(
             IReadOnlyList<AssetPropertyNode>? roots,
             string? query,
@@ -281,6 +334,442 @@ namespace AssetStudio.Avalonia.Services
             }
 
             return true;
+        }
+
+        public static bool TryReadPPtr(TypeTreeObject? obj, out int fileId, out long pathId)
+        {
+            fileId = 0;
+            pathId = 0;
+            if (obj == null || obj.Count != 2)
+            {
+                return false;
+            }
+
+            if (!obj.TryGetValue("m_FileID", out var fileIdVal) || !obj.TryGetValue("m_PathID", out var pathIdVal))
+            {
+                return false;
+            }
+
+            return TryConvertToInt32(fileIdVal, out fileId) && TryConvertToInt64(pathIdVal, out pathId);
+        }
+
+        private static AssetPropertyNode BuildNodeTyped(
+            string name,
+            TypeTreeValue value,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            state.CancellationToken.ThrowIfCancellationRequested();
+
+            if (value.TryGetRawObject(out var rawObj))
+            {
+                return BuildNode(name, rawObj, path, depth, state);
+            }
+
+            return value switch
+            {
+                null => new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = "null",
+                    TypeHint = "null",
+                    Path = path
+                },
+                bool b => CreateScalarNode(name, path, "bool", b ? "true" : "false"),
+                byte u8 => CreateScalarNode(name, path, "byte", u8.ToString(CultureInfo.InvariantCulture)),
+                sbyte sb => CreateScalarNode(name, path, "sbyte", sb.ToString(CultureInfo.InvariantCulture)),
+                short s => CreateScalarNode(name, path, "short", s.ToString(CultureInfo.InvariantCulture)),
+                ushort us => CreateScalarNode(name, path, "ushort", us.ToString(CultureInfo.InvariantCulture)),
+                int i => CreateScalarNode(name, path, "int", i.ToString(CultureInfo.InvariantCulture)),
+                uint ui => CreateScalarNode(name, path, "uint", ui.ToString(CultureInfo.InvariantCulture)),
+                long l => CreateScalarNode(name, path, "long", l.ToString(CultureInfo.InvariantCulture)),
+                ulong ul => CreateScalarNode(name, path, "ulong", ul.ToString(CultureInfo.InvariantCulture)),
+                float f => CreateScalarNode(name, path, "float", f.ToString("G7", CultureInfo.InvariantCulture)),
+                double d => CreateScalarNode(name, path, "double", d.ToString("G15", CultureInfo.InvariantCulture)),
+                char c => CreateScalarNode(name, path, "char", $"'{c}'"),
+                string str => BuildStringNode(name, str, path, state),
+                byte[] bytes => CreateScalarNode(name, path, "byte[]", FormatByteArrayPreview(bytes)),
+                TypeTreeObject obj => BuildObjectNodeTyped(name, obj, path, depth, state),
+                List<TypeTreeValue> list => BuildTypedListNode(name, list, path, depth, state),
+                List<KeyValuePair<TypeTreeValue, TypeTreeValue>> pairs => BuildTypedPairListNode(name, pairs, path, depth, state),
+                TypeTreeZeroByteCollection zero => BuildEnumerableNode(name, zero, zero.Count, path, depth, state),
+                IList typedArray => BuildTypedArrayNode(name, typedArray, path, depth, state)
+            };
+        }
+
+        private static AssetPropertyNode CreateScalarNode(string name, string path, string typeHint, string valueText)
+        {
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = valueText,
+                TypeHint = typeHint,
+                Path = path
+            };
+        }
+
+        private static AssetPropertyNode BuildStringNode(string name, string str, string path, BuildState state)
+        {
+            var truncated = str.Length > state.Options.MaxStringPreviewLength
+                ? str.Substring(0, state.Options.MaxStringPreviewLength) + $"... ({str.Length:N0} chars)"
+                : str;
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = $"\"{truncated}\"",
+                TypeHint = "string",
+                Path = path
+            };
+        }
+
+        private static AssetPropertyNode BuildObjectNodeTyped(
+            string name,
+            TypeTreeObject obj,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            if (TryReadPPtr(obj, out var fileId, out var pathId))
+            {
+                return BuildPPtrNode(name, path, fileId, pathId, state);
+            }
+
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.WasTruncated = true;
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = $"{{{obj.Count.ToString(CultureInfo.InvariantCulture)} fields - max depth reached}}",
+                    TypeHint = "Object",
+                    Path = path
+                };
+            }
+
+            List<AssetPropertyNode> children = [with(capacity: Math.Min(obj.Count, 64))];
+            var processed = 0;
+            foreach (var entry in obj)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.WasTruncated = true;
+                    var remaining = obj.Count - processed;
+                    children.Add(CreateTruncationNoticeNode($"... ({remaining.ToString(CultureInfo.InvariantCulture)} more fields truncated)"));
+                    break;
+                }
+
+                var childKey = entry.Key ?? string.Empty;
+                var childPath = string.IsNullOrEmpty(path) ? childKey : $"{path}.{childKey}";
+                children.Add(BuildNodeTyped(childKey, entry.Value, childPath, depth + 1, state));
+                processed++;
+            }
+
+            var inlineSummary = TryFormatCompactStructSummary(obj)
+                ?? $"{{{obj.Count.ToString(CultureInfo.InvariantCulture)} {(obj.Count == 1 ? "field" : "fields")}}}";
+
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = inlineSummary,
+                TypeHint = "Object",
+                Path = path,
+                Children = children,
+                IsExpanded = depth < state.Options.InitialExpandDepth && children.Count > 0 && children.Count <= 32
+            };
+        }
+
+        private static AssetPropertyNode BuildTypedListNode(
+            string name,
+            List<TypeTreeValue> list,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.WasTruncated = true;
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = "[... max depth reached]",
+                    TypeHint = "Array",
+                    Path = path
+                };
+            }
+
+            List<AssetPropertyNode> children = [with(capacity: Math.Min(list.Count, state.Options.MaxArrayElements))];
+            for (var index = 0; index < list.Count; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    state.WasTruncated = true;
+                    var msg = $"... ({(list.Count - index).ToString(CultureInfo.InvariantCulture)} more items truncated)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.WasTruncated = true;
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node limit)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                children.Add(BuildNodeTyped(indexLabel, list[index], childPath, depth + 1, state));
+            }
+
+            var countDisplay = list.Count.ToString(CultureInfo.InvariantCulture);
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                TypeHint = "Array",
+                Path = path,
+                Children = children,
+                IsExpanded = depth < state.Options.InitialExpandDepth && children.Count > 0 && children.Count <= 16
+            };
+        }
+
+        private static AssetPropertyNode BuildTypedPairListNode(
+            string name,
+            List<KeyValuePair<TypeTreeValue, TypeTreeValue>> pairs,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.WasTruncated = true;
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = "[... max depth reached]",
+                    TypeHint = "Array",
+                    Path = path
+                };
+            }
+
+            List<AssetPropertyNode> children = [with(capacity: Math.Min(pairs.Count, state.Options.MaxArrayElements))];
+            var pairTypeHint = typeof(KeyValuePair<object, object>).Name;
+            for (var index = 0; index < pairs.Count; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    state.WasTruncated = true;
+                    var msg = $"... ({(pairs.Count - index).ToString(CultureInfo.InvariantCulture)} more items truncated)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.WasTruncated = true;
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node limit)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                var pair = pairs[index];
+                children.Add(new AssetPropertyNode
+                {
+                    Name = indexLabel,
+                    ValueText = $"[{FormatLegacyPairComponent(pair.Key)}, {FormatLegacyPairComponent(pair.Value)}]",
+                    TypeHint = pairTypeHint,
+                    Path = childPath
+                });
+            }
+
+            var countDisplay = pairs.Count.ToString(CultureInfo.InvariantCulture);
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                TypeHint = "Array",
+                Path = path,
+                Children = children,
+                IsExpanded = depth < state.Options.InitialExpandDepth && children.Count > 0 && children.Count <= 16
+            };
+        }
+
+        private static AssetPropertyNode BuildTypedArrayNode(
+            string name,
+            IList typedArray,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.WasTruncated = true;
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = "[... max depth reached]",
+                    TypeHint = "Array",
+                    Path = path
+                };
+            }
+
+            var count = typedArray.Count;
+            List<AssetPropertyNode> children = [with(capacity: Math.Min(count, state.Options.MaxArrayElements))];
+            for (var index = 0; index < count; index++)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    state.WasTruncated = true;
+                    var msg = $"... ({(count - index).ToString(CultureInfo.InvariantCulture)} more items truncated)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    state.WasTruncated = true;
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node limit)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                children.Add(typedArray switch
+                {
+                    int[] arr => CreateScalarNode(indexLabel, childPath, "int", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    uint[] arr => CreateScalarNode(indexLabel, childPath, "uint", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    float[] arr => CreateScalarNode(indexLabel, childPath, "float", arr[index].ToString("G7", CultureInfo.InvariantCulture)),
+                    double[] arr => CreateScalarNode(indexLabel, childPath, "double", arr[index].ToString("G15", CultureInfo.InvariantCulture)),
+                    short[] arr => CreateScalarNode(indexLabel, childPath, "short", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    ushort[] arr => CreateScalarNode(indexLabel, childPath, "ushort", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    long[] arr => CreateScalarNode(indexLabel, childPath, "long", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    ulong[] arr => CreateScalarNode(indexLabel, childPath, "ulong", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    sbyte[] arr => CreateScalarNode(indexLabel, childPath, "sbyte", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    bool[] arr => CreateScalarNode(indexLabel, childPath, "bool", arr[index] ? "true" : "false"),
+                    char[] arr => CreateScalarNode(indexLabel, childPath, "char", $"'{arr[index]}'"),
+                    Collection<byte> arr => CreateScalarNode(indexLabel, childPath, "byte", arr[index].ToString(CultureInfo.InvariantCulture)),
+                    _ => BuildNode(indexLabel, typedArray[index], childPath, depth + 1, state)
+                });
+            }
+
+            var countDisplay = count.ToString(CultureInfo.InvariantCulture);
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                TypeHint = "Array",
+                Path = path,
+                Children = children,
+                IsExpanded = depth < state.Options.InitialExpandDepth && children.Count > 0 && children.Count <= 16
+            };
+        }
+
+        private static AssetPropertyNode BuildEnumerableNode(
+            string name,
+            IEnumerable enumerable,
+            int? knownCount,
+            string path,
+            int depth,
+            BuildState state)
+        {
+            if (depth >= state.Options.MaxDepth)
+            {
+                state.WasTruncated = true;
+                return new AssetPropertyNode
+                {
+                    Name = name,
+                    ValueText = "[... max depth reached]",
+                    TypeHint = "Array",
+                    Path = path
+                };
+            }
+
+            List<AssetPropertyNode> children = [with(capacity: knownCount.HasValue ? Math.Min(knownCount.Value, state.Options.MaxArrayElements) : 16)];
+            var index = 0;
+            var truncatedByCount = false;
+
+            foreach (var elem in enumerable)
+            {
+                state.CancellationToken.ThrowIfCancellationRequested();
+
+                if (index >= state.Options.MaxArrayElements)
+                {
+                    truncatedByCount = true;
+                    state.WasTruncated = true;
+                    var msg = knownCount.HasValue
+                        ? $"... ({(knownCount.Value - index).ToString(CultureInfo.InvariantCulture)} more items truncated)"
+                        : $"... (array truncated at {state.Options.MaxArrayElements.ToString(CultureInfo.InvariantCulture)} items)";
+                    children.Add(CreateTruncationNoticeNode(msg));
+                    break;
+                }
+
+                if (!state.TryConsumeNodeBudget())
+                {
+                    truncatedByCount = true;
+                    state.WasTruncated = true;
+                    children.Add(CreateTruncationNoticeNode("... (remaining array items truncated due to node limit)"));
+                    break;
+                }
+
+                var indexLabel = $"[{index.ToString(CultureInfo.InvariantCulture)}]";
+                var childPath = string.IsNullOrEmpty(path) ? indexLabel : $"{path}{indexLabel}";
+                children.Add(BuildNode(indexLabel, elem, childPath, depth + 1, state));
+                index++;
+            }
+
+            var countDisplay = knownCount.HasValue
+                ? knownCount.Value.ToString(CultureInfo.InvariantCulture)
+                : (truncatedByCount ? $"{index.ToString(CultureInfo.InvariantCulture)}+" : index.ToString(CultureInfo.InvariantCulture));
+
+            return new AssetPropertyNode
+            {
+                Name = name,
+                ValueText = $"[{countDisplay} {(countDisplay == "1" ? "item" : "items")}]",
+                TypeHint = "Array",
+                Path = path,
+                Children = children,
+                IsExpanded = depth < state.Options.InitialExpandDepth && children.Count > 0 && children.Count <= 16
+            };
+        }
+
+        private static string FormatLegacyPairComponent(TypeTreeValue value)
+        {
+            if (value.TryGetRawObject(out var rawObj))
+            {
+                return rawObj.ToString() ?? string.Empty;
+            }
+
+            return value switch
+            {
+                null => string.Empty,
+                bool b => b.ToString(),
+                sbyte sb => sb.ToString(),
+                byte u8 => u8.ToString(),
+                char c => c.ToString(),
+                short s => s.ToString(),
+                ushort us => us.ToString(),
+                int i => i.ToString(),
+                uint ui => ui.ToString(),
+                long l => l.ToString(),
+                ulong ul => ul.ToString(),
+                float f => f.ToString(),
+                double d => d.ToString(),
+                string s => s,
+                byte[] => typeof(byte[]).ToString(),
+                TypeTreeObject => typeof(OrderedDictionary).ToString(),
+                List<TypeTreeValue> => typeof(List<object>).ToString(),
+                List<KeyValuePair<TypeTreeValue, TypeTreeValue>> => typeof(List<KeyValuePair<object, object>>).ToString(),
+                TypeTreeZeroByteCollection zero => zero.ToString() ?? string.Empty,
+                IList ilist => ilist.ToString() ?? string.Empty
+            };
         }
 
         private static AssetPropertyNode BuildNode(
@@ -648,6 +1137,157 @@ namespace AssetStudio.Avalonia.Services
             }
 
             return null;
+        }
+
+        private static string? TryFormatCompactStructSummary(TypeTreeObject obj)
+        {
+            if (obj.Count is < 2 or > 4)
+            {
+                return null;
+            }
+
+            if (obj.Count == 2 && obj.TryGetValue("x", out var x2) && obj.TryGetValue("y", out var y2)
+                && IsNumericValue(x2) && IsNumericValue(y2))
+            {
+                return $"({FormatNumber(x2)}, {FormatNumber(y2)})";
+            }
+
+            if (obj.Count == 3 && obj.TryGetValue("x", out var x3) && obj.TryGetValue("y", out var y3) && obj.TryGetValue("z", out var z3)
+                && IsNumericValue(x3) && IsNumericValue(y3) && IsNumericValue(z3))
+            {
+                return $"({FormatNumber(x3)}, {FormatNumber(y3)}, {FormatNumber(z3)})";
+            }
+
+            if (obj.Count == 4 && obj.TryGetValue("x", out var x4) && obj.TryGetValue("y", out var y4) && obj.TryGetValue("z", out var z4) && obj.TryGetValue("w", out var w4)
+                && IsNumericValue(x4) && IsNumericValue(y4) && IsNumericValue(z4) && IsNumericValue(w4))
+            {
+                return $"({FormatNumber(x4)}, {FormatNumber(y4)}, {FormatNumber(z4)}, {FormatNumber(w4)})";
+            }
+
+            if (obj.Count == 4 && obj.TryGetValue("r", out var r) && obj.TryGetValue("g", out var g) && obj.TryGetValue("b", out var b) && obj.TryGetValue("a", out var a)
+                && IsNumericValue(r) && IsNumericValue(g) && IsNumericValue(b) && IsNumericValue(a))
+            {
+                return $"RGBA({FormatNumber(r)}, {FormatNumber(g)}, {FormatNumber(b)}, {FormatNumber(a)})";
+            }
+
+            return null;
+        }
+
+        private static bool IsNumericValue(TypeTreeValue val)
+        {
+            if (val.TryGetRawObject(out var raw))
+            {
+                return IsNumericValue(raw);
+            }
+
+            return val.Kind is TypeTreeValueKind.Byte
+                or TypeTreeValueKind.SByte
+                or TypeTreeValueKind.Int16
+                or TypeTreeValueKind.UInt16
+                or TypeTreeValueKind.Int32
+                or TypeTreeValueKind.UInt32
+                or TypeTreeValueKind.Int64
+                or TypeTreeValueKind.UInt64
+                or TypeTreeValueKind.Single
+                or TypeTreeValueKind.Double;
+        }
+
+        private static string FormatNumber(TypeTreeValue val)
+        {
+            if (val.TryGetRawObject(out var raw))
+            {
+                return FormatNumber(raw);
+            }
+
+            return val switch
+            {
+                float f => f.ToString("0.###", CultureInfo.InvariantCulture),
+                double d => d.ToString("0.###", CultureInfo.InvariantCulture),
+                byte u8 => u8.ToString(CultureInfo.InvariantCulture),
+                sbyte sb => sb.ToString(CultureInfo.InvariantCulture),
+                short s => s.ToString(CultureInfo.InvariantCulture),
+                ushort us => us.ToString(CultureInfo.InvariantCulture),
+                int i => i.ToString(CultureInfo.InvariantCulture),
+                uint ui => ui.ToString(CultureInfo.InvariantCulture),
+                long l => l.ToString(CultureInfo.InvariantCulture),
+                ulong ul => ul.ToString(CultureInfo.InvariantCulture),
+                _ => val.ToString()
+            };
+        }
+
+        private static bool TryConvertToInt32(TypeTreeValue value, out int result)
+        {
+            if (value.TryGetRawObject(out var raw))
+            {
+                return TryConvertToInt32(raw, out result);
+            }
+
+            switch (value)
+            {
+                case int i:
+                    result = i;
+                    return true;
+                case long l:
+                    result = unchecked((int)l);
+                    return true;
+                case uint ui:
+                    result = unchecked((int)ui);
+                    return true;
+                case short s:
+                    result = s;
+                    return true;
+                case ushort us:
+                    result = us;
+                    return true;
+                case byte b:
+                    result = b;
+                    return true;
+                case sbyte sb:
+                    result = sb;
+                    return true;
+                default:
+                    result = 0;
+                    return false;
+            }
+        }
+
+        private static bool TryConvertToInt64(TypeTreeValue value, out long result)
+        {
+            if (value.TryGetRawObject(out var raw))
+            {
+                return TryConvertToInt64(raw, out result);
+            }
+
+            switch (value)
+            {
+                case long l:
+                    result = l;
+                    return true;
+                case int i:
+                    result = i;
+                    return true;
+                case ulong ul:
+                    result = unchecked((long)ul);
+                    return true;
+                case uint ui:
+                    result = ui;
+                    return true;
+                case short s:
+                    result = s;
+                    return true;
+                case ushort us:
+                    result = us;
+                    return true;
+                case byte b:
+                    result = b;
+                    return true;
+                case sbyte sb:
+                    result = sb;
+                    return true;
+                default:
+                    result = 0;
+                    return false;
+            }
         }
 
         private static bool IsNumericValue(object? val)

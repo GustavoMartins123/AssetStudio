@@ -442,19 +442,15 @@ namespace AssetStudio.Interchange
             {
                 try
                 {
-                    using var ms = new MemoryStream(payloadSlice.ToArray());
-                    using var z = new ZLibStream(ms, CompressionMode.Decompress);
                     rawBytes = new byte[expectedRawBytes];
-                    int totalRead = 0;
-                    while (totalRead < rawBytes.Length)
+                    if (!ZLibDecoder.TryDecompress(payloadSlice, rawBytes, out int written))
                     {
-                        int read = z.Read(rawBytes, totalRead, rawBytes.Length - totalRead);
-                        if (read == 0) break;
-                        totalRead += read;
+                        result.Errors.Add($"Node '{nodeName}' failed to decompress zlib array.");
+                        return false;
                     }
-                    if (totalRead != expectedRawBytes)
+                    if (written != expectedRawBytes)
                     {
-                        result.Errors.Add($"Node '{nodeName}' zlib-decompressed array byte length {totalRead} != expected {expectedRawBytes}.");
+                        result.Errors.Add($"Node '{nodeName}' zlib-decompressed array byte length {written} != expected {expectedRawBytes}.");
                         return false;
                     }
                 }

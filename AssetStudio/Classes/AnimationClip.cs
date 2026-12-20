@@ -6,7 +6,7 @@ using System.Runtime.CompilerServices;
 
 namespace AssetStudio
 {
-    public class Keyframe<T> where T : struct
+    public sealed class Keyframe<T> where T : struct
     {
         public float time;
         public T value;
@@ -34,7 +34,7 @@ namespace AssetStudio
         }
     }
 
-    public class AnimationCurve<T> where T : struct
+    public sealed class AnimationCurve<T> where T : struct
     {
         public Keyframe<T>[] m_Curve = Array.Empty<Keyframe<T>>();
         public int m_PreInfinity;
@@ -63,7 +63,7 @@ namespace AssetStudio
         }
     }
 
-    public class QuaternionCurve
+    public sealed class QuaternionCurve
     {
         public AnimationCurve<Quaternion> curve = new();
         public string path = string.Empty;
@@ -107,7 +107,7 @@ namespace AssetStudio
         }
     }
 
-    public class PackedFloatVector
+    public sealed class PackedFloatVector
     {
         public uint m_NumItems;
         public float m_Range;
@@ -229,7 +229,7 @@ namespace AssetStudio
         }
     }
 
-    public class PackedIntVector
+    public sealed class PackedIntVector
     {
         public uint m_NumItems;
         public byte[] m_Data = Array.Empty<byte>();
@@ -293,7 +293,7 @@ namespace AssetStudio
         }
     }
 
-    public class PackedQuatVector
+    public sealed class PackedQuatVector
     {
         public uint m_NumItems;
         public byte[] m_Data = Array.Empty<byte>();
@@ -367,7 +367,7 @@ namespace AssetStudio
         }
     }
 
-    public class CompressedAnimationCurve
+    public sealed class CompressedAnimationCurve
     {
         public string m_Path = string.Empty;
         public PackedIntVector m_Times = new();
@@ -389,7 +389,7 @@ namespace AssetStudio
         }
     }
 
-    public class Vector3Curve
+    public sealed class Vector3Curve
     {
         public AnimationCurve<Vector3> curve = new();
         public string path = string.Empty;
@@ -403,7 +403,7 @@ namespace AssetStudio
         }
     }
 
-    public class FloatCurve
+    public sealed class FloatCurve
     {
         public AnimationCurve<float> curve = new();
         public string attribute = string.Empty;
@@ -432,7 +432,7 @@ namespace AssetStudio
         }
     }
 
-    public class PPtrKeyframe
+    public sealed class PPtrKeyframe
     {
         public float time;
         public PPtr<Object> value;
@@ -473,7 +473,7 @@ namespace AssetStudio
         }
     }
 
-    public class PPtrCurve
+    public sealed class PPtrCurve
     {
         public PPtrKeyframe[] curve = Array.Empty<PPtrKeyframe>();
         public string attribute = string.Empty;
@@ -506,7 +506,7 @@ namespace AssetStudio
         }
     }
 
-    public class AABB
+    public sealed class AABB
     {
         public Vector3 m_Center;
         public Vector3 m_Extent;
@@ -520,7 +520,7 @@ namespace AssetStudio
         }
     }
 
-    public class XForm
+    public sealed class XForm
     {
         public Vector3 t;
         public Quaternion q;
@@ -544,7 +544,7 @@ namespace AssetStudio
         }
     }
 
-    public class HandPose
+    public sealed class HandPose
     {
         public XForm m_GrabX = new();
         public float[] m_DoFArray = Array.Empty<float>();
@@ -576,7 +576,7 @@ namespace AssetStudio
         }
     }
 
-    public class HumanGoal
+    public sealed class HumanGoal
     {
         public XForm m_X = new();
         public float m_WeightT;
@@ -611,7 +611,7 @@ namespace AssetStudio
         }
     }
 
-    public class HumanPose
+    public sealed class HumanPose
     {
         public XForm m_RootX = new();
         public Vector3 m_LookAtPosition;
@@ -672,7 +672,7 @@ namespace AssetStudio
         }
     }
 
-    public class StreamedClip
+    public sealed class StreamedClip
     {
         public uint[] data = Array.Empty<uint>();
         public uint curveCount;
@@ -822,7 +822,7 @@ namespace AssetStudio
             return d2 / dx;
         }
 
-        public class StreamedCurveKey
+        public sealed class StreamedCurveKey
         {
             public int index;
             public float[] coeff;
@@ -846,7 +846,7 @@ namespace AssetStudio
             }
         }
 
-        public class StreamedFrame
+        public sealed class StreamedFrame
         {
             public float time;
             public StreamedCurveKey[] keyList;
@@ -870,7 +870,7 @@ namespace AssetStudio
             var frameList = new List<StreamedFrame>();
             var buffer = new byte[data.Length * 4];
             Buffer.BlockCopy(data, 0, buffer, 0, buffer.Length);
-            using (var reader = new BinaryReader(new MemoryStream(buffer)))
+            using (var reader = new BinaryReader(new ReadOnlyMemoryStream(buffer)))
             {
                 while (reader.BaseStream.Position < reader.BaseStream.Length)
                 {
@@ -918,7 +918,7 @@ namespace AssetStudio
         }
     }
 
-    public class DenseClip
+    public sealed class DenseClip
     {
         public int m_FrameCount;
         public uint m_CurveCount;
@@ -950,7 +950,7 @@ namespace AssetStudio
         }
     }
 
-    public class ConstantClip
+    public sealed class ConstantClip
     {
         public float[] data = Array.Empty<float>();
 
@@ -967,7 +967,7 @@ namespace AssetStudio
         }
     }
 
-    public class ValueConstant
+    public sealed class ValueConstant
     {
         public uint m_ID;
         public uint m_TypeID;
@@ -989,7 +989,7 @@ namespace AssetStudio
         }
     }
 
-    public class ValueArrayConstant
+    public sealed class ValueArrayConstant
     {
         public ValueConstant[] m_ValueArray = Array.Empty<ValueConstant>();
 
@@ -1007,7 +1007,7 @@ namespace AssetStudio
         }
     }
 
-    public class Clip
+    public sealed class Clip
     {
         public StreamedClip m_StreamedClip = new();
         public DenseClip m_DenseClip = new();
@@ -1146,7 +1146,7 @@ namespace AssetStudio
         }
     }
 
-    public class ValueDelta
+    public sealed class ValueDelta
     {
         public float m_Start;
         public float m_Stop;
@@ -1166,7 +1166,7 @@ namespace AssetStudio
         }
     }
 
-    public class ClipMuscleConstant
+    public sealed class ClipMuscleConstant
     {
         public HumanPose m_DeltaPose = new();
         public XForm m_StartX = new();
@@ -1311,7 +1311,7 @@ namespace AssetStudio
         }
     }
 
-    public class GenericBinding
+    public sealed class GenericBinding
     {
         public uint path;
         public uint attribute;
@@ -1357,7 +1357,7 @@ namespace AssetStudio
         }
     }
 
-    public class AnimationClipBindingConstant
+    public sealed class AnimationClipBindingConstant
     {
         public GenericBinding[] genericBindings = Array.Empty<GenericBinding>();
         public PPtr<Object>[] pptrCurveMapping = Array.Empty<PPtr<Object>>();
@@ -1521,7 +1521,7 @@ namespace AssetStudio
         }
     }
 
-    public class AnimationEvent
+    public sealed class AnimationEvent
     {
         public float time;
         public string functionName = string.Empty;

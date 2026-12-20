@@ -265,7 +265,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 {
                     limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
                     cancellationToken.ThrowIfCancellationRequested();
-                    stream = new MemoryStream(input.HeaderSignatureBytes.ToArray(), writable: false);
+                    stream = new ReadOnlyMemoryStream(input.HeaderSignatureBytes);
                     fileSize = stream.Length;
                 }
                 else
@@ -1924,7 +1924,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 else if (input.HeaderSignatureBytes.Length > 0)
                 {
                     limits.EnsureWithinSizeLimit(input.HeaderSignatureBytes.Length, input.FileName);
-                    cpkStream = new MemoryStream(input.HeaderSignatureBytes.ToArray(), writable: false);
+                    cpkStream = new ReadOnlyMemoryStream(input.HeaderSignatureBytes);
                 }
                 else
                 {
@@ -2218,7 +2218,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 {
                     fs.Seek(0, SeekOrigin.Begin);
                     var captured = new Dictionary<string, (long FileOffset, long Length)>(StringComparer.OrdinalIgnoreCase);
-                    var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "AwbFile" };
+                    HashSet<string> skip = [with(StringComparer.OrdinalIgnoreCase), "AwbFile"];
                     CriUtfTableReader.Read(fs, limits, skip, captured, currentDepth: 0);
                     if (captured.TryGetValue("AwbFile", out var range) && range.Length > 0)
                     {
@@ -2264,7 +2264,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                     && stream.OffsetBytes >= 0
                     && stream.OffsetBytes + stream.SizeBytes <= input.HeaderSignatureBytes.Length)
                 {
-                    var mem = new MemoryStream(input.HeaderSignatureBytes.Slice((int)stream.OffsetBytes, (int)stream.SizeBytes).ToArray(), writable: false);
+                    var mem = new ReadOnlyMemoryStream(input.HeaderSignatureBytes.Slice((int)stream.OffsetBytes, (int)stream.SizeBytes));
                     sliceStream = mem;
                     tempOwner = null;
                     return true;

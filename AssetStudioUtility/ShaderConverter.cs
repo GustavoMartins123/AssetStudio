@@ -149,7 +149,7 @@ namespace AssetStudio
             {
                 throw new InvalidDataException("Legacy shader sub-program blob is not valid LZ4 data.");
             }
-            using var blobStream = new MemoryStream(decompressedBytes, writable: false);
+            using var blobStream = new ReadOnlyMemoryStream(decompressedBytes);
             using var blobReader = new BinaryReader(blobStream);
             var program = new ShaderProgram(blobReader, ResolveEffectiveShaderVersion(shader));
 
@@ -432,7 +432,7 @@ namespace AssetStudio
                     return null;
                 }
 
-                using var ms = new MemoryStream(segmentBytes, writable: false);
+                using var ms = new ReadOnlyMemoryStream(segmentBytes);
                 using var reader = new BinaryReader(ms);
                 ms.Position = entry.Offset;
                 try
@@ -463,7 +463,7 @@ namespace AssetStudio
                     return null;
                 }
 
-                using var ms = new MemoryStream(seg0Bytes, writable: false);
+                using var ms = new ReadOnlyMemoryStream(seg0Bytes);
                 using var reader = new BinaryReader(ms);
                 var headerProgram = new ShaderProgram(reader, _effectiveVersion);
                 _platformEntries[platformIndex] = headerProgram.entries;
@@ -2508,7 +2508,7 @@ namespace AssetStudio
                         }
                     case ShaderGpuProgramType.MetalVS:
                     case ShaderGpuProgramType.MetalFS:
-                        using (var reader = new BinaryReader(new MemoryStream(m_ProgramCode, writable: false)))
+                        using (var reader = new BinaryReader(new ReadOnlyMemoryStream(m_ProgramCode)))
                         {
                             var fourCC = reader.ReadUInt32();
                             if (fourCC == 0xf00dcafe)

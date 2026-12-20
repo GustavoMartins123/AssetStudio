@@ -2136,11 +2136,11 @@ namespace AssetStudio.Analysis
                         }
                         break;
                     case CompressionType.Lzma:
-                        using (var inMs = new MemoryStream(blocksInfoBytes))
-                        using (var outMs = new MemoryStream((int)uncompressedBlocksInfoSize))
+                        uncompressedBlocksInfo = new byte[uncompressedBlocksInfoSize];
+                        using (var inMs = new ReadOnlyMemoryStream(blocksInfoBytes))
+                        using (var outMs = new WritableMemoryStream(uncompressedBlocksInfo))
                         {
                             SevenZipHelper.StreamDecompress(inMs, outMs, compressedBlocksInfoSize, uncompressedBlocksInfoSize);
-                            uncompressedBlocksInfo = outMs.ToArray();
                         }
                         break;
                     default:
@@ -2148,7 +2148,7 @@ namespace AssetStudio.Analysis
                 }
 
                 int entrySize = bundleVersion == 9 ? 18 : 10;
-                using var ms = new MemoryStream(uncompressedBlocksInfo, writable: false);
+                using var ms = new ReadOnlyMemoryStream(uncompressedBlocksInfo);
                 using var br = new EndianBinaryReader(ms);
                 if (ms.Length < 20)
                 {

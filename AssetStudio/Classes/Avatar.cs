@@ -3,7 +3,7 @@ using System.Linq;
 
 namespace AssetStudio
 {
-    public class Node
+    public sealed class Node
     {
         public int m_ParentId;
         public int m_AxesId;
@@ -15,7 +15,7 @@ namespace AssetStudio
         }
     }
 
-    public class Limit
+    public sealed class Limit
     {
         public object m_Min;
         public object m_Max;
@@ -36,7 +36,7 @@ namespace AssetStudio
         }
     }
 
-    public class Axes
+    public sealed class Axes
     {
         public Vector4 m_PreQ;
         public Vector4 m_PostQ;
@@ -64,7 +64,7 @@ namespace AssetStudio
         }
     }
 
-    public class Skeleton
+    public sealed class Skeleton
     {
         public Node[] m_Node;
         public uint[] m_ID;
@@ -93,7 +93,7 @@ namespace AssetStudio
         }
     }
 
-    public class SkeletonPose
+    public sealed class SkeletonPose
     {
         public XForm[] m_X;
 
@@ -109,7 +109,7 @@ namespace AssetStudio
         }
     }
 
-    public class Hand
+    public sealed class Hand
     {
         public int[] m_HandBoneIndex;
 
@@ -119,7 +119,7 @@ namespace AssetStudio
         }
     }
 
-    public class Handle
+    public sealed class Handle
     {
         public XForm m_X;
         public uint m_ParentHumanIndex;
@@ -133,7 +133,7 @@ namespace AssetStudio
         }
     }
 
-    public class Collider
+    public sealed class Collider
     {
         public XForm m_X;
         public uint m_Type;
@@ -159,7 +159,7 @@ namespace AssetStudio
         }
     }
 
-    public class Human
+    public sealed class Human
     {
         public XForm m_RootX;
         public Skeleton m_Skeleton;
@@ -238,7 +238,7 @@ namespace AssetStudio
         }
     }
 
-    public class AvatarConstant
+    public sealed class AvatarConstant
     {
         public Skeleton m_AvatarSkeleton;
         public SkeletonPose m_AvatarSkeletonPose;
@@ -288,7 +288,7 @@ namespace AssetStudio
         }
     }
 
-    public class SkeletonBoneLimit
+    public sealed class SkeletonBoneLimit
     {
         public Vector3 m_Min;
         public Vector3 m_Max;
@@ -307,7 +307,7 @@ namespace AssetStudio
         }
     }
 
-    public class HumanBone
+    public sealed class HumanBone
     {
         public string m_BoneName;
         public string m_HumanName;
@@ -321,7 +321,7 @@ namespace AssetStudio
         }
     }
 
-    public class SkeletonBone
+    public sealed class SkeletonBone
     {
         public string m_Name;
         public string m_ParentName;
@@ -339,7 +339,7 @@ namespace AssetStudio
         }
     }
 
-    public class HumanDescription
+    public sealed class HumanDescription
     {
         public HumanBone[] m_Human;
         public SkeletonBone[] m_Skeleton;
