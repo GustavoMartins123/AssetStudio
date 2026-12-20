@@ -141,8 +141,13 @@ public static partial class MeshEditor
         }
 
         bool variable = spec.InfluencesPerVertex > 4;
-        var indexData = new uint[checked(spec.VertexCount * (variable ? 2 : 4))];
-        var variableWeights = new List<uint>();
+        var indexData = new uint[checked(spec.VertexCount * 4)];
+        // Unity's variable-weight table is a CSR payload. The first
+        // vertexCount+1 words are absolute offsets into the same array, followed
+        // by one packed (UNorm16 weight, UInt16 joint) word per influence.
+        var variableWeights = variable
+            ? new List<uint>(new uint[checked(spec.VertexCount + 1)])
+            : [];
         var min = new Vector3[bones];
         var max = new Vector3[bones];
         var hasBounds = new bool[bones];
@@ -150,18 +155,17 @@ public static partial class MeshEditor
         {
             int row = v * spec.InfluencesPerVertex;
             float x = spec.Positions[v * 3], y = spec.Positions[v * 3 + 1], z = spec.Positions[v * 3 + 2];
-            if (variable) indexData[v * 2] = (uint)(variableWeights.Count / 2);
+            if (variable) variableWeights[v] = checked((uint)variableWeights.Count);
+            var positive = variable ? new List<(int Bone, float Weight)>() : null;
             for (int j = row; j < row + spec.InfluencesPerVertex; j++)
             {
                 int bone = destinations[spec.BoneIndices![j]];
                 float weight = spec.BoneWeights![j];
-                if (!variable) indexData[j] = (uint)bone;
+                if (!variable && j - row < 4) indexData[v * 4 + (j - row)] = (uint)bone;
                 if (weight == 0) continue;
                 if (variable)
                 {
-                    variableWeights.Add((uint)bone);
-                    variableWeights.Add(BitConverter.SingleToUInt32Bits(weight));
-                    indexData[v * 2 + 1]++;
+                    positive!.Add((bone, weight));
                 }
                 var m = poses[bone];
                 var point = new Vector3(m.M00 * x + m.M01 * y + m.M02 * z + m.M03,
@@ -178,6 +182,20 @@ public static partial class MeshEditor
                     max[bone] = new(MathF.Max(point.X, max[bone].X), MathF.Max(point.Y, max[bone].Y), MathF.Max(point.Z, max[bone].Z));
                 }
             }
+            if (variable)
+            {
+                foreach (var (bone, weight) in positive!)
+                {
+                    uint quantized = checked((uint)Math.Clamp((int)MathF.Round(weight * 65535f), 0, 65535));
+                    if ((uint)bone > ushort.MaxValue)
+                        throw new InvalidDataException($"Bone index {bone} exceeds Unity's UInt16 variable-weight format.");
+                    variableWeights.Add((quantized << 16) | (uint)bone);
+                }
+                variableWeights[v + 1] = checked((uint)variableWeights.Count);
+                int topSlot = 0;
+                foreach (var (bone, _) in positive!.OrderByDescending(x => x.Weight).Take(4))
+                    indexData[v * 4 + topSlot++] = checked((uint)bone);
+            }
         }
         return new(poses, hashes, rootHash, min, max, indexData, variableWeights.ToArray());
     }
@@ -192,7 +210,9 @@ public static partial class MeshEditor
             case "m_BindPose":
                 WriteInt32LE(output, skin.Poses.Length);
                 foreach (var pose in skin.Poses)
-                    for (int i = 0; i < 16; i++) WriteFloatLE(output, pose[i]);
+                    for (int row = 0; row < 4; row++)
+                        for (int column = 0; column < 4; column++)
+                            WriteFloatLE(output, pose[row, column]);
                 break;
             case "m_BoneNameHashes":
             case "m_VariableBoneCountWeights":
@@ -379,13 +399,15 @@ public static partial class MeshEditor
             {
                 var actual = mesh.m_Skin[v];
                 bool variable = skin.VariableWeights.Length != 0;
-                int count = variable ? (int)skin.IndexData[v * 2 + 1] : 4;
+                int count = variable
+                    ? checked((int)(skin.VariableWeights[v + 1] - skin.VariableWeights[v]))
+                    : 4;
                 for (int j = 0; j < count; j++)
                 {
-                    int start = variable ? 2 * ((int)skin.IndexData[v * 2] + j) : v * 4 + j;
-                    uint joint = variable ? skin.VariableWeights[start] : skin.IndexData[start];
-                    float weight = variable ? BitConverter.UInt32BitsToSingle(skin.VariableWeights[start + 1]) : expected.BoneWeights[start];
-                    if (actual.boneIndex[j] != joint || actual.weight[j] != weight)
+                    int start = variable ? checked((int)skin.VariableWeights[v] + j) : v * 4 + j;
+                    uint joint = variable ? skin.VariableWeights[start] & 0xFFFFu : skin.IndexData[start];
+                    float weight = variable ? (skin.VariableWeights[start] >> 16) / 65535f : expected.BoneWeights[start];
+                    if (actual.boneIndex[j] != joint || MathF.Abs(actual.weight[j] - weight) > 1e-5f)
                         throw new InvalidDataException($"Edited skin weight changed at vertex {v}.");
                 }
             }

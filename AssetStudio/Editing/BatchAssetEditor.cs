@@ -138,6 +138,11 @@ public static class BatchAssetEditor
         {
             string fileOnly = Path.GetFileName(sidecarName);
             workingSidecars[fileOnly] = updatedBytes;
+            if (updatedBytes.Length == 0)
+            {
+                if (modifiedSidecarSet.Remove(fileOnly)) modifiedSidecarOrder.Remove(fileOnly);
+                return;
+            }
             if (modifiedSidecarSet.Add(fileOnly))
             {
                 modifiedSidecarOrder.Add(fileOnly);
@@ -266,6 +271,7 @@ public static class BatchAssetEditor
                 var addedEntrySet = new HashSet<string>(StringComparer.Ordinal);
                 var addedEntryOrder = new List<string>();
                 var sidecarEntrySet = new HashSet<string>(StringComparer.Ordinal);
+                var removedResources = new HashSet<string>(StringComparer.Ordinal);
 
                 bool hasStreamableOps = operations.Any(static op =>
                     op is BatchTexture2DEdit or BatchMeshEdit or BatchAudioClipEdit);
@@ -339,15 +345,19 @@ public static class BatchAssetEditor
                     else
                     {
                         entryPath = fileOnly;
-                        if (addedEntrySet.Add(entryPath))
-                        {
-                            addedEntryOrder.Add(entryPath);
-                        }
                     }
 
+                    StoreResolvedSidecar(entryPath, updatedBytes);
+                }
+
+                void StoreResolvedSidecar(string entryPath, byte[] updatedBytes)
+                {
+                    if (!nodesByPath.ContainsKey(entryPath) && addedEntrySet.Add(entryPath))
+                        addedEntryOrder.Add(entryPath);
                     workingEntries[entryPath] = updatedBytes;
-                    sidecarPathByFileName[resolvedSidecarName] = entryPath;
-                    sidecarPathByFileName[fileOnly] = entryPath;
+                    removedResources.Remove(entryPath);
+                    sidecarPathByFileName[entryPath] = entryPath;
+                    sidecarPathByFileName[Path.GetFileName(entryPath)] = entryPath;
                     modifiedEntrySet.Add(entryPath);
                     if (sidecarEntrySet.Add(entryPath))
                     {
@@ -366,16 +376,36 @@ public static class BatchAssetEditor
                         workingEntries[entryName] = currentEntryBytes;
                     }
 
+                    var archive = op is BatchMeshEdit
+                        ? MeshResourceRepacker.BundleResolver(bundle, payload, entryName, workingEntries)
+                        : null;
                     byte[] updatedEntryBytes = ApplySingleOperation(
                         currentEntryBytes,
                         op,
                         bundleEntryName: entryName,
                         resolveSidecar: ResolveBundleSidecar,
-                        storeSidecar: StoreBundleSidecar,
+                        storeSidecar: archive == null ? StoreBundleSidecar : StoreResolvedSidecar,
                         defaultResSFileName: entryName + ".resS",
                         defaultResourceFileName: entryName + ".resource",
                         out var summary,
-                        out var verification);
+                        out var verification,
+                        archive);
+
+                    if (archive != null)
+                    {
+                        foreach (var relocation in archive.Relocations)
+                        {
+                            string key = relocation.EntryPath;
+                            if (relocation.RemovesUnusedResource)
+                            {
+                                removedResources.Add(key);
+                                workingEntries[key] = Array.Empty<byte>();
+                                if (sidecarEntrySet.Remove(key)) sidecarEntryPaths.Remove(key);
+                            }
+                            else workingEntries[key] = relocation.NewBytes;
+                            modifiedEntrySet.Add(key);
+                        }
+                    }
 
                     workingEntries[entryName] = updatedEntryBytes;
                     modifiedEntrySet.Add(entryName);
@@ -388,12 +418,14 @@ public static class BatchAssetEditor
                 {
                     if (modifiedEntrySet.Contains(node.path))
                     {
-                        mutations.Add(new UnityFsEntryMutation(node.path, workingEntries[node.path]));
+                        mutations.Add(removedResources.Contains(node.path)
+                            ? UnityFsEntryMutation.RemoveUnusedResource(node.path)
+                            : new UnityFsEntryMutation(node.path, workingEntries[node.path]));
                     }
                 }
                 foreach (string addedPath in addedEntryOrder)
                 {
-                    if (modifiedEntrySet.Contains(addedPath))
+                    if (modifiedEntrySet.Contains(addedPath) && !removedResources.Contains(addedPath))
                     {
                         mutations.Add(new UnityFsEntryMutation(addedPath, workingEntries[addedPath], FlagsIfAdded: 0u));
                     }
@@ -439,7 +471,8 @@ public static class BatchAssetEditor
         string defaultResSFileName,
         string defaultResourceFileName,
         out BatchOperationSummary summary,
-        out VerificationTarget verification)
+        out VerificationTarget verification,
+        MeshResourceArchive? archive = null)
     {
         switch (operation)
         {
@@ -525,15 +558,18 @@ public static class BatchAssetEditor
                         meshOp.PathId,
                         meshOp.Spec,
                         bundleEntryName,
-                        resolveSidecar,
+                        archive == null ? resolveSidecar : archive.Resolve,
                         defaultResSFileName,
                         out bool wroteStreamed,
                         out string? resSName,
-                        out byte[]? updatedResSBytes);
+                        out byte[]? updatedResSBytes,
+                        archive);
 
-                    if (wroteStreamed && !string.IsNullOrEmpty(resSName) && updatedResSBytes != null)
+                    if (!string.IsNullOrEmpty(resSName))
                     {
-                        storeSidecar(resSName, updatedResSBytes);
+                        if (updatedResSBytes != null) storeSidecar(resSName, updatedResSBytes);
+                        else if (!wroteStreamed && archive == null) storeSidecar(resSName, Array.Empty<byte>());
+                        else throw new InvalidDataException($"Missing .resS contents for '{resSName}'.");
                     }
 
                     summary = new BatchOperationSummary(

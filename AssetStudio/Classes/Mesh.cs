@@ -710,6 +710,20 @@ namespace AssetStudio
             || (m_CompressedMesh?.m_Vertices != null && m_CompressedMesh.m_Vertices.m_NumItems > 0)
             || (TuanjieVirtualGeometry != null && TuanjieVirtualGeometry.HasClusterPages);
 
+        // Unity serializes the e00, e01, ... fields of m_BindPose row by row.
+        // Matrix4x4 stores columns contiguously, so a bulk read needs a transpose.
+        private static Matrix4x4[] ReadBindPoses(ObjectReader reader)
+        {
+            var poses = reader.ReadMatrixArray();
+            foreach (ref var pose in poses.AsSpan())
+            {
+                for (int row = 0; row < 4; row++)
+                for (int column = row + 1; column < 4; column++)
+                    (pose[row, column], pose[column, row]) = (pose[column, row], pose[row, column]);
+            }
+            return poses;
+        }
+
         public Mesh(ObjectReader reader) : base(reader)
         {
             m_DeferredReaderEndian = reader.Endian;
@@ -768,7 +782,7 @@ namespace AssetStudio
 
             if (version[0] > 4 || (version[0] == 4 && version[1] >= 3)) //4.3 and up
             {
-                m_BindPose = reader.ReadMatrixArray();
+                m_BindPose = ReadBindPoses(reader);
                 m_BoneNameHashes = reader.ReadUInt32Array();
                 var m_RootBoneNameHash = reader.ReadUInt32();
             }
@@ -869,7 +883,7 @@ namespace AssetStudio
                     m_Skin[s] = new BoneWeights4(reader);
                 }
 
-                m_BindPose = reader.ReadMatrixArray();
+                m_BindPose = ReadBindPoses(reader);
 
                 int uv0Count = reader.ReadInt32();
                 reader.CheckArrayLength(uv0Count, 8);
@@ -922,7 +936,7 @@ namespace AssetStudio
 
                 if (version[0] == 3 || (version[0] == 4 && version[1] <= 2)) //4.2 and down
                 {
-                    m_BindPose = reader.ReadMatrixArray();
+                    m_BindPose = ReadBindPoses(reader);
                 }
 
                 m_VertexData = new VertexData(reader, canDeferInline);
@@ -1514,7 +1528,10 @@ namespace AssetStudio
                 }
             }
 
-            if (hasBlendIndices && !hasBlendWeights && m_Skin != null)
+            // Unity 2020+ stores variable influences in an offset table followed
+            // by packed UNorm16-weight/UInt16-joint words. This table remains
+            // authoritative when the GPU stream also contains four top slots.
+            if (!TryApplyVariableBoneCountWeights() && hasBlendIndices && !hasBlendWeights && m_Skin != null)
             {
                 if (blendIndicesDim == 2 && m_VariableBoneCountWeights != null && m_VariableBoneCountWeights.Length > 0)
                 {
@@ -1574,6 +1591,53 @@ namespace AssetStudio
                     }
                 }
             }
+        }
+
+        private bool TryApplyVariableBoneCountWeights()
+        {
+            if (m_VariableBoneCountWeights == null
+                || m_VariableBoneCountWeights.Length < checked(m_VertexCount + 1)
+                || m_VariableBoneCountWeights[0] != checked((uint)m_VertexCount + 1u))
+            {
+                return false;
+            }
+
+            uint dataStart = m_VariableBoneCountWeights[0];
+            uint tableEnd = m_VariableBoneCountWeights[m_VertexCount];
+            if (dataStart < checked((uint)m_VertexCount + 1u)
+                || tableEnd > m_VariableBoneCountWeights.Length
+                || tableEnd < dataStart)
+            {
+                throw new InvalidDataException("Variable bone-weight offset table exceeds its payload.");
+            }
+            if (m_Skin == null)
+            {
+                InitMSkin();
+            }
+
+            for (int vertex = 0; vertex < m_VertexCount; vertex++)
+            {
+                uint start = m_VariableBoneCountWeights[vertex];
+                uint end = m_VariableBoneCountWeights[vertex + 1];
+                if (start < dataStart || end < start || end > m_VariableBoneCountWeights.Length)
+                {
+                    throw new InvalidDataException($"Variable bone-weight range [{start}, {end}) is invalid.");
+                }
+
+                int count = checked((int)(end - start));
+                int slotCount = Math.Max(4, count);
+                var indices = new int[slotCount];
+                var weights = new float[slotCount];
+                for (int i = 0; i < count; i++)
+                {
+                    uint packed = m_VariableBoneCountWeights[checked((int)start + i)];
+                    indices[i] = (int)(packed & 0xFFFFu);
+                    weights[i] = (packed >> 16) / 65535f;
+                }
+                m_Skin[vertex].boneIndex = indices;
+                m_Skin[vertex].weight = weights;
+            }
+            return true;
         }
 
         private void DecompressCompressedMesh()

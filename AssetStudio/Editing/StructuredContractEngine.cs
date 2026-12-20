@@ -319,7 +319,19 @@ public static class StructuredTypeContractBuilder
         string fieldPath,
         out StructuredTypeContract? contract,
         out StructuredContractRejection? rejection,
-        int depth = 0)
+        int depth = 0) =>
+        TryBuildContractCore(nodes, nextSibling, nodeIndex, fieldPath, out contract, out rejection, depth, managedPayload: false);
+
+    // A RID is writable only as part of a checked registry edit, never as a generic struct.
+    internal static bool TryBuildContractCore(
+        IReadOnlyList<TypeTreeNode> nodes,
+        IReadOnlyList<int> nextSibling,
+        int nodeIndex,
+        string fieldPath,
+        out StructuredTypeContract? contract,
+        out StructuredContractRejection? rejection,
+        int depth,
+        bool managedPayload)
     {
         contract = null;
         rejection = null;
@@ -364,7 +376,17 @@ public static class StructuredTypeContractBuilder
 
         bool align4 = (node.m_MetaFlag & 0x4000) != 0;
 
-        if (IsManagedReferenceType(node.m_Type))
+        if (managedPayload && ManagedReferenceEditLayout.IsLink(node.m_Type))
+        {
+            if (nodeEnd != nodeIndex + 2 || nodes[nodeIndex + 1].m_Name != "rid"
+                || nodes[nodeIndex + 1].m_Type is not ("SInt64" or "long long"))
+            {
+                rejection = new StructuredContractRejection(
+                    "INVALID_MANAGED_LINK", $"Managed link '{fieldPath}' must contain exactly one signed 64-bit RID.", fieldPath);
+                return false;
+            }
+        }
+        else if (IsManagedReferenceType(node.m_Type))
         {
             rejection = new StructuredContractRejection(
                 "MANAGED_REFERENCE_UNSUPPORTED",
@@ -514,7 +536,7 @@ public static class StructuredTypeContractBuilder
                 }
             }
 
-            if (!TryBuildContract(nodes, nextSibling, elemIdx, $"{fieldPath}[]", out var elemContract, out var elemRejection, depth + 1)
+            if (!TryBuildContractCore(nodes, nextSibling, elemIdx, $"{fieldPath}[]", out var elemContract, out var elemRejection, depth + 1, managedPayload)
                 || elemContract == null)
             {
                 rejection = elemRejection ?? new StructuredContractRejection(
@@ -580,7 +602,7 @@ public static class StructuredTypeContractBuilder
                 return false;
             }
 
-            if (!TryBuildContract(nodes, nextSibling, child, childPath, out var childContract, out var childRejection, depth + 1)
+            if (!TryBuildContractCore(nodes, nextSibling, child, childPath, out var childContract, out var childRejection, depth + 1, managedPayload)
                 || childContract == null)
             {
                 rejection = childRejection ?? new StructuredContractRejection(

@@ -32,54 +32,134 @@ public sealed class ManagedReferenceEditLayout
         if (node == null) return null;
         if (parsed[node.m_Name] is not OrderedDictionary registry || registry["version"] is not int version)
             throw new InvalidDataException($"Missing managed reference registry '{node.m_Name}'.");
-        return new ManagedReferenceEditLayout(file, host, node.m_Name, version, registry);
+        return new ManagedReferenceEditLayout(file, host, parsed, node.m_Name, version,
+            ManagedReferenceEditor.ReadRegistryDescriptors(registry));
     }
 
-    private ManagedReferenceEditLayout(SerializedFile file, TypeTree host, string name, int version, OrderedDictionary registry)
+    public sealed record Link(long? SourceRid, string FieldPath, long TargetRid);
+    public IReadOnlyList<Link> Links { get; }
+    public bool HasCycles { get; }
+    private long _nextRid;
+
+    /// <summary>Reserves an unused ID for a new node in an edit of this snapshot.</summary>
+    public long AllocateRid()
+    {
+        while (_reserved.Contains(_nextRid)) _nextRid = checked(_nextRid + 1);
+        return checked(_nextRid++);
+    }
+
+    internal ManagedReferenceEditLayout(SerializedFile file, TypeTree host, OrderedDictionary parsed,
+        string name, int version, IReadOnlyList<ManagedReferenceEditor.RegistryRecord> records)
     {
         _registry = name;
         _version = version;
-        if (version == 2 && registry["RefIds"] is IList records)
+        _nextRid = version == 1 ? records.Count : 1;
+        var links = new List<Link>();
+        CollectLinks(host, parsed, null, links);
+        var seen = new HashSet<long>();
+        for (int i = 0; i < records.Count; i++)
         {
-            for (int i = 0; i < records.Count; i++)
-            {
-                if (records[i] is not OrderedDictionary record || record["rid"] is not long id)
-                    throw new InvalidDataException($"Malformed managed reference at index {i}.");
-                Add(record, id, FormattableString.Invariant($"RefIds[{i}]"));
-            }
-        }
-        else if (version == 1)
-        {
-            for (int i = 0; i < registry.Count - 1; i++)
-            {
-                string key = i.ToString("D8", CultureInfo.InvariantCulture);
-                Add(registry[key] as OrderedDictionary ?? throw new InvalidDataException($"Missing reference {key}."), i, key);
-            }
-        }
-        else throw new InvalidDataException($"Unknown managed reference registry layout (version {version}).");
-
-        void Add(OrderedDictionary record, long id, string key)
-        {
-            if (record["type"] is not OrderedDictionary type || type["class"] is not string cls
-                || type["ns"] is not string ns || type["asm"] is not string asm
-                || record["data"] is not OrderedDictionary data)
-                throw new InvalidDataException($"Invalid managed reference descriptor at {key}.");
+            var record = records[i];
+            long id = record.Rid;
+            string key = version == 1 ? i.ToString("D8", CultureInfo.InvariantCulture) : FormattableString.Invariant($"RefIds[{i}]");
             _records.Add(key);
-            if (id == -2 && cls.Length == 0) return;
-            if (id < 0 || !_ids.Add(id))
+            if (!seen.Add(id) || (id < 0 && id != -2))
                 throw new InvalidDataException($"Invalid or duplicate managed reference RID {id}.");
-            var exact = file.m_RefTypes?.Where(t => t.m_KlassName == cls && t.m_NameSpace == ns && t.m_AsmName == asm).ToArray();
-            var schema = exact is { Length: > 0 }
-                ? exact.Single().m_Type
-                : host.ReferencedTypeResolver?.Invoke(cls, ns, asm);
-            if (string.IsNullOrEmpty(cls) || schema?.m_Nodes is not { Count: > 0 })
-                throw new InvalidDataException($"No exact TypeTree for managed reference {id} ({ns}.{cls}, {asm}).");
+            if (record.ClassName.Length == 0 && record.NamespaceName.Length == 0 && record.AssemblyName.Length == 0)
+                continue; // Null or an empty slot. Neither is a concrete link target.
+            if (id == -2)
+                throw new InvalidDataException("Unity's null RID must not have a concrete type.");
+            var schema = ManagedReferenceEditor.ResolveReferencedSchema(file, host,
+                record.ClassName, record.NamespaceName, record.AssemblyName);
+            if (schema?.m_Nodes is not { Count: > 0 })
+                throw new InvalidDataException($"No exact TypeTree for managed reference {id} ({record.NamespaceName}.{record.ClassName}, {record.AssemblyName}).");
             var issues = new List<AssetEditValidationIssue>();
             StructuredTypeContractBuilder.ValidateTypeTreeIntegrity(schema, issues);
             if (issues.Count != 0) throw new InvalidDataException(issues[0].Message);
             string prefix = $"{name}.{key}.data";
-            _entries.Add(prefix, new Payload(id, prefix, cls, schema, data));
+            _entries.Add(prefix, new Payload(id, prefix, record.ClassName, schema, record.Data));
+            _ids.Add(id);
+            CollectLinks(schema, record.Data, id, links);
         }
+        foreach (var link in links)
+            if (link.TargetRid != -2 && !_ids.Contains(link.TargetRid))
+                throw new InvalidDataException($"Managed link '{link.FieldPath}' in {link.SourceRid?.ToString(CultureInfo.InvariantCulture) ?? "host"} points to missing RID {link.TargetRid}.");
+
+        Links = links.AsReadOnly();
+        HasCycles = ContainsCycle(links);
+        _reserved = seen;
+    }
+
+    private readonly HashSet<long> _reserved;
+
+    // Visit only TypeTree subtrees that actually contain links. RID edges are never
+    // recursively expanded, so shared targets and cycles retain their identity.
+    private static void CollectLinks(TypeTree schema, OrderedDictionary values, long? owner, List<Link> links)
+    {
+        var nodes = schema.m_Nodes;
+        var ends = TypeTreeHelper.GetNextSiblingTable(nodes);
+        var containsLink = new bool[nodes.Count];
+        for (int i = nodes.Count - 1; i >= 0; i--)
+        {
+            if (nodes[i].m_Type == "ManagedReferencesRegistry") continue;
+            containsLink[i] = IsLink(nodes[i].m_Type);
+            for (int j = i + 1; !containsLink[i] && j < ends[i]; j = ends[j])
+                containsLink[i] = containsLink[j];
+        }
+        if (containsLink[0]) Visit(0, values, string.Empty);
+
+        void Visit(int i, object? value, string path)
+        {
+            var node = nodes[i];
+            int end = ends[i];
+            if (IsLink(node.m_Type))
+            {
+                if (end != i + 2 || nodes[i + 1].m_Name != "rid" || nodes[i + 1].m_Type is not ("SInt64" or "long long")
+                    || value is not IDictionary link || link["rid"] is not long target)
+                    throw new InvalidDataException($"Malformed managed link '{path}'.");
+                links.Add(new Link(owner, path, target));
+                return;
+            }
+            if (i + 1 < end && nodes[i + 1].m_Type == "Array")
+            {
+                if (i + 3 >= end || value is not IList items)
+                    throw new InvalidDataException($"Malformed managed array '{path}'.");
+                for (int k = 0; k < items.Count; k++) Visit(i + 3, items[k], $"{path}[{k}]");
+                return;
+            }
+            for (int child = i + 1; child < end; child = ends[child])
+            {
+                if (!containsLink[child]) continue;
+                string field = nodes[child].m_Name;
+                object? member = value switch
+                {
+                    IDictionary dict => dict[field],
+                    KeyValuePair<object, object> pair when field == "first" => pair.Key,
+                    KeyValuePair<object, object> pair when field == "second" => pair.Value,
+                    _ => throw new InvalidDataException($"Malformed managed payload '{path}'.")
+                };
+                Visit(child, member, path.Length == 0 ? field : $"{path}.{field}");
+            }
+        }
+    }
+
+    private bool ContainsCycle(List<Link> links)
+    {
+        // Kahn's algorithm handles deep chains without growing the call stack.
+        var inbound = _ids.ToDictionary(id => id, _ => 0);
+        var edges = links.Where(link => link.SourceRid != null && link.TargetRid != -2)
+            .ToLookup(link => link.SourceRid!.Value, link => link.TargetRid);
+        foreach (var group in edges)
+            foreach (var id in group) inbound[id]++;
+        var queue = new Queue<long>(_ids.Where(id => inbound[id] == 0));
+        int remaining = _ids.Count;
+        while (queue.TryDequeue(out long id))
+        {
+            remaining--;
+            foreach (long target in edges[id])
+                if (--inbound[target] == 0) queue.Enqueue(target);
+        }
+        return remaining != 0;
     }
 
     public bool TryGetPayload(string fieldPath, out Payload? payload, out string localPath)

@@ -38,6 +38,7 @@ public sealed class BatchAssetEditorTests
         {
             byte[] sourceBefore = File.ReadAllBytes(Fixture60005Bundle);
             var originalRawObjects = ReadAllRawObjects(Fixture60005Bundle);
+            var untouchedTextures = new Dictionary<long, (StreamingInfo Stream, byte[] Pixels)>();
 
             long textPathId;
             long matPathId;
@@ -64,6 +65,9 @@ public sealed class BatchAssetEditorTests
                 Assert.Equal(2, textures.Length);
                 tex1PathId = textures[0].m_PathID;
                 tex2PathId = textures[1].m_PathID;
+                foreach (var texture in sf.Objects.OfType<Texture2D>().Skip(2))
+                    if (texture.m_StreamData is { size: > 0 } stream)
+                        untouchedTextures.Add(texture.m_PathID, (stream, texture.image_data.GetData()));
 
                 meshPathId = sf.Objects.OfType<Mesh>().First(m => (m.m_BindPose?.Length ?? 0) == 0).m_PathID;
 
@@ -207,7 +211,8 @@ public sealed class BatchAssetEditorTests
             var editedAnim = verifySf.Objects.OfType<AnimationClip>().Single(a => a.m_PathID == animPathId);
             Assert.Equal(24f, editedAnim.m_SampleRate);
 
-            // Verify every untouched object in the bundle is byte-for-byte identical
+            // Compaction can change the offset of an untouched texture. Its pixels
+            // and every other byte of its object must be identical.
             var editedPathIds = new HashSet<long>
             {
                 textPathId, matPathId, mbPathId, tex1PathId, tex2PathId, meshPathId, audioSinePathId, animPathId
@@ -217,6 +222,15 @@ public sealed class BatchAssetEditorTests
             {
                 if (!editedPathIds.Contains(pathId))
                 {
+                    if (untouchedTextures.TryGetValue(pathId, out var original))
+                    {
+                        var texture = verifySf.Objects.OfType<Texture2D>().Single(t => t.m_PathID == pathId);
+                        var stream = Assert.IsType<StreamingInfo>(texture.m_StreamData);
+                        Assert.Equal(original.Pixels, texture.image_data.GetData());
+                        int field = origBytes.AsSpan().LastIndexOf(Encoding.UTF8.GetBytes(original.Stream.path)) - 16;
+                        Assert.Equal(original.Stream.offset, BinaryPrimitives.ReadInt64LittleEndian(origBytes.AsSpan(field)));
+                        BinaryPrimitives.WriteInt64LittleEndian(origBytes.AsSpan(field), stream.offset);
+                    }
                     Assert.Equal(origBytes, editedRawObjects[pathId]);
                 }
             }

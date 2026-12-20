@@ -6,7 +6,6 @@ using System.Collections.Specialized;
 using System.IO;
 using System.Linq;
 using System.Text;
-using System.Text.Json;
 
 namespace AssetStudio.Editing;
 
@@ -115,33 +114,12 @@ public static class ManagedReferenceEditor
 
         var records = BuildRecords(ctx.SerializedFile, tree, registry, rawPayloads, spec);
 
-        foreach (var edit in spec.Records.Where(x => x.Remove))
-        {
-            if (IsRidReferenced(tree, parsed, edit.Rid, nodes[registryIndex].m_Name))
-                throw new InvalidDataException($"Cannot remove managed reference RID {edit.Rid}: a serialized link still points to it.");
-
-            foreach (var surviving in records)
-            {
-                if (surviving.Rid == -2 || string.IsNullOrEmpty(surviving.ClassName))
-                    continue;
-                var survivingSchema = ResolveReferencedSchema(
-                    ctx.SerializedFile,
-                    tree,
-                    surviving.ClassName,
-                    surviving.NamespaceName,
-                    surviving.AssemblyName);
-                if (survivingSchema?.m_Nodes is { Count: > 1 }
-                    && IsRidReferenced(survivingSchema, surviving.Data, edit.Rid, skipRootNodeName: null))
-                {
-                    throw new InvalidDataException(
-                        $"Cannot remove managed reference RID {edit.Rid}: surviving record RID {surviving.Rid} still links to it.");
-                }
-            }
-        }
+        // Resolve links against the final registry once. Edits can introduce forward
+        // references, rewire cycles and remove a formerly shared node atomically.
+        _ = new ManagedReferenceEditLayout(ctx.SerializedFile, tree, parsed, nodes[registryIndex].m_Name,
+            (int)registry["version"]!, records);
 
         byte[] replacement = WriteRegistry(
-            ctx.SerializedFile,
-            tree,
             layoutInfo,
             registry,
             records,
@@ -175,6 +153,8 @@ public static class ManagedReferenceEditor
         if (parsed[registryNode.m_Name] is not OrderedDictionary registry)
             throw new InvalidDataException("Edited managed-reference registry could not be read back.");
         var actualRecords = ReadRegistryDescriptors(registry);
+        _ = new ManagedReferenceEditLayout(ctx.SerializedFile, tree, parsed, registryNode.m_Name,
+            (int)registry["version"]!, actualRecords);
         var actualByRid = actualRecords.ToDictionary(x => x.Rid);
 
         foreach (var edit in spec.Records)
@@ -321,7 +301,8 @@ public static class ManagedReferenceEditor
                 long dataStart = reader.Position;
                 SkipRecordPayload(ctx.SerializedFile, host, reader, rid, cls, ns, asm);
                 long dataEnd = reader.Position;
-                result[rid] = CopySlice(ctx.FileBytes, dataStart, dataEnd);
+                if (!result.TryAdd(rid, CopySlice(ctx.FileBytes, dataStart, dataEnd)))
+                    throw new InvalidDataException($"Duplicate managed reference RID {rid}.");
 
                 if (layoutInfo.DataAlign)
                     reader.AlignStream();
@@ -384,8 +365,8 @@ public static class ManagedReferenceEditor
         if (rid == -2 || string.IsNullOrEmpty(cls))
             return;
         var schema = ResolveReferencedSchema(file, host, cls, ns, asm);
-        if (schema?.m_Nodes is not { Count: > 1 } refNodes)
-            return;
+        if (schema?.m_Nodes is not { Count: > 0 } refNodes)
+            throw new InvalidDataException($"Missing TypeTree for RID {rid} ({ns}.{cls}, {asm}).");
         var refNextSibling = TypeTreeHelper.GetNextSiblingTable(refNodes);
         for (int r = 1; r < refNodes.Count; r++)
         {
@@ -410,109 +391,7 @@ public static class ManagedReferenceEditor
         return copy;
     }
 
-    private static bool IsRidReferenced(
-        TypeTree tree,
-        OrderedDictionary data,
-        long targetRid,
-        string? skipRootNodeName)
-    {
-        var nodes = tree.m_Nodes;
-        if (nodes.Count <= 1)
-            return false;
-        var siblings = TypeTreeHelper.GetNextSiblingTable(nodes);
-        for (int i = 1; i < nodes.Count; i = siblings[i])
-        {
-            var node = nodes[i];
-            if (skipRootNodeName != null && node.m_Name == skipRootNodeName && node.m_Type == "ManagedReferencesRegistry")
-                continue;
-            if (node.m_Type == "ManagedReferencesRegistry")
-                continue;
-            if (!data.Contains(node.m_Name))
-                continue;
-            if (NodeContainsManagedRid(nodes, siblings, i, data[node.m_Name], targetRid))
-                return true;
-        }
-        return false;
-    }
-
-    private static bool NodeContainsManagedRid(
-        List<TypeTreeNode> nodes,
-        int[] siblings,
-        int nodeIndex,
-        object? value,
-        long targetRid)
-    {
-        if (value == null)
-            return false;
-        var node = nodes[nodeIndex];
-        if (ManagedReferenceEditLayout.IsLink(node.m_Type))
-            return value is IDictionary linkDict && linkDict["rid"] is long valueRid && valueRid == targetRid;
-
-        int nodeEnd = siblings[nodeIndex];
-        if (node.m_Type == "map" && nodeIndex + 4 < nodeEnd && nodes[nodeIndex + 1].m_Type == "Array")
-        {
-            int firstIndex = nodeIndex + 4;
-            int secondIndex = siblings[firstIndex];
-            if (secondIndex < nodeEnd && value is IEnumerable pairs)
-            {
-                foreach (var item in pairs)
-                {
-                    if (item is KeyValuePair<object, object> kvp)
-                    {
-                        if (NodeContainsManagedRid(nodes, siblings, firstIndex, kvp.Key, targetRid)
-                            || NodeContainsManagedRid(nodes, siblings, secondIndex, kvp.Value, targetRid))
-                            return true;
-                    }
-                }
-            }
-            return false;
-        }
-
-        if (nodeIndex + 1 < nodeEnd && nodes[nodeIndex + 1].m_Type == "Array")
-        {
-            int elemIndex = nodeIndex + 3;
-            if (elemIndex < nodeEnd && value is IEnumerable items && value is not string)
-            {
-                foreach (var item in items)
-                {
-                    if (NodeContainsManagedRid(nodes, siblings, elemIndex, item, targetRid))
-                        return true;
-                }
-            }
-            return false;
-        }
-
-        if (node.m_Type == "Array")
-        {
-            int elemIndex = nodeIndex + 2;
-            if (elemIndex < nodeEnd && value is IEnumerable items && value is not string)
-            {
-                foreach (var item in items)
-                {
-                    if (NodeContainsManagedRid(nodes, siblings, elemIndex, item, targetRid))
-                        return true;
-                }
-            }
-            return false;
-        }
-
-        if (value is IDictionary dict)
-        {
-            for (int child = nodeIndex + 1; child < nodeEnd; child = siblings[child])
-            {
-                var childNode = nodes[child];
-                if (childNode.m_Type == "ManagedReferencesRegistry")
-                    continue;
-                if (!dict.Contains(childNode.m_Name))
-                    continue;
-                if (NodeContainsManagedRid(nodes, siblings, child, dict[childNode.m_Name], targetRid))
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    private sealed record RegistryRecord(
+    internal sealed record RegistryRecord(
         long Rid,
         string ClassName,
         string NamespaceName,
@@ -522,7 +401,7 @@ public static class ManagedReferenceEditor
         StructuredTypeContract? ParsedContract = null,
         StructuredContractValue? ParsedValue = null);
 
-    private static List<RegistryRecord> ReadRegistryDescriptors(OrderedDictionary registry)
+    internal static List<RegistryRecord> ReadRegistryDescriptors(OrderedDictionary registry)
     {
         int version = registry["version"] is int v ? v
             : throw new InvalidDataException("ManagedReferencesRegistry version is missing.");
@@ -577,10 +456,12 @@ public static class ManagedReferenceEditor
         var byRid = records.ToDictionary(x => x.Rid);
         foreach (var edit in spec.Records)
         {
-            if (edit.Rid < 0 && edit.Rid != -2)
+            if (edit.Rid < 0)
                 throw new InvalidDataException($"Invalid managed reference RID {edit.Rid}.");
             if (edit.Remove)
             {
+                if (edit.ClassName != null || edit.NamespaceName != null || edit.AssemblyName != null || edit.DataJson != null)
+                    throw new InvalidDataException($"Cannot update and remove managed reference RID {edit.Rid} in one record.");
                 if (!byRid.Remove(edit.Rid))
                     throw new InvalidDataException($"Cannot remove unknown managed reference RID {edit.Rid}.");
                 continue;
@@ -598,11 +479,7 @@ public static class ManagedReferenceEditor
                         $"Changing managed reference RID {edit.Rid} from ({current.NamespaceName}.{current.ClassName}, {current.AssemblyName}) to ({ns}.{cls}, {asm}) requires DataJson.");
                 }
 
-                if (edit.DataJson == null)
-                {
-                    byRid[edit.Rid] = current with { ClassName = cls, NamespaceName = ns, AssemblyName = asm };
-                }
-                else
+                if (edit.DataJson != null)
                 {
                     var (data, contract, parsedValue) = ParseData(file, tree, cls, ns, asm, edit.DataJson);
                     byRid[edit.Rid] = new RegistryRecord(edit.Rid, cls, ns, asm, data, RawPayloadBytes: null, contract, parsedValue);
@@ -655,19 +532,14 @@ public static class ManagedReferenceEditor
         return result;
     }
 
-    private static TypeTree? ResolveReferencedSchema(
+    internal static TypeTree? ResolveReferencedSchema(
         SerializedFile file,
         TypeTree host,
         string cls,
         string ns,
         string asm)
     {
-        var exact = file.m_RefTypes?
-            .Where(x => x.m_KlassName == cls && x.m_NameSpace == ns && x.m_AsmName == asm && x.m_Type != null)
-            .ToArray();
-        if (exact is { Length: > 0 })
-            return exact.Single().m_Type;
-        return host.ReferencedTypeResolver?.Invoke(cls, ns, asm);
+        return TypeTreeHelper.ResolveReferencedType(file, cls, ns, asm, host.ReferencedTypeResolver)?.m_Type;
     }
 
     private static (OrderedDictionary Data, StructuredTypeContract Contract, StructuredContractValue Value) ParseData(
@@ -679,7 +551,7 @@ public static class ManagedReferenceEditor
         string json)
     {
         var schema = ResolveReferencedSchema(file, host, cls, ns, asm);
-        if (schema?.m_Nodes is not { Count: > 1 })
+        if (schema?.m_Nodes is not { Count: > 0 })
             throw new InvalidDataException($"No exact TypeTree for managed reference ({ns}.{cls}, {asm}).");
         var contract = BuildPayloadContract(schema);
         var issues = new List<AssetEditValidationIssue>();
@@ -699,9 +571,11 @@ public static class ManagedReferenceEditor
         var fields = new List<StructuredFieldContract>();
         for (int i = 1; i < nodes.Count; i = siblings[i])
         {
-            if (nodes[i].m_Type == "ManagedReferencesRegistry")
-                throw new NotSupportedException("Nested SerializeReference payload editing requires an explicit nested registry operation.");
-            if (!StructuredTypeContractBuilder.TryBuildContract(nodes, siblings, i, nodes[i].m_Name, out var contract, out var rejection)
+            // Referenced types share the host registry. Unity includes its schema
+            // in referenced TypeTrees but never writes a second registry here.
+            if (nodes[i].m_Type == "ManagedReferencesRegistry") continue;
+            if (!StructuredTypeContractBuilder.TryBuildContractCore(nodes, siblings, i, nodes[i].m_Name,
+                    out var contract, out var rejection, depth: 0, managedPayload: true)
                 || contract == null)
                 throw new NotSupportedException(rejection?.Message ?? $"Unsupported managed payload field '{nodes[i].m_Name}'.");
             fields.Add(new StructuredFieldContract(nodes[i].m_Name, i, siblings[i], contract.Align4, contract));
@@ -728,8 +602,6 @@ public static class ManagedReferenceEditor
     }
 
     private static byte[] WriteRegistry(
-        SerializedFile file,
-        TypeTree tree,
         RegistryLayoutInfo layoutInfo,
         OrderedDictionary original,
         IReadOnlyList<RegistryRecord> records,
@@ -750,7 +622,7 @@ public static class ManagedReferenceEditor
                 WriteAlignedString(output, record.NamespaceName, bigEndian: false, alignmentBaseOffset);
                 WriteAlignedString(output, record.AssemblyName, bigEndian: false, alignmentBaseOffset);
                 if (layoutInfo.TypeAlign) AlignStream4(output, alignmentBaseOffset);
-                WritePayload(output, file, tree, record, alignmentBaseOffset);
+                WritePayload(output, record, alignmentBaseOffset);
                 if (layoutInfo.DataAlign) AlignStream4(output, alignmentBaseOffset);
                 if (layoutInfo.RefAlign) AlignStream4(output, alignmentBaseOffset);
             }
@@ -764,7 +636,7 @@ public static class ManagedReferenceEditor
                 WriteAlignedString(output, record.NamespaceName, bigEndian: false, alignmentBaseOffset);
                 WriteAlignedString(output, record.AssemblyName, bigEndian: false, alignmentBaseOffset);
                 if (layoutInfo.TypeAlign) AlignStream4(output, alignmentBaseOffset);
-                WritePayload(output, file, tree, record, alignmentBaseOffset);
+                WritePayload(output, record, alignmentBaseOffset);
                 if (layoutInfo.DataAlign) AlignStream4(output, alignmentBaseOffset);
                 if (layoutInfo.RefAlign) AlignStream4(output, alignmentBaseOffset);
             }
@@ -779,7 +651,7 @@ public static class ManagedReferenceEditor
         return output.ToArray();
     }
 
-    private static void WritePayload(MemoryStream output, SerializedFile file, TypeTree host, RegistryRecord record, long alignmentBaseOffset)
+    private static void WritePayload(MemoryStream output, RegistryRecord record, long alignmentBaseOffset)
     {
         if (record.Rid == -2 || string.IsNullOrEmpty(record.ClassName))
             return;
@@ -793,32 +665,7 @@ public static class ManagedReferenceEditor
             StructuredContractValueCodec.WriteBinary(output, record.ParsedContract, record.ParsedValue, record.ClassName, alignmentBaseOffset);
             return;
         }
-        var schema = ResolveReferencedSchema(file, host, record.ClassName, record.NamespaceName, record.AssemblyName);
-        if (schema?.m_Nodes is not { Count: > 1 })
-            throw new InvalidDataException($"No exact TypeTree for managed reference RID {record.Rid} ({record.NamespaceName}.{record.ClassName}, {record.AssemblyName}).");
-        var contract = BuildPayloadContract(schema);
-        var json = JsonSerializer.Serialize(ToJsonCompatible(record.Data));
-        var issues = new List<AssetEditValidationIssue>();
-        if (!StructuredContractValueCodec.TryParseAndValidate(json, contract, record.ClassName, file, null, issues, out var value) || value == null)
-            throw new InvalidDataException(string.Join("; ", issues.Select(x => x.Message)));
-        StructuredContractValueCodec.WriteBinary(output, contract, value, record.ClassName, alignmentBaseOffset);
-    }
-
-    private static object? ToJsonCompatible(object? value)
-    {
-        if (value is IDictionary dictionary)
-        {
-            var result = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (DictionaryEntry entry in dictionary) result[Convert.ToString(entry.Key, System.Globalization.CultureInfo.InvariantCulture)!] = ToJsonCompatible(entry.Value);
-            return result;
-        }
-        if (value is IEnumerable enumerable && value is not string)
-        {
-            var result = new List<object?>();
-            foreach (var item in enumerable) result.Add(ToJsonCompatible(item));
-            return result;
-        }
-        return value;
+        throw new InvalidDataException($"Managed reference RID {record.Rid} has no validated payload.");
     }
 
     private static void WriteAlignedString(MemoryStream output, string text, bool bigEndian, long alignmentBaseOffset)

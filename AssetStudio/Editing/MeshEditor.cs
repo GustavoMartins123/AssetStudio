@@ -61,7 +61,7 @@ public static partial class MeshEditor
             out byte[]? updatedResSBytes);
 
         string? outputResSPath = null;
-        if (isStreamed && !string.IsNullOrEmpty(resSFileName) && updatedResSBytes != null)
+        if (!string.IsNullOrEmpty(resSFileName) && updatedResSBytes != null)
         {
             outputResSPath = Path.Combine(outputDir, Path.GetFileName(resSFileName));
             if (File.Exists(outputResSPath))
@@ -126,30 +126,19 @@ public static partial class MeshEditor
                 }
 
                 byte[] serializedBytes = payload.Slice(checked((int)target.offset), checked((int)target.size)).ToArray();
-                var resSEntries = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-                foreach (var node in bundle.DirectoryNodes)
-                {
-                    if (node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
-                    {
-                        byte[] resBytes = payload.Slice(checked((int)node.offset), checked((int)node.size)).ToArray();
-                        resSEntries[node.path] = resBytes;
-                        resSEntries[Path.GetFileName(node.path)] = resBytes;
-                    }
-                }
+                var resources = MeshResourceRepacker.BundleResolver(bundle, payload, serializedEntryName);
 
                 byte[] editedSerialized = PatchSerializedFileBytes(
                     serializedBytes,
                     pathId,
                     replacement,
                     bundleEntryName: serializedEntryName,
-                    resolveExistingResSBytes: resName =>
-                        resSEntries.TryGetValue(resName, out var exact)
-                            ? exact
-                            : (resSEntries.TryGetValue(Path.GetFileName(resName), out var byFile) ? byFile : null),
+                    resolveExistingResSBytes: resources.Resolve,
                     defaultResSFileName: serializedEntryName + ".resS",
                     out bool wroteStreamed,
                     out string? resolvedResSName,
-                    out byte[]? updatedResSBytes);
+                    out byte[]? updatedResSBytes,
+                    archive: resources);
 
                 isStreamed = wroteStreamed;
                 resSEntryName = resolvedResSName;
@@ -159,14 +148,11 @@ public static partial class MeshEditor
                     new(serializedEntryName, editedSerialized)
                 };
 
-                if (wroteStreamed && !string.IsNullOrEmpty(resolvedResSName) && updatedResSBytes != null)
+                mutations.AddRange(resources.Relocations);
+
+                if (!string.IsNullOrEmpty(resolvedResSName) && updatedResSBytes != null)
                 {
-                    string fileOnly = Path.GetFileName(resolvedResSName);
-                    var existingRes = bundle.DirectoryNodes.FirstOrDefault(n =>
-                        string.Equals(n.path, resolvedResSName, StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(Path.GetFileName(n.path), fileOnly, StringComparison.OrdinalIgnoreCase));
-                    string entryPath = existingRes?.path ?? fileOnly;
-                    mutations.Add(new UnityFsEntryMutation(entryPath, updatedResSBytes, FlagsIfAdded: 0u));
+                    mutations.Add(new UnityFsEntryMutation(resolvedResSName, updatedResSBytes, FlagsIfAdded: 0u));
                 }
 
                 return mutations;
@@ -203,12 +189,14 @@ public static partial class MeshEditor
         string defaultResSFileName,
         out bool wroteStreamed,
         out string? resSEntryFileName,
-        out byte[]? updatedResSBytes)
+        out byte[]? updatedResSBytes,
+        MeshResourceArchive? archive = null)
     {
         ValidateReplacement(replacement);
         bool localStreamed = false;
         string? localResSName = null;
         byte[]? localResSBytes = null;
+        MeshResourcePlan? resourcePlan = null;
 
         byte[] edited = SerializedFileObjectPatcher.PatchSingleObject(
             originalSerializedBytes,
@@ -247,47 +235,34 @@ public static partial class MeshEditor
 
                 if (useStreamed)
                 {
-                    string existingStreamPath = currentMesh.m_StreamData?.path ?? string.Empty;
-                    string targetResFileName = !string.IsNullOrWhiteSpace(replacement.ResSFileName)
-                        ? Path.GetFileName(replacement.ResSFileName!)
-                        : (!string.IsNullOrWhiteSpace(existingStreamPath)
-                            ? Path.GetFileName(existingStreamPath)
-                            : Path.GetFileName(defaultResSFileName));
-                    localResSName = targetResFileName;
-
-                    byte[]? existingResBytes = resolveExistingResSBytes(targetResFileName);
-                    long appendOffset = existingResBytes != null
-                        ? SerializedFileObjectPatcher.Align64(existingResBytes.LongLength, 16)
-                        : 0;
-                    long newResLength = checked(appendOffset + packed.VertexBufferBytes.LongLength);
-                    if (newResLength > SerializedFileObjectPatcher.DefaultSizeLimit)
-                    {
-                        throw new NotSupportedException("Updated .resS sidecar exceeds 128 MiB limit.");
-                    }
-
-                    var newResBytes = new byte[checked((int)newResLength)];
-                    if (existingResBytes != null)
-                    {
-                        existingResBytes.CopyTo(newResBytes, 0);
-                    }
-                    packed.VertexBufferBytes.CopyTo(newResBytes, checked((int)appendOffset));
-
-                    localResSBytes = newResBytes;
-                    streamOffset = checked((ulong)appendOffset);
-                    streamSize = checked((uint)packed.VertexBufferBytes.Length);
-
-                    if (!string.IsNullOrWhiteSpace(bundleEntryName))
-                    {
-                        streamPath = !string.IsNullOrWhiteSpace(existingStreamPath)
-                            && existingStreamPath.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
-                            && string.Equals(Path.GetFileName(existingStreamPath), targetResFileName, StringComparison.OrdinalIgnoreCase)
-                                ? existingStreamPath
-                                : $"archive:/{bundleEntryName}/{targetResFileName}";
-                    }
-                    else
-                    {
-                        streamPath = targetResFileName;
-                    }
+                    resourcePlan = MeshResourceRepacker.Plan(
+                        ctx,
+                        currentMesh,
+                        bundleEntryName,
+                        replacement.ResSFileName,
+                        Path.GetFileName(defaultResSFileName),
+                        resolveExistingResSBytes,
+                        packed.VertexBufferBytes,
+                        archive);
+                    localResSName = resourcePlan.EntryName;
+                    localResSBytes = resourcePlan.Bytes;
+                    streamOffset = resourcePlan.Offset;
+                    streamSize = resourcePlan.Size;
+                    streamPath = resourcePlan.Path;
+                }
+                else if (existingStreamed)
+                {
+                    resourcePlan = MeshResourceRepacker.Plan(
+                        ctx,
+                        currentMesh,
+                        bundleEntryName,
+                        requestedName: null,
+                        Path.GetFileName(defaultResSFileName),
+                        resolveExistingResSBytes,
+                        vertices: null,
+                        archive: archive);
+                    localResSName = resourcePlan.EntryName;
+                    localResSBytes = resourcePlan.Bytes;
                 }
 
                 byte[] inlineVertexBytes = useStreamed ? Array.Empty<byte>() : packed.VertexBufferBytes;
@@ -296,6 +271,8 @@ public static partial class MeshEditor
                     ? RewriteMeshByTypeTree(ctx, typeTree!, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath)
                     : RewriteMeshBinary(ctx.SerializedFile, objBytes, replacement, packed, inlineVertexBytes, indexBytes, streamOffset, streamSize, streamPath);
             });
+
+        resourcePlan?.ApplyRelocations(edited);
 
         wroteStreamed = localStreamed;
         resSEntryFileName = localResSName;
@@ -346,7 +323,9 @@ public static partial class MeshEditor
         }
         if (skin.VariableWeights.Length != 0)
         {
-            channels[13] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.UInt32, dimension = 2 };
+            channels[12] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.UNorm16, dimension = 4 };
+            offset += 8;
+            channels[13] = new ChannelInfo { stream = 0, offset = offset, format = (byte)MeshHelper.VertexFormat.UInt16, dimension = 4 };
             offset += 8;
         }
         else if (spec.BoneWeights != null)
@@ -375,7 +354,11 @@ public static partial class MeshEditor
                 if (spec.GetUV(uv) is { } values)
                     WriteFloats(dst, row + channels[4 + uv].offset, values, v * 2, 2);
             if (skin.VariableWeights.Length != 0)
-                WriteUInts(dst, row + channels[13].offset, skin.IndexData, v * 2, 2);
+            {
+                Span<byte> weights = dst.Slice(row + channels[12].offset, 8);
+                Span<byte> indices = dst.Slice(row + channels[13].offset, 8);
+                WriteVariableTopFour(weights, indices, spec, skin, v);
+            }
             else if (spec.BoneWeights != null)
             {
                 WriteFloats(dst, row + channels[12].offset, spec.BoneWeights, v * 4, 4);
@@ -973,6 +956,27 @@ public static partial class MeshEditor
         for (int i = 0; i < count; i++)
         {
             BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(byteOffset + i * 4, 4), src[srcStart + i]);
+        }
+    }
+
+    private static void WriteVariableTopFour(Span<byte> weights, Span<byte> indices, MeshReplacementSpec spec, SkinPayload skin, int vertex)
+    {
+        float[] boneWeights = spec.BoneWeights ?? throw new InvalidDataException("Variable skin data is missing weights.");
+        int row = checked(vertex * spec.InfluencesPerVertex);
+        var slots = Enumerable.Range(0, spec.InfluencesPerVertex)
+            .Where(i => boneWeights[row + i] > 0)
+            .OrderByDescending(i => boneWeights[row + i])
+            .Take(4)
+            .ToArray();
+        float topTotal = slots.Sum(i => boneWeights[row + i]);
+        for (int slot = 0; slot < 4; slot++)
+        {
+            uint bone = skin.IndexData[vertex * 4 + slot];
+            float value = slot < slots.Length && topTotal > 0
+                ? boneWeights[row + slots[slot]] / topTotal
+                : 0;
+            BinaryPrimitives.WriteUInt16LittleEndian(weights.Slice(slot * 2, 2), checked((ushort)Math.Clamp((int)MathF.Round(value * 65535f), 0, 65535)));
+            BinaryPrimitives.WriteUInt16LittleEndian(indices.Slice(slot * 2, 2), checked((ushort)bone));
         }
     }
 

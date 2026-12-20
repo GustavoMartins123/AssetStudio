@@ -21,7 +21,12 @@ public enum UnityFsCompressionMode
 public sealed record UnityFsEntryMutation(
     string EntryPath,
     byte[] NewBytes,
-    uint? FlagsIfAdded = null);
+    uint? FlagsIfAdded = null)
+{
+    internal bool RemovesUnusedResource { get; private init; }
+    internal static UnityFsEntryMutation RemoveUnusedResource(string name) =>
+        new(name, Array.Empty<byte>()) { RemovesUnusedResource = true };
+}
 
 public sealed class UnityFsStreamEntryMutation
 {
@@ -31,13 +36,13 @@ public sealed class UnityFsStreamEntryMutation
         string entryPath,
         long byteLength,
         Func<Stream> openReadStream,
-        uint? flagsIfAdded)
+        uint? flagsIfAdded, bool removeUnusedResource = false)
     {
         if (string.IsNullOrEmpty(entryPath) || entryPath.Contains('\uFFFD') || entryPath.Length >= 32767)
         {
             throw new InvalidDataException($"Invalid UnityFS entry name '{entryPath}'.");
         }
-        if (byteLength <= 0)
+        if (byteLength <= 0 && !removeUnusedResource)
         {
             throw new InvalidDataException($"UnityFS entry '{entryPath}' replacement payload cannot be empty.");
         }
@@ -46,7 +51,12 @@ public sealed class UnityFsStreamEntryMutation
         ByteLength = byteLength;
         _openReadStream = openReadStream ?? throw new ArgumentNullException(nameof(openReadStream));
         FlagsIfAdded = flagsIfAdded;
+        RemovesUnusedResource = removeUnusedResource;
     }
+
+    internal bool RemovesUnusedResource { get; }
+    internal static UnityFsStreamEntryMutation RemoveUnusedResource(string name) =>
+        new(name, 0, () => throw new InvalidOperationException("A deleted entry has no stream."), null, removeUnusedResource: true);
 
     public string EntryPath { get; }
     public long ByteLength { get; }
@@ -443,6 +453,13 @@ public static class UnityFsBundleRepacker
             long newOffset = virtualPos;
             if (mutationMap.Remove(node.path, out var mut))
             {
+                if (mut.RemovesUnusedResource)
+                {
+                    if ((node.flags & 4) != 0 || !node.path.EndsWith(".resS", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"Cannot remove non-resource entry '{node.path}'.");
+                    prevOrigEnd = node.offset + node.size;
+                    continue;
+                }
                 segments.Add(PayloadSegment.FromMutation(mut, node.path));
                 virtualPos = checked(virtualPos + mut.ByteLength);
                 updatedNodeByPath[node.path] = new PlannedNode(node.path, node.flags, newOffset, mut.ByteLength);
@@ -466,6 +483,8 @@ public static class UnityFsBundleRepacker
 
         foreach (var added in mutationMap.Values)
         {
+            if (added.RemovesUnusedResource)
+                throw new InvalidDataException($"Cannot remove missing resource '{added.EntryPath}'.");
             if (virtualPos % 16 != 0)
             {
                 int pad = (int)(16 - (virtualPos % 16));
@@ -490,7 +509,7 @@ public static class UnityFsBundleRepacker
         var finalNodeList = new List<PlannedNode>(updatedNodeByPath.Count);
         foreach (var orig in nodes)
         {
-            finalNodeList.Add(updatedNodeByPath[orig.path]);
+            if (updatedNodeByPath.TryGetValue(orig.path, out var retained)) finalNodeList.Add(retained);
         }
         foreach (var addedPath in addedNodeOrder)
         {
@@ -1361,6 +1380,11 @@ public static class UnityFsBundleRepacker
             if (m == null)
             {
                 throw new InvalidDataException("UnityFS entry mutation cannot be null.");
+            }
+            if (m.RemovesUnusedResource)
+            {
+                result.Add(UnityFsStreamEntryMutation.RemoveUnusedResource(m.EntryPath));
+                continue;
             }
             if (m.NewBytes == null || m.NewBytes.Length == 0)
             {

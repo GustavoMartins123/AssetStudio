@@ -11,6 +11,63 @@ namespace AssetStudio.Tests;
 
 public sealed class BlenderMeshReimportTests
 {
+    [Fact]
+    public void RealBlenderSparseFixture_ImportsEightUvsSparseMorphsAndFiveInfluences()
+    {
+        string fixture = Path.Combine(
+            SyntheticSerializedFile.LocateRepositoryRoot(),
+            "AssetStudio.Tests", "Fixtures", "Blender", "real-roundtrip",
+            "blender_roundtrip_sparse.glb");
+
+        Assert.True(File.Exists(fixture), $"Missing Blender fixture: {fixture}");
+        var spec = GltfMeshImporter.LoadFromFile(fixture);
+
+        Assert.Equal(100, spec.VertexCount);
+        Assert.Equal(486, spec.Indices.Length);
+        Assert.Single(spec.SubMeshes);
+        // glTF stores four entries per JOINTS_n/WEIGHTS_n set. Blender emits
+        // two sets, so the fixed payload width is eight while only three or
+        // five entries carry positive weights on each vertex.
+        Assert.Equal(8, spec.InfluencesPerVertex);
+        Assert.Equal(5, spec.BindPoses.Length);
+        Assert.Equal(5, spec.BonePaths.Length);
+        Assert.Equal(100 * 8, spec.BoneIndices!.Length);
+        Assert.Equal(100 * 8, spec.BoneWeights!.Length);
+
+        for (int channel = 0; channel < 8; channel++)
+        {
+            var uv = spec.GetUV(channel);
+            Assert.NotNull(uv);
+            Assert.Equal(100 * 2, uv!.Length);
+            Assert.Contains(uv, value => MathF.Abs(value) > 1e-5f);
+        }
+
+        Assert.Equal(new[] { "Lift", "Curl" }, spec.BlendShapes.Select(shape => shape.Name).ToArray());
+        foreach (var shape in spec.BlendShapes)
+        {
+            Assert.NotNull(shape.Positions);
+            Assert.Equal(100 * 3, shape.Positions!.Length);
+            Assert.Contains(shape.Positions, value => MathF.Abs(value) > 1e-5f);
+        }
+
+        for (int vertex = 0; vertex < spec.VertexCount; vertex++)
+        {
+            float sum = 0f;
+            int positiveInfluences = 0;
+            int offset = vertex * spec.InfluencesPerVertex;
+            for (int influence = 0; influence < spec.InfluencesPerVertex; influence++)
+            {
+                Assert.InRange(spec.BoneIndices[offset + influence], 0u, (uint)spec.BindPoses.Length - 1u);
+                float weight = spec.BoneWeights[offset + influence];
+                Assert.True(float.IsFinite(weight) && weight >= 0f, $"Invalid weight at vertex {vertex}");
+                if (weight > 0f) positiveInfluences++;
+                sum += weight;
+            }
+            Assert.Contains(positiveInfluences, new[] { 3, 5 });
+            Assert.Equal(1f, sum, 5);
+        }
+    }
+
     [Theory]
     [InlineData("6000.3", "lz4", -8175826241949637452L, true)]
     [InlineData("6000.5", "raw-notypetree", 363333855190804248L, false)]
@@ -52,7 +109,16 @@ public sealed class BlenderMeshReimportTests
             Assert.Equal(variable ? 5 : 4, mesh.m_Skin![0].boneIndex.Length);
             Assert.Equal(variable ? 4 : 3, mesh.m_Skin[0].boneIndex[^1]);
             Assert.Equal(variable ? .2f : .25f, mesh.m_Skin[0].weight[^1], 5);
-            Assert.Equal(variable ? 60 : 0, mesh.m_VariableBoneCountWeights.Length);
+            if (variable)
+            {
+                // Six vertices, seven absolute offsets, then five packed UNorm16/UInt16 pairs per vertex.
+                var words = mesh.m_VariableBoneCountWeights;
+                Assert.Equal(new uint[] { 7, 12, 17, 22, 27, 32, 37 }, words[..7]);
+                Assert.Equal(37, words.Length);
+                for (int i = 7; i < words.Length; i++)
+                    Assert.Equal((0x3333u << 16) | (uint)((i - 7) % 5), words[i]);
+            }
+            else Assert.Empty(mesh.m_VariableBoneCountWeights);
 
             // Reorder the imported joint table without changing the target renderer's slots.
             var reordered = GltfMeshImporter.LoadFromFile(WriteGltf(directory.FullName, variable, reverse: true));

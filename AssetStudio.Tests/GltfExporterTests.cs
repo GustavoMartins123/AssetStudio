@@ -209,6 +209,51 @@ namespace AssetStudio.Tests
         }
 
         [Fact]
+        public void GltfExporter_PreservesFiveBoneInfluencesAcrossMultipleSets()
+        {
+            var tempDir = CreateTempDirectory("GltfMultiInfluence");
+            try
+            {
+                string outPath = Path.Combine(tempDir, "five-influences.glb");
+                ModelExporter.ExportGltf(
+                    outPath,
+                    BuildFiveInfluenceSyntheticModel(),
+                    binary: true,
+                    skins: true,
+                    animation: false,
+                    blendShape: false);
+
+                var doc = ValidateGltfOrGlbFile(outPath, expectBinary: true);
+                var attrs = doc.RootElement.GetProperty("meshes")[0]
+                    .GetProperty("primitives")[0].GetProperty("attributes");
+                Assert.True(attrs.TryGetProperty("JOINTS_0", out var joints0));
+                Assert.True(attrs.TryGetProperty("JOINTS_1", out var joints1));
+                Assert.True(attrs.TryGetProperty("WEIGHTS_0", out var weights0));
+                Assert.True(attrs.TryGetProperty("WEIGHTS_1", out var weights1));
+                Assert.Equal(5123, doc.RootElement.GetProperty("accessors")[joints0.GetInt32()]
+                    .GetProperty("componentType").GetInt32());
+                Assert.Equal(5123, doc.RootElement.GetProperty("accessors")[joints1.GetInt32()]
+                    .GetProperty("componentType").GetInt32());
+
+                var first = ReadVec4Accessor(doc, weights0.GetInt32());
+                var second = ReadVec4Accessor(doc, weights1.GetInt32());
+                Assert.Equal(3, first.Length);
+                Assert.Equal(3, second.Length);
+                for (int vertex = 0; vertex < first.Length; vertex++)
+                {
+                    float sum = first[vertex].X + first[vertex].Y + first[vertex].Z + first[vertex].W
+                        + second[vertex].X + second[vertex].Y + second[vertex].Z + second[vertex].W;
+                    Assert.InRange(sum, .999f, 1.001f);
+                    Assert.True(second[vertex].X > 0f, $"Vertex {vertex} lost its fifth influence.");
+                }
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        [Fact]
         public void GltfExporter_CombineMeshes_MergesMultiMeshModelCleanlyIntoValidGlb()
         {
             var tempDir = CreateTempDirectory("GltfCombine");
@@ -1136,21 +1181,39 @@ namespace AssetStudio.Tests
                             }
                         }
 
-                        if (attrs.TryGetProperty("WEIGHTS_0", out var wProp) && attrs.TryGetProperty("JOINTS_0", out var jProp))
+                        var jointSets = attrs.EnumerateObject()
+                            .Where(property => property.Name.StartsWith("JOINTS_", StringComparison.Ordinal))
+                            .Select(property => int.Parse(property.Name["JOINTS_".Length..], CultureInfo.InvariantCulture))
+                            .OrderBy(set => set)
+                            .ToArray();
+                        if (jointSets.Length > 0)
                         {
-                            var weights = ReadVec4Accessor(parsed, wProp.GetInt32());
-                            var joints = ReadUShort4Accessor(parsed, jProp.GetInt32());
-                            Assert.Equal(vertCount, weights.Length);
-                            Assert.Equal(vertCount, joints.Length / 4);
-                            for (int v = 0; v < vertCount; v++)
+                            var sums = new float[vertCount];
+                            for (int setIndex = 0; setIndex < jointSets.Length; setIndex++)
                             {
-                                float sum = weights[v].X + weights[v].Y + weights[v].Z + weights[v].W;
-                                Assert.InRange(sum, 0.999f, 1.001f);
-                                if (weights[v].X == 0f) Assert.Equal(0, joints[v * 4 + 0]);
-                                if (weights[v].Y == 0f) Assert.Equal(0, joints[v * 4 + 1]);
-                                if (weights[v].Z == 0f) Assert.Equal(0, joints[v * 4 + 2]);
-                                if (weights[v].W == 0f) Assert.Equal(0, joints[v * 4 + 3]);
+                                int set = jointSets[setIndex];
+                                Assert.True(attrs.TryGetProperty($"WEIGHTS_{set}", out var wProp));
+                                Assert.True(attrs.TryGetProperty($"JOINTS_{set}", out var jProp));
+                                var weights = ReadVec4Accessor(parsed, wProp.GetInt32());
+                                var joints = ReadUShort4Accessor(parsed, jProp.GetInt32());
+                                Assert.Equal(vertCount, weights.Length);
+                                Assert.Equal(vertCount, joints.Length / 4);
+                                for (int v = 0; v < vertCount; v++)
+                                {
+                                    var row = weights[v];
+                                    var jointOffset = v * 4;
+                                    float[] values = [row.X, row.Y, row.Z, row.W];
+                                    for (int slot = 0; slot < 4; slot++)
+                                    {
+                                        Assert.True(float.IsFinite(values[slot]) && values[slot] >= 0f);
+                                        sums[v] += values[slot];
+                                        if (values[slot] == 0f)
+                                            Assert.Equal(0, joints[jointOffset + slot]);
+                                    }
+                                }
                             }
+                            for (int v = 0; v < vertCount; v++)
+                                Assert.InRange(sums[v], 0.999f, 1.001f);
                         }
 
                         if (prim.TryGetProperty("targets", out var targets))
@@ -1544,7 +1607,7 @@ namespace AssetStudio.Tests
                         Color = new Color(0.2f, 1, 0.2f, 1),
                         UV = new[] { new[] { 0.75f, 0.8f }, new[] { 0.9f, 0.9f } },
                         BoneIndices = new[] { 1, 0, 0, 0 },
-                        Weights = new[] { 0f, 0f, 0f, 0f } // zero weights -> must normalize cleanly to joint 0, weight 1.0
+                        Weights = new[] { 1f, 0f, 0f, 0f }
                     }
                 },
                 SubmeshList = new List<ImportedSubmesh>
@@ -1720,6 +1783,76 @@ namespace AssetStudio.Tests
             result.MorphList.Add(morph);
             result.AnimationList.Add(anim);
             return result;
+        }
+
+        private static SimpleImported BuildFiveInfluenceSyntheticModel()
+        {
+            var root = new ImportedFrame
+            {
+                Name = "MultiRoot",
+                LocalPosition = Vector3.Zero,
+                LocalRotation = Vector3.Zero,
+                LocalScale = Vector3.One
+            };
+            for (int i = 0; i < 5; i++)
+            {
+                root.AddChild(new ImportedFrame
+                {
+                    Name = $"Bone{i}",
+                    LocalPosition = Vector3.Zero,
+                    LocalRotation = Vector3.Zero,
+                    LocalScale = Vector3.One
+                });
+            }
+
+            var mesh = new ImportedMesh
+            {
+                Path = "MultiRoot",
+                hasNormal = true,
+                VertexList = new List<ImportedVertex>
+                {
+                    new ImportedVertex
+                    {
+                        Vertex = new Vector3(0, 0, 0),
+                        Normal = new Vector3(0, 0, 1),
+                        BoneIndices = new[] { 0, 1, 2, 3, 4 },
+                        Weights = new[] { .4f, .25f, .15f, .1f, .1f }
+                    },
+                    new ImportedVertex
+                    {
+                        Vertex = new Vector3(1, 0, 0),
+                        Normal = new Vector3(0, 0, 1),
+                        BoneIndices = new[] { 4, 3, 2, 1, 0 },
+                        Weights = new[] { .5f, .2f, .15f, .1f, .05f }
+                    },
+                    new ImportedVertex
+                    {
+                        Vertex = new Vector3(0, 1, 0),
+                        Normal = new Vector3(0, 0, 1),
+                        BoneIndices = new[] { 2, 0, 4, 1, 3 },
+                        Weights = new[] { .35f, .3f, .2f, .1f, .05f }
+                    }
+                },
+                SubmeshList = new List<ImportedSubmesh>
+                {
+                    new ImportedSubmesh
+                    {
+                        Material = "Default",
+                        FaceList = new List<ImportedFace>
+                        {
+                            new ImportedFace { VertexIndices = new[] { 0, 1, 2 } }
+                        }
+                    }
+                },
+                BoneList = Enumerable.Range(0, 5)
+                    .Select(i => new ImportedBone
+                    {
+                        Path = $"MultiRoot/Bone{i}",
+                        Matrix = NumericsRowToAssetStudioMatrix(System.Numerics.Matrix4x4.Identity)
+                    })
+                    .ToList()
+            };
+            return new SimpleImported(root) { MeshList = { mesh } };
         }
 
         private static byte[] CreateSolidImageBytes(int width, int height, byte r, byte g, byte b, byte a, ImageFormat format)

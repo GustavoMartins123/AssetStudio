@@ -166,37 +166,31 @@ namespace AssetStudio
         [ThreadStatic]
         private static Func<string, string, string, TypeTree?>? currentReferencedTypeResolver;
 
-        private static SerializedType? ResolveReferencedType(SerializedFile? assetsFile, string className, string nsName, string asmName)
+        private static SerializedType? ResolveReferencedType(SerializedFile? assetsFile, string className, string nsName, string asmName) =>
+            ResolveReferencedType(assetsFile, className, nsName, asmName, currentReferencedTypeResolver);
+
+        internal static SerializedType? ResolveReferencedType(SerializedFile? assetsFile, string className, string nsName,
+            string asmName, Func<string, string, string, TypeTree?>? externalResolver)
         {
-            var refTypes = assetsFile?.m_RefTypes;
-            if (string.IsNullOrEmpty(className))
+            if (string.IsNullOrEmpty(className)) return null;
+            if (assetsFile?.m_RefTypes is { Count: > 0 } refTypes)
             {
-                return null;
+                SerializedType? exact = null;
+                bool hasScriptNames = false;
+                foreach (var type in refTypes)
+                {
+                    hasScriptNames |= type.m_KlassName != null;
+                    if (type.m_KlassName != className || type.m_NameSpace != nsName || type.m_AsmName != asmName) continue;
+                    if (exact != null)
+                        throw new InvalidDataException($"Ambiguous managed type ({nsName}.{className}, {asmName}).");
+                    exact = type;
+                }
+                if (hasScriptNames) return exact;
             }
 
-            if (refTypes != null)
-            {
-                for (int i = 0; i < refTypes.Count; i++)
-                {
-                    var rt = refTypes[i];
-                    if (rt.m_KlassName == className && rt.m_NameSpace == nsName && rt.m_AsmName == asmName && rt.m_Type != null)
-                    {
-                        return rt;
-                    }
-                }
-
-                for (int i = 0; i < refTypes.Count; i++)
-                {
-                    var rt = refTypes[i];
-                    if (rt.m_KlassName == className && rt.m_NameSpace == nsName && rt.m_Type != null)
-                    {
-                        return rt;
-                    }
-                }
-            }
-
-            // Builds without TypeTrees: the root TypeTree came from the game assemblies, so the referenced class does too.
-            var resolved = currentReferencedTypeResolver?.Invoke(className, nsName, asmName);
+            // Stripped builds can retain anonymous ref-type hashes. Only the
+            // host's assembly registry can identify those scripts.
+            var resolved = externalResolver?.Invoke(className, nsName, asmName);
             return resolved == null
                 ? null
                 : new SerializedType { classID = -1, m_Type = resolved, m_KlassName = className, m_NameSpace = nsName, m_AsmName = asmName };

@@ -20,6 +20,98 @@ public sealed class ManagedReferenceEditorRegressionTests
     private const int Align4Flag = 0x4000;
     private const long TargetPathId = 1001L;
 
+    [Fact]
+    public void Unity60005_NestedGraph_RewiresSharedReferencesCyclesAndPolymorphicNodes()
+    {
+        string source = UnityFixtureCorpus.File("editor-roundtrip/6000.5/managed-references/graph-source");
+        using var temp = new TempTestDir("as-managed-graph-");
+        using var manager = new AssetsManager { AutoLoadExternalDependencies = false };
+        manager.LoadFiles(source);
+        var file = manager.assetsFileList.Single();
+        var mono = file.Objects.OfType<MonoBehaviour>().Single();
+        var original = ManagedReferenceEditLayout.Resolve(file, mono.serializedType!.m_Type!, mono.ToType()!)!;
+        Assert.True(original.HasCycles);
+        Assert.Equal(10, original.Links.Count);
+        Assert.Equal(3, original.Links.Count(x => x.SourceRid == null && x.TargetRid == 101));
+        Assert.Contains(original.Links, x => x.SourceRid == 101 && x.FieldPath == "group.children[1]" && x.TargetRid == -2);
+        long newRid = original.AllocateRid();
+        Assert.Equal(1, newRid);
+        Assert.Equal(2, original.AllocateRid());
+        using var bytes = new MemoryStream();
+        file.reader.BaseStream.Position = 0;
+        file.reader.BaseStream.CopyTo(bytes);
+        byte[] before = bytes.ToArray();
+
+        byte[] Patch(byte[] data, params ManagedReferenceRecordEdit[] records) =>
+            MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(data, mono.m_PathID, new ManagedReferenceEditSpec(records));
+
+        string Leaf(long child) => JsonSerializer.Serialize(new
+        {
+            next = new { rid = newRid },
+            group = new { label = "edited", children = new[] { new { rid = child }, new { rid = -2L }, new { rid = child } } },
+            radius = 9.5f
+        });
+        var change = new ManagedReferenceRecordEdit(101, "GraphLeaf", DataJson: Leaf(newRid));
+        var create = new ManagedReferenceRecordEdit(newRid, "GraphBranch", "AssetStudioFixtures", "Assembly-CSharp",
+            JsonSerializer.Serialize(new
+            {
+                next = new { rid = 101 },
+                group = new { label = "created", children = new[] { new { rid = newRid }, new { rid = 202L } } },
+                weight = 42
+            }));
+        Assert.Throws<InvalidDataException>(() => Patch(before, change, create with { AssemblyName = "Other.Assembly" }));
+        Assert.Throws<InvalidDataException>(() => Patch(before, change, create with { NamespaceName = "Unknown" }));
+        Assert.Throws<InvalidDataException>(() => Patch(before, change, create with { ClassName = "Unknown" }));
+        Assert.Throws<InvalidDataException>(() => Patch(before, change, create with { Rid = -2 }));
+        Assert.Throws<InvalidDataException>(() => Patch(before, change, create, create));
+        var dangling = Assert.Throws<InvalidDataException>(() => Patch(before, change with { DataJson = Leaf(404) }, create));
+        Assert.Contains("group.children[0]", dangling.Message);
+        Assert.Contains("404", dangling.Message);
+
+        byte[] edited = Patch(before, change, create);
+        var after = Reopen("graph-edited", edited);
+        Assert.True(after.HasCycles);
+        Assert.Equal(3, after.Entries.Count());
+        Assert.Equal(13, after.Links.Count);
+        Assert.Equal(2, after.AllocateRid());
+        Assert.Equal("GraphLeaf", after.Entries.Single(x => x.Rid == 101).ClassName);
+        Assert.Equal(9.5f, after.Entries.Single(x => x.Rid == 101).Data["radius"]);
+        Assert.Equal(2.25f, after.Entries.Single(x => x.Rid == 202).Data["radius"]);
+        Assert.Equal(42, after.Entries.Single(x => x.Rid == newRid).Data["weight"]);
+        Assert.Equal(3, after.Links.Count(x => x.SourceRid == 101 && x.TargetRid == newRid));
+        Assert.Contains(after.Links, x => x.SourceRid == newRid && x.TargetRid == newRid);
+        Assert.Equal(original.Links.Where(x => x.SourceRid != 101), after.Links.Where(x => x.SourceRid != 101 && x.SourceRid != newRid));
+        var remove = new ManagedReferenceRecordEdit(newRid, Remove: true);
+        Assert.Throws<InvalidDataException>(() => Patch(edited, remove));
+        byte[] restored = Patch(edited, remove, new ManagedReferenceRecordEdit(101, "GraphBranch",
+            DataJson: """{"next":{"rid":202},"group":{"label":"source","children":[{"rid":202},{"rid":-2},{"rid":202}]},"weight":17}"""));
+        var reopened = Reopen("graph-restored", restored);
+        Assert.Equal(original.Links, reopened.Links);
+        Assert.Equal(before, restored);
+
+        // The external Unity acceptance probe consumes these exact, checked bytes.
+        if (Environment.GetEnvironmentVariable("ASSETSTUDIO_MANAGED_GRAPH_OUTPUT") is { Length: > 0 } output)
+        {
+            Assert.Equal(File.ReadAllBytes(source), File.ReadAllBytes(Path.Combine(output, "graph-source")));
+            foreach (string name in new[] { "graph-edited", "graph-restored" })
+                File.Copy(Path.Combine(temp.Root, name), Path.Combine(output, name), overwrite: true);
+        }
+
+        ManagedReferenceEditLayout Reopen(string name, byte[] serialized)
+        {
+            string path = Path.Combine(temp.Root, name);
+            UnityFsBundleRepacker.RepackBundle(source, path,
+                (_, _) => new[] { new UnityFsEntryMutation(file.fileName, serialized) }, UnityFsCompressionMode.Lz4);
+            using var reader = new AssetsManager { AutoLoadExternalDependencies = false };
+            reader.LoadFiles(path);
+            var loaded = reader.assetsFileList.Single().Objects.OfType<MonoBehaviour>().Single();
+            Assert.Equal(mono.m_PathID, loaded.m_PathID);
+            var parsed = loaded.ToType()!;
+            Assert.Equal(123456, parsed["marker"]);
+            return ManagedReferenceEditLayout.Resolve(loaded.assetsFile, loaded.serializedType!.m_Type!, parsed)!;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Bug 1: alignmentBaseOffset must be registryStart (not TargetInfo.byteStart)
     // -------------------------------------------------------------------------
@@ -348,6 +440,9 @@ public sealed class ManagedReferenceEditorRegressionTests
         var (sf1, _, parsed1) = ReadBackTarget(added);
         var layout1 = ManagedReferenceEditLayout.Resolve(sf1, hostTree, parsed1)!;
         Assert.Equal(4, layout1.Entries.Count());
+        Assert.False(layout1.HasCycles);
+        Assert.Empty(layout1.Links);
+        Assert.Equal(4, layout1.AllocateRid());
         Assert.Equal("TypeB", layout1.Entries.Single(x => x.Rid == 1).ClassName);
         Assert.Equal(2.5f, layout1.Entries.Single(x => x.Rid == 1).Data["b"]);
         Assert.Equal(3.5f, layout1.Entries.Single(x => x.Rid == 3).Data["b"]);
@@ -471,6 +566,8 @@ public sealed class ManagedReferenceEditorRegressionTests
         Assert.Equal(300L, parsed["rid"]);
         var layout = ManagedReferenceEditLayout.Resolve(sf, hostTree, parsed)!;
         Assert.Equal(new long[] { 100, 200 }, layout.Entries.Select(x => x.Rid).OrderBy(x => x));
+        Assert.False(layout.HasCycles);
+        Assert.Equal(new ManagedReferenceEditLayout.Link(100, "next", 200), Assert.Single(layout.Links));
     }
 
     // -------------------------------------------------------------------------
