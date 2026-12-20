@@ -542,9 +542,16 @@ internal static class CliBatchEditing
 
         bool mergeMeshes = ReadOptionalBool(opEl, "mergeMeshes", index) ?? false;
         bool? streamed = ReadOptionalBool(opEl, "streamed", index);
+        string? resSFile = null;
+        if (TryGetPropertyIgnoreCase(opEl, "resSFile", out var resource))
+        {
+            if (streamed == false || resource.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(resource.GetString()))
+                throw new InvalidDataException($"Mesh operation at index {index} requires a valid 'resSFile' and streamed storage.");
+            resSFile = resource.GetString();
+        }
 
         string glbPath = ResolveRelativePath(baseDir, fileRel!);
-        var spec = GltfMeshImporter.LoadFromFile(glbPath, meshIndex, mergeMeshes, streamed);
+        var spec = GltfMeshImporter.LoadFromFile(glbPath, meshIndex, mergeMeshes, streamed, resSFile);
         return new BatchMeshEdit(entry, pathId, spec);
     }
 

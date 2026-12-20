@@ -15,12 +15,22 @@ namespace AssetStudio.Editing;
 /// </summary>
 public sealed class ManagedReferenceEditLayout
 {
-    public sealed record Payload(long Rid, string Path, string ClassName, TypeTree Schema, OrderedDictionary Data);
+    public sealed record Payload(long Rid, string Path, string ClassName, TypeTree Schema, OrderedDictionary Data)
+    {
+        public string NamespaceName { get; init; } = string.Empty;
+        public string AssemblyName { get; init; } = string.Empty;
+    }
     private readonly Dictionary<string, Payload> _entries = new(StringComparer.Ordinal);
     private readonly HashSet<long> _ids = new();
     public IEnumerable<Payload> Entries => _entries.Values;
     private readonly string _registry;
     private readonly int _version;
+    public int Version => _version;
+    public string LinkMember => _version == 1 ? "id" : "rid";
+
+    internal static bool IsLinkMember(TypeTreeNode node) =>
+        (node.m_Name == "id" && node.m_Type is "int" or "SInt32")
+        || (node.m_Name == "rid" && node.m_Type is "SInt64" or "long long");
 
     public static bool IsLink(string type) =>
         type.Equals("ManagedReference", StringComparison.OrdinalIgnoreCase)
@@ -49,13 +59,25 @@ public sealed class ManagedReferenceEditLayout
     }
 
     internal ManagedReferenceEditLayout(SerializedFile file, TypeTree host, OrderedDictionary parsed,
-        string name, int version, IReadOnlyList<ManagedReferenceEditor.RegistryRecord> records)
+        string name, int version, IReadOnlyList<ManagedReferenceEditor.RegistryRecord> records,
+        IReadOnlyList<ManagedReferenceHostLinkEdit>? hostLinks = null)
     {
         _registry = name;
         _version = version;
         _nextRid = version == 1 ? records.Count : 1;
         var links = new List<Link>();
         CollectLinks(host, parsed, null, links);
+        if (hostLinks is { Count: > 0 })
+        {
+            var positions = links.Select((link, i) => (link.FieldPath, i))
+                .ToDictionary(pair => pair.FieldPath, pair => pair.i, StringComparer.Ordinal);
+            foreach (var edit in hostLinks)
+            {
+                if (!positions.Remove(edit.FieldPath, out int index))
+                    throw new InvalidDataException($"Unknown or repeated managed host link '{edit.FieldPath}'.");
+                links[index] = links[index] with { TargetRid = edit.TargetRid };
+            }
+        }
         var seen = new HashSet<long>();
         for (int i = 0; i < records.Count; i++)
         {
@@ -77,7 +99,11 @@ public sealed class ManagedReferenceEditLayout
             StructuredTypeContractBuilder.ValidateTypeTreeIntegrity(schema, issues);
             if (issues.Count != 0) throw new InvalidDataException(issues[0].Message);
             string prefix = $"{name}.{key}.data";
-            _entries.Add(prefix, new Payload(id, prefix, record.ClassName, schema, record.Data));
+            _entries.Add(prefix, new Payload(id, prefix, record.ClassName, schema, record.Data)
+            {
+                NamespaceName = record.NamespaceName,
+                AssemblyName = record.AssemblyName
+            });
             _ids.Add(id);
             CollectLinks(schema, record.Data, id, links);
         }
@@ -94,7 +120,7 @@ public sealed class ManagedReferenceEditLayout
 
     // Visit only TypeTree subtrees that actually contain links. RID edges are never
     // recursively expanded, so shared targets and cycles retain their identity.
-    private static void CollectLinks(TypeTree schema, OrderedDictionary values, long? owner, List<Link> links)
+    private void CollectLinks(TypeTree schema, OrderedDictionary values, long? owner, List<Link> links)
     {
         var nodes = schema.m_Nodes;
         var ends = TypeTreeHelper.GetNextSiblingTable(nodes);
@@ -114,9 +140,15 @@ public sealed class ManagedReferenceEditLayout
             int end = ends[i];
             if (IsLink(node.m_Type))
             {
-                if (end != i + 2 || nodes[i + 1].m_Name != "rid" || nodes[i + 1].m_Type is not ("SInt64" or "long long")
-                    || value is not IDictionary link || link["rid"] is not long target)
+                if (end != i + 2 || !IsLinkMember(nodes[i + 1]) || nodes[i + 1].m_Name != LinkMember
+                    || value is not IDictionary link)
                     throw new InvalidDataException($"Malformed managed link '{path}'.");
+                long target = (_version, link[LinkMember]) switch
+                {
+                    (1, int id) => id,
+                    (2, long rid) => rid,
+                    _ => throw new InvalidDataException($"Invalid managed reference ID at '{path}'.")
+                };
                 links.Add(new Link(owner, path, target));
                 return;
             }
@@ -184,7 +216,7 @@ public sealed class ManagedReferenceEditLayout
         {
             if (IsRegistryPath(path) && !TryGetPayload(path, out _, out _))
                 throw new InvalidDataException($"The managed type and identity header '{path}' is immutable.");
-            if (!path.EndsWith(".rid", StringComparison.Ordinal)) continue;
+            if (!path.EndsWith("." + LinkMember, StringComparison.Ordinal)) continue;
             var schema = host;
             string local = path;
             if (TryGetPayload(path, out var entry, out string member))
@@ -279,7 +311,7 @@ public sealed class ManagedReferenceEditLayout
         var nodes = tree.m_Nodes;
         var ends = TypeTreeHelper.GetNextSiblingTable(nodes);
         int parent = 0;
-        foreach (var part in path[..^4].Split('.'))
+        foreach (var part in path[..path.LastIndexOf('.')].Split('.'))
         {
             string name = part.Split('[')[0];
             int index = parent + 1;

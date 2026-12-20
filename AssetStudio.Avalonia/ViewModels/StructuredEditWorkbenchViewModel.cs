@@ -523,6 +523,7 @@ namespace AssetStudio.Avalonia.ViewModels
             BrowseJournalDirectoryCommand = new AsyncRelayCommand(BrowseJournalDirectoryAsync, () => !IsBusy);
 
             StageEditCommand = new RelayCommand(() => StageEdit(), () => !IsBusy && IsProbed && IsEditable && SelectedObject != null);
+            StageGraphCommand = new RelayCommand(() => StageManagedGraph(), () => !IsBusy && IsProbed && IsEditable && ManagedGraph != null);
             StageFieldEditCommand = new RelayCommand(() => StageFieldEdit(), () => !IsBusy && IsProbed && IsEditable && SelectedObject != null && HasEditableFields);
             StageTransformEditCommand = new RelayCommand(() => StageTransformEdit(), () => !IsBusy && IsProbed && IsEditable && IsTransformSelected);
             StageTextAssetEditCommand = new RelayCommand(() => StageTextAssetEdit(), () => !IsBusy && IsProbed && IsEditable && IsTextAssetSelected);
@@ -600,6 +601,9 @@ namespace AssetStudio.Avalonia.ViewModels
         public AsyncRelayCommand BrowseJournalDirectoryCommand { get; }
 
         public RelayCommand StageEditCommand { get; }
+        public RelayCommand StageGraphCommand { get; }
+        public ManagedReferenceGraphViewModel? ManagedGraph { get; private set; }
+        public bool HasManagedGraph => ManagedGraph != null;
 
         public RelayCommand StageFieldEditCommand { get; }
 
@@ -1433,7 +1437,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 else
                 {
                     ownedManager = CreateIsolatedAssetsManager();
-                    ownedManager.LoadFiles(split?.LogicalPath ?? fullPath);
+                    LoadWorkbenchFile(ownedManager, split?.LogicalPath ?? fullPath);
                     activeManager = ownedManager;
                 }
 
@@ -1571,6 +1575,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
+            if (ManagedGraph?.Modified == true) return StageManagedGraph();
             if (IsTransformSelected && HasTransformInputChanges())
             {
                 return StageTransformEdit();
@@ -1609,6 +1614,74 @@ namespace AssetStudio.Avalonia.ViewModels
             SetValidationFailure("NO_CHANGES", "Modify a field, Transform component, Material property, or TextAsset content before clicking Stage Edit.");
             return false;
         }
+
+        public bool StageManagedGraph()
+        {
+            ClearValidationIssues();
+            if (SelectedObject == null || ManagedGraph?.Modified != true)
+            {
+                SetValidationFailure("NO_CHANGES", "Edit a node, select another type or rewire a link first.");
+                return false;
+            }
+            if (HasModifiedFields || HasStagedForSelection(AssetEditCommandKind.GenericSerializedField))
+            {
+                SetValidationFailure("MIXED_GRAPH_EDITS", "Finish or undo field edits on this object before staging its graph.");
+                return false;
+            }
+            try
+            {
+                return StageManagedGraphCore(SelectedObject, ManagedGraph.Changes());
+            }
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentException or InvalidOperationException
+                or OverflowException or NotSupportedException)
+            {
+                SetValidationFailure("INVALID_MANAGED_GRAPH", ex.Message);
+                return false;
+            }
+        }
+
+        internal bool StageManagedGraph(ManagedReferenceEditSpec spec)
+        {
+            ArgumentNullException.ThrowIfNull(spec);
+            ClearValidationIssues();
+            if (SelectedObject == null || ManagedGraph == null)
+            {
+                SetValidationFailure("NO_OBJECT_SELECTED", "Select a managed-reference MonoBehaviour before staging graph edits.");
+                return false;
+            }
+            if (HasModifiedFields || HasStagedForSelection(AssetEditCommandKind.GenericSerializedField))
+            {
+                SetValidationFailure("MIXED_GRAPH_EDITS", "Finish or undo field edits on this object before staging its graph.");
+                return false;
+            }
+            try
+            {
+                return StageManagedGraphCore(SelectedObject, spec);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or ArgumentException or InvalidOperationException
+                or OverflowException or NotSupportedException)
+            {
+                SetValidationFailure("INVALID_MANAGED_GRAPH", ex.Message);
+                return false;
+            }
+        }
+
+        private bool StageManagedGraphCore(EditableObjectEntry entry, ManagedReferenceEditSpec spec)
+        {
+            return WithIsolatedSelectedObject(entry, (sf, _, obj) =>
+            {
+                if (obj is not MonoBehaviour mono) throw new InvalidDataException("A MonoBehaviour is required.");
+                var command = AssetEditCommand.CreateModifyManagedReferences(mono, spec, ContainerFilePath);
+                return ValidateAndEnqueueCommand(command, mono, sf);
+            });
+        }
+
+        private AssetEditCommand? LatestSelectedCommand(AssetEditCommandKind kind) =>
+            _stagedEdits.LastOrDefault(row => row.Kind == kind && row.Command.Target.PathId == SelectedObject?.PathId
+                && string.Equals(row.Command.Target.SerializedFileName, SelectedObject.SerializedFileName,
+                    StringComparison.OrdinalIgnoreCase))?.Command;
+
+        private bool HasStagedForSelection(AssetEditCommandKind kind) => LatestSelectedCommand(kind) != null;
 
         public bool StageFieldEdit()
         {
@@ -2727,6 +2800,12 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             ClearValidationIssues();
 
+            if (ManagedGraph?.Modified == true || HasStagedForSelection(AssetEditCommandKind.ModifyManagedReferences))
+            {
+                SetValidationFailure("MIXED_GRAPH_EDITS", "Finish or undo graph edits on this object before staging fields.");
+                return false;
+            }
+
             return WithIsolatedSelectedObject(entry, (sf, _, obj) =>
             {
                 var command = AssetEditCommand.CreateGenericSerializedField(
@@ -2775,7 +2854,7 @@ namespace AssetStudio.Avalonia.ViewModels
             using var isolated = CreateIsolatedAssetsManager();
             try
             {
-                isolated.LoadFiles(split?.LogicalPath ?? ContainerFilePath);
+                LoadWorkbenchFile(isolated, split?.LogicalPath ?? ContainerFilePath);
             }
             catch (Exception ex)
             {
@@ -2820,7 +2899,7 @@ namespace AssetStudio.Avalonia.ViewModels
             using var isolated = CreateIsolatedAssetsManager();
             try
             {
-                isolated.LoadFiles(split?.LogicalPath ?? ContainerFilePath);
+                LoadWorkbenchFile(isolated, split?.LogicalPath ?? ContainerFilePath);
             }
             catch (Exception ex)
             {
@@ -2914,6 +2993,15 @@ namespace AssetStudio.Avalonia.ViewModels
                     var managed = ManagedReferenceEditLayout.Resolve(sf, typeTree, parsed);
                     if (managed != null)
                     {
+                        if (obj is MonoBehaviour)
+                        {
+                            var pending = LatestSelectedCommand(AssetEditCommandKind.ModifyManagedReferences)
+                                ?.AfterState.TypedValue as ManagedReferenceEditSpec;
+                            var preview = pending == null ? managed : ManagedReferenceEditor.Preview(sf, typeTree, parsed, pending);
+                            ManagedGraph = new ManagedReferenceGraphViewModel(preview, managed, pending);
+                            OnPropertyChanged(nameof(ManagedGraph));
+                            OnPropertyChanged(nameof(HasManagedGraph));
+                        }
                         foreach (var payload in managed.Entries)
                         {
                             var members = payload.Schema.m_Nodes;
@@ -2953,6 +3041,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ClearSelectedObjectEditorState()
         {
+            ManagedGraph = null;
+            OnPropertyChanged(nameof(ManagedGraph));
+            OnPropertyChanged(nameof(HasManagedGraph));
             EditableFields.Clear();
             MaterialColors.Clear();
             MaterialFloats.Clear();
@@ -3049,6 +3140,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void NotifyStagedQueueChanged()
         {
+            if (ManagedGraph != null && ManagedGraph.Pending !=
+                LatestSelectedCommand(AssetEditCommandKind.ModifyManagedReferences)?.AfterState.TypedValue as ManagedReferenceEditSpec)
+            {
+                long? selected = ManagedGraph.Selected?.Rid;
+                LoadSelectedObjectDetails();
+                if (ManagedGraph != null)
+                    ManagedGraph.Selected = ManagedGraph.Nodes.FirstOrDefault(n => n.Rid == selected)
+                        ?? ManagedGraph.Nodes.FirstOrDefault();
+            }
             if (_stagedEdits.Count == 0)
             {
                 ClearValidationIssues();
@@ -3226,7 +3326,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private static void AssertCommandReadBack(AssetEditCommand command, UnityObject writtenObj)
         {
-            if (command.Kind == AssetEditCommandKind.ModifyTransform
+            if (command.Kind == AssetEditCommandKind.ModifyManagedReferences)
+            {
+                if (writtenObj is not MonoBehaviour mono || command.AfterState.TypedValue is not ManagedReferenceEditSpec spec)
+                    throw new InvalidDataException("Missing managed graph after re-opening the edited container.");
+                ManagedReferenceEditor.VerifyReadBack(mono, spec);
+            }
+            else if (command.Kind == AssetEditCommandKind.ModifyTransform
                 && command.AfterState.TypedValue is TransformEditSpec tSpec
                 && writtenObj is Transform tr)
             {
@@ -3348,6 +3454,7 @@ namespace AssetStudio.Avalonia.ViewModels
             BrowseOutputCopyCommand.NotifyCanExecuteChanged();
             BrowseJournalDirectoryCommand.NotifyCanExecuteChanged();
             StageEditCommand.NotifyCanExecuteChanged();
+            StageGraphCommand.NotifyCanExecuteChanged();
             StageFieldEditCommand.NotifyCanExecuteChanged();
             StageTransformEditCommand.NotifyCanExecuteChanged();
             StageTextAssetEditCommand.NotifyCanExecuteChanged();
@@ -3369,6 +3476,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 row.RemoveCommand.NotifyCanExecuteChanged();
             }
         }
+
+        // Selection and staging have synchronous callers on the Avalonia thread.
+        // LoadFilesAsync must not post its continuations back to the waiting dispatcher.
+        private static void LoadWorkbenchFile(AssetsManager manager, string path) =>
+            Task.Run(() => manager.LoadFilesAsync(new[] { path })).GetAwaiter().GetResult();
 
         private static AssetsManager CreateIsolatedAssetsManager() => new()
         {

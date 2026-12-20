@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using static AssetStudio.Editing.MeshPayloadBuilder;
 
 namespace AssetStudio.Editing;
 
@@ -57,6 +58,8 @@ public sealed class MeshReplacementSpec
     public Vector3 LocalAabbExtent { get; init; }
     public bool? WriteToStreamedResS { get; init; }
     public string? ResSFileName { get; init; }
+    /// <summary>Exact class/layout hashes for resource owners omitted from a stripped file.</summary>
+    public TypeTreeStore? ResourceOwnerSchemas { get; init; }
 
     public bool Use32BitIndices => VertexCount > ushort.MaxValue;
 }
@@ -335,121 +338,8 @@ public static partial class GltfMeshImporter
             }
         }
 
-        if (primitives.Count == 0)
-        {
-            throw new InvalidDataException("Selected glTF mesh contains no valid triangle primitives.");
-        }
-
-        var first = primitives[0];
-        int totalVertices = primitives.Sum(p => p.VertexCount);
-        int totalIndices = primitives.Sum(p => p.Indices.Length);
-
-        var mergedPos = new float[checked(totalVertices * 3)];
-        var mergedNorm = new float[mergedPos.Length];
-        float[]? mergedTan = first.Tangents != null ? new float[checked(totalVertices * 4)] : null;
-        float[]? mergedCol = first.Colors != null ? new float[checked(totalVertices * 4)] : null;
-        var mergedUvs = new float[]?[8];
-        for (int channel = 0; channel < 8; channel++)
-            if (first.Uvs[channel] != null) mergedUvs[channel] = new float[checked(totalVertices * 2)];
-        int influenceCount = primitives.Max(p => p.Influences);
-        float[]? mergedWeights = skin != null ? new float[checked(totalVertices * influenceCount)] : null;
-        uint[]? mergedJoints = skin != null ? new uint[checked(totalVertices * influenceCount)] : null;
-        var mergedShapes = MergeShapes(primitives, totalVertices);
-
-        var mergedIndices = new uint[totalIndices];
-        var subMeshes = new SubMeshReplacementSpec[primitives.Count];
-
-        int vCursor = 0;
-        int iCursor = 0;
-        Vector3 globalMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-        Vector3 globalMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-
-        for (int pIdx = 0; pIdx < primitives.Count; pIdx++)
-        {
-            var prim = primitives[pIdx];
-            Array.Copy(prim.Positions, 0, mergedPos, vCursor * 3, prim.VertexCount * 3);
-
-            Vector3 subMin = new(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
-            Vector3 subMax = new(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
-            for (int v = 0; v < prim.VertexCount; v++)
-            {
-                float x = prim.Positions[v * 3 + 0];
-                float y = prim.Positions[v * 3 + 1];
-                float z = prim.Positions[v * 3 + 2];
-                ExpandBounds(x, y, z, ref subMin, ref subMax);
-                ExpandBounds(x, y, z, ref globalMin, ref globalMax);
-            }
-
-            Array.Copy(prim.Normals, 0, mergedNorm, vCursor * 3, prim.Normals.Length);
-            CopyAttribute(prim.Tangents, mergedTan, vCursor * 4, "TANGENT");
-            CopyAttribute(prim.Colors, mergedCol, vCursor * 4, "COLOR_0");
-            for (int channel = 0; channel < 8; channel++)
-                CopyAttribute(prim.Uvs[channel], mergedUvs[channel], vCursor * 2, $"TEXCOORD_{channel}");
-            if (mergedWeights != null && mergedJoints != null)
-            {
-                for (int v = 0; v < prim.VertexCount; v++)
-                {
-                    int start = (v + vCursor) * influenceCount;
-                    Array.Copy(prim.Weights!, v * prim.Influences, mergedWeights, start, prim.Influences);
-                    Array.Copy(prim.Joints!, v * prim.Influences, mergedJoints, start, prim.Influences);
-                }
-            }
-
-            for (int k = 0; k < prim.Indices.Length; k++)
-            {
-                mergedIndices[iCursor + k] = (uint)vCursor + prim.Indices[k];
-            }
-
-            subMeshes[pIdx] = new SubMeshReplacementSpec(
-                FirstIndex: (uint)iCursor,
-                IndexCount: (uint)prim.Indices.Length,
-                FirstVertex: (uint)vCursor,
-                VertexCount: (uint)prim.VertexCount,
-                LocalAabbCenter: (subMin + subMax) * 0.5f,
-                LocalAabbExtent: (subMax - subMin) * 0.5f);
-
-            vCursor += prim.VertexCount;
-            iCursor += prim.Indices.Length;
-        }
-
-        return new MeshReplacementSpec
-        {
-            Name = meshName,
-            VertexCount = totalVertices,
-            Positions = mergedPos,
-            Normals = mergedNorm,
-            Tangents = mergedTan,
-            Colors = mergedCol,
-            UV0 = mergedUvs[0], UV1 = mergedUvs[1], UV2 = mergedUvs[2], UV3 = mergedUvs[3],
-            UV4 = mergedUvs[4], UV5 = mergedUvs[5], UV6 = mergedUvs[6], UV7 = mergedUvs[7],
-            BlendShapes = mergedShapes,
-            BindPoses = skin?.BindPoses ?? [],
-            BonePaths = skin?.BonePaths ?? [],
-            RootBonePath = skin?.RootPath,
-            InfluencesPerVertex = influenceCount,
-            BoneWeights = mergedWeights,
-            BoneIndices = mergedJoints,
-            Indices = mergedIndices,
-            SubMeshes = subMeshes,
-            LocalAabbCenter = (globalMin + globalMax) * 0.5f,
-            LocalAabbExtent = (globalMax - globalMin) * 0.5f,
-            WriteToStreamedResS = writeToStreamedResS,
-            ResSFileName = resSFileName
-        };
+        return MeshPayloadBuilder.Build(primitives, meshName, skin, writeToStreamedResS, resSFileName);
     }
-
-    private sealed record ExtractedPrimitive(
-        int VertexCount,
-        float[] Positions,
-        float[] Normals,
-        float[]? Tangents,
-        float[]? Colors,
-        float[]?[] Uvs,
-        float[]? Weights,
-        uint[]? Joints,
-        int Influences,
-        BlendShapeReplacementSpec[] Shapes,
-        uint[] Indices);
 
     private static List<byte[]> ResolveBuffers(JsonElement root, byte[]? embeddedBin, string baseDir)
     {
@@ -743,16 +633,6 @@ public static partial class GltfMeshImporter
             }
         }
         return normals;
-    }
-
-    private static void ExpandBounds(float x, float y, float z, ref Vector3 min, ref Vector3 max)
-    {
-        if (x < min.X) min.X = x;
-        if (y < min.Y) min.Y = y;
-        if (z < min.Z) min.Z = z;
-        if (x > max.X) max.X = x;
-        if (y > max.Y) max.Y = y;
-        if (z > max.Z) max.Z = z;
     }
 
     private static byte[] StripUtf8Bom(byte[] data) =>

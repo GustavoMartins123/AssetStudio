@@ -797,6 +797,7 @@ namespace AssetStudio.CLI
                                 ExportCamerasAndLights = exportCamerasAndLights,
                                 WriteManifest = writeManifest,
                                 IncludeAnimations = clips.Length > 0,
+                                SelectedClips = clips,
                                 ScaleFactor = scaleFactor,
                                 ImageFormat = imageFormat,
                                 Binary = isBinary,

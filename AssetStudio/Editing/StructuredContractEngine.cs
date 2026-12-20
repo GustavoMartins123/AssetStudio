@@ -378,11 +378,10 @@ public static class StructuredTypeContractBuilder
 
         if (managedPayload && ManagedReferenceEditLayout.IsLink(node.m_Type))
         {
-            if (nodeEnd != nodeIndex + 2 || nodes[nodeIndex + 1].m_Name != "rid"
-                || nodes[nodeIndex + 1].m_Type is not ("SInt64" or "long long"))
+            if (nodeEnd != nodeIndex + 2 || !ManagedReferenceEditLayout.IsLinkMember(nodes[nodeIndex + 1]))
             {
                 rejection = new StructuredContractRejection(
-                    "INVALID_MANAGED_LINK", $"Managed link '{fieldPath}' must contain exactly one signed 64-bit RID.", fieldPath);
+                    "INVALID_MANAGED_LINK", $"Managed link '{fieldPath}' requires a signed 32-bit id (v1) or 64-bit rid (v2).", fieldPath);
                 return false;
             }
         }

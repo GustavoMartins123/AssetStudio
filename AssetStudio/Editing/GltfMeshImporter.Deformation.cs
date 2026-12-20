@@ -4,13 +4,12 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using static AssetStudio.Editing.MeshPayloadBuilder;
 
 namespace AssetStudio.Editing;
 
 public static partial class GltfMeshImporter
 {
-    private sealed record Skin(Matrix4x4[] BindPoses, string[] BonePaths, string? RootPath);
-
     private static Skin? ReadSkin(JsonElement root, int first, int end,
         JsonElement accessors, JsonElement views, List<byte[]> buffers)
     {
@@ -132,20 +131,6 @@ public static partial class GltfMeshImporter
                 Array.Copy(values, v * 4, weights, v * width + n * 4, 4);
             }
         }
-        for (int v = 0; v < vertices; v++)
-        {
-            int first = v * width;
-            double total = 0;
-            for (int i = first; i < first + width; i++)
-            {
-                if (joints[i] >= skin.BindPoses.Length || weights[i] < 0 || weights[i] > 1)
-                    throw new InvalidDataException($"Invalid bone weight or joint index at vertex {v}.");
-                total += weights[i];
-            }
-            if (total <= 0) throw new InvalidDataException($"Vertex {v} has no positive bone weights.");
-            for (int i = first; i < first + width; i++)
-                weights[i] = (float)(weights[i] / total);
-        }
         return (weights, joints, width);
     }
 
@@ -178,34 +163,6 @@ public static partial class GltfMeshImporter
         return shapes;
     }
 
-    private static BlendShapeReplacementSpec[] MergeShapes(List<ExtractedPrimitive> primitives, int vertices)
-    {
-        var first = primitives[0].Shapes;
-        var result = new BlendShapeReplacementSpec[first.Length];
-        if (primitives.Any(p => p.Shapes.Length != first.Length))
-            throw new InvalidDataException("Primitive morph target counts do not agree.");
-        for (int i = 0; i < result.Length; i++)
-        {
-            if (primitives.Any(p => p.Shapes[i].Name != first[i].Name))
-                throw new InvalidDataException("Primitive morph target order does not agree.");
-            float[]? Merge(Func<BlendShapeReplacementSpec, float[]?> select)
-            {
-                if (!primitives.Any(p => select(p.Shapes[i]) != null)) return null;
-                var data = new float[checked(vertices * 3)];
-                int offset = 0;
-                foreach (var prim in primitives)
-                {
-                    // A missing delta channel in one primitive leaves that primitive unchanged.
-                    select(prim.Shapes[i])?.CopyTo(data, offset);
-                    offset += prim.VertexCount * 3;
-                }
-                return data;
-            }
-            result[i] = new(first[i].Name, Merge(s => s.Positions), Merge(s => s.Normals), Merge(s => s.Tangents));
-        }
-        return result;
-    }
-
     private static float[]? ReadAttribute(JsonElement attrs, string semantic, int dimensions, int vertices,
         JsonElement accessors, JsonElement views, List<byte[]> buffers)
     {
@@ -214,13 +171,6 @@ public static partial class GltfMeshImporter
         if (acc.GetProperty("count").GetInt32() != vertices)
             throw new InvalidDataException($"{semantic} vertex count does not match POSITION.");
         return ReadFloatAccessor(acc, views, buffers, dimensions, out _);
-    }
-
-    private static void CopyAttribute(float[]? from, float[]? to, int start, string name)
-    {
-        if ((from == null) != (to == null))
-            throw new InvalidDataException($"Inconsistent {name} across primitives.");
-        if (from != null) from.CopyTo(to!, start);
     }
 
     private static float[] ReflectX(float[] vectors)

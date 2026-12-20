@@ -1,3 +1,4 @@
+#if UNITY_2021_2_OR_NEWER
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -89,3 +90,4 @@ public static class ManagedGraphProbe
         if (!valid) throw new InvalidDataException("ManagedGraphProbe failed on " + field);
     }
 }
+#endif

@@ -10,7 +10,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
-public sealed class MeshResourceRepackerTests
+public sealed partial class MeshResourceRepackerTests
 {
     private const string Cab = "CAB-0f99854a950d1b101c1d0e1168faa2ba";
     private const string Resource = Cab + ".resS";
@@ -20,7 +20,7 @@ public sealed class MeshResourceRepackerTests
     private static string Fixture(string name) => Path.Combine(SyntheticSerializedFile.LocateRepositoryRoot(),
         "AssetStudio.Tests", "Fixtures", "Unity", "6000.5", "mesh-streaming", name);
 
-    private static MeshReplacementSpec Triangle(bool streamed) => new()
+    private static MeshReplacementSpec Triangle(bool streamed, string? resource = null, TypeTreeStore? schemas = null) => new()
     {
         VertexCount = 3,
         Positions = [0, 0, 0, 1, 0, 0, 0, 1, 0],
@@ -29,7 +29,9 @@ public sealed class MeshResourceRepackerTests
         SubMeshes = [new(0, 3, 0, 3, new(.5f, .5f, 0), new(.5f, .5f, 0))],
         LocalAabbCenter = new(.5f, .5f, 0),
         LocalAabbExtent = new(.5f, .5f, 0),
-        WriteToStreamedResS = streamed
+        WriteToStreamedResS = streamed,
+        ResSFileName = resource,
+        ResourceOwnerSchemas = schemas
     };
 
     [Fact]

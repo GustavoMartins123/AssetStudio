@@ -3,7 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
+using static AssetStudio.Editing.MeshPayloadBuilder;
 
 namespace AssetStudio.Editing;
 
@@ -11,15 +11,7 @@ public static partial class MeshEditor
 {
     private sealed record SkinPayload(
         Matrix4x4[] Poses, uint[] BoneHashes, uint RootHash, Vector3[] Min, Vector3[] Max,
-        uint[] IndexData, uint[] VariableWeights);
-
-    private static uint UnityHash(string value)
-    {
-        byte[] bytes = Encoding.UTF8.GetBytes(value);
-        var crc = new SevenZip.CRC();
-        crc.Update(bytes, 0, (uint)bytes.Length);
-        return crc.GetDigest();
-    }
+        uint[] IndexData, uint[] VariableWeights, float[] TopWeights);
 
     // Non-optimized Unity rigs store the authoritative slot order on SkinnedMeshRenderer.m_Bones.
     private static uint[] ReadRendererSlots(SerializedObjectContext context, int boneCount)
@@ -81,7 +73,7 @@ public static partial class MeshEditor
         int oldBones = current.m_BindPose?.Length ?? 0;
         if (oldBones > 0 && bones != oldBones)
             throw new InvalidDataException($"The replacement has {bones} joints, but the target renderer expects {oldBones}.");
-        if (bones == 0) return new([], [], 0, [], [], [], []);
+        if (bones == 0) return new([], [], 0, [], [], [], [], []);
         var hashes = new uint[bones];
         var poses = new Matrix4x4[bones];
         var destinations = new int[bones];
@@ -142,6 +134,7 @@ public static partial class MeshEditor
 
         bool variable = spec.InfluencesPerVertex > 4;
         var indexData = new uint[checked(spec.VertexCount * 4)];
+        var topWeights = variable ? new float[indexData.Length] : spec.BoneWeights!;
         // Unity's variable-weight table is a CSR payload. The first
         // vertexCount+1 words are absolute offsets into the same array, followed
         // by one packed (UNorm16 weight, UInt16 joint) word per influence.
@@ -151,12 +144,13 @@ public static partial class MeshEditor
         var min = new Vector3[bones];
         var max = new Vector3[bones];
         var hasBounds = new bool[bones];
+        Span<float> ranked = stackalloc float[4];
         for (int v = 0; v < spec.VertexCount; v++)
         {
             int row = v * spec.InfluencesPerVertex;
             float x = spec.Positions[v * 3], y = spec.Positions[v * 3 + 1], z = spec.Positions[v * 3 + 2];
             if (variable) variableWeights[v] = checked((uint)variableWeights.Count);
-            var positive = variable ? new List<(int Bone, float Weight)>() : null;
+            ranked.Clear();
             for (int j = row; j < row + spec.InfluencesPerVertex; j++)
             {
                 int bone = destinations[spec.BoneIndices![j]];
@@ -165,7 +159,23 @@ public static partial class MeshEditor
                 if (weight == 0) continue;
                 if (variable)
                 {
-                    positive!.Add((bone, weight));
+                    if ((uint)bone > ushort.MaxValue)
+                        throw new InvalidDataException($"Bone index {bone} exceeds Unity's UInt16 variable-weight format.");
+                    uint quantized = checked((uint)MathF.Round(weight * 65535f));
+                    variableWeights.Add((quantized << 16) | (uint)bone);
+                    // Keep stable source order on ties. The variable table is never truncated.
+                    int insert = 0;
+                    while (insert < 4 && ranked[insert] >= weight) insert++;
+                    if (insert < 4)
+                    {
+                        for (int k = 3; k > insert; k--)
+                        {
+                            ranked[k] = ranked[k - 1];
+                            indexData[v * 4 + k] = indexData[v * 4 + k - 1];
+                        }
+                        ranked[insert] = weight;
+                        indexData[v * 4 + insert] = (uint)bone;
+                    }
                 }
                 var m = poses[bone];
                 var point = new Vector3(m.M00 * x + m.M01 * y + m.M02 * z + m.M03,
@@ -184,20 +194,13 @@ public static partial class MeshEditor
             }
             if (variable)
             {
-                foreach (var (bone, weight) in positive!)
-                {
-                    uint quantized = checked((uint)Math.Clamp((int)MathF.Round(weight * 65535f), 0, 65535));
-                    if ((uint)bone > ushort.MaxValue)
-                        throw new InvalidDataException($"Bone index {bone} exceeds Unity's UInt16 variable-weight format.");
-                    variableWeights.Add((quantized << 16) | (uint)bone);
-                }
                 variableWeights[v + 1] = checked((uint)variableWeights.Count);
-                int topSlot = 0;
-                foreach (var (bone, _) in positive!.OrderByDescending(x => x.Weight).Take(4))
-                    indexData[v * 4 + topSlot++] = checked((uint)bone);
+                float topTotal = ranked[0] + ranked[1] + ranked[2] + ranked[3];
+                for (int slot = 0; slot < 4; slot++)
+                    topWeights[v * 4 + slot] = ranked[slot] / topTotal;
             }
         }
-        return new(poses, hashes, rootHash, min, max, indexData, variableWeights.ToArray());
+        return new(poses, hashes, rootHash, min, max, indexData, variableWeights.ToArray(), topWeights);
     }
 
     private static void WriteGeometryField(MemoryStream output, string field, MeshReplacementSpec spec, SkinPayload skin)
@@ -320,74 +323,8 @@ public static partial class MeshEditor
         return area > 0 ? (float)Math.Sqrt(surface / area) : 0;
     }
 
-    private static void ValidateGeometry(MeshReplacementSpec spec)
-    {
-        void Check(float[]? values, int width, string field)
-        {
-            if (values != null && (values.Length != checked(width * spec.VertexCount) || !values.All(float.IsFinite)))
-                throw new InvalidDataException($"Invalid mesh attribute {field}.");
-        }
-        Check(spec.Positions, 3, "POSITION");
-        Check(spec.Normals, 3, "NORMAL");
-        Check(spec.Tangents, 4, "TANGENT");
-        Check(spec.Colors, 4, "COLOR_0");
-        for (int i = 0; i < 8; i++) Check(spec.GetUV(i), 2, $"TEXCOORD_{i}");
-        var hashes = new HashSet<uint>();
-        foreach (var shape in spec.BlendShapes)
-        {
-            if (string.IsNullOrWhiteSpace(shape.Name) || !hashes.Add(UnityHash(shape.Name))
-                || shape is { Positions: null, Normals: null, Tangents: null })
-                throw new InvalidDataException("Invalid or ambiguous morph target.");
-            Check(shape.Positions, 3, shape.Name);
-            Check(shape.Normals, 3, shape.Name);
-            Check(shape.Tangents, 3, shape.Name);
-        }
-        int end = 0;
-        foreach (var sub in spec.SubMeshes)
-        {
-            if (sub.FirstIndex != end || sub.IndexCount == 0 || sub.IndexCount % 3 != 0
-                || (long)sub.FirstIndex + sub.IndexCount > spec.Indices.Length
-                || (long)sub.FirstVertex + sub.VertexCount > spec.VertexCount)
-                throw new InvalidDataException("Invalid submesh index or vertex range.");
-            for (int i = 0; i < sub.IndexCount; i++)
-            {
-                uint vertex = spec.Indices[end++];
-                if (vertex < sub.FirstVertex || vertex >= sub.FirstVertex + sub.VertexCount)
-                    throw new InvalidDataException("Vertex index lies outside its submesh.");
-            }
-        }
-        if (end != spec.Indices.Length) throw new InvalidDataException("Submeshes do not cover all indices.");
-        int width = spec.InfluencesPerVertex;
-        if (spec.BindPoses.Length != spec.BonePaths.Length || spec.BonePaths.Any(string.IsNullOrWhiteSpace)
-            || (spec.BindPoses.Length != 0) != (spec.BoneIndices != null)
-            || (spec.BoneIndices != null) != (spec.BoneWeights != null)
-            || width < 4 || width % 4 != 0)
-            throw new InvalidDataException("Inconsistent skin attributes, paths or bind poses.");
-        if (spec.BoneIndices == null) return;
-        foreach (var pose in spec.BindPoses)
-            for (int i = 0; i < 16; i++)
-                if (!float.IsFinite(pose[i])) throw new InvalidDataException("Non-finite bind pose.");
-        Check(spec.BoneWeights, width, "WEIGHTS");
-        if (spec.BoneIndices.Length != checked(spec.VertexCount * width) || spec.BoneIndices.Any(i => i >= spec.BindPoses.Length))
-            throw new InvalidDataException("Invalid joint array or joint outside bind pose range.");
-        for (int v = 0; v < spec.VertexCount; v++)
-        {
-            double sum = 0;
-            for (int i = 0; i < width; i++)
-            {
-                float weight = spec.BoneWeights![v * width + i];
-                if (weight < 0) throw new InvalidDataException("Negative skin weight.");
-                sum += weight;
-            }
-            if (Math.Abs(sum - 1) > 1e-5) throw new InvalidDataException("Skin weights must sum to one per vertex.");
-        }
-    }
-
     private static void VerifyDeformation(Mesh mesh, MeshReplacementSpec expected)
     {
-        for (int i = 0; i < 8; i++)
-            if (!mesh.GetUV(i).AsSpan().SequenceEqual(expected.GetUV(i)))
-                throw new InvalidDataException($"Edited UV{i} failed read-back verification.");
         var skin = BuildSkin(expected, mesh);
         if (!skin.Poses.AsSpan().SequenceEqual(mesh.m_BindPose) || !skin.BoneHashes.AsSpan().SequenceEqual(mesh.m_BoneNameHashes)
             || !skin.VariableWeights.AsSpan().SequenceEqual(mesh.m_VariableBoneCountWeights))
@@ -407,7 +344,8 @@ public static partial class MeshEditor
                     int start = variable ? checked((int)skin.VariableWeights[v] + j) : v * 4 + j;
                     uint joint = variable ? skin.VariableWeights[start] & 0xFFFFu : skin.IndexData[start];
                     float weight = variable ? (skin.VariableWeights[start] >> 16) / 65535f : expected.BoneWeights[start];
-                    if (actual.boneIndex[j] != joint || MathF.Abs(actual.weight[j] - weight) > 1e-5f)
+                    if (actual.boneIndex[j] != joint || !float.IsFinite(actual.weight[j])
+                        || actual.weight[j] != (variable ? weight : StoredValue(weight, (MeshHelper.VertexFormat)mesh.m_VertexData!.m_Channels[12].format)))
                         throw new InvalidDataException($"Edited skin weight changed at vertex {v}.");
                 }
             }

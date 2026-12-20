@@ -316,7 +316,8 @@ public static class AssetEditUseCases
         int meshIndex = 0,
         bool mergeAllMeshes = false,
         bool? writeToStreamedResS = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? resSFileName = null)
     {
         if (string.IsNullOrWhiteSpace(replacementGltfOrGlbPath))
         {
@@ -325,12 +326,12 @@ public static class AssetEditUseCases
 
         cancellationToken.ThrowIfCancellationRequested();
         var plan = EditedCopyEngine.Prepare(target, "Mesh", "edited_mesh");
-        var spec = GltfMeshImporter.LoadFromFile(replacementGltfOrGlbPath, meshIndex, mergeAllMeshes, writeToStreamedResS);
+        var spec = GltfMeshImporter.LoadFromFile(replacementGltfOrGlbPath, meshIndex, mergeAllMeshes, writeToStreamedResS, resSFileName);
         var outcome = EditedCopyEngine.Execute(
             plan,
             stage => stage.IsBundle
                 ? MeshEditor.WriteBundleEditedCopy(stage.FullSource, stage.SerializedEntryName, plan.Target.PathId, spec, stage.StagedEdited, stage.Compression)
-                : MeshEditor.WriteStandaloneEditedCopy(stage.StagedBackup, plan.Target.PathId, spec, stage.StagedEdited),
+                : MeshEditor.WriteStandaloneEditedCopy(stage.FullSource, plan.Target.PathId, spec, stage.StagedEdited),
             cancellationToken);
 
         var r = outcome.EditResult;

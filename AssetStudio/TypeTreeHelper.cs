@@ -465,7 +465,8 @@ namespace AssetStudio
             int[] nextSibling,
             int protoRefIdx,
             ObjectReader reader,
-            int depth)
+            int depth,
+            FieldVisitor? visitor)
         {
             ValidateDepth(depth + 1);
             GetManagedReferencesRegistryV1PrototypeInfo(
@@ -496,6 +497,8 @@ namespace AssetStudio
                 if (!string.IsNullOrEmpty(className))
                 {
                     var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
+                    if (visitor != null && refType?.m_Type?.m_Nodes is not { Count: > 0 })
+                        throw new InvalidDataException($"Unknown managed type {nsName}.{className} while locating serialized fields.");
                     if (refType?.m_Type?.m_Nodes is { Count: > 1 } refNodes)
                     {
                         var refNextSibling = GetNextSiblingTable(refNodes);
@@ -506,7 +509,7 @@ namespace AssetStudio
                                 r = refNextSibling[r] - 1;
                                 continue;
                             }
-                            SkipNodeCore(refNodes, refNextSibling, reader, ref r, depth + 2);
+                            SkipNodeCore(refNodes, refNextSibling, reader, ref r, depth + 2, visitor);
                         }
                         if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
                         {
@@ -1665,15 +1668,116 @@ namespace AssetStudio
             SkipNodeCore(nodes, nextSibling, reader, ref index, depth);
         }
 
-        private static void SkipNodeCore(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, int depth)
+        // A visitor returning true consumed the entire subtree, including its alignment.
+        internal delegate bool FieldVisitor(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, int index);
+
+        internal static void VisitFields(TypeTree tree, ObjectReader reader, FieldVisitor visitor)
+        {
+            using var limitsScope = new ReaderLimitsScope(null, reader);
+            using var resolver = new ReferencedTypeResolverScope(tree);
+            var nodes = tree.m_Nodes;
+            var next = GetNextSiblingTable(nodes);
+            for (int i = 1; i < nodes.Count; i++)
+                SkipNodeCore(nodes, next, reader, ref i, 0, visitor);
+            if ((nodes[0].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+        }
+
+        private static void VisitRegistryFrame(ObjectReader reader, int depth, FieldVisitor visitor)
+        {
+            ValidateDepth(depth);
+            long end = ReadRegistryFrameEnd(reader);
+            var frame = BoundedObjectReader(reader, end);
+            int typeCount = ReadRegistryCount(frame, 12);
+            var types = new (string Class, string Namespace, string Assembly)[typeCount];
+            for (int i = 0; i < types.Length; i++)
+            {
+                CheckObjectBytesAvailable(frame, 12);
+                string cls = frame.ReadAlignedString();
+                CheckObjectBytesAvailable(frame, 4);
+                string ns = frame.ReadAlignedString();
+                CheckObjectBytesAvailable(frame, 4);
+                string asm = frame.ReadAlignedString();
+                types[i] = (cls, ns, asm);
+            }
+
+            int count = ReadRegistryCount(frame, 16);
+            var entries = new (long Rid, int Type, uint Size)[count];
+            for (int i = 0; i < entries.Length; i++)
+                entries[i] = (frame.ReadInt64(), frame.ReadInt32(), frame.ReadUInt32());
+
+            foreach (var entry in entries)
+            {
+                CheckObjectBytesAvailable(frame, entry.Size);
+                long objectEnd = frame.Position + entry.Size;
+                if (entry.Type != -1)
+                {
+                    if ((uint)entry.Type >= (uint)types.Length)
+                        throw new InvalidDataException($"Invalid registry type index {entry.Type}.");
+                    var type = types[entry.Type];
+                    var tree = ResolveReferencedType(reader.assetsFile, type.Class, type.Namespace, type.Assembly)?.m_Type;
+                    if (tree?.m_Nodes is not { Count: > 0 } refNodes)
+                        throw new InvalidDataException($"Unknown managed type {type.Namespace}.{type.Class} while locating serialized fields.");
+                    var payload = BoundedObjectReader(frame, objectEnd);
+                    var siblings = GetNextSiblingTable(refNodes);
+                    for (int j = 1; j < refNodes.Count; j++)
+                        SkipNodeCore(refNodes, siblings, payload, ref j, depth + 1, visitor);
+                    if ((refNodes[0].m_MetaFlag & 0x4000) != 0) payload.AlignStream();
+                }
+                else if (entry.Rid != -2 || entry.Size != 0)
+                {
+                    throw new InvalidDataException($"Invalid untyped registry entry {entry.Rid}.");
+                }
+
+                if (frame.Position != objectEnd)
+                    throw new InvalidDataException($"Managed reference {entry.Rid} did not consume its declared size.");
+            }
+            if (frame.Position != end)
+                throw new InvalidDataException("Unexpected bytes in managed reference registry.");
+
+            static int ReadRegistryCount(ObjectReader input, int entrySize)
+            {
+                CheckObjectBytesAvailable(input, 4);
+                int count = input.ReadInt32();
+                ValidateCollectionCount(input, count, entrySize, "registry");
+                return count;
+            }
+
+            // Retain input.byteStart so visitors compute offsets relative to the owning object
+            // while byteSize clamps reads to endPosition.
+            static ObjectReader BoundedObjectReader(ObjectReader input, long endPosition)
+            {
+                if (endPosition < input.byteStart || endPosition > input.byteStart + input.byteSize)
+                    throw new InvalidDataException("Managed reference registry range exceeds owning object bounds.");
+                return new(input, input.assetsFile, new ObjectInfo
+                {
+                    byteStart = input.byteStart,
+                    byteSize = checked((uint)(endPosition - input.byteStart)),
+                    classID = (int)input.type,
+                    m_PathID = input.m_PathID
+                });
+            }
+        }
+
+        private static void SkipNodeCore(List<TypeTreeNode> nodes, int[] nextSibling, ObjectReader reader, ref int index, int depth,
+            FieldVisitor? visitor = null)
         {
             ValidateDepth(depth);
             var node = nodes[index];
             if (HasRegistryFrame(reader, node))
-                reader.Position = ReadRegistryFrameEnd(reader);
+            {
+                if (visitor != null)
+                    VisitRegistryFrame(reader, depth + 1, visitor);
+                else
+                    reader.Position = ReadRegistryFrameEnd(reader);
+            }
             var typeName = node.m_Type;
             bool align = (node.m_MetaFlag & 0x4000) != 0;
 
+            if (visitor != null && visitor(nodes, nextSibling, reader, index))
+            {
+                index = nextSibling[index] - 1;
+                return;
+            }
             if (TryGetFixedPrimitiveByteSize(node, out int scalarBytes))
             {
                 AdvanceObjectBytes(reader, scalarBytes);
@@ -1716,8 +1820,8 @@ namespace AssetStudio
                                 long posBefore = reader.Position;
                                 int tmp1 = firstIndex;
                                 int tmp2 = secondIndex;
-                                SkipNodeCore(nodes, nextSibling, reader, ref tmp1, depth + 1);
-                                SkipNodeCore(nodes, nextSibling, reader, ref tmp2, depth + 1);
+                                SkipNodeCore(nodes, nextSibling, reader, ref tmp1, depth + 1, visitor);
+                                SkipNodeCore(nodes, nextSibling, reader, ref tmp2, depth + 1, visitor);
                                 if (pairAlign)
                                 {
                                     reader.AlignStream();
@@ -1750,13 +1854,13 @@ namespace AssetStudio
                                 }
                                 if (regVersion == 1)
                                 {
-                                    SkipManagedReferencesRegistryV1(nodes, nextSibling, protoRefIdx, reader, depth);
+                                    SkipManagedReferencesRegistryV1(nodes, nextSibling, protoRefIdx, reader, depth, visitor);
                                 }
                                 else
                                 {
                                     for (int j = nextSibling[versionIdx]; j < regEnd; j++)
                                     {
-                                        SkipNodeCore(nodes, nextSibling, reader, ref j, depth + 1);
+                                        SkipNodeCore(nodes, nextSibling, reader, ref j, depth + 1, visitor);
                                     }
                                 }
                                 break;
@@ -1797,6 +1901,8 @@ namespace AssetStudio
                                     if (!string.IsNullOrEmpty(className) && rid != -2)
                                     {
                                         var refType = ResolveReferencedType(reader.assetsFile, className, nsName, asmName);
+                                        if (visitor != null && refType?.m_Type?.m_Nodes is not { Count: > 0 })
+                                            throw new InvalidDataException($"Unknown managed type {nsName}.{className} while locating serialized fields.");
                                         if (refType?.m_Type?.m_Nodes is { Count: > 1 } refNodes)
                                         {
                                             var refNextSibling = GetNextSiblingTable(refNodes);
@@ -1807,7 +1913,7 @@ namespace AssetStudio
                                                     r = refNextSibling[r] - 1;
                                                     continue;
                                                 }
-                                                SkipNodeCore(refNodes, refNextSibling, reader, ref r, depth + 2);
+                                                SkipNodeCore(refNodes, refNextSibling, reader, ref r, depth + 2, visitor);
                                             }
                                             if ((refNodes[0].m_MetaFlag & 0x4000) != 0)
                                             {
@@ -1832,7 +1938,7 @@ namespace AssetStudio
                                 }
                                 else
                                 {
-                                    SkipNodeCore(nodes, nextSibling, reader, ref j, depth + 1);
+                                    SkipNodeCore(nodes, nextSibling, reader, ref j, depth + 1, visitor);
                                 }
                             }
                             break;
@@ -1875,7 +1981,7 @@ namespace AssetStudio
                                     {
                                         long posBefore = reader.Position;
                                         int tmp = elemIndex;
-                                        SkipNodeCore(nodes, nextSibling, reader, ref tmp, depth + 1);
+                                        SkipNodeCore(nodes, nextSibling, reader, ref tmp, depth + 1, visitor);
                                         if (j == 0 && reader.Position == posBefore)
                                             ValidateEmptyCollectionCount(size, "Array");
                                     }
@@ -1888,7 +1994,7 @@ namespace AssetStudio
                                 index = childEnd - 1;
                                 for (int j = childStart; j < childEnd; j++)
                                 {
-                                    SkipNodeCore(nodes, nextSibling, reader, ref j, depth + 1);
+                                    SkipNodeCore(nodes, nextSibling, reader, ref j, depth + 1, visitor);
                                 }
                             }
                             break;

@@ -68,6 +68,7 @@ namespace AssetStudio
 
     public sealed class SceneConversionOptions
     {
+        public IReadOnlyList<AnimationClip> SelectedClips { get; init; } = [];
         public SceneLodExportMode LodExportMode { get; init; } = SceneLodExportMode.Lod0Only;
         public bool IncludeCamerasAndLights { get; init; } = true;
         public bool SkipDisabledCamerasAndLights { get; init; } = true;
@@ -369,6 +370,12 @@ namespace AssetStudio
             ArgumentNullException.ThrowIfNull(rootGameObjects);
 
             var effectiveOptions = sceneOptions ?? new SceneConversionOptions();
+            if (!includeAnimations && effectiveOptions.SelectedClips.Count != 0)
+                throw new ArgumentException("Selected animation clips require animation export.", nameof(sceneOptions));
+            bool discoverClips = includeAnimations && effectiveOptions.SelectedClips.Count == 0;
+            HashSet<AnimationClip>? selectedClips = effectiveOptions.SelectedClips.Count > 0
+                ? new HashSet<AnimationClip>(effectiveOptions.SelectedClips)
+                : null;
             var converter = new ModelConverter(imageFormat, textureResolver)
             {
                 meshResolver = meshResolver,
@@ -402,7 +409,7 @@ namespace AssetStudio
                     // eager ProcessAssets pass, so link Transform / MeshFilter / Renderer components for the whole subtree.
                     HydrateGameObjectHierarchy(go);
 
-                    if (includeAnimations && go.m_Animator != null)
+                    if (discoverClips && go.m_Animator != null)
                     {
                         converter.CollectAnimationClip(go.m_Animator);
                     }
@@ -448,6 +455,8 @@ namespace AssetStudio
                             visitedRenderers,
                             includeInactive,
                             includeAnimations,
+                            discoverClips,
+                            selectedClips,
                             skipDisabledRenderers,
                             effectiveOptions,
                             sceneMeshSlots,
@@ -544,6 +553,8 @@ namespace AssetStudio
 
                 if (includeAnimations)
                 {
+                    foreach (var clip in effectiveOptions.SelectedClips)
+                        converter.animationClipHashSet.Add(clip);
                     if (converter.avatar == null)
                     {
                         for (int i = 0; i < totalRoots; i++)
@@ -630,6 +641,8 @@ namespace AssetStudio
             HashSet<Transform> visited,
             bool includeInactive,
             bool includeAnimations,
+            bool discoverClips,
+            HashSet<AnimationClip>? selectedClips,
             bool skipDisabledRenderers,
             SceneConversionOptions sceneOptions,
             List<ImportedMesh?> sceneMeshSlots,
@@ -690,7 +703,7 @@ namespace AssetStudio
                     ExtractCamerasAndLightsFromGameObject(m_GameObject, targetFrame, sceneOptions.SkipDisabledCamerasAndLights);
                 }
 
-                if (includeAnimations && m_GameObject.m_Animation != null)
+                if (includeAnimations && m_GameObject.m_Animation?.m_Animations != null)
                 {
                     foreach (var animation in m_GameObject.m_Animation.m_Animations)
                     {
@@ -710,14 +723,17 @@ namespace AssetStudio
                                 }
                             }
                         }
-                        if (animationClip != null)
+                        if (animationClip != null && (discoverClips || (selectedClips?.Contains(animationClip) ?? false)))
                         {
                             var transformPath = GetTransformPath(m_Transform);
                             if (transformPath != null && !boundAnimationPathDic.ContainsKey(animationClip))
                             {
                                 boundAnimationPathDic.Add(animationClip, transformPath);
                             }
-                            animationClipHashSet.Add(animationClip);
+                            if (discoverClips)
+                            {
+                                animationClipHashSet.Add(animationClip);
+                            }
                         }
                     }
                 }
@@ -755,6 +771,8 @@ namespace AssetStudio
                         visited,
                         includeInactive,
                         includeAnimations,
+                        discoverClips,
+                        selectedClips,
                         skipDisabledRenderers,
                         sceneOptions,
                         sceneMeshSlots,

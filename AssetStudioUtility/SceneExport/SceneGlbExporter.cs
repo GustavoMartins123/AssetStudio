@@ -31,6 +31,7 @@ public sealed class SceneGlbExportOptions
     public required string OutputPath { get; init; }
     public bool RelativeManifestPaths { get; init; }
     public IReadOnlyList<Material> SelectedMaterials { get; init; } = [];
+    public IReadOnlyList<AnimationClip> SelectedClips { get; init; } = [];
     public IReadOnlyList<Texture2D> SelectedTextures { get; init; } = [];
     public string SceneName { get; init; } = "Scene";
     public string ScenePath { get; init; } = string.Empty;
@@ -1548,6 +1549,7 @@ public class SceneGlbExporter
                 : options.MaxScriptSpawnInstances;
             var conversionOptions = new SceneConversionOptions
             {
+                SelectedClips = options.SelectedClips,
                 LodExportMode = options.LodMode,
                 IncludeCamerasAndLights = options.ExportCamerasAndLights,
                 SkipDisabledCamerasAndLights = options.SkipDisabledRenderers,

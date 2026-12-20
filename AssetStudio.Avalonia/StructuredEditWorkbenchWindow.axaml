@@ -314,8 +314,9 @@
                                     </StackPanel>
                                 </Border>
 
-                                <!-- Serialized TypeTree Fields Table -->
-                                <Border Grid.Row="4"
+                                <TabControl Grid.Row="4">
+                                <TabItem Header="Fields">
+                                <Border
                                         BorderBrush="{DynamicResource SystemControlBorderBackgroundBrush}"
                                         BorderThickness="1"
                                         CornerRadius="4">
@@ -373,6 +374,52 @@
                                         </ListBox>
                                     </Grid>
                                 </Border>
+
+                                </TabItem>
+                                <TabItem Header="Reference graph" IsVisible="{Binding HasManagedGraph}">
+                                    <Grid RowDefinitions="Auto,*,Auto" RowSpacing="6">
+                                        <TextBlock Text="{Binding ManagedGraph.Summary}" FontSize="11" TextWrapping="Wrap" />
+                                        <Grid Grid.Row="1" ColumnDefinitions="0.8*,1.5*" ColumnSpacing="8">
+                                            <ListBox ItemsSource="{Binding ManagedGraph.Nodes}"
+                                                     SelectedItem="{Binding ManagedGraph.Selected, Mode=TwoWay}">
+                                                <ListBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="vm:ManagedReferenceNodeEditor">
+                                                        <TextBlock Text="{Binding Label}" FontSize="11.5" TextWrapping="Wrap" />
+                                                    </DataTemplate>
+                                                </ListBox.ItemTemplate>
+                                            </ListBox>
+                                            <Grid Grid.Column="1" RowDefinitions="Auto,*" RowSpacing="5">
+                                                <StackPanel IsVisible="{Binding ManagedGraph.Selected.IsInstance}" Spacing="3">
+                                                    <TextBlock Text="Type and source values" FontWeight="SemiBold" FontSize="11" />
+                                                    <ComboBox ItemsSource="{Binding ManagedGraph.Templates}"
+                                                              SelectedItem="{Binding ManagedGraph.Selected.Template, Mode=TwoWay}"
+                                                              HorizontalAlignment="Stretch" FontSize="11"
+                                                              ToolTip.Tip="Choose a registered type and copy its fields and links. The selected node keeps its ID." />
+                                                </StackPanel>
+                                                <ListBox Grid.Row="1" ItemsSource="{Binding ManagedGraph.Selected.Fields}"
+                                                         Background="Transparent" BorderThickness="0">
+                                                    <ListBox.ItemTemplate>
+                                                        <DataTemplate x:DataType="vm:ManagedReferenceField">
+                                                            <Grid RowDefinitions="Auto,Auto" RowSpacing="2">
+                                                                <TextBlock Text="{Binding Path}" FontSize="11" TextWrapping="Wrap" />
+                                                                <TextBox Grid.Row="1" IsVisible="{Binding IsScalar}"
+                                                                         Text="{Binding Text, Mode=TwoWay}" FontSize="11.5" />
+                                                                <Grid Grid.Row="1" IsVisible="{Binding IsLink}" ColumnDefinitions="*,Auto" ColumnSpacing="4">
+                                                                    <ComboBox ItemsSource="{Binding Targets}"
+                                                                              SelectedItem="{Binding Target, Mode=TwoWay}"
+                                                                              HorizontalAlignment="Stretch" FontSize="11" />
+                                                                    <Button Grid.Column="1" Content="Go to" Command="{Binding FollowCommand}" FontSize="11" />
+                                                                </Grid>
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ListBox.ItemTemplate>
+                                                </ListBox>
+                                            </Grid>
+                                        </Grid>
+                                        <Button Grid.Row="2" HorizontalAlignment="Right" Content="Stage graph" Command="{Binding StageGraphCommand}" />
+                                    </Grid>
+                                </TabItem>
+                                </TabControl>
 
                                 <!-- Validation Feedback -->
                                 <Border Grid.Row="5"

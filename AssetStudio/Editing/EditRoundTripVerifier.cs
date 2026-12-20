@@ -1799,6 +1799,11 @@ public static class EditRoundTripVerifier
                     return TransformGameObjectEditor.PatchTransformSerializedFileBytes(currentBytes, pathId, spec);
                 }
 
+            case AssetEditCommandKind.ModifyManagedReferences:
+                return ManagedReferenceEditor.PatchSerializedFileBytes(currentBytes, pathId, ClassIDType.MonoBehaviour,
+                    command.AfterState.TypedValue as ManagedReferenceEditSpec
+                        ?? throw new InvalidDataException("Missing managed reference graph edits."));
+
             case AssetEditCommandKind.ModifyMonoBehaviourField:
                 {
                     if (command.AfterState.TypedValue is not IReadOnlyList<MonoBehaviourFieldPatch> patches)

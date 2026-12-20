@@ -104,7 +104,6 @@ public static class BatchAssetEditor
 
         byte[] currentBytes = ReadBoundedFile(sourcePath);
         string sourceDir = Path.GetDirectoryName(sourcePath) ?? string.Empty;
-        string outputDir = Path.GetDirectoryName(outputPath) ?? string.Empty;
         string defaultResSName = Path.GetFileName(outputPath) + ".resS";
         string defaultResourceName = DeriveDefaultStandaloneResourceName(outputPath);
 
@@ -167,40 +166,9 @@ public static class BatchAssetEditor
             verifications[(string.Empty, op.PathId)] = verification;
         }
 
-        var sidecarDestPaths = new List<string>(modifiedSidecarOrder.Count);
-        foreach (string sidecarFile in modifiedSidecarOrder)
-        {
-            string destPath = Path.Combine(outputDir, sidecarFile);
-            if (File.Exists(destPath))
-            {
-                throw new IOException($"Sidecar output already exists: '{destPath}'.");
-            }
-            sidecarDestPaths.Add(destPath);
-        }
-
-        var writtenSidecars = new List<string>(sidecarDestPaths.Count);
-        try
-        {
-            for (int i = 0; i < modifiedSidecarOrder.Count; i++)
-            {
-                string sidecarFile = modifiedSidecarOrder[i];
-                string destPath = sidecarDestPaths[i];
-                TextAssetEditor.WriteNewFile(destPath, workingSidecars[sidecarFile]);
-                writtenSidecars.Add(destPath);
-            }
-
-            TextAssetEditor.WriteNewFile(outputPath, currentBytes);
-            VerifyBatchOnDisk(outputPath, isBundle: false, verifications.Values);
-        }
-        catch
-        {
-            try { if (File.Exists(outputPath)) File.Delete(outputPath); } catch { }
-            foreach (string sidecar in writtenSidecars)
-            {
-                try { if (File.Exists(sidecar)) File.Delete(sidecar); } catch { }
-            }
-            throw;
-        }
+        var writtenSidecars = WriteVerifiedStandaloneCopy(outputPath, currentBytes,
+            modifiedSidecarOrder.Select(name => (name, workingSidecars[name])),
+            () => VerifyBatchOnDisk(outputPath, isBundle: false, verifications.Values));
 
         return new BatchEditResult(
             OutputFilePath: outputPath,
@@ -209,6 +177,51 @@ public static class BatchAssetEditor
             SidecarPaths: writtenSidecars,
             BundleRepackResult: null,
             AppliedOperations: summaries);
+    }
+
+    internal static List<string> WriteVerifiedStandaloneCopy(string outputPath, byte[] serialized,
+        IEnumerable<(string Name, byte[] Bytes)> sidecars, Action verify)
+    {
+        string directory = Path.GetDirectoryName(outputPath)!;
+        var destinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { outputPath };
+        var pending = new List<(string Path, byte[] Bytes)>();
+        foreach (var (name, bytes) in sidecars)
+        {
+            if (string.IsNullOrWhiteSpace(name) || name != Path.GetFileName(name) || name is "." or "..")
+                throw new InvalidDataException($"Invalid standalone sidecar name '{name}'.");
+            string path = Path.Combine(directory, name);
+            if (!destinations.Add(path) || File.Exists(path) || Directory.Exists(path))
+                throw new IOException($"Sidecar output already exists or collides: '{path}'.");
+            pending.Add((path, bytes));
+        }
+
+        var written = new List<string>(pending.Count + 1);
+        try
+        {
+            foreach (var (path, bytes) in pending)
+            {
+                TextAssetEditor.WriteNewFile(path, bytes);
+                written.Add(path);
+            }
+            TextAssetEditor.WriteNewFile(outputPath, serialized);
+            written.Add(outputPath);
+            verify();
+            written.RemoveAt(written.Count - 1);
+            return written;
+        }
+        catch (Exception failure)
+        {
+            // Delete only files whose exclusive rename succeeded, never an output
+            // created by another writer between preflight and publication.
+            List<Exception>? failures = null;
+            for (int i = written.Count - 1; i >= 0; i--)
+            {
+                try { File.Delete(written[i]); }
+                catch (Exception cleanup) { (failures ??= [failure]).Add(cleanup); }
+            }
+            if (failures != null) throw new AggregateException("Standalone edit rollback failed.", failures);
+            throw;
+        }
     }
 
     public static BatchEditResult WriteBundleBatchEditedCopy(
@@ -399,10 +412,9 @@ public static class BatchAssetEditor
                             if (relocation.RemovesUnusedResource)
                             {
                                 removedResources.Add(key);
-                                workingEntries[key] = Array.Empty<byte>();
                                 if (sidecarEntrySet.Remove(key)) sidecarEntryPaths.Remove(key);
                             }
-                            else workingEntries[key] = relocation.NewBytes;
+                            workingEntries[key] = relocation.NewBytes;
                             modifiedEntrySet.Add(key);
                         }
                     }
@@ -460,7 +472,8 @@ public static class BatchAssetEditor
         BatchEditOperation Operation,
         bool? ExpectedStreamed = null,
         string? ExpectedClipName = null,
-        float? ExpectedSampleRate = null);
+        float? ExpectedSampleRate = null,
+        MeshEditor.VertexWriteProof? MeshProof = null);
 
     private static byte[] ApplySingleOperation(
         byte[] currentSerializedBytes,
@@ -560,16 +573,15 @@ public static class BatchAssetEditor
                         bundleEntryName,
                         archive == null ? resolveSidecar : archive.Resolve,
                         defaultResSFileName,
+                        out var meshProof,
                         out bool wroteStreamed,
-                        out string? resSName,
-                        out byte[]? updatedResSBytes,
+                        out var plan,
                         archive);
 
-                    if (!string.IsNullOrEmpty(resSName))
+                    foreach (var sidecar in plan.Sidecars)
                     {
-                        if (updatedResSBytes != null) storeSidecar(resSName, updatedResSBytes);
-                        else if (!wroteStreamed && archive == null) storeSidecar(resSName, Array.Empty<byte>());
-                        else throw new InvalidDataException($"Missing .resS contents for '{resSName}'.");
+                        if (sidecar.RemovesUnusedResource && archive != null) archive.Relocations.Add(sidecar);
+                        else storeSidecar(sidecar.EntryPath, sidecar.NewBytes);
                     }
 
                     summary = new BatchOperationSummary(
@@ -579,7 +591,7 @@ public static class BatchAssetEditor
                         string.Create(
                             CultureInfo.InvariantCulture,
                             $"{meshOp.Spec.VertexCount:N0} verts, {meshOp.Spec.Indices.Length / 3:N0} tris, {meshOp.Spec.SubMeshes.Length} submesh(es), streamed={wroteStreamed}"));
-                    verification = new VerificationTarget(bundleEntryName, meshOp, ExpectedStreamed: wroteStreamed);
+                    verification = new VerificationTarget(bundleEntryName, meshOp, ExpectedStreamed: wroteStreamed, MeshProof: meshProof);
                     return edited;
                 }
 
@@ -689,7 +701,7 @@ public static class BatchAssetEditor
 
         foreach (var target in targets)
         {
-            SerializedFile sf = ResolveVerificationFile(am, isBundle, target.SerializedEntryName);
+            SerializedFile sf = MeshEditor.ResolveVerificationFile(am, outputPath, isBundle ? target.SerializedEntryName : null);
             long pathId = target.Operation.PathId;
 
             switch (target.Operation)
@@ -746,22 +758,7 @@ public static class BatchAssetEditor
                     {
                         var mesh = sf.Objects.OfType<Mesh>().SingleOrDefault(m => m.m_PathID == pathId)
                             ?? throw new InvalidDataException($"Edited Mesh PathID {pathId} not found during batch read-back verification.");
-                        mesh.EnsureProcessed();
-                        if (mesh.m_VertexCount != meshOp.Spec.VertexCount
-                            || mesh.m_SubMeshes.Length != meshOp.Spec.SubMeshes.Length
-                            || mesh.m_Indices.Count != meshOp.Spec.Indices.Length
-                            || mesh.m_Vertices == null
-                            || mesh.m_Vertices.Length < meshOp.Spec.Positions.Length)
-                        {
-                            throw new InvalidDataException($"Edited Mesh PathID {pathId} geometry counts failed batch read-back verification.");
-                        }
-                        for (int i = 0; i < Math.Min(9, meshOp.Spec.Positions.Length); i++)
-                        {
-                            if (MathF.Abs(mesh.m_Vertices[i] - meshOp.Spec.Positions[i]) > 1e-4f)
-                            {
-                                throw new InvalidDataException($"Edited Mesh PathID {pathId} vertex verification failed at float index {i}.");
-                            }
-                        }
+                        MeshEditor.VerifyReadBack(mesh, meshOp.Spec, target.MeshProof);
                         break;
                     }
 
@@ -837,20 +834,6 @@ public static class BatchAssetEditor
                     }
             }
         }
-    }
-
-    private static SerializedFile ResolveVerificationFile(AssetsManager am, bool isBundle, string? serializedEntryName)
-    {
-        if (!isBundle || string.IsNullOrWhiteSpace(serializedEntryName))
-        {
-            return am.assetsFileList[0];
-        }
-
-        string fileOnly = Path.GetFileName(serializedEntryName);
-        return am.assetsFileList.FirstOrDefault(sf =>
-                string.Equals(sf.fileName, serializedEntryName, StringComparison.Ordinal)
-                || string.Equals(sf.fileName, fileOnly, StringComparison.OrdinalIgnoreCase))
-            ?? throw new InvalidDataException($"Serialized entry '{serializedEntryName}' not found during batch read-back verification.");
     }
 
     private static void ValidateOperations(IReadOnlyList<BatchEditOperation> operations)

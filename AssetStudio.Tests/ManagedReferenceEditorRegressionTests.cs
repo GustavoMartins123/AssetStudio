@@ -15,7 +15,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
-public sealed class ManagedReferenceEditorRegressionTests
+public sealed partial class ManagedReferenceEditorRegressionTests
 {
     private const int Align4Flag = 0x4000;
     private const long TargetPathId = 1001L;
@@ -719,6 +719,230 @@ public sealed class ManagedReferenceEditorRegressionTests
 
         Assert.Contains(vm.EditableFields, f => f.FieldPath == "shape.rid");
         Assert.Contains(vm.EditableFields, f => f.FieldPath == "shapes[0].rid");
+    }
+
+    [Fact]
+    public void RegistryV2_AtomicRemoveAddAndHostLinkRewireWithCycles_SucceedsAndVerifies()
+    {
+        var linkNodeSchema = MakePayloadSchema("LinkNode",
+            new TypeTreeNode("ManagedReference", "next", 1, false),
+            new TypeTreeNode("SInt64", "rid", 2, false) { m_ByteSize = 8 },
+            new TypeTreeNode("string", "tag", 1, false),
+            new TypeTreeNode("Array", "Array", 2, true) { m_MetaFlag = Align4Flag },
+            new TypeTreeNode("int", "size", 3, false) { m_ByteSize = 4 },
+            new TypeTreeNode("char", "data", 3, false) { m_ByteSize = 1 });
+
+        var hostTree = MakeHostTree(
+            registryVersion: 2,
+            extraHostFields: new[]
+            {
+                new TypeTreeNode("ManagedReference", "primary", 1, false),
+                new TypeTreeNode("SInt64", "rid", 2, false) { m_ByteSize = 8 },
+                new TypeTreeNode("vector", "aliases", 1, false),
+                new TypeTreeNode("Array", "Array", 2, true) { m_MetaFlag = Align4Flag },
+                new TypeTreeNode("int", "size", 3, false) { m_ByteSize = 4 },
+                new TypeTreeNode("ManagedReference", "data", 3, false),
+                new TypeTreeNode("SInt64", "rid", 4, false) { m_ByteSize = 8 },
+                new TypeTreeNode("Holder", "holder", 1, false),
+                new TypeTreeNode("ManagedReference", "target", 2, false),
+                new TypeTreeNode("SInt64", "rid", 3, false) { m_ByteSize = 8 }
+            });
+
+        byte[] objectBytes = BuildObjectBytes(ms =>
+        {
+            WriteInt64LE(ms, 200);
+            WriteInt32LE(ms, 2);
+            WriteInt64LE(ms, 100);
+            WriteInt64LE(ms, 200);
+            WriteInt64LE(ms, 200);
+
+            WriteInt32LE(ms, 2);
+            WriteInt32LE(ms, 2);
+            WriteInt64LE(ms, 100);
+            WriteAlignedStringLE(ms, "LinkNode", 0);
+            WriteAlignedStringLE(ms, "Game", 0);
+            WriteAlignedStringLE(ms, "GameAsm", 0);
+            WriteInt64LE(ms, 200);
+            WriteAlignedStringLE(ms, "n100", 0);
+
+            WriteInt64LE(ms, 200);
+            WriteAlignedStringLE(ms, "LinkNode", 0);
+            WriteAlignedStringLE(ms, "Game", 0);
+            WriteAlignedStringLE(ms, "GameAsm", 0);
+            WriteInt64LE(ms, 100);
+            WriteAlignedStringLE(ms, "n200", 0);
+        });
+
+        byte[] fileBytes = BuildSerializedFileV22(
+            hostTree,
+            new[] { new RefTypeSpec("LinkNode", "Game", "GameAsm", linkNodeSchema) },
+            objectBytes);
+
+        // Removing a RID still referenced by host links without rewiring must fail closed.
+        Assert.Throws<InvalidDataException>(() =>
+            MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+                fileBytes,
+                TargetPathId,
+                new ManagedReferenceEditSpec(new[]
+                {
+                    new ManagedReferenceRecordEdit(100, DataJson: """{"next":{"rid":100},"tag":"n100"}"""),
+                    new ManagedReferenceRecordEdit(200, Remove: true)
+                })));
+
+        // Atomic remove + host-link rewiring to an existing node and Null.
+        byte[] afterRemove = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            fileBytes,
+            TargetPathId,
+            new ManagedReferenceEditSpec(
+                new[]
+                {
+                    new ManagedReferenceRecordEdit(100, DataJson: """{"next":{"rid":100},"tag":"n100-self"}"""),
+                    new ManagedReferenceRecordEdit(200, Remove: true)
+                },
+                new[]
+                {
+                    new ManagedReferenceHostLinkEdit("primary", 100),
+                    new ManagedReferenceHostLinkEdit("aliases[1]", -2),
+                    new ManagedReferenceHostLinkEdit("holder.target", 100)
+                }));
+
+        var (sf1, _, parsed1) = ReadBackTarget(afterRemove);
+        var layout1 = ManagedReferenceEditLayout.Resolve(sf1, hostTree, parsed1)!;
+        Assert.Equal(new[] { 100L }, layout1.Entries.Select(e => e.Rid));
+        Assert.True(layout1.HasCycles);
+        Assert.Equal("n100-self", layout1.Entries.Single(e => e.Rid == 100).Data["tag"]);
+        Assert.Contains(layout1.Links, l => l.SourceRid == null && l.FieldPath == "primary" && l.TargetRid == 100);
+        Assert.Contains(layout1.Links, l => l.SourceRid == null && l.FieldPath == "aliases[0]" && l.TargetRid == 100);
+        Assert.Contains(layout1.Links, l => l.SourceRid == null && l.FieldPath == "aliases[1]" && l.TargetRid == -2);
+        Assert.Contains(layout1.Links, l => l.SourceRid == null && l.FieldPath == "holder.target" && l.TargetRid == 100);
+
+        // Atomic add + host-link rewiring to the newly added node.
+        byte[] afterAdd = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            afterRemove,
+            TargetPathId,
+            new ManagedReferenceEditSpec(
+                new[]
+                {
+                    new ManagedReferenceRecordEdit(300, "LinkNode", "Game", "GameAsm", """{"next":{"rid":100},"tag":"n300"}""")
+                },
+                new[]
+                {
+                    new ManagedReferenceHostLinkEdit("aliases[1]", 300)
+                }));
+
+        var (sf2, _, parsed2) = ReadBackTarget(afterAdd);
+        var layout2 = ManagedReferenceEditLayout.Resolve(sf2, hostTree, parsed2)!;
+        Assert.Equal(new[] { 100L, 300L }, layout2.Entries.Select(e => e.Rid).OrderBy(x => x));
+        Assert.Contains(layout2.Links, l => l.SourceRid == null && l.FieldPath == "aliases[1]" && l.TargetRid == 300);
+        Assert.Contains(layout2.Links, l => l.SourceRid == 300 && l.FieldPath == "next" && l.TargetRid == 100);
+
+        // Simultaneous add + remove + update + host-link rewiring + cycle.
+        byte[] afterSwap = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            afterAdd,
+            TargetPathId,
+            new ManagedReferenceEditSpec(
+                new[]
+                {
+                    new ManagedReferenceRecordEdit(100, DataJson: """{"next":{"rid":400},"tag":"n100-cycle"}"""),
+                    new ManagedReferenceRecordEdit(300, Remove: true),
+                    new ManagedReferenceRecordEdit(400, "LinkNode", "Game", "GameAsm", """{"next":{"rid":100},"tag":"n400"}""")
+                },
+                new[]
+                {
+                    new ManagedReferenceHostLinkEdit("primary", 400),
+                    new ManagedReferenceHostLinkEdit("aliases[1]", 400),
+                    new ManagedReferenceHostLinkEdit("holder.target", -2)
+                }));
+
+        var (sf3, _, parsed3) = ReadBackTarget(afterSwap);
+        var layout3 = ManagedReferenceEditLayout.Resolve(sf3, hostTree, parsed3)!;
+        Assert.Equal(new[] { 100L, 400L }, layout3.Entries.Select(e => e.Rid).OrderBy(x => x));
+        Assert.True(layout3.HasCycles);
+        Assert.Equal("n100-cycle", layout3.Entries.Single(e => e.Rid == 100).Data["tag"]);
+        Assert.Equal("n400", layout3.Entries.Single(e => e.Rid == 400).Data["tag"]);
+        Assert.Contains(layout3.Links, l => l.SourceRid == null && l.FieldPath == "primary" && l.TargetRid == 400);
+        Assert.Contains(layout3.Links, l => l.SourceRid == null && l.FieldPath == "aliases[0]" && l.TargetRid == 100);
+        Assert.Contains(layout3.Links, l => l.SourceRid == null && l.FieldPath == "aliases[1]" && l.TargetRid == 400);
+        Assert.Contains(layout3.Links, l => l.SourceRid == null && l.FieldPath == "holder.target" && l.TargetRid == -2);
+        Assert.Contains(layout3.Links, l => l.SourceRid == 100 && l.FieldPath == "next" && l.TargetRid == 400);
+        Assert.Contains(layout3.Links, l => l.SourceRid == 400 && l.FieldPath == "next" && l.TargetRid == 100);
+
+        // Host-link-only edit preserves the registry untouched.
+        byte[] afterHostOnly = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            afterSwap,
+            TargetPathId,
+            new ManagedReferenceEditSpec(
+                Array.Empty<ManagedReferenceRecordEdit>(),
+                new[]
+                {
+                    new ManagedReferenceHostLinkEdit("holder.target", 100)
+                }));
+
+        var (sf4, _, parsed4) = ReadBackTarget(afterHostOnly);
+        var layout4 = ManagedReferenceEditLayout.Resolve(sf4, hostTree, parsed4)!;
+        Assert.Equal(new[] { 100L, 400L }, layout4.Entries.Select(e => e.Rid).OrderBy(x => x));
+        Assert.Contains(layout4.Links, l => l.SourceRid == null && l.FieldPath == "holder.target" && l.TargetRid == 100);
+    }
+
+    [Fact]
+    public void RegistryV1_AtomicTailRemoveAndHostLinkRewireToNull_SucceedsAndVerifies()
+    {
+        var linkSchema = MakePayloadSchema("LinkV1",
+            new TypeTreeNode("ManagedReference", "next", 1, false),
+            new TypeTreeNode("int", "id", 2, false) { m_ByteSize = 4 });
+
+        var hostTree = MakeHostTree(
+            registryVersion: 1,
+            extraHostFields: new[]
+            {
+                new TypeTreeNode("ManagedReference", "primary", 1, false),
+                new TypeTreeNode("int", "id", 2, false) { m_ByteSize = 4 },
+                new TypeTreeNode("ManagedReference", "secondary", 1, false),
+                new TypeTreeNode("int", "id", 2, false) { m_ByteSize = 4 }
+            });
+
+        byte[] objectBytes = BuildObjectBytes(ms =>
+        {
+            WriteInt32LE(ms, 0);
+            WriteInt32LE(ms, 1);
+            WriteInt32LE(ms, 1);
+            WriteV1Record(ms, "LinkV1", "Game", "GameAsm", () => WriteInt32LE(ms, 1));
+            WriteV1Record(ms, "LinkV1", "Game", "GameAsm", () => WriteInt32LE(ms, 0));
+            WriteAlignedStringLE(ms, "Terminus", 0);
+            WriteAlignedStringLE(ms, "UnityEngine.DMAT", 0);
+            WriteAlignedStringLE(ms, "FAKE_ASM", 0);
+        });
+
+        byte[] fileBytes = BuildSerializedFileV22(
+            hostTree,
+            new[] { new RefTypeSpec("LinkV1", "Game", "GameAsm", linkSchema) },
+            objectBytes);
+
+        byte[] patched = MonoBehaviourFieldEditor.PatchManagedReferenceSerializedFileBytes(
+            fileBytes,
+            TargetPathId,
+            new ManagedReferenceEditSpec(
+                new[]
+                {
+                    new ManagedReferenceRecordEdit(0, DataJson: """{"next":{"id":-2}}"""),
+                    new ManagedReferenceRecordEdit(1, Remove: true)
+                },
+                new[]
+                {
+                    new ManagedReferenceHostLinkEdit("secondary", -2)
+                }));
+
+        var (sf, _, parsed) = ReadBackTarget(patched);
+        var layout = ManagedReferenceEditLayout.Resolve(sf, hostTree, parsed)!;
+        Assert.Equal(1, layout.Version);
+        Assert.Equal(new[] { 0L }, layout.Entries.Select(e => e.Rid));
+        Assert.Contains(layout.Links, l => l.SourceRid == null && l.FieldPath == "primary" && l.TargetRid == 0);
+        Assert.Contains(layout.Links, l => l.SourceRid == null && l.FieldPath == "secondary" && l.TargetRid == -2);
+        Assert.Contains(layout.Links, l => l.SourceRid == 0 && l.FieldPath == "next" && l.TargetRid == -2);
+
+        var graph = new ManagedReferenceGraphViewModel(layout, layout, null);
+        Assert.Equal(-2L, graph.Nodes[0].Fields.Single(f => f.Path == "secondary").Target!.Rid);
+        Assert.Equal(-2L, graph.Nodes.Single(n => n.Rid == 0L).Fields.Single(f => f.Path == "next").Target!.Rid);
     }
 
     // =========================================================================

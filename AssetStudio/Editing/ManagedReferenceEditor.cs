@@ -23,8 +23,11 @@ public sealed record ManagedReferenceRecordEdit(
     string? DataJson = null,
     bool Remove = false);
 
+public sealed record ManagedReferenceHostLinkEdit(string FieldPath, long TargetRid);
+
 public sealed record ManagedReferenceEditSpec(
-    IReadOnlyList<ManagedReferenceRecordEdit> Records);
+    IReadOnlyList<ManagedReferenceRecordEdit> Records,
+    IReadOnlyList<ManagedReferenceHostLinkEdit>? HostLinks = null);
 
 /// <summary>
 /// Writes Unity's v1/v2 ManagedReferencesRegistry while preserving the
@@ -34,6 +37,39 @@ public sealed record ManagedReferenceEditSpec(
 /// </summary>
 public static class ManagedReferenceEditor
 {
+    public static ManagedReferenceEditLayout Preview(SerializedFile file, TypeTree tree,
+        OrderedDictionary parsed, ManagedReferenceEditSpec spec)
+    {
+        ValidateSpec(spec);
+        var node = tree.m_Nodes.Single(n => n.m_Level == 1 && n.m_Type == "ManagedReferencesRegistry");
+        if (parsed[node.m_Name] is not OrderedDictionary registry || registry["version"] is not int version)
+            throw new InvalidDataException("Missing managed reference registry.");
+        var records = BuildRecords(file, tree, registry, new Dictionary<long, byte[]>(), spec);
+        return new ManagedReferenceEditLayout(file, tree, parsed, node.m_Name, version, records, spec.HostLinks);
+    }
+
+    private static void ValidateSpec(ManagedReferenceEditSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(spec);
+        ArgumentNullException.ThrowIfNull(spec.Records);
+        if (spec.Records.Count == 0 && spec.HostLinks is not { Count: > 0 })
+            throw new ArgumentException("At least one managed-reference edit is required.", nameof(spec));
+        var duplicate = spec.Records.GroupBy(x => x.Rid).FirstOrDefault(g => g.Count() > 1);
+        if (duplicate != null)
+            throw new InvalidDataException($"Managed reference RID {duplicate.Key} is edited more than once.");
+        if (spec.HostLinks != null)
+        {
+            var seenLinks = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var link in spec.HostLinks)
+            {
+                if (link == null || string.IsNullOrWhiteSpace(link.FieldPath))
+                    throw new InvalidDataException("Every managed host link edit requires a non-empty FieldPath.");
+                if (!seenLinks.Add(link.FieldPath))
+                    throw new InvalidDataException($"Managed host link '{link.FieldPath}' is edited more than once.");
+            }
+        }
+    }
+
     public static byte[] PatchSerializedFileBytes(
         byte[] originalSerializedBytes,
         long pathId,
@@ -42,15 +78,7 @@ public static class ManagedReferenceEditor
         TypeTree? externalTypeTree = null)
     {
         ArgumentNullException.ThrowIfNull(originalSerializedBytes);
-        ArgumentNullException.ThrowIfNull(spec);
-        ArgumentNullException.ThrowIfNull(spec.Records);
-        if (spec.Records.Count == 0)
-            throw new ArgumentException("At least one managed-reference record edit is required.", nameof(spec));
-
-        var duplicateEdits = spec.Records.GroupBy(x => x.Rid).FirstOrDefault(g => g.Count() > 1);
-        if (duplicateEdits != null)
-            throw new InvalidDataException($"Managed reference RID {duplicateEdits.Key} is edited more than once.");
-
+        ValidateSpec(spec);
         return SerializedFileObjectPatcher.PatchSingleObject(
             originalSerializedBytes,
             pathId,
@@ -79,12 +107,30 @@ public static class ManagedReferenceEditor
 
         var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
         var layoutInfo = ReadRegistryLayoutInfo(nodes, nextSibling, registryIndex);
+        bool hasHostLinks = spec.HostLinks is { Count: > 0 };
+        bool[]? containsLink = null;
+        Dictionary<string, (long Offset, int ByteSize)>? hostLinkLocations = null;
+        if (hasHostLinks)
+        {
+            containsLink = new bool[nodes.Count];
+            for (int i = nodes.Count - 1; i >= 0; i--)
+            {
+                if (nodes[i].m_Type == "ManagedReferencesRegistry") continue;
+                containsLink[i] = ManagedReferenceEditLayout.IsLink(nodes[i].m_Type);
+                for (int j = i + 1; !containsLink[i] && j < nextSibling[i]; j = nextSibling[j])
+                    containsLink[i] = containsLink[j];
+            }
+            hostLinkLocations = new Dictionary<string, (long Offset, int ByteSize)>(StringComparer.Ordinal);
+        }
+
         using var input = new MemoryStream(ctx.FileBytes, writable: false);
         using var readerFile = FileReader.OpenPlain("managed_reference_edit.assets", input);
         readerFile.Endian = EndianType.LittleEndian;
         var reader = new ObjectReader(readerFile, ctx.SerializedFile, ctx.TargetInfo);
         reader.Reset();
 
+        long objectStart = ctx.TargetInfo.byteStart;
+        long objectEnd = checked(objectStart + ctx.TargetInfo.byteSize);
         long registryStart = -1;
         long registryEnd = -1;
         Dictionary<long, byte[]>? rawPayloads = null;
@@ -100,37 +146,181 @@ public static class ManagedReferenceEditor
                     layoutInfo,
                     registryStart);
                 registryEnd = reader.Position;
-                break;
+                i = nextSibling[i] - 1;
+                if (!hasHostLinks)
+                    break;
+                continue;
+            }
+            if (hasHostLinks && containsLink![i])
+            {
+                LocateHostLinks(
+                    nodes,
+                    nextSibling,
+                    containsLink,
+                    reader,
+                    objectEnd,
+                    ref i,
+                    nodes[i].m_Name,
+                    hostLinkLocations!,
+                    depth: 0);
+                continue;
             }
             TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref i);
         }
         if (registryStart < 0 || registryEnd < registryStart || rawPayloads == null)
             throw new InvalidDataException("Could not locate the serialized managed-reference registry.");
+        if (hasHostLinks && reader.Position != objectEnd)
+            throw new InvalidDataException($"Host TypeTree walk consumed {reader.Position - objectStart} bytes, expected {ctx.TargetInfo.byteSize}.");
 
         reader.Reset();
         var parsed = TypeTreeHelper.ReadType(tree, reader);
         if (parsed[nodes[registryIndex].m_Name] is not OrderedDictionary registry)
             throw new InvalidDataException("ManagedReferencesRegistry payload is malformed.");
+        int version = registry["version"] is int v
+            ? v
+            : throw new InvalidDataException("ManagedReferencesRegistry version is missing.");
 
         var records = BuildRecords(ctx.SerializedFile, tree, registry, rawPayloads, spec);
 
         // Resolve links against the final registry once. Edits can introduce forward
         // references, rewire cycles and remove a formerly shared node atomically.
         _ = new ManagedReferenceEditLayout(ctx.SerializedFile, tree, parsed, nodes[registryIndex].m_Name,
-            (int)registry["version"]!, records);
+            version, records, spec.HostLinks);
 
-        byte[] replacement = WriteRegistry(
-            layoutInfo,
-            registry,
-            records,
-            registryStart);
+        byte[] replacement = spec.Records.Count == 0
+            ? CopySlice(ctx.FileBytes, registryStart, registryEnd)
+            : WriteRegistry(layoutInfo, registry, records, registryStart);
 
         using var output = new MemoryStream(checked((int)Math.Min(int.MaxValue,
             ctx.TargetInfo.byteSize + replacement.Length + 64L)));
-        output.Write(ctx.FileBytes, checked((int)ctx.TargetInfo.byteStart), checked((int)(registryStart - ctx.TargetInfo.byteStart)));
+        output.Write(ctx.FileBytes, checked((int)objectStart), checked((int)(registryStart - objectStart)));
         output.Write(replacement);
-        output.Write(ctx.FileBytes, checked((int)registryEnd), checked((int)(ctx.TargetInfo.byteStart + ctx.TargetInfo.byteSize - registryEnd)));
-        return output.ToArray();
+        output.Write(ctx.FileBytes, checked((int)registryEnd), checked((int)(objectEnd - registryEnd)));
+        byte[] result = output.ToArray();
+
+        if (hasHostLinks)
+        {
+            long delta = replacement.Length - (registryEnd - registryStart);
+            int expectedWidth = version == 1 ? 4 : 8;
+            foreach (var edit in spec.HostLinks!)
+            {
+                if (!hostLinkLocations!.TryGetValue(edit.FieldPath, out var loc))
+                    throw new InvalidDataException($"Could not locate serialized managed host link '{edit.FieldPath}'.");
+                if (loc.ByteSize != expectedWidth)
+                    throw new InvalidDataException($"Managed host link '{edit.FieldPath}' byte size {loc.ByteSize} does not match registry v{version}.");
+
+                long targetLong;
+                if (loc.Offset >= objectStart && loc.Offset + loc.ByteSize <= registryStart)
+                    targetLong = loc.Offset - objectStart;
+                else if (loc.Offset >= registryEnd && loc.Offset + loc.ByteSize <= objectEnd)
+                    targetLong = loc.Offset - objectStart + delta;
+                else
+                    throw new InvalidDataException($"Managed host link '{edit.FieldPath}' overlaps the managed registry.");
+
+                int targetOffset = checked((int)targetLong);
+                if (expectedWidth == 4)
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(result.AsSpan(targetOffset, 4), checked((int)edit.TargetRid));
+                else
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(result.AsSpan(targetOffset, 8), edit.TargetRid);
+            }
+        }
+
+        return result;
+    }
+
+    private static void LocateHostLinks(
+        List<TypeTreeNode> nodes,
+        int[] nextSibling,
+        bool[] containsLink,
+        ObjectReader reader,
+        long objectEnd,
+        ref int index,
+        string path,
+        Dictionary<string, (long Offset, int ByteSize)> locations,
+        int depth)
+    {
+        TypeTreeHelper.ValidateDepth(depth);
+        var node = nodes[index];
+        int end = nextSibling[index];
+        if (!containsLink[index])
+        {
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth);
+            return;
+        }
+
+        if (ManagedReferenceEditLayout.IsLink(node.m_Type))
+        {
+            if (end != index + 2 || !ManagedReferenceEditLayout.IsLinkMember(nodes[index + 1]))
+                throw new InvalidDataException($"Malformed managed link '{path}'.");
+            int width = nodes[index + 1].m_Type is "int" or "SInt32" ? 4 : 8;
+            if (!locations.TryAdd(path, (reader.Position, width)))
+                throw new InvalidDataException($"Duplicate managed host link path '{path}'.");
+            TypeTreeHelper.SkipNode(nodes, nextSibling, reader, ref index, depth);
+            return;
+        }
+
+        bool align = (node.m_MetaFlag & 0x4000) != 0;
+        if (node.m_Type == "map")
+        {
+            if (index + 1 < end && (nodes[index + 1].m_MetaFlag & 0x4000) != 0)
+                align = true;
+            bool pairAlign = index + 3 < end && (nodes[index + 3].m_MetaFlag & 0x4000) != 0;
+            int firstIndex = index + 4;
+            int secondIndex = firstIndex < end ? nextSibling[firstIndex] : end;
+            if (reader.Position + 4 > objectEnd)
+                throw new EndOfStreamException($"Unexpected end of object while reading map size for '{path}'.");
+            int size = reader.ReadInt32();
+            reader.CheckArrayLength(size);
+            if (size > 0 && (firstIndex >= end || secondIndex >= end))
+                throw new InvalidDataException($"Malformed managed map '{path}'.");
+            for (int k = 0; k < size; k++)
+            {
+                int tmp1 = firstIndex;
+                LocateHostLinks(nodes, nextSibling, containsLink, reader, objectEnd, ref tmp1,
+                    $"{path}[{k}].{nodes[firstIndex].m_Name}", locations, depth + 1);
+                int tmp2 = secondIndex;
+                LocateHostLinks(nodes, nextSibling, containsLink, reader, objectEnd, ref tmp2,
+                    $"{path}[{k}].{nodes[secondIndex].m_Name}", locations, depth + 1);
+                if (pairAlign)
+                    reader.AlignStream();
+            }
+            if (align)
+                reader.AlignStream();
+            index = end - 1;
+            return;
+        }
+
+        if (index + 1 < end && nodes[index + 1].m_Type == "Array")
+        {
+            if ((nodes[index + 1].m_MetaFlag & 0x4000) != 0)
+                align = true;
+            int elemIndex = index + 3;
+            if (reader.Position + 4 > objectEnd)
+                throw new EndOfStreamException($"Unexpected end of object while reading array size for '{path}'.");
+            int size = reader.ReadInt32();
+            reader.CheckArrayLength(size);
+            if (size > 0 && elemIndex >= end)
+                throw new InvalidDataException($"Malformed managed array '{path}'.");
+            for (int k = 0; k < size; k++)
+            {
+                int tmp = elemIndex;
+                LocateHostLinks(nodes, nextSibling, containsLink, reader, objectEnd, ref tmp,
+                    $"{path}[{k}]", locations, depth + 1);
+            }
+            if (align)
+                reader.AlignStream();
+            index = end - 1;
+            return;
+        }
+
+        for (int child = index + 1; child < end; child++)
+        {
+            string childPath = path.Length == 0 ? nodes[child].m_Name : $"{path}.{nodes[child].m_Name}";
+            LocateHostLinks(nodes, nextSibling, containsLink, reader, objectEnd, ref child, childPath, locations, depth + 1);
+        }
+        if (align)
+            reader.AlignStream();
+        index = end - 1;
     }
 
     private static void VerifyObject(SerializedObjectContext ctx, ManagedReferenceEditSpec spec, TypeTree? externalTypeTree)
@@ -148,13 +338,33 @@ public static class ManagedReferenceEditor
         long consumed = reader.Position - ctx.TargetInfo.byteStart;
         if (consumed != ctx.TargetInfo.byteSize)
             throw new InvalidDataException($"Edited object consumed {consumed} bytes, expected {ctx.TargetInfo.byteSize}.");
+        VerifyRecords(ctx.SerializedFile, tree, parsed, spec, verifyHostLinks: true);
+    }
 
+    public static void VerifyReadBack(MonoBehaviour mono, ManagedReferenceEditSpec spec)
+    {
+        var tree = mono.serializedType?.m_Type ?? throw new InvalidDataException("Missing graph TypeTree on read-back.");
+        VerifyRecords(mono.assetsFile, tree, mono.ToType() ?? throw new InvalidDataException("Missing graph on read-back."),
+            spec, verifyHostLinks: true);
+    }
+
+    private static void VerifyRecords(SerializedFile file, TypeTree tree, OrderedDictionary parsed,
+        ManagedReferenceEditSpec spec, bool verifyHostLinks)
+    {
         var registryNode = tree.m_Nodes.Single(n => n.m_Level == 1 && n.m_Type == "ManagedReferencesRegistry");
         if (parsed[registryNode.m_Name] is not OrderedDictionary registry)
             throw new InvalidDataException("Edited managed-reference registry could not be read back.");
         var actualRecords = ReadRegistryDescriptors(registry);
-        _ = new ManagedReferenceEditLayout(ctx.SerializedFile, tree, parsed, registryNode.m_Name,
+        var graph = new ManagedReferenceEditLayout(file, tree, parsed, registryNode.m_Name,
             (int)registry["version"]!, actualRecords);
+        if (verifyHostLinks && spec.HostLinks is { Count: > 0 })
+        {
+            var actual = graph.Links.Where(l => l.SourceRid == null)
+                .ToDictionary(l => l.FieldPath, l => l.TargetRid, StringComparer.Ordinal);
+            foreach (var expected in spec.HostLinks)
+                if (!actual.TryGetValue(expected.FieldPath, out long target) || target != expected.TargetRid)
+                    throw new InvalidDataException($"Managed link '{expected.FieldPath}' failed read-back verification.");
+        }
         var actualByRid = actualRecords.ToDictionary(x => x.Rid);
 
         foreach (var edit in spec.Records)
@@ -182,7 +392,7 @@ public static class ManagedReferenceEditor
             if (edit.DataJson != null)
             {
                 var schema = ResolveReferencedSchema(
-                    ctx.SerializedFile,
+                    file,
                     tree,
                     actualDesc.ClassName,
                     actualDesc.NamespaceName,

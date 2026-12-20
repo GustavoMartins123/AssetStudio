@@ -9,7 +9,7 @@ using System.Text;
 namespace AssetStudio.Editing;
 
 internal sealed record MeshVertexChannelLayout(
-    int Index, byte Stream, byte Offset, byte Format, byte Dimension);
+    int Index, byte Stream, byte Offset, byte Format, byte Dimension, byte DimensionFlags = 0);
 
 internal sealed record MeshVertexStreamLayout(
     int Index, uint Offset, uint Stride, uint ChannelMask, ulong ByteSize);
@@ -28,7 +28,7 @@ internal sealed record MeshVertexLayout(
         var vertexData = mesh.m_VertexData
             ?? throw new InvalidDataException("Mesh has no explicit m_VertexData layout.");
         var channels = vertexData.m_Channels
-            .Select((c, i) => new MeshVertexChannelLayout(i, c.stream, c.offset, c.format, c.dimension))
+            .Select((c, i) => new MeshVertexChannelLayout(i, c.stream, c.offset, c.format, c.dimension, c.dimensionFlags))
             .ToArray();
         var streams = vertexData.m_Streams
             .Select((s, i) => new MeshVertexStreamLayout(i, s.offset, s.stride, s.channelMask,
@@ -38,7 +38,8 @@ internal sealed record MeshVertexLayout(
             vertexData.m_VertexCount,
             channels,
             streams,
-            vertexData.m_DeferredDataOffset >= 0 ? vertexData.m_DeferredDataByteSize : vertexData.m_DataSize.Length,
+            mesh.IsDataProcessed && mesh.m_StreamData is { size: > 0 } ? 0 :
+                vertexData.m_DeferredDataOffset >= 0 ? vertexData.m_DeferredDataByteSize : vertexData.m_DataSize.Length,
             mesh.m_StreamData?.path ?? string.Empty,
             mesh.m_StreamData?.offset ?? 0,
             mesh.m_StreamData?.size ?? 0);
@@ -97,6 +98,7 @@ internal sealed class MeshResourceArchive
 {
     private readonly Stream _blocks;
     private readonly Dictionary<string, BundleFile.Node> _resources = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _serializedEntries = new(StringComparer.Ordinal);
     private readonly IReadOnlyDictionary<string, byte[]>? _staged;
     internal readonly Dictionary<string, byte[]> Siblings = new(StringComparer.Ordinal);
     internal readonly List<UnityFsEntryMutation> Relocations = new();
@@ -108,6 +110,7 @@ internal sealed class MeshResourceArchive
         _staged = workingEntries;
         foreach (var node in bundle.DirectoryNodes)
         {
+            if ((node.flags & 4) != 0) _serializedEntries.Add(node.path);
             if (node.path == entry) continue;
             if ((node.flags & 4) == 0)
             {
@@ -125,6 +128,8 @@ internal sealed class MeshResourceArchive
 
     internal byte[]? Resolve(string name)
     {
+        if (_serializedEntries.Contains(name))
+            throw new InvalidDataException($"Resource '{name}' conflicts with a serialized UnityFS entry.");
         bool Conflicts(string key) => key != name &&
             string.Equals(Path.GetFileName(key), Path.GetFileName(name), StringComparison.OrdinalIgnoreCase);
         if (_resources.Keys.Any(Conflicts) || _staged?.Keys.Any(Conflicts) == true)
@@ -143,8 +148,14 @@ internal sealed class MeshResourceArchive
     }
 }
 
-internal sealed record MeshResourcePlan(string? EntryName, byte[]? Bytes, ulong Offset, uint Size, string Path)
+internal sealed class MeshResourcePlan(string? entryName, uint size, string path)
 {
+    internal string? EntryName { get; } = entryName;
+    internal uint Size { get; } = size;
+    internal string Path { get; } = path;
+    internal ulong Offset { get; set; }
+    internal readonly List<UnityFsEntryMutation> Sidecars = new();
+
     // The object splicer may have moved the owning object. Keep field offsets
     // relative to each object and re-read its table entry after splicing.
     internal readonly List<MeshResourceMove> Moves = new();
@@ -158,6 +169,8 @@ internal sealed record MeshResourcePlan(string? EntryName, byte[]? Bytes, ulong 
         foreach (var move in moves)
         {
             var owner = scope.Context.SerializedFile.ObjectInfoDic[move.PathId];
+            if (move.Field < 0 || move.Width is not (4 or 8) || move.Field + (long)move.Width > owner.byteSize)
+                throw new InvalidDataException($"Offset field outside PathID {move.PathId}.");
             var field = editedSerialized.AsSpan(checked((int)owner.byteStart + move.Field), move.Width);
             long original = move.Width == 8 ? BinaryPrimitives.ReadInt64LittleEndian(field) : BinaryPrimitives.ReadUInt32LittleEndian(field);
             if (original != move.Before)
@@ -180,41 +193,74 @@ internal static class MeshResourceRepacker
 
     internal static MeshResourcePlan Plan(SerializedObjectContext context, Mesh mesh, string? bundleEntryName,
         string? requestedName, string defaultName, Func<string, byte[]?> resolve, byte[]? vertices,
-        MeshResourceArchive? archive = null)
+        MeshResourceArchive? archive = null, TypeTreeStore? schemas = null)
     {
         var layout = MeshVertexLayout.From(mesh);
         bool existing = layout.StreamSize != 0;
-        if (!existing && vertices == null) return new(null, null, 0, 0, string.Empty);
+        if (!existing && vertices == null) return new(null, 0, string.Empty);
         if (vertices is { Length: 0 }) throw new InvalidDataException("Streamed vertex payload cannot be empty.");
 
         string prefix = bundleEntryName == null ? string.Empty : $"archive:/{bundleEntryName}/";
         if (existing && !layout.StreamPath.StartsWith(prefix, StringComparison.Ordinal))
             throw new InvalidDataException($"Mesh stream '{layout.StreamPath}' is not mounted under '{prefix}'.");
-        string name = requestedName ?? (existing ? layout.StreamPath[prefix.Length..] : defaultName);
-        if (!name.EndsWith(".resS", StringComparison.Ordinal)
+        string? source = existing ? layout.StreamPath[prefix.Length..] : null;
+        string? destination = vertices == null ? null : requestedName ?? source ?? defaultName;
+        if (source != null) ValidateName(source, bundleEntryName);
+        if (destination != null) ValidateName(destination, bundleEntryName);
+        if (source != destination && string.Equals(source, destination, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Resource names differing only by case are ambiguous.");
+
+        var plan = new MeshResourcePlan(destination, (uint)(vertices?.Length ?? 0),
+            destination == null ? string.Empty : prefix + destination);
+        // Both inventories must refer to the same pre-edit CAB bytes. In particular,
+        // a sibling may own ranges in both files and must only be rewritten once.
+        var siblingMoves = new Dictionary<string, List<MeshResourceMove>>(StringComparer.Ordinal);
+        if (source != null && source != destination)
+            Compact(source, layout.StreamPath, layout, null);
+        if (destination != null)
+            Compact(destination, plan.Path, source == destination ? layout : null, vertices);
+        foreach (var (key, moves) in siblingMoves)
+        {
+            byte[] copy = archive!.Siblings[key].ToArray();
+            MeshResourcePlan.ApplyRelocations(copy, moves);
+            archive.Relocations.Add(new(key, copy));
+        }
+        return plan;
+
+        void Compact(string name, string path, MeshVertexLayout? previous, byte[]? replacement)
+        {
+            byte[]? original = resolve(name);
+            if (previous != null) ValidateRange(previous.StreamOffset, previous.StreamSize, original, path);
+            var references = new List<Reference>();
+            CollectReferences(context.FileBytes, context.SerializedFile, name, path, null, mesh.m_PathID, references, schemas);
+            if (archive != null)
+            {
+                var entryBytes = Encoding.UTF8.GetBytes(name);
+                foreach (var (key, bytes) in archive.Siblings)
+                {
+                    if (bytes.AsSpan().IndexOf(entryBytes) < 0) continue;
+                    using var reader = FileReader.OpenPlain(key, new MemoryStream(bytes, writable: false));
+                    var file = new SerializedFile(reader, context.SerializedFile.assetsManager, requireKnownFormat: true);
+                    CollectReferences(bytes, file, name, path, key, null, references, schemas);
+                }
+            }
+            PackSidecar(name, path, previous, replacement, original, references, plan, siblingMoves);
+        }
+    }
+
+    private static void ValidateName(string name, string? bundleEntryName)
+    {
+        if (string.IsNullOrWhiteSpace(Path.GetFileNameWithoutExtension(name)) || !name.EndsWith(".resS", StringComparison.Ordinal)
             || name.IndexOfAny([':', '\\']) >= 0 || name.Any(char.IsControl)
             || name.Split('/').Any(part => part is "" or "." or "..")
             || (bundleEntryName == null && name.Contains('/')))
             throw new InvalidDataException($"Invalid .resS entry '{name}'.");
-        string path = prefix + name;
-        if (existing && layout.StreamPath != path)
-            throw new InvalidDataException("Moving a streamed mesh to another resource requires editing both sidecars.");
+    }
 
-        var original = resolve(name);
-        if (existing) ValidateRange(layout.StreamOffset, layout.StreamSize, original, path);
-        var references = new List<Reference>();
-        CollectReferences(context.FileBytes, context.SerializedFile, name, path, null, mesh.m_PathID, references);
-        if (archive != null)
-        {
-            foreach (var (key, bytes) in archive.Siblings)
-            {
-                if (bytes.AsSpan().IndexOf(Encoding.UTF8.GetBytes(name)) < 0) continue;
-                using var reader = FileReader.OpenPlain(key, new MemoryStream(bytes, writable: false));
-                var file = new SerializedFile(reader, context.SerializedFile.assetsManager, requireKnownFormat: true);
-                CollectReferences(bytes, file, name, path, key, null, references);
-            }
-        }
-
+    private static void PackSidecar(string name, string path, MeshVertexLayout? layout, byte[]? vertices,
+        byte[]? original, List<Reference> references, MeshResourcePlan result,
+        Dictionary<string, List<MeshResourceMove>> siblingPlans)
+    {
         // Identical ranges can be shared. Keep a single copy, in original order.
         // A partial overlap is ambiguous and must not be silently reinterpreted.
         var live = references.GroupBy(r => (r.Offset, r.Size)).OrderBy(g => g.Key.Offset).ToArray();
@@ -223,7 +269,7 @@ internal static class MeshResourceRepacker
         {
             var (offset, size) = group.Key;
             ValidateRange(offset, size, original, path);
-            if (offset < previousEnd || (existing && offset < layout.StreamOffset + layout.StreamSize && layout.StreamOffset < offset + size
+            if (offset < previousEnd || (layout != null && offset < layout.StreamOffset + layout.StreamSize && layout.StreamOffset < offset + size
                 && (offset != layout.StreamOffset || size != layout.StreamSize)))
                 throw new InvalidDataException($"Partially overlapping ranges in '{path}'.");
             previousEnd = offset + size;
@@ -235,13 +281,11 @@ internal static class MeshResourceRepacker
             throw new NotSupportedException("Updated .resS sidecar exceeds the editing size limit.");
         if (length == 0)
         {
-            archive?.Relocations.Add(UnityFsEntryMutation.RemoveUnusedResource(name));
-            return new(archive == null ? name : null, null, 0, 0, string.Empty);
+            result.Sidecars.Add(UnityFsEntryMutation.RemoveUnusedResource(name));
+            return;
         }
 
         var bytesOut = new byte[(int)length];
-        var result = new MeshResourcePlan(name, bytesOut, (ulong)start, (uint)(vertices?.Length ?? 0), vertices == null ? string.Empty : path);
-        var siblingPlans = new Dictionary<string, List<MeshResourceMove>>(StringComparer.Ordinal);
         int cursor = 0;
         foreach (var group in live)
         {
@@ -260,14 +304,12 @@ internal static class MeshResourceRepacker
             }
             cursor += (int)size;
         }
-        foreach (var (key, plan) in siblingPlans)
+        if (vertices != null)
         {
-            byte[] copy = archive!.Siblings[key].ToArray();
-            MeshResourcePlan.ApplyRelocations(copy, plan);
-            archive.Relocations.Add(new(key, copy));
+            vertices.CopyTo(bytesOut, (int)start);
+            result.Offset = (ulong)start;
         }
-        vertices?.CopyTo(bytesOut, (int)start);
-        return result;
+        result.Sidecars.Add(new(name, bytesOut, FlagsIfAdded: 0u));
     }
 
     private static void ValidateRange(long offset, uint size, byte[]? source, string path)
@@ -277,7 +319,7 @@ internal static class MeshResourceRepacker
     }
 
     private static void CollectReferences(byte[] bytes, SerializedFile file, string entry, string path, string? sibling,
-        long? skipMesh, List<Reference> output)
+        long? skipMesh, List<Reference> output, TypeTreeStore? schemas)
     {
         if (file.reader.Endian != EndianType.LittleEndian)
             throw new NotSupportedException("Relocation requires little-endian resource owners.");
@@ -292,27 +334,27 @@ internal static class MeshResourceRepacker
             if (data.IndexOf(entryBytes) < 0) continue;
             var reader = new ObjectReader(fr, file, info);
             reader.Reset();
-            var tree = info.serializedType?.m_Type;
+            // Omit the Unity version from GetExactTypeTree: a merely similar native
+            // schema cannot authorize writes to a stripped object's byte offsets.
+            var tree = info.serializedType?.m_Type ?? schemas?.GetExactTypeTree(info.serializedType);
             if (tree?.m_Nodes is { Count: > 0 } nodes)
             {
-                int[] next = TypeTreeHelper.GetNextSiblingTable(nodes);
-                int remaining = nodes.Count(n => n.m_Type == "StreamingInfo");
-                if (remaining == 0) continue;
-                for (int i = 1; i < nodes.Count; i++)
+                if (!nodes.Any(n => n.m_Type is "StreamingInfo" or "ManagedReferencesRegistry"
+                    || (reader.HasSharedTypeTrees && (n.m_TypeFlags & 0x10) != 0))) continue;
+                TypeTreeHelper.VisitFields(tree, reader, (fields, next, input, index) =>
                 {
-                    if (nodes[i].m_Type == "StreamingInfo")
-                    {
-                        remaining--;
-                        var descriptor = Texture2D.ReadStreamingInfoStreaming(nodes, next, reader, ref i)
-                            ?? throw new InvalidDataException("Invalid StreamingInfo schema.");
-                        AddReference(descriptor, info, file, data, entry, path, sibling, output);
-                    }
-                    else TypeTreeHelper.SkipNode(nodes, next, reader, ref i);
-                }
-                if (remaining != 0)
-                    throw new InvalidDataException($"Cannot relocate nested StreamingInfo in PathID {info.m_PathID}.");
+                    if (fields[index].m_Type != "StreamingInfo") return false;
+                    var (stream, field, width) = ReadDescriptor(fields, next, input, index);
+                    if (MatchesResource(stream.path, entry, path, sibling))
+                        output.Add(new(sibling, info.m_PathID, field, width, stream.offset, stream.size));
+                    return true;
+                });
+                if (reader.Position != info.byteStart + info.byteSize)
+                    throw new InvalidDataException($"Resource schema did not consume PathID {info.m_PathID} exactly.");
                 continue;
             }
+            // Built-in Unity classes that never own a .resS StreamingInfo may
+            // still contain the resource filename literally in names or metadata.
             var classId = (ClassIDType)info.classID;
             if (IsBuiltInNonStreamingResSClass(classId)) continue;
             StreamingInfo? stream = classId switch
@@ -325,8 +367,9 @@ internal static class MeshResourceRepacker
                 _ => null
             };
             if (stream == null)
-                throw new InvalidDataException($"Cannot identify the .resS owner in stripped PathID {info.m_PathID}.");
-            AddReference(stream, info, file, data, entry, path, sibling, output);
+                throw new InvalidDataException($"No binary reader or exact TypeTree for stripped .resS owner PathID {info.m_PathID} (class {info.classID}).");
+            if (MatchesResource(stream.path, entry, path, sibling))
+                AddBinaryReference(stream, info, file, data, sibling, output);
         }
     }
 
@@ -364,16 +407,72 @@ internal static class MeshResourceRepacker
         or ClassIDType.AudioClip
         or ClassIDType.VideoClip;
 
-    private static void AddReference(StreamingInfo stream, ObjectInfo owner, SerializedFile file, ReadOnlySpan<byte> data,
-        string entry, string path, string? sibling, List<Reference> output)
+    private static (StreamingInfo Stream, int Field, int Width) ReadDescriptor(
+        List<TypeTreeNode> nodes, int[] next, ObjectReader reader, int index)
     {
-        if (stream.path != path && (sibling == null || stream.path != $"archive:/{sibling}/{entry}"))
+        var stream = new StreamingInfo();
+        int field = -1, width = 0;
+        bool size = false, path = false;
+        for (int i = index + 1; i < next[index]; i++)
         {
-            if (stream.path.EndsWith("/" + entry, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(stream.path, entry, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"Unexpected .resS mount '{stream.path}' for '{path}'.");
-            return;
+            var node = nodes[i];
+            switch (node.m_Name)
+            {
+                case "offset":
+                    width = node.m_Type switch
+                    {
+                        "UInt64" or "unsigned long long" or "SInt64" or "long long" or "FileSize" => 8,
+                        "UInt32" or "unsigned int" or "SInt32" or "int" => 4,
+                        _ => throw new InvalidDataException("Unknown StreamingInfo offset type.")
+                    };
+                    if (field >= 0 || reader.RemainingBytes < width)
+                        throw new InvalidDataException("Invalid StreamingInfo offset field.");
+                    field = checked((int)(reader.Position - reader.byteStart));
+                    if (!TypeTreeHelper.TryReadInt64(nodes, next, reader, ref i, out stream.offset))
+                        throw new InvalidDataException("Invalid StreamingInfo offset.");
+                    break;
+                case "size":
+                    if (size || node.m_Type is not ("UInt32" or "unsigned int" or "SInt32" or "int")
+                        || reader.RemainingBytes < 4 || !TypeTreeHelper.TryReadUInt32(nodes, next, reader, ref i, out stream.size))
+                        throw new InvalidDataException("Invalid StreamingInfo size.");
+                    size = true;
+                    break;
+                case "path":
+                    if (path || node.m_Type != "string" || reader.RemainingBytes < 4)
+                        throw new InvalidDataException("Invalid StreamingInfo path.");
+                    int count = reader.ReadInt32();
+                    if (count < 0 || count > reader.RemainingBytes)
+                        throw new InvalidDataException("Invalid StreamingInfo path length.");
+                    stream.path = StrictUtf8.GetString(reader.ReadBytes(count));
+                    reader.AlignStream();
+                    i = next[i] - 1;
+                    path = true;
+                    break;
+                default:
+                    TypeTreeHelper.SkipNode(nodes, next, reader, ref i);
+                    break;
+            }
         }
+        if ((nodes[index].m_MetaFlag & 0x4000) != 0) reader.AlignStream();
+        if (field < 0 || !size || !path || reader.Position > reader.byteStart + reader.byteSize)
+            throw new InvalidDataException($"Incomplete StreamingInfo in PathID {reader.m_PathID}.");
+        return (stream, field, width);
+    }
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    private static bool MatchesResource(string actual, string entry, string path, string? sibling)
+    {
+        if (actual == path || (sibling != null && actual == $"archive:/{sibling}/{entry}")) return true;
+        if (actual.EndsWith("/" + entry, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(actual, entry, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Unexpected .resS mount '{actual}' for '{path}'.");
+        return false;
+    }
+
+    private static void AddBinaryReference(StreamingInfo stream, ObjectInfo owner, SerializedFile file, ReadOnlySpan<byte> data,
+        string? sibling, List<Reference> output)
+    {
         // Bind the decoded descriptor to its exact bytes before recording a relocation.
         int width = file.EffectiveVersion[0] >= 2020 ? 8 : 4;
         byte[] pathBytes = Encoding.UTF8.GetBytes(stream.path);

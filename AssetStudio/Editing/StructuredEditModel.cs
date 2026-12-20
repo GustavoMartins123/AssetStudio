@@ -25,7 +25,8 @@ public enum AssetEditCommandKind
     ReplaceRawObjectPayload = 5,
     ReplaceAudioClip = 6,
     ModifyAnimationClip = 7,
-    GenericSerializedField = 8
+    GenericSerializedField = 8,
+    ModifyManagedReferences = 9
 }
 
 public enum EditSupportLevel
@@ -1653,6 +1654,7 @@ public sealed class AssetEditCapabilityRegistry
                     invariants,
                     query);
 
+            case AssetEditCommandKind.ModifyManagedReferences:
             case AssetEditCommandKind.ModifyMonoBehaviourField:
                 if (query.ClassId != ClassIDType.UnknownType && query.ClassId != ClassIDType.MonoBehaviour)
                 {
@@ -2136,6 +2138,20 @@ public sealed class AssetEditCommand
             description);
     }
 
+    public static AssetEditCommand CreateModifyManagedReferences(MonoBehaviour asset,
+        ManagedReferenceEditSpec spec, string containerFilePath)
+    {
+        ArgumentNullException.ThrowIfNull(asset);
+        ArgumentNullException.ThrowIfNull(spec);
+        const AssetEditCommandKind kind = AssetEditCommandKind.ModifyManagedReferences;
+        var target = AssetEditTarget.FromObject(asset, containerFilePath);
+        var copy = new ManagedReferenceEditSpec(spec.Records.ToArray(), spec.HostLinks?.ToArray());
+        var before = AssetEditStateSnapshot.CaptureFromObject(asset, asset.assetsFile, kind);
+        var after = AssetEditStateSnapshot.FromTypedValue(copy,
+            $"Managed graph ({copy.Records.Count} nodes, {copy.HostLinks?.Count ?? 0} host links)");
+        return new AssetEditCommand(kind, target, "SerializeReference", before, after);
+    }
+
     public static AssetEditCommand CreateModifyMonoBehaviourField(
         MonoBehaviour asset,
         string fieldPath,
@@ -2532,6 +2548,25 @@ public sealed class AssetEditCommand
 
             case AssetEditCommandKind.ModifyMonoBehaviourField:
                 ValidateMonoBehaviourCommand(obj, sourceFile, objInfo, issues);
+                break;
+
+            case AssetEditCommandKind.ModifyManagedReferences:
+                try
+                {
+                    if (obj is not MonoBehaviour || objInfo.serializedType?.m_Type is not { } host
+                        || AfterState.TypedValue is not ManagedReferenceEditSpec graph)
+                        throw new InvalidDataException("A managed edit requires a typed MonoBehaviour and a graph.");
+                    using var clone = sourceFile.reader.Clone();
+                    var reader = new ObjectReader(clone, sourceFile, objInfo);
+                    reader.Reset();
+                    ManagedReferenceEditor.Preview(sourceFile, host, TypeTreeHelper.ReadType(host, reader), graph);
+                }
+                catch (Exception ex) when (ex is InvalidDataException or ArgumentException or InvalidOperationException
+                    or NotSupportedException or OverflowException or EndOfStreamException)
+                {
+                    issues.Add(new AssetEditValidationIssue("INVALID_MANAGED_GRAPH", AssetEditValidationSeverity.Error,
+                        ex.Message, FieldPath));
+                }
                 break;
 
             case AssetEditCommandKind.GenericSerializedField:
@@ -3413,6 +3448,7 @@ public sealed class AssetEditCommandHistory
                 AssetEditCommandKind.ReplaceRawObjectPayload => i,
                 AssetEditCommandKind.ModifyTransform => i,
                 AssetEditCommandKind.ModifyMonoBehaviourField => i,
+                AssetEditCommandKind.ModifyManagedReferences => i,
                 AssetEditCommandKind.GenericSerializedField => i,
                 AssetEditCommandKind.ModifyMaterialProperty => i,
                 _ => -1
@@ -4852,8 +4888,8 @@ internal static class TypeTreeFieldPatcher
     private static bool IsBoundLink(List<TypeTreeNode> nodes, int index, int[] ends, string path,
         Dictionary<string, GenericSerializedFieldPatch> patches) =>
         ManagedReferenceEditLayout.IsLink(nodes[index].m_Type)
-        && ends[index] == index + 2 && nodes[index + 1].m_Name == "rid"
-        && patches.ContainsKey(path + ".rid") && nodes.Any(n => n.m_Type == "BoundRegistry");
+        && ends[index] == index + 2 && ManagedReferenceEditLayout.IsLinkMember(nodes[index + 1])
+        && patches.ContainsKey(path + "." + nodes[index + 1].m_Name) && nodes.Any(n => n.m_Type == "BoundRegistry");
 
     private static bool TryGetPPtrLayout(
         List<TypeTreeNode> nodes,

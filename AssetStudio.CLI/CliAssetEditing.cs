@@ -17,7 +17,7 @@ internal static class CliAssetEditing
         "edit-monobehaviour <input> <path-id> <new-output-directory> --set <fieldPath=value> [--set ...] [--entry <serialized-entry>] [--type-tree <.tpk|.json|dir>] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string EditMeshUsage =
-        "edit-mesh <input> <path-id> <replacement-glb-or-gltf> <new-output-directory> [--mesh-index <n>] [--merge-meshes] [--entry <serialized-entry>] [--streamed|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
+        "edit-mesh <input> <path-id> <replacement-glb-or-gltf> <new-output-directory> [--mesh-index <n>] [--merge-meshes] [--entry <serialized-entry>] [--streamed [--ress-file <name.resS>]|--inline] [--compression none|lz4|lz4hc] [--catalog <catalog.json|catalog.bin>] [--bundle-name <name>]";
 
     internal const string UpdateCatalogUsage =
         "update-catalog <catalog.json|catalog.bin> <bundle-file> <new-output-directory> [--bundle-name <name>] [--crc <uint32>]";
@@ -194,6 +194,7 @@ internal static class CliAssetEditing
 
         int meshIndex = 0;
         bool mergeAllMeshes = false;
+        string? resSFileName = null;
         string? entry = null;
         bool? writeToStreamed = null;
         var compression = UnityFsCompressionMode.Lz4HC;
@@ -211,16 +212,25 @@ internal static class CliAssetEditing
             {
                 mergeAllMeshes = true;
             }
+            else if (args[i].Equals("--ress-file", StringComparison.OrdinalIgnoreCase)
+                && resSFileName == null && i + 1 < args.Length)
+            {
+                resSFileName = args[++i];
+                if (string.IsNullOrWhiteSpace(resSFileName))
+                    return CliRunner.InvalidArg(stderr, EditMeshUsage);
+            }
             else if (args[i] == "--entry" && i + 1 < args.Length)
             {
                 entry = args[++i];
             }
             else if (args[i] == "--streamed")
             {
+                if (writeToStreamed == false) return CliRunner.InvalidArg(stderr, EditMeshUsage);
                 writeToStreamed = true;
             }
             else if (args[i] == "--inline")
             {
+                if (writeToStreamed == true) return CliRunner.InvalidArg(stderr, EditMeshUsage);
                 writeToStreamed = false;
             }
             else if (args[i] == "--compression" && i + 1 < args.Length)
@@ -242,6 +252,9 @@ internal static class CliAssetEditing
             }
         }
 
+        if (resSFileName != null && writeToStreamed == false)
+            return CliRunner.InvalidArg(stderr, EditMeshUsage);
+
         try
         {
             token.ThrowIfCancellationRequested();
@@ -251,7 +264,8 @@ internal static class CliAssetEditing
                 meshIndex,
                 mergeAllMeshes,
                 writeToStreamed,
-                token);
+                token,
+                resSFileName);
 
             stdout.WriteLine($"Edited Mesh PathID {pathId} ({result.VertexCount} verts, {result.TriangleCount} tris, {result.SubMeshCount} submesh(es), streamed={result.IsStreamed}) -> {result.EditedFilePath}");
             if (!string.IsNullOrWhiteSpace(result.ReEncryptedProfileId))
