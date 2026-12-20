@@ -106,6 +106,7 @@ public partial class MainWindow
 
         SnapshotAndSaveWorkspaceTabsIfReady();
         ViewModel.WorkspaceTabs.FlushPendingSave();
+        ViewModel.SessionRecoveryService.FlushPendingCheckpoint();
         _workspaceTabsSavedForTeardown = true;
         _workspaceTabsInitialized = false;
         _hasPendingPersistedWorkspaceTabRestore = false;
@@ -1510,7 +1511,7 @@ public partial class MainWindow
             return;
         }
 
-        ViewModel.SyncWorkspaceTabsToSessionRecovery();
+        ViewModel.ScheduleSyncWorkspaceTabsToSessionRecovery();
     }
 
     private WorkspaceTabContext BuildLightweightTabContext(AssetItem item)

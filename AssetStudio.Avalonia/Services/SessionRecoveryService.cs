@@ -5,6 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio.ProjectStorage;
 
 namespace AssetStudio.Avalonia.Services;
@@ -51,6 +53,8 @@ public sealed class SessionRecoveryService
     private readonly object _syncRoot = new();
     private readonly string _checkpointPath;
     private SessionRecoveryState? _activeSession;
+    private long _scheduledWriteVersion;
+    private bool _hasPendingScheduledWrite;
 
     public SessionRecoveryService(string? checkpointPath = null)
     {
@@ -127,8 +131,80 @@ public sealed class SessionRecoveryService
                 UncommittedEdits = new UncommittedEditsSummary()
             };
 
+            _hasPendingScheduledWrite = false;
+            _scheduledWriteVersion++;
             WriteStateAtomicallyUnsafe(_activeSession);
             return _activeSession.Clone();
+        }
+    }
+
+    public SessionRecoveryState ScheduleCheckpoint(Action<SessionRecoveryState> updateAction, int debounceMilliseconds = 150)
+    {
+        ArgumentNullException.ThrowIfNull(updateAction);
+
+        SessionRecoveryState snapshot;
+        long version;
+        lock (_syncRoot)
+        {
+            _activeSession ??= new SessionRecoveryState
+            {
+                SchemaVersion = 1,
+                SessionId = Guid.NewGuid().ToString("N"),
+                ProcessId = Environment.ProcessId,
+                StartedUtc = DateTime.UtcNow,
+                IsCleanShutdown = false
+            };
+
+            updateAction(_activeSession);
+            _activeSession.IsCleanShutdown = false;
+            _activeSession.LastCheckpointUtc = DateTime.UtcNow;
+            _activeSession.UncommittedEdits ??= new UncommittedEditsSummary();
+            _activeSession.OpenLoadPaths ??= new List<string>();
+            _hasPendingScheduledWrite = true;
+            version = ++_scheduledWriteVersion;
+            snapshot = _activeSession.Clone();
+        }
+
+        int delayMs = Math.Clamp(debounceMilliseconds, 0, 2000);
+        _ = Task.Run(async () =>
+        {
+            if (delayMs > 0)
+            {
+                await Task.Delay(delayMs).ConfigureAwait(false);
+            }
+
+            FlushScheduledWriteIfVersionMatches(version);
+        });
+
+        return snapshot;
+    }
+
+    public void FlushPendingCheckpoint()
+    {
+        lock (_syncRoot)
+        {
+            if (!_hasPendingScheduledWrite || _activeSession == null)
+            {
+                return;
+            }
+
+            _hasPendingScheduledWrite = false;
+            _scheduledWriteVersion++;
+            WriteStateAtomicallyUnsafe(_activeSession);
+        }
+    }
+
+    private void FlushScheduledWriteIfVersionMatches(long version)
+    {
+        lock (_syncRoot)
+        {
+            if (!_hasPendingScheduledWrite || _scheduledWriteVersion != version || _activeSession == null)
+            {
+                return;
+            }
+
+            _hasPendingScheduledWrite = false;
+            WriteStateAtomicallyUnsafe(_activeSession);
         }
     }
 
@@ -152,6 +228,8 @@ public sealed class SessionRecoveryService
             _activeSession.LastCheckpointUtc = DateTime.UtcNow;
             _activeSession.UncommittedEdits ??= new UncommittedEditsSummary();
             _activeSession.OpenLoadPaths ??= new List<string>();
+            _hasPendingScheduledWrite = false;
+            _scheduledWriteVersion++;
             WriteStateAtomicallyUnsafe(_activeSession);
             return _activeSession.Clone();
         }
@@ -191,6 +269,8 @@ public sealed class SessionRecoveryService
 
             _activeSession.IsCleanShutdown = true;
             _activeSession.LastCheckpointUtc = DateTime.UtcNow;
+            _hasPendingScheduledWrite = false;
+            _scheduledWriteVersion++;
             WriteStateAtomicallyUnsafe(_activeSession);
         }
     }
@@ -199,6 +279,8 @@ public sealed class SessionRecoveryService
     {
         lock (_syncRoot)
         {
+            _hasPendingScheduledWrite = false;
+            _scheduledWriteVersion++;
             try
             {
                 if (File.Exists(_checkpointPath))

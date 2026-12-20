@@ -57,13 +57,7 @@ public partial class MainWindow
         ViewModel.Scene3DPreview.CancelLoadingRequested += () =>
         {
             CancelPendingScene3DPreview();
-            if (!IsWindowClosingOrClosed
-                && ViewModel.Scene3DPreview.IsSceneModeActive
-                && ViewModel.Scene3DPreview.IsShaderViewEnabled
-                && ViewModel.Scene3DPreview.CurrentSnapshot != null)
-            {
-                StartScene3DShaderView();
-            }
+            ResumeScene3DShaderViewAfterAbortedTransition();
         };
         ViewModel.Scene3DPreview.ExitSceneModeRequested += () =>
         {
@@ -319,18 +313,16 @@ public partial class MainWindow
         StatusStripUpdate($"Loading 3D preview for '{title}'{initialCountHint}...");
 
         var cacheFolder = GetCurrentCacheFolderPath();
+        var scanResultForCache = currentScanResult;
+        bool hasCacheFolder = !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder);
         string? cacheSignature = null;
-        if (currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder))
-        {
-            cacheSignature = _sqliteCache.GetFolderSignature(currentScanResult);
-        }
         var projectRoot = !string.IsNullOrWhiteSpace(cacheFolder) ? cacheFolder : assetsManager.ProjectRoot;
         string? sceneCacheKey = descriptor != null
             ? SQLiteProjectIndexCache.BuildSceneCacheKey(descriptor)
             : (!string.IsNullOrWhiteSpace(restoreSceneState?.SceneCacheKey) ? restoreSceneState!.SceneCacheKey : null);
         bool canUseFullScene3DCache = entireScene
-            && !string.IsNullOrWhiteSpace(cacheFolder)
-            && !string.IsNullOrWhiteSpace(cacheSignature)
+            && hasCacheFolder
+            && scanResultForCache != null
             && !string.IsNullOrWhiteSpace(sceneCacheKey);
 
         var activeSceneState = BuildActiveScene3DTabState(
@@ -362,7 +354,9 @@ public partial class MainWindow
                 snapshot = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
-                    if (!_sqliteCache.TryLoadCachedScene3DLayout(cacheFolder!, cacheSignature!, sceneCacheKey!, out var cachedLayout)
+                    cacheSignature ??= _sqliteCache.GetFolderSignature(scanResultForCache!);
+                    if (string.IsNullOrWhiteSpace(cacheSignature)
+                        || !_sqliteCache.TryLoadCachedScene3DLayout(cacheFolder!, cacheSignature, sceneCacheKey!, out var cachedLayout)
                         || cachedLayout == null)
                     {
                         return null;
@@ -375,6 +369,7 @@ public partial class MainWindow
                         loadedFromScene3DCache = true;
                         useStreamingGpuUpload = true;
                         _ = Scene3DCullingAccelerator.GetOrCreate(metadataSnapshot);
+                        PrebuildColliderMeshesOffUiThread(metadataSnapshot, token);
                         return metadataSnapshot;
                     }
 
@@ -390,6 +385,10 @@ public partial class MainWindow
                 snapshot = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
+                    if (cacheSignature == null && scanResultForCache != null && hasCacheFolder)
+                    {
+                        cacheSignature = _sqliteCache.GetFolderSignature(scanResultForCache);
+                    }
                     List<GameObject>? alreadyLoadedRoots = null;
                     if (previewTargetNode != null && (!entireScene || descriptor == null))
                     {
@@ -430,6 +429,7 @@ public partial class MainWindow
                     if (lazyBuilt.CanPreview(entireScene, reportedRenderers))
                     {
                         _ = Scene3DCullingAccelerator.GetOrCreate(lazyBuilt);
+                        PrebuildColliderMeshesOffUiThread(lazyBuilt, token);
                     }
                     return lazyBuilt;
                 }, token);
@@ -452,6 +452,10 @@ public partial class MainWindow
                 snapshot = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
+                    if (cacheSignature == null && scanResultForCache != null && hasCacheFolder)
+                    {
+                        cacheSignature = _sqliteCache.GetFolderSignature(scanResultForCache);
+                    }
                     using var lruSuspension = assetsManager.LazyLoading ? assetsManager.LruCache.SuspendEviction() : null;
                     var resolverContext = new SceneExportResolverContext();
                     var surfaceByMatPtrKey = new Dictionary<string, Scene3DResolvedSurface?>(StringComparer.Ordinal);
@@ -1112,6 +1116,7 @@ public partial class MainWindow
                             if (built.CanPreview(entireScene, reportedRenderers))
                             {
                                 _ = Scene3DCullingAccelerator.GetOrCreate(built);
+                                PrebuildColliderMeshesOffUiThread(built, token);
                             }
                             return built;
                         }
@@ -1122,6 +1127,7 @@ public partial class MainWindow
                     if (scannedBuilt.CanPreview(entireScene, reportedRenderers))
                     {
                         _ = Scene3DCullingAccelerator.GetOrCreate(scannedBuilt);
+                        PrebuildColliderMeshesOffUiThread(scannedBuilt, token);
                     }
                     return scannedBuilt;
                 }, token);
@@ -1151,12 +1157,13 @@ public partial class MainWindow
             }
 
             // Persist newly built full-scene 3D layout to SQLite in background so future previews open in milliseconds!
-            if (!loadedFromScene3DCache && canUseFullScene3DCache)
+            if (!loadedFromScene3DCache && canUseFullScene3DCache && !string.IsNullOrWhiteSpace(cacheSignature))
             {
                 var snapshotToCache = snapshot;
+                var signatureToCache = cacheSignature!;
                 _ = Task.Run(() =>
                 {
-                    _sqliteCache.SaveCachedScene3DLayout(cacheFolder!, cacheSignature!, sceneCacheKey!, snapshotToCache);
+                    _sqliteCache.SaveCachedScene3DLayout(cacheFolder!, signatureToCache, sceneCacheKey!, snapshotToCache);
                 });
             }
 
@@ -1227,16 +1234,7 @@ public partial class MainWindow
                 if (!IsWindowClosingOrClosed && cts != null && ReferenceEquals(Volatile.Read(ref _scene3DPreviewCts), cts))
                 {
                     ViewModel.Scene3DPreview.EndLoading();
-                    if (ViewModel.Scene3DPreview.IsSceneModeActive
-                        && ViewModel.Scene3DPreview.IsShaderViewEnabled
-                        && ViewModel.Scene3DPreview.CurrentSnapshot != null)
-                    {
-                        StartScene3DShaderView();
-                    }
-                    else
-                    {
-                        StopScene3DShaderView();
-                    }
+                    ResumeScene3DShaderViewAfterAbortedTransition();
                     StatusStripUpdate($"3D Scene Preview cancelled for '{title}'.");
                 }
             });
@@ -1246,16 +1244,7 @@ public partial class MainWindow
             Volatile.Write(ref previewFinishedLoading, true);
             Logger.Error("Error opening full-scene 3D preview", ex);
             ViewModel.Scene3DPreview.EndLoading();
-            if (ViewModel.Scene3DPreview.IsSceneModeActive
-                && ViewModel.Scene3DPreview.IsShaderViewEnabled
-                && ViewModel.Scene3DPreview.CurrentSnapshot != null)
-            {
-                StartScene3DShaderView();
-            }
-            else
-            {
-                StopScene3DShaderView();
-            }
+            ResumeScene3DShaderViewAfterAbortedTransition();
             StatusStripUpdate($"Full-Scene 3D Preview failed: {ex.Message}");
             await ViewModel.DialogService.ShowErrorAsync("Full-Scene 3D Preview Failed", ex.Message);
         }
@@ -1264,6 +1253,30 @@ public partial class MainWindow
             if (cts != null && ReferenceEquals(Interlocked.CompareExchange(ref _scene3DPreviewCts, null, cts), cts))
             {
                 cts.Dispose();
+            }
+        }
+    }
+
+    private static void PrebuildColliderMeshesOffUiThread(Scene3DPreviewSnapshot snapshot, CancellationToken token)
+    {
+        var uniqueMeshes = snapshot.UniqueMeshes;
+        for (int i = 0; i < uniqueMeshes.Count; i++)
+        {
+            if ((i & 63) == 0)
+            {
+                token.ThrowIfCancellationRequested();
+            }
+
+            var um = uniqueMeshes[i];
+            if (um.PreparedGeometry is { IsValid: true } || um.ColliderGeometry == null)
+            {
+                continue;
+            }
+
+            var colPayload = Scene3DMeshGeometryBuilder.BuildFromCollider(um.ColliderGeometry);
+            if (colPayload.IsValid)
+            {
+                um.PreparedGeometry = colPayload;
             }
         }
     }

@@ -96,7 +96,7 @@ namespace AssetStudio.Avalonia
             _nativeWalkAvatarMaterials = null;
         }
 
-        private void ClearSceneShaderViewCaches()
+        private void ClearSceneShaderViewCaches(bool clearNativeWalkAvatar = true)
         {
             _shaderViewPooledSnapshot = null;
             Array.Clear(_shaderViewItemsRing);
@@ -104,7 +104,10 @@ namespace AssetStudio.Avalonia
             _lastShaderViewBaseLighting = null;
             _lastShaderViewLightingCamera = null;
             _lastShaderViewCombinedLighting = null;
-            ClearNativeWalkAvatarCache();
+            if (clearNativeWalkAvatar)
+            {
+                ClearNativeWalkAvatarCache();
+            }
         }
 
         private List<Scene3DShaderViewItem> AcquireSceneShaderViewItemBuffer(Scene3DPreviewSnapshot snapshot, int initialCapacityHint)
@@ -2368,22 +2371,25 @@ void main()
             int frameH,
             double renderScaling = 1.0)
         {
+            _ = renderScaling;
             if (vpW <= 0 || vpH <= 0 || frameW <= 0 || frameH <= 0)
             {
                 return (vpX, vpY, Math.Max(1, vpW), Math.Max(1, vpH));
             }
 
-            double safeScale = double.IsFinite(renderScaling) && renderScaling > 0.01 ? renderScaling : 1.0;
-            var (expectedW, expectedH) = ComputeSceneShaderTargetSize(vpW / safeScale, vpH / safeScale, safeScale, isInteractiveQuality: false);
-            if ((Math.Abs(frameW - vpW) <= 1 && Math.Abs(frameH - vpH) <= 1)
-                || (Math.Abs(frameW - expectedW) <= 1 && Math.Abs(frameH - expectedH) <= 1))
+            double frameAspect = frameW / (double)frameH;
+            double vpAspect = vpW / (double)vpH;
+            double aspectTolerance = (2.0 / Math.Max(1.0, Math.Min(vpW, vpH))) + 0.005;
+            if (Math.Abs(frameAspect - vpAspect) <= aspectTolerance)
             {
                 return (vpX, vpY, vpW, vpH);
             }
 
-            // Anchor 1:1 native frame pixels at top-left in OpenGL bottom-up coordinates (zero aspect stretch during resize).
-            int drawW = frameW;
-            int drawH = frameH;
+            // Aspect ratios genuinely differ mid-resize: scale uniformly to fit inside the viewport
+            // preserving exact frame aspect ratio, top-left anchored in OpenGL bottom-up coordinates.
+            double uniformScale = Math.Min((double)vpW / frameW, (double)vpH / frameH);
+            int drawW = Math.Max(1, (int)Math.Round(frameW * uniformScale, MidpointRounding.AwayFromZero));
+            int drawH = Math.Max(1, (int)Math.Round(frameH * uniformScale, MidpointRounding.AwayFromZero));
             int drawY = vpY + (vpH - drawH);
             return (vpX, drawY, drawW, drawH);
         }

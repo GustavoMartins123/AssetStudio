@@ -115,6 +115,7 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     private double _presentedSettledWidth;
     private double _presentedSettledHeight;
     private bool? _lastVisible;
+    private long _visibilityEpoch;
 
     internal PreviewGpuSurface(Control owner)
     {
@@ -245,48 +246,39 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         double presentedSettledHeight,
         double minDimension = 0.0)
     {
+        _ = currentRenderScaling;
+        _ = presentedRenderScaling;
+        _ = presentedSettledWidth;
+        _ = presentedSettledHeight;
+
         double safeHostW = double.IsFinite(hostWidth) && hostWidth > 0 ? Math.Max(minDimension, hostWidth) : minDimension;
         double safeHostH = double.IsFinite(hostHeight) && hostHeight > 0 ? Math.Max(minDimension, hostHeight) : minDimension;
-        if (presentedPixelWidth <= 0 || presentedPixelHeight <= 0)
+        if (presentedPixelWidth <= 0 || presentedPixelHeight <= 0 || safeHostW <= 0 || safeHostH <= 0)
         {
             return (0.0, 0.0, safeHostW, safeHostH, true);
         }
 
-        double safeCurrentScale = double.IsFinite(currentRenderScaling) && currentRenderScaling > 0.01 ? currentRenderScaling : 1.0;
-        double safePresentedScale = double.IsFinite(presentedRenderScaling) && presentedRenderScaling > 0.01 ? presentedRenderScaling : safeCurrentScale;
-        double nativeW = Math.Max(minDimension, presentedPixelWidth / safePresentedScale);
-        double nativeH = Math.Max(minDimension, presentedPixelHeight / safePresentedScale);
-
-        if (safeHostW > 0 && safeHostH > 0)
+        double presentedAspect = presentedPixelWidth / (double)presentedPixelHeight;
+        double hostAspect = safeHostW / safeHostH;
+        double aspectTolerance = (2.0 / Math.Max(1.0, Math.Min(safeHostW, safeHostH))) + 0.005;
+        if (Math.Abs(presentedAspect - hostAspect) <= aspectTolerance)
         {
-            var (expectedW, expectedH) = MeshPreviewControl.ComputeSceneShaderTargetSize(safeHostW, safeHostH, safeCurrentScale, isInteractiveQuality: false);
-            bool matchesClampedTarget = Math.Abs(expectedW - presentedPixelWidth) <= 1
-                && Math.Abs(expectedH - presentedPixelHeight) <= 1;
-            bool matchesDirectLogical = Math.Abs(nativeW - safeHostW) <= 1.5
-                && Math.Abs(nativeH - safeHostH) <= 1.5;
-            if (matchesClampedTarget || matchesDirectLogical)
-            {
-                return (0.0, 0.0, safeHostW, safeHostH, true);
-            }
+            return (0.0, 0.0, safeHostW, safeHostH, true);
         }
 
-        if (presentedSettledWidth > 0 && presentedSettledHeight > 0)
-        {
-            double frameAspect = presentedPixelWidth / (double)presentedPixelHeight;
-            double settledAspect = presentedSettledWidth / presentedSettledHeight;
-            if (Math.Abs(frameAspect - settledAspect) / Math.Max(frameAspect, settledAspect) <= 0.015)
-            {
-                return (0.0, 0.0, Math.Max(minDimension, presentedSettledWidth), Math.Max(minDimension, presentedSettledHeight), false);
-            }
-        }
-
-        return (0.0, 0.0, nativeW, nativeH, false);
+        double uniformScale = Math.Min(safeHostW / presentedPixelWidth, safeHostH / presentedPixelHeight);
+        double fittedW = Math.Max(minDimension, presentedPixelWidth * uniformScale);
+        double fittedH = Math.Max(minDimension, presentedPixelHeight * uniformScale);
+        return (0.0, 0.0, fittedW, fittedH, false);
     }
 
     internal void Resize()
     {
         if (_d3d11Backend == null)
+        {
+            _vulkan?.Resize();
             return;
+        }
 
         double hostWidth;
         double hostHeight;
@@ -294,6 +286,10 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         {
             hostWidth = _owner.Bounds.Width;
             hostHeight = _owner.Bounds.Height;
+            if (!double.IsFinite(hostWidth) || !double.IsFinite(hostHeight) || hostWidth <= 0 || hostHeight <= 0)
+            {
+                return;
+            }
         }
         else if (_boundsProvider != null)
         {
@@ -338,6 +334,10 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
 
     internal void SetVisible(bool visible)
     {
+        if (!visible)
+        {
+            _visibilityEpoch++;
+        }
         _vulkan?.SetVisible(visible);
         if (_d3d11Backend == null || _lastVisible == visible)
             return;
@@ -345,7 +345,21 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         _d3d11Backend.SetVisualOpacity(visible ? 1f : 0f);
     }
 
-    internal Task PresentSharedHandleAsync(nint handle, int width, int height, int slot = 0) => PresentAsync(handle, width, height, slot);
+    internal void InvalidatePendingPresents()
+    {
+        _visibilityEpoch++;
+        _vulkan?.InvalidatePendingPresents();
+        SetVisible(false);
+    }
+
+    internal Task<bool> PresentSharedHandleAsync(
+        nint handle,
+        int width,
+        int height,
+        int slot = 0,
+        Func<bool>? isCurrent = null,
+        Func<bool>? isSuperseded = null) =>
+        PresentAsync(handle, width, height, slot, isCurrent, isSuperseded);
 
     internal VulkanCompositionSurface Vulkan => _vulkan ?? throw new InvalidOperationException("Vulkan surface is not initialized.");
 
@@ -356,20 +370,35 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             return _vulkan.PresentTextureAsync(vk, handle, width, height);
         if (device is not D3D11PreviewDevice dx || !dx.HasKeyedMutex(handle))
             throw new InvalidOperationException("A shared Direct3D 11 texture with a keyed mutex is required.");
-        return PresentAsync(dx.GetTextureSharedHandle(handle), width, height, 0);
+        return PresentAsync(dx.GetTextureSharedHandle(handle), width, height, 0, isCurrent: null, isSuperseded: null);
     }
 
-    internal async Task PresentAsync(nint handle, int width, int height, int slot)
+    internal async Task<bool> PresentAsync(
+        nint handle,
+        int width,
+        int height,
+        int slot,
+        Func<bool>? isCurrent = null,
+        Func<bool>? isSuperseded = null)
     {
         if (_d3d11Backend is not { IsReady: true } || _disposed)
             throw new InvalidOperationException("The Direct3D 11 preview surface is unavailable.");
         if (handle == 0 || width < 1 || height < 1 || slot < 0)
             throw new ArgumentException("Invalid shared preview texture.");
+        long startEpoch = _visibilityEpoch;
+        if ((isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
+        {
+            return false;
+        }
         List<IImportedGpuResource>? detachedStale = null;
         await _presentGate.WaitAsync().ConfigureAwait(true);
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (startEpoch != _visibilityEpoch || (isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
+            {
+                return false;
+            }
             var backend = _d3d11Backend ?? throw new InvalidOperationException("The Direct3D 11 preview surface is unavailable.");
             if (slot >= _images.Length)
             {
@@ -398,7 +427,21 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                     Format = PlatformGraphicsExternalImageFormat.R8G8B8A8UNorm
                 };
                 var imported = backend.ImportImage(new PlatformHandle(handle, SharedTexture), properties);
+                try
+                {
+                    await imported.ImportCompleted.ConfigureAwait(true);
+                }
+                catch
+                {
+                    try { await imported.DisposeAsync().ConfigureAwait(true); } catch { }
+                    throw;
+                }
+                ObjectDisposedException.ThrowIf(_disposed, this);
                 _images[slot] = image = (handle, width, height, imported);
+                if (startEpoch != _visibilityEpoch || (isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
+                {
+                    return false;
+                }
             }
 
             if (_presentedPixelWidth != width || _presentedPixelHeight != height)
@@ -411,8 +454,29 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             _presentedRenderScaling = GetCurrentRenderScaling();
             Resize();
             _update = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
-            await _update.ConfigureAwait(true);
-            SetVisible(true);
+            try
+            {
+                await _update.ConfigureAwait(true);
+            }
+            catch
+            {
+                _update = Task.CompletedTask;
+                if (_images[slot].Image != null)
+                {
+                    detachedStale ??= new List<IImportedGpuResource>(1);
+                    detachedStale.Add(_images[slot].Image!);
+                    _images[slot] = default;
+                }
+                throw;
+            }
+
+            bool stillCurrent = startEpoch == _visibilityEpoch && (isCurrent == null || isCurrent());
+            if (stillCurrent)
+            {
+                SetVisible(true);
+                return true;
+            }
+            return false;
         }
         finally
         {

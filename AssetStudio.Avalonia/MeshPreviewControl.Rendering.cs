@@ -572,9 +572,13 @@ namespace AssetStudio.Avalonia
         {
             try
             {
-                if ((NativeScenePresentationActive && isScene3DMode || NativeMeshPresentationActive)
+                if (((NativeScenePresentationActive || scene3DSuspendedByHiddenTab) && isScene3DMode || NativeMeshPresentationActive)
                     && !IsMaterialShaderPreview)
                 {
+                    if (scene3DSuspendedByHiddenTab && isScene3DMode)
+                    {
+                        GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                    }
                     return;
                 }
                 if (IsMaterialShaderPreview)

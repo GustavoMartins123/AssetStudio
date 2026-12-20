@@ -101,7 +101,9 @@ public sealed class WalkFramePacingAndPresentationTests
         public double LastWidth { get; private set; }
         public double LastHeight { get; private set; }
         public int SetVisualOpacityCalls { get; private set; }
+        public float LastOpacity { get; private set; } = float.NaN;
         public bool FailNextUpdate { get; set; }
+        public TaskCompletionSource? NextUpdateGate { get; set; }
         public TaskCompletionSource? NextDisposeGate { get; set; }
         public List<FakeImportedImage> ImportedImages { get; } = new();
         public List<FakeImportedSemaphore> ImportedSemaphores { get; } = new();
@@ -135,6 +137,11 @@ public sealed class WalkFramePacingAndPresentationTests
                 FailNextUpdate = false;
                 return Task.FromException(new InvalidOperationException("Simulated present failure."));
             }
+            if (NextUpdateGate is { } gate)
+            {
+                NextUpdateGate = null;
+                return gate.Task;
+            }
             return Task.CompletedTask;
         }
 
@@ -150,7 +157,11 @@ public sealed class WalkFramePacingAndPresentationTests
             LastHeight = height;
         }
 
-        public void SetVisualOpacity(float opacity) => SetVisualOpacityCalls++;
+        public void SetVisualOpacity(float opacity)
+        {
+            SetVisualOpacityCalls++;
+            LastOpacity = opacity;
+        }
         public void DisposeSurface() => IsReady = false;
     }
 
@@ -166,6 +177,8 @@ public sealed class WalkFramePacingAndPresentationTests
         public double LastWidth { get; private set; }
         public double LastHeight { get; private set; }
         public int SetVisualOpacityCalls { get; private set; }
+        public float LastOpacity { get; private set; } = float.NaN;
+        public TaskCompletionSource? NextUpdateGate { get; set; }
         public TaskCompletionSource? NextDisposeGate { get; set; }
         public List<FakeImportedImage> ImportedImages { get; } = new();
 
@@ -182,6 +195,11 @@ public sealed class WalkFramePacingAndPresentationTests
         public Task UpdateWithKeyedMutexAsync(IImportedGpuResource image, uint acquireIndex, uint releaseIndex)
         {
             UpdateCalls++;
+            if (NextUpdateGate is { } gate)
+            {
+                NextUpdateGate = null;
+                return gate.Task;
+            }
             return Task.CompletedTask;
         }
 
@@ -197,7 +215,11 @@ public sealed class WalkFramePacingAndPresentationTests
             LastHeight = height;
         }
 
-        public void SetVisualOpacity(float opacity) => SetVisualOpacityCalls++;
+        public void SetVisualOpacity(float opacity)
+        {
+            SetVisualOpacityCalls++;
+            LastOpacity = opacity;
+        }
         public void DisposeSurface() => IsReady = false;
     }
 
@@ -820,8 +842,8 @@ public sealed class WalkFramePacingAndPresentationTests
         Assert.Equal(720.0, backend.LastHeight);
         int writesBeforeDrag = backend.SetVisualBoundsCalls;
 
-        // Drag host wider (1600x720) and narrower (800x600) BEFORE new frame renders:
-        // visual MUST stay exact 1:1 native 1280x720 (never stretched to 1600x720 or squished to 800x600!).
+        // Drag host wider (1600x720) BEFORE new frame renders:
+        // uniform contain keeps exact 16:9 (1280x720) with zero stretching.
         hostW = 1600;
         hostH = 720;
         surface.Resize();
@@ -829,12 +851,14 @@ public sealed class WalkFramePacingAndPresentationTests
         Assert.Equal(720.0, backend.LastHeight);
         Assert.Equal(writesBeforeDrag, backend.SetVisualBoundsCalls);
 
+        // Shrink host to 800x600 (4:3) BEFORE new frame renders:
+        // uniform contain scales to 800x450 preserving exact 16:9 aspect ratio with zero stretch or overflow.
         hostW = 800;
         hostH = 600;
         surface.Resize();
-        Assert.Equal(1280.0, backend.LastWidth);
-        Assert.Equal(720.0, backend.LastHeight);
-        Assert.Equal(writesBeforeDrag, backend.SetVisualBoundsCalls);
+        Assert.Equal(800.0, backend.LastWidth, precision: 4);
+        Assert.Equal(450.0, backend.LastHeight, precision: 4);
+        Assert.Equal(16.0 / 9.0, backend.LastWidth / backend.LastHeight, precision: 4);
 
         // Present matching 800x600 frame while old 1280x720 slots have slow async DisposeAsync:
         // PresentSharedHandleAsync MUST return immediately without blocking on stale disposal!
@@ -902,13 +926,182 @@ public sealed class WalkFramePacingAndPresentationTests
         Assert.All(backend.ImportedImages, img => Assert.True(img.IsDisposed));
         Assert.All(backend.ImportedSemaphores, sem => Assert.True(sem.IsDisposed));
 
-        // OpenGL fallback viewport preserves 1:1 top-left anchored pixels when frame != viewport.
+        // OpenGL viewport fills 100% when aspect matches (even scaled) and scales uniformly when aspect differs.
         var settledVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 1280, 720, 1280, 720, 1.0);
         Assert.Equal((0, 0, 1280, 720), settledVp);
-        var tallerVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 1600, 900, 1280, 720, 1.0);
-        Assert.Equal((0, 180, 1280, 720), tallerVp);
-        var smallerVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 800, 600, 1280, 720, 1.0);
-        Assert.Equal((0, -120, 1280, 720), smallerVp);
+        var proportionalVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 1600, 900, 1280, 720, 1.0);
+        Assert.Equal((0, 0, 1600, 900), proportionalVp);
+        var mismatchedVp = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 800, 600, 1280, 720, 1.0);
+        Assert.Equal((0, 150, 800, 450), mismatchedVp);
+    }
+
+    [Fact]
+    public void AspectPreservingBounds_FillsFullHostWhenLongEdgeClamped_AndPreservesAspectOnMismatch()
+    {
+        // Bug C regression: 1440x940 logical bounds at 1.0x and 1.25x DPI clamped proportionally
+        // to long-edge 1280 (1280x836) MUST fill 100% (1440x940) with zero right-edge black bar!
+        var clamped1x = PreviewGpuSurface.ComputeAspectPreservingVisualBounds(
+            hostWidth: 1440,
+            hostHeight: 940,
+            currentRenderScaling: 1.0,
+            presentedPixelWidth: 1280,
+            presentedPixelHeight: 836,
+            presentedRenderScaling: 1.0,
+            presentedSettledWidth: 0,
+            presentedSettledHeight: 0);
+        Assert.True(clamped1x.MatchedHost);
+        Assert.Equal(0.0, clamped1x.OffsetX);
+        Assert.Equal(0.0, clamped1x.OffsetY);
+        Assert.Equal(1440.0, clamped1x.Width);
+        Assert.Equal(940.0, clamped1x.Height);
+
+        var clamped125x = PreviewGpuSurface.ComputeAspectPreservingVisualBounds(
+            hostWidth: 1440,
+            hostHeight: 940,
+            currentRenderScaling: 1.25,
+            presentedPixelWidth: 1280,
+            presentedPixelHeight: 836,
+            presentedRenderScaling: 1.25,
+            presentedSettledWidth: 0,
+            presentedSettledHeight: 0);
+        Assert.True(clamped125x.MatchedHost);
+        Assert.Equal(1440.0, clamped125x.Width);
+        Assert.Equal(940.0, clamped125x.Height);
+
+        // 4K maximized viewport clamped to SceneShaderMaxSettledLongEdge (2560x1440) fills 100%.
+        var clamped4k = PreviewGpuSurface.ComputeAspectPreservingVisualBounds(
+            hostWidth: 2560,
+            hostHeight: 1440,
+            currentRenderScaling: 1.5,
+            presentedPixelWidth: 2560,
+            presentedPixelHeight: 1440,
+            presentedRenderScaling: 1.5,
+            presentedSettledWidth: 0,
+            presentedSettledHeight: 0);
+        Assert.True(clamped4k.MatchedHost);
+        Assert.Equal(2560.0, clamped4k.Width);
+        Assert.Equal(1440.0, clamped4k.Height);
+
+        // Genuinely different aspect (1280x720 = 16:9 inside 800x900 = 8:9) preserves exact 16:9 with zero stretch!
+        var mismatched = PreviewGpuSurface.ComputeAspectPreservingVisualBounds(
+            hostWidth: 800,
+            hostHeight: 900,
+            currentRenderScaling: 1.0,
+            presentedPixelWidth: 1280,
+            presentedPixelHeight: 720,
+            presentedRenderScaling: 1.0,
+            presentedSettledWidth: 1280,
+            presentedSettledHeight: 720);
+        Assert.False(mismatched.MatchedHost);
+        Assert.Equal(0.0, mismatched.OffsetX);
+        Assert.Equal(0.0, mismatched.OffsetY);
+        Assert.Equal(800.0, mismatched.Width, precision: 4);
+        Assert.Equal(450.0, mismatched.Height, precision: 4);
+        Assert.Equal(16.0 / 9.0, mismatched.Width / mismatched.Height, precision: 4);
+
+        // OpenGL fallback viewport matches the exact same invariants.
+        var glClamped = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 1440, 940, 1280, 836, 1.25);
+        Assert.Equal((0, 0, 1440, 940), glClamped);
+
+        var glMismatch = MeshPreviewControl.ComputeAspectPreservingOpenGlViewport(0, 0, 800, 900, 1280, 720, 1.0);
+        Assert.Equal((0, 450, 800, 450), glMismatch);
+        Assert.Equal(16.0 / 9.0, glMismatch.Width / (double)glMismatch.Height, precision: 4);
+    }
+
+    [Fact]
+    public async Task PreviewGpuSurface_AndVulkanSurface_DoNotReShowStaleSceneAfterTransitionInvalidate()
+    {
+        // Direct3D 11 surface: Scene A update finishes AFTER InvalidatePendingPresents() -> must NOT set Opacity=1,
+        // and a second queued Scene A present must be skipped without calling UpdateWithKeyedMutexAsync.
+        var dxBackend = new FakeD3D11PreviewBackend();
+        await using (var dxSurface = new PreviewGpuSurface(dxBackend, () => (1280, 720)))
+        {
+            var updateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            dxBackend.NextUpdateGate = updateGate;
+
+            bool sceneACurrent = true;
+            Task<bool> staleInFlight = dxSurface.PresentSharedHandleAsync((nint)0x1111, 1280, 720, slot: 0, isCurrent: () => sceneACurrent);
+            Task<bool> staleQueued = dxSurface.PresentSharedHandleAsync((nint)0x2222, 1280, 720, slot: 1, isCurrent: () => sceneACurrent);
+
+            // Scene switch pauses/hides surface while staleInFlight is still awaiting UpdateWithKeyedMutexAsync.
+            sceneACurrent = false;
+            dxSurface.InvalidatePendingPresents();
+            Assert.Equal(0f, dxBackend.LastOpacity);
+
+            updateGate.SetResult();
+            Assert.False(await staleInFlight);
+            Assert.False(await staleQueued);
+            Assert.Equal(1, dxBackend.UpdateCalls); // staleQueued was skipped before GPU update!
+            Assert.Equal(0f, dxBackend.LastOpacity); // staleInFlight did NOT re-show Scene A!
+
+            // Scene B presents cleanly and makes surface visible again.
+            Assert.True(await dxSurface.PresentSharedHandleAsync((nint)0x3333, 1280, 720, slot: 0, isCurrent: static () => true));
+            Assert.Equal(2, dxBackend.UpdateCalls);
+            Assert.Equal(1f, dxBackend.LastOpacity);
+        }
+
+        // Vulkan surface: identical guarantee + queued stale packet cleanly invokes complete(packet, false).
+        var vkBackend = new FakeVulkanCompositionBackend();
+        await using (var vkSurface = new VulkanCompositionSurface(vkBackend, () => (1280, 720)))
+        {
+            Task<(bool, PreviewZeroCopyExportInfo)> Export(VulkanZeroCopyFramePacket pkt) =>
+                Task.FromResult((true, MakeFakeExportInfo(pkt.GenerationId, pkt.Width, pkt.Height, pkt.SlotIndex)));
+            var completions = new List<(long Seq, bool Signaled)>();
+            Task Complete(VulkanZeroCopyFramePacket pkt, bool signaled)
+            {
+                completions.Add((pkt.FrameSequence, signaled));
+                return Task.CompletedTask;
+            }
+
+            var updateGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            vkBackend.NextUpdateGate = updateGate;
+
+            bool sceneACurrent = true;
+            Task<bool> staleInFlight = vkSurface.PresentAsync(MakeFakePacket(1, 0, 1280, 720, 101), Export, Complete, isCurrent: () => sceneACurrent);
+            Task<bool> staleQueued = vkSurface.PresentAsync(MakeFakePacket(2, 1, 1280, 720, 102), Export, Complete, isCurrent: () => sceneACurrent);
+
+            sceneACurrent = false;
+            vkSurface.InvalidatePendingPresents();
+            Assert.Equal(0f, vkBackend.LastOpacity);
+
+            updateGate.SetResult();
+            Assert.False(await staleInFlight);
+            Assert.False(await staleQueued);
+            Assert.Equal(1, vkBackend.UpdateCalls);
+            Assert.Equal(0f, vkBackend.LastOpacity);
+            Assert.Contains((101L, true), completions);  // GPU already consumed & signaled semaphores for in-flight packet
+            Assert.Contains((102L, false), completions); // Queued stale packet was cleanly discarded!
+
+            // Scene B presents cleanly and becomes visible.
+            Assert.True(await vkSurface.PresentAsync(MakeFakePacket(3, 0, 1280, 720, 201), Export, Complete, isCurrent: static () => true));
+            Assert.Equal(2, vkBackend.UpdateCalls);
+            Assert.Equal(1f, vkBackend.LastOpacity);
+        }
+    }
+
+    [Fact]
+    public void Scene3DShaderRafLoop_GenerationRestartAndStaleCallback_NeverKillsLoop()
+    {
+        long scheduledGen = 0;
+
+        // Arm generation 1.
+        Assert.True(MainWindow.TryArmScene3DShaderRafGeneration(rafActive: true, currentGeneration: 1, ref scheduledGen));
+        Assert.Equal(1, scheduledGen);
+        // Duplicate arm for same generation is coalesced.
+        Assert.False(MainWindow.TryArmScene3DShaderRafGeneration(rafActive: true, currentGeneration: 1, ref scheduledGen));
+
+        // Restart loop to generation 2 while generation 1 callback is still pending in compositor:
+        // MUST arm generation 2 (old bool bug skipped arming and killed the loop when gen 1 returned!).
+        Assert.True(MainWindow.TryArmScene3DShaderRafGeneration(rafActive: true, currentGeneration: 2, ref scheduledGen));
+        Assert.Equal(2, scheduledGen);
+
+        // Stale generation 1 callback arrives: MUST return false AND MUST NOT clobber scheduledGen (2)!
+        Assert.False(MainWindow.TryConsumeScene3DShaderRafCallback(rafActive: true, callbackGeneration: 1, currentGeneration: 2, ref scheduledGen));
+        Assert.Equal(2, scheduledGen);
+
+        // Current generation 2 callback arrives: MUST execute and clear scheduledGen for rescheduling.
+        Assert.True(MainWindow.TryConsumeScene3DShaderRafCallback(rafActive: true, callbackGeneration: 2, currentGeneration: 2, ref scheduledGen));
+        Assert.Equal(0, scheduledGen);
     }
 
     [Fact]

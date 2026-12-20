@@ -151,7 +151,7 @@ public partial class MeshPreviewControl
 
         if ((flags & Scene3DSpatialOverlayFlags.Colliders) != 0)
         {
-            EnsureWalkColliderIndexIfNeeded(snapshot, vm);
+            EnsureWalkColliderIndexIfNeeded(snapshot, vm, allowAsync: true);
         }
 
         bool needsBuild = sceneSpatialOverlayBuffer == null

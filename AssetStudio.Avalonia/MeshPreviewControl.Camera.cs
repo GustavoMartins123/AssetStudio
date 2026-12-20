@@ -708,8 +708,8 @@ namespace AssetStudio.Avalonia
         private bool walkJumpPending;
         private global::Avalonia.Threading.DispatcherTimer? sceneFlyTimer;
         private bool sceneFlyLoopActive;
-        private bool sceneFlyRafScheduled;
-        private long sceneFlyLoopGeneration;
+        private long sceneFlyScheduledRafGeneration;
+        private long sceneFlyLoopGeneration = 1;
         private long sceneFlyLastTickTimestamp;
         private long sceneFlyLastSteppedTimestamp;
 
@@ -743,10 +743,10 @@ namespace AssetStudio.Avalonia
                     sceneFlyTimer.Stop();
                 }
 
-                if (!sceneFlyRafScheduled)
+                long generation = sceneFlyLoopGeneration;
+                if (sceneFlyScheduledRafGeneration != generation)
                 {
-                    sceneFlyRafScheduled = true;
-                    long generation = sceneFlyLoopGeneration;
+                    sceneFlyScheduledRafGeneration = generation;
                     topLevel.RequestAnimationFrame(_ => OnSceneFlyAnimationFrame(generation));
                 }
                 return;
@@ -770,12 +770,16 @@ namespace AssetStudio.Avalonia
 
         private void OnSceneFlyAnimationFrame(long generation)
         {
-            sceneFlyRafScheduled = false;
             if (!sceneFlyLoopActive || generation != sceneFlyLoopGeneration)
             {
+                if (sceneFlyScheduledRafGeneration == generation)
+                {
+                    sceneFlyScheduledRafGeneration = 0;
+                }
                 return;
             }
 
+            sceneFlyScheduledRafGeneration = 0;
             StepSceneFlyFrame(invokedFromHost: false);
             if (sceneFlyLoopActive && generation == sceneFlyLoopGeneration)
             {
@@ -796,7 +800,7 @@ namespace AssetStudio.Avalonia
         private void StopSceneFlyTimer()
         {
             sceneFlyLoopActive = false;
-            sceneFlyRafScheduled = false;
+            sceneFlyScheduledRafGeneration = 0;
             sceneFlyLoopGeneration++;
             sceneFlyLastSteppedTimestamp = 0;
             pressedFlyKeys.Clear();

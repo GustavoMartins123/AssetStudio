@@ -1375,6 +1375,22 @@ namespace AssetStudio.Avalonia.ViewModels
             });
         }
 
+        public void ScheduleSyncWorkspaceTabsToSessionRecovery()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            var tabsSnapshot = WorkspaceTabs.ExportTabContexts();
+            var activeTabId = WorkspaceTabs.ActiveTabId;
+            SessionRecoveryService.ScheduleCheckpoint(state =>
+            {
+                state.OpenTabs = tabsSnapshot;
+                state.ActiveTabId = activeTabId;
+            });
+        }
+
         public bool RestoreWorkspaceTabsFromRecoveryState(SessionRecoveryState? state, bool persist = true)
         {
             if (_disposed || state?.OpenTabs == null || state.OpenTabs.Count == 0)
@@ -3575,6 +3591,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _activeIndexingTaskHandle = null;
             _activeExportTaskHandle = null;
             CommandHandlers.Clear();
+            SessionRecoveryService.FlushPendingCheckpoint();
             _loadingService.StopIndexing();
             PreviewSession.Dispose();
             Export.Dispose();

@@ -1116,18 +1116,46 @@ void main()
             sceneFrustumVisibleScratch.Clear();
             sceneFrustumEvalCache.ClearAndTrim();
             sceneOverrideMatchesScratch.Clear();
-            ClearSceneShaderViewCaches();
+            bool preserveWalkCharacter = nextSnapshot != null
+                && activeSceneViewModel is { IsWalkModeEnabled: true, CanUseWalkMode: true } walkVm
+                && ShouldPreserveWalkCharacterAcrossSceneSwap(walkVm);
+            ClearSceneShaderViewCaches(clearNativeWalkAvatar: !preserveWalkCharacter);
             sceneOpaqueCullableBuckets.Clear();
             sceneOpaqueDoubleSidedBuckets.Clear();
             sceneOverlayBuckets.Clear();
             sceneOpaqueCullableSpansScratch.Clear();
             sceneOpaqueDoubleSidedSpansScratch.Clear();
             sceneOverlaySpansScratch.Clear();
-            ReleaseWalkAndOverlayCpuResources();
+            ReleaseWalkAndOverlayCpuResources(preserveWalkCharacter);
             pendingReleaseOverlayGlBuffers = true;
-            pendingReleaseWalkAvatarGlBuffers = true;
+            if (!preserveWalkCharacter)
+            {
+                pendingReleaseWalkAvatarGlBuffers = true;
+            }
             pendingReleaseMeshDebugVbos = true;
             System.Threading.Volatile.Write(ref uploadedScene3DShaderFrame, null);
+        }
+
+        private bool ShouldPreserveWalkCharacterAcrossSceneSwap(Scene3DPreviewViewModel vm)
+        {
+            if (sceneWalkCharacterAsset == null || sceneWalkCharacterAsset.IsDisposed || sceneWalkCharacterAnimator == null)
+            {
+                return false;
+            }
+
+            var desiredMode = vm.WalkAvatarMode;
+            if (desiredMode == Scene3DWalkAvatarMode.Capsule || desiredMode != sceneWalkCharacterLoadedMode)
+            {
+                return false;
+            }
+
+            if (desiredMode == Scene3DWalkAvatarMode.CustomGlb
+                && !string.Equals(vm.CustomWalkAvatarPath, sceneWalkCharacterLoadedCustomPath, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            return true;
         }
 
         internal void RequestDeferredGlFallbackSyncIfNeeded()
@@ -5193,13 +5221,21 @@ void main()
         private void ApplyPendingColliderIndexFromDispatcher()
         {
             var vm = activeSceneViewModel;
-            if (TryApplyPendingColliderIndexOnUiThread(vm) && vm != null && IsWalkModeActive)
+            if (TryApplyPendingColliderIndexOnUiThread(vm) && vm != null)
             {
-                EnsureSceneFlyTimerRunning();
-                RefreshScene3DShaderCameraNow();
-                MarkSceneShaderDirty();
-                RequestOpenGlFrameIfNeeded();
-                SceneShaderLiveUpdateRequested?.Invoke();
+                if (IsWalkModeActive)
+                {
+                    EnsureSceneFlyTimerRunning();
+                    RefreshScene3DShaderCameraNow();
+                    MarkSceneShaderDirty();
+                    RequestOpenGlFrameIfNeeded();
+                    SceneShaderLiveUpdateRequested?.Invoke();
+                }
+                else
+                {
+                    InvalidateSceneOverlay();
+                    RequestOpenGlFrameIfNeeded();
+                }
             }
         }
 
@@ -5774,14 +5810,17 @@ void main()
             sceneColliderIndexSkippedNativeColliders = false;
         }
 
-        private void ReleaseWalkAndOverlayCpuResources()
+        private void ReleaseWalkAndOverlayCpuResources(bool preserveWalkCharacter = false)
         {
             walkModeWasActive = false;
             walkStatusInitialized = false;
             walkStatusLastColliderCount = -1;
             walkStatusLastVisualBubbleCount = -1;
             ReleaseWalkMouseLookLock(pauseHover: false);
-            ReleaseSceneWalkCharacterCpuResources();
+            if (!preserveWalkCharacter)
+            {
+                ReleaseSceneWalkCharacterCpuResources();
+            }
             ReleaseSceneColliderIndex();
             if (sceneSpatialOverlayBuffer != null)
             {
@@ -5948,7 +5987,7 @@ void main()
 
             if ((flags & Scene3DSpatialOverlayFlags.Colliders) != 0)
             {
-                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm);
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, vm, allowAsync: true);
             }
             else if (!walkModeWasActive)
             {

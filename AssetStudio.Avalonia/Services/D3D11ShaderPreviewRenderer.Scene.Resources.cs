@@ -2903,7 +2903,14 @@ internal sealed partial class D3D11ShaderPreviewRenderer
 
             using (_device.EnterContextScope())
             {
-                _device.ClearBindings();
+                if (_device is D3D11PreviewDevice d3d11)
+                {
+                    d3d11.ResetDeviceBindingsFull();
+                }
+                else
+                {
+                    _device.ClearBindings();
+                }
 
                 for (int s = 0; s < _meshSlotHighWater; s++)
                 {

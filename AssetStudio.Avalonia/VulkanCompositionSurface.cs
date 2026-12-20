@@ -158,6 +158,7 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
     private double _presentedSettledWidth;
     private double _presentedSettledHeight;
     private bool? _lastVisible;
+    private long _visibilityEpoch;
 
     internal VulkanCompositionSurface(Control owner)
     {
@@ -217,6 +218,10 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
         {
             rawWidth = _owner.Bounds.Width;
             rawHeight = _owner.Bounds.Height;
+            if (!double.IsFinite(rawWidth) || !double.IsFinite(rawHeight) || rawWidth <= 0 || rawHeight <= 0)
+            {
+                return;
+            }
         }
         else if (_boundsProvider != null)
         {
@@ -301,21 +306,44 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
 
     internal void SetVisible(bool visible)
     {
+        if (!visible)
+        {
+            _visibilityEpoch++;
+        }
         if (_backend == null || _lastVisible == visible)
             return;
         _lastVisible = visible;
         _backend.SetVisualOpacity(visible ? 1f : 0f);
     }
 
-    internal async Task PresentAsync(
+    internal void InvalidatePendingPresents()
+    {
+        _visibilityEpoch++;
+        SetVisible(false);
+    }
+
+    internal async Task<bool> PresentAsync(
         VulkanZeroCopyFramePacket packet,
         Func<VulkanZeroCopyFramePacket, Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)>> export,
-        Func<VulkanZeroCopyFramePacket, bool, Task> complete)
+        Func<VulkanZeroCopyFramePacket, bool, Task> complete,
+        Func<bool>? isCurrent = null,
+        Func<bool>? isSuperseded = null)
     {
+        long startEpoch = _visibilityEpoch;
+        if ((isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
+        {
+            await complete(packet, false).ConfigureAwait(true);
+            return false;
+        }
         List<SlotImportCache>? detachedStale = null;
         await _presentGate.WaitAsync().ConfigureAwait(true);
         try
         {
+            if (startEpoch != _visibilityEpoch || (isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
+            {
+                await complete(packet, false).ConfigureAwait(true);
+                return false;
+            }
             if (!IsReady || packet is not { IsZeroCopy: true, UsesExternalSemaphores: true } || packet.GenerationId == 0)
                 throw new InvalidOperationException("The Vulkan composition surface is unavailable.");
             if (!_update.IsCompletedSuccessfully)
@@ -331,6 +359,11 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
                 }
             }
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (startEpoch != _visibilityEpoch || (isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
+            {
+                await complete(packet, false).ConfigureAwait(true);
+                return false;
+            }
 
             var backend = _backend ?? throw new InvalidOperationException("The Vulkan composition surface is unavailable.");
             int slotIndex = packet.SlotIndex;
@@ -448,6 +481,12 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
                 }
             }
 
+            if (startEpoch != _visibilityEpoch || (isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
+            {
+                await complete(packet, false).ConfigureAwait(true);
+                return false;
+            }
+
             if (_presentedPixelWidth != packet.Width || _presentedPixelHeight != packet.Height)
             {
                 _presentedPixelWidth = packet.Width;
@@ -461,8 +500,13 @@ internal sealed class VulkanCompositionSurface : IAsyncDisposable
             try
             {
                 await _update.ConfigureAwait(true);
-                SetVisible(true);
+                bool stillCurrent = startEpoch == _visibilityEpoch && (isCurrent == null || isCurrent());
+                if (stillCurrent)
+                {
+                    SetVisible(true);
+                }
                 await complete(packet, true).ConfigureAwait(true);
+                return stillCurrent;
             }
             catch
             {

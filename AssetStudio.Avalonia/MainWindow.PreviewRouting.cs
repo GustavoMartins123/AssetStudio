@@ -296,24 +296,29 @@ public partial class MainWindow : Window
                     if (GLPreviewControl != null)
                     {
                         GLPreviewControl.IsVisible = true;
-                        GLPreviewControl.ResumeAfterHiddenTab();
-                        bool showNativeScene = GLPreviewControl.NativeScenePresentationActive
+                        bool loadingSceneTransition = ViewModel.Scene3DPreview.IsLoading || _deferScene3DShaderViewStartDuringSceneLoad;
+                        if (!loadingSceneTransition)
+                        {
+                            GLPreviewControl.ResumeAfterHiddenTab();
+                        }
+                        bool showNativeScene = !loadingSceneTransition
+                            && GLPreviewControl.NativeScenePresentationActive
                             && ViewModel.Scene3DPreview.IsShaderViewEnabled
                             && MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode())
                             && !ViewModel.Scene3DPreview.IsMeshDebugModeActive;
                         if (SceneGpuPreviewHost != null)
                         {
                             SceneGpuPreviewHost.IsVisible = showNativeScene;
+                            if (showNativeScene)
+                            {
+                                _sceneGpuSurface?.Resize();
+                            }
                         }
                         SyncSceneOverlayHostVisibility(allowOverlay: showNativeScene);
                     }
-                    if (_scene3DShaderWorker != null)
+                    if (_scene3DShaderWorker != null && !ViewModel.Scene3DPreview.IsLoading && !_deferScene3DShaderViewStartDuringSceneLoad)
                     {
-                        _scene3DShaderTimer ??= CreateScene3DShaderTimer();
-                        if (!_scene3DShaderTimer.IsEnabled)
-                        {
-                            _scene3DShaderTimer.Start();
-                        }
+                        EnsureScene3DShaderFrameLoopRunning();
                         TickScene3DShaderView();
                     }
                     if (_scene3DAnimWasPlayingBeforeTabSwitch && _scene3DAnimationPlayback != null)

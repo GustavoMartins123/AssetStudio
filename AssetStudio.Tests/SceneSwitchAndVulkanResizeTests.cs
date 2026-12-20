@@ -332,6 +332,304 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
             $"Expected Scene B green pixel after ResetSceneAsync, got RGBA={centerB}.");
     }
 
+    [Fact]
+    public async Task Direct3D11_SameTabSceneSwitch_WithSharedPresentAndWalkAvatar_PresentsSceneBWithoutStaleAvatarOrBusy()
+    {
+        if (!IsD3D11Available()) return;
+
+        using var worker = new Scene3DShaderViewWorker(preferredAdapterLuid: null, enableSharedPresent: true);
+        var (verts, indices) = BuildUnitCube();
+        var (view, proj, eye) = CreateCamera(new NVector3(0f, 0f, 3.0f), NVector3.Zero);
+
+        var liveZeroCopyOpts = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = true,
+            EnableSkybox = true,
+            EnableFog = true,
+            UseSharedPresent = true,
+            RequireCpuReadback = false,
+            EnableGpuOcclusionCulling = true
+        };
+        var sharedVerifyOpts = liveZeroCopyOpts with { RequireCpuReadback = true };
+
+        var avatarPayload = BuildFrontWalkAvatarPayload(new NVector4(0.05f, 0.25f, 1.0f, 1f), geometryVersion: 42);
+
+        // Scene A: red cube + bright blue Walk Avatar directly in front of camera, with shared present active.
+        await worker.ScheduleInteractiveAsync(renderer =>
+        {
+            renderer.AddMesh(1, verts, indices);
+            renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+                BaseColorLinear: new NVector4(0.95f, 0.05f, 0.05f, 1f),
+                EmissionColorLinear: new NVector4(0.9f, 0.02f, 0.02f, 1f),
+                UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                Metallic: 0f,
+                Smoothness: 0.2f));
+            renderer.SetWalkAvatar(avatarPayload);
+            return true;
+        });
+
+        var sceneAFrame = await worker.ScheduleRender((renderer, token) =>
+            renderer.Render(
+                [new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                view, proj, eye, 128, 128, 0f, token, sharedVerifyOpts));
+        Assert.NotEqual(0, sceneAFrame.SharedPresentHandle);
+        Assert.True(sceneAFrame.PresentSlotIndex >= 0);
+        var centerA = SampleCenter(sceneAFrame.RgbaPixels, 128, 128);
+        Assert.True(centerA.B > centerA.G + 35,
+            $"Expected Scene A center pixel dominated by blue Walk Avatar, got RGBA={centerA}.");
+
+        // Render pure zero-copy frames (RequireCpuReadback=false) just like the live GUI, then simulate
+        // rapid same-tab scene-switch ClearPendingWork storms + ResetSceneAsync.
+        var sceneAZeroCopy = await worker.ScheduleRender((renderer, token) =>
+            renderer.Render(
+                [new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                view, proj, eye, 128, 128, 0.016f, token, liveZeroCopyOpts));
+        Assert.NotEqual(0, sceneAZeroCopy.SharedPresentHandle);
+        Assert.True(sceneAZeroCopy.PresentSlotIndex >= 0);
+
+        worker.ClearPendingWork();
+        worker.ClearPendingWork();
+        await worker.ResetSceneAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        bool hasAvatarAfterReset = await worker.ScheduleInteractiveAsync(renderer => renderer.HasActiveWalkAvatar);
+        Assert.False(hasAvatarAfterReset);
+
+        // Scene B: green cube with Walk Avatar OFF (null), rendered on the recycled DX11 shared-present worker.
+        await worker.ScheduleInteractiveAsync(renderer =>
+        {
+            renderer.SetWalkAvatar(null);
+            renderer.AddMesh(2, verts, indices);
+            renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(
+                BaseColorLinear: new NVector4(0.05f, 0.95f, 0.05f, 1f),
+                EmissionColorLinear: new NVector4(0.02f, 0.9f, 0.02f, 1f),
+                UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                Metallic: 0f,
+                Smoothness: 0.2f));
+            return true;
+        });
+
+        for (int f = 0; f < 4; f++)
+        {
+            var zcFrame = await worker.ScheduleRender((renderer, token) =>
+                renderer.Render(
+                    [new Scene3DShaderDraw(0, MaterialKey: 2, MeshKey: 2, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                    view, proj, eye, 128, 128, 0.032f + f * 0.016f, token, liveZeroCopyOpts))
+                .WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.NotEqual(0, zcFrame.SharedPresentHandle);
+            Assert.True(zcFrame.PresentSlotIndex >= 0);
+        }
+
+        var sceneBFrame = await worker.ScheduleRender((renderer, token) =>
+            renderer.Render(
+                [new Scene3DShaderDraw(0, MaterialKey: 2, MeshKey: 2, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                view, proj, eye, 128, 128, 0.1f, token, sharedVerifyOpts))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.NotEqual(0, sceneBFrame.SharedPresentHandle);
+        var centerB = SampleCenter(sceneBFrame.RgbaPixels, 128, 128);
+        Assert.True(centerB.G > centerB.R + 40 && centerB.G > centerB.B + 40,
+            $"Expected Scene B green pixel with Walk Avatar completely gone, got RGBA={centerB}.");
+    }
+
+    [Fact]
+    public async Task Vulkan_SameTabSceneSwitch_WithZeroCopyPresentRingAndClearPendingWorkStorms_NeverLeaksSlotsOrFreezes()
+    {
+        if (!IsVulkanAvailable()) return;
+
+        using var probe = new VulkanPreviewDevice(new VulkanContextOptions(ForceSoftware: false));
+        if (!probe.Capabilities.SupportsZeroCopyPresentation)
+        {
+            return;
+        }
+        probe.Dispose();
+
+        using var worker = Scene3DShaderViewWorker.CreateForVulkan(
+            new VulkanContextOptions(ForceSoftware: false),
+            enableZeroCopyPresent: true);
+
+        var (verts, indices) = BuildUnitCube();
+        var (view, proj, eye) = CreateCamera(new NVector3(0f, 0f, 3.0f), NVector3.Zero);
+        var zeroCopyOpts = Scene3DShaderRenderOptions.UnifiedDefault with
+        {
+            EnableShadows = true,
+            EnableSkybox = true,
+            EnableFog = true,
+            UseSharedPresent = true,
+            RequireCpuReadback = false,
+            EnableGpuOcclusionCulling = true
+        };
+        var readbackVerifyOpts = zeroCopyOpts with
+        {
+            UseSharedPresent = false,
+            RequireCpuReadback = true
+        };
+
+        var avatarPayload = BuildFrontWalkAvatarPayload(new NVector4(0.05f, 0.25f, 1.0f, 1f), geometryVersion: 77);
+
+        // Scene A: red cube + bright blue Walk Avatar active.
+        await worker.ScheduleInteractiveAsync(renderer =>
+        {
+            renderer.AddMesh(1, verts, indices);
+            renderer.SetFallbackMaterial(1, new FallbackPbrMaterialData(
+                BaseColorLinear: new NVector4(0.95f, 0.05f, 0.05f, 1f),
+                EmissionColorLinear: new NVector4(0.9f, 0.02f, 0.02f, 1f),
+                UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                Metallic: 0f,
+                Smoothness: 0.2f));
+            renderer.SetWalkAvatar(avatarPayload);
+            return true;
+        });
+
+        // Fill all 3 zero-copy ring slots, then interleave lifecycle discards/completions WITH
+        // ClearPendingWork() storms (the exact race that previously dropped completions and wedged Vulkan forever!).
+        var pendingPackets = new List<VulkanZeroCopyFramePacket>(3);
+        for (int i = 0; i < 3; i++)
+        {
+            var outcome = await worker.ScheduleVulkanSceneRenderAsync(128, 128, (renderer, token) =>
+            {
+                var frame = renderer.Render(
+                    [new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                    view, proj, eye, 128, 128, i * 0.016f, token, zeroCopyOpts);
+                return new MainWindow.Scene3DShaderRenderOutcome(false, frame, false, i + 1, 0, 1);
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.NotNull(outcome.Frame?.VulkanPresentPacket);
+            pendingPackets.Add(outcome.Frame!.VulkanPresentPacket!.Value);
+        }
+        Assert.Equal(3, worker.VulkanPendingPresentFrameCount);
+
+        // Queue discards for all 3 slots AND immediately fire ClearPendingWork() storms (as Pause + Begin + Reset do):
+        // lifecycle discards MUST NOT be canceled by ClearPendingWork()!
+        var discardTasks = new Task<bool>[pendingPackets.Count];
+        for (int i = 0; i < pendingPackets.Count; i++)
+        {
+            discardTasks[i] = worker.DiscardVulkanPresentFrameAsync(pendingPackets[i]);
+            worker.ClearPendingWork();
+        }
+        worker.ClearPendingWork();
+
+        bool[] discardResults = await Task.WhenAll(discardTasks).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(discardResults, ok => Assert.True(ok));
+        Assert.Equal(0, worker.VulkanPendingPresentFrameCount);
+
+        await worker.ResetSceneAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        bool hasAvatarAfterReset = await worker.ScheduleInteractiveAsync(renderer => renderer.HasActiveWalkAvatar);
+        Assert.False(hasAvatarAfterReset);
+
+        // Scene B: green cube with Walk Avatar OFF (null) on the recycled Vulkan zero-copy worker.
+        await worker.ScheduleInteractiveAsync(renderer =>
+        {
+            renderer.SetWalkAvatar(null);
+            renderer.AddMesh(2, verts, indices);
+            renderer.SetFallbackMaterial(2, new FallbackPbrMaterialData(
+                BaseColorLinear: new NVector4(0.05f, 0.95f, 0.05f, 1f),
+                EmissionColorLinear: new NVector4(0.02f, 0.9f, 0.02f, 1f),
+                UvScaleOffset: new NVector4(1f, 1f, 0f, 0f),
+                Metallic: 0f,
+                Smoothness: 0.2f));
+            return true;
+        });
+
+        // Present 6 consecutive zero-copy frames across all ring slots with zero VulkanPresentBusyException.
+        for (int f = 0; f < 6; f++)
+        {
+            var outcome = await worker.ScheduleVulkanSceneRenderAsync(128, 128, (renderer, token) =>
+            {
+                var frame = renderer.Render(
+                    [new Scene3DShaderDraw(0, MaterialKey: 2, MeshKey: 2, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                    view, proj, eye, 128, 128, 0.1f + f * 0.016f, token, zeroCopyOpts);
+                return new MainWindow.Scene3DShaderRenderOutcome(false, frame, false, 100 + f, 0, 1);
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+            var packet = outcome.Frame!.VulkanPresentPacket!.Value;
+            Assert.True(packet.IsZeroCopy);
+            Assert.True(await worker.DiscardVulkanPresentFrameAsync(packet).WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        Assert.Equal(0, worker.VulkanPendingPresentFrameCount);
+
+        // Verify actual rendered Scene B pixels match green cube and NOT Scene A's blue Walk Avatar.
+        var verifyPixels = await worker.ScheduleRender((renderer, token) =>
+            renderer.Render(
+                [new Scene3DShaderDraw(0, MaterialKey: 2, MeshKey: 2, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
+                view, proj, eye, 128, 128, 0.25f, token, readbackVerifyOpts).RgbaPixels)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        var centerB = SampleCenter(verifyPixels, 128, 128);
+        Assert.True(centerB.G > centerB.R + 40 && centerB.G > centerB.B + 40,
+            $"Expected Scene B green pixel on recycled Vulkan worker with Walk Avatar gone, got RGBA={centerB}.");
+    }
+
+    [Fact]
+    public void SessionRecoveryService_ScheduleCheckpoint_UpdatesImmediatelyAndFlushesCleanly()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"as-recovery-sched-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            string checkpointPath = Path.Combine(tempDir, "session-recovery.json");
+            var service = new SessionRecoveryService(checkpointPath);
+            service.BeginSession(projectKey: "proj-sched", projectName: "SchedTest");
+
+            service.ScheduleCheckpoint(state =>
+            {
+                state.ActiveSearchQuery = "scene-b-switch";
+            }, debounceMilliseconds: 250);
+
+            // In-memory state reflects update synchronously without waiting for disk flush.
+            Assert.Equal("scene-b-switch", service.CurrentSessionSnapshot?.ActiveSearchQuery);
+
+            // Explicit flush writes atomically to disk immediately.
+            service.FlushPendingCheckpoint();
+            var reloaded = new SessionRecoveryService(checkpointPath).DetectPendingRecovery();
+            Assert.NotNull(reloaded);
+            Assert.Equal("scene-b-switch", reloaded!.ActiveSearchQuery);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private static Scene3DWalkAvatarGpuPayload BuildFrontWalkAvatarPayload(NVector4 baseColor, int geometryVersion)
+    {
+        var n = new NVector4(0f, 0f, 1f, 0f);
+        var sn = new NVector4(0f, 0f, 1f, 1f);
+        var bw = new NVector4(1f, 0f, 0f, 0f);
+        WalkAvatarVertex[] quadVerts =
+        [
+            new(new(0.8f, -0.8f, 1.2f, 1f), n, sn, new(0f, 1f, 0f, 0f), bw, 0u, 0u, 0u, 0u),
+            new(new(-0.8f, -0.8f, 1.2f, 1f), n, sn, new(1f, 1f, 0f, 0f), bw, 0u, 0u, 0u, 0u),
+            new(new(-0.8f, 0.8f, 1.2f, 1f), n, sn, new(1f, 0f, 0f, 0f), bw, 0u, 0u, 0u, 0u),
+            new(new(0.8f, 0.8f, 1.2f, 1f), n, sn, new(0f, 0f, 0f, 0f), bw, 0u, 0u, 0u, 0u)
+        ];
+        uint[] quadIndices = [0, 1, 2, 0, 2, 3];
+        var mat = new Scene3DWalkAvatarMaterialData(
+            BaseColorFactor: baseColor,
+            MetallicFactor: 0f,
+            RoughnessFactor: 0.45f,
+            Region: WalkCharacterMaterialRegion.Default,
+            AlphaMode: 0,
+            AlphaCutoff: 0.5f,
+            DoubleSided: true,
+            BaseColorMap: null,
+            MetallicRoughnessMap: null,
+            NormalMap: null);
+        return new Scene3DWalkAvatarGpuPayload(
+            GeometryVersion: geometryVersion,
+            Vertices: quadVerts,
+            Batches: [new Scene3DWalkAvatarGpuBatch(0, quadIndices)],
+            Materials: [mat],
+            WorldUnity: NMatrix.Identity,
+            WorldCenterUnity: new NVector3(0f, 0f, 1.2f),
+            WorldBoundsExtentUnity: new NVector3(0.8f, 0.8f, 0.1f),
+            ViewDepth: 1.8f,
+            SkinMatrices: null,
+            ShadingMode: WalkCharacterShadingMode.Toon,
+            OutlineWidthMeters: 0f,
+            HasExplicitLighting: true,
+            LightDirUnity: NVector3.Normalize(new NVector3(0.1f, 0.2f, 0.95f)),
+            LightColor: new NVector3(1.6f, 1.6f, 1.6f),
+            AmbientSky: new NVector3(0.6f, 0.6f, 0.6f),
+            AmbientGround: new NVector3(0.3f, 0.3f, 0.3f));
+    }
+
     // -------------------------------------------------------------------------
     // 3. Vulkan Slab Trimming & Non-Blocking Dirty-Checked Pipeline Cache Save
     // -------------------------------------------------------------------------
