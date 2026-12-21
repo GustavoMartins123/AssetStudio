@@ -63,10 +63,7 @@ internal sealed partial class D3D11ShaderPreviewRenderer
         internal PreviewMemoryMetrics CaptureMemoryMetrics()
         {
             var memory = PreviewMemoryMetrics.Capture(_device);
-            long managed = memory.ManagedBufferBytes + (_hdrReadbackScratch?.LongLength ?? 0) * sizeof(ushort);
-            foreach (var buffer in _readbackBufferRing)
-                managed += buffer?.LongLength ?? 0;
-            return memory with { ManagedBufferBytes = managed };
+            return memory with { ManagedBufferBytes = memory.ManagedBufferBytes + _readback.ManagedBytes };
         }
     }
 }

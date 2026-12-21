@@ -1,0 +1,156 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+public sealed record Scene3DShaderFrame(
+    int Width,
+    int Height,
+    byte[] RgbaPixels,
+    float[] Depth,
+    IReadOnlySet<int> RenderedItemIndices,
+    byte[]? TransparentRgbaPixels = null,
+    float[]? TransparentDepth = null,
+    nint SharedPresentHandle = 0,
+    int PresentSlotIndex = -1,
+    bool IsUnifiedSceneFrame = false)
+{
+    internal VulkanZeroCopyFramePacket? VulkanPresentPacket { get; init; }
+    internal OpenGlPreviewDevice.PresentPacket? OpenGlPresentPacket { get; init; }
+}
+
+internal readonly record struct Scene3DShaderDraw(
+    int ItemIndex,
+    int MaterialKey,
+    int MeshKey,
+    NumericsMatrix4x4 WorldUnity,
+    float ViewDepth,
+    bool IsFallbackPbr = false,
+    byte CastShadows = 1,
+    byte ReceiveShadows = 1,
+    int LightmapIndex = -1,
+    NumericsVector4 LightmapScaleOffset = default,
+    int ReflectionProbeIndex = -1,
+    NumericsVector3 WorldCenterUnity = default,
+    NumericsVector3 WorldBoundsExtentUnity = default,
+    bool ShadowPassOnly = false,
+    uint RenderingLayerMask = 1,
+    Scene3DHeightFog? HeightFog = null,
+    int SecondaryReflectionProbeIndex = -1,
+    float ReflectionProbeBlendWeight = 1f,
+    bool UseHdrpProbeVolumes = false);
+
+internal readonly record struct Scene3DHdrpDecalProjectorDraw(
+    int MaterialKey,
+    Scene3DHdrpDecalProjectorInfo Projector);
+
+internal readonly record struct Scene3DShaderRenderOptions(
+    bool EnableShadows = true,
+    bool EnableSkybox = true,
+    bool EnableFog = true,
+    bool UseSharedPresent = false,
+    bool RequireCpuReadback = true,
+    bool UnifiedMode = false,
+    bool ReuseReadbackBuffer = false,
+    bool EnableGpuOcclusionCulling = false,
+    bool MeasureGpuTime = false)
+{
+    internal static Scene3DShaderRenderOptions LegacyDefault => new(
+        EnableShadows: false,
+        EnableSkybox: false,
+        EnableFog: false,
+        UseSharedPresent: false,
+        RequireCpuReadback: true,
+        UnifiedMode: false,
+        ReuseReadbackBuffer: false,
+        EnableGpuOcclusionCulling: false);
+
+    internal static Scene3DShaderRenderOptions UnifiedDefault => new(
+        EnableShadows: true,
+        EnableSkybox: true,
+        EnableFog: true,
+        UseSharedPresent: false,
+        RequireCpuReadback: true,
+        UnifiedMode: true,
+        ReuseReadbackBuffer: false,
+        EnableGpuOcclusionCulling: false);
+}
+
+internal sealed record Scene3DLightmapGpuEntry(
+    int Index,
+    ShaderPreviewTexture? ColorLightmap,
+    TextureFormat ColorFormat = TextureFormat.RGBAHalf,
+    ShaderPreviewTexture? DirLightmap = null,
+    ShaderPreviewTexture? ShadowMask = null);
+
+internal sealed record Scene3DReflectionProbeGpuEntry(
+    NumericsVector3 WorldPositionUnity,
+    NumericsVector3 BoxMinUnity,
+    NumericsVector3 BoxMaxUnity,
+    float Intensity,
+    float BlendDistance,
+    bool BoxProjection,
+    int Importance,
+    bool IsHdr,
+    ShaderPreviewTexture Cubemap,
+    TextureFormat SourceFormat = TextureFormat.BC6H)
+{
+    public NumericsVector4 WorldToProbeRotationUnity { get; init; } = NumericsVector4.UnitW;
+    public uint LightLayerMask { get; init; } = uint.MaxValue;
+    public float ProbeWeight { get; init; } = 1f;
+    public bool IsSphereInfluence { get; init; }
+    public float SphereRadius { get; init; }
+    public bool IsHdrpProbe { get; init; }
+    public Scene3DReflectionProbeInfo? SourceProbeInfo { get; init; }
+}
+
+internal readonly record struct HdrpLitTexture(int Slot, bool Srgb, ShaderPreviewTexture? Texture, int TextureIndex);
+
+internal sealed record FallbackPbrMaterialData(
+    NumericsVector4 BaseColorLinear,
+    NumericsVector4 EmissionColorLinear,
+    NumericsVector4 UvScaleOffset,
+    float Metallic = 0f,
+    float Smoothness = 0.35f,
+    float NormalScale = 1f,
+    float OcclusionStrength = 1f,
+    float AlphaCutoff = 0.5f,
+    int AlphaMode = 0,
+    FallbackMaskPackingMode MaskMode = FallbackMaskPackingMode.None,
+    bool IsDoubleSided = false,
+    bool IsUnlit = false,
+    bool IsToon = false,
+    bool IsWater = false,
+    int RenderQueue = 2000,
+    ShaderPreviewTexture? BaseMap = null,
+    ShaderPreviewTexture? NormalMap = null,
+    ShaderPreviewTexture? MaskMap = null,
+    ShaderPreviewTexture? EmissionMap = null,
+    bool UseVertexColor = false,
+    bool AutoAlphaClip = false,
+    int WrapU = -1,
+    int WrapV = -1,
+    int BaseMapTextureIndex = -1,
+    int NormalMapTextureIndex = -1,
+    int MaskMapTextureIndex = -1,
+    int EmissionMapTextureIndex = -1)
+{
+    public bool IsUnityStandard { get; init; }
+    public HdrpLitMaterial? HdrpLit { get; init; }
+    public HdrpLitTexture[] HdrpMaps { get; init; } = [];
+
+    public float ResolveMetallic(bool builtIn)
+    {
+        // Standard marks only the scalar _Metallic as [Gamma]. Texture samples are already linear.
+        float value = Math.Clamp(Metallic, 0f, 1f);
+        return builtIn && IsUnityStandard ? D3D11ShaderPreviewRenderer.SrgbToLinearChannel(value) : value;
+    }
+}

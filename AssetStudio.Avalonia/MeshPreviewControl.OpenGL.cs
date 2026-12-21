@@ -1,4 +1,5 @@
 using System;
+using static AssetStudio.Avalonia.Services.Viewport.SceneGlProgramFactory;
 using System.Collections.Generic;
 using System.Linq;
 using AssetStudio.Avalonia.Services;
@@ -670,13 +671,6 @@ void main()
         private int uniformViewMatrixRed;
         private int uniformProjMatrixRed;
 
-        private int pgmSceneInstancedID;
-        private int uniformViewMatrixSceneInstanced;
-        private int uniformProjMatrixSceneInstanced;
-        private int uniformSceneInstancedMainTex;
-        private int uniformSceneInstancedHasTexture;
-        private int uniformSceneInstancedAlphaTest;
-        private int uniformSceneInstancedCameraPos;
         private bool supportsBaseInstanceDraw;
         private Services.D3D11AngleInterop? _d3d11AngleInterop;
         private long? _preferredD3D11AdapterLuid;
@@ -798,13 +792,8 @@ void main()
                 uniformViewMatrixRed = GL.GetUniformLocation(pgmRedID, "viewMatrix");
                 uniformProjMatrixRed = GL.GetUniformLocation(pgmRedID, "projMatrix");
 
-                pgmSceneInstancedID = CreateShaderProgram(glslVersion, precision, vsSceneInstancedSource, fsSceneInstancedSource, nameof(pgmSceneInstancedID));
-                uniformViewMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "viewMatrix");
-                uniformProjMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "projMatrix");
-                uniformSceneInstancedMainTex = GL.GetUniformLocation(pgmSceneInstancedID, "uMainTex");
-                uniformSceneInstancedHasTexture = GL.GetUniformLocation(pgmSceneInstancedID, "uHasTexture");
-                uniformSceneInstancedAlphaTest = GL.GetUniformLocation(pgmSceneInstancedID, "uAlphaTest");
-                uniformSceneInstancedCameraPos = GL.GetUniformLocation(pgmSceneInstancedID, "uCameraPos");
+                _scenePass.InitializeBasic(CreateShaderProgram(glslVersion, precision,
+                    vsSceneInstancedSource, fsSceneInstancedSource, "pgmSceneInstancedID"));
 
                 // Force clean viewport & GPU buffer/texture re-upload if the GL context was re-initialized while geometry is loaded.
                 lastWidth = 0;
@@ -848,13 +837,13 @@ void main()
                     }
                 }
 
-                if (vertexData != null || hasPendingScene3DUpload || isScene3DMode)
+                if (vertexData != null || _uploads.HasFullUpload || isScene3DMode)
                 {
-                    if (isScene3DMode && !isScene3DStreamingLoad && sceneUniqueGpuMeshes == null && !hasPendingScene3DUpload && activeSceneSnapshot != null && activeSceneViewModel != null)
+                    if (isScene3DMode && !isScene3DStreamingLoad && _sceneMeshes.Meshes == null && !_uploads.HasFullUpload && activeSceneSnapshot != null && activeSceneViewModel != null)
                     {
                         LoadFullScene3D(activeSceneSnapshot, activeSceneViewModel);
                     }
-                    else if (isScene3DMode && isScene3DStreamingLoad && sceneUniqueGpuMeshes == null && !hasPendingScene3DMeshBatches && activeSceneSnapshot != null && !ShouldDeferOpenGlStreamingUploads())
+                    else if (isScene3DMode && isScene3DStreamingLoad && _sceneMeshes.Meshes == null && !_uploads.HasMeshes && activeSceneSnapshot != null && !ShouldDeferOpenGlStreamingUploads())
                     {
                         lock (scene3DUploadLock)
                         {
@@ -889,12 +878,14 @@ void main()
 
         protected override void OnOpenGlLost()
         {
+            PickSession.Cancel();
             ReleaseSharedOpenGlViewport();
             base.OnOpenGlLost();
         }
 
         protected override void OnOpenGlDeinit(GlInterface gl)
         {
+            PickSession.Cancel();
             ReleaseSharedOpenGlViewport();
             try
             {
@@ -911,7 +902,7 @@ void main()
                 CleanupScene3DGpuResources();
                 DisposeD3D11AngleInterop();
                 supportsBaseInstanceDraw = false;
-                DeleteProgramIfCreated(ref pgmSceneInstancedID);
+                _scenePass.ReleaseBasic();
                 DeleteProgramIfCreated(ref pgmRedID);
                 DeletePreviewTextures();
                 lastWidth = 0;
@@ -942,40 +933,6 @@ void main()
                 {
                 }
             }
-        }
-
-        private int CreateShaderProgram(string glslVersion, string precision, string vertexSource, string fragmentSource, string programName)
-        {
-            int programId = GL.CreateProgram();
-            LoadShaderFromString($"{glslVersion}\n{vertexSource}", ShaderType.VertexShader, programId, out _);
-            LoadShaderFromString($"{glslVersion}\n{precision}\n{fragmentSource}", ShaderType.FragmentShader, programId, out _);
-            GL.LinkProgram(programId);
-
-            GL.GetProgram(programId, GetProgramParameterName.LinkStatus, out int status);
-            if (status == 0)
-            {
-                string log = GL.GetProgramInfoLog(programId);
-                throw new Exception($"Shader link error ({programName}): {log}");
-            }
-
-            return programId;
-        }
-
-        private void LoadShaderFromString(string source, ShaderType type, int program, out int shaderId)
-        {
-            shaderId = GL.CreateShader(type);
-            GL.ShaderSource(shaderId, source);
-            GL.CompileShader(shaderId);
-
-            GL.GetShader(shaderId, ShaderParameter.CompileStatus, out int status);
-            if (status == 0)
-            {
-                string log = GL.GetShaderInfoLog(shaderId);
-                throw new Exception($"GL Shader compile error ({type}): {log}");
-            }
-
-            GL.AttachShader(program, shaderId);
-            GL.DeleteShader(shaderId);
         }
 
         private static void DeleteProgramIfCreated(ref int programId)

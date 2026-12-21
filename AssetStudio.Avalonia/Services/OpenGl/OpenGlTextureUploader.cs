@@ -1,0 +1,662 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.Dxbc;
+using Texture2DDecoder;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services.OpenGl;
+
+internal sealed unsafe class OpenGlTextureUploader(
+    OpenGlOffscreenContext _context, GlDispatchTable _gl, OpenGlContextCapabilities _caps, OpenGlResourceTable resources)
+{
+    private const uint GL_CLAMP_TO_BORDER = 0x812D;
+    private const uint GL_TEXTURE_BORDER_COLOR = 0x1004;
+
+    internal bool CanUploadLayerArray(ShaderPreviewTexture map)
+    {
+        if (!_caps.SupportsTextureArrays) return false;
+        ResolveTextureFormat(map.Format, map.Srgb, out bool needsCpuDecode);
+        return !needsCpuDecode;
+    }
+
+    internal GpuTextureHandle UploadLayerArray(IReadOnlyList<ShaderPreviewTexture> layers)
+    {
+        var first = layers[0];
+        var desc = new PreviewTextureDesc(first.Width, first.Height, first.Format,
+            PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource,
+            ShaderPreviewTextureDimension.Texture2DArray, first.MipCount, layers.Count, Srgb: first.Srgb);
+        var fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode);
+        var storage = (delegate* unmanaged<uint, int, uint, int, int, int, void>)_context.GetProcAddress("glTexStorage3D");
+        if (!_caps.SupportsTextureArrays || needsCpuDecode || storage == null)
+            throw new NotSupportedException("Terrain texture arrays require native immutable storage.");
+
+        const uint target = GlDispatchTable.GL_TEXTURE_2D_ARRAY;
+        uint texture = _gl.GenTexture();
+        try
+        {
+            _gl.BindTexture(target, texture);
+            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+            storage(target, desc.MipLevels, fmt.InternalFormat, desc.Width, desc.Height, layers.Count);
+            int offset = 0;
+            for (int mip = 0; mip < desc.MipLevels; mip++)
+            {
+                int width = Math.Max(1, desc.Width >> mip);
+                int height = Math.Max(1, desc.Height >> mip);
+                int bytes = fmt.IsCompressed ? CompressedSliceBytes(desc.Format, width, height)
+                    : checked(width * height * PreviewTextureFormatInfo.GetBytesPerBlock(desc.Format));
+                for (int layer = 0; layer < layers.Count; layer++)
+                {
+                    var data = layers[layer].Pixels.AsSpan(offset, bytes);
+                    Upload2DArraySlice(target, mip, layer, width, height, desc.Format, fmt, false, data);
+                    resources.Profiler?.RecordUpload(bytes);
+                }
+                offset = checked(offset + bytes);
+            }
+            foreach (var layer in layers)
+                if (layer.Pixels.Length != offset)
+                    throw new InvalidDataException("Incorrect mip layout in the terrain texture array.");
+            _gl.CheckError("UploadLayerArray");
+            int id = resources.NextId();
+            resources.Add(id, new GlTextureResource(texture, target, desc, fmt));
+            return new GpuTextureHandle(id);
+        }
+        catch
+        {
+            _gl.DeleteTexture(texture);
+            throw;
+        }
+        finally
+        {
+            _gl.BindTexture(target, 0);
+        }
+    }
+
+    internal GpuTextureHandle CreateLayerView(GpuTextureHandle array, int layer)
+    {
+        var source = resources.GetTexture(array);
+        var view = (delegate* unmanaged<uint, uint, uint, uint, uint, uint, uint, uint, void>)_context.GetProcAddress("glTextureView");
+        if (view == null) throw new NotSupportedException("OpenGL texture views are unavailable.");
+        uint texture = _gl.GenTexture();
+        try
+        {
+            view(texture, GlDispatchTable.GL_TEXTURE_2D, source.GlTexture, source.Format.InternalFormat,
+                0, (uint)source.Desc.MipLevels, (uint)layer, 1);
+            _gl.CheckError("CreateLayerView");
+            int id = resources.NextId();
+            var desc = source.Desc with { Dimension = ShaderPreviewTextureDimension.Texture2D, ArraySize = 1 };
+            resources.Add(id, new GlTextureResource(texture, GlDispatchTable.GL_TEXTURE_2D, desc, source.Format) { IsLayerView = true });
+            return new GpuTextureHandle(id);
+        }
+        catch
+        {
+            _gl.DeleteTexture(texture);
+            throw;
+        }
+    }
+
+    public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default,
+        ReadOnlySpan<PreviewTextureSubresource> subresources = default)
+    {
+        resources.Profiler?.RecordUpload(initialData.Length);
+        if (desc.Width <= 0 || desc.Height <= 0 || desc.MipLevels <= 0 || desc.ArraySize <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(desc), "Invalid texture dimensions.");
+        }
+        if (desc.Dimension == ShaderPreviewTextureDimension.TextureCubeArray && (desc.ArraySize < 6 || desc.ArraySize % 6 != 0))
+        {
+            throw new ArgumentOutOfRangeException(nameof(desc),
+                $"TextureCubeArray requires ArraySize >= 6 and divisible by 6 (got {desc.ArraySize}).");
+        }
+
+        GlTextureFormatInfo fmt = ResolveTextureFormat(desc.Format, desc.Srgb, out bool needsCpuDecode);
+        uint target = ResolveTextureTarget(desc);
+        bool generateMips = desc.GenerateMips
+            && target == GlDispatchTable.GL_TEXTURE_2D
+            && !fmt.IsCompressed
+            && !PreviewTextureFormatInfo.IsDepthFormat(desc.Format)
+            && desc.SampleCount <= 1
+            && desc.MipLevels <= 1
+            && (desc.Width > 1 || desc.Height > 1);
+        int effectiveMipLevels = generateMips
+            ? PreviewTextureFormatInfo.ComputeFullMipCount(desc.Width, desc.Height)
+            : desc.MipLevels;
+        PreviewTextureDesc effectiveDesc = generateMips
+            ? desc with { MipLevels = effectiveMipLevels }
+            : desc;
+
+        uint glTex = _gl.GenTexture();
+        _gl.BindTexture(target, glTex);
+        _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+
+        try
+        {
+            if (target == GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE)
+            {
+                _gl.TexImage2DMultisample(target, desc.SampleCount, fmt.InternalFormat, desc.Width, desc.Height, 1);
+            }
+            else
+            {
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, Math.Max(0, effectiveMipLevels - 1));
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_NEAREST);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_NEAREST);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                if (target is GlDispatchTable.GL_TEXTURE_3D or GlDispatchTable.GL_TEXTURE_CUBE_MAP or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+                {
+                    _gl.TexParameteri(target, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                }
+
+                if (desc.Format == PreviewTextureFormat.A8Unorm)
+                {
+                    int* swizzle = stackalloc int[]
+                    {
+                        (int)GlDispatchTable.GL_ZERO, (int)GlDispatchTable.GL_ZERO,
+                        (int)GlDispatchTable.GL_ZERO, (int)GlDispatchTable.GL_RED
+                    };
+                    _gl.TexParameteriv(target, GlDispatchTable.GL_TEXTURE_SWIZZLE_RGBA, swizzle);
+                }
+
+                UploadTextureData(desc, target, fmt, needsCpuDecode, initialData, subresources);
+                if (generateMips && !initialData.IsEmpty)
+                {
+                    _gl.GenerateMipmap(GlDispatchTable.GL_TEXTURE_2D);
+                }
+            }
+
+            _gl.BindTexture(target, 0);
+            _gl.CheckError($"CreateTexture({desc.Format}, {desc.Dimension}, {desc.Width}x{desc.Height})");
+            int id = resources.NextId();
+            resources.Add(id, new GlTextureResource(glTex, target, effectiveDesc, fmt));
+            return new GpuTextureHandle(id);
+        }
+        catch
+        {
+            _gl.BindTexture(target, 0);
+            _gl.DeleteTexture(glTex);
+            throw;
+        }
+    }
+
+    private void UploadTextureData(PreviewTextureDesc desc, uint target, GlTextureFormatInfo fmt, bool needsCpuDecode,
+        ReadOnlySpan<byte> initialData, ReadOnlySpan<PreviewTextureSubresource> subresources)
+    {
+        bool hasData = !initialData.IsEmpty;
+        int mips = desc.MipLevels;
+        int slices = desc.ArraySize;
+
+        if (target == GlDispatchTable.GL_TEXTURE_2D)
+        {
+            for (int mip = 0; mip < mips; mip++)
+            {
+                int w = Math.Max(1, desc.Width >> mip);
+                int h = Math.Max(1, desc.Height >> mip);
+                ReadOnlySpan<byte> sliceData = hasData ? GetSubresourceSlice(initialData, subresources, mip) : default;
+                Upload2DLevel(GlDispatchTable.GL_TEXTURE_2D, mip, w, h, desc.Format, fmt, needsCpuDecode, sliceData);
+            }
+        }
+        else if (target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+        {
+            for (int face = 0; face < 6; face++)
+            {
+                uint faceTarget = GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)face;
+                for (int mip = 0; mip < mips; mip++)
+                {
+                    int w = Math.Max(1, desc.Width >> mip);
+                    int h = Math.Max(1, desc.Height >> mip);
+                    int subIndex = face * mips + mip;
+                    ReadOnlySpan<byte> sliceData = hasData ? GetSubresourceSlice(initialData, subresources, subIndex) : default;
+                    Upload2DLevel(faceTarget, mip, w, h, desc.Format, fmt, needsCpuDecode, sliceData);
+                }
+            }
+        }
+        else if (target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+        {
+            for (int mip = 0; mip < mips; mip++)
+            {
+                int w = Math.Max(1, desc.Width >> mip);
+                int h = Math.Max(1, desc.Height >> mip);
+                if (fmt.IsCompressed && !needsCpuDecode)
+                {
+                    int sliceSize = CompressedSliceBytes(desc.Format, w, h);
+                    _gl.CompressedTexImage3D(target, mip, fmt.InternalFormat, w, h, slices, 0,
+                        checked(sliceSize * slices), null);
+                }
+                else
+                {
+                    _gl.TexImage3D(target, mip, (int)fmt.InternalFormat, w, h, slices, 0,
+                        fmt.PixelFormat, fmt.PixelType, null);
+                }
+
+                if (hasData)
+                {
+                    for (int slice = 0; slice < slices; slice++)
+                    {
+                        int subIndex = slice * mips + mip;
+                        ReadOnlySpan<byte> sliceData = GetSubresourceSlice(initialData, subresources, subIndex);
+                        Upload2DArraySlice(target, mip, slice, w, h, desc.Format, fmt, needsCpuDecode, sliceData);
+                    }
+                }
+            }
+        }
+        else if (target == GlDispatchTable.GL_TEXTURE_3D)
+        {
+            for (int mip = 0; mip < mips; mip++)
+            {
+                int w = Math.Max(1, desc.Width >> mip);
+                int h = Math.Max(1, desc.Height >> mip);
+                int d = Math.Max(1, desc.Depth >> mip);
+                ReadOnlySpan<byte> mipData = hasData ? GetSubresourceSlice(initialData, subresources, mip) : default;
+                if (fmt.IsCompressed && !needsCpuDecode)
+                {
+                    int size = hasData ? mipData.Length : checked(CompressedSliceBytes(desc.Format, w, h) * d);
+                    fixed (byte* ptr = mipData)
+                    {
+                        _gl.CompressedTexImage3D(GlDispatchTable.GL_TEXTURE_3D, mip, fmt.InternalFormat, w, h, d, 0, size,
+                            hasData ? ptr : null);
+                    }
+                }
+                else if (needsCpuDecode && hasData)
+                {
+                    int sliceBytes = CompressedSliceBytes(desc.Format, w, h);
+                    var decoded = new byte[checked(w * h * d * 4)];
+                    for (int z = 0; z < d; z++)
+                    {
+                        DecodeCompressedBlockSlice(desc.Format, mipData.Slice(z * sliceBytes, sliceBytes), w, h,
+                            decoded.AsSpan(z * w * h * 4, w * h * 4));
+                    }
+                    fixed (byte* ptr = decoded)
+                    {
+                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_3D, mip, (int)fmt.InternalFormat, w, h, d, 0,
+                            fmt.PixelFormat, fmt.PixelType, ptr);
+                    }
+                }
+                else
+                {
+                    fixed (byte* ptr = mipData)
+                    {
+                        _gl.TexImage3D(GlDispatchTable.GL_TEXTURE_3D, mip, (int)fmt.InternalFormat, w, h, d, 0,
+                            fmt.PixelFormat, fmt.PixelType, hasData ? ptr : null);
+                    }
+                }
+            }
+        }
+    }
+
+    private void Upload2DLevel(uint faceOr2DTarget, int mip, int w, int h, PreviewTextureFormat format,
+        GlTextureFormatInfo fmt, bool needsCpuDecode, ReadOnlySpan<byte> data)
+    {
+        if (fmt.IsCompressed && !needsCpuDecode)
+        {
+            int size = data.IsEmpty ? CompressedSliceBytes(format, w, h) : data.Length;
+            fixed (byte* ptr = data)
+            {
+                _gl.CompressedTexImage2D(faceOr2DTarget, mip, fmt.InternalFormat, w, h, 0, size, data.IsEmpty ? null : ptr);
+            }
+        }
+        else if (needsCpuDecode && !data.IsEmpty)
+        {
+            var decoded = new byte[checked(w * h * 4)];
+            DecodeCompressedBlockSlice(format, data, w, h, decoded);
+            fixed (byte* ptr = decoded)
+            {
+                _gl.TexImage2D(faceOr2DTarget, mip, (int)fmt.InternalFormat, w, h, 0, fmt.PixelFormat, fmt.PixelType, ptr);
+            }
+        }
+        else
+        {
+            fixed (byte* ptr = data)
+            {
+                _gl.TexImage2D(faceOr2DTarget, mip, (int)fmt.InternalFormat, w, h, 0, fmt.PixelFormat, fmt.PixelType,
+                    data.IsEmpty ? null : ptr);
+            }
+        }
+    }
+
+    private void Upload2DArraySlice(uint target, int mip, int slice, int w, int h, PreviewTextureFormat format,
+        GlTextureFormatInfo fmt, bool needsCpuDecode, ReadOnlySpan<byte> data)
+    {
+        if (data.IsEmpty)
+        {
+            return;
+        }
+        if (fmt.IsCompressed && !needsCpuDecode)
+        {
+            fixed (byte* ptr = data)
+            {
+                _gl.CompressedTexSubImage3D(target, mip, 0, 0, slice, w, h, 1,
+                    fmt.InternalFormat, data.Length, ptr);
+            }
+        }
+        else if (needsCpuDecode)
+        {
+            var decoded = new byte[checked(w * h * 4)];
+            DecodeCompressedBlockSlice(format, data, w, h, decoded);
+            fixed (byte* ptr = decoded)
+            {
+                _gl.TexSubImage3D(target, mip, 0, 0, slice, w, h, 1,
+                    fmt.PixelFormat, fmt.PixelType, ptr);
+            }
+        }
+        else
+        {
+            fixed (byte* ptr = data)
+            {
+                _gl.TexSubImage3D(target, mip, 0, 0, slice, w, h, 1,
+                    fmt.PixelFormat, fmt.PixelType, ptr);
+            }
+        }
+    }
+
+    private static ReadOnlySpan<byte> GetSubresourceSlice(ReadOnlySpan<byte> initialData,
+        ReadOnlySpan<PreviewTextureSubresource> subresources, int index)
+    {
+        if (subresources.IsEmpty)
+        {
+            return index == 0 ? initialData : default;
+        }
+        if ((uint)index >= (uint)subresources.Length)
+        {
+            throw new InvalidDataException($"Missing subresource descriptor at index {index}.");
+        }
+        var sub = subresources[index];
+        return initialData.Slice(sub.Offset, sub.Length);
+    }
+
+    private static int CompressedSliceBytes(PreviewTextureFormat format, int w, int h)
+    {
+        int cols = (w + 3) / 4;
+        int rows = (h + 3) / 4;
+        return checked(cols * rows * PreviewTextureFormatInfo.GetBytesPerBlock(format));
+    }
+
+    private static void DecodeCompressedBlockSlice(PreviewTextureFormat format, ReadOnlySpan<byte> compressed,
+        int width, int height, Span<byte> bgraOut)
+    {
+        bool ok = format switch
+        {
+            PreviewTextureFormat.Bc1Unorm => TextureDecoder.DecodeDXT1(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc2Unorm => TextureDecoder.DecodeDXT3(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc3Unorm => TextureDecoder.DecodeDXT5(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc4Unorm => TextureDecoder.DecodeBC4(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc5Unorm => TextureDecoder.DecodeBC5(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc6hUf16 => TextureDecoder.DecodeBC6(compressed, width, height, bgraOut),
+            PreviewTextureFormat.Bc7Unorm => TextureDecoder.DecodeBC7(compressed, width, height, bgraOut),
+            _ => throw new NotSupportedException($"CPU fallback decode is not implemented for {format}.")
+        };
+        if (!ok)
+        {
+            throw new InvalidDataException($"Texture2DDecoder failed to decode {format} ({width}x{height}).");
+        }
+    }
+
+    public void GenerateTextureMips(GpuTextureHandle texture)
+    {
+        var tex = resources.GetTexture(texture);
+        if (!tex.Desc.GenerateMips || tex.Desc.MipLevels <= 1 || tex.Target != GlDispatchTable.GL_TEXTURE_2D ||
+            (tex.Desc.Usage & PreviewTextureUsage.RenderTarget) == 0)
+            throw new InvalidOperationException("The OpenGL render target has no mip chain.");
+        _gl.BindTexture(tex.Target, tex.GlTexture);
+        _gl.GenerateMipmap(tex.Target);
+        _gl.BindTexture(tex.Target, 0);
+        _gl.CheckError("GenerateTextureMips");
+    }
+
+    public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0)
+    {
+        resources.Profiler?.RecordUpload(pixels.Length);
+        var tex = resources.GetTexture(texture);
+        int w = Math.Max(1, tex.Desc.Width >> mipLevel);
+        int h = Math.Max(1, tex.Desc.Height >> mipLevel);
+        int bpp = PreviewTextureFormatInfo.GetBytesPerBlock(tex.Desc.Format);
+        int expectedPitch = checked(w * bpp);
+
+        _gl.BindTexture(tex.Target, tex.GlTexture);
+        _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+        int unpackRowLength = rowPitch > expectedPitch && (rowPitch % bpp == 0) ? rowPitch / bpp : 0;
+        if (unpackRowLength > 0)
+        {
+            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ROW_LENGTH, unpackRowLength);
+        }
+
+        try
+        {
+            fixed (byte* ptr = pixels)
+            {
+                if (tex.Target is GlDispatchTable.GL_TEXTURE_2D_ARRAY or GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY)
+                {
+                    _gl.TexSubImage3D(tex.Target, mipLevel, 0, 0, arraySlice, w, h, 1,
+                        tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                }
+                else if (tex.Target == GlDispatchTable.GL_TEXTURE_CUBE_MAP)
+                {
+                    _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_CUBE_MAP_POSITIVE_X + (uint)arraySlice, mipLevel,
+                        0, 0, w, h, tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                }
+                else
+                {
+                    _gl.TexSubImage2D(GlDispatchTable.GL_TEXTURE_2D, mipLevel, 0, 0, w, h,
+                        tex.Format.PixelFormat, tex.Format.PixelType, ptr);
+                    if (mipLevel == 0 && tex.Desc.GenerateMips && !tex.Format.IsCompressed && tex.Desc.MipLevels > 1)
+                    {
+                        _gl.GenerateMipmap(GlDispatchTable.GL_TEXTURE_2D);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (unpackRowLength > 0)
+            {
+                _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ROW_LENGTH, 0);
+            }
+            _gl.BindTexture(tex.Target, 0);
+            tex.ShadowDepthMirrorDirty = true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Samplers
+    // -------------------------------------------------------------------------
+
+    public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc)
+    {
+        uint MapWrap(int wrapMode) => desc.BorderZero
+            ? GL_CLAMP_TO_BORDER
+            : wrapMode switch
+            {
+                0 => GlDispatchTable.GL_REPEAT,
+                1 => GlDispatchTable.GL_CLAMP_TO_EDGE,
+                2 => GlDispatchTable.GL_MIRRORED_REPEAT,
+                3 => _caps.SupportsMirrorClampToEdge ? GlDispatchTable.GL_MIRROR_CLAMP_TO_EDGE : GlDispatchTable.GL_CLAMP_TO_EDGE,
+                _ => throw new InvalidDataException($"Invalid sampler wrap mode {wrapMode}.")
+            };
+
+        uint wrapU = MapWrap(desc.EffectiveWrapU);
+        uint wrapV = MapWrap(desc.EffectiveWrapV);
+        uint wrapW = MapWrap(desc.EffectiveWrapW);
+
+        bool useAniso = desc.FilterMode > 0 && desc.Anisotropy > 1;
+        uint minFilter;
+        uint magFilter;
+        if (useAniso)
+        {
+            magFilter = GlDispatchTable.GL_LINEAR;
+            minFilter = GlDispatchTable.GL_LINEAR_MIPMAP_LINEAR;
+        }
+        else
+        {
+            (magFilter, minFilter) = desc.FilterMode switch
+            {
+                0 => (GlDispatchTable.GL_NEAREST, GlDispatchTable.GL_NEAREST_MIPMAP_NEAREST),
+                1 => (GlDispatchTable.GL_LINEAR, GlDispatchTable.GL_LINEAR_MIPMAP_NEAREST),
+                2 => (GlDispatchTable.GL_LINEAR, GlDispatchTable.GL_LINEAR_MIPMAP_LINEAR),
+                _ => throw new InvalidDataException($"Invalid sampler filter mode {desc.FilterMode}.")
+            };
+        }
+
+        uint sampler = _gl.GenSampler();
+        try
+        {
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)wrapU);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)wrapV);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_WRAP_R, (int)wrapW);
+            if (desc.BorderZero)
+            {
+                float* border = stackalloc float[] { 0f, 0f, 0f, 0f };
+                _gl.SamplerParameterfv(sampler, GL_TEXTURE_BORDER_COLOR, border);
+            }
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)magFilter);
+            _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)minFilter);
+            _gl.SamplerParameterf(sampler, GlDispatchTable.GL_TEXTURE_LOD_BIAS, desc.MipBias);
+            if (useAniso && _caps.SupportsAnisotropy)
+            {
+                _gl.SamplerParameterf(sampler, GlDispatchTable.GL_TEXTURE_MAX_ANISOTROPY,
+                    Math.Clamp(desc.Anisotropy, 1f, _caps.MaxAnisotropy));
+            }
+            if (desc.Comparison)
+            {
+                _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_COMPARE_MODE, (int)GlDispatchTable.GL_COMPARE_REF_TO_TEXTURE);
+                _gl.SamplerParameteri(sampler, GlDispatchTable.GL_TEXTURE_COMPARE_FUNC, (int)OpenGlConversions.MapDepthFunc(desc.ComparisonFunc));
+            }
+            _gl.CheckError("CreateSampler");
+
+            int id = resources.NextId();
+            resources.Add(id, new GlSamplerResource(sampler, desc));
+            return new GpuSamplerHandle(id);
+        }
+        catch
+        {
+            _gl.DeleteSampler(sampler);
+            throw;
+        }
+    }
+
+    internal GlTextureFormatInfo ResolveTextureFormat(PreviewTextureFormat format, bool srgb, out bool needsCpuDecode)
+    {
+        needsCpuDecode = false;
+        switch (format)
+        {
+            case PreviewTextureFormat.Rgba32Float:
+                return new(GlDispatchTable.GL_RGBA32F, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_FLOAT, false);
+            case PreviewTextureFormat.Rgba16Float:
+                return new(GlDispatchTable.GL_RGBA16F, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_HALF_FLOAT, false);
+            case PreviewTextureFormat.R11G11B10Float:
+                return new(GlDispatchTable.GL_R11F_G11F_B10F, GlDispatchTable.GL_RGB, GlDispatchTable.GL_UNSIGNED_INT_10F_11F_11F_REV, false);
+            case PreviewTextureFormat.Rgba8Unorm:
+                return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_RGBA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Rg16Float:
+                return new(GlDispatchTable.GL_RG16F, GlDispatchTable.GL_RG, GlDispatchTable.GL_HALF_FLOAT, false);
+            case PreviewTextureFormat.Depth32Float:
+                return new(GlDispatchTable.GL_DEPTH_COMPONENT32F, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, false);
+            case PreviewTextureFormat.R32Float:
+                return new(GlDispatchTable.GL_R32F, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, false);
+            case PreviewTextureFormat.Depth24Stencil8:
+                return new(GlDispatchTable.GL_DEPTH24_STENCIL8, GlDispatchTable.GL_DEPTH_STENCIL, GlDispatchTable.GL_UNSIGNED_INT_24_8, false);
+            case PreviewTextureFormat.Rg8Unorm:
+                return new(GlDispatchTable.GL_RG8, GlDispatchTable.GL_RG, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.R16Float:
+                return new(GlDispatchTable.GL_R16F, GlDispatchTable.GL_RED, GlDispatchTable.GL_HALF_FLOAT, false);
+            case PreviewTextureFormat.R16Unorm:
+                return new(GlDispatchTable.GL_R16, GlDispatchTable.GL_RED, GlDispatchTable.GL_UNSIGNED_SHORT, false);
+            case PreviewTextureFormat.R8Unorm:
+                return new(GlDispatchTable.GL_R8, GlDispatchTable.GL_RED, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.A8Unorm:
+                return new(GlDispatchTable.GL_R8, GlDispatchTable.GL_RED, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.B5G6R5Unorm:
+                return new(GlDispatchTable.GL_RGB565, GlDispatchTable.GL_RGB, GlDispatchTable.GL_UNSIGNED_SHORT_5_6_5, false);
+            case PreviewTextureFormat.Bgra8Unorm:
+                return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.B4G4R4A4Unorm:
+                return new(GlDispatchTable.GL_RGBA4, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_SHORT_4_4_4_4_REV, false);
+            case PreviewTextureFormat.Bc1Unorm:
+                if (_caps.SupportsS3tc) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT : GlDispatchTable.GL_COMPRESSED_RGBA_S3TC_DXT1_EXT, 0, 0, true);
+                needsCpuDecode = true;
+                return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Bc2Unorm:
+                if (_caps.SupportsS3tc) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT : GlDispatchTable.GL_COMPRESSED_RGBA_S3TC_DXT3_EXT, 0, 0, true);
+                needsCpuDecode = true;
+                return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Bc3Unorm:
+                if (_caps.SupportsS3tc) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT : GlDispatchTable.GL_COMPRESSED_RGBA_S3TC_DXT5_EXT, 0, 0, true);
+                needsCpuDecode = true;
+                return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Bc4Unorm:
+                if (_caps.SupportsRgtc) return new(GlDispatchTable.GL_COMPRESSED_RED_RGTC1, 0, 0, true);
+                needsCpuDecode = true;
+                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Bc5Unorm:
+                if (_caps.SupportsRgtc) return new(GlDispatchTable.GL_COMPRESSED_RG_RGTC2, 0, 0, true);
+                needsCpuDecode = true;
+                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Bc6hUf16:
+                if (_caps.SupportsBptc) return new(GlDispatchTable.GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, 0, 0, true);
+                needsCpuDecode = true;
+                return new(GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            case PreviewTextureFormat.Bc7Unorm:
+                if (_caps.SupportsBptc) return new(srgb ? GlDispatchTable.GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM : GlDispatchTable.GL_COMPRESSED_RGBA_BPTC_UNORM, 0, 0, true);
+                needsCpuDecode = true;
+                return new(srgb ? GlDispatchTable.GL_SRGB8_ALPHA8 : GlDispatchTable.GL_RGBA8, GlDispatchTable.GL_BGRA, GlDispatchTable.GL_UNSIGNED_BYTE, false);
+            default:
+                throw new NotSupportedException($"Unsupported preview texture format {format}.");
+        }
+    }
+
+    private static uint ResolveTextureTarget(PreviewTextureDesc desc)
+    {
+        if (desc.SampleCount > 1)
+        {
+            return GlDispatchTable.GL_TEXTURE_2D_MULTISAMPLE;
+        }
+        return desc.Dimension switch
+        {
+            ShaderPreviewTextureDimension.Texture2D => GlDispatchTable.GL_TEXTURE_2D,
+            ShaderPreviewTextureDimension.Texture3D => GlDispatchTable.GL_TEXTURE_3D,
+            ShaderPreviewTextureDimension.Cube => GlDispatchTable.GL_TEXTURE_CUBE_MAP,
+            ShaderPreviewTextureDimension.Texture2DArray => GlDispatchTable.GL_TEXTURE_2D_ARRAY,
+            ShaderPreviewTextureDimension.TextureCubeArray => GlDispatchTable.GL_TEXTURE_CUBE_MAP_ARRAY,
+            _ => throw new ArgumentOutOfRangeException(nameof(desc.Dimension))
+        };
+    }
+
+    internal uint EnsureShadowDepthMirror(GlTextureResource tex)
+    {
+        if (tex.ShadowDepthMirror == 0)
+        {
+            uint mirror = _gl.GenTexture();
+            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, mirror);
+            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
+            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
+            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_LINEAR);
+            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_LINEAR);
+            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+            tex.ShadowDepthMirror = mirror;
+            tex.ShadowDepthMirrorDirty = true;
+        }
+
+        if (tex.ShadowDepthMirrorDirty)
+        {
+            var data = new float[checked(tex.Desc.Width * tex.Desc.Height)];
+            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.GlTexture);
+            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+            fixed (float* ptr = data)
+            {
+                _gl.GetTexImage(GlDispatchTable.GL_TEXTURE_2D, 0, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
+            }
+            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.ShadowDepthMirror);
+            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+            fixed (float* ptr = data)
+            {
+                _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
+                    tex.Desc.Width, tex.Desc.Height, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, ptr);
+            }
+            tex.ShadowDepthMirrorDirty = false;
+        }
+
+        return tex.ShadowDepthMirror;
+    }
+
+}

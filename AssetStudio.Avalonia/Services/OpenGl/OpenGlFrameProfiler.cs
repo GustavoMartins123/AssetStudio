@@ -1,11 +1,12 @@
 using System;
+using static AssetStudio.Avalonia.Services.OpenGl.OpenGlReadback;
 using System.Diagnostics;
 
 namespace AssetStudio.Avalonia.Services.OpenGl;
 
 internal sealed unsafe partial class OpenGlPreviewDevice
 {
-    internal GpuFrameProfiler? ActiveProfiler { get; set; }
+    internal GpuFrameProfiler? ActiveProfiler { get => _resources.Profiler; set => _resources.Profiler = value; }
     internal GpuFrameProfiler CreateFrameProfiler() => new OpenGlFrameProfiler(this);
 
     private sealed class OpenGlFrameProfiler : GpuFrameProfiler
