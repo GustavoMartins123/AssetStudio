@@ -1007,6 +1007,9 @@ public static partial class UnityFsBundleRepacker
         string decryptedTempPath,
         CancellationToken cancellationToken)
     {
+        var sourceKey = ResourceAccessCoordinator.FileKey(sourcePath);
+        using var readLease = ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(sourceKey, cancellationToken);
+        using var ownedScope = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(sourceKey);
         using var encryptedStream = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         encryptedStream.ReadExactly(originalEncryptedPrefix);
         encryptedStream.Position = 0;

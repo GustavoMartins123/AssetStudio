@@ -46,7 +46,7 @@ namespace AssetStudio.Modding
         private static readonly object EncodeQueueLock = new();
         private static readonly Queue<string> EncodeOrder = new();
         private static readonly Dictionary<string, PendingTextureEncode> EncodeByKey = new(StringComparer.Ordinal);
-        private static readonly int MaxEncodeWorkers = Math.Clamp(Environment.ProcessorCount / 2, 1, 2);
+        private static readonly int MaxEncodeWorkers = Math.Max(1, Environment.ProcessorCount / 2);
         private static int ActiveEncodeWorkers;
 
         private static void EnqueueTextureEncode(PendingTextureEncode work)

@@ -1102,11 +1102,27 @@ namespace AssetStudio
 
             public void RecordAccess(AssetHandle handle)
             {
+                RecordAccessCore(handle, expectedObject: null, requireExpectedObject: false);
+            }
+
+            internal void RecordLoadedAccess(AssetHandle handle, Object expectedObject)
+            {
+                if (expectedObject == null) return;
+                RecordAccessCore(handle, expectedObject, requireExpectedObject: true);
+            }
+
+            private void RecordAccessCore(AssetHandle handle, Object? expectedObject, bool requireExpectedObject)
+            {
                 if (handle == null || string.IsNullOrEmpty(handle.UniqueID)) return;
 
                 long estimatedBytes = EstimateHandleBytes(handle);
                 lock (cacheLock)
                 {
+                    if (requireExpectedObject && !ReferenceEquals(handle.RealObject, expectedObject))
+                    {
+                        return;
+                    }
+
                     if (map.TryGetValue(handle.UniqueID, out var node))
                     {
                         currentEstimatedBytes -= node.Value.EstimatedBytes;

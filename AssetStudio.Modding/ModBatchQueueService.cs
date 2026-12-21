@@ -376,7 +376,11 @@ namespace AssetStudio.Modding
             var lockKeySet = new HashSet<string>(ResourceAccessCoordinator.KeyComparer);
             foreach (var group in groups)
             {
-                lockKeySet.Add(ResourceAccessCoordinator.FileKey(group.Key));
+                var probe = groupProbes[group.Key];
+                string canonicalSourcePath = probe.StorageKind == ContainerStorageKind.SplitArchive && !string.IsNullOrWhiteSpace(probe.FilePath)
+                    ? probe.FilePath
+                    : group.Key;
+                lockKeySet.Add(ResourceAccessCoordinator.FileKey(canonicalSourcePath));
                 string? groupCatalog = group
                     .Select(static x => x.CatalogPath)
                     .FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
@@ -384,6 +388,11 @@ namespace AssetStudio.Modding
                 {
                     lockKeySet.Add(ResourceAccessCoordinator.FileKey(Path.GetFullPath(groupCatalog)));
                 }
+            }
+
+            if (alsoBuildModPackage && !string.IsNullOrWhiteSpace(modPackageOutputPath) && !string.IsNullOrWhiteSpace(resolvedPackagePath))
+            {
+                lockKeySet.Add(ResourceAccessCoordinator.ExportFileKey(resolvedPackagePath));
             }
 
             var sortedLockKeys = lockKeySet.OrderBy(static k => k, ResourceAccessCoordinator.KeyComparer).ToArray();

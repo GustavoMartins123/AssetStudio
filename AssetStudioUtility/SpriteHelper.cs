@@ -958,7 +958,11 @@ namespace AssetStudio
                 if (decodeException != null)
                 {
                     flightToLead.Completion.TrySetException(decodeException);
-                    AsyncTaskObserver.Observe(flightToLead.Completion.Task, "SpriteHelper.DecodeAtlasImage");
+                    _ = flightToLead.Completion.Task.ContinueWith(
+                        static t => _ = t.Exception,
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
                 }
                 else
                 {

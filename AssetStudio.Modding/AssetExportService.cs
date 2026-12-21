@@ -1736,10 +1736,26 @@ namespace AssetStudio.Modding
 
         private static bool IsPhysicalFilePath(string? path)
         {
-            return !string.IsNullOrWhiteSpace(path)
-                && !path.Contains('!')
-                && !path.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
-                && Path.IsPathRooted(path);
+            if (string.IsNullOrWhiteSpace(path)
+                || path.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                || !Path.IsPathRooted(path))
+            {
+                return false;
+            }
+
+            if (!path.Contains('!'))
+            {
+                return true;
+            }
+
+            try
+            {
+                return File.Exists(path);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static int ClassifyGroupDecodeGate(IEnumerable<AssetItem> group, ExportOptionsState exportOptions)
@@ -1878,11 +1894,11 @@ namespace AssetStudio.Modding
                             bool wasAlreadyMaterialized = options.IsLazyLoading && asset.Handle?.RealObject != null;
                             try
                             {
-                                using var decodeGate = conversionContext.AcquireDecodeGate(asset.Type, mode, options.ExportOptions);
                                 var exportSourcePath = GetAssetSourcePath(asset);
                                 using var sourceReadLease = !options.SourceFilesLocked && IsPhysicalFilePath(exportSourcePath)
                                     ? ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(ResourceAccessCoordinator.FileKey(exportSourcePath), cancellationToken)
                                     : null;
+                                using var decodeGate = conversionContext.AcquireDecodeGate(asset.Type, mode, options.ExportOptions);
                                 var exportPath = GetExportDirectory(savePath, asset, options.ExportOptions.AssetGrouping);
                                 if (options.CustomItemExporter != null || options.ConvertAssetExporter != null || mode != ExportMode.Convert)
                                 {

@@ -195,6 +195,11 @@ public sealed class AppUpdateCoordinator : IDisposable
             CancellationTokenSource linkedCts;
             lock (_stateLock)
             {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    throw new ObjectDisposedException(nameof(AppUpdateCoordinator));
+                }
+
                 _downloadCts?.Dispose();
                 _downloadCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 linkedCts = _downloadCts;
@@ -256,6 +261,10 @@ public sealed class AppUpdateCoordinator : IDisposable
 
             RaiseStateChanged(cancelSnap);
             return null;
+        }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
+        {
+            throw;
         }
         catch (Exception ex)
         {

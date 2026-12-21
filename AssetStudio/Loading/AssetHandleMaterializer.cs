@@ -8,13 +8,14 @@ internal sealed class AssetHandleMaterializer(AssetsManager manager)
     internal Object? ResolveHandle(AssetHandle? handle, FileReader? sharedLocalReader)
     {
         if (handle == null) return null;
-        if (handle.RealObject != null)
+        var cachedObj = handle.RealObject;
+        if (cachedObj != null)
         {
             if (manager.LazyLoading)
             {
-                manager.LruCache.RecordAccess(handle);
+                manager.LruCache.RecordLoadedAccess(handle, cachedObj);
             }
-            return handle.RealObject;
+            return cachedObj;
         }
 
         bool shouldRecordAccess = false;
@@ -115,7 +116,7 @@ internal sealed class AssetHandleMaterializer(AssetsManager manager)
 
         if (shouldRecordAccess && result != null)
         {
-            manager.LruCache.RecordAccess(handle);
+            manager.LruCache.RecordLoadedAccess(handle, result);
         }
 
         return result;

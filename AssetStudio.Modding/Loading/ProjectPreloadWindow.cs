@@ -36,11 +36,17 @@ namespace AssetStudio.Modding
             }
         }
 
+        private sealed class WorkerEntry
+        {
+            public Task? Task;
+            public bool Completed;
+        }
+
         private sealed class PreloaderState
         {
             public CtsLease? ActiveCts;
             public readonly HashSet<string> InFlightUniqueIds = new(StringComparer.Ordinal);
-            public readonly List<Task> ActiveWorkers = new();
+            public readonly List<WorkerEntry> ActiveWorkers = new();
         }
 
         private static readonly ConditionalWeakTable<object, PreloaderState> States = new();
@@ -60,7 +66,11 @@ namespace AssetStudio.Modding
                     return Task.CompletedTask;
                 }
 
-                snapshot = state.ActiveWorkers.ToArray();
+                snapshot = new Task[state.ActiveWorkers.Count];
+                for (int i = 0; i < state.ActiveWorkers.Count; i++)
+                {
+                    snapshot[i] = state.ActiveWorkers[i].Task ?? Task.CompletedTask;
+                }
             }
 
             return Task.WhenAll(snapshot);
@@ -333,8 +343,8 @@ namespace AssetStudio.Modding
             }
 
             var capturedLease = newLease;
-            Task? workerTask = null;
-            workerTask = Task.Run(async () =>
+            var workerEntry = new WorkerEntry();
+            var workerTask = Task.Run(async () =>
             {
                 try
                 {
@@ -429,10 +439,8 @@ namespace AssetStudio.Modding
                             state.ActiveCts = null;
                         }
 
-                        if (workerTask != null)
-                        {
-                            state.ActiveWorkers.Remove(workerTask);
-                        }
+                        workerEntry.Completed = true;
+                        state.ActiveWorkers.Remove(workerEntry);
                     }
 
                     capturedLease.Release();
@@ -441,9 +449,10 @@ namespace AssetStudio.Modding
 
             lock (preloaderLock)
             {
-                if (!workerTask.IsCompleted)
+                workerEntry.Task = workerTask;
+                if (!workerEntry.Completed)
                 {
-                    state.ActiveWorkers.Add(workerTask);
+                    state.ActiveWorkers.Add(workerEntry);
                 }
             }
 

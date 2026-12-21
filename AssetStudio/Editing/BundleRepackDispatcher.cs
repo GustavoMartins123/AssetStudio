@@ -244,62 +244,66 @@ public static class BundleRepackDispatcher
         UnityFsRepackResult? stagedResult = null;
         bool handledPlain = false;
 
-        using (ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(ResourceAccessCoordinator.FileKey(sourcePath), cancellationToken))
-        using (var source = new FileStream(
-            sourcePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            UnityFsBundleRepacker.DefaultChunkSize,
-            FileOptions.SequentialScan))
+        var sourceKey = ResourceAccessCoordinator.FileKey(sourcePath);
+        using (ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(sourceKey, cancellationToken))
+        using (ResourceAccessCoordinator.Shared.PushOwnedKeyScope(sourceKey))
         {
-            sourceLength = source.Length;
-            using var plainReader = FileReader.OpenPlain(sourcePath, source);
-            if (plainReader.FileType == FileType.BundleFile)
+            using (var source = new FileStream(
+                sourcePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                UnityFsBundleRepacker.DefaultChunkSize,
+                FileOptions.SequentialScan))
             {
-                using var bundle = UnityFsBundleRepacker.OpenStreamingBundle(plainReader, sourceLength);
-                var mutations = buildMutations(bundle);
-                if (!allowEmptyMutations && (mutations == null || mutations.Count == 0))
+                sourceLength = source.Length;
+                using var plainReader = FileReader.OpenPlain(sourcePath, source);
+                if (plainReader.FileType == FileType.BundleFile)
                 {
-                    throw new InvalidDataException("At least one bundle directory entry mutation is required.");
+                    using var bundle = UnityFsBundleRepacker.OpenStreamingBundle(plainReader, sourceLength);
+                    var mutations = buildMutations(bundle);
+                    if (!allowEmptyMutations && (mutations == null || mutations.Count == 0))
+                    {
+                        throw new InvalidDataException("At least one bundle directory entry mutation is required.");
+                    }
+
+                    stagedResult = RepackOpenedBundleToVerifiedTempStreaming(
+                        bundle,
+                        mutations ?? Array.Empty<UnityFsStreamEntryMutation>(),
+                        outputPath,
+                        compression,
+                        chunkSize,
+                        allowEmptyMutations,
+                        out verifiedTempContainer,
+                        cancellationToken);
+                    handledPlain = true;
                 }
-
-                stagedResult = RepackOpenedBundleToVerifiedTempStreaming(
-                    bundle,
-                    mutations ?? Array.Empty<UnityFsStreamEntryMutation>(),
-                    outputPath,
-                    compression,
-                    chunkSize,
-                    allowEmptyMutations,
-                    out verifiedTempContainer,
-                    cancellationToken);
-                handledPlain = true;
             }
         }
 
-        if (handledPlain)
+        if (!handledPlain)
         {
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                File.Move(verifiedTempContainer!, outputPath, overwrite: overwriteOutput);
-                return stagedResult!;
-            }
-            finally
-            {
-                UnityFsBundleRepacker.TryDeleteQuietly(verifiedTempContainer!);
-            }
+            return UnityFsBundleRepacker.RepackEncryptedBundleStreaming(
+                sourcePath,
+                outputPath,
+                sourceLength,
+                buildMutations,
+                compression,
+                chunkSize,
+                overwriteOutput,
+                cancellationToken,
+                allowEmptyMutations);
         }
 
-        return UnityFsBundleRepacker.RepackEncryptedBundleStreaming(
-            sourcePath,
-            outputPath,
-            sourceLength,
-            buildMutations,
-            compression,
-            chunkSize,
-            overwriteOutput,
-            cancellationToken,
-            allowEmptyMutations);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(verifiedTempContainer!, outputPath, overwrite: overwriteOutput);
+            return stagedResult!;
+        }
+        finally
+        {
+            UnityFsBundleRepacker.TryDeleteQuietly(verifiedTempContainer!);
+        }
     }
 }

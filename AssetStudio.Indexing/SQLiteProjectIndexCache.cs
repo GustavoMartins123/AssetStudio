@@ -107,31 +107,13 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                using var immediateCts = new CancellationTokenSource();
-                var vt = ResourceAccessCoordinator.Shared.AcquireWriteAsync(key, immediateCts.Token);
-                if (vt.IsCompletedSuccessfully)
+                if (!ResourceAccessCoordinator.Shared.TryAcquireWrite(key, out var immediateLease))
                 {
-                    held[key] = 1;
-                    return new DbWriteLease(key, vt.Result);
+                    return null;
                 }
 
-                immediateCts.Cancel();
-                _ = vt.AsTask().ContinueWith(
-                    static t =>
-                    {
-                        if (t.IsCompletedSuccessfully)
-                        {
-                            t.Result.Dispose();
-                        }
-                        else if (t.IsFaulted)
-                        {
-                            _ = t.Exception;
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-                return null;
+                held[key] = 1;
+                return new DbWriteLease(key, immediateLease);
             }
 
             using var timeoutCts = new CancellationTokenSource(timeout);

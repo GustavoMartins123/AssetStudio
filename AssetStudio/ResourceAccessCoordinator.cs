@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -67,6 +68,12 @@ public sealed class ResourceAccessCoordinator
 
     public IDisposable AcquireWrite(string key, CancellationToken cancellationToken = default)
         => AcquireCoreSync(key, exclusive: true, cancellationToken);
+
+    public bool TryAcquireRead(string key, [NotNullWhen(true)] out IDisposable? lease)
+        => TryAcquireCore(key, exclusive: false, out lease);
+
+    public bool TryAcquireWrite(string key, [NotNullWhen(true)] out IDisposable? lease)
+        => TryAcquireCore(key, exclusive: true, out lease);
 
     public IDisposable PushOwnedKeyScope(string key)
     {
@@ -224,6 +231,32 @@ public sealed class ResourceAccessCoordinator
 
         AttachCancellationRegistration(waiter, cancellationToken);
         return new ValueTask<IDisposable>(waiter.AsyncTcs!.Task);
+    }
+
+    private bool TryAcquireCore(string key, bool exclusive, out IDisposable? lease)
+    {
+        ValidateKey(key);
+
+        lock (_tableLock)
+        {
+            if (_entries.TryGetValue(key, out var entry))
+            {
+                if (!CanGrantImmediatelyLocked(entry, exclusive))
+                {
+                    lease = null;
+                    return false;
+                }
+            }
+            else
+            {
+                entry = new KeyEntry(key);
+                _entries[key] = entry;
+            }
+
+            GrantHolderLocked(entry, exclusive);
+            lease = new Lease(this, entry, exclusive);
+            return true;
+        }
     }
 
     private IDisposable AcquireCoreSync(string key, bool exclusive, CancellationToken cancellationToken)
