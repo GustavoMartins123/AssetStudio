@@ -1,0 +1,777 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Runtime.InteropServices;
+using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
+
+namespace AssetStudio.Avalonia.Services.Vulkan;
+
+internal sealed unsafe partial class VulkanPreviewDevice
+{
+    private int ResolveAndWriteDescriptorSets(
+        ulong[] setLayouts,
+        MergedDescriptorSet?[] setsByIndex,
+        int[] entriesPerSet,
+        VulkanDescriptorCounts[] requiredCountsPerSet,
+        bool[] setUsesUpdateAfterBind,
+        bool[] setHasRuntimeArray,
+        PersistentBindlessSet?[] persistentBindlessSets,
+        bool isCompute,
+        List<(ulong Pool, ulong Set)>? asyncComputeSets,
+        ulong[] outSets,
+        ref uint[] outDynamicOffsets,
+        out int dynamicOffsetCount,
+        List<VkTextureResource> sampledTextures,
+        List<VkTextureResource> storageTextures)
+    {
+        dynamicOffsetCount = 0;
+        ulong computeSequence = asyncComputeSets != null ? _compute.BeginBufferTracking() : 0;
+        int setCount = setLayouts.Length;
+        if (setCount == 0)
+        {
+            return 0;
+        }
+
+        // Pass 1: Resolve all persistent bindless sets BEFORE allocating any transient descriptor sets,
+        // so any FlushPendingCommands() triggered by a bindless overwrite cannot invalidate transient sets
+        // allocated for other descriptor set indices in this same draw/dispatch.
+        if (asyncComputeSets == null)
+        {
+            int setOffset = _context.PrepareCommandSlot() * setCount;
+            ulong seqBeforeBindless = _batch.Sequence;
+            for (int setIdx = 0; setIdx < setCount; setIdx++)
+            {
+                var mergedSet = setsByIndex[setIdx];
+                if (mergedSet == null || mergedSet.Bindings.Length == 0 || !setHasRuntimeArray[setIdx])
+                {
+                    continue;
+                }
+                outSets[setIdx] = ResolvePersistentBindlessSet(
+                    setLayouts[setIdx],
+                    mergedSet,
+                    entriesPerSet[setIdx],
+                    requiredCountsPerSet[setIdx],
+                    setUsesUpdateAfterBind[setIdx],
+                    ref persistentBindlessSets[setOffset + setIdx],
+                    isCompute,
+                    sampledTextures,
+                    storageTextures);
+            }
+
+            if (_batch.Sequence != seqBeforeBindless)
+            {
+                // A later persistent bindless set flushed the batch; ensure earlier bindless sets & their buffers carry the new _batch.Sequence.
+                for (int setIdx = 0; setIdx < setCount; setIdx++)
+                {
+                    var mergedSet = setsByIndex[setIdx];
+                    if (mergedSet == null || mergedSet.Bindings.Length == 0 || !setHasRuntimeArray[setIdx])
+                    {
+                        continue;
+                    }
+                    var pbs = persistentBindlessSets[setOffset + setIdx];
+                    if (pbs != null && pbs.LastUsedInBatchSeq != _batch.Sequence)
+                    {
+                        if (pbs.HasBuffers)
+                        {
+                            outSets[setIdx] = ResolvePersistentBindlessSet(
+                                setLayouts[setIdx],
+                                mergedSet,
+                                entriesPerSet[setIdx],
+                                requiredCountsPerSet[setIdx],
+                                setUsesUpdateAfterBind[setIdx],
+                                ref persistentBindlessSets[setOffset + setIdx],
+                                isCompute,
+                                sampledTextures,
+                                storageTextures);
+                        }
+                        else
+                        {
+                            pbs.LastUsedInBatchSeq = _batch.Sequence;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Resolve all non-bindless (or async compute) descriptor sets using the final post-flush _batch.Sequence.
+        for (int setIdx = 0; setIdx < setCount; setIdx++)
+        {
+            var mergedSet = setsByIndex[setIdx];
+            if (mergedSet == null || mergedSet.Bindings.Length == 0)
+            {
+                ulong emptySet;
+                if (asyncComputeSets != null)
+                {
+                    var alloc = _context.AllocateDescriptorSet(setLayouts[setIdx]);
+                    asyncComputeSets.Add(alloc);
+                    emptySet = alloc.Set;
+                }
+                else
+                {
+                    emptySet = _context.AllocateTransientDescriptorSet(setLayouts[setIdx]);
+                }
+                _descriptorSetsAllocated++;
+                outSets[setIdx] = emptySet;
+                continue;
+            }
+
+            if (setHasRuntimeArray[setIdx] && asyncComputeSets == null)
+            {
+                continue;
+            }
+
+            int totalEntries = entriesPerSet[setIdx];
+            _descriptors.EnsureCapacity(totalEntries, mergedSet.Bindings.Length);
+
+            int bufCursor = 0;
+            int imgCursor = 0;
+            int writeCount = 0;
+            _descriptors.BatchDescriptorKeyScratch.Clear();
+
+            fixed (VkDescriptorBufferInfo* pBufInfos = _descriptors.ScratchBufInfos)
+            fixed (VkDescriptorImageInfo* pImgInfos = _descriptors.ScratchImgInfos)
+            {
+                for (int i = 0; i < mergedSet.Bindings.Length; i++)
+                {
+                    var binding = mergedSet.Bindings[i];
+                    int count = Math.Max(1, binding.DescriptorCount);
+                    var write = new VkWriteDescriptorSet
+                    {
+                        SType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                        DstSet = 0,
+                        DstBinding = (uint)binding.Binding,
+                        DstArrayElement = 0,
+                        DescriptorCount = (uint)count,
+                        DescriptorType = binding.DescriptorType
+                    };
+
+                    switch (binding.DescriptorType)
+                    {
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                        {
+                            int start = bufCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, computeSequence);
+                                _descriptors.ScratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
+                                _descriptors.BatchDescriptorKeyScratch.Add(buf); _descriptors.BatchDescriptorKeyScratch.Add(offset); _descriptors.BatchDescriptorKeyScratch.Add(range);
+                            }
+                            write.PBufferInfo = pBufInfos + start;
+                            break;
+                        }
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                        {
+                            int start = bufCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                ResolveUniformBuffer(binding, arr, out ulong buf, out ulong offset, out ulong range, computeSequence);
+                                if (dynamicOffsetCount >= outDynamicOffsets.Length)
+                                {
+                                    Array.Resize(ref outDynamicOffsets, outDynamicOffsets.Length * 2);
+                                }
+                                ulong descriptorOffset = 0UL;
+                                uint dynOffset = 0u;
+                                if (offset <= uint.MaxValue && (offset % _uboOffsetAlignment) == 0UL)
+                                {
+                                    dynOffset = (uint)offset;
+                                }
+                                else
+                                {
+                                    // Unaligned or >4GB offset fallback: bake into static descriptor offset.
+                                    descriptorOffset = offset;
+                                }
+                                outDynamicOffsets[dynamicOffsetCount++] = dynOffset;
+                                _descriptors.ScratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = descriptorOffset, Range = range };
+                                // Key cache on (buffer, descriptorOffset, range) WITHOUT dynamic offset so every CB ring slice reuses ONE descriptor set!
+                                _descriptors.BatchDescriptorKeyScratch.Add(buf); _descriptors.BatchDescriptorKeyScratch.Add(descriptorOffset); _descriptors.BatchDescriptorKeyScratch.Add(range);
+                            }
+                            write.PBufferInfo = pBufInfos + start;
+                            break;
+                        }
+                        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                        {
+                            int start = bufCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                ResolveStorageBuffer(binding, arr, isCompute, out ulong buf, out ulong offset, out ulong range, computeSequence);
+                                _descriptors.ScratchBufInfos[bufCursor++] = new VkDescriptorBufferInfo { Buffer = buf, Offset = offset, Range = range };
+                                _descriptors.BatchDescriptorKeyScratch.Add(buf); _descriptors.BatchDescriptorKeyScratch.Add(offset); _descriptors.BatchDescriptorKeyScratch.Add(range);
+                            }
+                            write.PBufferInfo = pBufInfos + start;
+                            break;
+                        }
+                        case VK_DESCRIPTOR_TYPE_SAMPLER:
+                        {
+                            int start = imgCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                ulong sampler = ResolveSampler(binding, arr);
+                                _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { Sampler = sampler };
+                                _descriptors.BatchDescriptorKeyScratch.Add(sampler);
+                            }
+                            write.PImageInfo = pImgInfos + start;
+                            break;
+                        }
+                        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                        {
+                            int start = imgCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView);
+                                sampledTextures.Add(tex);
+                                uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
+                                    ? VK_IMAGE_LAYOUT_GENERAL
+                                    : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = imgView, ImageLayout = layout };
+                                _descriptors.BatchDescriptorKeyScratch.Add(imgView); _descriptors.BatchDescriptorKeyScratch.Add(layout);
+                            }
+                            write.PImageInfo = pImgInfos + start;
+                            break;
+                        }
+                        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                        {
+                            int start = imgCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                var tex = ResolveSampledTextureView(binding, arr, out ulong imgView);
+                                ulong sampler = ResolveSamplerForCombined(binding, arr);
+                                sampledTextures.Add(tex);
+                                uint layout = (isCompute && IsBoundAsComputeStorageTexture(tex))
+                                    ? VK_IMAGE_LAYOUT_GENERAL
+                                    : (tex.Format.IsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                                _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { Sampler = sampler, ImageView = imgView, ImageLayout = layout };
+                                _descriptors.BatchDescriptorKeyScratch.Add(sampler); _descriptors.BatchDescriptorKeyScratch.Add(imgView); _descriptors.BatchDescriptorKeyScratch.Add(layout);
+                            }
+                            write.PImageInfo = pImgInfos + start;
+                            break;
+                        }
+                        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                        {
+                            int start = imgCursor;
+                            for (int arr = 0; arr < count; arr++)
+                            {
+                                var tex = ResolveStorageTextureView(binding, arr, isCompute, out ulong imgView);
+                                storageTextures.Add(tex);
+                                _descriptors.ScratchImgInfos[imgCursor++] = new VkDescriptorImageInfo { ImageView = imgView, ImageLayout = VK_IMAGE_LAYOUT_GENERAL };
+                                _descriptors.BatchDescriptorKeyScratch.Add(imgView);
+                            }
+                            write.PImageInfo = pImgInfos + start;
+                            break;
+                        }
+                    }
+
+                    _descriptors.ScratchWrites[writeCount++] = write;
+                }
+
+                // Check within-batch descriptor set cache to avoid redundant allocation & vkUpdateDescriptorSets
+                if (asyncComputeSets == null)
+                {
+                    ulong sigHash = ComputeDescriptorSignatureHash(setLayouts[setIdx], CollectionsMarshal.AsSpan(_descriptors.BatchDescriptorKeyScratch));
+                    var cacheKey = new BatchDescriptorKey(setLayouts[setIdx], sigHash, _descriptors.BatchDescriptorKeyScratch.Count);
+                    if (_batch.DescriptorCache.TryGetValue(cacheKey, out ulong cachedSet))
+                    {
+                        _descriptorSetsReused++;
+                        outSets[setIdx] = cachedSet;
+                        continue;
+                    }
+
+                    ulong set = _context.AllocateTransientDescriptorSet(setLayouts[setIdx], requiredCountsPerSet[setIdx]);
+                    _descriptorSetsAllocated++;
+                    for (int w = 0; w < writeCount; w++) _descriptors.ScratchWrites[w].DstSet = set;
+                    fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
+                    {
+                        _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
+                    }
+                    _batch.DescriptorCache[cacheKey] = set;
+                    outSets[setIdx] = set;
+                }
+                else
+                {
+                    var alloc = _context.AllocateDescriptorSet(setLayouts[setIdx], requiredCountsPerSet[setIdx], setUsesUpdateAfterBind[setIdx]);
+                    asyncComputeSets.Add(alloc);
+                    _descriptorSetsAllocated++;
+                    for (int w = 0; w < writeCount; w++) _descriptors.ScratchWrites[w].DstSet = alloc.Set;
+                    fixed (VkWriteDescriptorSet* pWrites = _descriptors.ScratchWrites)
+                    {
+                        _dev.UpdateDescriptorSets(_context.Device, (uint)writeCount, pWrites, 0, null);
+                    }
+                    outSets[setIdx] = alloc.Set;
+                }
+            }
+        }
+
+        return setCount;
+    }
+
+    private static ulong ComputeDescriptorSignatureHash(ulong setLayout, ReadOnlySpan<ulong> values)
+    {
+        // FNV-1a 64-bit mixing with SplitMix64 finalizer for low-collision batch deduplication
+        ulong h = 14695981039346656037UL ^ setLayout;
+        h *= 1099511628211UL;
+        for (int i = 0; i < values.Length; i++)
+        {
+            h ^= values[i];
+            h *= 1099511628211UL;
+        }
+        h ^= h >> 30;
+        h *= 0xBF58476D1CE4E5B9UL;
+        h ^= h >> 27;
+        h *= 0x94D049BB133111EBUL;
+        h ^= h >> 31;
+        return h;
+    }
+
+    internal static int PackDescriptorSlot(int descriptorSet, int binding) =>
+        descriptorSet > 0 ? (descriptorSet << 16) | (binding & 0xFFFF) : binding;
+
+    private static bool TryFindStageBinding<THandle>(
+        Dictionary<(ShaderPreviewProgramKind Stage, int Slot), THandle> table,
+        ShaderPreviewProgramKind[] stages,
+        int descriptorSet,
+        int bindingSlot,
+        Func<THandle, bool> isValid,
+        out THandle found,
+        bool allowCrossStageFallback = true)
+    {
+        int packed = PackDescriptorSlot(descriptorSet, bindingSlot);
+        if (packed != bindingSlot)
+        {
+            foreach (var stage in stages)
+            {
+                if (table.TryGetValue((stage, packed), out var h) && isValid(h))
+                {
+                    found = h;
+                    return true;
+                }
+            }
+            if (allowCrossStageFallback)
+            {
+                foreach (var ((_, s), h) in table)
+                {
+                    if (s == packed && isValid(h))
+                    {
+                        found = h;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        foreach (var stage in stages)
+        {
+            if (table.TryGetValue((stage, bindingSlot), out var h) && isValid(h))
+            {
+                found = h;
+                return true;
+            }
+        }
+        if (allowCrossStageFallback)
+        {
+            foreach (var ((_, s), h) in table)
+            {
+                if (s == bindingSlot && isValid(h))
+                {
+                    found = h;
+                    return true;
+                }
+            }
+        }
+
+        found = default!;
+        return false;
+    }
+
+    private void ResolveActiveBufferAndBaseOffset(VkBufferResource res, out ulong buffer, out ulong baseOffset)
+    {
+        if (res.RingActiveBuffer != 0)
+        {
+            int curSlot = _context.ActiveCommandSlot;
+            if (res.RingActiveSlot == curSlot)
+            {
+                buffer = res.RingActiveBuffer;
+                baseOffset = res.RingActiveOffset;
+                return;
+            }
+
+            // Cross-frame persistence: a previous command slot still holds the latest ring slice.
+            // If the base buffer is no longer in flight, persist directly back into base; otherwise copy into the current slot's ring.
+            bool baseBusy = (_batch.IsOpen && res.LastUsedInBatchSeq == _batch.Sequence) || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq);
+            if (!baseBusy && res.MappedPtr != null && res.RingMappedPtr != null && res.RingDataBytes > 0)
+            {
+                int copyLen = Math.Min(res.RingDataBytes, checked((int)res.AllocatedSize));
+                new ReadOnlySpan<byte>(res.RingMappedPtr, copyLen).CopyTo(new Span<byte>(res.MappedPtr, copyLen));
+                res.RingActiveSlot = -1;
+                res.RingActiveBuffer = 0;
+                res.RingActiveOffset = 0;
+                res.RingMappedPtr = null;
+                res.RingDataBytes = 0;
+                buffer = res.Buffer;
+                baseOffset = 0UL;
+                return;
+            }
+            if (res.RingMappedPtr != null && res.RingDataBytes > 0)
+            {
+                ulong align = res.Kind == PreviewBufferKind.Constant ? _uboOffsetAlignment : 16UL;
+                var copied = _uploads.Allocate((ulong)res.RingDataBytes, align);
+                new ReadOnlySpan<byte>(res.RingMappedPtr, res.RingDataBytes).CopyTo(new Span<byte>(copied.MappedPtr, res.RingDataBytes));
+                res.RingActiveSlot = copied.Slot;
+                res.RingActiveBuffer = copied.Buffer;
+                res.RingActiveOffset = copied.Offset;
+                res.RingMappedPtr = copied.MappedPtr;
+                buffer = copied.Buffer;
+                baseOffset = copied.Offset;
+                return;
+            }
+        }
+        buffer = res.Buffer;
+        baseOffset = 0UL;
+    }
+
+    private void ResolveUniformBuffer(MergedDescriptorBinding binding, int arrayIndex, out ulong buffer, out ulong offset, out ulong range, ulong computeSequence = 0)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        BoundConstantBuffer bound = default;
+        if (binding.Strict) bound = RequireBinding(_boundConstantBuffers, binding, slot);
+        if (binding.Strict || TryFindStageBinding(_boundConstantBuffers, binding.Stages, binding.Set, slot, static b => b.Handle.IsValid, out bound, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            var res = _resources.GetBuffer(bound.Handle);
+            ResolveActiveBufferAndBaseOffset(res, out ulong activeBuf, out ulong baseOffset);
+            res.RecordDescriptorUse(activeBuf, _batch.Sequence, computeSequence);
+            buffer = activeBuf;
+            offset = baseOffset + (ulong)Math.Max(0, bound.ByteOffset);
+            int remaining = Math.Max(0, res.ByteSize - bound.ByteOffset);
+            range = bound.ByteSize > 0
+                ? (ulong)Math.Min(bound.ByteSize, remaining)
+                : (ulong)remaining;
+            return;
+        }
+        buffer = _resources.DummyBuffer;
+        offset = 0;
+        range = DummyBufferBytes;
+    }
+
+    private void ResolveStorageBuffer(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong buffer, out ulong offset, out ulong range, ulong computeSequence = 0)
+    {
+        offset = 0UL;
+        int slot = binding.SourceSlot + arrayIndex;
+        int packed = PackDescriptorSlot(binding.Set, slot);
+
+        // DXBC strict separation between SRV bank 1 (tN) and UAV bank 3 (uN)
+        if (binding.FromDxbc)
+        {
+            if (binding.IsDxbcUav)
+            {
+                if (isCompute && _boundComputeOutputBuffers.TryGetValue(slot, out var outCb) && outCb.IsValid)
+                {
+                    var cb = _resources.GetComputeBuffer(outCb);
+                    cb.LastUsedInBatchSeq = _batch.Sequence;
+                    buffer = cb.Buffer;
+                    range = (ulong)cb.ByteSize;
+                    return;
+                }
+                if (isCompute && _boundComputeOutputIndirects.TryGetValue(slot, out var outInd) && outInd.IsValid &&
+                    _resources.IndirectBuffers.TryGetValue(outInd.Id, out var indBuf))
+                {
+                    indBuf.LastUsedInBatchSeq = _batch.Sequence;
+                    buffer = indBuf.Buffer;
+                    range = checked((ulong)indBuf.Capacity * IndirectStride);
+                    return;
+                }
+                if (!isCompute && _activeRenderPass.AppendTarget.IsValid)
+                {
+                    var append = _resources.GetAppendBuffer(_activeRenderPass.AppendTarget);
+                    append.LastUsedInBatchSeq = _batch.Sequence;
+                    if (slot >= 128)
+                    {
+                        buffer = append.CounterBuffer;
+                        range = sizeof(uint);
+                    }
+                    else
+                    {
+                        buffer = append.DataBuffer;
+                        range = (ulong)(append.Capacity * append.ElementStride);
+                    }
+                    return;
+                }
+                buffer = _resources.DummyBuffer;
+                range = DummyBufferBytes;
+                return;
+            }
+            if (TryFindStageBinding(_boundStructuredBuffers, binding.Stages, binding.Set, slot,
+                    static s => s.Buffer.IsValid || s.ComputeBuffer.IsValid || s.AppendBuffer.IsValid || s.IndirectBuffer.IsValid, out var srvSrc, allowCrossStageFallback: false))
+            {
+                ResolveStructuredVkBuffer(srvSrc, out buffer, out offset, out range, computeSequence);
+                return;
+            }
+            buffer = _resources.DummyBuffer;
+            range = DummyBufferBytes;
+            return;
+        }
+
+        if (binding.Strict)
+        {
+            if (isCompute && _boundComputeOutputBuffers.TryGetValue(packed, out var output))
+            {
+                var compute = _resources.GetComputeBuffer(output);
+                compute.LastUsedInBatchSeq = _batch.Sequence;
+                buffer = compute.Buffer;
+                range = (ulong)compute.ByteSize;
+            }
+            else if (isCompute && _boundComputeOutputIndirects.TryGetValue(packed, out var indOut) && _resources.IndirectBuffers.TryGetValue(indOut.Id, out var ind))
+            {
+                ind.LastUsedInBatchSeq = _batch.Sequence;
+                buffer = ind.Buffer;
+                range = checked((ulong)ind.Capacity * IndirectStride);
+            }
+            else ResolveStructuredVkBuffer(RequireBinding(_boundStructuredBuffers, binding, slot), out buffer, out offset, out range, computeSequence);
+            return;
+        }
+        if (isCompute &&
+            ((packed != slot && _boundComputeOutputBuffers.TryGetValue(packed, out var packedOut) && packedOut.IsValid) ||
+             (_boundComputeOutputBuffers.TryGetValue(slot, out packedOut) && packedOut.IsValid)))
+        {
+            var cb = _resources.GetComputeBuffer(packedOut);
+            cb.LastUsedInBatchSeq = _batch.Sequence;
+            buffer = cb.Buffer;
+            range = (ulong)cb.ByteSize;
+            return;
+        }
+        if (isCompute &&
+            ((packed != slot && _boundComputeOutputIndirects.TryGetValue(packed, out var packedInd) && packedInd.IsValid) ||
+             (_boundComputeOutputIndirects.TryGetValue(slot, out packedInd) && packedInd.IsValid)) &&
+            _resources.IndirectBuffers.TryGetValue(packedInd.Id, out var indRes))
+        {
+            indRes.LastUsedInBatchSeq = _batch.Sequence;
+            buffer = indRes.Buffer;
+            range = checked((ulong)indRes.Capacity * IndirectStride);
+            return;
+        }
+
+        if (TryFindStageBinding(_boundStructuredBuffers, binding.Stages, binding.Set, slot,
+                static s => s.Buffer.IsValid || s.ComputeBuffer.IsValid || s.AppendBuffer.IsValid || s.IndirectBuffer.IsValid, out var src))
+        {
+            ResolveStructuredVkBuffer(src, out buffer, out offset, out range, computeSequence);
+            return;
+        }
+
+        if ((packed != slot && _boundComputeOutputBuffers.TryGetValue(packed, out var fallbackOut) && fallbackOut.IsValid) ||
+            (_boundComputeOutputBuffers.TryGetValue(slot, out fallbackOut) && fallbackOut.IsValid))
+        {
+            var cb = _resources.GetComputeBuffer(fallbackOut);
+            cb.LastUsedInBatchSeq = _batch.Sequence;
+            buffer = cb.Buffer;
+            range = (ulong)cb.ByteSize;
+            return;
+        }
+
+        if (!isCompute && _activeRenderPass.AppendTarget.IsValid)
+        {
+            var append = _resources.GetAppendBuffer(_activeRenderPass.AppendTarget);
+            append.LastUsedInBatchSeq = _batch.Sequence;
+            buffer = append.DataBuffer;
+            range = (ulong)(append.Capacity * append.ElementStride);
+            return;
+        }
+
+        buffer = _resources.DummyBuffer;
+        range = DummyBufferBytes;
+    }
+
+    private void ResolveStructuredVkBuffer(BoundStructuredSource src, out ulong buffer, out ulong offset, out ulong range, ulong computeSequence)
+    {
+        offset = 0UL;
+        if (src.Buffer.IsValid)
+        {
+            var b = _resources.GetBuffer(src.Buffer);
+            ResolveActiveBufferAndBaseOffset(b, out buffer, out offset);
+            b.RecordDescriptorUse(buffer, _batch.Sequence, computeSequence);
+            range = (ulong)b.ByteSize;
+            return;
+        }
+        if (src.ComputeBuffer.IsValid)
+        {
+            var cb = _resources.GetComputeBuffer(src.ComputeBuffer);
+            cb.LastUsedInBatchSeq = _batch.Sequence;
+            buffer = cb.Buffer;
+            range = (ulong)cb.ByteSize;
+            return;
+        }
+        if (src.IndirectBuffer.IsValid && _resources.IndirectBuffers.TryGetValue(src.IndirectBuffer.Id, out var ind))
+        {
+            ind.LastUsedInBatchSeq = _batch.Sequence;
+            buffer = ind.Buffer;
+            range = checked((ulong)ind.Capacity * IndirectStride);
+            return;
+        }
+        var ab = _resources.GetAppendBuffer(src.AppendBuffer);
+        ab.LastUsedInBatchSeq = _batch.Sequence;
+        buffer = ab.DataBuffer;
+        range = (ulong)(ab.Capacity * ab.ElementStride);
+    }
+
+    private static T RequireBinding<T>(Dictionary<(ShaderPreviewProgramKind Stage, int Slot), T> table,
+        MergedDescriptorBinding binding, int slot) where T : struct
+    {
+        int packed = PackDescriptorSlot(binding.Set, slot);
+        T? result = null;
+        foreach (var stage in binding.Stages)
+        {
+            if (!table.TryGetValue((stage, packed), out var value)) continue;
+            if (result.HasValue && !EqualityComparer<T>.Default.Equals(result.Value, value))
+                throw new InvalidOperationException($"Conflicting resources at set {binding.Set}, slot {slot}.");
+            result = value;
+        }
+        return result ?? throw new InvalidOperationException($"Missing {typeof(T).Name} at set {binding.Set}, slot {slot}.");
+    }
+
+    private bool IsBoundAsComputeStorageTexture(VkTextureResource tex)
+    {
+        foreach (var h in _boundComputeOutputTextures.Values)
+        {
+            if (h.IsValid && _resources.Textures.TryGetValue(h.Id, out var bound) && ReferenceEquals(bound, tex))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private VkTextureResource ResolveSampledTextureView(MergedDescriptorBinding binding, int arrayIndex, out ulong view)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        VkTextureResource tex = ResolveSampledTexture(binding, arrayIndex);
+        int packed = PackDescriptorSlot(binding.Set, slot);
+        for (int i = 0; i < binding.Stages.Length; i++)
+        {
+            var st = binding.Stages[i];
+            if (_boundTextureMips.TryGetValue((st, packed), out int mip) ||
+                (packed != slot && _boundTextureMips.TryGetValue((st, slot), out mip)))
+            {
+                view = GetOrCreateSingleMipView(tex, mip);
+                return tex;
+            }
+        }
+        view = tex.SampledView;
+        return tex;
+    }
+
+    private VkTextureResource ResolveStorageTextureView(MergedDescriptorBinding binding, int arrayIndex, bool isCompute, out ulong view)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        VkTextureResource tex = ResolveStorageTexture(binding, arrayIndex, isCompute);
+        if (isCompute)
+        {
+            int packed = PackDescriptorSlot(binding.Set, slot);
+            if (_boundComputeOutputMips.TryGetValue(packed, out int mip) ||
+                (packed != slot && _boundComputeOutputMips.TryGetValue(slot, out mip)))
+            {
+                view = GetOrCreateSingleMipView(tex, mip);
+                return tex;
+            }
+        }
+        view = tex.AttachmentView;
+        return tex;
+    }
+
+    private ulong GetOrCreateSingleMipView(VkTextureResource tex, int mipLevel)
+    {
+        int clampedMip = Math.Clamp(mipLevel, 0, Math.Max(0, tex.Desc.MipLevels - 1));
+        if (tex.SingleMipViews != null && tex.SingleMipViews.TryGetValue(clampedMip, out ulong cached))
+        {
+            return cached;
+        }
+
+        var identity = new VkComponentMapping
+        {
+            R = VK_COMPONENT_SWIZZLE_IDENTITY,
+            G = VK_COMPONENT_SWIZZLE_IDENTITY,
+            B = VK_COMPONENT_SWIZZLE_IDENTITY,
+            A = VK_COMPONENT_SWIZZLE_IDENTITY
+        };
+        uint viewType = tex.Desc.Dimension switch
+        {
+            ShaderPreviewTextureDimension.Texture3D => VK_IMAGE_VIEW_TYPE_3D,
+            ShaderPreviewTextureDimension.Cube => VK_IMAGE_VIEW_TYPE_CUBE,
+            ShaderPreviewTextureDimension.TextureCubeArray => VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+            ShaderPreviewTextureDimension.Texture2DArray => VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+            _ => tex.ArrayLayers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D
+        };
+        uint aspect = tex.Format.IsDepth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        ulong view = CreateImageViewInternal(tex.Image, viewType, tex.Format.VkFormat, identity, aspect,
+            (uint)clampedMip, 1u, 0u, tex.ArrayLayers);
+        tex.SingleMipViews ??= new Dictionary<int, ulong>();
+        tex.SingleMipViews[clampedMip] = view;
+        return view;
+    }
+
+    private VkTextureResource ResolveSampledTexture(MergedDescriptorBinding binding, int arrayIndex)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        if (binding.Strict)
+            return _resources.GetTexture(RequireBinding(_boundTextures, binding, slot));
+        if (TryFindStageBinding(_boundTextures, binding.Stages, binding.Set, slot, static h => h.IsValid, out var handle, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            return _resources.GetTexture(handle);
+        }
+        return _resources.DummyTextures.TryGetValue(binding.TextureDimension, out var dummy)
+            ? dummy
+            : _resources.DummyTextures[ShaderPreviewTextureDimension.Texture2D];
+    }
+
+    private ulong ResolveSampler(MergedDescriptorBinding binding, int arrayIndex)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        if (binding.Strict)
+            return _resources.GetSampler(RequireBinding(_boundSamplers, binding, slot)).Sampler;
+        if (TryFindStageBinding(_boundSamplers, binding.Stages, binding.Set, slot, static h => h.IsValid, out var handle, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            return _resources.GetSampler(handle).Sampler;
+        }
+        return _resources.DefaultSampler;
+    }
+
+    private ulong ResolveSamplerForCombined(MergedDescriptorBinding binding, int arrayIndex)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        int explicitSamplerSlot = binding.AssociatedSamplerSlot >= 0 ? binding.AssociatedSamplerSlot + arrayIndex : slot;
+        if (binding.Strict)
+            return _resources.GetSampler(RequireBinding(_boundSamplers, binding, explicitSamplerSlot)).Sampler;
+
+        if (TryFindStageBinding(_boundSamplers, binding.Stages, binding.Set, explicitSamplerSlot, static h => h.IsValid, out var handle, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            return _resources.GetSampler(handle).Sampler;
+        }
+        if (explicitSamplerSlot != slot &&
+            TryFindStageBinding(_boundSamplers, binding.Stages, binding.Set, slot, static h => h.IsValid, out var slotHandle, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            return _resources.GetSampler(slotHandle).Sampler;
+        }
+        return _resources.DefaultSampler;
+    }
+
+    private VkTextureResource ResolveStorageTexture(MergedDescriptorBinding binding, int arrayIndex, bool isCompute)
+    {
+        int slot = binding.SourceSlot + arrayIndex;
+        int packed = PackDescriptorSlot(binding.Set, slot);
+        if (binding.FromDxbc && binding.IsDxbcUav)
+        {
+            if (_boundComputeOutputTextures.TryGetValue(slot, out var dxOut) && dxOut.IsValid)
+            {
+                return _resources.GetTexture(dxOut);
+            }
+            return _resources.DummyStorageTexture!;
+        }
+        if (binding.Strict)
+            return _resources.GetTexture(isCompute ? _boundComputeOutputTextures[packed] : RequireBinding(_boundTextures, binding, slot));
+        if ((packed != slot && _boundComputeOutputTextures.TryGetValue(packed, out var outHandle) && outHandle.IsValid) ||
+            (_boundComputeOutputTextures.TryGetValue(slot, out outHandle) && outHandle.IsValid))
+        {
+            return _resources.GetTexture(outHandle);
+        }
+        if (!isCompute && TryFindStageBinding(_boundTextures, binding.Stages, binding.Set, slot, static h => h.IsValid, out var handle, allowCrossStageFallback: !binding.FromDxbc))
+        {
+            return _resources.GetTexture(handle);
+        }
+        return _resources.DummyStorageTexture!;
+    }
+}

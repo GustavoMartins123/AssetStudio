@@ -1,0 +1,82 @@
+using System;
+using System.Collections.Generic;
+using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
+
+namespace AssetStudio.Avalonia.Services.Vulkan;
+
+internal sealed record CompiledSpirVStage(
+    ShaderPreviewProgramKind ProgramKind,
+    uint VkStageBit,
+    ulong Module,
+    string EntryPoint,
+    SpirVReflection Reflection,
+    ShaderPreviewStage? LegacyStage,
+    bool Translated,
+    bool FromDxbc,
+    VulkanPackedSpecialization Specialization);
+
+internal readonly record struct GraphicsPipelineVariantKey(
+    RenderPassKey RenderPassKey,
+    PreviewPrimitiveTopology Topology,
+    ulong SpecializationHash,
+    string SpecializationKey);
+
+internal sealed class VkGraphicsPipelineResource(
+    PreviewGraphicsPipelineDesc desc,
+    IReadOnlyList<CompiledSpirVStage> stages,
+    IReadOnlyList<MergedDescriptorSet> descriptorSets,
+    ulong[] setLayouts,
+    ulong pipelineLayout,
+    MergedDescriptorSet?[] setsByIndex,
+    int[] entriesPerSet,
+    VulkanDescriptorCounts[] requiredCountsPerSet,
+    bool[] setUsesUpdateAfterBind,
+    bool[] setHasRuntimeArray,
+    VkVertexInputBindingDescription[] vertexBindings,
+    VkVertexInputAttributeDescription[] vertexAttributes,
+    int patchControlPoints)
+{
+    public PreviewGraphicsPipelineDesc Desc { get; } = desc;
+    public IReadOnlyList<CompiledSpirVStage> Stages { get; } = stages;
+    internal (string Key, ulong Hash) Specialization { get; } = VulkanPipelineLibrary.BuildCanonicalPipelineSpecializationKey(stages);
+    public IReadOnlyList<MergedDescriptorSet> DescriptorSets { get; } = descriptorSets;
+    public ulong[] SetLayouts { get; } = setLayouts;
+    public ulong PipelineLayout { get; } = pipelineLayout;
+    public MergedDescriptorSet?[] SetsByIndex { get; } = setsByIndex;
+    public int[] EntriesPerSet { get; } = entriesPerSet;
+    public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
+    public bool[] SetUsesUpdateAfterBind { get; } = setUsesUpdateAfterBind;
+    public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
+    public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
+    public VkVertexInputBindingDescription[] VertexBindings { get; } = vertexBindings;
+    public VkVertexInputAttributeDescription[] VertexAttributes { get; } = vertexAttributes;
+    public int PatchControlPoints { get; } = patchControlPoints;
+    public Dictionary<GraphicsPipelineVariantKey, ulong> CompiledVariants { get; } = new();
+}
+
+internal sealed class VkComputePipelineResource(
+    PreviewComputePipelineDesc desc,
+    CompiledSpirVStage stage,
+    IReadOnlyList<MergedDescriptorSet> descriptorSets,
+    ulong[] setLayouts,
+    ulong pipelineLayout,
+    MergedDescriptorSet?[] setsByIndex,
+    int[] entriesPerSet,
+    VulkanDescriptorCounts[] requiredCountsPerSet,
+    bool[] setUsesUpdateAfterBind,
+    bool[] setHasRuntimeArray,
+    ulong pipeline)
+{
+    public PreviewComputePipelineDesc Desc { get; } = desc;
+    public CompiledSpirVStage Stage { get; } = stage;
+    public IReadOnlyList<MergedDescriptorSet> DescriptorSets { get; } = descriptorSets;
+    public ulong[] SetLayouts { get; } = setLayouts;
+    public ulong PipelineLayout { get; } = pipelineLayout;
+    public MergedDescriptorSet?[] SetsByIndex { get; } = setsByIndex;
+    public int[] EntriesPerSet { get; } = entriesPerSet;
+    public VulkanDescriptorCounts[] RequiredCountsPerSet { get; } = requiredCountsPerSet;
+    public bool[] SetUsesUpdateAfterBind { get; } = setUsesUpdateAfterBind;
+    public bool[] SetHasRuntimeArray { get; } = setHasRuntimeArray;
+    public PersistentBindlessSet?[] PersistentBindlessSets { get; } = new PersistentBindlessSet?[VulkanContext.CommandRingSlots * setLayouts.Length];
+    public ulong Pipeline { get; } = pipeline;
+}

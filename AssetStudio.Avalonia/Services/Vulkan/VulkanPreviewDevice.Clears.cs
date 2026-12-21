@@ -1,0 +1,437 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using NumericsVector4 = System.Numerics.Vector4;
+using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
+
+namespace AssetStudio.Avalonia.Services.Vulkan;
+
+internal sealed unsafe partial class VulkanPreviewDevice
+{
+    private readonly List<VkTextureResource> _texturesWithPendingClear = new();
+
+    private void MaterializeAllPendingClears()
+    {
+        if (_texturesWithPendingClear.Count == 0)
+        {
+            return;
+        }
+        for (int i = _texturesWithPendingClear.Count - 1; i >= 0; i--)
+        {
+            MaterializePendingClear(_texturesWithPendingClear[i]);
+        }
+        _texturesWithPendingClear.Clear();
+    }
+
+    private void MaterializePendingClear(VkTextureResource tex)
+    {
+        if (!tex.HasPendingColorClear && !tex.HasPendingDepthClear)
+        {
+            return;
+        }
+
+        if (tex.HasPendingColorClear)
+        {
+            NumericsVector4 color = tex.PendingColorClearValue;
+            tex.HasPendingColorClear = false;
+            _texturesWithPendingClear.Remove(tex);
+            if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
+            {
+                ClearMsaaColorTarget(tex, color);
+            }
+            else
+            {
+                ExecuteImmediateColorClear(tex, color, arraySlice: -1, mipLevel: 0, clearAllMips: true);
+            }
+        }
+
+        if (tex.HasPendingDepthClear)
+        {
+            float depthVal = tex.PendingDepthClearValue;
+            bool clearStencil = tex.PendingDepthClearStencil;
+            tex.HasPendingDepthClear = false;
+            _texturesWithPendingClear.Remove(tex);
+            if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
+            {
+                ClearMsaaDepthTarget(tex, depthVal);
+            }
+            else
+            {
+                ExecuteImmediateDepthClear(tex, depthVal, clearStencil);
+            }
+        }
+    }
+
+    public void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,
+        float background = 0.18f, float depthValue = 1f)
+    {
+        if (colorTarget.IsValid)
+        {
+            ClearColor(colorTarget, new NumericsVector4(background, background, background, 1f));
+        }
+        if (depthTarget.IsValid)
+        {
+            ClearDepth(depthTarget, depthValue, clearStencil: true);
+        }
+        if (showBackgroundPattern && colorTarget.IsValid)
+        {
+            ClearBackgroundTiles(colorTarget, size);
+        }
+    }
+
+    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color) =>
+        ClearColorInternal(colorTarget, color, arraySlice: -1, mipLevel: 0, clearAllMips: true);
+
+    public void ClearColor(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel = 0) =>
+        ClearColorInternal(colorTarget, color, arraySlice, mipLevel, clearAllMips: false);
+
+    private void ClearColorInternal(GpuTextureHandle colorTarget, NumericsVector4 color, int arraySlice, int mipLevel, bool clearAllMips)
+    {
+        var tex = _resources.GetTexture(colorTarget);
+        // Defer full-surface color clears for single-mip render targets into VK_ATTACHMENT_LOAD_OP_CLEAR on the next render pass.
+        if (clearAllMips && arraySlice < 0 && tex.Desc.MipLevels == 1 && (tex.Usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0)
+        {
+            if (_inRenderPass)
+            {
+                EndActiveRenderPass();
+            }
+            if (!tex.HasPendingColorClear && !tex.HasPendingDepthClear)
+            {
+                _texturesWithPendingClear.Add(tex);
+            }
+            tex.HasPendingColorClear = true;
+            tex.PendingColorClearValue = color;
+            return;
+        }
+
+        if (tex.HasPendingColorClear)
+        {
+            MaterializePendingClear(tex);
+        }
+
+        if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
+        {
+            // Vulkan spec forbids vkCmdClearColorImage on multisampled images; clear via render pass attachment.
+            ClearMsaaColorTarget(tex, color);
+            return;
+        }
+
+        ExecuteImmediateColorClear(tex, color, arraySlice, mipLevel, clearAllMips);
+    }
+
+    private void ExecuteImmediateColorClear(VkTextureResource tex, NumericsVector4 color, int arraySlice, int mipLevel, bool clearAllMips)
+    {
+        var clearVal = new VkClearColorValue
+        {
+            Float0 = color.X,
+            Float1 = color.Y,
+            Float2 = color.Z,
+            Float3 = color.W
+        };
+        var range = new VkImageSubresourceRange
+        {
+            AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            BaseMipLevel = clearAllMips ? 0u : checked((uint)mipLevel),
+            LevelCount = clearAllMips ? (uint)tex.Desc.MipLevels : 1u,
+            BaseArrayLayer = arraySlice >= 0 ? checked((uint)arraySlice) : 0u,
+            LayerCount = arraySlice >= 0 ? 1u : tex.ArrayLayers
+        };
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        if (tex.CurrentLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        {
+            var barrier = new VkMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT
+            };
+            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 1, &barrier, 0, null, 0, null);
+        }
+        else
+        {
+            _context.TransitionImageLayout(cmd, tex.Image, VK_IMAGE_ASPECT_COLOR_BIT, tex.CurrentLayout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+            tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        }
+        _dev.CmdClearColorImage(cmd, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearVal, 1, &range);
+        tex.LastUsedInBatchSeq = _batch.Sequence;
+    }
+
+    private void ClearMsaaColorTarget(VkTextureResource tex, NumericsVector4 color)
+    {
+        Span<uint> fmts = [tex.Format.VkFormat];
+        ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
+            fmts,
+            VK_FORMAT_UNDEFINED,
+            tex.SampleCountBits,
+            clearColorOnLoad: true,
+            clearDepthOnLoad: false));
+
+        Span<ulong> views = [tex.AttachmentView];
+        ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
+        var clearVal = new VkClearValue
+        {
+            Color = new VkClearColorValue { Float0 = color.X, Float1 = color.Y, Float2 = color.Z, Float3 = color.W }
+        };
+        var beginInfo = new VkRenderPassBeginInfo
+        {
+            SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            RenderPass = rp,
+            Framebuffer = fb,
+            RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
+            ClearValueCount = 1,
+            PClearValues = &clearVal
+        };
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _context.TransitionImageLayout(cmd, tex.Image, VK_IMAGE_ASPECT_COLOR_BIT, tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+        _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+        _renderPassesBegun++;
+        _dev.CmdEndRenderPass(cmd);
+        tex.CurrentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        tex.LastUsedInBatchSeq = _batch.Sequence;
+    }
+
+    public void ClearDepth(GpuTextureHandle depthTarget, float value, bool clearStencil = false)
+    {
+        var tex = _resources.GetTexture(depthTarget);
+        // Defer full-surface depth clears for single-mip depth targets into VK_ATTACHMENT_LOAD_OP_CLEAR on the next render pass.
+        if (tex.Desc.MipLevels == 1 && (tex.Usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 &&
+            (clearStencil || !tex.Format.HasStencil))
+        {
+            if (_inRenderPass)
+            {
+                EndActiveRenderPass();
+            }
+            if (!tex.HasPendingColorClear && !tex.HasPendingDepthClear)
+            {
+                _texturesWithPendingClear.Add(tex);
+            }
+            tex.HasPendingDepthClear = true;
+            tex.PendingDepthClearValue = value;
+            tex.PendingDepthClearStencil = clearStencil;
+            return;
+        }
+
+        if (tex.HasPendingDepthClear)
+        {
+            MaterializePendingClear(tex);
+        }
+
+        if (tex.SampleCountBits > VK_SAMPLE_COUNT_1_BIT)
+        {
+            ClearMsaaDepthTarget(tex, value);
+            return;
+        }
+
+        ExecuteImmediateDepthClear(tex, value, clearStencil);
+    }
+
+    private void ExecuteImmediateDepthClear(VkTextureResource tex, float value, bool clearStencil)
+    {
+        uint aspect = clearStencil ? tex.Format.AspectMask : VK_IMAGE_ASPECT_DEPTH_BIT;
+        var clearVal = new VkClearDepthStencilValue { Depth = value, Stencil = 0 };
+        var range = new VkImageSubresourceRange
+        {
+            AspectMask = aspect,
+            BaseMipLevel = 0,
+            LevelCount = (uint)tex.Desc.MipLevels,
+            BaseArrayLayer = 0,
+            LayerCount = tex.ArrayLayers
+        };
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        if (tex.CurrentLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+        {
+            var barrier = new VkMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT
+            };
+            _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 1, &barrier, 0, null, 0, null);
+        }
+        else
+        {
+            _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+            tex.CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        }
+        _dev.CmdClearDepthStencilImage(cmd, tex.Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearVal, 1, &range);
+        tex.LastUsedInBatchSeq = _batch.Sequence;
+    }
+
+    private void ClearMsaaDepthTarget(VkTextureResource tex, float value)
+    {
+        ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
+            [],
+            tex.Format.VkFormat,
+            tex.SampleCountBits,
+            clearColorOnLoad: false,
+            clearDepthOnLoad: true));
+
+        Span<ulong> views = [tex.AttachmentView];
+        ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
+        var clearVal = new VkClearValue
+        {
+            DepthStencil = new VkClearDepthStencilValue { Depth = value, Stencil = 0 }
+        };
+        var beginInfo = new VkRenderPassBeginInfo
+        {
+            SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            RenderPass = rp,
+            Framebuffer = fb,
+            RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } },
+            ClearValueCount = 1,
+            PClearValues = &clearVal
+        };
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _context.TransitionImageLayout(cmd, tex.Image, tex.Format.AspectMask, tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+        _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+        _renderPassesBegun++;
+        _dev.CmdEndRenderPass(cmd);
+        tex.CurrentLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        tex.LastUsedInBatchSeq = _batch.Sequence;
+    }
+
+    private void ClearBackgroundTiles(GpuTextureHandle colorTarget, int size)
+    {
+        var tex = _resources.GetTexture(colorTarget);
+        MaterializePendingClear(tex);
+        const int tiles = 8;
+        int clampedWidth = Math.Min(size, tex.Desc.Width);
+        int clampedHeight = Math.Min(size, tex.Desc.Height);
+        if (clampedWidth <= 0 || clampedHeight <= 0)
+        {
+            return;
+        }
+
+        Span<uint> fmts = [tex.Format.VkFormat];
+        ulong rp = _targets.GetOrCreateRenderPass(RenderPassKey.Create(
+            fmts,
+            VK_FORMAT_UNDEFINED,
+            tex.SampleCountBits,
+            clearColorOnLoad: false,
+            clearDepthOnLoad: false));
+
+        Span<ulong> views = [tex.AttachmentView];
+        ulong fb = _targets.GetOrCreateFramebuffer(rp, views, (uint)tex.Desc.Width, (uint)tex.Desc.Height, tex.ArrayLayers);
+        var clearAtt = new VkClearAttachment
+        {
+            AspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            ColorAttachment = 0,
+            ClearValue = new VkClearValue
+            {
+                Color = new VkClearColorValue { Float0 = 0.32f, Float1 = 0.35f, Float2 = 0.40f, Float3 = 1f }
+            }
+        };
+
+        VkClearRect* rects = stackalloc VkClearRect[32];
+        int rectCount = 0;
+        for (int row = 0; row < tiles; row++)
+        {
+            int top = Math.Min(clampedHeight, row * size / tiles);
+            int bottom = Math.Min(clampedHeight, (row + 1) * size / tiles);
+            if (bottom <= top) continue;
+
+            for (int col = row % 2; col < tiles; col += 2)
+            {
+                int left = Math.Min(clampedWidth, col * size / tiles);
+                int right = Math.Min(clampedWidth, (col + 1) * size / tiles);
+                if (right <= left) continue;
+
+                rects[rectCount++] = new VkClearRect
+                {
+                    Rect = new VkRect2D
+                    {
+                        Offset = new VkOffset2D { X = left, Y = top },
+                        Extent = new VkExtent2D { Width = (uint)(right - left), Height = (uint)(bottom - top) }
+                    },
+                    BaseArrayLayer = 0,
+                    LayerCount = tex.ArrayLayers
+                };
+            }
+        }
+
+        if (rectCount == 0)
+        {
+            return;
+        }
+
+        var beginInfo = new VkRenderPassBeginInfo
+        {
+            SType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+            RenderPass = rp,
+            Framebuffer = fb,
+            RenderArea = new VkRect2D { Extent = new VkExtent2D { Width = (uint)tex.Desc.Width, Height = (uint)tex.Desc.Height } }
+        };
+
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        _context.TransitionImageLayout(cmd, tex.Image, VK_IMAGE_ASPECT_COLOR_BIT, tex.CurrentLayout,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, (uint)tex.Desc.MipLevels, tex.ArrayLayers);
+        _dev.CmdBeginRenderPass(cmd, &beginInfo, VK_SUBPASS_CONTENTS_INLINE);
+        _renderPassesBegun++;
+        _dev.CmdClearAttachments(cmd, 1, &clearAtt, (uint)rectCount, rects);
+        _dev.CmdEndRenderPass(cmd);
+        tex.CurrentLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        tex.LastUsedInBatchSeq = _batch.Sequence;
+    }
+
+    public void ClearComputeOutput(GpuComputeBufferHandle buffer)
+    {
+        WaitForCompute();
+        var res = _resources.GetComputeBuffer(buffer);
+        nint cmd = EnsureBatchRecording();
+        EndActiveRenderPass();
+        if (res.LastUsedInBatchSeq == _batch.Sequence || _context.IsBatchSeqInFlight(res.LastUsedInBatchSeq))
+        {
+            var preBarrier = new VkBufferMemoryBarrier
+            {
+                SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                SrcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                DstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                Buffer = res.Buffer,
+                Offset = 0,
+                Size = VK_WHOLE_SIZE
+            };
+            _dev.CmdPipelineBarrier(cmd,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0, 0, null, 1, &preBarrier, 0, null);
+        }
+        _dev.CmdFillBuffer(cmd, res.Buffer, 0, VK_WHOLE_SIZE, 0u);
+        var barrier = new VkBufferMemoryBarrier
+        {
+            SType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            SrcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            DstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT,
+            SrcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            DstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            Buffer = res.Buffer,
+            Offset = 0,
+            Size = VK_WHOLE_SIZE
+        };
+        _dev.CmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 0, null, 1, &barrier, 0, null);
+        res.LastUsedInBatchSeq = _batch.Sequence;
+    }
+
+    public void ClearComputeOutput(GpuTextureHandle texture)
+    {
+        ClearColor(texture, NumericsVector4.Zero);
+    }
+}
