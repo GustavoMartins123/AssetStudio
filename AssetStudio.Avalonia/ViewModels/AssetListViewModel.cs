@@ -1325,6 +1325,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             CancellationTokenSource? previousCts;
             CancellationTokenSource cts;
+            CancellationToken token;
             long sortVersion;
             int queryVersion;
             string sortMember;
@@ -1337,6 +1338,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 sortVersion = Interlocked.Increment(ref _arenaCoalescedSortVersion);
                 previousCts = _arenaCoalescedSortCts;
                 cts = new CancellationTokenSource();
+                token = cts.Token;
                 _arenaCoalescedSortCts = cts;
                 queryVersion = Volatile.Read(ref _queryVersion);
                 sortMember = _sortColumn;
@@ -1346,8 +1348,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 Array.Copy(_visibleArenaIndices, snapshot, expectedCount);
             }
 
-            CancelAndDisposeArenaSortCts(previousCts);
-            var token = cts.Token;
+            CancelCtsQuietly(previousCts);
 
             AsyncTaskObserver.Observe(
                 RunCoalescedArenaSortAsync(arena, snapshot, sortVersion, queryVersion, sortMember, sortDescending, expectedCount, cts, token),
@@ -1577,6 +1578,18 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 return false;
             }
+            finally
+            {
+                lock (_uiApplyLock)
+                {
+                    if (ReferenceEquals(_activeQueryCts, localCts))
+                    {
+                        _activeQueryCts = null;
+                    }
+                }
+
+                try { localCts.Dispose(); } catch (ObjectDisposedException) { }
+            }
         }
 
         public Task<bool> SortByColumnAsync(string? sortColumn, CancellationToken cancellationToken = default)
@@ -1743,6 +1756,18 @@ namespace AssetStudio.Avalonia.ViewModels
             catch (OperationCanceledException)
             {
                 return false;
+            }
+            finally
+            {
+                lock (_uiApplyLock)
+                {
+                    if (ReferenceEquals(_activeQueryCts, localCts))
+                    {
+                        _activeQueryCts = null;
+                    }
+                }
+
+                try { localCts.Dispose(); } catch (ObjectDisposedException) { }
             }
         }
 
@@ -2145,10 +2170,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 _arenaCoalescedSortCts = null;
             }
 
-            CancelAndDisposeArenaSortCts(cts);
+            CancelCtsQuietly(cts);
         }
 
-        private static void CancelAndDisposeArenaSortCts(CancellationTokenSource? cts)
+        private static void CancelCtsQuietly(CancellationTokenSource? cts)
         {
             if (cts == null)
             {
@@ -2158,14 +2183,6 @@ namespace AssetStudio.Avalonia.ViewModels
             try
             {
                 cts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-
-            try
-            {
-                cts.Dispose();
             }
             catch (ObjectDisposedException)
             {
@@ -2181,8 +2198,8 @@ namespace AssetStudio.Avalonia.ViewModels
             var queryCts = _activeQueryCts;
             _activeQueryCts = null;
 
-            CancelAndDisposeArenaSortCts(sortCts);
-            CancelAndDisposeArenaSortCts(queryCts);
+            CancelCtsQuietly(sortCts);
+            CancelCtsQuietly(queryCts);
         }
 
         public void ResetArenaState()

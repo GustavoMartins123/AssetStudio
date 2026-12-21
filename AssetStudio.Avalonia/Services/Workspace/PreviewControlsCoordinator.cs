@@ -109,7 +109,7 @@ public sealed class PreviewControlsHostContext
     public Action<int>? SetGlNormalMode { get; init; }
 }
 
-public sealed class PreviewControlsCoordinator
+public sealed class PreviewControlsCoordinator : IDisposable
 {
     public const double MinAvatarPreviewBoneScale = 0.1;
     public const double MaxAvatarPreviewBoneScale = 5.0;
@@ -144,6 +144,7 @@ public sealed class PreviewControlsCoordinator
     private long _previewCandidateListVersion;
     private long _previewCandidateSelectionVersion;
     private CancellationTokenSource? _externalCandidateSelectionCts;
+    private int _disposed;
 
     public PreviewControlsCoordinator(
         PreviewControlsHostContext host,
@@ -175,6 +176,18 @@ public sealed class PreviewControlsCoordinator
     {
         _candidateSelectionGate.CancelCurrent();
         _candidateListGate.CancelCurrent();
+        CandidateSelectionCts = null;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _candidateSelectionGate.Dispose();
+        _candidateListGate.Dispose();
         CandidateSelectionCts = null;
     }
 

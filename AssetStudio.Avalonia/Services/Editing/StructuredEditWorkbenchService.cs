@@ -190,7 +190,7 @@ public sealed class StructuredEditWorkbenchService
         UnitySplitArchive? split = null;
         try
         {
-            preloaded = await Task.Run(() =>
+            preloaded = await Task.Run(async () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string full = Path.GetFullPath(candidatePath);
@@ -205,11 +205,12 @@ public sealed class StructuredEditWorkbenchService
                     split = UnitySplitArchive.Open(full);
                 }
 
-                mgr.LoadFiles(split?.LogicalPath ?? full);
+                await LoadWorkbenchFileAsync(mgr, split?.LogicalPath ?? full, cancellationToken).ConfigureAwait(false);
                 return mgr;
             }, cancellationToken).ConfigureAwait(false);
 
-            return ProbeContainer(candidatePath, currentOutputCopyPath, preloaded, split);
+            cancellationToken.ThrowIfCancellationRequested();
+            return ProbeContainerCore(candidatePath, currentOutputCopyPath, preloaded, split, allowReloadWhenPreloadedEmpty: false);
         }
         finally
         {
@@ -223,6 +224,14 @@ public sealed class StructuredEditWorkbenchService
         string? currentOutputCopyPath,
         AssetsManager? preloadedManager = null,
         UnitySplitArchive? preloadedSplit = null)
+        => ProbeContainerCore(containerFilePath, currentOutputCopyPath, preloadedManager, preloadedSplit, allowReloadWhenPreloadedEmpty: true);
+
+    private StructuredWorkbenchProbeResult ProbeContainerCore(
+        string? containerFilePath,
+        string? currentOutputCopyPath,
+        AssetsManager? preloadedManager,
+        UnitySplitArchive? preloadedSplit,
+        bool allowReloadWhenPreloadedEmpty)
     {
         if (string.IsNullOrWhiteSpace(containerFilePath))
         {
@@ -288,7 +297,7 @@ public sealed class StructuredEditWorkbenchService
         try
         {
             AssetsManager activeManager;
-            if (preloadedManager != null && preloadedManager.assetsFileList.Count > 0)
+            if (preloadedManager != null && (!allowReloadWhenPreloadedEmpty || preloadedManager.assetsFileList.Count > 0))
             {
                 activeManager = preloadedManager;
             }
@@ -502,6 +511,49 @@ public sealed class StructuredEditWorkbenchService
         }
 
         SerializedFile? sf = FindSerializedFile(isolated, serializedFileName);
+        return BuildObjectDetails(sf, pathId, pendingManagedGraphSpec);
+    }
+
+    internal async Task<StructuredObjectDetailsResult> InspectObjectAsync(
+        string containerFilePath,
+        string serializedFileName,
+        long pathId,
+        ManagedReferenceEditSpec? pendingManagedGraphSpec,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(containerFilePath) || !File.Exists(containerFilePath))
+        {
+            return EmptyObjectDetails();
+        }
+
+        using var split = UnitySplitArchive.IsFragment(containerFilePath)
+            ? UnitySplitArchive.Open(containerFilePath)
+            : null;
+        using var isolated = CreateIsolatedAssetsManager();
+        try
+        {
+            await LoadWorkbenchFileAsync(isolated, split?.LogicalPath ?? containerFilePath, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return EmptyObjectDetails($"Failed to inspect selected object: {ex.Message}");
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        SerializedFile? sf = FindSerializedFile(isolated, serializedFileName);
+        return BuildObjectDetails(sf, pathId, pendingManagedGraphSpec);
+    }
+
+    private static StructuredObjectDetailsResult BuildObjectDetails(
+        SerializedFile? sf,
+        long pathId,
+        ManagedReferenceEditSpec? pendingManagedGraphSpec)
+    {
         if (sf == null || !sf.ObjectInfoDic.TryGetValue(pathId, out var objInfo))
         {
             return EmptyObjectDetails();

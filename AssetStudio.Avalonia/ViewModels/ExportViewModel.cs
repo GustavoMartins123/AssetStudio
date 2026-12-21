@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -36,6 +37,10 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private CancellationTokenSource? _activeCts;
         private long _operationGeneration;
+        private long _activeOperationGeneration;
+        private int _isBusyFlag;
+        private int _isExportingFlag;
+        private int _isExtractingFlag;
         private int _currentTotalCount;
         private int _lastReportedPercent = -1;
         private long _lastProgressDispatchTicks;
@@ -75,19 +80,19 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool IsExporting
         {
-            get => _isExporting;
+            get => Volatile.Read(ref _isExportingFlag) != 0;
             private set => SetProperty(ref _isExporting, value);
         }
 
         public bool IsExtracting
         {
-            get => _isExtracting;
+            get => Volatile.Read(ref _isExtractingFlag) != 0;
             private set => SetProperty(ref _isExtracting, value);
         }
 
         public bool IsBusy
         {
-            get => _isBusy;
+            get => Volatile.Read(ref _isBusyFlag) != 0;
             private set => SetProperty(ref _isBusy, value);
         }
 
@@ -187,31 +192,71 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public long OperationGeneration => Volatile.Read(ref _operationGeneration);
 
-        private int _externalTaskCenterDepth;
+        internal long ActiveOperationGeneration => Volatile.Read(ref _activeOperationGeneration);
 
-        internal bool IsTaskCenterHandledExternally => Volatile.Read(ref _externalTaskCenterDepth) > 0;
+        private readonly Dictionary<long, int> _externalTaskCenterGenerations = new();
+
+        internal bool IsTaskCenterHandledExternally => IsGenerationTaskCenterHandledExternally(ActiveOperationGeneration);
+
+        internal bool IsGenerationTaskCenterHandledExternally(long generation)
+        {
+            lock (_lifecycleLock)
+            {
+                return _externalTaskCenterGenerations.TryGetValue(generation, out var depth) && depth > 0;
+            }
+        }
 
         internal IDisposable EnterExternalTaskCenterScope()
         {
-            Interlocked.Increment(ref _externalTaskCenterDepth);
-            return new ExternalTaskCenterScopeLease(this);
+            long generation;
+            lock (_lifecycleLock)
+            {
+                generation = _activeOperationGeneration;
+                if (_externalTaskCenterGenerations.TryGetValue(generation, out var depth))
+                {
+                    _externalTaskCenterGenerations[generation] = depth + 1;
+                }
+                else
+                {
+                    _externalTaskCenterGenerations[generation] = 1;
+                }
+            }
+
+            return new ExternalTaskCenterScopeLease(this, generation);
         }
 
         private sealed class ExternalTaskCenterScopeLease : IDisposable
         {
             private ExportViewModel? _owner;
+            private readonly long _generation;
 
-            public ExternalTaskCenterScopeLease(ExportViewModel owner)
+            public ExternalTaskCenterScopeLease(ExportViewModel owner, long generation)
             {
                 _owner = owner;
+                _generation = generation;
             }
 
             public void Dispose()
             {
                 var owner = Interlocked.Exchange(ref _owner, null);
-                if (owner != null)
+                if (owner == null)
                 {
-                    Interlocked.Decrement(ref owner._externalTaskCenterDepth);
+                    return;
+                }
+
+                lock (owner._lifecycleLock)
+                {
+                    if (owner._externalTaskCenterGenerations.TryGetValue(_generation, out var depth))
+                    {
+                        if (depth <= 1)
+                        {
+                            owner._externalTaskCenterGenerations.Remove(_generation);
+                        }
+                        else
+                        {
+                            owner._externalTaskCenterGenerations[_generation] = depth - 1;
+                        }
+                    }
                 }
             }
         }
@@ -242,6 +287,68 @@ namespace AssetStudio.Avalonia.ViewModels
             string? targetFolder = null,
             string? initialStatusText = null)
         {
+            TryBeginExportCore(
+                mode,
+                totalCount,
+                targetFolder,
+                initialStatusText,
+                suppressTaskCenterMirror: false,
+                requireIdle: false,
+                out var cancellationToken,
+                out _);
+            return cancellationToken;
+        }
+
+        internal bool TryBeginExport(
+            ExportMode mode,
+            int totalCount,
+            string? targetFolder,
+            string? initialStatusText,
+            bool suppressTaskCenterMirror,
+            out CancellationToken cancellationToken,
+            out long generation)
+        {
+            return TryBeginExportCore(
+                FromExportMode(mode),
+                totalCount,
+                targetFolder,
+                initialStatusText,
+                suppressTaskCenterMirror,
+                requireIdle: true,
+                out cancellationToken,
+                out generation);
+        }
+
+        internal bool TryBeginExport(
+            ExportOperationMode mode,
+            int totalCount,
+            string? targetFolder,
+            string? initialStatusText,
+            bool suppressTaskCenterMirror,
+            out CancellationToken cancellationToken,
+            out long generation)
+        {
+            return TryBeginExportCore(
+                mode,
+                totalCount,
+                targetFolder,
+                initialStatusText,
+                suppressTaskCenterMirror,
+                requireIdle: true,
+                out cancellationToken,
+                out generation);
+        }
+
+        private bool TryBeginExportCore(
+            ExportOperationMode mode,
+            int totalCount,
+            string? targetFolder,
+            string? initialStatusText,
+            bool suppressTaskCenterMirror,
+            bool requireIdle,
+            out CancellationToken cancellationToken,
+            out long generation)
+        {
             if (mode == ExportOperationMode.None)
             {
                 throw new ArgumentException("Export operation mode cannot be None.", nameof(mode));
@@ -249,12 +356,20 @@ namespace AssetStudio.Avalonia.ViewModels
 
             CancellationTokenSource newCts;
             CancellationTokenSource? previousCts;
-            long generation;
             var safeTotal = Math.Max(0, totalCount);
+            var isExtracting = mode == ExportOperationMode.ExtractBundle;
+            var isExporting = !isExtracting;
 
             lock (_lifecycleLock)
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
+
+                if (requireIdle && Volatile.Read(ref _isBusyFlag) != 0)
+                {
+                    cancellationToken = CancellationToken.None;
+                    generation = 0;
+                    return false;
+                }
 
                 previousCts = _activeCts;
                 newCts = new CancellationTokenSource();
@@ -262,6 +377,19 @@ namespace AssetStudio.Avalonia.ViewModels
                 _lastStartedMode = mode;
 
                 generation = Interlocked.Increment(ref _operationGeneration);
+                Volatile.Write(ref _activeOperationGeneration, generation);
+                if (_externalTaskCenterGenerations.Count > 0)
+                {
+                    _externalTaskCenterGenerations.Clear();
+                }
+                if (suppressTaskCenterMirror)
+                {
+                    _externalTaskCenterGenerations[generation] = 1;
+                }
+
+                Volatile.Write(ref _isBusyFlag, 1);
+                Volatile.Write(ref _isExportingFlag, isExporting ? 1 : 0);
+                Volatile.Write(ref _isExtractingFlag, isExtracting ? 1 : 0);
                 Volatile.Write(ref _currentTotalCount, safeTotal);
                 Volatile.Write(ref _lastReportedPercent, -1);
                 Interlocked.Exchange(ref _lastProgressDispatchTicks, _clockTicksProvider() - _progressThrottleMs - 1);
@@ -271,16 +399,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
             CancelAndDisposeQuietly(previousCts);
 
-            var isExtracting = mode == ExportOperationMode.ExtractBundle;
-            var isExporting = !isExtracting;
             var resolvedStatus = !string.IsNullOrWhiteSpace(initialStatusText)
                 ? initialStatusText.Trim()
                 : BuildStartingStatusText(mode, safeTotal);
             var cleanFolder = string.IsNullOrWhiteSpace(targetFolder) ? null : targetFolder;
+            var capturedGeneration = generation;
 
             _dispatchToUi(() =>
             {
-                if (Volatile.Read(ref _operationGeneration) != generation)
+                if (Volatile.Read(ref _operationGeneration) != capturedGeneration)
                 {
                     return;
                 }
@@ -307,7 +434,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 StatusText = resolvedStatus;
             });
 
-            return newCts.Token;
+            cancellationToken = newCts.Token;
+            return true;
         }
 
         public void RequestCancel()
@@ -462,8 +590,24 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public void UpdateStatusText(string? statusText)
+            => UpdateStatusTextCore(expectedGeneration: null, statusText);
+
+        internal void UpdateStatusTextForGeneration(long expectedGeneration, string? statusText)
+            => UpdateStatusTextCore(expectedGeneration, statusText);
+
+        private void UpdateStatusTextCore(long? expectedGeneration, string? statusText)
         {
-            var generation = Volatile.Read(ref _operationGeneration);
+            long generation;
+            lock (_lifecycleLock)
+            {
+                if (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value)
+                {
+                    return;
+                }
+
+                generation = Volatile.Read(ref _operationGeneration);
+            }
+
             var cleanText = statusText ?? string.Empty;
             _dispatchToUi(() =>
             {
@@ -477,8 +621,24 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public void ReportStageProgress(int percent, string? statusText = null)
+            => ReportStageProgressCore(expectedGeneration: null, percent, statusText);
+
+        internal void ReportStageProgressForGeneration(long expectedGeneration, int percent, string? statusText = null)
+            => ReportStageProgressCore(expectedGeneration, percent, statusText);
+
+        private void ReportStageProgressCore(long? expectedGeneration, int percent, string? statusText)
         {
-            var generation = Volatile.Read(ref _operationGeneration);
+            long generation;
+            lock (_lifecycleLock)
+            {
+                if (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value)
+                {
+                    return;
+                }
+
+                generation = Volatile.Read(ref _operationGeneration);
+            }
+
             var clampedPercent = Math.Clamp(percent, 0, 100);
             Volatile.Write(ref _lastReportedPercent, clampedPercent);
             Interlocked.Increment(ref _progressDispatchCount);
@@ -507,6 +667,26 @@ namespace AssetStudio.Avalonia.ViewModels
             string? statusText = null,
             string? errorLogPath = null,
             bool wasCancelled = false)
+            => CompleteCore(expectedGeneration: null, succeeded, skipped, failed, statusText, errorLogPath, wasCancelled);
+
+        internal void CompleteForGeneration(
+            long expectedGeneration,
+            int succeeded,
+            int skipped = 0,
+            int failed = 0,
+            string? statusText = null,
+            string? errorLogPath = null,
+            bool wasCancelled = false)
+            => CompleteCore(expectedGeneration, succeeded, skipped, failed, statusText, errorLogPath, wasCancelled);
+
+        private void CompleteCore(
+            long? expectedGeneration,
+            int succeeded,
+            int skipped,
+            int failed,
+            string? statusText,
+            string? errorLogPath,
+            bool wasCancelled)
         {
             CancellationTokenSource? ctsToDispose;
             ExportOperationMode completedMode;
@@ -516,11 +696,19 @@ namespace AssetStudio.Avalonia.ViewModels
 
             lock (_lifecycleLock)
             {
+                if (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value)
+                {
+                    return;
+                }
+
                 ctsToDispose = _activeCts;
                 effectiveCancelled = wasCancelled || (ctsToDispose?.IsCancellationRequested ?? false);
                 _activeCts = null;
                 completedMode = _lastStartedMode;
                 totalHint = Volatile.Read(ref _currentTotalCount);
+                Volatile.Write(ref _isBusyFlag, 0);
+                Volatile.Write(ref _isExportingFlag, 0);
+                Volatile.Write(ref _isExtractingFlag, 0);
                 generation = Interlocked.Increment(ref _operationGeneration);
             }
 
@@ -570,14 +758,28 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public void Fail(string errorMessage, string? errorLogPath = null)
+            => FailCore(expectedGeneration: null, errorMessage, errorLogPath);
+
+        internal void FailForGeneration(long expectedGeneration, string errorMessage, string? errorLogPath = null)
+            => FailCore(expectedGeneration, errorMessage, errorLogPath);
+
+        private void FailCore(long? expectedGeneration, string errorMessage, string? errorLogPath)
         {
             CancellationTokenSource? ctsToDispose;
             long generation;
 
             lock (_lifecycleLock)
             {
+                if (expectedGeneration.HasValue && _activeOperationGeneration != expectedGeneration.Value)
+                {
+                    return;
+                }
+
                 ctsToDispose = _activeCts;
                 _activeCts = null;
+                Volatile.Write(ref _isBusyFlag, 0);
+                Volatile.Write(ref _isExportingFlag, 0);
+                Volatile.Write(ref _isExtractingFlag, 0);
                 generation = Interlocked.Increment(ref _operationGeneration);
             }
 
@@ -621,6 +823,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 _activeCts = null;
                 _lastStartedMode = ExportOperationMode.None;
                 generation = Interlocked.Increment(ref _operationGeneration);
+                Volatile.Write(ref _activeOperationGeneration, 0);
+                _externalTaskCenterGenerations.Clear();
+                Volatile.Write(ref _isBusyFlag, 0);
+                Volatile.Write(ref _isExportingFlag, 0);
+                Volatile.Write(ref _isExtractingFlag, 0);
                 Volatile.Write(ref _currentTotalCount, 0);
                 Volatile.Write(ref _lastReportedPercent, -1);
                 Interlocked.Exchange(ref _lastProgressDispatchTicks, _clockTicksProvider() - _progressThrottleMs - 1);
@@ -670,6 +877,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 _disposed = true;
                 ctsToCancel = _activeCts;
                 _activeCts = null;
+                Volatile.Write(ref _isBusyFlag, 0);
+                Volatile.Write(ref _isExportingFlag, 0);
+                Volatile.Write(ref _isExtractingFlag, 0);
+                _externalTaskCenterGenerations.Clear();
                 Interlocked.Increment(ref _operationGeneration);
             }
 

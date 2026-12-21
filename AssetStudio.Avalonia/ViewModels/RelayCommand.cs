@@ -131,8 +131,26 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool IsRunning
         {
-            get => _isRunning;
+            get
+            {
+                lock (_syncRoot)
+                {
+                    return _runningCount > 0;
+                }
+            }
             private set => SetProperty(ref _isRunning, value);
+        }
+
+        private bool SyncIsRunningLocked()
+        {
+            var next = _runningCount > 0;
+            if (_isRunning == next)
+            {
+                return false;
+            }
+
+            _isRunning = next;
+            return true;
         }
 
         public bool CanExecute(object? parameter = null)
@@ -175,6 +193,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             CancellationTokenSource cts;
+            bool isRunningChanged;
             lock (_syncRoot)
             {
                 if (!_allowConcurrentExecutions && _runningCount > 0)
@@ -185,9 +204,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 _runningCount++;
                 cts = new CancellationTokenSource();
                 _activeCts.Add(cts);
+                isRunningChanged = SyncIsRunningLocked();
             }
 
-            IsRunning = true;
+            if (isRunningChanged)
+            {
+                OnPropertyChanged(nameof(IsRunning));
+            }
             NotifyCanExecuteChanged();
 
             try
@@ -210,15 +233,18 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             finally
             {
-                bool stillRunning;
+                bool runningChanged;
                 lock (_syncRoot)
                 {
                     _activeCts.Remove(cts);
                     _runningCount = Math.Max(0, _runningCount - 1);
-                    stillRunning = _runningCount > 0;
+                    runningChanged = SyncIsRunningLocked();
                 }
 
-                IsRunning = stillRunning;
+                if (runningChanged)
+                {
+                    OnPropertyChanged(nameof(IsRunning));
+                }
                 cts.Dispose();
                 NotifyCanExecuteChanged();
             }
@@ -298,8 +324,26 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool IsRunning
         {
-            get => _isRunning;
+            get
+            {
+                lock (_syncRoot)
+                {
+                    return _runningCount > 0;
+                }
+            }
             private set => SetProperty(ref _isRunning, value);
+        }
+
+        private bool SyncIsRunningLocked()
+        {
+            var next = _runningCount > 0;
+            if (_isRunning == next)
+            {
+                return false;
+            }
+
+            _isRunning = next;
+            return true;
         }
 
         public bool CanExecute(object? parameter = null)
@@ -352,6 +396,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             CancellationTokenSource cts;
+            bool isRunningChanged;
             lock (_syncRoot)
             {
                 if (!_allowConcurrentExecutions && _runningCount > 0)
@@ -362,9 +407,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 _runningCount++;
                 cts = new CancellationTokenSource();
                 _activeCts.Add(cts);
+                isRunningChanged = SyncIsRunningLocked();
             }
 
-            IsRunning = true;
+            if (isRunningChanged)
+            {
+                OnPropertyChanged(nameof(IsRunning));
+            }
             NotifyCanExecuteChanged();
 
             try
@@ -387,15 +436,18 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             finally
             {
-                bool stillRunning;
+                bool runningChanged;
                 lock (_syncRoot)
                 {
                     _activeCts.Remove(cts);
                     _runningCount = Math.Max(0, _runningCount - 1);
-                    stillRunning = _runningCount > 0;
+                    runningChanged = SyncIsRunningLocked();
                 }
 
-                IsRunning = stillRunning;
+                if (runningChanged)
+                {
+                    OnPropertyChanged(nameof(IsRunning));
+                }
                 cts.Dispose();
                 NotifyCanExecuteChanged();
             }

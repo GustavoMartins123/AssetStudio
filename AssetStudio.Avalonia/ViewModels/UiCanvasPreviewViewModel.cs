@@ -562,7 +562,6 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
 
             document = _document;
             options = BuildCurrentRenderOptionsLocked();
-            LastFrameUsedGpu = isGpuCanvas;
         }
 
         UiRenderLayoutCache? cache;
@@ -582,6 +581,7 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
                 out cache,
                 isGpuCanvas: isGpuCanvas,
                 session: _renderSession);
+            LastFrameUsedGpu = isGpuCanvas;
         }
 
         lock (_renderSync)

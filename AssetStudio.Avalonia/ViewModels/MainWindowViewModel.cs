@@ -306,6 +306,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly bool _ownsUpdateState;
         private readonly bool _ownsTaskCenterService;
         private TaskCenterTaskHandle? _activeIndexingTaskHandle;
+        private readonly object _exportTaskHandlesLock = new();
         private readonly Dictionary<long, TaskCenterTaskHandle> _exportTaskHandlesByGeneration = new();
         private string? _lastIndexingTaskId;
         private string? _lastExportTaskId;
@@ -1210,21 +1211,36 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void SyncExportToTaskCenter()
         {
-            if (_disposed || Export.IsTaskCenterHandledExternally)
+            if (_disposed)
             {
                 return;
             }
 
-            var currentGen = Export.OperationGeneration;
+            var currentGen = Export.ActiveOperationGeneration;
+            if (currentGen == 0)
+            {
+                currentGen = Export.OperationGeneration;
+            }
+
+            if (Export.IsGenerationTaskCenterHandledExternally(currentGen))
+            {
+                return;
+            }
 
             if (Export.Status == ExportOperationStatus.Running)
             {
                 var (title, detail) = MainWindowPresentationFormatters.ResolveExportTaskPresentation(Export);
 
-                if (!_exportTaskHandlesByGeneration.TryGetValue(currentGen, out var activeHandle))
+                TaskCenterTaskHandle? activeHandle;
+                lock (_exportTaskHandlesLock)
+                {
+                    _exportTaskHandlesByGeneration.TryGetValue(currentGen, out activeHandle);
+                }
+
+                if (activeHandle == null)
                 {
                     SupersedeStaleExportTaskHandles(currentGen);
-                    activeHandle = TaskCenterService.BeginOperation(new OperationDescriptor
+                    var createdHandle = TaskCenterService.BeginOperation(new OperationDescriptor
                     {
                         Category = TaskCenterCategory.Export,
                         Title = title,
@@ -1236,8 +1252,43 @@ namespace AssetStudio.Avalonia.ViewModels
                         StartImmediately = true,
                         OnCancelRequested = () => Export.RequestCancel()
                     });
-                    _exportTaskHandlesByGeneration[currentGen] = activeHandle;
-                    _lastExportTaskId = activeHandle.TaskId;
+
+                    var discardCreated = false;
+                    lock (_exportTaskHandlesLock)
+                    {
+                        if (_disposed)
+                        {
+                            discardCreated = true;
+                        }
+                        else if (_exportTaskHandlesByGeneration.TryGetValue(currentGen, out var existingHandle))
+                        {
+                            activeHandle = existingHandle;
+                            discardCreated = true;
+                        }
+                        else
+                        {
+                            activeHandle = createdHandle;
+                            _exportTaskHandlesByGeneration[currentGen] = createdHandle;
+                            _lastExportTaskId = createdHandle.TaskId;
+                        }
+                    }
+
+                    if (discardCreated)
+                    {
+                        try
+                        {
+                            createdHandle.MarkCancelled("Superseded by a concurrent export handle.");
+                        }
+                        finally
+                        {
+                            createdHandle.Dispose();
+                        }
+                    }
+                }
+
+                if (activeHandle == null)
+                {
+                    return;
                 }
 
                 double? progress = Export.TotalCount > 0 || Export.ProgressPercent > 0
@@ -1250,46 +1301,53 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (Export.Status == ExportOperationStatus.Cancelling)
             {
-                if (_exportTaskHandlesByGeneration.TryGetValue(currentGen, out var cancellingHandle))
+                List<TaskCenterTaskHandle> cancellingHandles;
+                lock (_exportTaskHandlesLock)
                 {
-                    cancellingHandle.MarkCancelling(Export.StatusText);
-                }
-                else
-                {
-                    foreach (var kvp in _exportTaskHandlesByGeneration)
+                    cancellingHandles = new List<TaskCenterTaskHandle>();
+                    if (_exportTaskHandlesByGeneration.TryGetValue(currentGen, out var cancellingHandle))
                     {
-                        kvp.Value.MarkCancelling(Export.StatusText);
+                        cancellingHandles.Add(cancellingHandle);
+                    }
+                    else
+                    {
+                        foreach (var kvp in _exportTaskHandlesByGeneration)
+                        {
+                            cancellingHandles.Add(kvp.Value);
+                        }
                     }
                 }
+
+                for (var i = 0; i < cancellingHandles.Count; i++)
+                {
+                    cancellingHandles[i].MarkCancelling(Export.StatusText);
+                }
+
                 CancelActiveTaskCommand.NotifyCanExecuteChanged();
                 return;
             }
 
-            if (!_exportTaskHandlesByGeneration.Remove(currentGen, out var handle))
+            TaskCenterTaskHandle? handle;
+            string? lastExportTaskId;
+            lock (_exportTaskHandlesLock)
             {
-                if (_exportTaskHandlesByGeneration.Count > 0)
+                _exportTaskHandlesByGeneration.Remove(currentGen, out handle);
+                if (handle != null)
                 {
-                    var onlyKey = -1L;
-                    foreach (var key in _exportTaskHandlesByGeneration.Keys)
-                    {
-                        onlyKey = key;
-                        break;
-                    }
-                    if (_exportTaskHandlesByGeneration.Count == 1 && _exportTaskHandlesByGeneration.Remove(onlyKey, out var fallbackHandle))
-                    {
-                        handle = fallbackHandle;
-                    }
+                    _lastExportTaskId = handle.TaskId;
                 }
+
+                lastExportTaskId = _lastExportTaskId;
             }
 
             if (handle == null)
             {
-                if (!string.IsNullOrEmpty(_lastExportTaskId))
+                if (!string.IsNullOrEmpty(lastExportTaskId))
                 {
                     if (Export.Status == ExportOperationStatus.Failed)
                     {
                         TaskCenterService.UpdateTerminalTaskDetails(
-                            _lastExportTaskId,
+                            lastExportTaskId,
                             detail: Export.StatusText,
                             errorSummary: Export.StatusText,
                             diagnosticDetail: Export.LastErrorLogPath);
@@ -1297,7 +1355,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     else if (Export.Status is ExportOperationStatus.Completed or ExportOperationStatus.Cancelled)
                     {
                         TaskCenterService.UpdateTerminalTaskDetails(
-                            _lastExportTaskId,
+                            lastExportTaskId,
                             detail: Export.StatusText,
                             diagnosticDetail: Export.LastErrorLogPath);
                     }
@@ -1306,7 +1364,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            _lastExportTaskId = handle.TaskId;
             try
             {
                 switch (Export.Status)
@@ -1337,38 +1394,49 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void SupersedeStaleExportTaskHandles(long activeGeneration)
         {
-            if (_exportTaskHandlesByGeneration.Count == 0)
+            List<TaskCenterTaskHandle>? staleHandles = null;
+            lock (_exportTaskHandlesLock)
             {
-                return;
-            }
-
-            List<long>? staleKeys = null;
-            foreach (var kvp in _exportTaskHandlesByGeneration)
-            {
-                if (kvp.Key != activeGeneration)
+                if (_exportTaskHandlesByGeneration.Count == 0)
                 {
-                    staleKeys ??= new List<long>();
-                    staleKeys.Add(kvp.Key);
+                    return;
+                }
+
+                List<long>? staleKeys = null;
+                foreach (var kvp in _exportTaskHandlesByGeneration)
+                {
+                    if (kvp.Key != activeGeneration)
+                    {
+                        staleKeys ??= new List<long>();
+                        staleKeys.Add(kvp.Key);
+                    }
+                }
+
+                if (staleKeys == null)
+                {
+                    return;
+                }
+
+                staleHandles = new List<TaskCenterTaskHandle>(staleKeys.Count);
+                for (var i = 0; i < staleKeys.Count; i++)
+                {
+                    if (_exportTaskHandlesByGeneration.Remove(staleKeys[i], out var staleHandle))
+                    {
+                        staleHandles.Add(staleHandle);
+                    }
                 }
             }
 
-            if (staleKeys == null)
+            for (var i = 0; i < staleHandles.Count; i++)
             {
-                return;
-            }
-
-            for (var i = 0; i < staleKeys.Count; i++)
-            {
-                if (_exportTaskHandlesByGeneration.Remove(staleKeys[i], out var staleHandle))
+                var staleHandle = staleHandles[i];
+                try
                 {
-                    try
-                    {
-                        staleHandle.MarkSuperseded("Superseded by a newer export operation.");
-                    }
-                    finally
-                    {
-                        staleHandle.Dispose();
-                    }
+                    staleHandle.MarkSuperseded("Superseded by a newer export operation.");
+                }
+                finally
+                {
+                    staleHandle.Dispose();
                 }
             }
         }
@@ -3108,10 +3176,20 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
 
-            if (_exportTaskHandlesByGeneration.Count > 0)
+            List<TaskCenterTaskHandle>? remainingHandles = null;
+            lock (_exportTaskHandlesLock)
             {
-                var remainingHandles = new List<TaskCenterTaskHandle>(_exportTaskHandlesByGeneration.Values);
-                _exportTaskHandlesByGeneration.Clear();
+                if (_exportTaskHandlesByGeneration.Count > 0)
+                {
+                    remainingHandles = new List<TaskCenterTaskHandle>(_exportTaskHandlesByGeneration.Values);
+                    _exportTaskHandlesByGeneration.Clear();
+                }
+
+                _lastExportTaskId = null;
+            }
+
+            if (remainingHandles != null)
+            {
                 for (var i = 0; i < remainingHandles.Count; i++)
                 {
                     try
@@ -3125,7 +3203,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
             }
             _lastIndexingTaskId = null;
-            _lastExportTaskId = null;
             SessionRecovery.RestoreWorkspaceHandlerAsync = null;
             CommandHandlers.Clear();
             SessionRecoveryService.FlushPendingCheckpoint();

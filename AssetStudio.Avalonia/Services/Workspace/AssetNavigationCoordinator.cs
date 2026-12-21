@@ -104,6 +104,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
         private bool _lazySceneHierarchyPendingRefresh;
         private long _lazySceneHierarchyLoadedSessionId = -1;
         private int _lazySceneHierarchyFullScanIndexCount = -1;
+        private int _disposed;
 
         public AssetNavigationCoordinator(
             IAssetNavigationHost host,
@@ -158,8 +159,13 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
             CancelLazySceneHierarchyOperations();
-            _lazySceneLoadGate.Dispose();
+            // Leave the managed SemaphoreSlim to GC because in-flight expansions may still await or release it.
         }
 
         public CancellationToken GetOrCreateLazySceneHierarchyToken()
@@ -468,6 +474,11 @@ namespace AssetStudio.Avalonia.Services.Workspace
             var gateAcquired = false;
             try
             {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
                 await _lazySceneLoadGate.WaitAsync(token);
                 gateAcquired = true;
 
@@ -1239,6 +1250,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                     });
                 }
             }, token);
+            AsyncTaskObserver.Observe(refreshTask, "inspect-scene-hierarchy-node");
         }
 
         public void ExecuteGoToSceneHierarchy(AssetItem? item)

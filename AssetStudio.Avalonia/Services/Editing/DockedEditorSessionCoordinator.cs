@@ -2261,46 +2261,81 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         var decodeTask = Task.Run(() =>
         {
             MaterialLiveTexturePayload? decoded = null;
+            var dispatchedToUi = false;
+            var uiCallbackEntered = 0;
             try
             {
-                if (!token.IsCancellationRequested)
+                try
                 {
-                    decoded = MaterialLivePreviewService.TryDecodeImageFileToLivePayload(
-                        localImagePath,
-                        MaterialEditorLiveTextureMaxDimension);
+                    if (!token.IsCancellationRequested)
+                    {
+                        decoded = MaterialLivePreviewService.TryDecodeImageFileToLivePayload(
+                            localImagePath,
+                            MaterialEditorLiveTextureMaxDimension);
+                    }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Live local texture decode failed for '{localImagePath}': {ex.Message}");
-                decoded = null;
-            }
-            finally
-            {
-                lock (_liveTextureDecodeLock)
+                catch (OperationCanceledException)
                 {
-                    _liveTextureDecodeInFlight.Remove(cacheKey);
                 }
-            }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Live local texture decode failed for '{localImagePath}': {ex.Message}");
+                    decoded = null;
+                }
 
-            if (token.IsCancellationRequested || isShuttingDown())
-            {
-                return;
-            }
-
-            dispatchToUi(() =>
-            {
-                if (token.IsCancellationRequested || isShuttingDown() || !ReferenceEquals(ActiveMaterialEditorVm, vm))
+                if (token.IsCancellationRequested || isShuttingDown())
                 {
                     return;
                 }
 
-                StoreLiveTextureCacheEntry(cacheKey, decoded);
-                onTextureDecoded(vm);
-            });
+                dispatchedToUi = true;
+                try
+                {
+                    dispatchToUi(() =>
+                    {
+                        Interlocked.Exchange(ref uiCallbackEntered, 1);
+                        var shouldNotify = false;
+                        try
+                        {
+                            if (!token.IsCancellationRequested && !isShuttingDown() && ReferenceEquals(ActiveMaterialEditorVm, vm))
+                            {
+                                StoreLiveTextureCacheEntry(cacheKey, decoded);
+                                shouldNotify = true;
+                            }
+                        }
+                        finally
+                        {
+                            lock (_liveTextureDecodeLock)
+                            {
+                                _liveTextureDecodeInFlight.Remove(cacheKey);
+                            }
+                        }
+
+                        if (shouldNotify)
+                        {
+                            onTextureDecoded(vm);
+                        }
+                    });
+                }
+                catch
+                {
+                    if (Volatile.Read(ref uiCallbackEntered) == 0)
+                    {
+                        dispatchedToUi = false;
+                    }
+                    throw;
+                }
+            }
+            finally
+            {
+                if (!dispatchedToUi)
+                {
+                    lock (_liveTextureDecodeLock)
+                    {
+                        _liveTextureDecodeInFlight.Remove(cacheKey);
+                    }
+                }
+            }
         }, CancellationToken.None);
         AsyncTaskObserver.Observe(decodeTask, "live-local-texture-decode");
     }
@@ -2356,97 +2391,132 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         var decodeTask = Task.Run(() =>
         {
             MaterialLiveTexturePayload? decoded = null;
+            var dispatchedToUi = false;
+            var uiCallbackEntered = 0;
             try
             {
-                if (token.IsCancellationRequested)
+                try
                 {
-                    return;
-                }
-
-                Texture2D? loadedTex = null;
-                if (!string.IsNullOrWhiteSpace(resolvedSfName)
-                    && context.AssetsManager.TryFindSerializedFile(resolvedSfName, null, out var loadedSf)
-                    && loadedSf != null
-                    && loadedSf.TryGetObject(pathId, out var loadedObj)
-                    && loadedObj is Texture2D foundTex)
-                {
-                    loadedTex = foundTex;
-                }
-                else if (fileId == 0 && sourceFile != null && sourceFile.TryGetObject(pathId, out var localObj) && localObj is Texture2D localTex)
-                {
-                    loadedTex = localTex;
-                }
-
-                if (loadedTex != null)
-                {
-                    using var img = context.LoadTexturePreviewThumbnail(loadedTex, MaterialEditorLiveTextureMaxDimension);
-                    decoded = MaterialLivePreviewService.FromSkBitmap(img?.Image, MaterialEditorLiveTextureMaxDimension);
-                }
-                else if (!string.IsNullOrWhiteSpace(resolvedDiskPath) && File.Exists(resolvedDiskPath))
-                {
-                    using var scope = Scene3DEphemeralBundleReader.Open(
-                        resolvedDiskPath,
-                        projectRoot: context.AssetsManager.ProjectRoot,
-                        specifyUnityVersion: context.AssetsManager.SpecifyUnityVersion,
-                        externalTypeTreeStore: context.AssetsManager.TypeTreeStore,
-                        serializedFilesOnly: false,
-                        lazyBlockDecompression: true);
-                    if (scope != null)
+                    if (token.IsCancellationRequested)
                     {
-                        Texture2D? ephemeralTex = !string.IsNullOrWhiteSpace(resolvedSfName)
-                            ? scope.MaterializeObject<Texture2D>(resolvedSfName, pathId, cacheInSerializedFile: false)
-                            : null;
-                        if (ephemeralTex == null)
+                        return;
+                    }
+
+                    Texture2D? loadedTex = null;
+                    if (!string.IsNullOrWhiteSpace(resolvedSfName)
+                        && context.AssetsManager.TryFindSerializedFile(resolvedSfName, null, out var loadedSf)
+                        && loadedSf != null
+                        && loadedSf.TryGetObject(pathId, out var loadedObj)
+                        && loadedObj is Texture2D foundTex)
+                    {
+                        loadedTex = foundTex;
+                    }
+                    else if (fileId == 0 && sourceFile != null && sourceFile.TryGetObject(pathId, out var localObj) && localObj is Texture2D localTex)
+                    {
+                        loadedTex = localTex;
+                    }
+
+                    if (loadedTex != null)
+                    {
+                        using var img = context.LoadTexturePreviewThumbnail(loadedTex, MaterialEditorLiveTextureMaxDimension);
+                        decoded = MaterialLivePreviewService.FromSkBitmap(img?.Image, MaterialEditorLiveTextureMaxDimension);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(resolvedDiskPath) && File.Exists(resolvedDiskPath))
+                    {
+                        using var scope = Scene3DEphemeralBundleReader.Open(
+                            resolvedDiskPath,
+                            projectRoot: context.AssetsManager.ProjectRoot,
+                            specifyUnityVersion: context.AssetsManager.SpecifyUnityVersion,
+                            externalTypeTreeStore: context.AssetsManager.TypeTreeStore,
+                            serializedFilesOnly: false,
+                            lazyBlockDecompression: true);
+                        if (scope != null)
                         {
-                            foreach (var sf in scope.SerializedFiles)
+                            Texture2D? ephemeralTex = !string.IsNullOrWhiteSpace(resolvedSfName)
+                                ? scope.MaterializeObject<Texture2D>(resolvedSfName, pathId, cacheInSerializedFile: false)
+                                : null;
+                            if (ephemeralTex == null)
                             {
-                                ephemeralTex = scope.MaterializeObject<Texture2D>(sf.fileName, pathId, cacheInSerializedFile: false);
-                                if (ephemeralTex != null)
+                                foreach (var sf in scope.SerializedFiles)
                                 {
-                                    break;
+                                    ephemeralTex = scope.MaterializeObject<Texture2D>(sf.fileName, pathId, cacheInSerializedFile: false);
+                                    if (ephemeralTex != null)
+                                    {
+                                        break;
+                                    }
                                 }
                             }
-                        }
 
-                        if (ephemeralTex != null)
-                        {
-                            using var img = context.LoadTexturePreviewThumbnail(ephemeralTex, MaterialEditorLiveTextureMaxDimension);
-                            decoded = MaterialLivePreviewService.FromSkBitmap(img?.Image, MaterialEditorLiveTextureMaxDimension);
+                            if (ephemeralTex != null)
+                            {
+                                using var img = context.LoadTexturePreviewThumbnail(ephemeralTex, MaterialEditorLiveTextureMaxDimension);
+                                decoded = MaterialLivePreviewService.FromSkBitmap(img?.Image, MaterialEditorLiveTextureMaxDimension);
+                            }
                         }
                     }
                 }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Live project texture decode failed for '{cacheKey}': {ex.Message}");
-                decoded = null;
-            }
-            finally
-            {
-                lock (_liveTextureDecodeLock)
+                catch (OperationCanceledException)
                 {
-                    _liveTextureDecodeInFlight.Remove(cacheKey);
                 }
-            }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Live project texture decode failed for '{cacheKey}': {ex.Message}");
+                    decoded = null;
+                }
 
-            if (token.IsCancellationRequested || isShuttingDown())
-            {
-                return;
-            }
-
-            dispatchToUi(() =>
-            {
-                if (token.IsCancellationRequested || isShuttingDown() || !ReferenceEquals(ActiveMaterialEditorVm, vm))
+                if (token.IsCancellationRequested || isShuttingDown())
                 {
                     return;
                 }
 
-                StoreLiveTextureCacheEntry(cacheKey, decoded);
-                onTextureDecoded(vm);
-            });
+                dispatchedToUi = true;
+                try
+                {
+                    dispatchToUi(() =>
+                    {
+                        Interlocked.Exchange(ref uiCallbackEntered, 1);
+                        var shouldNotify = false;
+                        try
+                        {
+                            if (!token.IsCancellationRequested && !isShuttingDown() && ReferenceEquals(ActiveMaterialEditorVm, vm))
+                            {
+                                StoreLiveTextureCacheEntry(cacheKey, decoded);
+                                shouldNotify = true;
+                            }
+                        }
+                        finally
+                        {
+                            lock (_liveTextureDecodeLock)
+                            {
+                                _liveTextureDecodeInFlight.Remove(cacheKey);
+                            }
+                        }
+
+                        if (shouldNotify)
+                        {
+                            onTextureDecoded(vm);
+                        }
+                    });
+                }
+                catch
+                {
+                    if (Volatile.Read(ref uiCallbackEntered) == 0)
+                    {
+                        dispatchedToUi = false;
+                    }
+                    throw;
+                }
+            }
+            finally
+            {
+                if (!dispatchedToUi)
+                {
+                    lock (_liveTextureDecodeLock)
+                    {
+                        _liveTextureDecodeInFlight.Remove(cacheKey);
+                    }
+                }
+            }
         }, CancellationToken.None);
         AsyncTaskObserver.Observe(decodeTask, "live-project-texture-decode");
     }

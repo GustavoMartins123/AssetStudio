@@ -133,7 +133,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
             var previous = Interlocked.Exchange(ref _listSearchDebounce, value);
             if (previous != null && !ReferenceEquals(previous, value))
             {
-                CancelAndDisposeQuietly(previous);
+                CancelQuietly(previous);
             }
         }
     }
@@ -141,10 +141,10 @@ public sealed class AssetSelectionCoordinator : IDisposable
     public void CancelAndDisposeSearchDebounce()
     {
         var previous = Interlocked.Exchange(ref _listSearchDebounce, null);
-        CancelAndDisposeQuietly(previous);
+        CancelQuietly(previous);
     }
 
-    private static void CancelAndDisposeQuietly(CancellationTokenSource? cts)
+    private static void CancelQuietly(CancellationTokenSource? cts)
     {
         if (cts == null)
         {
@@ -152,7 +152,6 @@ public sealed class AssetSelectionCoordinator : IDisposable
         }
 
         try { cts.Cancel(); } catch (ObjectDisposedException) { }
-        try { cts.Dispose(); } catch (ObjectDisposedException) { }
     }
 
     public bool IsGallerySuspendedForHiddenTab => _isGallerySuspendedForHiddenTab;
@@ -175,10 +174,9 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
         _host.PrioritizeUserInteraction();
         var debounce = new CancellationTokenSource();
-        var previous = Interlocked.Exchange(ref _listSearchDebounce, debounce);
-        CancelAndDisposeQuietly(previous);
-
         var token = debounce.Token;
+        var previous = Interlocked.Exchange(ref _listSearchDebounce, debounce);
+        CancelQuietly(previous);
         try
         {
             await Task.Delay(delayMilliseconds, token);

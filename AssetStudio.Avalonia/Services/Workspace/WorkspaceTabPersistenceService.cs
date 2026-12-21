@@ -56,7 +56,9 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
     private int _completedBackgroundSaveCount;
     private TimeSpan _saveDebounceDelay = TimeSpan.FromMilliseconds(120);
     private bool _hadPersistedTabsForActiveProject;
-    private bool _disposed;
+    private int _disposed;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     public WorkspaceTabPersistenceService(WorkspaceProductivityStore? store = null)
     {
@@ -93,7 +95,7 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
 
     public ProjectWorkspaceTabsState? LoadForProject(string projectKey)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
         FlushPendingSave();
 
         var normalizedKey = NormalizeProjectKey(projectKey);
@@ -113,7 +115,7 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
 
     public void SaveImmediate(string projectKey, List<WorkspaceTabContext> contexts, string activeTabId, bool shouldPersistState)
     {
-        if (_disposed || _store == null)
+        if (IsDisposed || _store == null)
         {
             return;
         }
@@ -159,7 +161,7 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
 
     public void ScheduleSave(string projectKey, List<WorkspaceTabContext> contexts, string activeTabId, bool shouldPersistState)
     {
-        if (_disposed || _store == null)
+        if (IsDisposed || _store == null)
         {
             return;
         }
@@ -174,7 +176,7 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
 
         lock (_saveSync)
         {
-            if (_disposed)
+            if (IsDisposed)
             {
                 return;
             }
@@ -982,13 +984,12 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
         FlushPendingSave();
-        _disposed = true;
         CancellationTokenSource? delayCtsToDispose;
         lock (_saveSync)
         {

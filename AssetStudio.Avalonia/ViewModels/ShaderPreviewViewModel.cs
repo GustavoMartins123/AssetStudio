@@ -335,14 +335,17 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
                     }
                 }
 
+                _busy = false;
                 Frame = frame;
                 if (first)
                 {
                     Status = scene!.ShaderName;
                 }
 
-                _busy = false;
-                RenderPendingFrame();
+                if (!IsDisposed && _requests.IsCurrent(request))
+                {
+                    RenderPendingFrame();
+                }
             });
         }
     }
