@@ -142,9 +142,11 @@ namespace AssetStudio
         }
 
         internal SerializedFile(FileReader reader, AssetsManager assetsManager, bool requireKnownFormat,
-            Dictionary<long, long>? objectOffsetFields = null, AssetReaderLimits? limits = null)
+            Dictionary<long, long>? objectOffsetFields = null, AssetReaderLimits? limits = null, TypeTreeStore? typeTreeStore = null)
         {
             this.assetsManager = assetsManager;
+            // Parsing can outlive a project clear. Never attach later types to the replacement store.
+            typeTreeStore ??= assetsManager?.TypeTreeStore;
             this.reader = reader;
             fullName = reader.FullPath;
             originalPath = reader.FullPath;
@@ -248,7 +250,7 @@ namespace AssetStudio
             m_Types = [with(capacity: typeCount)];
             for (int i = 0; i < typeCount; i++)
             {
-                m_Types.Add(ReadSerializedType(false));
+                m_Types.Add(ReadSerializedType(false, typeTreeStore));
             }
             Dictionary<int, SerializedType>? serializedTypeByClassId = null;
             if (header.m_Version < SerializedFileFormatVersion.RefactoredClassId)
@@ -418,7 +420,7 @@ namespace AssetStudio
                 m_RefTypes = [with(capacity: refTypesCount)];
                 for (int i = 0; i < refTypesCount; i++)
                 {
-                    m_RefTypes.Add(ReadSerializedType(true));
+                    m_RefTypes.Add(ReadSerializedType(true, typeTreeStore));
                 }
             }
 
@@ -746,7 +748,7 @@ namespace AssetStudio
             }
         }
 
-        private SerializedType ReadSerializedType(bool isRefType)
+        private SerializedType ReadSerializedType(bool isRefType, TypeTreeStore? typeTreeStore)
         {
             var type = new SerializedType();
 
@@ -815,12 +817,12 @@ namespace AssetStudio
 
                 if (type.HasEmbeddedTypeTree && type.m_Type != null && type.m_OldTypeHash is { Length: 16 })
                 {
-                    assetsManager?.TypeTreeStore?.RegisterLearnedTypeTree(type.classID, type.m_OldTypeHash, type.m_Type);
+                    typeTreeStore?.RegisterLearnedTypeTree(type.classID, type.m_OldTypeHash, type.m_Type);
                 }
             }
             else if (type.m_OldTypeHash is { Length: 16 })
             {
-                assetsManager?.TypeTreeStore?.AttachOrTrackStrippedType(type);
+                typeTreeStore?.AttachOrTrackStrippedType(type);
             }
 
             return type;

@@ -245,7 +245,8 @@ namespace AssetStudio
 
     public static class AddressablesCatalogDependencyResolver
     {
-        public const int DefaultMaxDependencyBundles = 64;
+        // The visited set terminates cyclic graphs. Only a caller-supplied budget limits discovery.
+        public const int DefaultMaxDependencyBundles = int.MaxValue;
         public const uint BinaryCatalogMagic = 0x0DE38942u;
         public const long UnreferencedLargeDependencyThresholdBytes = 32L * 1024 * 1024;
 

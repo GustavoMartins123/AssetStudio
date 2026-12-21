@@ -594,35 +594,8 @@ internal sealed class ProjectLoadingCoordinator
         string folderPath,
         ProjectScanResult? scanResult,
         Action<string>? mergeSplitAssets = null,
-        Func<string, string[]>? enumerateFiles = null)
-    {
-        var mergeAction = mergeSplitAssets ?? (static path => ImportHelper.MergeSplitAssets(path, true));
-        var enumerateFunc = enumerateFiles ?? (static path => ImportHelper.GetFilesSafe(path, "*.*", true));
-
-        if (scanResult != null && scanResult.Files.Count > 0)
-        {
-            var hasSplitFiles = false;
-            var scannedPaths = new string[scanResult.Files.Count];
-            for (var i = 0; i < scanResult.Files.Count; i++)
-            {
-                var filePath = scanResult.Files[i].Path;
-                scannedPaths[i] = filePath;
-                if (!hasSplitFiles && filePath.EndsWith(".split0", StringComparison.OrdinalIgnoreCase))
-                {
-                    hasSplitFiles = true;
-                }
-            }
-
-            if (!hasSplitFiles)
-            {
-                return ImportHelper.ProcessingSplitFiles(scannedPaths).ToList();
-            }
-        }
-
-        mergeAction(folderPath);
-        var enumerated = enumerateFunc(folderPath);
-        return ImportHelper.ProcessingSplitFiles(enumerated).ToList();
-    }
+        Func<string, string[]>? enumerateFiles = null) =>
+        ProjectLoadingService.ResolveColdIndexFiles(folderPath, scanResult, mergeSplitAssets, enumerateFiles);
 
     public async Task LoadPathsProgressiveAsync(
         IProjectLoadingHost host,

@@ -450,8 +450,132 @@ public sealed class Scene3DWalkVisColStreamingTests
         Assert.True(index.SampleTerrainHeight(new Vector3(55f, 5f, 0f), out float hB, out _, filter));
         Assert.InRange(hB, 2.45f, 2.55f);
 
-        index.ClearVisualMeshProximityBubble();
+        var terrain = index.ActiveVisualMeshOverlay!.GetTerrainAsset(0);
+        using (var read = index.AcquireRead(includeOverlay: true))
+        {
+            Assert.NotNull(read.Overlay);
+            index.ClearVisualMeshProximityBubble();
+            Assert.False(terrain.IsDisposed);
+            Assert.Same(terrain, read.Overlay!.GetTerrainAsset(0));
+            Assert.False(index.SampleTerrainHeight(Vector3.Zero, out _, out _, filter));
+        }
+        Assert.True(terrain.IsDisposed);
         Assert.Equal(0L, index.VisualMeshBubbleRetainedBytes);
+        Assert.Equal(0L, index.EstimatedRetainedBytes);
+    }
+
+    [Theory]
+    [InlineData("swap")]
+    [InlineData("clear")]
+    [InlineData("dispose")]
+    public void RetiringBubble_PreservesPooledDataUntilLastReaderExits(string action)
+    {
+        var (snapshot, _) = BuildUniqueGridSnapshot(12, 4f, gridSubdivisions: 2, useLazyResolverOnly: false);
+        using var builder = new Scene3DColliderIndexBuilder(1);
+        builder.AddBoxCollider(Vector3.Zero, Vector3.One, Matrix4x4.Identity,
+            layer: 0, isActive: true, isTrigger: false, sourceItemIndex: 7);
+        using var index = builder.Build();
+        var left = new Vector3(-12f, 0f, 0f);
+        var right = new Vector3(12f, 0f, 0f);
+        Assert.True(index.UpdateVisualMeshProximityBubble(snapshot, left, bubbleRadius: 4f));
+
+        var retired = index.ActiveVisualMeshOverlay!;
+        var bvh = retired.GetMeshBvh(0);
+        var filter = ColliderQueryFilter.VisualMeshOnlyDefault;
+        using (var first = index.AcquireRead(includeOverlay: true))
+        {
+            Assert.Same(retired, first.Overlay);
+            using (var second = index.AcquireRead(includeOverlay: true))
+            {
+                Assert.Same(retired, second.Overlay);
+                switch (action)
+                {
+                    case "swap":
+                        Assert.True(index.UpdateVisualMeshProximityBubble(snapshot, right, bubbleRadius: 4f));
+                        Assert.NotSame(retired, index.ActiveVisualMeshOverlay);
+                        Assert.True(index.Raycast(right + Vector3.UnitY, -Vector3.UnitY, 2f, out _, filter));
+                        break;
+                    case "clear":
+                        index.ClearVisualMeshProximityBubble();
+                        Assert.Null(index.ActiveVisualMeshOverlay);
+                        break;
+                    case "dispose":
+                        index.Dispose();
+                        index.Dispose();
+                        Assert.True(index.IsDisposed);
+                        using (var rejected = index.AcquireRead(includeOverlay: true))
+                            Assert.False(rejected.IsAcquired);
+                        break;
+                }
+
+                Assert.True(retired.IsDisposed);
+                Assert.False(index.Raycast(left + Vector3.UnitY, -Vector3.UnitY, 2f, out _, filter));
+                Assert.False(bvh.IsDisposed);
+                Assert.Same(bvh, second.Overlay!.GetMeshBvh(0));
+            }
+
+            // Only the last reader may release the previous bubble and the primary arrays.
+            Assert.Equal(7, index.GetSourceItemIndex(0));
+            Assert.False(bvh.IsDisposed);
+            Assert.Same(bvh, first.Overlay!.GetMeshBvh(0));
+            Assert.True(first.Overlay.ColliderCount > 0);
+        }
+        Assert.True(bvh.IsDisposed);
+        Assert.Equal(0, retired.ColliderCount);
+        Assert.Equal(action == "dispose" ? 0 : 1, index.ColliderCount);
+        index.Dispose();
+        Assert.Equal(0L, index.EstimatedRetainedBytes);
+    }
+
+    [Fact]
+    public async Task ConcurrentBubbleSwaps_MultipleReadersKeepCompleteGeometryAndReleaseAllBuffers()
+    {
+        var (snapshot, _) = BuildUniqueGridSnapshot(12, 4f, gridSubdivisions: 2, useLazyResolverOnly: false);
+        using var index = Scene3DColliderIndex.BuildFromSnapshot(snapshot,
+            includeVisualMeshFallbackWhenNoColliders: false, skipNativeColliders: true);
+        Assert.True(index.UpdateVisualMeshProximityBubble(snapshot, Vector3.Zero, bubbleRadius: 12f));
+
+        var filter = ColliderQueryFilter.VisualMeshOnlyDefault;
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void ReadGeometry()
+        {
+            using var depth = new Scene3DDepthOcclusionTriangleBuffer();
+            Span<ColliderContact> contacts = stackalloc ColliderContact[8];
+            Span<int> slots = stackalloc int[4];
+            for (int i = 0; i < 512; ++i)
+            {
+                Assert.True(index.Raycast(Vector3.UnitY, -Vector3.UnitY, 2f, out var hit, filter));
+                Assert.InRange(hit.Point.Y, -0.01f, 0.01f);
+                Assert.True(index.ComputeCapsuleContacts(Vector3.UnitY * 0.25f, Vector3.UnitY, 0.35f, contacts, filter) > 0);
+                Assert.Equal(1, index.QueryAabb(-Vector3.One, Vector3.One, slots, filter));
+                Assert.Equal(8, index.ExportDepthOcclusionTriangles(depth, filter, Vector3.Zero, 1f));
+                Assert.True(index.VisualMeshBubbleRetainedBytes > 0);
+                Assert.True(index.EstimatedRetainedBytes > 0);
+            }
+        }
+
+        async Task Reader()
+        {
+            await start.Task;
+            ReadGeometry();
+        }
+        async Task Writer()
+        {
+            await start.Task;
+            for (int i = 0; i < 96; ++i)
+            {
+                var center = Vector3.UnitX * (i % 2 == 0 ? 8f : -8f);
+                using var prepared = index.PrepareVisualMeshProximityBubble(snapshot, center, bubbleRadius: 12f);
+                Assert.True(index.ApplyPreparedVisualMeshProximityBubble(prepared));
+            }
+        }
+
+        var work = Task.WhenAll(Task.Run(Reader), Task.Run(Reader), Task.Run(Reader), Task.Run(Writer));
+        start.SetResult();
+        await work;
+        var lastBvh = index.ActiveVisualMeshOverlay!.GetMeshBvh(0);
+        index.Dispose();
+        Assert.True(lastBvh.IsDisposed);
         Assert.Equal(0L, index.EstimatedRetainedBytes);
     }
 
@@ -465,9 +589,18 @@ public sealed class Scene3DWalkVisColStreamingTests
         using var index = Scene3DColliderIndex.BuildFromSnapshot(snapshot, includeVisualMeshFallbackWhenNoColliders: false, skipNativeColliders: true);
         Assert.True(index.UpdateVisualMeshProximityBubble(snapshot, Vector3.Zero, bubbleRadius: 48f, recenterThreshold: 16f));
 
+        // Exercise synchronous retirement before starting the parallel reader. With a reader
+        // already active the first swap can defer all buffer releases to the reader thread.
+        using (var warmup = await Task.Run(() => index.PrepareVisualMeshProximityBubble(snapshot, new Vector3(4f, 0f, 0f), bubbleRadius: 48f)))
+        {
+            Assert.NotNull(warmup);
+            Assert.True(index.ApplyPreparedVisualMeshProximityBubble(warmup));
+        }
+
         // Continuously query collision (Raycast, CapsuleContacts, QueryAabb) while background prepares multiple recenters.
         var filter = ColliderQueryFilter.VisualMeshOnlyDefault;
         using var stopQueriesCts = new CancellationTokenSource();
+        var firstQuery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         long queryCount = 0;
         Exception? queryException = null;
 
@@ -502,49 +635,51 @@ public sealed class Scene3DWalkVisColStreamingTests
                         throw new InvalidOperationException("Expected valid AABB broadphase overlap during concurrent background bubble prepare.");
                     }
 
-                    Interlocked.Increment(ref queryCount);
+                    if (Interlocked.Increment(ref queryCount) == 1)
+                        firstQuery.SetResult();
                 }
             }
             catch (Exception ex)
             {
                 queryException = ex;
+                firstQuery.TrySetException(ex);
             }
         });
 
-        // Warm JIT before timing atomic swap
-        using (var warmup = await Task.Run(() => index.PrepareVisualMeshProximityBubble(snapshot, new Vector3(4f, 0f, 0f), bubbleRadius: 48f)))
-        {
-            Assert.NotNull(warmup);
-            Assert.True(index.ApplyPreparedVisualMeshProximityBubble(warmup));
-        }
-
         double maxSwapMs = 0d;
-        Vector3[] waypoints =
-        [
-            new Vector3(17f, 0f, 0f),
-            new Vector3(17f, 0f, 17f),
-            new Vector3(0f, 0f, 17f),
-            new Vector3(0f, 0f, 0f)
-        ];
-
-        for (int w = 0; w < waypoints.Length; w++)
+        try
         {
-            var wp = waypoints[w];
-            using var prepared = await Task.Run(() => index.PrepareVisualMeshProximityBubble(snapshot, wp, bubbleRadius: 48f));
-            Assert.NotNull(prepared);
-            Assert.True(prepared!.ReusedMeshBvhCount > 0);
+            // A scheduled task may otherwise never run before the last swap.
+            await firstQuery.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            Vector3[] waypoints =
+            [
+                new Vector3(17f, 0f, 0f),
+                new Vector3(17f, 0f, 17f),
+                new Vector3(0f, 0f, 17f),
+                new Vector3(0f, 0f, 0f)
+            ];
 
-            long ts0 = Stopwatch.GetTimestamp();
-            bool swapped = index.ApplyPreparedVisualMeshProximityBubble(prepared);
-            double swapMs = Stopwatch.GetElapsedTime(ts0).TotalMilliseconds;
-            Assert.True(swapped);
-            Assert.True(prepared.IsApplied);
-            Assert.True(prepared.IsDisposed);
-            if (swapMs > maxSwapMs) maxSwapMs = swapMs;
+            for (int w = 0; w < waypoints.Length; w++)
+            {
+                var wp = waypoints[w];
+                using var prepared = await Task.Run(() => index.PrepareVisualMeshProximityBubble(snapshot, wp, bubbleRadius: 48f));
+                Assert.NotNull(prepared);
+                Assert.True(prepared!.ReusedMeshBvhCount > 0);
+
+                long ts0 = Stopwatch.GetTimestamp();
+                bool swapped = index.ApplyPreparedVisualMeshProximityBubble(prepared);
+                double swapMs = Stopwatch.GetElapsedTime(ts0).TotalMilliseconds;
+                Assert.True(swapped);
+                Assert.True(prepared.IsApplied);
+                Assert.True(prepared.IsDisposed);
+                if (swapMs > maxSwapMs) maxSwapMs = swapMs;
+            }
         }
-
-        stopQueriesCts.Cancel();
-        await readerTask;
+        finally
+        {
+            stopQueriesCts.Cancel();
+            await readerTask;
+        }
 
         Assert.Null(queryException);
         Assert.True(Volatile.Read(ref queryCount) > 0);
