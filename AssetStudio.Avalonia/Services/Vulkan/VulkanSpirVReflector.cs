@@ -1,9 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
-using System.Text;
+using AssetStudio.Avalonia.Services.SpirV;
 using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
 
 namespace AssetStudio.Avalonia.Services.Vulkan;
@@ -42,22 +41,20 @@ internal sealed unsafe class VulkanSpirVReflector(
     bool updateAfterBind,
     PreviewDeviceCapabilities capabilities)
 {
-    private const uint SpirVHeaderMagic = 0x07230203u;
-
     internal SpirVReflection ReflectSpirV(byte[] spirvBytes, ShaderPreviewProgramKind programKind, int runtimeTextureCount)
     {
-        if (spirvBytes.Length < 20 || (spirvBytes.Length & 3) != 0)
+        if (spirvBytes.Length < SpirVConstants.HeaderByteSize || (spirvBytes.Length & 3) != 0)
         {
             throw new InvalidDataException($"Invalid SPIR-V bytecode length ({spirvBytes.Length}).");
         }
 
         ReadOnlySpan<uint> words = MemoryMarshal.Cast<byte, uint>(spirvBytes);
-        if (words[0] != SpirVHeaderMagic)
+        if (words[0] != SpirVConstants.MagicNumber)
         {
             throw new InvalidDataException($"Invalid SPIR-V magic 0x{words[0]:X8}.");
         }
 
-        if (words[3] == 0 || words[4] != 0 || words[1] < 0x10000 || words[1] > maxSpirVVersion)
+        if (words[3] == 0 || words[4] != 0 || words[1] < SpirVConstants.Version10 || words[1] > maxSpirVVersion)
             throw new InvalidDataException("Invalid or unsupported SPIR-V header.");
 
         var entryPoints = new List<SpirVEntryPoint>();
@@ -65,23 +62,26 @@ internal sealed unsafe class VulkanSpirVReflector(
         var locations = new Dictionary<uint, uint>();
         var bindings = new Dictionary<uint, uint>();
         var descriptorSets = new Dictionary<uint, uint>();
+        var specIds = new Dictionary<uint, uint>();
         var builtIns = new HashSet<uint>();
         var bufferBlockTypes = new HashSet<uint>();
 
+        var boolTypes = new HashSet<uint>();
         var intTypes = new Dictionary<uint, (uint Width, uint Signedness)>();
-        var floatTypes = new HashSet<uint>();
+        var floatTypes = new Dictionary<uint, uint>();
         var vectorTypes = new Dictionary<uint, (uint ComponentType, uint Count)>();
         var imageTypes = new Dictionary<uint, (uint Dim, uint Arrayed, uint Sampled)>();
         var samplerTypes = new HashSet<uint>();
-        var sampledImageTypes = new Dictionary<uint, uint>(); // id -> imageTypeId
+        var sampledImageTypes = new Dictionary<uint, uint>();
         var runtimeArrays = new Dictionary<uint, uint>();
         var arrayTypes = new Dictionary<uint, (uint ElementType, uint LengthId)>();
         var pointerTypes = new Dictionary<uint, (uint StorageClass, uint PointeeType)>();
         var uintConstants = new Dictionary<uint, uint>();
+        var specConstDecls = new List<(uint ResultId, uint TypeId, ulong DefaultBits, bool IsBoolConst)>();
         var variables = new List<(uint ResultType, uint ResultId, uint StorageClass)>();
         int outputVertices = 0;
 
-        int pos = 5;
+        int pos = SpirVConstants.HeaderWordCount;
         while (pos < words.Length)
         {
             uint header = words[pos];
@@ -94,118 +94,154 @@ internal sealed unsafe class VulkanSpirVReflector(
 
             switch (opcode)
             {
-                case 5 when wordCount >= 3: // OpName
+                case SpirVOp.Name when wordCount >= 3:
                 {
                     uint target = words[pos + 1];
                     names[target] = ReadSpirVString(words.Slice(pos + 2, wordCount - 2));
                     break;
                 }
-                case 15 when wordCount >= 4: // OpEntryPoint
+                case SpirVOp.EntryPoint when wordCount >= 4:
                 {
                     uint execModel = words[pos + 1];
                     string epName = ReadSpirVString(words.Slice(pos + 3, wordCount - 3));
                     entryPoints.Add(new SpirVEntryPoint(execModel, epName));
                     break;
                 }
-                case 16 when wordCount >= 4: // OpExecutionMode
+                case SpirVOp.ExecutionMode when wordCount >= 4:
                 {
                     uint mode = words[pos + 2];
-                    if (mode == 1) // OutputVertices
+                    if (mode == 1u)
                     {
                         outputVertices = (int)words[pos + 3];
                     }
                     break;
                 }
-                case 21 when wordCount >= 4: // OpTypeInt
+                case SpirVOp.TypeBool when wordCount >= 2:
+                {
+                    boolTypes.Add(words[pos + 1]);
+                    break;
+                }
+                case SpirVOp.TypeInt when wordCount >= 4:
                 {
                     intTypes[words[pos + 1]] = (words[pos + 2], words[pos + 3]);
                     break;
                 }
-                case 22 when wordCount >= 3: // OpTypeFloat
+                case SpirVOp.TypeFloat when wordCount >= 3:
                 {
-                    floatTypes.Add(words[pos + 1]);
+                    floatTypes[words[pos + 1]] = words[pos + 2];
                     break;
                 }
-                case 23 when wordCount >= 4: // OpTypeVector
+                case SpirVOp.TypeVector when wordCount >= 4:
                 {
                     vectorTypes[words[pos + 1]] = (words[pos + 2], words[pos + 3]);
                     break;
                 }
-                case 25 when wordCount >= 9: // OpTypeImage
+                case SpirVOp.TypeImage when wordCount >= 9:
                 {
                     imageTypes[words[pos + 1]] = (words[pos + 3], words[pos + 5], words[pos + 7]);
                     break;
                 }
-                case 26 when wordCount >= 2: // OpTypeSampler
+                case SpirVOp.TypeSampler when wordCount >= 2:
                 {
                     samplerTypes.Add(words[pos + 1]);
                     break;
                 }
-                case 27 when wordCount >= 3: // OpTypeSampledImage
+                case SpirVOp.TypeSampledImage when wordCount >= 3:
                 {
                     sampledImageTypes[words[pos + 1]] = words[pos + 2];
                     break;
                 }
-                case 17 when wordCount == 2: // OpCapability (1 operand -> wordCount == 2)
+                case SpirVOp.Capability when wordCount == 2:
                 {
                     uint cap = words[pos + 1];
-                    if (cap is 5301 or 5302 or 5307) // ShaderNonUniform, RuntimeDescriptorArray, SampledImageArrayNonUniformIndexing
+                    if (cap is SpirVCapability.ShaderNonUniform
+                        or SpirVCapability.RuntimeDescriptorArray
+                        or SpirVCapability.SampledImageArrayNonUniformIndexing)
                     {
                         if (!capabilities.SupportsBindlessTextures)
                         {
                             throw new NotSupportedException($"Vulkan sampled image descriptor indexing (SPIR-V capability {cap}) is unavailable on this device.");
                         }
                     }
-                    else if (cap is 5306 or 5308 or 5309 or 5310 or 5311 or 5312)
+                    else if (cap is SpirVCapability.UniformBufferArrayNonUniformIndexing
+                        or SpirVCapability.StorageBufferArrayNonUniformIndexing
+                        or SpirVCapability.StorageImageArrayNonUniformIndexing
+                        or SpirVCapability.InputAttachmentArrayNonUniformIndexing
+                        or SpirVCapability.UniformTexelBufferArrayNonUniformIndexing
+                        or SpirVCapability.StorageTexelBufferArrayNonUniformIndexing)
                     {
                         throw new NotSupportedException($"SPIR-V descriptor indexing capability {cap} is not enabled on this Vulkan device.");
                     }
                     break;
                 }
-                case 29 when wordCount == 3: // OpTypeRuntimeArray
+                case SpirVOp.TypeRuntimeArray when wordCount == 3:
                     runtimeArrays.Add(words[pos + 1], words[pos + 2]);
                     break;
-                case 28 when wordCount >= 4: // OpTypeArray
+                case SpirVOp.TypeArray when wordCount >= 4:
                 {
                     arrayTypes[words[pos + 1]] = (words[pos + 2], words[pos + 3]);
                     break;
                 }
-                case 32 when wordCount >= 4: // OpTypePointer
+                case SpirVOp.TypePointer when wordCount >= 4:
                 {
                     pointerTypes[words[pos + 1]] = (words[pos + 2], words[pos + 3]);
                     break;
                 }
-                case 43 when wordCount >= 4: // OpConstant
+                case SpirVOp.Constant when wordCount >= 4:
                 {
                     uintConstants[words[pos + 2]] = words[pos + 3];
                     break;
                 }
-                case 59 when wordCount >= 4: // OpVariable
+                case SpirVOp.SpecConstantTrue when wordCount >= 3:
+                {
+                    specConstDecls.Add((words[pos + 2], words[pos + 1], 1UL, true));
+                    break;
+                }
+                case SpirVOp.SpecConstantFalse when wordCount >= 3:
+                {
+                    specConstDecls.Add((words[pos + 2], words[pos + 1], 0UL, true));
+                    break;
+                }
+                case SpirVOp.SpecConstant when wordCount >= 4:
+                {
+                    ulong raw = words[pos + 3];
+                    if (wordCount >= 5)
+                    {
+                        raw |= ((ulong)words[pos + 4]) << 32;
+                    }
+                    specConstDecls.Add((words[pos + 2], words[pos + 1], raw, false));
+                    break;
+                }
+                case SpirVOp.Variable when wordCount >= 4:
                 {
                     variables.Add((words[pos + 1], words[pos + 2], words[pos + 3]));
                     break;
                 }
-                case 71 when wordCount >= 3: // OpDecorate
+                case SpirVOp.Decorate when wordCount >= 3:
                 {
                     uint target = words[pos + 1];
                     uint decoration = words[pos + 2];
-                    if (decoration == 3) // BufferBlock
+                    if (decoration == SpirVDecoration.SpecId && wordCount >= 4)
+                    {
+                        specIds[target] = words[pos + 3];
+                    }
+                    else if (decoration == SpirVDecoration.BufferBlock)
                     {
                         bufferBlockTypes.Add(target);
                     }
-                    else if (decoration == 11) // BuiltIn
+                    else if (decoration == SpirVDecoration.BuiltIn)
                     {
                         builtIns.Add(target);
                     }
-                    else if (decoration == 30 && wordCount >= 4) // Location
+                    else if (decoration == SpirVDecoration.Location && wordCount >= 4)
                     {
                         locations[target] = words[pos + 3];
                     }
-                    else if (decoration == 33 && wordCount >= 4) // Binding
+                    else if (decoration == SpirVDecoration.Binding && wordCount >= 4)
                     {
                         bindings[target] = words[pos + 3];
                     }
-                    else if (decoration == 34 && wordCount >= 4) // DescriptorSet
+                    else if (decoration == SpirVDecoration.DescriptorSet && wordCount >= 4)
                     {
                         descriptorSets[target] = words[pos + 3];
                     }
@@ -229,8 +265,7 @@ internal sealed unsafe class VulkanSpirVReflector(
             uint pointeeType = ptrInfo.PointeeType;
             string name = names.GetValueOrDefault(varId, string.Empty);
 
-            // Vertex shader inputs (StorageClass.Input == 1)
-            if (programKind == ShaderPreviewProgramKind.Vertex && storageClass == 1 &&
+            if (programKind == ShaderPreviewProgramKind.Vertex && storageClass == SpirVStorageClass.Input &&
                 !builtIns.Contains(varId) && locations.TryGetValue(varId, out uint loc))
             {
                 int compCount = 4;
@@ -249,10 +284,9 @@ internal sealed unsafe class VulkanSpirVReflector(
                 continue;
             }
 
-            // Descriptor bindings: UniformConstant(0), Uniform(2), StorageBuffer(12)
             if (!bindings.TryGetValue(varId, out uint bindingNum))
             {
-                if (storageClass is 0 or 2 or 12)
+                if (storageClass is SpirVStorageClass.UniformConstant or SpirVStorageClass.Uniform or SpirVStorageClass.StorageBuffer)
                     throw new InvalidDataException($"SPIR-V resource {varId} has no binding.");
                 continue;
             }
@@ -269,7 +303,7 @@ internal sealed unsafe class VulkanSpirVReflector(
             bool runtime = runtimeArrays.TryGetValue(baseType, out uint elementType);
             if (runtime)
             {
-                if (!capabilities.SupportsBindlessTextures || storageClass != 0 ||
+                if (!capabilities.SupportsBindlessTextures || storageClass != SpirVStorageClass.UniformConstant ||
                     !(sampledImageTypes.ContainsKey(elementType) ||
                       imageTypes.TryGetValue(elementType, out var image) && image.Sampled == 1))
                     throw new NotSupportedException("Runtime arrays require enabled sampled image descriptor indexing.");
@@ -295,7 +329,7 @@ internal sealed unsafe class VulkanSpirVReflector(
             if (bindingNum > 65536 - descriptorCount)
                 throw new InvalidDataException("Descriptor range exceeds the packed binding space.");
 
-            if (storageClass == 0) // UniformConstant
+            if (storageClass == SpirVStorageClass.UniformConstant)
             {
                 if (samplerTypes.Contains(baseType))
                 {
@@ -316,7 +350,7 @@ internal sealed unsafe class VulkanSpirVReflector(
                         descriptorCount, texDim, name, runtime));
                 }
             }
-            else if (storageClass == 2) // Uniform (UBO or legacy SPIR-V 1.0 BufferBlock SSBO)
+            else if (storageClass == SpirVStorageClass.Uniform)
             {
                 uint descType = bufferBlockTypes.Contains(baseType)
                     ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
@@ -324,7 +358,7 @@ internal sealed unsafe class VulkanSpirVReflector(
                 reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, descType,
                     descriptorCount, ShaderPreviewTextureDimension.Texture2D, name));
             }
-            else if (storageClass == 12) // StorageBuffer
+            else if (storageClass == SpirVStorageClass.StorageBuffer)
             {
                 reflectedBindings.Add(new SpirVDescriptorBinding(setNum, (int)bindingNum, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     descriptorCount, ShaderPreviewTextureDimension.Texture2D, name));
@@ -355,16 +389,22 @@ internal sealed unsafe class VulkanSpirVReflector(
         if (images > maxStageImages || samplers > maxStageSamplers || resources > maxStageResources)
             throw new NotSupportedException($"{programKind} shader exceeds per-stage Vulkan descriptor limits.");
         reflectedInputs.Sort(static (a, b) => a.Location.CompareTo(b.Location));
-        var specConstants = VulkanShaderTranslator.ReflectSpecializationConstants(spirvBytes);
+        var specConstants = VulkanShaderSpecialization.BuildSpecializationMetadata(
+            names,
+            specIds,
+            boolTypes,
+            intTypes,
+            floatTypes,
+            specConstDecls);
         return new SpirVReflection(entryPoints, reflectedInputs, reflectedBindings, outputVertices, specConstants);
     }
 
     private static VertexComponentKind ClassifyScalar(
         uint scalarTypeId,
-        HashSet<uint> floatTypes,
+        Dictionary<uint, uint> floatTypes,
         Dictionary<uint, (uint Width, uint Signedness)> intTypes)
     {
-        if (floatTypes.Contains(scalarTypeId)) return VertexComponentKind.Float;
+        if (floatTypes.ContainsKey(scalarTypeId)) return VertexComponentKind.Float;
         if (intTypes.TryGetValue(scalarTypeId, out var info))
         {
             return info.Signedness != 0 ? VertexComponentKind.SInt32 : VertexComponentKind.UInt32;
@@ -378,31 +418,32 @@ internal sealed unsafe class VulkanSpirVReflector(
 
     private static ShaderPreviewTextureDimension ResolveImageDimension((uint Dim, uint Arrayed, uint Sampled) info) => info.Dim switch
     {
-        2u => ShaderPreviewTextureDimension.Texture3D,
-        3u when info.Arrayed != 0 => ShaderPreviewTextureDimension.TextureCubeArray,
-        3u => ShaderPreviewTextureDimension.Cube,
-        1u when info.Arrayed != 0 => ShaderPreviewTextureDimension.Texture2DArray,
+        SpirVDim.Dim3D => ShaderPreviewTextureDimension.Texture3D,
+        SpirVDim.Cube when info.Arrayed != 0 => ShaderPreviewTextureDimension.TextureCubeArray,
+        SpirVDim.Cube => ShaderPreviewTextureDimension.Cube,
+        SpirVDim.Dim2D when info.Arrayed != 0 => ShaderPreviewTextureDimension.Texture2DArray,
         _ => ShaderPreviewTextureDimension.Texture2D
     };
 
     private static string ReadSpirVString(ReadOnlySpan<uint> words)
     {
-        ReadOnlySpan<byte> bytes = MemoryMarshal.AsBytes(words);
-        int zero = bytes.IndexOf((byte)0);
-        if (zero < 0) throw new InvalidDataException("Unterminated SPIR-V string.");
-        return Encoding.UTF8.GetString(bytes.Slice(0, zero));
+        if (!SpirVBinaryValidator.TryDecodeSpirVString(words, requireNulTermination: true, out string decoded, out _))
+        {
+            throw new InvalidDataException("Unterminated SPIR-V string.");
+        }
+        return decoded;
     }
 
     internal static string ResolveEntryPoint(SpirVReflection reflection, ShaderPreviewProgramKind kind, string requested)
     {
         uint expectedModel = kind switch
         {
-            ShaderPreviewProgramKind.Vertex => 0u,
-            ShaderPreviewProgramKind.Hull => 1u,
-            ShaderPreviewProgramKind.Domain => 2u,
-            ShaderPreviewProgramKind.Geometry => 3u,
-            ShaderPreviewProgramKind.Pixel => 4u,
-            ShaderPreviewProgramKind.Compute => 5u,
+            ShaderPreviewProgramKind.Vertex => SpirVExecutionModel.Vertex,
+            ShaderPreviewProgramKind.Hull => SpirVExecutionModel.TessellationControl,
+            ShaderPreviewProgramKind.Domain => SpirVExecutionModel.TessellationEvaluation,
+            ShaderPreviewProgramKind.Geometry => SpirVExecutionModel.Geometry,
+            ShaderPreviewProgramKind.Pixel => SpirVExecutionModel.Fragment,
+            ShaderPreviewProgramKind.Compute => SpirVExecutionModel.GLCompute,
             _ => throw new NotSupportedException($"Unsupported SPIR-V stage {kind}.")
         };
 

@@ -1,7 +1,4 @@
-using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
 
 namespace AssetStudio.Avalonia.Services.Dxbc;
 
@@ -316,187 +313,15 @@ internal sealed record DxbcProgram(
     uint GeometryMaxOutputVertices,
     IReadOnlyList<DxbcInstruction> Instructions)
 {
-    public bool UsesDiscard { get; } = Stage == DxbcShaderStage.Pixel &&
-        Instructions.Any(i => i.Opcode == DxbcOpcode.Discard);
-}
+    public bool UsesDiscard { get; } = ComputeUsesDiscard(Stage, Instructions);
 
-internal sealed record GlslTextureLimits(int Pixel, int Vertex, int Geometry, int Hull, int Domain, int Combined, bool Bindless)
-{
-    internal int ForStage(DxbcShaderStage stage) => stage switch
+    private static bool ComputeUsesDiscard(DxbcShaderStage stage, IReadOnlyList<DxbcInstruction> instructions)
     {
-        DxbcShaderStage.Pixel => Pixel,
-        DxbcShaderStage.Vertex => Vertex,
-        DxbcShaderStage.Geometry => Geometry,
-        DxbcShaderStage.Hull => Hull,
-        DxbcShaderStage.Domain => Domain,
-        _ => throw new ArgumentOutOfRangeException(nameof(stage))
-    };
-}
-
-internal sealed record GlslTargetProfile(
-    int GlslVersion,
-    bool UseClipControlZeroToOne,
-    bool SupportsShaderStorageBuffers,
-    bool SupportsComputeShaders,
-    bool SupportsVertexLayerOutput,
-    bool SupportsTextureQueryLevels,
-    bool FlipClipY = true)
-{
-    internal GlslTextureLimits? TextureLimits { get; init; }
-    public static GlslTargetProfile OpenGl45Core => new(430, true, true, true, true, true, true);
-    public static GlslTargetProfile OpenGl43Core => new(430, false, true, true, false, true, true);
-    public static GlslTargetProfile OpenGl41Core => new(410, false, false, false, false, false, true);
-}
-
-internal sealed record GlslVertexInputBinding(
-    int Location,
-    string SemanticName,
-    uint SemanticIndex,
-    uint Register,
-    int ComponentCount,
-    DxbcComponentType ComponentType);
-
-internal sealed record GlslUniformBufferBinding(
-    DxbcShaderStage Stage,
-    int DxbcSlot,
-    string GlslBlockName,
-    int BindingPoint,
-    int Vec4Count);
-
-internal sealed record GlslCombinedSamplerBinding(
-    DxbcShaderStage Stage,
-    int TextureSlot,
-    int SamplerSlot,
-    string GlslUniformName,
-    int TextureUnit,
-    DxbcResourceDimension Dimension,
-    bool IsShadowComparison,
-    bool IsMultisampled,
-    DxbcReturnType ReturnType)
-{
-    internal bool IsBindless => TextureUnit < 0;
-}
-
-internal sealed record GlslStorageBufferBinding(
-    DxbcShaderStage Stage,
-    int DxbcSlot,
-    bool IsUnorderedAccess,
-    bool IsAppendBuffer,
-    bool UsesTextureBuffer,
-    int BindingPoint,
-    int TextureUnit,
-    int CounterBindingPoint,
-    string GlslName,
-    uint ElementStride);
-
-internal sealed record GlslImageBinding(
-    int DxbcUavSlot,
-    int ImageUnit,
-    string GlslName,
-    DxbcResourceDimension Dimension,
-    DxbcReturnType ReturnType,
-    DxbcImageFormat Format,
-    bool IsReadWrite);
-
-internal sealed record GlslFragmentOutputBinding(
-    int TargetIndex,
-    string GlslOutputName);
-
-internal sealed record TranslatedGlslStage(
-    DxbcShaderStage Stage,
-    string GlslSource);
-
-internal sealed record DxbcGraphicsTranslationRequest(
-    byte[] VertexBytecode,
-    byte[]? FragmentBytecode,
-    GlslTargetProfile Profile,
-    byte[]? GeometryBytecode = null,
-    byte[]? HullBytecode = null,
-    byte[]? DomainBytecode = null,
-    bool ForceLayerArrayOutput = false,
-    bool HasAppendBuffer = false,
-    SharedTextureSlots? SharedFragmentTextures = null);
-
-internal sealed record TranslatedGraphicsProgram(
-    GlslTargetProfile Profile,
-    TranslatedGlslStage Vertex,
-    TranslatedGlslStage? Fragment,
-    TranslatedGlslStage? Geometry,
-    TranslatedGlslStage? TessControl,
-    TranslatedGlslStage? TessEvaluation,
-    bool UsesSynthesizedLayerGeometryShader,
-    IReadOnlyList<GlslVertexInputBinding> VertexInputs,
-    IReadOnlyList<GlslUniformBufferBinding> UniformBuffers,
-    IReadOnlyList<GlslCombinedSamplerBinding> CombinedSamplers,
-    IReadOnlyList<GlslStorageBufferBinding> StorageBuffers,
-    IReadOnlyList<GlslFragmentOutputBinding> FragmentOutputs,
-    bool WritesDepth,
-    int TessellationControlPoints);
-
-internal sealed record DxbcComputeTranslationRequest(
-    byte[] ComputeBytecode,
-    GlslTargetProfile Profile,
-    IReadOnlyDictionary<int, DxbcImageFormat>? UavTextureFormats = null);
-
-internal sealed record TranslatedComputeProgram(
-    GlslTargetProfile Profile,
-    TranslatedGlslStage Compute,
-    uint ThreadsX,
-    uint ThreadsY,
-    uint ThreadsZ,
-    IReadOnlyList<GlslUniformBufferBinding> UniformBuffers,
-    IReadOnlyList<GlslCombinedSamplerBinding> CombinedSamplers,
-    IReadOnlyList<GlslStorageBufferBinding> StorageBuffers,
-    IReadOnlyList<GlslImageBinding> Images);
-
-internal sealed class DxbcComputeTextureData
-{
-    public DxbcComputeTextureData(
-        int width,
-        int height,
-        int arraySize,
-        DxbcImageFormat format,
-        byte[] pixels,
-        int mipCount = 1)
-    {
-        Width = width;
-        Height = height;
-        ArraySize = arraySize;
-        Format = format;
-        Pixels = pixels ?? throw new ArgumentNullException(nameof(pixels));
-        MipCount = mipCount;
+        if (stage != DxbcShaderStage.Pixel) return false;
+        for (int i = 0; i < instructions.Count; i++)
+        {
+            if (instructions[i].Opcode == DxbcOpcode.Discard) return true;
+        }
+        return false;
     }
-
-    public int Width { get; }
-    public int Height { get; }
-    public int ArraySize { get; }
-    public int MipCount { get; }
-    public DxbcImageFormat Format { get; }
-    public byte[] Pixels { get; }
-}
-
-internal sealed class DxbcComputeBufferData
-{
-    public DxbcComputeBufferData(int count, int stride, byte[] data)
-    {
-        Count = count;
-        Stride = stride;
-        Data = data ?? throw new ArgumentNullException(nameof(data));
-    }
-
-    public int Count { get; }
-    public int Stride { get; }
-    public byte[] Data { get; }
-}
-
-internal readonly record struct DxbcComputeSamplerState(int FilterMode, int WrapMode);
-
-internal sealed class DxbcComputeResourceBindings
-{
-    public IReadOnlyDictionary<int, byte[]> ConstantBuffers { get; init; } = new Dictionary<int, byte[]>();
-    public IReadOnlyDictionary<int, DxbcComputeTextureData> InputTextures { get; init; } = new Dictionary<int, DxbcComputeTextureData>();
-    public IReadOnlyDictionary<int, DxbcComputeSamplerState> Samplers { get; init; } = new Dictionary<int, DxbcComputeSamplerState>();
-    public IReadOnlyDictionary<int, DxbcComputeBufferData> InputBuffers { get; init; } = new Dictionary<int, DxbcComputeBufferData>();
-    public IReadOnlyDictionary<int, DxbcComputeTextureData> OutputTextures { get; init; } = new Dictionary<int, DxbcComputeTextureData>();
-    public IReadOnlyDictionary<int, DxbcComputeBufferData> OutputBuffers { get; init; } = new Dictionary<int, DxbcComputeBufferData>();
 }

@@ -1,0 +1,158 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.SpirV;
+
+namespace AssetStudio.Avalonia.Services.Vulkan;
+
+internal static class VulkanExternalShaderCompiler
+{
+    // D3D registers are per stage and per register class. External vkd3d emits each module
+    // independently, so its sequential bindings can collide when linking VS and PS.
+    internal static void MapDxbcRegisters(byte[] module, DxbcProgram program)
+    {
+        var registers = new Dictionary<string, int>(StringComparer.Ordinal);
+        void Register(string name, int bank, int slot)
+        {
+            registers.Add(name, VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(program.Stage, bank, slot));
+        }
+        foreach (var cb in program.ConstantBuffers) Register($"cb{cb.Slot}_0", SpirVDescriptorBindings.CbvBank, cb.Slot);
+        foreach (var t in program.Resources) Register($"t{t.Slot}", SpirVDescriptorBindings.SrvBank, t.Slot);
+        foreach (var s in program.Samplers) Register($"s{s.Slot}", SpirVDescriptorBindings.SamplerBank, s.Slot);
+        foreach (var u in program.UnorderedAccessViews) Register($"u{u.Slot}", SpirVDescriptorBindings.UavBank, u.Slot);
+
+        var names = new Dictionary<uint, string>();
+        var words = MemoryMarshal.Cast<byte, uint>(module.AsSpan());
+        for (int pos = SpirVConstants.HeaderWordCount; pos < words.Length;)
+        {
+            int size = (int)(words[pos] >> 16);
+            if (size == 0 || size > words.Length - pos)
+            {
+                throw new InvalidDataException("Malformed translated SPIR-V.");
+            }
+            uint op = words[pos] & 0xFFFFu;
+            if (op == SpirVOp.Name && size >= 3)
+            {
+                if (!SpirVBinaryValidator.TryDecodeSpirVString(words.Slice(pos + 2, size - 2), requireNulTermination: true, out string decodedName, out _))
+                {
+                    throw new InvalidDataException("Malformed translated resource name.");
+                }
+                names[words[pos + 1]] = decodedName;
+            }
+            if (op == SpirVOp.Decorate && size == 4 && words[pos + 2] == SpirVDecoration.Binding)
+            {
+                if (!names.TryGetValue(words[pos + 1], out string? name) || !registers.Remove(name, out int binding))
+                {
+                    throw new InvalidDataException($"Cannot map translated descriptor '{name}' to a declared {program.Stage} register.");
+                }
+                words[pos + 3] = (uint)binding;
+            }
+            pos += size;
+        }
+    }
+
+    internal static bool TryFindExecutable(string baseName, out string? fullPath)
+    {
+        string[] extensions = OperatingSystem.IsWindows() ? [".exe", ".cmd", ".bat", ""] : [""];
+        var searchDirs = new List<string>();
+        string? pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (!string.IsNullOrEmpty(pathEnv))
+        {
+            searchDirs.AddRange(pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+        }
+        string? sdk = Environment.GetEnvironmentVariable("VULKAN_SDK");
+        if (!string.IsNullOrEmpty(sdk))
+        {
+            searchDirs.Add(Path.Combine(sdk, "Bin"));
+            searchDirs.Add(Path.Combine(sdk, "bin"));
+        }
+
+        foreach (string dir in searchDirs)
+        {
+            foreach (string ext in extensions)
+            {
+                string candidate = Path.Combine(dir, baseName + ext);
+                if (File.Exists(candidate))
+                {
+                    fullPath = candidate;
+                    return true;
+                }
+            }
+        }
+        fullPath = null;
+        return false;
+    }
+
+    internal static byte[] CompileExternal(
+        byte[] source,
+        PreviewShaderIrFormat format,
+        ShaderPreviewProgramKind stage,
+        VulkanShaderTargetProfile profile,
+        string compilerExecutable)
+    {
+        string suffix = stage switch
+        {
+            ShaderPreviewProgramKind.Vertex => "vert",
+            ShaderPreviewProgramKind.Pixel => "frag",
+            ShaderPreviewProgramKind.Geometry => "geom",
+            ShaderPreviewProgramKind.Hull => "tesc",
+            ShaderPreviewProgramKind.Domain => "tese",
+            ShaderPreviewProgramKind.Compute => "comp",
+            _ => throw new NotSupportedException($"Unknown shader stage {stage}.")
+        };
+        bool dxbc = format == PreviewShaderIrFormat.Dxbc;
+        var directory = Directory.CreateTempSubdirectory("AssetStudioShader-");
+        try
+        {
+            string input = Path.Combine(directory.FullName, dxbc ? "shader.dxbc" : "shader." + suffix);
+            string output = Path.Combine(directory.FullName, "shader.spv");
+            File.WriteAllBytes(input, source);
+            var start = new ProcessStartInfo(compilerExecutable)
+            {
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                WorkingDirectory = directory.FullName,
+                RedirectStandardError = true,
+                RedirectStandardOutput = true
+            };
+            string[] options = dxbc
+                ? ["-x", "dxbc-tpf", "-b", "spirv-binary"]
+                : ["-V", "--target-env", profile.GlslangTargetEnv, "-S", suffix];
+            foreach (string arg in options) start.ArgumentList.Add(arg);
+            start.ArgumentList.Add("-o");
+            start.ArgumentList.Add(output);
+            start.ArgumentList.Add(input);
+            using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {compilerExecutable}.");
+            var errors = process.StandardError.ReadToEndAsync();
+            var messages = process.StandardOutput.ReadToEndAsync();
+            if (!process.WaitForExit(30000))
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit();
+                throw new TimeoutException($"{Path.GetFileName(compilerExecutable)} exceeded 30 seconds.");
+            }
+            if (process.ExitCode != 0 || !File.Exists(output))
+            {
+                throw new InvalidDataException($"{Path.GetFileName(compilerExecutable)} failed for {stage}: {errors.GetAwaiter().GetResult()} {messages.GetAwaiter().GetResult()}");
+            }
+            byte[] bytes = File.ReadAllBytes(output);
+            if (bytes.Length < SpirVConstants.HeaderByteSize || bytes.Length % 4 != 0 || !bytes.AsSpan().StartsWith("\x03\x02#\x07"u8))
+            {
+                throw new InvalidDataException("Shader compiler did not produce a SPIR-V module.");
+            }
+            return bytes;
+        }
+        catch (Win32Exception ex)
+        {
+            throw new NotSupportedException($"Vulkan {format} translation could not execute {compilerExecutable}.", ex);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+}
