@@ -211,6 +211,9 @@ public sealed class Scene3DSpatialOverlayBuffer : IDisposable
 
     private void AppendColliderOverlays(Scene3DColliderIndex index, bool includeTriggers, bool includeInactive, uint visibleLayerMask = uint.MaxValue)
     {
+        using var read = index.AcquireRead(includeOverlay: false);
+        if (!read.IsAcquired) return;
+
         var solidColor = new Vector3(0.22f, 0.92f, 0.42f);
         var triggerColor = new Vector3(1.00f, 0.72f, 0.16f);
         var meshColor = new Vector3(0.24f, 0.85f, 0.96f);

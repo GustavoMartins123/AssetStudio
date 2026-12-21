@@ -1362,7 +1362,9 @@ public sealed class Scene3DColliderIndex : IDisposable
     private int _nodeCount;
     private long _totalMeshTriangles;
     private readonly bool _hasVisualFallbackEntries;
-    private int _disposed;
+
+    // The sign bit closes admission. The other bits count readers still using pooled buffers.
+    private int _readState;
 
     // On-demand memory-less proximity-windowed visual-mesh collision bubble (0 bytes when OFF)
     private readonly object _bubbleSync = new();
@@ -1400,7 +1402,14 @@ public sealed class Scene3DColliderIndex : IDisposable
     public int LastVisualMeshBubbleBuiltTerrainCount => Volatile.Read(ref _lastVisualMeshBubbleBuiltTerrainCount);
     public Vector3 VisualMeshBubbleCenter => _visualBubbleCenter;
     public float VisualMeshBubbleRadius => _visualBubbleRadius;
-    public long VisualMeshBubbleRetainedBytes => Volatile.Read(ref _visualMeshOverlay)?.EstimatedRetainedBytes ?? 0L;
+    public long VisualMeshBubbleRetainedBytes
+    {
+        get
+        {
+            using var read = AcquireRead(includeOverlay: true);
+            return read.Overlay?.EstimateLocalBytes() ?? 0L;
+        }
+    }
     public int BoxCount => _boxCount;
     public int SphereCount => _sphereCount;
     public int CapsuleCount => _capsuleCount;
@@ -1410,7 +1419,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     public int UniqueTerrainAssetCount => _terrainAssetCount;
     public long TotalMeshColliderTriangles => _totalMeshTriangles;
     public int LbvhNodeCount => _nodeCount;
-    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+    public bool IsDisposed => Volatile.Read(ref _readState) < 0;
     public Vector3 BoundsMin { get; private set; }
     public Vector3 BoundsMax { get; private set; }
 
@@ -1418,38 +1427,93 @@ public sealed class Scene3DColliderIndex : IDisposable
     {
         get
         {
-            if (IsDisposed) return 0L;
-            long bytes =
-                (long)_colliderCount * (6 * sizeof(float) + 3 * sizeof(byte) + 2 * sizeof(int))
-                + (long)_boxCount * Unsafe.SizeOf<Scene3DBoxColliderData>()
-                + (long)_sphereCount * Unsafe.SizeOf<Scene3DSphereColliderData>()
-                + (long)_capsuleCount * Unsafe.SizeOf<Scene3DCapsuleColliderData>()
-                + (long)_meshInstanceCount * Unsafe.SizeOf<Scene3DMeshColliderInstanceData>()
-                + (long)_terrainInstanceCount * Unsafe.SizeOf<Scene3DTerrainColliderInstanceData>()
-                + (long)_nodeCount * Unsafe.SizeOf<Scene3DLbvhNode>()
-                + (long)_colliderCount * sizeof(int);
-
-            if (_meshBvhs != null)
-            {
-                for (int i = 0; i < _meshBvhCount; i++)
-                {
-                    bytes += _meshBvhs[i]?.EstimatedRetainedBytes ?? 0L;
-                }
-            }
-            if (_terrainAssets != null)
-            {
-                for (int i = 0; i < _terrainAssetCount; i++)
-                {
-                    bytes += _terrainAssets[i]?.EstimatedRetainedBytes ?? 0L;
-                }
-            }
-            var overlay = Volatile.Read(ref _visualMeshOverlay);
-            if (overlay != null)
-            {
-                bytes += overlay.EstimatedRetainedBytes;
-            }
-            return bytes;
+            using var read = AcquireRead(includeOverlay: true);
+            if (!read.IsAcquired) return 0L;
+            return EstimateLocalBytes() + (read.Overlay?.EstimateLocalBytes() ?? 0L);
         }
+    }
+
+    private long EstimateLocalBytes()
+    {
+        long bytes =
+            (long)_colliderCount * (6 * sizeof(float) + 3 * sizeof(byte) + 2 * sizeof(int))
+            + (long)_boxCount * Unsafe.SizeOf<Scene3DBoxColliderData>()
+            + (long)_sphereCount * Unsafe.SizeOf<Scene3DSphereColliderData>()
+            + (long)_capsuleCount * Unsafe.SizeOf<Scene3DCapsuleColliderData>()
+            + (long)_meshInstanceCount * Unsafe.SizeOf<Scene3DMeshColliderInstanceData>()
+            + (long)_terrainInstanceCount * Unsafe.SizeOf<Scene3DTerrainColliderInstanceData>()
+            + (long)_nodeCount * Unsafe.SizeOf<Scene3DLbvhNode>()
+            + (long)_colliderCount * sizeof(int);
+
+        if (_meshBvhs != null)
+        {
+            for (int i = 0; i < _meshBvhCount; i++)
+            {
+                bytes += _meshBvhs[i]?.EstimatedRetainedBytes ?? 0L;
+            }
+        }
+        if (_terrainAssets != null)
+        {
+            for (int i = 0; i < _terrainAssetCount; i++)
+            {
+                bytes += _terrainAssets[i]?.EstimatedRetainedBytes ?? 0L;
+            }
+        }
+        return bytes;
+    }
+
+    // Capture the overlay once for a whole query. An evicted overlay is retired immediately,
+    // but cannot return its arrays to the pool while a reader is traversing its LBVH.
+    internal readonly ref struct ReadLease
+    {
+        private readonly Scene3DColliderIndex? _owner;
+
+        internal ReadLease(Scene3DColliderIndex owner, bool includeOverlay)
+        {
+            _owner = owner.TryEnterRead() ? owner : null;
+            Overlay = null;
+            if (_owner == null || !includeOverlay) return;
+
+            while (Volatile.Read(ref owner._visualMeshOverlay) is { } overlay)
+            {
+                if (overlay.TryEnterRead())
+                {
+                    Overlay = overlay;
+                    break;
+                }
+                // A concurrent swap retired the pointer before we could retain it.
+                if (ReferenceEquals(overlay, Volatile.Read(ref owner._visualMeshOverlay))) break;
+            }
+        }
+
+        internal bool IsAcquired => _owner != null;
+        internal Scene3DColliderIndex? Overlay { get; }
+
+        public void Dispose()
+        {
+            Overlay?.ExitRead();
+            _owner?.ExitRead();
+        }
+    }
+
+    internal ReadLease AcquireRead(bool includeOverlay) => new(this, includeOverlay);
+
+    private bool TryEnterRead()
+    {
+        int state = Volatile.Read(ref _readState);
+        while (state >= 0)
+        {
+            int previous = Interlocked.CompareExchange(ref _readState, state + 1, state);
+            if (previous == state) return true;
+            state = previous;
+        }
+        return false;
+    }
+
+    private void ExitRead()
+    {
+        if (Interlocked.Decrement(ref _readState) == int.MinValue)
+            ReleaseBuffers();
     }
 
     internal Scene3DColliderIndex(
@@ -2269,7 +2333,7 @@ public sealed class Scene3DColliderIndex : IDisposable
     }
 
     /// <summary>
-    /// Deterministically releases 100% of visual-mesh proximity collision buffers back to the shared pool.
+    /// Detaches the bubble immediately and returns its buffers when the last active query finishes.
     /// </summary>
     public void ClearVisualMeshProximityBubble()
         => ClearVisualMeshProximityBubbleCore(bumpVersion: true);
@@ -2310,7 +2374,8 @@ public sealed class Scene3DColliderIndex : IDisposable
     {
         ArgumentNullException.ThrowIfNull(destination);
         destination.Clear();
-        if (IsDisposed)
+        using var read = AcquireRead(filter.IncludeVisualFallback || filter.OnlyVisualFallback);
+        if (!read.IsAcquired)
         {
             return 0;
         }
@@ -2331,8 +2396,7 @@ public sealed class Scene3DColliderIndex : IDisposable
             AppendDepthOcclusionTrianglesFromIndex(this, destination, filter, hasRegion, rMin, rMax);
         }
 
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
-        if (overlay != null && !overlay.IsDisposed)
+        if (read.Overlay is { } overlay)
         {
             AppendDepthOcclusionTrianglesFromIndex(overlay, destination, filter, hasRegion, rMin, rMax);
         }
@@ -2983,8 +3047,23 @@ public sealed class Scene3DColliderIndex : IDisposable
     /// </summary>
     public int QueryAabb(Vector3 min, Vector3 max, Span<int> results, ColliderQueryFilter filter)
     {
-        if (IsDisposed || results.IsEmpty) return 0;
+        if (results.IsEmpty) return 0;
+        using var read = AcquireRead(filter.IncludeVisualFallback || filter.OnlyVisualFallback);
+        if (!read.IsAcquired) return 0;
 
+        int written = QueryLocalAabb(min, max, results, filter);
+        if (read.Overlay is { } overlay && written < results.Length)
+        {
+            int overlayWritten = overlay.QueryLocalAabb(min, max, results.Slice(written), filter);
+            for (int i = 0; i < overlayWritten; i++)
+                results[written + i] += _colliderCount;
+            written += overlayWritten;
+        }
+        return written;
+    }
+
+    private int QueryLocalAabb(Vector3 min, Vector3 max, Span<int> results, ColliderQueryFilter filter)
+    {
         int written = 0;
         bool queryPrimary = _nodeCount > 0 && (!filter.OnlyVisualFallback || _hasVisualFallbackEntries);
         if (queryPrimary)
@@ -3041,17 +3120,6 @@ public sealed class Scene3DColliderIndex : IDisposable
             }
         }
 
-        var overlay = Volatile.Read(ref _visualMeshOverlay);
-        if (overlay != null && !overlay.IsDisposed && (filter.IncludeVisualFallback || filter.OnlyVisualFallback) && written < results.Length)
-        {
-            int overlayWritten = overlay.QueryAabb(min, max, results.Slice(written), filter);
-            for (int i = 0; i < overlayWritten; i++)
-            {
-                results[written + i] += _colliderCount;
-            }
-            written += overlayWritten;
-        }
-
         return written;
     }
 
@@ -3064,10 +3132,21 @@ public sealed class Scene3DColliderIndex : IDisposable
         out Vector3 terrainNormal,
         ColliderQueryFilter filter)
     {
+        using var read = AcquireRead(filter.IncludeVisualFallback || filter.OnlyVisualFallback);
+        if (!read.IsAcquired)
+        {
+            terrainY = float.NegativeInfinity;
+            terrainNormal = Vector3.UnitY;
+            return false;
+        }
+        return SampleTerrainHeightCore(worldPos, out terrainY, out terrainNormal, filter, read.Overlay);
+    }
+
+    private bool SampleTerrainHeightCore(Vector3 worldPos, out float terrainY, out Vector3 terrainNormal,
+        ColliderQueryFilter filter, Scene3DColliderIndex? overlay)
+    {
         terrainY = float.NegativeInfinity;
         terrainNormal = Vector3.UnitY;
-        if (IsDisposed)
-            return false;
 
         bool hit = false;
         float bestY = float.NegativeInfinity;
@@ -3104,8 +3183,7 @@ public sealed class Scene3DColliderIndex : IDisposable
             }
         }
 
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
-        if (overlay != null && !overlay.IsDisposed && overlay.SampleTerrainHeight(worldPos, out float visY, out var visN, filter) && visY > bestY)
+        if (overlay != null && overlay.SampleTerrainHeightCore(worldPos, out float visY, out var visN, filter, null) && visY > bestY)
         {
             bestY = visY;
             bestNormal = visN;
@@ -3131,12 +3209,17 @@ public sealed class Scene3DColliderIndex : IDisposable
         ColliderQueryFilter filter)
     {
         hit = default;
-        if (IsDisposed || maxDistance <= 0f)
-            return false;
+        if (maxDistance <= 0f) return false;
+        using var read = AcquireRead(filter.IncludeVisualFallback || filter.OnlyVisualFallback);
+        return read.IsAcquired && RaycastCore(origin, direction, maxDistance, out hit, filter, read.Overlay);
+    }
 
+    private bool RaycastCore(Vector3 origin, Vector3 direction, float maxDistance, out ColliderRaycastHit hit,
+        ColliderQueryFilter filter, Scene3DColliderIndex? overlay)
+    {
+        hit = default;
         bool hasPrimary = _nodeCount > 0 && (!filter.OnlyVisualFallback || _hasVisualFallbackEntries);
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
-        if (!hasPrimary && (overlay == null || overlay.IsDisposed || overlay._nodeCount <= 0))
+        if (!hasPrimary && (overlay == null || overlay._nodeCount <= 0))
             return false;
 
         float dirLenSq = direction.LengthSquared();
@@ -3272,7 +3355,7 @@ public sealed class Scene3DColliderIndex : IDisposable
             }
         }
 
-        if (overlay != null && overlay.Raycast(origin, dir, bestDist, out var visHit, filter) && visHit.Distance < bestDist)
+        if (overlay != null && overlay.RaycastCore(origin, dir, bestDist, out var visHit, filter, null) && visHit.Distance < bestDist)
         {
             bestDist = visHit.Distance;
             bestPoint = visHit.Point;
@@ -3300,8 +3383,10 @@ public sealed class Scene3DColliderIndex : IDisposable
         Span<ColliderContact> outContacts,
         ColliderQueryFilter filter)
     {
-        if (IsDisposed || outContacts.IsEmpty || capsuleRadius <= 0f)
+        if (outContacts.IsEmpty || capsuleRadius <= 0f)
             return 0;
+        using var read = AcquireRead(filter.IncludeVisualFallback || filter.OnlyVisualFallback);
+        if (!read.IsAcquired) return 0;
 
         int contactCount = 0;
         if (_nodeCount > 0 && (!filter.OnlyVisualFallback || _hasVisualFallbackEntries))
@@ -3309,8 +3394,7 @@ public sealed class Scene3DColliderIndex : IDisposable
             ComputeCapsuleContactsInto(capsuleP0, capsuleP1, capsuleRadius, outContacts, ref contactCount, filter, colliderIndexOffset: 0);
         }
 
-        var overlay = (filter.IncludeVisualFallback || filter.OnlyVisualFallback) ? Volatile.Read(ref _visualMeshOverlay) : null;
-        if (overlay != null && !overlay.IsDisposed && overlay._nodeCount > 0)
+        if (read.Overlay is { } overlay && overlay._nodeCount > 0)
         {
             overlay.ComputeCapsuleContactsInto(capsuleP0, capsuleP1, capsuleRadius, outContacts, ref contactCount, filter, colliderIndexOffset: _colliderCount);
         }
@@ -3327,9 +3411,6 @@ public sealed class Scene3DColliderIndex : IDisposable
         ColliderQueryFilter filter,
         int colliderIndexOffset)
     {
-        if (IsDisposed || _nodeCount <= 0)
-            return;
-
         var pad = new Vector3(capsuleRadius + 1e-4f);
         var qMin = Vector3.Min(capsuleP0, capsuleP1) - pad;
         var qMax = Vector3.Max(capsuleP0, capsuleP1) + pad;
@@ -4582,10 +4663,16 @@ public sealed class Scene3DColliderIndex : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        int previous = Interlocked.Or(ref _readState, int.MinValue);
+        if (previous < 0) return;
 
         ClearVisualMeshProximityBubble();
+        if (previous == 0)
+            ReleaseBuffers();
+    }
 
+    private void ReleaseBuffers()
+    {
         ReturnPool(ref _minX);
         ReturnPool(ref _minY);
         ReturnPool(ref _minZ);
