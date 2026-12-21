@@ -1147,7 +1147,22 @@ public sealed class ExportPreparationService
         int maxDegreeOfParallelism,
         int maxSourceFilesPerBatch,
         long maxAssetBytesPerBatch,
-        Action<LazyExportSourceBatch, int>? onBatchLoaded)
+        Action<LazyExportSourceBatch, int>? onBatchLoaded) =>
+        CreateBatchExportOptions(
+            uiProgressCallback,
+            maxDegreeOfParallelism,
+            maxSourceFilesPerBatch,
+            maxAssetBytesPerBatch,
+            onBatchLoaded,
+            sourceFilesLocked: false);
+
+    internal AssetBatchExportOptions CreateBatchExportOptions(
+        Action<int>? uiProgressCallback,
+        int maxDegreeOfParallelism,
+        int maxSourceFilesPerBatch,
+        long maxAssetBytesPerBatch,
+        Action<LazyExportSourceBatch, int>? onBatchLoaded,
+        bool sourceFilesLocked)
     {
         var assetsManager = _host.GetAssetsManager();
         return new AssetBatchExportOptions
@@ -1183,7 +1198,8 @@ public sealed class ExportPreparationService
             CurrentExportWriteIntervalMs = AssetExportService.DefaultCurrentExportWriteIntervalMs,
             UiProgressIntervalMs = AssetExportService.DefaultExportUiProgressIntervalMs,
             OnBatchLoaded = onBatchLoaded,
-            ThrowOnCancellation = false
+            ThrowOnCancellation = false,
+            SourceFilesLocked = sourceFilesLocked
         };
     }
 

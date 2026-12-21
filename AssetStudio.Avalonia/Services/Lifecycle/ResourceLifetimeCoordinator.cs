@@ -171,14 +171,25 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
         host.FlushAvatarPreviewSettingsSave();
 
+        bool deferFinalDispose;
         if (_uiDispatcher.CheckAccess())
         {
-            CompleteTeardownStages4To6(host, useAsyncSessionDispose: false);
+            deferFinalDispose = CompleteTeardownStages4To6(host, useAsyncSessionDispose: true);
         }
         else
         {
-            await _uiDispatcher.InvokeAsync(() =>
-                CompleteTeardownStages4To6(host, useAsyncSessionDispose: false)).ConfigureAwait(false);
+            deferFinalDispose = await _uiDispatcher.InvokeAsync(() =>
+                CompleteTeardownStages4To6(host, useAsyncSessionDispose: true)).ConfigureAwait(false);
+        }
+
+        if (deferFinalDispose && host.ProjectSessionScope != null)
+        {
+            await host.ProjectSessionScope.DisposeAsync().ConfigureAwait(false);
+            host.OwnedCompositionRoot?.Dispose();
+            AsyncTaskObserver.Observe(
+                ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(
+                    clearSharedCaches: !ActiveSessionRegistry.HasActiveSessions),
+                "post-close-memory-reclaim");
         }
 
         return true;
@@ -244,7 +255,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         host.CancelRequestCoordinators();
     }
 
-    private void CompleteTeardownStages4To6(IResourceLifetimeTeardownHost host, bool useAsyncSessionDispose)
+    private bool CompleteTeardownStages4To6(IResourceLifetimeTeardownHost host, bool useAsyncSessionDispose)
     {
         // Stage 4: Dispose previews, workspace tabs/UX, native GPU renderers, timers, audio/video, and docked editors.
         _onTeardownStage?.Invoke("dispose-previews");
@@ -293,12 +304,10 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         {
             if (useAsyncSessionDispose)
             {
-                AsyncTaskObserver.Observe(host.ProjectSessionScope.DisposeAsync().AsTask(), "project-session-scope-dispose");
+                return true;
             }
-            else
-            {
-                host.ProjectSessionScope.Dispose();
-            }
+
+            host.ProjectSessionScope.Dispose();
         }
         else
         {
@@ -313,6 +322,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
             ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(
                 clearSharedCaches: !ActiveSessionRegistry.HasActiveSessions),
             "post-close-memory-reclaim");
+        return false;
     }
 
     private static async Task AwaitTaskBoundedAsync(

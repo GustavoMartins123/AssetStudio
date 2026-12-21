@@ -400,6 +400,8 @@ namespace AssetStudio.Modding
                     acquiredLocks.Add(ResourceAccessCoordinator.Shared.AcquireWrite(sortedLockKeys[i], cancellationToken));
                 }
 
+                using var ownedKeyScope = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(sortedLockKeys);
+
                 foreach (var group in groups)
             {
                 cancellationToken.ThrowIfCancellationRequested();

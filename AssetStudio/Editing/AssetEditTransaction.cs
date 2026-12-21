@@ -1176,6 +1176,8 @@ public static class AssetEditTransaction
         using var transactionFileLeases = await ResourceAccessCoordinator.Shared
             .AcquireManyAsync(transactionFileKeys, cancellationToken)
             .ConfigureAwait(false);
+        using var ownedTransactionKeys = ResourceAccessCoordinator.Shared
+            .PushOwnedKeyScope(transactionFileKeys.Select(static k => k.Key));
 
         try
         {
@@ -2086,6 +2088,7 @@ public static class AssetEditTransaction
 
                 RollbackOutcome outcome;
                 using (await ResourceAccessCoordinator.Shared.AcquireManyAsync(recoveryFileKeys, cancellationToken).ConfigureAwait(false))
+                using (ResourceAccessCoordinator.Shared.PushOwnedKeyScope(recoveryFileKeys.Select(static k => k.Key)))
                 {
                     outcome = ExecuteRollbackCore(
                         boundJournal,

@@ -21,6 +21,7 @@ public sealed class ResourceAccessCoordinator
 
     private readonly object _tableLock = new();
     private readonly Dictionary<string, KeyEntry> _entries = new(KeyComparer);
+    private readonly AsyncLocal<HeldKeyNode?> _ownedKeys = new();
 
     public int TrackedKeyCount
     {
@@ -66,6 +67,70 @@ public sealed class ResourceAccessCoordinator
 
     public IDisposable AcquireWrite(string key, CancellationToken cancellationToken = default)
         => AcquireCoreSync(key, exclusive: true, cancellationToken);
+
+    public IDisposable PushOwnedKeyScope(string key)
+    {
+        ValidateKey(key);
+        var previous = _ownedKeys.Value;
+        var node = new HeldKeyNode(this, key, previous);
+        _ownedKeys.Value = node;
+        return new OwnedKeyScope(this, node, previous);
+    }
+
+    public IDisposable PushOwnedKeyScope(IEnumerable<string> keys)
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        var previous = _ownedKeys.Value;
+        var current = previous;
+        List<HeldKeyNode>? added = null;
+        foreach (var key in keys)
+        {
+            ValidateKey(key);
+            var node = new HeldKeyNode(this, key, current);
+            added ??= new List<HeldKeyNode>();
+            added.Add(node);
+            current = node;
+        }
+
+        if (added == null)
+        {
+            return NoOpLease.Instance;
+        }
+
+        _ownedKeys.Value = current;
+        return new OwnedKeyScope(this, added, current!, previous);
+    }
+
+    public bool IsKeyOwnedInCurrentFlow(string key)
+    {
+        ValidateKey(key);
+        var node = _ownedKeys.Value;
+        while (node != null)
+        {
+            if (Volatile.Read(ref node.Released) == 0
+                && ReferenceEquals(node.Owner, this)
+                && KeyComparer.Equals(node.Key, key))
+            {
+                return true;
+            }
+
+            node = node.Parent;
+        }
+
+        return false;
+    }
+
+    public IDisposable AcquireReadIfNotOwnedInFlow(string key, CancellationToken cancellationToken = default)
+    {
+        ValidateKey(key);
+        if (IsKeyOwnedInCurrentFlow(key))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return NoOpLease.Instance;
+        }
+
+        return AcquireRead(key, cancellationToken);
+    }
 
     public async ValueTask<IDisposable> AcquireManyAsync(
         IReadOnlyList<(string Key, bool Exclusive)> keys,
@@ -550,6 +615,72 @@ public sealed class ResourceAccessCoordinator
             for (var i = leases.Length - 1; i >= 0; i--)
             {
                 leases[i].Dispose();
+            }
+        }
+    }
+
+    private sealed class HeldKeyNode
+    {
+        public HeldKeyNode(ResourceAccessCoordinator owner, string key, HeldKeyNode? parent)
+        {
+            Owner = owner;
+            Key = key;
+            Parent = parent;
+        }
+
+        public ResourceAccessCoordinator Owner { get; }
+        public string Key { get; }
+        public HeldKeyNode? Parent { get; }
+        public int Released;
+    }
+
+    private sealed class OwnedKeyScope : IDisposable
+    {
+        private ResourceAccessCoordinator? _owner;
+        private readonly HeldKeyNode? _singleNode;
+        private readonly List<HeldKeyNode>? _nodes;
+        private readonly HeldKeyNode _head;
+        private readonly HeldKeyNode? _previous;
+
+        public OwnedKeyScope(ResourceAccessCoordinator owner, HeldKeyNode node, HeldKeyNode? previous)
+        {
+            _owner = owner;
+            _singleNode = node;
+            _head = node;
+            _previous = previous;
+        }
+
+        public OwnedKeyScope(ResourceAccessCoordinator owner, List<HeldKeyNode> nodes, HeldKeyNode head, HeldKeyNode? previous)
+        {
+            _owner = owner;
+            _nodes = nodes;
+            _head = head;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner == null)
+            {
+                return;
+            }
+
+            if (_singleNode != null)
+            {
+                Volatile.Write(ref _singleNode.Released, 1);
+            }
+            else if (_nodes != null)
+            {
+                for (var i = _nodes.Count - 1; i >= 0; i--)
+                {
+                    Volatile.Write(ref _nodes[i].Released, 1);
+                }
+            }
+
+            if (ReferenceEquals(owner._ownedKeys.Value, _head))
+            {
+                owner._ownedKeys.Value = _previous;
             }
         }
     }

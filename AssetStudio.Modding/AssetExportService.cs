@@ -110,6 +110,7 @@ namespace AssetStudio.Modding
         public bool WriteErrorReportOnCompletion { get; init; }
         public IReadOnlyList<string>? LoggedErrors { get; init; }
         public bool ThrowOnCancellation { get; init; }
+        public bool SourceFilesLocked { get; init; }
     }
 
     public class ExportProgressTracker
@@ -1879,8 +1880,8 @@ namespace AssetStudio.Modding
                             {
                                 using var decodeGate = conversionContext.AcquireDecodeGate(asset.Type, mode, options.ExportOptions);
                                 var exportSourcePath = GetAssetSourcePath(asset);
-                                using var sourceReadLease = IsPhysicalFilePath(exportSourcePath)
-                                    ? ResourceAccessCoordinator.Shared.AcquireRead(ResourceAccessCoordinator.FileKey(exportSourcePath), cancellationToken)
+                                using var sourceReadLease = !options.SourceFilesLocked && IsPhysicalFilePath(exportSourcePath)
+                                    ? ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(ResourceAccessCoordinator.FileKey(exportSourcePath), cancellationToken)
                                     : null;
                                 var exportPath = GetExportDirectory(savePath, asset, options.ExportOptions.AssetGrouping);
                                 if (options.CustomItemExporter != null || options.ConvertAssetExporter != null || mode != ExportMode.Convert)

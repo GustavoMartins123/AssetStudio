@@ -279,8 +279,69 @@ namespace AssetStudio.Avalonia.Services
             TaskCompletionSource tcs)
         {
             AsyncTaskObserver.Observe(
-                Task.Run(() => ExecuteIsolated(teardownAction, onCompleted, timeoutMs, tcs)),
+                Task.Run(() => ExecutePostDisposeIsolated(teardownAction, onCompleted, timeoutMs, tcs)),
                 "VideoPlayerTeardownQueue.PostDisposeTeardown");
+        }
+
+        private static void ExecutePostDisposeIsolated(
+            Action teardownAction,
+            Action? onCompleted,
+            int timeoutMs,
+            TaskCompletionSource tcs)
+        {
+            try
+            {
+                if (timeoutMs > 0)
+                {
+                    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var thread = new Thread(() =>
+                    {
+                        try
+                        {
+                            teardownAction();
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Debug($"Suppressed exception in video teardown action: {ex.Message}");
+                        }
+                        finally
+                        {
+                            done.TrySetResult();
+                        }
+                    })
+                    {
+                        Name = "AssetStudio.VideoPostDisposeTeardown",
+                        IsBackground = true
+                    };
+                    thread.Start();
+
+                    if (!done.Task.Wait(timeoutMs))
+                    {
+                        Logger.Warning($"Video teardown action exceeded {timeoutMs}ms timeout; abandoning post-dispose teardown thread.");
+                    }
+                }
+                else
+                {
+                    teardownAction();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Unexpected exception in video teardown wrapper: {ex.Message}");
+            }
+            finally
+            {
+                try
+                {
+                    onCompleted?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Unexpected exception in video teardown completion callback: {ex.Message}");
+                }
+
+                tcs.TrySetResult();
+            }
         }
 
         private void ExecuteIsolated(

@@ -87,9 +87,17 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
     private sealed class RecordingTeardownHost : IResourceLifetimeTeardownHost
     {
         private readonly List<string> _events;
-        public RecordingTeardownHost(List<string> events, AssetLoadingService loadingService, MainWindowViewModel vm, AssetsManager assetsManager, SQLiteProjectIndexCache sqliteCache)
+        private readonly ProjectSessionScope? _projectSessionScope;
+        public RecordingTeardownHost(
+            List<string> events,
+            AssetLoadingService loadingService,
+            MainWindowViewModel vm,
+            AssetsManager assetsManager,
+            SQLiteProjectIndexCache sqliteCache,
+            ProjectSessionScope? projectSessionScope = null)
         {
             _events = events;
+            _projectSessionScope = projectSessionScope;
             LoadingService = loadingService;
             ViewModel = vm;
             AssetsManager = assetsManager;
@@ -106,7 +114,7 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         public SQLiteProjectIndexCache SqliteCache { get; }
         public ProjectSessionCoordinatorService ProjectSessionCoordinatorService { get; }
         public PreviewResolutionCoordinatorService PreviewResolutionCoordinatorService { get; }
-        public ProjectSessionScope? ProjectSessionScope => null;
+        public ProjectSessionScope? ProjectSessionScope => _projectSessionScope;
         public WorkspaceScope? WorkspaceScope => null;
         public RenderDeviceScope? RenderDeviceScope => null;
         public ApplicationCompositionRoot? OwnedCompositionRoot => null;
@@ -1304,5 +1312,384 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         var moddingCoordinator = new ModdingCoordinator();
         Assert.Throws<InvalidOperationException>(() => moddingCoordinator.ResolveBatchQueue());
         Assert.Same(sessionA.ProjectSession.ModBatchQueue, moddingCoordinator.ResolveBatchQueue(explicitQueue: sessionA.ProjectSession.ModBatchQueue));
+    }
+
+    [Fact]
+    public async Task ResourceAccessCoordinator_OwnedKeyScope_PreventsNestedReadDeadlockWhileStayingNonReentrantAndBlockingExternalCallers()
+    {
+        var coordinator = new ResourceAccessCoordinator();
+        const string key = "file:owned-scope-test";
+
+        // Direct AcquireRead/AcquireWrite remain strictly non-reentrant even inside an owned-key scope.
+        var writeLease = await coordinator.AcquireWriteAsync(key);
+        Task<IDisposable> reentrantRead;
+        Task<IDisposable> reentrantWrite;
+        Task externalAcquire;
+        var staleFlowReadOk = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopeReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopeDisposed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task capturedFlowTask;
+
+        using (var scope = coordinator.PushOwnedKeyScope(new[] { key }))
+        {
+            Assert.True(coordinator.IsKeyOwnedInCurrentFlow(key));
+
+            // Nested AcquireReadIfNotOwnedInFlow succeeds in the same flow and child Task.Run.
+            using (coordinator.AcquireReadIfNotOwnedInFlow(key))
+            {
+            }
+
+            await Task.Run(() =>
+            {
+                using (coordinator.AcquireReadIfNotOwnedInFlow(key))
+                {
+                }
+            }).WaitAsync(TimeSpan.FromSeconds(5));
+
+            capturedFlowTask = Task.Run(async () =>
+            {
+                scopeReady.SetResult();
+                await scopeDisposed.Task;
+                staleFlowReadOk.SetResult(coordinator.IsKeyOwnedInCurrentFlow(key));
+            });
+
+            await scopeReady.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            reentrantRead = coordinator.AcquireReadAsync(key).AsTask();
+            reentrantWrite = coordinator.AcquireWriteAsync(key).AsTask();
+
+            // An external flow without the ambient scope still blocks on AcquireReadIfNotOwnedInFlow.
+            using (ExecutionContext.SuppressFlow())
+            {
+                externalAcquire = Task.Run(() =>
+                {
+                    Assert.False(coordinator.IsKeyOwnedInCurrentFlow(key));
+                    using (coordinator.AcquireReadIfNotOwnedInFlow(key))
+                    {
+                    }
+                });
+            }
+
+            await Task.Delay(40);
+            Assert.False(reentrantRead.IsCompleted);
+            Assert.False(reentrantWrite.IsCompleted);
+            Assert.False(externalAcquire.IsCompleted);
+
+            // Dispose the scope before releasing the write lease; a captured child flow must not see Released nodes as owned.
+            scope.Dispose();
+            scopeDisposed.SetResult();
+            Assert.False(coordinator.IsKeyOwnedInCurrentFlow(key));
+            Assert.False(await staleFlowReadOk.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            await capturedFlowTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        writeLease.Dispose();
+        using (await reentrantRead.WaitAsync(TimeSpan.FromSeconds(5))) { }
+        using (await reentrantWrite.WaitAsync(TimeSpan.FromSeconds(5))) { }
+        await externalAcquire.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, coordinator.TrackedKeyCount);
+    }
+
+    [Fact]
+    public async Task EditingCoordinator_And_ModBatchQueueService_CompleteRealBundleEditsWithoutSelfDeadlock()
+    {
+        using var temp = new TempTestDir("bundle-edit-no-deadlock");
+        var bundleCopy = Path.Combine(temp.Root, "fixture");
+        File.Copy(FixtureBundlePath, bundleCopy);
+
+        string entryName;
+        long textAssetPathId;
+        string textAssetName;
+        using (var manager = new AssetsManager())
+        {
+            manager.LoadFiles(bundleCopy);
+            var sf = Assert.Single(manager.assetsFileList);
+            entryName = sf.fileName;
+            var textAsset = sf.Objects.OfType<TextAsset>().First();
+            textAssetPathId = textAsset.m_PathID;
+            textAssetName = textAsset.m_Name;
+        }
+
+        var coordinator = ResourceAccessCoordinator.Shared;
+        var fileKey = ResourceAccessCoordinator.FileKey(bundleCopy);
+
+        // Single-asset bundle edit via EditingCoordinator must complete without self-deadlock.
+        var replacementFile = Path.Combine(temp.Root, "replacement.txt");
+        await File.WriteAllTextAsync(replacementFile, "edited-single-asset-payload");
+        var editingCoordinator = new EditingCoordinator();
+        var singleReport = await editingCoordinator.ExecuteTextAssetEditAsync(
+            bundleCopy,
+            entryName,
+            textAssetPathId,
+            textAssetName,
+            replacementFile,
+            Path.Combine(temp.Root, "single-out"),
+            catalogPath: null,
+            projectRoot: temp.Root).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Contains("verified", singleReport.StatusMessage, StringComparison.OrdinalIgnoreCase);
+
+        // Queued bundle batch edit via ModBatchQueueService must complete without self-deadlock.
+        var batchQueue = new ModBatchQueueService();
+        batchQueue.Enqueue(ModBatchQueuedItem.Create(
+            sourceFilePath: bundleCopy,
+            serializedEntryName: entryName,
+            assetType: "TextAsset",
+            assetName: textAssetName,
+            pathId: textAssetPathId,
+            summary: "Batch TextAsset edit",
+            operation: new BatchTextAssetEdit(entryName, textAssetPathId, System.Text.Encoding.UTF8.GetBytes("edited-batch-payload")),
+            projectRoot: temp.Root));
+        var batchResult = await Task.Run(() =>
+            batchQueue.ExecuteQueue(Path.Combine(temp.Root, "batch-out"))).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(1, batchResult.TotalOperationsApplied);
+        var editedBundlePath = Assert.Single(batchResult.Files).EditedFilePath;
+        using (var reopened = new AssetsManager())
+        {
+            reopened.LoadFiles(editedBundlePath);
+            var sf = Assert.Single(reopened.assetsFileList);
+            Assert.Equal("edited-batch-payload", System.Text.Encoding.UTF8.GetString(Assert.IsType<TextAsset>(sf.ObjectsDic[textAssetPathId]).m_Script));
+        }
+
+        // Direct BundleRepackDispatcher call inside an exclusive write lease + owned-key scope completes while blocking an external reader.
+        Task<IDisposable>? blockedExternalRead = null;
+        using (await coordinator.AcquireWriteAsync(fileKey))
+        using (coordinator.PushOwnedKeyScope(fileKey))
+        {
+            var directOut = Path.Combine(temp.Root, "direct-repack.bundle");
+            await Task.Run(() => BundleRepackDispatcher.RepackBundleStreaming(
+                bundleCopy,
+                directOut,
+                bundle =>
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        blockedExternalRead = Task.Run(async () => await coordinator.AcquireReadAsync(fileKey).ConfigureAwait(false));
+                    }
+                    Assert.False(blockedExternalRead.Wait(40));
+                    var firstEntry = bundle.fileList.First(e => string.Equals(e.path, entryName, StringComparison.OrdinalIgnoreCase));
+                    using var copy = new MemoryStream();
+                    firstEntry.stream.Position = 0;
+                    firstEntry.stream.CopyTo(copy);
+                    return new[] { UnityFsStreamEntryMutation.FromBytes(firstEntry.path, copy.ToArray()) };
+                },
+                compression: UnityFsCompressionMode.Lz4,
+                overwriteOutput: true)).WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.NotNull(blockedExternalRead);
+            Assert.False(blockedExternalRead!.IsCompleted);
+        }
+
+        using (await blockedExternalRead!.WaitAsync(TimeSpan.FromSeconds(5))) { }
+        Assert.Equal(0, coordinator.TrackedKeyCount);
+    }
+
+    [Fact]
+    public async Task ExportNestedRead_WithQueuedWriter_CompletesWithoutFifoDeadlock()
+    {
+        using var temp = new TempTestDir("export-fifo-no-deadlock");
+        var sourcePath = Path.Combine(temp.Root, "sharedassets0.assets");
+        File.Copy(FixtureAssetsPath, sourcePath);
+
+        using var manager = new AssetsManager();
+        manager.LoadFiles(sourcePath);
+        var sf = Assert.Single(manager.assetsFileList);
+        var obj = sf.Objects.First();
+        var item = new AssetItem(obj);
+
+        var coordinator = ResourceAccessCoordinator.Shared;
+        var fileKey = ResourceAccessCoordinator.FileKey(sourcePath);
+        var exportService = new AssetExportService();
+
+        foreach (var useSourceFilesLockedFlag in new[] { true, false })
+        {
+            using var outerRead = await coordinator.AcquireReadAsync(fileKey);
+            var writerTask = Task.Run(async () =>
+            {
+                using var writeLease = await coordinator.AcquireWriteAsync(fileKey);
+            });
+
+            // Wait until the writer is queued behind outerRead so a non-skipped nested AcquireRead hits the FIFO barrier.
+            await Task.Delay(50);
+            Assert.False(writerTask.IsCompleted);
+
+            var outDir = Path.Combine(temp.Root, useSourceFilesLockedFlag ? "out-flag" : "out-scope");
+            using var ownedScope = useSourceFilesLockedFlag ? null : coordinator.PushOwnedKeyScope(fileKey);
+            var summary = await Task.Run(() => exportService.ExportAssetsBatch(
+                new[] { item },
+                ExportMode.Raw,
+                outDir,
+                new AssetBatchExportOptions
+                {
+                    AssetsFiles = manager.assetsFileList,
+                    MaxDegreeOfParallelism = 1,
+                    SourceFilesLocked = useSourceFilesLockedFlag
+                })).WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(0, summary.Failed);
+            Assert.Equal(1, summary.Exported);
+            Assert.False(writerTask.IsCompleted);
+
+            ownedScope?.Dispose();
+            outerRead.Dispose();
+            await writerTask.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(0, coordinator.TrackedKeyCount);
+    }
+
+    [Fact]
+    public async Task VideoPlayerTeardownQueue_ConcurrentPostDisposeActions_AllCompleteAndExitCleanlyWithoutSiblingCancellation()
+    {
+        var queue = new VideoPlayerTeardownQueue("PostDisposeConcurrencyTest");
+        queue.Dispose();
+
+        const int concurrentCount = 4;
+        using var allEntered = new CountdownEvent(concurrentCount);
+        var executed = 0;
+        var completed = 0;
+        var threads = new ConcurrentBag<Thread>();
+
+        var tasks = Enumerable.Range(0, concurrentCount).Select(_ =>
+            queue.EnqueueTeardownAsync(
+                () =>
+                {
+                    threads.Add(Thread.CurrentThread);
+                    allEntered.Signal();
+                    Assert.True(allEntered.Wait(TimeSpan.FromSeconds(5)));
+                    Interlocked.Increment(ref executed);
+                },
+                () => Interlocked.Increment(ref completed),
+                timeoutMs: 3000)).ToArray();
+
+        await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(concurrentCount, executed);
+        Assert.Equal(concurrentCount, completed);
+        Assert.Equal(concurrentCount, threads.Count);
+        foreach (var thread in threads)
+        {
+            Assert.True(thread.Join(TimeSpan.FromSeconds(2)), "Post-dispose teardown thread leaked instead of exiting.");
+        }
+
+        // A slow post-dispose action timing out must not interrupt a concurrent healthy post-dispose action.
+        using var releaseSlow = new ManualResetEventSlim(false);
+        var healthyRan = 0;
+        var slowThreadBox = new ConcurrentBag<Thread>();
+        var healthyThreadBox = new ConcurrentBag<Thread>();
+        var slowTask = queue.EnqueueTeardownAsync(
+            () =>
+            {
+                slowThreadBox.Add(Thread.CurrentThread);
+                releaseSlow.Wait(TimeSpan.FromSeconds(5));
+            },
+            timeoutMs: 120);
+        var healthyTask = queue.EnqueueTeardownAsync(
+            () =>
+            {
+                healthyThreadBox.Add(Thread.CurrentThread);
+                Interlocked.Increment(ref healthyRan);
+            },
+            timeoutMs: 2000);
+
+        await Task.WhenAll(slowTask, healthyTask).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(1, healthyRan);
+        releaseSlow.Set();
+        foreach (var t in slowThreadBox.Concat(healthyThreadBox))
+        {
+            Assert.True(t.Join(TimeSpan.FromSeconds(2)));
+        }
+    }
+
+    [Fact]
+    public async Task TaskCenterViewModel_DisposeFromBackgroundThread_DispatchesCollectionClearToUi()
+    {
+        var pendingUiActions = new ConcurrentQueue<Action>();
+        var uiThreadId = Environment.CurrentManagedThreadId;
+        var dispatchedThreadIds = new ConcurrentQueue<int>();
+
+        using var service = new TaskCenterService();
+        var vm = new TaskCenterViewModel(
+            service: service,
+            dispatchToUi: action =>
+            {
+                dispatchedThreadIds.Enqueue(Environment.CurrentManagedThreadId);
+                if (Environment.CurrentManagedThreadId == uiThreadId)
+                {
+                    action();
+                }
+                else
+                {
+                    pendingUiActions.Enqueue(action);
+                }
+            },
+            throttleMs: 0);
+
+        using var handle = service.BeginOperation(new OperationDescriptor
+        {
+            Category = TaskCenterCategory.General,
+            OperationKind = "test.dispose-affinity",
+            Title = "Pending task"
+        });
+
+        Assert.NotEmpty(vm.Tasks);
+        Assert.NotEmpty(vm.ActiveTasks);
+
+        await Task.Run(() => vm.Dispose()).WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Off-UI Dispose must queue collection clearing onto _dispatchToUi instead of mutating immediately on the worker thread.
+        Assert.NotEmpty(vm.Tasks);
+        Assert.NotEmpty(pendingUiActions);
+
+        while (pendingUiActions.TryDequeue(out var action))
+        {
+            action();
+        }
+
+        Assert.Empty(vm.Tasks);
+        Assert.Empty(vm.ActiveTasks);
+        Assert.Empty(vm.HistoryTasks);
+        Assert.False(vm.CopyDiagnosticsCommand.CanExecute(null));
+    }
+
+    [Fact]
+    public async Task ResourceLifetimeCoordinator_ExecuteUnifiedTeardownAsync_DisposesProjectSessionScopeAsync()
+    {
+        using var temp = new TempTestDir("teardown-session-async");
+        using var root = new ApplicationCompositionRoot(new ApplicationCompositionOptions
+        {
+            UiDispatcher = ImmediateUiDispatcher.Instance,
+            ProjectManagerStore = new ProjectManagerStore(Path.Combine(temp.Root, "projects.json")),
+            ProductivityStore = new WorkspaceProductivityStore(Path.Combine(temp.Root, "workspace-productivity.json")),
+            SessionRecovery = new SessionRecoveryService(Path.Combine(temp.Root, "session-recovery.json")),
+            ModHistory = new ModHistoryStore(Path.Combine(temp.Root, "mod-history.json")),
+            ProjectAnalysis = new AssetStudio.Analysis.ProjectAnalysisService(Path.Combine(temp.Root, "analysis"))
+        });
+
+        var managedSession = root.ProjectSessionRegistry.OpenSession(new ProjectSessionScopeOptions
+        {
+            ProjectKey = "async-dispose-test",
+            ProjectRootPath = temp.Root,
+            IndexCacheDirectory = Path.Combine(temp.Root, "idx")
+        }, activate: true);
+        var sessionScope = managedSession.ProjectSession;
+
+        var events = new List<string>();
+        var vm = new MainWindowViewModel(
+            dialogService: HeadlessDialogService.Instance,
+            dispatchToUi: static a => a(),
+            productivityStore: root.ProductivityStore,
+            sessionRecoveryService: root.SessionRecovery);
+        var host = new RecordingTeardownHost(
+            events,
+            sessionScope.AssetLoadingService,
+            vm,
+            sessionScope.AssetsManager,
+            sessionScope.SqliteIndexCache,
+            sessionScope);
+        using var coordinator = new ResourceLifetimeCoordinator(ImmediateUiDispatcher.Instance);
+
+        var result = await coordinator.ExecuteUnifiedTeardownAsync(host, indexingAwaitTimeout: TimeSpan.FromSeconds(5))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(result);
+        Assert.True(sessionScope.IsDisposed);
+        Assert.True(coordinator.IsTornDown);
     }
 }

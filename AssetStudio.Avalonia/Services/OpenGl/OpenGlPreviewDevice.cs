@@ -255,6 +255,8 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                 currentTexture = _texture;
             }
 
+            var succeeded = false;
+            var targetToDestroy = default(GpuTextureHandle);
             try
             {
                 var gl = device._gl;
@@ -291,17 +293,38 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
                     currentTexture = device._resources.GetTexture(currentTarget).GlTexture;
                 }
 
-                return true;
+                succeeded = true;
             }
             finally
             {
                 lock (_sync)
                 {
-                    Target = currentTarget;
-                    _texture = currentTexture;
+                    if (_disposed || !viewport.IsActive)
+                    {
+                        Target = default;
+                        _texture = 0;
+                        if (currentTarget.IsValid)
+                        {
+                            targetToDestroy = currentTarget;
+                        }
+                        succeeded = false;
+                    }
+                    else
+                    {
+                        Target = currentTarget;
+                        _texture = currentTexture;
+                    }
+
                     _acquiring = false;
                 }
+
+                if (targetToDestroy.IsValid)
+                {
+                    device.DestroyTexture(targetToDestroy);
+                }
             }
+
+            return succeeded;
         }
 
         internal PresentPacket Publish()

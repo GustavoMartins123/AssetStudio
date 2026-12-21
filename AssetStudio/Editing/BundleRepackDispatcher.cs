@@ -244,7 +244,7 @@ public static class BundleRepackDispatcher
         UnityFsRepackResult? stagedResult = null;
         bool handledPlain = false;
 
-        using (ResourceAccessCoordinator.Shared.AcquireRead(ResourceAccessCoordinator.FileKey(sourcePath), cancellationToken))
+        using (ResourceAccessCoordinator.Shared.AcquireReadIfNotOwnedInFlow(ResourceAccessCoordinator.FileKey(sourcePath), cancellationToken))
         using (var source = new FileStream(
             sourcePath,
             FileMode.Open,

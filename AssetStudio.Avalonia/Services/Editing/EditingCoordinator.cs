@@ -1484,9 +1484,11 @@ public sealed class EditingCoordinator
             return await Task.Run(work, cancellationToken).ConfigureAwait(false);
         }
 
+        var fileKey = ResourceAccessCoordinator.FileKey(sourcePath);
         using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
-            ResourceAccessCoordinator.FileKey(sourcePath),
+            fileKey,
             cancellationToken).ConfigureAwait(false);
+        using var ownedKeyScope = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(fileKey);
         return await Task.Run(work, cancellationToken).ConfigureAwait(false);
     }
 

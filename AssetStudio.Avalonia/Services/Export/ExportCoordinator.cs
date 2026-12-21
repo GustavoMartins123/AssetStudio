@@ -120,12 +120,7 @@ public sealed class ExportCoordinator
             var seen = new HashSet<string>(ResourceAccessCoordinator.KeyComparer);
             foreach (var item in sourceAssets)
             {
-                var sourcePath = item?.SourceFile?.originalPath;
-                if (string.IsNullOrWhiteSpace(sourcePath))
-                {
-                    sourcePath = item?.Handle?.OriginalPath;
-                }
-
+                var sourcePath = item != null ? AssetExportService.GetAssetSourcePath(item) : null;
                 if (string.IsNullOrWhiteSpace(sourcePath) || ArchiveContainerReader.TrySplitVirtualPath(sourcePath, out _, out _))
                 {
                     continue;
@@ -329,12 +324,14 @@ public sealed class ExportCoordinator
                 var lockKeys = BuildExportResourceLocks(outputFilePath: null, outputDirectoryPath: savePath, toExport);
                 using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
                     .ConfigureAwait(false);
+                using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
 
-                summary = ExportAssetsBatchCore(
+                summary = ExportAssetsBatchCoreInternal(
                     toExport,
                     mode,
                     savePath!,
                     _host.PostLoadingProgress,
+                    sourceFilesLocked: true,
                     cancellationToken: cancellationToken);
             });
         }
@@ -661,12 +658,14 @@ public sealed class ExportCoordinator
                 var lockKeys = BuildExportResourceLocks(outputFilePath: null, outputDirectoryPath: savePath, toExport);
                 using var resourceLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(lockKeys, cancellationToken)
                     .ConfigureAwait(false);
+                using var ownedKeys = ResourceAccessCoordinator.Shared.PushOwnedKeyScope(lockKeys.Select(static k => k.Key));
 
-                summary = ExportAssetsBatchCore(
+                summary = ExportAssetsBatchCoreInternal(
                     toExport,
                     mode,
                     savePath!,
                     _host.PostLoadingProgress,
+                    sourceFilesLocked: true,
                     cancellationToken: cancellationToken);
             });
         }
@@ -726,6 +725,29 @@ public sealed class ExportCoordinator
         int maxSourceFilesPerBatch = LazyAssetResolutionService.DefaultLazyExportBatchSourceFileLimit,
         long maxAssetBytesPerBatch = LazyAssetResolutionService.DefaultLazyExportBatchByteLimit,
         Action<LazyExportSourceBatch, int>? onBatchLoaded = null,
+        CancellationToken cancellationToken = default) =>
+        ExportAssetsBatchCoreInternal(
+            toExport,
+            mode,
+            savePath,
+            uiProgressCallback,
+            sourceFilesLocked: false,
+            maxDegreeOfParallelism,
+            maxSourceFilesPerBatch,
+            maxAssetBytesPerBatch,
+            onBatchLoaded,
+            cancellationToken);
+
+    private BulkExportSummary ExportAssetsBatchCoreInternal(
+        IReadOnlyList<AssetItem> toExport,
+        ExportMode mode,
+        string savePath,
+        Action<int>? uiProgressCallback = null,
+        bool sourceFilesLocked = false,
+        int maxDegreeOfParallelism = 0,
+        int maxSourceFilesPerBatch = LazyAssetResolutionService.DefaultLazyExportBatchSourceFileLimit,
+        long maxAssetBytesPerBatch = LazyAssetResolutionService.DefaultLazyExportBatchByteLimit,
+        Action<LazyExportSourceBatch, int>? onBatchLoaded = null,
         CancellationToken cancellationToken = default)
     {
         var batchOptions = _preparation.CreateBatchExportOptions(
@@ -733,7 +755,8 @@ public sealed class ExportCoordinator
             maxDegreeOfParallelism,
             maxSourceFilesPerBatch,
             maxAssetBytesPerBatch,
-            onBatchLoaded);
+            onBatchLoaded,
+            sourceFilesLocked);
 
         return _exportService.ExportAssetsBatch(toExport, mode, savePath, batchOptions, cancellationToken);
     }

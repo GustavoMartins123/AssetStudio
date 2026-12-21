@@ -263,7 +263,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
     private int _uiRefreshCount;
     private string? _sessionIdFilter;
     private string? _projectKeyFilter;
-    private bool _disposed;
+    private int _disposed;
 
     private int _activeTaskCount;
     private int _queuedTaskCount;
@@ -318,7 +318,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
             () => HasHistoryTasks);
         CopyDiagnosticsCommand = new AsyncRelayCommand(
             ExecuteCopyDiagnosticsAsync,
-            canExecute: () => !_disposed);
+            canExecute: () => Volatile.Read(ref _disposed) == 0);
 
         _service.TaskChanged += OnServiceTaskChanged;
         _localization.CultureChanged += OnLocalizationCultureChanged;
@@ -350,7 +350,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         set
         {
             var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-            if (SetProperty(ref _sessionIdFilter, normalized) && !_disposed)
+            if (SetProperty(ref _sessionIdFilter, normalized) && Volatile.Read(ref _disposed) == 0)
             {
                 ScheduleUiSync(forceImmediate: true);
             }
@@ -363,7 +363,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         set
         {
             var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-            if (SetProperty(ref _projectKeyFilter, normalized) && !_disposed)
+            if (SetProperty(ref _projectKeyFilter, normalized) && Volatile.Read(ref _disposed) == 0)
             {
                 ScheduleUiSync(forceImmediate: true);
             }
@@ -477,7 +477,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
     public void FlushPendingUpdates()
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
@@ -487,12 +487,11 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         _service.TaskChanged -= OnServiceTaskChanged;
         _localization.CultureChanged -= OnLocalizationCultureChanged;
 
@@ -501,21 +500,26 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         {
             timerToDispose = _trailingFlushTimer;
             _trailingFlushTimer = null;
-            Volatile.Write(ref _trailingFlushScheduled, 0);
+            Interlocked.Exchange(ref _trailingFlushScheduled, 0);
         }
 
         timerToDispose?.Dispose();
 
-        lock (_uiSyncLock)
-        {
-            _itemsById.Clear();
-            Tasks.Clear();
-            ActiveTasks.Clear();
-            HistoryTasks.Clear();
-        }
-
         CopyToClipboardAsync = null;
-        CopyDiagnosticsCommand.NotifyCanExecuteChanged();
+
+        _dispatchToUi(() =>
+        {
+            lock (_uiSyncLock)
+            {
+                _itemsById.Clear();
+                Tasks.Clear();
+                ActiveTasks.Clear();
+                HistoryTasks.Clear();
+            }
+
+            CopyDiagnosticsCommand.NotifyCanExecuteChanged();
+        });
+
         if (_ownsService)
         {
             _service.Dispose();
@@ -524,7 +528,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
     private void OnServiceTaskChanged(TaskCenterChangeEvent change)
     {
-        if (_disposed)
+        if (Volatile.Read(ref _disposed) != 0)
         {
             return;
         }
@@ -557,7 +561,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
     private void EnsureTrailingFlushScheduled(int delayMs)
     {
-        if (_disposed || _throttleMs <= 0)
+        if (Volatile.Read(ref _disposed) != 0 || _throttleMs <= 0)
         {
             return;
         }
@@ -569,9 +573,9 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
         lock (_timerLock)
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
             {
-                Volatile.Write(ref _trailingFlushScheduled, 0);
+                Interlocked.Exchange(ref _trailingFlushScheduled, 0);
                 return;
             }
 
@@ -588,8 +592,8 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
     private void OnTrailingFlushTimerFired(object? state)
     {
-        Volatile.Write(ref _trailingFlushScheduled, 0);
-        if (_disposed || Volatile.Read(ref _pendingProgressUpdate) == 0)
+        Interlocked.Exchange(ref _trailingFlushScheduled, 0);
+        if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _pendingProgressUpdate) == 0)
         {
             return;
         }
@@ -615,7 +619,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         {
             try
             {
-                while (!_disposed && Interlocked.Exchange(ref _resyncRequested, 0) != 0)
+                while (Volatile.Read(ref _disposed) == 0 && Interlocked.Exchange(ref _resyncRequested, 0) != 0)
                 {
                     SyncFromServiceOnUi();
                 }
@@ -625,7 +629,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
                 Interlocked.Exchange(ref _syncQueued, 0);
             }
 
-            if (!_disposed && Volatile.Read(ref _resyncRequested) != 0)
+            if (Volatile.Read(ref _disposed) == 0 && Volatile.Read(ref _resyncRequested) != 0)
             {
                 ScheduleUiSync(forceImmediate: false);
             }
@@ -636,7 +640,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
     {
         lock (_uiSyncLock)
         {
-            if (_disposed)
+            if (Volatile.Read(ref _disposed) != 0)
             {
                 return;
             }
@@ -929,7 +933,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         {
             lock (_uiSyncLock)
             {
-                if (_disposed)
+                if (Volatile.Read(ref _disposed) != 0)
                 {
                     return;
                 }
