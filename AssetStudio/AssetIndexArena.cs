@@ -325,7 +325,7 @@ namespace AssetStudio
                         byteStart,
                         byteSize,
                         type,
-                        name.AsSpan(),
+                        _stringPool.GetOrAdd(name.AsSpan()),
                         container.AsSpan(),
                         sourceFile,
                         realObject,
@@ -424,7 +424,7 @@ namespace AssetStudio
                     byteStart,
                     byteSize,
                     type,
-                    normName.AsSpan(),
+                    _stringPool.GetOrAdd(normName.AsSpan()),
                     normContainer.AsSpan(),
                     sourceFile,
                     realObject,
@@ -1246,13 +1246,34 @@ namespace AssetStudio
                 publish();
         }
 
+        internal void ReserveSourceRows(int count)
+        {
+            lock (_syncRoot)
+            {
+                // A source may overlap a cached prefix. Reserve for its rows alone, not count + _count.
+                if (count > _originIds.Length)
+                {
+                    EnsureRowCapacityUnlocked(count);
+                    _indexByKey.EnsureCapacity(count);
+                }
+            }
+        }
+
+        private int InternUnnamedAsset(ClassIDType type, long pathId)
+        {
+            Span<char> buffer = stackalloc char[128];
+            return buffer.TryWrite($"Unnamed_{type}_{pathId}", out int written)
+                ? _stringPool.GetOrAdd(buffer[..written])
+                : _stringPool.GetOrAdd($"Unnamed_{type}_{pathId}");
+        }
+
         internal int AddCanonicalRecord(
             AssetHandleOrigin handleOrigin,
             long pathId,
             ClassIDType type,
             long byteStart,
             long byteSize,
-            ReadOnlySpan<char> name,
+            ReadOnlySpan<byte> utf8Name,
             SerializedFile? sourceFile = null)
         {
             lock (_syncRoot)
@@ -1273,7 +1294,7 @@ namespace AssetStudio
                     byteStart,
                     byteSize,
                     type,
-                    name,
+                    utf8Name.IsEmpty ? InternUnnamedAsset(type, pathId) : _stringPool.GetOrAddUtf8(utf8Name),
                     ReadOnlySpan<char>.Empty,
                     sourceFile,
                     realObject: null,
@@ -1892,7 +1913,7 @@ namespace AssetStudio
                     byteStart,
                     byteSize,
                     type,
-                    name,
+                    _stringPool.GetOrAdd(name),
                     container,
                     sourceFile,
                     realObject,
@@ -1918,7 +1939,7 @@ namespace AssetStudio
                     byteStart,
                     byteSize,
                     type,
-                    name,
+                    _stringPool.GetOrAdd(name),
                     container,
                     sourceFile,
                     realObject,
@@ -1934,7 +1955,7 @@ namespace AssetStudio
             long byteStart,
             long byteSize,
             ClassIDType type,
-            ReadOnlySpan<char> name,
+            int nameId,
             ReadOnlySpan<char> container,
             SerializedFile? sourceFile,
             Object? realObject,
@@ -1942,7 +1963,6 @@ namespace AssetStudio
             string? customUniqueId,
             bool preserveIndexedRow = false)
         {
-            int nameId = _stringPool.GetOrAdd(name);
             SplitAndInternContainerUnlocked(container, out int dirId, out int leafId);
 
             int index;
@@ -2420,10 +2440,10 @@ namespace AssetStudio
                 return;
             }
 
-            int newCap = _originIds.Length * 2;
+            int newCap = _originIds.Length;
             while (newCap < required)
             {
-                newCap *= 2;
+                newCap = newCap > int.MaxValue / 2 ? required : newCap * 2;
             }
 
             Array.Resize(ref _originIds, newCap);
@@ -2533,40 +2553,7 @@ namespace AssetStudio
                 try
                 {
                     int byteLen = Encoding.UTF8.GetBytes(chars, utf8Buf);
-                    ReadOnlySpan<byte> utf8Span = utf8Buf.Slice(0, byteLen);
-                    int hash = ComputeUtf8Hash(utf8Span);
-                    int bucketMask = _buckets.Length - 1;
-                    int bucket = hash & bucketMask;
-
-                    for (int id = _buckets[bucket]; id != -1; id = _next[id])
-                    {
-                        if (_hashes[id] == hash
-                            && _lengths[id] == byteLen
-                            && _bytes.AsSpan(_offsets[id], byteLen).SequenceEqual(utf8Span))
-                        {
-                            return id;
-                        }
-                    }
-
-                    if (_count + 1 > (_buckets.Length * 3) >> 2)
-                    {
-                        Rehash(_buckets.Length * 2);
-                        bucket = hash & (_buckets.Length - 1);
-                    }
-
-                    int newId = _count++;
-                    EnsureStringCapacity(newId + 1);
-                    EnsureByteCapacity(_byteCount + byteLen);
-
-                    utf8Span.CopyTo(_bytes.AsSpan(_byteCount, byteLen));
-                    _offsets[newId] = _byteCount;
-                    _lengths[newId] = byteLen;
-                    _hashes[newId] = hash;
-                    _byteCount += byteLen;
-
-                    _next[newId] = _buckets[bucket];
-                    _buckets[bucket] = newId;
-                    return newId;
+                    return GetOrAddUtf8(utf8Buf[..byteLen]);
                 }
                 finally
                 {
@@ -2575,6 +2562,47 @@ namespace AssetStudio
                         ArrayPool<byte>.Shared.Return(rented);
                     }
                 }
+            }
+
+            public int GetOrAddUtf8(ReadOnlySpan<byte> utf8Span)
+            {
+                int byteLen = utf8Span.Length;
+                if (byteLen == 0)
+                    return 0;
+
+                int hash = ComputeUtf8Hash(utf8Span);
+                int bucketMask = _buckets.Length - 1;
+                int bucket = hash & bucketMask;
+
+                for (int id = _buckets[bucket]; id != -1; id = _next[id])
+                {
+                    if (_hashes[id] == hash
+                        && _lengths[id] == byteLen
+                        && _bytes.AsSpan(_offsets[id], byteLen).SequenceEqual(utf8Span))
+                    {
+                        return id;
+                    }
+                }
+
+                if (_count + 1 > (_buckets.Length * 3) >> 2)
+                {
+                    Rehash(_buckets.Length * 2);
+                    bucket = hash & (_buckets.Length - 1);
+                }
+
+                int newId = _count++;
+                EnsureStringCapacity(newId + 1);
+                EnsureByteCapacity(_byteCount + byteLen);
+
+                utf8Span.CopyTo(_bytes.AsSpan(_byteCount, byteLen));
+                _offsets[newId] = _byteCount;
+                _lengths[newId] = byteLen;
+                _hashes[newId] = hash;
+                _byteCount += byteLen;
+
+                _next[newId] = _buckets[bucket];
+                _buckets[bucket] = newId;
+                return newId;
             }
 
             public string GetString(int id)

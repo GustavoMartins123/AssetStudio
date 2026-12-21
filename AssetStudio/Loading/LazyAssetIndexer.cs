@@ -1,8 +1,6 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using static AssetStudio.AssetsManager;
 
@@ -10,7 +8,7 @@ namespace AssetStudio;
 
 internal sealed class LazyAssetIndexer(AssetsManager manager)
 {
-    internal sealed record Batch(SerializedFile File, bool Attach, string?[] Names, int Count,
+    internal sealed record Batch(SerializedFile File, bool Attach, StagedAssetNames Names,
         List<AssetContainerReference>? Containers, AssetBundle? Bundle, BuildSettings? Settings, bool HasGameObjects)
         : IDisposable
     {
@@ -57,8 +55,7 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
     private async Task<Batch> ScanObjectsAsync(SerializedFile assetsFile, FileReader localReader,
         LoadContext context, bool highPriority, Action? progress, bool collectMetadata, bool keepFile)
     {
-        var names = new string?[assetsFile.m_Objects.Count];
-        int count = 0;
+        var names = new StagedAssetNames();
         List<AssetContainerReference>? localContainers = null;
         AssetBundle? parsedAssetBundle = null;
         BuildSettings? parsedBuildSettings = null;
@@ -136,11 +133,11 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
                 name = AssetHandle.TryReadObjectName(objectReader);
             }
 
-            names[count++] = name;
+            names.Append(name.AsSpan());
             progress?.Invoke();
             context.CancellationToken.ThrowIfCancellationRequested();
         }
-        return new Batch(assetsFile, keepFile, names, count, localContainers, parsedAssetBundle,
+        return new Batch(assetsFile, keepFile, names, localContainers, parsedAssetBundle,
             parsedBuildSettings, hasGameObjects);
     }
 
@@ -160,12 +157,14 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
                     if (batch == null)
                         continue;
                     var origin = AssetHandleOrigin.Intern(batch.File);
-                    for (int i = 0; i < batch.Count; i++)
+                    int count = batch.Names.Count;
+                    manager.ProjectIndex.Arena.ReserveSourceRows(count);
+                    for (int i = 0; i < count; i++)
                     {
                         var info = batch.File.m_Objects.ReadForIndex(i, scratch);
-                        AddLazyIndexedRecord(origin, info, ClassIDTypeHelper.FromClassId(info.classID),
-                            batch.Names[i], batch.Attach ? batch.File : null);
-                        batch.Names[i] = null;
+                        manager.ProjectIndex.Arena.AddCanonicalRecord(
+                            origin, info.m_PathID, ClassIDTypeHelper.FromClassId(info.classID),
+                            info.byteStart, info.byteSize, batch.Names.Take(), batch.Attach ? batch.File : null);
                     }
                 }
 
@@ -184,52 +183,6 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
                         manager.ApplyIndexedAssetContainers(references);
                 }
             });
-        }
-    }
-
-    private void AddLazyIndexedRecord(
-        AssetHandleOrigin fileOrigin,
-        ObjectInfo objectInfo,
-        ClassIDType type,
-        string? name,
-        SerializedFile? sourceFile)
-    {
-        if (!string.IsNullOrEmpty(name))
-        {
-            manager.ProjectIndex.Arena.AddCanonicalRecord(
-                fileOrigin,
-                objectInfo.m_PathID,
-                type,
-                objectInfo.byteStart,
-                objectInfo.byteSize,
-                name.AsSpan(),
-                sourceFile);
-            return;
-        }
-
-        Span<char> unnamedBuf = stackalloc char[128];
-        if (unnamedBuf.TryWrite($"Unnamed_{type}_{objectInfo.m_PathID}", out int charsWritten))
-        {
-            manager.ProjectIndex.Arena.AddCanonicalRecord(
-                fileOrigin,
-                objectInfo.m_PathID,
-                type,
-                objectInfo.byteStart,
-                objectInfo.byteSize,
-                unnamedBuf.Slice(0, charsWritten),
-                sourceFile);
-        }
-        else
-        {
-            string fallback = $"Unnamed_{type}_{objectInfo.m_PathID}";
-            manager.ProjectIndex.Arena.AddCanonicalRecord(
-                fileOrigin,
-                objectInfo.m_PathID,
-                type,
-                objectInfo.byteStart,
-                objectInfo.byteSize,
-                fallback.AsSpan(),
-                sourceFile);
         }
     }
 }
