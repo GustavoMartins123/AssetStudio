@@ -72,17 +72,74 @@ public sealed partial class OperationCoordinator : IDisposable
         bool canCancel = true,
         CancellationToken externalCancellationToken = default)
     {
+        return BeginOperationScope(
+            new OperationDescriptor
+            {
+                Category = category,
+                Title = title,
+                Detail = detail,
+                CanCancel = canCancel,
+                ExternalCancellationToken = externalCancellationToken
+            },
+            externalCancellationToken);
+    }
+
+    public OperationScope? BeginOperationScope(
+        OperationDescriptor descriptor,
+        CancellationToken externalCancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
         if (IsDisposed)
         {
             return null;
         }
+
+        var effectiveToken = externalCancellationToken.CanBeCanceled
+            ? externalCancellationToken
+            : descriptor.ExternalCancellationToken;
+        var sessionScope = ProjectSessionScope;
+        var capturedExecutionToken = ExecutionContextProvider?.Invoke() ?? ExecutionContextToken.Empty;
+        var mergedDescriptor = descriptor with
+        {
+            ProjectKey = !string.IsNullOrWhiteSpace(descriptor.ProjectKey)
+                ? descriptor.ProjectKey
+                : (sessionScope?.ProjectKey ?? string.Empty),
+            ProjectRootPath = !string.IsNullOrWhiteSpace(descriptor.ProjectRootPath)
+                ? descriptor.ProjectRootPath
+                : (sessionScope?.ProjectRootPath ?? string.Empty),
+            SessionId = !string.IsNullOrWhiteSpace(descriptor.SessionId)
+                ? descriptor.SessionId
+                : (!string.IsNullOrEmpty(capturedExecutionToken.SessionId)
+                    ? capturedExecutionToken.SessionId
+                    : (sessionScope?.SessionId ?? string.Empty)),
+            SessionGeneration = descriptor.SessionGeneration > 0
+                ? descriptor.SessionGeneration
+                : (capturedExecutionToken.SessionGeneration > 0
+                    ? capturedExecutionToken.SessionGeneration
+                    : (sessionScope?.SessionGeneration ?? 0L)),
+            TabId = !string.IsNullOrWhiteSpace(descriptor.TabId)
+                ? descriptor.TabId
+                : capturedExecutionToken.TabId,
+            TabGeneration = descriptor.TabGeneration > 0
+                ? descriptor.TabGeneration
+                : capturedExecutionToken.TabGeneration,
+            RequestGeneration = descriptor.RequestGeneration > 0
+                ? descriptor.RequestGeneration
+                : capturedExecutionToken.RequestGeneration,
+            ExternalCancellationToken = effectiveToken
+        };
 
         OperationScope? scope = null;
         if (_operationScopeFactory is not null)
         {
             try
             {
-                scope = _operationScopeFactory(category, title, detail, canCancel, externalCancellationToken);
+                scope = _operationScopeFactory(
+                    mergedDescriptor.Category,
+                    mergedDescriptor.Title,
+                    mergedDescriptor.Detail,
+                    mergedDescriptor.CanCancel,
+                    effectiveToken);
             }
             catch (ObjectDisposedException)
             {
@@ -95,14 +152,20 @@ public sealed partial class OperationCoordinator : IDisposable
             scope = new OperationScope(
                 taskCenter: _taskCenter,
                 fileSystem: _fileSystem,
-                category: category,
-                title: title,
+                category: mergedDescriptor.Category,
+                title: mergedDescriptor.Title,
                 generationId: generation,
-                projectSessionId: null,
-                detail: detail,
-                canCancel: canCancel,
-                parentCancellationToken: CancellationToken.None,
-                externalCancellationToken: externalCancellationToken);
+                projectSessionId: mergedDescriptor.SessionId,
+                detail: mergedDescriptor.Detail,
+                canCancel: mergedDescriptor.CanCancel,
+                parentCancellationToken: sessionScope?.CancellationToken ?? CancellationToken.None,
+                externalCancellationToken: effectiveToken,
+                onDisposed: null,
+                onDisposalError: null,
+                descriptor: mergedDescriptor,
+                executionContext: capturedExecutionToken.IsEmpty ? null : capturedExecutionToken,
+                projectKey: mergedDescriptor.ProjectKey,
+                resourceAccess: ResourceAccessCoordinator.Shared);
         }
 
         if (scope is not null)
@@ -121,9 +184,28 @@ public sealed partial class OperationCoordinator : IDisposable
         bool canCancel = true,
         CancellationToken externalCancellationToken = default)
     {
+        return await RunScopedOperationAsync(
+            new OperationDescriptor
+            {
+                Category = category,
+                Title = title,
+                Detail = detail,
+                CanCancel = canCancel,
+                ExternalCancellationToken = externalCancellationToken
+            },
+            work,
+            externalCancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<T> RunScopedOperationAsync<T>(
+        OperationDescriptor descriptor,
+        Func<OperationScope?, CancellationToken, Task<T>> work,
+        CancellationToken externalCancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(work);
 
-        using OperationScope? scope = BeginOperationScope(category, title, detail, canCancel, externalCancellationToken);
+        using OperationScope? scope = BeginOperationScope(descriptor, externalCancellationToken);
         CancellationToken effectiveToken = scope?.CancellationToken ?? externalCancellationToken;
         try
         {
@@ -151,9 +233,28 @@ public sealed partial class OperationCoordinator : IDisposable
         bool canCancel = true,
         CancellationToken externalCancellationToken = default)
     {
+        await RunScopedOperationAsync(
+            new OperationDescriptor
+            {
+                Category = category,
+                Title = title,
+                Detail = detail,
+                CanCancel = canCancel,
+                ExternalCancellationToken = externalCancellationToken
+            },
+            work,
+            externalCancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task RunScopedOperationAsync(
+        OperationDescriptor descriptor,
+        Func<OperationScope?, CancellationToken, Task> work,
+        CancellationToken externalCancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(work);
 
-        using OperationScope? scope = BeginOperationScope(category, title, detail, canCancel, externalCancellationToken);
+        using OperationScope? scope = BeginOperationScope(descriptor, externalCancellationToken);
         CancellationToken effectiveToken = scope?.CancellationToken ?? externalCancellationToken;
         try
         {
@@ -188,8 +289,9 @@ public sealed partial class OperationCoordinator : IDisposable
                 snapshot[i].Cancel();
                 cancelled++;
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Failed to cancel active operation scope: {ex.Message}");
             }
         }
 
@@ -210,21 +312,31 @@ public sealed partial class OperationCoordinator : IDisposable
 
     private void TrackActiveScope(OperationScope scope)
     {
+        var shouldCancel = false;
         lock (_activeScopesLock)
         {
             if (IsDisposed)
             {
-                try
-                {
-                    scope.Cancel();
-                }
-                catch
-                {
-                }
-                return;
+                shouldCancel = true;
+            }
+            else
+            {
+                _activeScopes.Add(scope);
+            }
+        }
+
+        if (shouldCancel)
+        {
+            try
+            {
+                scope.Cancel();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to cancel operation scope created during shutdown: {ex.Message}");
             }
 
-            _activeScopes.Add(scope);
+            return;
         }
 
         try

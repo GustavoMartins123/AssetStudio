@@ -77,41 +77,49 @@ public sealed partial class OperationCoordinator
                 : null,
             isLazyMode: isLazyMode);
 
+        CancellationTokenSource? previousCts;
         CancellationTokenSource cts;
         long analysisGeneration;
         lock (_projectAnalysisLock)
         {
-            CancelProjectAnalysisNoLock();
+            previousCts = DetachProjectAnalysisCtsNoLock();
             analysisGeneration = Interlocked.Increment(ref _projectAnalysisGeneration);
             cts = new CancellationTokenSource();
             _projectAnalysisCts = cts;
         }
 
+        CancelCtsSafely(previousCts);
+
         ProjectAnalysisService service = projectContext?.Store.AnalysisService ?? _projectAnalysisService;
         ProjectAnalysisOptions options = BuildProjectAnalysisOptions(projectContext, projectRoot, forceRefresh);
         string targetHash = ProjectRuntimeDetector.ComputeProjectHash(projectRoot);
 
-        _ = RunProjectAnalysisBackgroundAsync(
-            service,
-            projectRoot,
-            targetHash,
-            options,
-            cts,
-            analysisGeneration,
-            capturedExecutionToken,
-            readCurrentExecutionToken,
-            projectSession,
-            projectContext,
-            isProgressiveIndexingActive,
-            reportStatus);
+        AsyncTaskObserver.Observe(
+            RunProjectAnalysisBackgroundAsync(
+                service,
+                projectRoot,
+                targetHash,
+                options,
+                cts,
+                analysisGeneration,
+                capturedExecutionToken,
+                readCurrentExecutionToken,
+                projectSession,
+                projectContext,
+                isProgressiveIndexingActive,
+                reportStatus),
+            "OperationCoordinator.ProjectAnalysis");
     }
 
     public void CancelProjectAnalysis()
     {
+        CancellationTokenSource? previousCts;
         lock (_projectAnalysisLock)
         {
-            CancelProjectAnalysisNoLock();
+            previousCts = DetachProjectAnalysisCtsNoLock();
         }
+
+        CancelCtsSafely(previousCts);
     }
 
     public static string FormatProjectAnalysisStatusText(ProjectAnalysisReport report)
@@ -185,11 +193,25 @@ public sealed partial class OperationCoordinator
         CancellationToken localToken = cts.Token;
         int operationCancelled = 0;
         OperationScope? operationScope = BeginOperationScope(
-            TaskCenterCategory.Analysis,
-            "Project Analysis",
-            detail: Path.GetFileName(projectRoot),
-            canCancel: true,
-            externalCancellationToken: localToken);
+            new OperationDescriptor
+            {
+                Category = TaskCenterCategory.Analysis,
+                Title = "Project Analysis",
+                Detail = Path.GetFileName(projectRoot),
+                OperationKind = "analysis.project",
+                ProjectRootPath = projectRoot,
+                SessionId = capturedToken.SessionId,
+                SessionGeneration = capturedToken.SessionGeneration,
+                TabId = capturedToken.TabId,
+                TabGeneration = capturedToken.TabGeneration,
+                RequestGeneration = analysisGeneration,
+                CompletionStrategy = OperationCompletionStrategy.LatestWinsSupersede,
+                CanCancel = true,
+                Lane = ConcurrencyLane.Io,
+                Priority = WorkPriority.Batch,
+                ExternalCancellationToken = localToken
+            },
+            localToken);
         CancellationToken effectiveToken = operationScope?.CancellationToken ?? localToken;
 
         void OnServiceAnalysisUpdated(string updatedRoot, ProjectAnalysisReport updatedReport)
@@ -225,7 +247,7 @@ public sealed partial class OperationCoordinator
             if (!IsProjectAnalysisCurrent(analysisGeneration, capturedToken, readCurrentToken, effectiveToken))
             {
                 Interlocked.Exchange(ref operationCancelled, 1);
-                operationScope?.MarkCancelled("Project analysis cancelled.");
+                operationScope?.MarkSuperseded("Project analysis superseded.");
                 return;
             }
 
@@ -244,7 +266,7 @@ public sealed partial class OperationCoordinator
             if (!IsProjectAnalysisCurrent(analysisGeneration, capturedToken, readCurrentToken, effectiveToken))
             {
                 Interlocked.Exchange(ref operationCancelled, 1);
-                operationScope?.MarkCancelled("Project analysis superseded by session change.");
+                operationScope?.MarkSuperseded("Project analysis superseded by session change.");
                 return;
             }
 
@@ -370,22 +392,31 @@ public sealed partial class OperationCoordinator
         }, UiDispatchPriority.Background);
     }
 
-    private void CancelProjectAnalysisNoLock()
+    private CancellationTokenSource? DetachProjectAnalysisCtsNoLock()
     {
         Interlocked.Increment(ref _projectAnalysisGeneration);
-        if (_projectAnalysisCts is null)
+        var previous = _projectAnalysisCts;
+        _projectAnalysisCts = null;
+        return previous;
+    }
+
+    private static void CancelCtsSafely(CancellationTokenSource? cts)
+    {
+        if (cts is null)
         {
             return;
         }
 
         try
         {
-            _projectAnalysisCts.Cancel();
+            cts.Cancel();
         }
-        catch
+        catch (ObjectDisposedException)
         {
         }
-
-        _projectAnalysisCts = null;
+        catch (AggregateException ex)
+        {
+            Logger.Warning($"Project analysis cancellation raised an error: {ex.Message}");
+        }
     }
 }

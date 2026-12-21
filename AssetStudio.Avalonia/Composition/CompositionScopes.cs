@@ -350,6 +350,53 @@ public sealed class ApplicationScope : CompositionScopeBase
         IUnexpectedErrorPresenter unexpectedErrors,
         INotificationService notifications,
         Action<Exception>? onDisposalError = null)
+        : this(
+            clock,
+            fileSystem,
+            processLauncher,
+            uiDispatcher,
+            platformCapabilities,
+            taskCenter,
+            taskCenterService,
+            localization,
+            keyboardShortcuts,
+            projectManagerStore,
+            productivityStore,
+            sessionRecovery,
+            externalMiddleware,
+            projectAnalysis,
+            modHistory,
+            settings,
+            unexpectedErrors,
+            notifications,
+            onDisposalError,
+            memoryBudget: null,
+            resourceAccess: null)
+    {
+    }
+
+    public ApplicationScope(
+        IClock clock,
+        IFileSystemService fileSystem,
+        IProcessLauncher processLauncher,
+        IUiDispatcher uiDispatcher,
+        IPlatformCapabilitiesService platformCapabilities,
+        ITaskCenterService taskCenter,
+        TaskCenterService taskCenterService,
+        LocalizationService localization,
+        KeyboardShortcutRegistry keyboardShortcuts,
+        ProjectManagerStore projectManagerStore,
+        WorkspaceProductivityStore productivityStore,
+        SessionRecoveryService sessionRecovery,
+        ExternalMiddlewareRegistry externalMiddleware,
+        ProjectAnalysisService projectAnalysis,
+        ModHistoryStore modHistory,
+        SettingsService settings,
+        IUnexpectedErrorPresenter unexpectedErrors,
+        INotificationService notifications,
+        Action<Exception>? onDisposalError,
+        MemoryBudgetTracker? memoryBudget,
+        ResourceAccessCoordinator? resourceAccess)
         : base("app-scope", generationId: 1, CancellationToken.None, onDisposalError)
     {
         Clock = clock ?? throw new ArgumentNullException(nameof(clock));
@@ -372,7 +419,19 @@ public sealed class ApplicationScope : CompositionScopeBase
         Notifications = notifications ?? throw new ArgumentNullException(nameof(notifications));
         ActiveSessionRegistry = new ActiveSessionRegistry();
 
+        var ownsMemoryBudget = memoryBudget == null;
+        MemoryBudget = memoryBudget ?? new MemoryBudgetTracker();
+        ResourceAccess = resourceAccess ?? ResourceAccessCoordinator.Shared;
+        if (taskCenterService.BudgetTracker == null)
+        {
+            taskCenterService.BudgetTracker = MemoryBudget;
+        }
+
         TrackResource(taskCenter);
+        if (ownsMemoryBudget)
+        {
+            TrackResource(MemoryBudget);
+        }
     }
 
     public IClock Clock { get; }
@@ -394,6 +453,8 @@ public sealed class ApplicationScope : CompositionScopeBase
     public IUnexpectedErrorPresenter UnexpectedErrors { get; }
     public INotificationService Notifications { get; }
     public ActiveSessionRegistry ActiveSessionRegistry { get; }
+    public MemoryBudgetTracker MemoryBudget { get; }
+    public ResourceAccessCoordinator ResourceAccess { get; }
 
     public RefCountedSharedResource<RenderDeviceScope>? SharedRenderDevice
     {
@@ -901,22 +962,63 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         bool canCancel = true,
         CancellationToken externalCancellationToken = default)
     {
+        return CreateOperationScope(
+            new OperationDescriptor
+            {
+                Category = category,
+                Title = title,
+                Detail = detail,
+                CanCancel = canCancel,
+                ProjectKey = ProjectKey,
+                ProjectRootPath = ProjectRootPath,
+                SessionId = SessionId,
+                SessionGeneration = SessionGeneration,
+                ExternalCancellationToken = externalCancellationToken
+            },
+            externalCancellationToken);
+    }
+
+    public OperationScope CreateOperationScope(
+        OperationDescriptor descriptor,
+        CancellationToken externalCancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
         lock (_lifecycleLock)
         {
             ThrowIfBlockingNewWork();
             var generation = Interlocked.Increment(ref _operationGenerationCounter);
+            var effectiveToken = externalCancellationToken.CanBeCanceled
+                ? externalCancellationToken
+                : descriptor.ExternalCancellationToken;
+            var mergedDescriptor = descriptor with
+            {
+                ProjectKey = !string.IsNullOrWhiteSpace(descriptor.ProjectKey) ? descriptor.ProjectKey : ProjectKey,
+                ProjectRootPath = !string.IsNullOrWhiteSpace(descriptor.ProjectRootPath) ? descriptor.ProjectRootPath : ProjectRootPath,
+                SessionId = !string.IsNullOrWhiteSpace(descriptor.SessionId) ? descriptor.SessionId : SessionId,
+                SessionGeneration = descriptor.SessionGeneration > 0 ? descriptor.SessionGeneration : SessionGeneration,
+                ExternalCancellationToken = effectiveToken
+            };
+            var executionContext = CreateExecutionToken(
+                tabId: mergedDescriptor.TabId,
+                tabGeneration: mergedDescriptor.TabGeneration,
+                requestGeneration: mergedDescriptor.RequestGeneration);
             var scope = new OperationScope(
                 taskCenter: _applicationScope.TaskCenter,
                 fileSystem: _applicationScope.FileSystem,
-                category: category,
-                title: title,
+                category: mergedDescriptor.Category,
+                title: mergedDescriptor.Title,
                 generationId: generation,
-                projectSessionId: SessionId,
-                detail: detail,
-                canCancel: canCancel,
+                projectSessionId: mergedDescriptor.SessionId,
+                detail: mergedDescriptor.Detail,
+                canCancel: mergedDescriptor.CanCancel,
                 parentCancellationToken: CancellationToken,
-                externalCancellationToken: externalCancellationToken,
-                onDisposed: UnregisterOperationScope);
+                externalCancellationToken: effectiveToken,
+                onDisposed: UnregisterOperationScope,
+                onDisposalError: null,
+                descriptor: mergedDescriptor,
+                executionContext: executionContext,
+                projectKey: mergedDescriptor.ProjectKey,
+                resourceAccess: _applicationScope.ResourceAccess);
             _activeOperations.Add(scope);
             return scope;
         }
@@ -993,6 +1095,22 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         // Stage 2: Cancel session token, active operations, indexing, and active previews.
         _onTeardownStage?.Invoke("cancel");
         CancelScopeToken();
+        try
+        {
+            if (_applicationScope.TaskCenter is ITaskCenterOperationService opTaskCenter)
+            {
+                opTaskCenter.CancelSessionTasks(SessionId);
+            }
+            else
+            {
+                _applicationScope.TaskCenterService.CancelSessionTasks(SessionId);
+            }
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+
         try { AssetLoadingService.StopIndexing(); } catch (Exception ex) { ReportDisposalError(ex); }
 
         List<OperationScope> operations;
@@ -2221,10 +2339,11 @@ public sealed class OperationScope : CompositionScopeBase
 {
     private readonly IFileSystemService _fileSystem;
     private readonly Action<OperationScope>? _onDisposed;
-    private readonly object _tempPathsLock = new();
-    private readonly List<(string Path, bool IsDirectory)> _tempPaths = new();
+    private readonly object _tempCleanupsLock = new();
+    private readonly List<TempCleanupEntry> _tempCleanups = new();
     private readonly CancellationTokenSource _linkedOperationCts;
     private readonly CancellationToken _linkedOperationToken;
+    private int _scopeCancelled;
     private int _completedOrTerminated;
 
     public OperationScope(
@@ -2240,6 +2359,43 @@ public sealed class OperationScope : CompositionScopeBase
         CancellationToken externalCancellationToken = default,
         Action<OperationScope>? onDisposed = null,
         Action<Exception>? onDisposalError = null)
+        : this(
+            taskCenter,
+            fileSystem,
+            category,
+            title,
+            generationId,
+            projectSessionId,
+            detail,
+            canCancel,
+            parentCancellationToken,
+            externalCancellationToken,
+            onDisposed,
+            onDisposalError,
+            descriptor: null,
+            executionContext: null,
+            projectKey: null,
+            resourceAccess: null)
+    {
+    }
+
+    public OperationScope(
+        ITaskCenterService taskCenter,
+        IFileSystemService fileSystem,
+        TaskCenterCategory category,
+        string title,
+        long generationId,
+        string? projectSessionId,
+        string? detail,
+        bool canCancel,
+        CancellationToken parentCancellationToken,
+        CancellationToken externalCancellationToken,
+        Action<OperationScope>? onDisposed,
+        Action<Exception>? onDisposalError,
+        OperationDescriptor? descriptor,
+        ExecutionContextToken? executionContext,
+        string? projectKey,
+        ResourceAccessCoordinator? resourceAccess)
         : base($"operation-{generationId}", generationId, parentCancellationToken, onDisposalError)
     {
         ArgumentNullException.ThrowIfNull(taskCenter);
@@ -2247,28 +2403,106 @@ public sealed class OperationScope : CompositionScopeBase
         _onDisposed = onDisposed;
         Category = category;
         Title = string.IsNullOrWhiteSpace(title) ? category.ToString() : title.Trim();
-        ProjectSessionId = projectSessionId;
+        var effectiveSessionId = !string.IsNullOrWhiteSpace(descriptor?.SessionId)
+            ? descriptor.SessionId
+            : projectSessionId;
+        ProjectSessionId = effectiveSessionId;
+        ProjectKey = !string.IsNullOrWhiteSpace(descriptor?.ProjectKey)
+            ? descriptor.ProjectKey
+            : (projectKey ?? string.Empty);
+        CompletionStrategy = descriptor?.CompletionStrategy ?? OperationCompletionStrategy.CommitIfCurrent;
+        ResourceKeys = descriptor?.ResourceKeys is { Count: > 0 } resourceKeys
+            ? resourceKeys.ToArray()
+            : Array.Empty<string>();
+        ResourceAccess = resourceAccess ?? ResourceAccessCoordinator.Shared;
 
-        TaskHandle = taskCenter.BeginTrackedTask(
-            category: category,
-            title: Title,
-            detail: detail,
-            canCancel: canCancel,
-            onCancelRequested: CancelScopeToken,
-            startImmediately: true);
+        var effectiveExternalToken = externalCancellationToken.CanBeCanceled
+            ? externalCancellationToken
+            : (descriptor?.ExternalCancellationToken ?? default);
+        var callerCancelCallback = descriptor?.OnCancelRequested;
+        Action combinedCancelCallback = callerCancelCallback == null
+            ? CancelScopeTokenOnce
+            : () =>
+            {
+                CancelScopeTokenOnce();
+                callerCancelCallback();
+            };
 
-        OperationId = TaskHandle.TaskId;
-        _linkedOperationCts = externalCancellationToken.CanBeCanceled
-            ? CancellationTokenSource.CreateLinkedTokenSource(base.CancellationToken, TaskHandle.Token, externalCancellationToken)
+        if (taskCenter is ITaskCenterOperationService opService)
+        {
+            var resolvedDescriptor = (descriptor ?? new OperationDescriptor()) with
+            {
+                Category = category,
+                Title = Title,
+                Detail = detail ?? descriptor?.Detail,
+                CanCancel = canCancel,
+                StartImmediately = true,
+                ProjectKey = ProjectKey,
+                SessionId = effectiveSessionId ?? string.Empty,
+                SessionGeneration = descriptor?.SessionGeneration is > 0
+                    ? descriptor.SessionGeneration
+                    : (executionContext?.SessionGeneration ?? 0L),
+                TabId = !string.IsNullOrWhiteSpace(descriptor?.TabId)
+                    ? descriptor.TabId
+                    : (executionContext?.TabId ?? string.Empty),
+                TabGeneration = descriptor?.TabGeneration is > 0
+                    ? descriptor.TabGeneration
+                    : (executionContext?.TabGeneration ?? 0L),
+                RequestGeneration = descriptor?.RequestGeneration is > 0
+                    ? descriptor.RequestGeneration
+                    : (executionContext?.RequestGeneration ?? 0L),
+                ExternalCancellationToken = effectiveExternalToken,
+                OnCancelRequested = combinedCancelCallback
+            };
+            TaskHandle = opService.BeginOperation(resolvedDescriptor);
+            OperationId = TaskHandle.TaskId;
+            ExecutionContext = executionContext is { IsEmpty: false } ec
+                ? ec.WithOperation(OperationId)
+                : new ExecutionContextToken(
+                    resolvedDescriptor.SessionId,
+                    resolvedDescriptor.SessionGeneration,
+                    resolvedDescriptor.TabId,
+                    resolvedDescriptor.TabGeneration,
+                    resolvedDescriptor.RequestGeneration,
+                    OperationId);
+        }
+        else
+        {
+            TaskHandle = taskCenter.BeginTrackedTask(
+                category: category,
+                title: Title,
+                detail: detail,
+                canCancel: canCancel,
+                onCancelRequested: combinedCancelCallback,
+                startImmediately: true);
+            OperationId = TaskHandle.TaskId;
+            ExecutionContext = executionContext is { IsEmpty: false } ec
+                ? ec.WithOperation(OperationId)
+                : new ExecutionContextToken(
+                    effectiveSessionId ?? string.Empty,
+                    0L,
+                    string.Empty,
+                    0L,
+                    0L,
+                    OperationId);
+        }
+
+        _linkedOperationCts = effectiveExternalToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(base.CancellationToken, TaskHandle.Token, effectiveExternalToken)
             : CancellationTokenSource.CreateLinkedTokenSource(base.CancellationToken, TaskHandle.Token);
         _linkedOperationToken = _linkedOperationCts.Token;
     }
 
     public string OperationId { get; }
     public string? ProjectSessionId { get; }
+    public string ProjectKey { get; }
     public TaskCenterCategory Category { get; }
     public string Title { get; }
     public TaskCenterTaskHandle TaskHandle { get; }
+    public ExecutionContextToken ExecutionContext { get; }
+    public OperationCompletionStrategy CompletionStrategy { get; }
+    public IReadOnlyList<string> ResourceKeys { get; }
+    public ResourceAccessCoordinator ResourceAccess { get; }
 
     public override CancellationToken CancellationToken =>
         IsDisposed ? new CancellationToken(canceled: true) : _linkedOperationToken;
@@ -2277,17 +2511,65 @@ public sealed class OperationScope : CompositionScopeBase
     {
         get
         {
-            lock (_tempPathsLock)
+            lock (_tempCleanupsLock)
             {
-                return _tempPaths.Select(static p => p.Path).ToArray();
+                var paths = new List<string>();
+                for (var i = 0; i < _tempCleanups.Count; i++)
+                {
+                    if (_tempCleanups[i].Path != null)
+                    {
+                        paths.Add(_tempCleanups[i].Path!);
+                    }
+                }
+
+                return paths;
             }
         }
     }
 
+    public async ValueTask<IDisposable> AcquireResourceLockAsync(
+        string key,
+        bool exclusive = false,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfScopeDisposed();
+        using var linkedCts = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(CancellationToken, cancellationToken)
+            : null;
+        var effectiveToken = linkedCts?.Token ?? CancellationToken;
+        var lease = exclusive
+            ? await ResourceAccess.AcquireWriteAsync(key, effectiveToken).ConfigureAwait(false)
+            : await ResourceAccess.AcquireReadAsync(key, effectiveToken).ConfigureAwait(false);
+        return AttachMemoryLease(lease);
+    }
+
+    public async ValueTask<IDisposable> AcquireResourceLocksAsync(
+        IReadOnlyList<(string Key, bool Exclusive)> keys,
+        CancellationToken cancellationToken = default)
+    {
+        ThrowIfScopeDisposed();
+        using var linkedCts = cancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(CancellationToken, cancellationToken)
+            : null;
+        var effectiveToken = linkedCts?.Token ?? CancellationToken;
+        var lease = await ResourceAccess.AcquireManyAsync(keys, effectiveToken).ConfigureAwait(false);
+        return AttachMemoryLease(lease);
+    }
+
+    public T AttachMemoryLease<T>(T lease) where T : class, IDisposable
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        TrackResource(lease);
+        return lease;
+    }
+
     public void Cancel()
     {
-        TaskHandle.RequestCancel();
-        CancelScopeToken();
+        if (!TaskHandle.RequestCancel())
+        {
+            CancelScopeTokenOnce();
+        }
+
         try
         {
             _linkedOperationCts.Cancel();
@@ -2300,10 +2582,10 @@ public sealed class OperationScope : CompositionScopeBase
     public string RegisterTempFile(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        lock (_tempPathsLock)
+        lock (_tempCleanupsLock)
         {
             ThrowIfScopeDisposed();
-            _tempPaths.Add((path, false));
+            _tempCleanups.Add(new TempCleanupEntry(path, isDirectory: false, cleanup: null));
         }
 
         return path;
@@ -2312,13 +2594,23 @@ public sealed class OperationScope : CompositionScopeBase
     public string RegisterTempDirectory(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
-        lock (_tempPathsLock)
+        lock (_tempCleanupsLock)
         {
             ThrowIfScopeDisposed();
-            _tempPaths.Add((path, true));
+            _tempCleanups.Add(new TempCleanupEntry(path, isDirectory: true, cleanup: null));
         }
 
         return path;
+    }
+
+    public void RegisterTempCleanup(Action cleanup)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        lock (_tempCleanupsLock)
+        {
+            ThrowIfScopeDisposed();
+            _tempCleanups.Add(new TempCleanupEntry(path: null, isDirectory: false, cleanup));
+        }
     }
 
     public string CreateOwnedTempFile(string prefix, string extension)
@@ -2348,6 +2640,53 @@ public sealed class OperationScope : CompositionScopeBase
         if (Interlocked.Exchange(ref _completedOrTerminated, 1) == 0)
         {
             TaskHandle.MarkCancelled(detail);
+        }
+    }
+
+    public void MarkSuperseded(string? detail = null)
+    {
+        if (Interlocked.Exchange(ref _completedOrTerminated, 1) == 0)
+        {
+            TaskHandle.MarkSuperseded(detail);
+            CancelScopeTokenOnce();
+            try
+            {
+                _linkedOperationCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    public void CompleteWithResult(
+        OperationOutcomeKind outcome,
+        string? summary = null,
+        IReadOnlyList<OperationDiagnosticRecord>? diagnostics = null)
+    {
+        if (Interlocked.Exchange(ref _completedOrTerminated, 1) != 0)
+        {
+            return;
+        }
+
+        TaskHandle.SetResult(outcome, summary, diagnostics);
+        switch (outcome)
+        {
+            case OperationOutcomeKind.Superseded:
+                TaskHandle.MarkSuperseded(summary);
+                CancelScopeTokenOnce();
+                break;
+            case OperationOutcomeKind.Cancelled:
+                TaskHandle.MarkCancelled(summary);
+                CancelScopeTokenOnce();
+                break;
+            case OperationOutcomeKind.Failed:
+            case OperationOutcomeKind.UnsupportedFormat:
+                TaskHandle.Fail(string.IsNullOrWhiteSpace(summary) ? outcome.ToString() : summary);
+                break;
+            default:
+                TaskHandle.Complete(summary);
+                break;
         }
     }
 
@@ -2383,25 +2722,57 @@ public sealed class OperationScope : CompositionScopeBase
         {
         }
 
-        List<(string Path, bool IsDirectory)> tempPaths;
-        lock (_tempPathsLock)
+        ExecuteTempCleanupsLifo();
+    }
+
+    protected override void OnAfterDispose()
+    {
+        DisposeSafely(_linkedOperationCts);
+        DisposeSafely(TaskHandle);
+        _onDisposed?.Invoke(this);
+    }
+
+    private void CancelScopeTokenOnce()
+    {
+        if (Interlocked.Exchange(ref _scopeCancelled, 1) == 0)
         {
-            tempPaths = new List<(string Path, bool IsDirectory)>(_tempPaths);
-            _tempPaths.Clear();
+            CancelScopeToken();
+        }
+    }
+
+    private void ExecuteTempCleanupsLifo()
+    {
+        List<TempCleanupEntry> cleanups;
+        lock (_tempCleanupsLock)
+        {
+            if (_tempCleanups.Count == 0)
+            {
+                return;
+            }
+
+            cleanups = new List<TempCleanupEntry>(_tempCleanups);
+            _tempCleanups.Clear();
         }
 
-        for (var i = tempPaths.Count - 1; i >= 0; i--)
+        for (var i = cleanups.Count - 1; i >= 0; i--)
         {
-            var (path, isDirectory) = tempPaths[i];
+            var entry = cleanups[i];
             try
             {
-                if (isDirectory)
+                if (entry.Cleanup != null)
                 {
-                    _fileSystem.DeleteDirectoryIfExists(path, recursive: true);
+                    entry.Cleanup();
                 }
-                else
+                else if (entry.Path != null)
                 {
-                    _fileSystem.DeleteFileIfExists(path);
+                    if (entry.IsDirectory)
+                    {
+                        _fileSystem.DeleteDirectoryIfExists(entry.Path, recursive: true);
+                    }
+                    else
+                    {
+                        _fileSystem.DeleteFileIfExists(entry.Path);
+                    }
                 }
             }
             catch (Exception ex)
@@ -2411,9 +2782,17 @@ public sealed class OperationScope : CompositionScopeBase
         }
     }
 
-    protected override void OnAfterDispose()
+    private readonly struct TempCleanupEntry
     {
-        DisposeSafely(_linkedOperationCts);
-        _onDisposed?.Invoke(this);
+        public TempCleanupEntry(string? path, bool isDirectory, Action? cleanup)
+        {
+            Path = path;
+            IsDirectory = isDirectory;
+            Cleanup = cleanup;
+        }
+
+        public string? Path { get; }
+        public bool IsDirectory { get; }
+        public Action? Cleanup { get; }
     }
 }

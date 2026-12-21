@@ -214,8 +214,9 @@ public sealed partial class OperationCoordinator
                 {
                     ProjectLoadingService.ClearProjectCache(sqliteCache, folderPath);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Logger.Warning($"Failed to clear cached project index before decryption rescan: {ex.Message}");
                 }
             }
 
@@ -401,11 +402,18 @@ public sealed partial class OperationCoordinator
         ArgumentNullException.ThrowIfNull(loadFolderEagerAsync);
         ArgumentNullException.ThrowIfNull(beginProgressiveLoadAsync);
 
-        using OperationScope? scope = BeginOperationScope(
-            TaskCenterCategory.Loading,
-            "Apply Decryption Settings",
-            detail: !string.IsNullOrWhiteSpace(currentRoot) ? Path.GetFileName(currentRoot) : null,
-            canCancel: false);
+        using OperationScope? scope = BeginOperationScope(new OperationDescriptor
+        {
+            Category = TaskCenterCategory.Loading,
+            Title = "Apply Decryption Settings",
+            Detail = !string.IsNullOrWhiteSpace(currentRoot) ? Path.GetFileName(currentRoot) : null,
+            OperationKind = "loading.decryption-reanalyze",
+            ProjectRootPath = currentRoot ?? string.Empty,
+            CompletionStrategy = OperationCompletionStrategy.CommitIfCurrent,
+            CanCancel = false,
+            Lane = ConcurrencyLane.Io,
+            Priority = WorkPriority.Interactive
+        });
 
         try
         {

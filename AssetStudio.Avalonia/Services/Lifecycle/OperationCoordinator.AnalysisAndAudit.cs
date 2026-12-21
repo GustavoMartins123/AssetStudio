@@ -137,12 +137,28 @@ public sealed partial class OperationCoordinator
 
         reportStatus?.Invoke("Auditing IL2CPP metadata & obfuscation...");
 
+        var readCurrentToken = ExecutionContextProvider;
+        var capturedToken = readCurrentToken?.Invoke() ?? ExecutionContextToken.Empty;
         using OperationScope? scope = BeginOperationScope(
-            TaskCenterCategory.Analysis,
-            "Audit IL2CPP Metadata",
-            detail: !string.IsNullOrWhiteSpace(projectRoot) ? Path.GetFileName(projectRoot) : null,
-            canCancel: true,
-            externalCancellationToken: cancellationToken);
+            new OperationDescriptor
+            {
+                Category = TaskCenterCategory.Analysis,
+                Title = "Audit IL2CPP Metadata",
+                Detail = !string.IsNullOrWhiteSpace(projectRoot) ? Path.GetFileName(projectRoot) : null,
+                OperationKind = "analysis.il2cpp-audit",
+                ProjectRootPath = projectRoot ?? string.Empty,
+                SessionId = capturedToken.SessionId,
+                SessionGeneration = capturedToken.SessionGeneration,
+                TabId = capturedToken.TabId,
+                TabGeneration = capturedToken.TabGeneration,
+                RequestGeneration = capturedToken.RequestGeneration,
+                CompletionStrategy = OperationCompletionStrategy.DiscardIfStale,
+                CanCancel = true,
+                Lane = ConcurrencyLane.Cpu,
+                Priority = WorkPriority.Interactive,
+                ExternalCancellationToken = cancellationToken
+            },
+            cancellationToken);
         CancellationToken effectiveToken = scope?.CancellationToken ?? cancellationToken;
 
         Func<SerializedFile, AssetStudio.Object[]> getObjects = snapshotFileObjects
@@ -192,6 +208,14 @@ public sealed partial class OperationCoordinator
             if (isCancelledOrClosing?.Invoke() == true)
             {
                 scope?.MarkCancelled("IL2CPP audit discarded because session is closing.");
+                return null;
+            }
+
+            if (capturedToken.HasSession
+                && readCurrentToken != null
+                && !ExecutionContextValidator.IsSessionCurrent(capturedToken, readCurrentToken, effectiveToken))
+            {
+                scope?.MarkSuperseded("IL2CPP audit superseded by session change.");
                 return null;
             }
 

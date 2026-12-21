@@ -401,12 +401,27 @@ public sealed partial class OperationCoordinator
 
         reportStatus?.Invoke($"Running plugin analyzer(s) on '{assetDisplayName}'...");
 
+        var readCurrentToken = ExecutionContextProvider;
+        var capturedToken = readCurrentToken?.Invoke() ?? ExecutionContextToken.Empty;
         using OperationScope? scope = BeginOperationScope(
-            TaskCenterCategory.Analysis,
-            $"Plugin Analyzer: {assetDisplayName}",
-            detail: selectedItem.TypeString,
-            canCancel: true,
-            externalCancellationToken: cancellationToken);
+            new OperationDescriptor
+            {
+                Category = TaskCenterCategory.Analysis,
+                Title = $"Plugin Analyzer: {assetDisplayName}",
+                Detail = selectedItem.TypeString,
+                OperationKind = "analysis.plugin",
+                SessionId = capturedToken.SessionId,
+                SessionGeneration = capturedToken.SessionGeneration,
+                TabId = capturedToken.TabId,
+                TabGeneration = capturedToken.TabGeneration,
+                RequestGeneration = capturedToken.RequestGeneration,
+                CompletionStrategy = OperationCompletionStrategy.DiscardIfStale,
+                CanCancel = true,
+                Lane = ConcurrencyLane.Cpu,
+                Priority = WorkPriority.Interactive,
+                ExternalCancellationToken = cancellationToken
+            },
+            cancellationToken);
         CancellationToken effectiveToken = scope?.CancellationToken ?? cancellationToken;
 
         try
@@ -488,6 +503,14 @@ public sealed partial class OperationCoordinator
             if (isCancelledOrClosing?.Invoke() == true)
             {
                 scope?.MarkCancelled("Session closing before plugin analyzer results were displayed.");
+                return PluginAnalyzerWorkflowResult.None;
+            }
+
+            if (capturedToken.HasSession
+                && readCurrentToken != null
+                && !ExecutionContextValidator.IsSessionCurrent(capturedToken, readCurrentToken, effectiveToken))
+            {
+                scope?.MarkSuperseded("Plugin analyzer results superseded by session change.");
                 return PluginAnalyzerWorkflowResult.None;
             }
 

@@ -67,20 +67,36 @@ public sealed partial class OperationCoordinator
 
         reportStatus?.Invoke("Building sanitized diagnostic report...");
 
+        var exportKey = ResourceAccessCoordinator.ExportFileKey(savePath);
         using OperationScope? scope = BeginOperationScope(
-            TaskCenterCategory.Export,
-            "Export Sanitized Diagnostic Report",
-            detail: Path.GetFileName(savePath),
-            canCancel: false,
-            externalCancellationToken: cancellationToken);
+            new OperationDescriptor
+            {
+                Category = TaskCenterCategory.Export,
+                Title = "Export Sanitized Diagnostic Report",
+                Detail = Path.GetFileName(savePath),
+                OperationKind = "export.diagnostics-report",
+                CompletionStrategy = OperationCompletionStrategy.CommitIfCurrent,
+                ResourceKeys = new[] { exportKey },
+                CanCancel = false,
+                Lane = ConcurrencyLane.Io,
+                Priority = WorkPriority.Interactive,
+                DiagnosticRedactor = static text => DiagnosticReportSanitizer.SanitizeText(text),
+                ExternalCancellationToken = cancellationToken
+            },
+            cancellationToken);
 
         try
         {
+            var effectiveToken = scope?.CancellationToken ?? cancellationToken;
+            using IDisposable? exportLock = scope != null
+                ? await scope.AcquireResourceLockAsync(exportKey, exclusive: true, effectiveToken).ConfigureAwait(false)
+                : null;
             SanitizedDiagnosticReport report = buildSnapshot();
             bool asJson = !string.Equals(Path.GetExtension(savePath), ".txt", StringComparison.OrdinalIgnoreCase);
 
             DiagnosticReportExportResult result = await Task.Run(() =>
-                DiagnosticReportUseCases.ExportReportToFile(report, savePath, asJson));
+                DiagnosticReportUseCases.ExportReportToFile(report, savePath, asJson),
+                effectiveToken);
 
             if (isCancelledOrClosing?.Invoke() == true)
             {

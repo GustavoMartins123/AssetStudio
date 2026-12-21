@@ -200,6 +200,8 @@ public sealed class ApplicationCompositionOptions
     public IWindowInteractionHost? WindowHost { get; init; }
     public Func<Window?, IDialogService>? DialogServiceFactory { get; init; }
     public Func<Window?, IClipboardService>? ClipboardServiceFactory { get; init; }
+    public MemoryBudgetTracker? MemoryBudget { get; init; }
+    public ResourceAccessCoordinator? ResourceAccess { get; init; }
     public Action<Exception>? OnDisposalError { get; init; }
 }
 
@@ -276,7 +278,9 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             settings: settings,
             unexpectedErrors: unexpectedErrors,
             notifications: notifications,
-            onDisposalError: opt.OnDisposalError);
+            onDisposalError: opt.OnDisposalError,
+            memoryBudget: opt.MemoryBudget,
+            resourceAccess: opt.ResourceAccess);
 
         ProjectSessionFactory = new ProjectSessionScopeFactory(Scope);
         RenderDeviceScopeFactory = new RenderDeviceScopeFactory(Scope, ShaderPreviewRendererFactory.Default);
@@ -319,6 +323,8 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     public IPreviewProviderRegistry PreviewProviderRegistry { get; }
     public SharedPreviewDevicePool SharedPreviewDevicePool { get; }
     public ActiveSessionRegistry ActiveSessionRegistry => Scope.ActiveSessionRegistry;
+    public MemoryBudgetTracker MemoryBudget => Scope.MemoryBudget;
+    public ResourceAccessCoordinator ResourceAccess => Scope.ResourceAccess;
     public ProjectSessionRegistry ProjectSessionRegistry { get; }
 
     public AppUpdateCoordinator? UpdateCoordinator
@@ -459,25 +465,52 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
         bool canCancel = true,
         CancellationToken externalCancellationToken = default)
     {
+        return CreateOperationScope(
+            new OperationDescriptor
+            {
+                Category = category,
+                Title = title,
+                Detail = detail,
+                CanCancel = canCancel,
+                ExternalCancellationToken = externalCancellationToken
+            },
+            projectSession,
+            externalCancellationToken);
+    }
+
+    public OperationScope CreateOperationScope(
+        OperationDescriptor descriptor,
+        ProjectSessionScope? projectSession = null,
+        CancellationToken externalCancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
         ObjectDisposedException.ThrowIf(IsDisposed, this);
+        var effectiveToken = externalCancellationToken.CanBeCanceled
+            ? externalCancellationToken
+            : descriptor.ExternalCancellationToken;
         if (projectSession != null)
         {
-            return projectSession.CreateOperationScope(category, title, detail, canCancel, externalCancellationToken);
+            return projectSession.CreateOperationScope(descriptor, effectiveToken);
         }
 
         var generation = Interlocked.Increment(ref _appOperationGenerationCounter);
         var scope = new OperationScope(
             taskCenter: TaskCenter,
             fileSystem: FileSystem,
-            category: category,
-            title: title,
+            category: descriptor.Category,
+            title: descriptor.Title,
             generationId: generation,
-            projectSessionId: null,
-            detail: detail,
-            canCancel: canCancel,
+            projectSessionId: descriptor.SessionId,
+            detail: descriptor.Detail,
+            canCancel: descriptor.CanCancel,
             parentCancellationToken: Scope.CancellationToken,
-            externalCancellationToken: externalCancellationToken,
-            onDisposed: Scope.UnregisterChildScope);
+            externalCancellationToken: effectiveToken,
+            onDisposed: Scope.UnregisterChildScope,
+            onDisposalError: null,
+            descriptor: descriptor,
+            executionContext: null,
+            projectKey: descriptor.ProjectKey,
+            resourceAccess: ResourceAccess);
         Scope.RegisterChildScope(scope);
         return scope;
     }

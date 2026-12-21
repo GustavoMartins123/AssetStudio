@@ -215,6 +215,45 @@ public interface ITaskCenterService : IDisposable
     string BuildDiagnosticsReport(LocalizationService? localization = null);
 }
 
+public interface ITaskCenterOperationService : ITaskCenterService
+{
+    TaskCenterTaskHandle BeginOperation(OperationDescriptor descriptor);
+
+    Task<T> EnqueueOperationAsync<T>(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task<T>> work);
+
+    Task EnqueueOperationAsync(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task> work);
+
+    Task<T> RunOperationAsync<T>(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task<T>> work);
+
+    Task RunOperationAsync(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task> work);
+
+    int CancelSessionTasks(string sessionId);
+
+    int CancelProjectTasks(string projectKey);
+
+    int ClearCompletedHistoryForSession(string sessionId);
+
+    IReadOnlyList<TaskCenterEntry> GetSessionSnapshot(string sessionId);
+
+    void MarkSuperseded(string taskId, string? detail = null);
+
+    void MarkPaused(string taskId, string? detail = null);
+
+    void SetResult(
+        string taskId,
+        OperationOutcomeKind outcome,
+        string? summary = null,
+        IReadOnlyList<OperationDiagnosticRecord>? diagnostics = null);
+}
+
 public interface ISessionLogStore
 {
     string[] GetMessages(params LoggerEvent[] loggerEvents);
@@ -231,7 +270,7 @@ public interface IUnexpectedErrorPresenter
     void ShowReport();
 }
 
-public sealed class TaskCenterServiceAdapter : ITaskCenterService
+public sealed class TaskCenterServiceAdapter : ITaskCenterOperationService
 {
     private readonly bool _ownsInner;
     private int _disposed;
@@ -261,6 +300,9 @@ public sealed class TaskCenterServiceAdapter : ITaskCenterService
         bool startImmediately = true)
         => Inner.BeginTrackedTask(category, title, detail, canCancel, onCancelRequested, startImmediately);
 
+    public TaskCenterTaskHandle BeginOperation(OperationDescriptor descriptor)
+        => Inner.BeginOperation(descriptor);
+
     public Task<T> EnqueueAsync<T>(
         TaskCenterCategory category,
         string title,
@@ -278,6 +320,16 @@ public sealed class TaskCenterServiceAdapter : ITaskCenterService
         bool canCancel = true,
         CancellationToken externalCancellationToken = default)
         => Inner.EnqueueAsync(category, title, work, initialDetail, canCancel, externalCancellationToken);
+
+    public Task<T> EnqueueOperationAsync<T>(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task<T>> work)
+        => Inner.EnqueueOperationAsync(descriptor, work);
+
+    public Task EnqueueOperationAsync(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task> work)
+        => Inner.EnqueueOperationAsync(descriptor, work);
 
     public Task<T> RunTaskAsync<T>(
         TaskCenterCategory category,
@@ -297,15 +349,44 @@ public sealed class TaskCenterServiceAdapter : ITaskCenterService
         CancellationToken externalCancellationToken = default)
         => Inner.RunTaskAsync(category, title, work, initialDetail, canCancel, externalCancellationToken);
 
+    public Task<T> RunOperationAsync<T>(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task<T>> work)
+        => Inner.RunOperationAsync(descriptor, work);
+
+    public Task RunOperationAsync(
+        OperationDescriptor descriptor,
+        Func<TaskCenterTaskHandle, CancellationToken, Task> work)
+        => Inner.RunOperationAsync(descriptor, work);
+
     public bool CancelTask(string taskId) => Inner.CancelTask(taskId);
 
     public int CancelAllActive() => Inner.CancelAllActive();
 
+    public int CancelSessionTasks(string sessionId) => Inner.CancelSessionTasks(sessionId);
+
+    public int CancelProjectTasks(string projectKey) => Inner.CancelProjectTasks(projectKey);
+
     public int ClearCompletedHistory() => Inner.ClearCompletedHistory();
+
+    public int ClearCompletedHistoryForSession(string sessionId) => Inner.ClearCompletedHistoryForSession(sessionId);
 
     public TaskCenterEntry? GetTask(string taskId) => Inner.GetTask(taskId);
 
     public IReadOnlyList<TaskCenterEntry> GetSnapshot() => Inner.GetSnapshot();
+
+    public IReadOnlyList<TaskCenterEntry> GetSessionSnapshot(string sessionId) => Inner.GetSessionSnapshot(sessionId);
+
+    public void MarkSuperseded(string taskId, string? detail = null) => Inner.MarkSuperseded(taskId, detail);
+
+    public void MarkPaused(string taskId, string? detail = null) => Inner.MarkPaused(taskId, detail);
+
+    public void SetResult(
+        string taskId,
+        OperationOutcomeKind outcome,
+        string? summary = null,
+        IReadOnlyList<OperationDiagnosticRecord>? diagnostics = null)
+        => Inner.SetResult(taskId, outcome, summary, diagnostics);
 
     public string BuildDiagnosticsReport(LocalizationService? localization = null) => Inner.BuildDiagnosticsReport(localization);
 

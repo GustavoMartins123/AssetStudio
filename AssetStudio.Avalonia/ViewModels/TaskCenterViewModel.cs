@@ -251,13 +251,18 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
     private readonly int _throttleMs;
     private readonly Func<long> _clockTicksProvider;
     private readonly object _uiSyncLock = new();
+    private readonly object _timerLock = new();
     private readonly Dictionary<string, TaskCenterItemViewModel> _itemsById = new(StringComparer.Ordinal);
 
+    private Timer? _trailingFlushTimer;
+    private int _trailingFlushScheduled;
     private long _lastSyncTicks;
     private int _syncQueued;
     private int _resyncRequested;
     private int _pendingProgressUpdate;
     private int _uiRefreshCount;
+    private string? _sessionIdFilter;
+    private string? _projectKeyFilter;
     private bool _disposed;
 
     private int _activeTaskCount;
@@ -306,7 +311,7 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
             },
             taskId => !string.IsNullOrWhiteSpace(taskId));
         CancelAllActiveCommand = new RelayCommand(
-            () => _service.CancelAllActive(),
+            ExecuteCancelAllActive,
             () => _cancellableActiveCount > 0);
         ClearCompletedHistoryCommand = new RelayCommand(
             ExecuteClearCompletedHistory,
@@ -338,6 +343,32 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
     public AsyncRelayCommand CopyDiagnosticsCommand { get; }
 
     public Func<string, Task<bool>>? CopyToClipboardAsync { get; set; }
+
+    public string? SessionIdFilter
+    {
+        get => _sessionIdFilter;
+        set
+        {
+            var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            if (SetProperty(ref _sessionIdFilter, normalized) && !_disposed)
+            {
+                ScheduleUiSync(forceImmediate: true);
+            }
+        }
+    }
+
+    public string? ProjectKeyFilter
+    {
+        get => _projectKeyFilter;
+        set
+        {
+            var normalized = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+            if (SetProperty(ref _projectKeyFilter, normalized) && !_disposed)
+            {
+                ScheduleUiSync(forceImmediate: true);
+            }
+        }
+    }
 
     public int UiRefreshCount => Volatile.Read(ref _uiRefreshCount);
 
@@ -464,6 +495,26 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         _disposed = true;
         _service.TaskChanged -= OnServiceTaskChanged;
         _localization.CultureChanged -= OnLocalizationCultureChanged;
+
+        Timer? timerToDispose;
+        lock (_timerLock)
+        {
+            timerToDispose = _trailingFlushTimer;
+            _trailingFlushTimer = null;
+            Volatile.Write(ref _trailingFlushScheduled, 0);
+        }
+
+        timerToDispose?.Dispose();
+
+        lock (_uiSyncLock)
+        {
+            _itemsById.Clear();
+            Tasks.Clear();
+            ActiveTasks.Clear();
+            HistoryTasks.Clear();
+        }
+
+        CopyToClipboardAsync = null;
         CopyDiagnosticsCommand.NotifyCanExecuteChanged();
         if (_ownsService)
         {
@@ -489,16 +540,61 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         if (_throttleMs > 0 && now - prev < _throttleMs)
         {
             Volatile.Write(ref _pendingProgressUpdate, 1);
+            var remainingMs = Math.Max(1, _throttleMs - (int)Math.Min(_throttleMs, Math.Max(0, now - prev)));
+            EnsureTrailingFlushScheduled(remainingMs);
             return;
         }
 
         if (Interlocked.CompareExchange(ref _lastSyncTicks, now, prev) != prev)
         {
             Volatile.Write(ref _pendingProgressUpdate, 1);
+            EnsureTrailingFlushScheduled(Math.Max(1, _throttleMs));
             return;
         }
 
         ScheduleUiSync(forceImmediate: false);
+    }
+
+    private void EnsureTrailingFlushScheduled(int delayMs)
+    {
+        if (_disposed || _throttleMs <= 0)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _trailingFlushScheduled, 1, 0) != 0)
+        {
+            return;
+        }
+
+        lock (_timerLock)
+        {
+            if (_disposed)
+            {
+                Volatile.Write(ref _trailingFlushScheduled, 0);
+                return;
+            }
+
+            if (_trailingFlushTimer == null)
+            {
+                _trailingFlushTimer = new Timer(OnTrailingFlushTimerFired, null, delayMs, Timeout.Infinite);
+            }
+            else
+            {
+                _trailingFlushTimer.Change(delayMs, Timeout.Infinite);
+            }
+        }
+    }
+
+    private void OnTrailingFlushTimerFired(object? state)
+    {
+        Volatile.Write(ref _trailingFlushScheduled, 0);
+        if (_disposed || Volatile.Read(ref _pendingProgressUpdate) == 0)
+        {
+            return;
+        }
+
+        ScheduleUiSync(forceImmediate: true);
     }
 
     private void ScheduleUiSync(bool forceImmediate)
@@ -547,7 +643,14 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
 
             Interlocked.Increment(ref _uiRefreshCount);
 
-            var snapshot = _service.GetSnapshot();
+            var sessionFilter = _sessionIdFilter;
+            var projectFilter = _projectKeyFilter;
+            var rawSnapshot = sessionFilter != null
+                ? _service.GetSessionSnapshot(sessionFilter)
+                : _service.GetSnapshot();
+            var snapshot = projectFilter != null
+                ? FilterByProject(rawSnapshot, projectFilter)
+                : rawSnapshot;
             var liveIds = new HashSet<string>(snapshot.Count, StringComparer.Ordinal);
 
             var activeCount = 0;
@@ -733,9 +836,42 @@ public sealed class TaskCenterViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private static IReadOnlyList<TaskCenterEntry> FilterByProject(IReadOnlyList<TaskCenterEntry> entries, string projectKey)
+    {
+        var filtered = new List<TaskCenterEntry>();
+        for (var i = 0; i < entries.Count; i++)
+        {
+            if (string.Equals(entries[i].ProjectKey, projectKey, StringComparison.Ordinal))
+            {
+                filtered.Add(entries[i]);
+            }
+        }
+
+        return filtered;
+    }
+
+    private void ExecuteCancelAllActive()
+    {
+        if (_sessionIdFilter != null)
+        {
+            _service.CancelSessionTasks(_sessionIdFilter);
+            return;
+        }
+
+        if (_projectKeyFilter != null)
+        {
+            _service.CancelProjectTasks(_projectKeyFilter);
+            return;
+        }
+
+        _service.CancelAllActive();
+    }
+
     private void ExecuteClearCompletedHistory()
     {
-        var cleared = _service.ClearCompletedHistory();
+        var cleared = _sessionIdFilter != null
+            ? _service.ClearCompletedHistoryForSession(_sessionIdFilter)
+            : _service.ClearCompletedHistory();
         if (cleared > 0)
         {
             LastDiagnosticsStatus = _localization.FormatPlural(

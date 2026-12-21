@@ -30,6 +30,10 @@ public readonly record struct ExecutionContextToken(
 
     public bool HasTab => !string.IsNullOrEmpty(TabId) || TabGeneration != 0L;
 
+    public bool HasRequest => RequestGeneration != 0L;
+
+    public bool HasOperation => !string.IsNullOrEmpty(OperationId);
+
     public static ExecutionContextToken CreateSession(
         string sessionId,
         long sessionGeneration,
@@ -61,6 +65,11 @@ public readonly record struct ExecutionContextToken(
         {
             OperationId = operationId ?? string.Empty
         };
+
+    public ExecutionContextToken WithOperationIfEmpty(string operationId)
+        => string.IsNullOrEmpty(OperationId)
+            ? this with { OperationId = operationId ?? string.Empty }
+            : this;
 
     public bool MatchesSession(ExecutionContextToken current)
         => HasSession
