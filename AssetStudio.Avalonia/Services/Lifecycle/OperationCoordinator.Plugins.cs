@@ -10,6 +10,8 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Preview.Pipeline;
+using AssetStudio.Avalonia.Services.Preview.Providers;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Extensions;
 using AssetStudio.ExternalMiddleware;
@@ -47,7 +49,15 @@ public sealed partial class OperationCoordinator
     private readonly object _pluginRuntimeLock = new();
     private PluginRuntimeManager? _pluginRuntimeManager;
     private ExternalMiddlewareRegistry? _pluginMiddlewareRegistry;
+    private IPreviewProviderRegistry? _previewProviderRegistry;
+    private ExtensionResourceBudget? _previewerResourceBudget;
+    private SdkExtensionPreviewRegistrySynchronizer? _previewRegistrySynchronizer;
+    private PluginRuntimeManager? _previewRegistrySynchronizerManager;
+    private IPreviewProviderRegistry? _previewRegistrySynchronizerRegistry;
+    private ExtensionResourceBudget? _previewRegistrySynchronizerBudget;
     private bool _pluginRuntimeDisposed;
+
+    public ProjectSessionScope? ProjectSessionScope { get; set; }
 
     public ExternalMiddlewareRegistry PluginMiddlewareRegistry
         => EnsurePluginRuntimeInitialized().MiddlewareRegistry;
@@ -96,8 +106,80 @@ public sealed partial class OperationCoordinator
             }
 
             _pluginRuntimeManager = manager;
+
+            if (_previewProviderRegistry is { } boundRegistry)
+            {
+                TrySyncPreviewerPluginsSafe(manager, boundRegistry, _previewerResourceBudget);
+            }
+
             return manager;
         }
+    }
+
+    public IReadOnlyList<PluginRuntimeEntry> GetActivePreviewerPlugins(PluginRuntimeManager? manager = null)
+    {
+        PluginRuntimeManager effectiveManager = manager ?? EnsurePluginRuntimeInitialized();
+        return SdkExtensionPreviewRegistrySynchronizer.GetActivePreviewerEntries(effectiveManager);
+    }
+
+    public int SyncPreviewerPluginsWithRegistry(
+        IPreviewProviderRegistry previewRegistry,
+        PluginRuntimeManager? manager = null,
+        ExtensionResourceBudget? resourceBudget = null)
+    {
+        ArgumentNullException.ThrowIfNull(previewRegistry);
+
+        ExtensionResourceBudget? effectiveBudget;
+        lock (_pluginRuntimeLock)
+        {
+            _previewProviderRegistry = previewRegistry;
+            if (resourceBudget != null)
+            {
+                _previewerResourceBudget = resourceBudget;
+            }
+
+            effectiveBudget = resourceBudget ?? _previewerResourceBudget;
+        }
+
+        PluginRuntimeManager effectiveManager = manager ?? EnsurePluginRuntimeInitialized();
+        var synchronizer = GetOrCreatePreviewRegistrySynchronizer(effectiveManager, previewRegistry, effectiveBudget);
+        var synced = synchronizer.Sync();
+        return synced.Count;
+    }
+
+    public PluginOperationResult EnablePluginAndSyncPreviewers(
+        string pluginId,
+        bool grantInProcessConsent = false,
+        bool? requireIntegrityCheck = null,
+        PluginRuntimeManager? manager = null)
+    {
+        PluginRuntimeManager effectiveManager = manager ?? EnsurePluginRuntimeInitialized();
+        PluginOperationResult result = effectiveManager.EnablePlugin(
+            pluginId,
+            grantInProcessConsent: grantInProcessConsent,
+            requireIntegrityCheck: requireIntegrityCheck);
+        SyncBoundPreviewRegistryIfPresent(effectiveManager);
+        return result;
+    }
+
+    public PluginOperationResult DisablePluginAndSyncPreviewers(
+        string pluginId,
+        PluginRuntimeManager? manager = null)
+    {
+        PluginRuntimeManager effectiveManager = manager ?? EnsurePluginRuntimeInitialized();
+        PluginOperationResult result = effectiveManager.DisablePlugin(pluginId);
+        SyncBoundPreviewRegistryIfPresent(effectiveManager);
+        return result;
+    }
+
+    public IReadOnlyList<PluginRuntimeEntry> ReloadPluginsAndSyncPreviewers(
+        bool requireIntegrityCheck = true,
+        PluginRuntimeManager? manager = null)
+    {
+        PluginRuntimeManager effectiveManager = manager ?? EnsurePluginRuntimeInitialized();
+        IReadOnlyList<PluginRuntimeEntry> entries = effectiveManager.ReloadAll(requireIntegrityCheck);
+        SyncBoundPreviewRegistryIfPresent(effectiveManager);
+        return entries;
     }
 
     public PluginRuntimeManager? TryGetInitializedPluginRuntimeManager()
@@ -111,6 +193,7 @@ public sealed partial class OperationCoordinator
     public void DisposePluginRuntime()
     {
         PluginRuntimeManager? managerToDispose;
+        IPreviewProviderRegistry? registryToClear;
         lock (_pluginRuntimeLock)
         {
             if (_pluginRuntimeDisposed)
@@ -121,6 +204,25 @@ public sealed partial class OperationCoordinator
             _pluginRuntimeDisposed = true;
             managerToDispose = _pluginRuntimeManager;
             _pluginRuntimeManager = null;
+            registryToClear = _previewProviderRegistry;
+            _previewRegistrySynchronizer = null;
+            _previewRegistrySynchronizerManager = null;
+            _previewRegistrySynchronizerRegistry = null;
+            _previewRegistrySynchronizerBudget = null;
+        }
+
+        if (registryToClear != null && !HasOtherActiveSessionsForPluginTeardown())
+        {
+            try
+            {
+                registryToClear.ReplaceByPrefix(
+                    SdkExtensionPreviewProviderAdapter.ProviderIdPrefix,
+                    Array.Empty<IPreviewProvider>());
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to clear SDK previewer providers during plugin runtime shutdown: {ex.Message}");
+            }
         }
 
         if (managerToDispose is not null)
@@ -133,6 +235,54 @@ public sealed partial class OperationCoordinator
             {
                 Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {ex.Message}");
             }
+        }
+    }
+
+    private bool HasOtherActiveSessionsForPluginTeardown()
+    {
+        var sessionScope = ProjectSessionScope;
+        if (sessionScope != null)
+        {
+            return ActiveSessionRegistry.HasOtherActiveSessions(sessionScope);
+        }
+
+        string? sessionId = null;
+        try
+        {
+            sessionId = ExecutionContextProvider?.Invoke().SessionId;
+        }
+        catch
+        {
+        }
+
+        if (!string.IsNullOrWhiteSpace(sessionId))
+        {
+            return ActiveSessionRegistry.HasOtherActiveSessions(sessionId);
+        }
+
+        return ActiveSessionRegistry.HasActiveSessions;
+    }
+
+    private SdkExtensionPreviewRegistrySynchronizer GetOrCreatePreviewRegistrySynchronizer(
+        PluginRuntimeManager manager,
+        IPreviewProviderRegistry previewRegistry,
+        ExtensionResourceBudget? budget)
+    {
+        lock (_pluginRuntimeLock)
+        {
+            if (_previewRegistrySynchronizer != null
+                && ReferenceEquals(_previewRegistrySynchronizerManager, manager)
+                && ReferenceEquals(_previewRegistrySynchronizerRegistry, previewRegistry)
+                && ReferenceEquals(_previewRegistrySynchronizerBudget, budget))
+            {
+                return _previewRegistrySynchronizer;
+            }
+
+            _previewRegistrySynchronizer = new SdkExtensionPreviewRegistrySynchronizer(manager, previewRegistry, budget);
+            _previewRegistrySynchronizerManager = manager;
+            _previewRegistrySynchronizerRegistry = previewRegistry;
+            _previewRegistrySynchronizerBudget = budget;
+            return _previewRegistrySynchronizer;
         }
     }
 
@@ -164,7 +314,39 @@ public sealed partial class OperationCoordinator
             RefreshDecryptionProvidersAfterPluginChanges(session.Manager, currentDecryptionRoot, reportStatus);
         }
 
+        SyncBoundPreviewRegistryIfPresent(session.Manager);
         return decryptionChanged;
+    }
+
+    private void SyncBoundPreviewRegistryIfPresent(PluginRuntimeManager manager)
+    {
+        IPreviewProviderRegistry? boundRegistry;
+        ExtensionResourceBudget? budget;
+        lock (_pluginRuntimeLock)
+        {
+            boundRegistry = _previewProviderRegistry;
+            budget = _previewerResourceBudget;
+        }
+
+        if (boundRegistry != null)
+        {
+            TrySyncPreviewerPluginsSafe(manager, boundRegistry, budget);
+        }
+    }
+
+    private void TrySyncPreviewerPluginsSafe(
+        PluginRuntimeManager manager,
+        IPreviewProviderRegistry previewRegistry,
+        ExtensionResourceBudget? budget)
+    {
+        try
+        {
+            GetOrCreatePreviewRegistrySynchronizer(manager, previewRegistry, budget).Sync();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"SDK previewer plugin synchronization encountered an isolated error: {ex.Message}");
+        }
     }
 
     public async Task<PluginAnalyzerWorkflowResult> RunPluginAnalyzersOnAssetAsync(

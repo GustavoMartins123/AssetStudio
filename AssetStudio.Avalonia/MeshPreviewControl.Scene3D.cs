@@ -1482,8 +1482,48 @@ void main()
             return lastSlash >= 0 ? trimmed.Slice(lastSlash + 1) : trimmed;
         }
 
+        private bool colliderBuildCancelledByHiddenTab;
+
+        internal bool IsColliderIndexBuildActive
+        {
+            get
+            {
+                if (colliderIndexAsyncLock != null)
+                {
+                    lock (colliderIndexAsyncLock)
+                    {
+                        if (colliderIndexBuildInFlight)
+                        {
+                            return true;
+                        }
+                    }
+                }
+
+                if (visualBubbleAsyncLock != null)
+                {
+                    lock (visualBubbleAsyncLock)
+                    {
+                        return visualBubbleBuildInFlight;
+                    }
+                }
+
+                return false;
+            }
+        }
+
         internal void SuspendScene3DForHiddenTab()
         {
+            bool hadActiveColliderBuild = IsColliderIndexBuildActive;
+            CancelAndDisposePendingColliderIndexBuild();
+            CancelAndDisposePendingVisualMeshBubbleBuild();
+            if (hadActiveColliderBuild)
+            {
+                colliderBuildCancelledByHiddenTab = true;
+            }
+
+            ReleaseWalkMouseLookLock(pauseHover: false);
+            StopSceneFlyTimer();
+
             if (!isScene3DMode)
             {
                 return;
@@ -1492,8 +1532,6 @@ void main()
             scene3DSuspendedByHiddenTab = true;
             scene3DPointerDownLeft = false;
             isSceneCameraPointerDragging = false;
-            ReleaseWalkMouseLookLock(pauseHover: false);
-            StopSceneFlyTimer();
         }
 
         internal void ResumeScene3DAfterHiddenTab()
@@ -1502,7 +1540,15 @@ void main()
             scene3DSuspendedByHiddenTab = false;
             if (!isScene3DMode)
             {
+                colliderBuildCancelledByHiddenTab = false;
                 return;
+            }
+
+            if (wasSuspended && (colliderBuildCancelledByHiddenTab || hasPendingPreparedColliderIndex)
+                && activeSceneSnapshot != null && activeSceneViewModel != null)
+            {
+                colliderBuildCancelledByHiddenTab = false;
+                EnsureWalkColliderIndexIfNeeded(activeSceneSnapshot, activeSceneViewModel, allowAsync: true);
             }
 
             if (wasSuspended && IsWalkModeActive)
@@ -5106,10 +5152,13 @@ void main()
         {
             get
             {
-                bool indexBusy;
-                lock (colliderIndexAsyncLock)
+                bool indexBusy = false;
+                if (colliderIndexAsyncLock != null)
                 {
-                    indexBusy = colliderIndexBuildInFlight || hasPendingPreparedColliderIndex;
+                    lock (colliderIndexAsyncLock)
+                    {
+                        indexBusy = colliderIndexBuildInFlight || hasPendingPreparedColliderIndex;
+                    }
                 }
                 if (indexBusy)
                 {
@@ -5118,7 +5167,8 @@ void main()
 
                 var vm = activeSceneViewModel;
                 if (vm is { CanUseWalkMode: true, IsWalkModeEnabled: true, UseVisualMeshColliders: true, HasAllLayersHidden: false }
-                    && sceneColliderIndex is not { HasVisualMeshProximityBubble: true })
+                    && sceneColliderIndex is not { HasVisualMeshProximityBubble: true }
+                    && visualBubbleAsyncLock != null)
                 {
                     lock (visualBubbleAsyncLock)
                     {
@@ -5135,6 +5185,11 @@ void main()
 
         private void CancelAndDisposePendingColliderIndexBuild()
         {
+            if (colliderIndexAsyncLock == null)
+            {
+                return;
+            }
+
             System.Threading.CancellationTokenSource? ctsToCancel;
             Scene3DColliderIndex? stalePrepared;
             lock (colliderIndexAsyncLock)
@@ -5159,7 +5214,7 @@ void main()
 
         private bool TryApplyPendingColliderIndexOnUiThread(Scene3DPreviewViewModel? vm)
         {
-            if (!hasPendingPreparedColliderIndex)
+            if (!hasPendingPreparedColliderIndex || colliderIndexAsyncLock == null)
             {
                 return false;
             }
@@ -5220,6 +5275,11 @@ void main()
 
         private void ApplyPendingColliderIndexFromDispatcher()
         {
+            if (scene3DSuspendedByHiddenTab || _suspendedForHiddenTab)
+            {
+                return;
+            }
+
             var vm = activeSceneViewModel;
             if (TryApplyPendingColliderIndexOnUiThread(vm) && vm != null)
             {
@@ -5248,6 +5308,17 @@ void main()
             bool includeInactive,
             uint layerMask)
         {
+            if (colliderIndexAsyncLock == null)
+            {
+                return;
+            }
+
+            if (scene3DSuspendedByHiddenTab || _suspendedForHiddenTab)
+            {
+                colliderBuildCancelledByHiddenTab = true;
+                return;
+            }
+
             System.Threading.CancellationTokenSource cts;
             int buildGen;
             lock (colliderIndexAsyncLock)
@@ -5478,6 +5549,11 @@ void main()
 
         private void CancelAndDisposePendingVisualMeshBubbleBuild()
         {
+            if (visualBubbleAsyncLock == null)
+            {
+                return;
+            }
+
             System.Threading.CancellationTokenSource? ctsToCancel;
             PreparedVisualMeshProximityBubble? stalePrepared;
             lock (visualBubbleAsyncLock)
@@ -5502,7 +5578,7 @@ void main()
 
         private bool TryApplyPendingVisualMeshBubbleOnUiThread(Scene3DPreviewViewModel? vm)
         {
-            if (!hasPendingPreparedVisualBubble)
+            if (!hasPendingPreparedVisualBubble || visualBubbleAsyncLock == null)
             {
                 return false;
             }
@@ -5578,6 +5654,11 @@ void main()
             uint layerMask,
             bool invalidatesGround)
         {
+            if (visualBubbleAsyncLock == null)
+            {
+                return;
+            }
+
             System.Threading.CancellationTokenSource cts;
             int buildGen;
             lock (visualBubbleAsyncLock)

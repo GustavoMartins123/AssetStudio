@@ -8,6 +8,7 @@ using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 
@@ -133,6 +134,9 @@ internal interface IScene3DHost
         string? materialSerializedEntryName,
         out string? targetDiskPath,
         out string? targetSerializedEntry);
+
+    ExecutionContextToken CaptureExecutionContextToken() => ExecutionContextToken.Empty;
+    ModBatchQueueService? SessionModBatchQueue => null;
 }
 
 internal sealed class Scene3DCoordinator : IDisposable
@@ -141,6 +145,7 @@ internal sealed class Scene3DCoordinator : IDisposable
 
     private readonly Scene3DSessionState _state;
     private readonly IScene3DHost _host;
+    private volatile bool _isSuspendedForHiddenTab;
 
     public Scene3DCoordinator(Scene3DSessionState state, IScene3DHost host)
     {
@@ -154,7 +159,48 @@ internal sealed class Scene3DCoordinator : IDisposable
 
     public bool IsSessionEditingActive => _host.IsSceneModeActive && _host.IsViewportAvailable;
 
+    public bool IsSuspendedForHiddenTab => _isSuspendedForHiddenTab;
+
+    public bool IsStreamingActive =>
+        _state.IsAssetStreamingActive
+        || _state.IsMeshStreamingActive
+        || Volatile.Read(ref _state.GlMeshFallbackSyncCts) != null
+        || Volatile.Read(ref _state.GlTextureFallbackSyncCts) != null;
+
+    public void SuspendForHiddenTab()
+    {
+        _isSuspendedForHiddenTab = true;
+        _state.CancelPendingPreview();
+        if (_host.Scene3DPreview.IsLoading)
+        {
+            _host.Scene3DPreview.EndLoading();
+        }
+    }
+
+    public void ResumeAfterHiddenTab()
+    {
+        _isSuspendedForHiddenTab = false;
+    }
+
     public void CancelPendingPreview() => _state.CancelPendingPreview();
+
+    private bool IsExecutionTokenCurrent(ExecutionContextToken captured)
+    {
+        if (captured.IsEmpty)
+        {
+            return true;
+        }
+
+        var current = _host.CaptureExecutionContextToken();
+        if (current.IsEmpty)
+        {
+            return false;
+        }
+
+        return captured.HasTab
+            ? ExecutionContextValidator.IsTabCurrent(captured, current)
+            : ExecutionContextValidator.IsSessionCurrent(captured, current);
+    }
 
     public static void PrebuildColliderMeshesOffUiThread(Scene3DPreviewSnapshot snapshot, CancellationToken token)
     {
@@ -599,6 +645,13 @@ internal sealed class Scene3DCoordinator : IDisposable
         CancellationToken token,
         CancellationTokenSource ownedCts)
     {
+        if (_isSuspendedForHiddenTab)
+        {
+            _state.ReleasePreviewCtsIfCurrent(ownedCts);
+            return;
+        }
+
+        var capturedToken = _host.CaptureExecutionContextToken();
         Interlocked.Increment(ref _state.ActiveStreamCount);
         try
         {
@@ -611,24 +664,28 @@ internal sealed class Scene3DCoordinator : IDisposable
             {
                 if (streamMeshes && totalMeshes > 0 && !deferred.Meshes)
                 {
-                    StreamSceneUniqueMeshesStage(snapshot, title, cacheSuffix, token);
+                    StreamSceneUniqueMeshesStage(snapshot, title, cacheSuffix, token, capturedToken);
                 }
 
-                if (totalTextures == 0 || deferred.Textures)
+                if (totalTextures == 0 || deferred.Textures || _isSuspendedForHiddenTab || !IsExecutionTokenCurrent(capturedToken))
                 {
                     return;
                 }
 
                 loadedTexCount = StreamSnapshotTexturesToGpu(
                     snapshot,
-                    shouldCancel: () => token.IsCancellationRequested,
+                    shouldCancel: () => token.IsCancellationRequested || _isSuspendedForHiddenTab || !IsExecutionTokenCurrent(capturedToken),
                     cancellationToken: token,
                     onProgress: (done, total) =>
                     {
                         loadedTexCount = done;
                         _host.PostToUi(() =>
                         {
-                            if (!_host.IsClosingOrClosed && !token.IsCancellationRequested && _host.IsSceneModeActive)
+                            if (!_host.IsClosingOrClosed
+                                && !token.IsCancellationRequested
+                                && !_isSuspendedForHiddenTab
+                                && IsExecutionTokenCurrent(capturedToken)
+                                && _host.IsSceneModeActive)
                             {
                                 _host.StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), {snapshot.UniqueMeshCount:N0} mesh(es), textures {done:N0}/{total:N0}...");
                             }
@@ -636,11 +693,19 @@ internal sealed class Scene3DCoordinator : IDisposable
                     });
             }, token);
 
-            if (!_host.IsClosingOrClosed && !token.IsCancellationRequested && _host.IsSceneModeActive)
+            if (!_host.IsClosingOrClosed
+                && !token.IsCancellationRequested
+                && !_isSuspendedForHiddenTab
+                && IsExecutionTokenCurrent(capturedToken)
+                && _host.IsSceneModeActive)
             {
                 _host.PostToUi(() =>
                 {
-                    if (!_host.IsClosingOrClosed && !token.IsCancellationRequested && _host.IsSceneModeActive)
+                    if (!_host.IsClosingOrClosed
+                        && !token.IsCancellationRequested
+                        && !_isSuspendedForHiddenTab
+                        && IsExecutionTokenCurrent(capturedToken)
+                        && _host.IsSceneModeActive)
                     {
                         string textures = deferred.Textures ? "" : $", {loadedTexCount:N0}/{totalTextures:N0} texture(s)";
                         _host.StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s) ({snapshot.UniqueMeshCount:N0} unique mesh(es){textures}), {snapshot.ColliderItemCount:N0} collider(s), {snapshot.Layers.Count} layer(s). WASD/QE + drag (F/R reset).");
@@ -666,7 +731,8 @@ internal sealed class Scene3DCoordinator : IDisposable
         Scene3DPreviewSnapshot snapshot,
         string title,
         string cacheSuffix,
-        CancellationToken token)
+        CancellationToken token,
+        ExecutionContextToken capturedToken)
     {
         Interlocked.Increment(ref _state.ActiveMeshStreamCount);
         try
@@ -675,13 +741,25 @@ internal sealed class Scene3DCoordinator : IDisposable
                 mainAssetsManager: _host.AssetsManager,
                 snapshot: snapshot,
                 resolveDiskPathByFileName: _host.ResolveDiskPath,
-                onMeshBatch: batch => _host.ApplyScene3DMeshBatch(snapshot, batch),
+                onMeshBatch: batch =>
+                {
+                    if (!token.IsCancellationRequested
+                        && !_isSuspendedForHiddenTab
+                        && IsExecutionTokenCurrent(capturedToken))
+                    {
+                        _host.ApplyScene3DMeshBatch(snapshot, batch);
+                    }
+                },
                 getPendingUploadBytes: _host.GetPendingScene3DMeshUploadBytes,
                 onProgress: (done, total) =>
                 {
                     _host.PostToUi(() =>
                     {
-                        if (!_host.IsClosingOrClosed && !token.IsCancellationRequested && _host.IsSceneModeActive)
+                        if (!_host.IsClosingOrClosed
+                            && !token.IsCancellationRequested
+                            && !_isSuspendedForHiddenTab
+                            && IsExecutionTokenCurrent(capturedToken)
+                            && _host.IsSceneModeActive)
                         {
                             _host.StatusStripUpdate($"3D Scene Preview '{title}'{cacheSuffix}: {snapshot.RendererItemCount:N0} instance(s), meshes {done:N0}/{total:N0}...");
                         }
@@ -692,13 +770,19 @@ internal sealed class Scene3DCoordinator : IDisposable
         finally
         {
             Interlocked.Decrement(ref _state.ActiveMeshStreamCount);
-            _host.OnScene3DMeshStreamingCompleted(snapshot);
+            if (!_host.IsClosingOrClosed
+                && !token.IsCancellationRequested
+                && !_isSuspendedForHiddenTab
+                && IsExecutionTokenCurrent(capturedToken))
+            {
+                _host.OnScene3DMeshStreamingCompleted(snapshot);
+            }
         }
     }
 
     public void RequestGlFallbackSync(Scene3DPreviewSnapshot snapshot, bool needMeshes, bool needTextures)
     {
-        if (snapshot == null || (!needMeshes && !needTextures) || _host.IsClosingOrClosed || !_host.IsViewportAvailable)
+        if (snapshot == null || (!needMeshes && !needTextures) || _host.IsClosingOrClosed || !_host.IsViewportAvailable || _isSuspendedForHiddenTab)
         {
             return;
         }
@@ -716,6 +800,7 @@ internal sealed class Scene3DCoordinator : IDisposable
 
     private void StartGlFallbackMeshSync(Scene3DPreviewSnapshot snapshot)
     {
+        var capturedToken = _host.CaptureExecutionContextToken();
         var meshCts = _state.ReplaceGlMeshFallbackSyncCts(new CancellationTokenSource())!;
         var meshToken = meshCts.Token;
         _ = Task.Run(() =>
@@ -723,17 +808,25 @@ internal sealed class Scene3DCoordinator : IDisposable
             bool completed = false;
             try
             {
-                if (snapshot.UniqueMeshCount > 0)
+                if (snapshot.UniqueMeshCount > 0 && !_isSuspendedForHiddenTab && IsExecutionTokenCurrent(capturedToken))
                 {
                     Scene3DStreamingSceneAssembler.StreamUniqueMeshesToGpu(
                         mainAssetsManager: _host.AssetsManager,
                         snapshot: snapshot,
                         resolveDiskPathByFileName: _host.ResolveDiskPath,
-                        onMeshBatch: batch => _host.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload: true),
+                        onMeshBatch: batch =>
+                        {
+                            if (!meshToken.IsCancellationRequested
+                                && !_isSuspendedForHiddenTab
+                                && IsExecutionTokenCurrent(capturedToken))
+                            {
+                                _host.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload: true);
+                            }
+                        },
                         getPendingUploadBytes: _host.GetPendingScene3DMeshUploadBytes,
                         cancellationToken: meshToken);
                 }
-                completed = !meshToken.IsCancellationRequested;
+                completed = !meshToken.IsCancellationRequested && !_isSuspendedForHiddenTab && IsExecutionTokenCurrent(capturedToken);
             }
             catch (OperationCanceledException)
             {
@@ -744,7 +837,10 @@ internal sealed class Scene3DCoordinator : IDisposable
             }
             finally
             {
-                _host.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: true, syncedTextures: false, completedSuccessfully: completed);
+                if (!_host.IsClosingOrClosed && IsExecutionTokenCurrent(capturedToken))
+                {
+                    _host.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: true, syncedTextures: false, completedSuccessfully: completed);
+                }
                 _state.ReleaseGlMeshFallbackSyncCtsIfCurrent(meshCts);
             }
         }, meshToken);
@@ -752,6 +848,7 @@ internal sealed class Scene3DCoordinator : IDisposable
 
     private void StartGlFallbackTextureSync(Scene3DPreviewSnapshot snapshot)
     {
+        var capturedToken = _host.CaptureExecutionContextToken();
         var texCts = _state.ReplaceGlTextureFallbackSyncCts(new CancellationTokenSource())!;
         var texToken = texCts.Token;
         _ = Task.Run(() =>
@@ -759,15 +856,15 @@ internal sealed class Scene3DCoordinator : IDisposable
             bool completed = false;
             try
             {
-                if (snapshot.UniqueTextureCount > 0)
+                if (snapshot.UniqueTextureCount > 0 && !_isSuspendedForHiddenTab && IsExecutionTokenCurrent(capturedToken))
                 {
                     StreamSnapshotTexturesToGpu(
                         snapshot,
-                        shouldCancel: () => texToken.IsCancellationRequested,
+                        shouldCancel: () => texToken.IsCancellationRequested || _isSuspendedForHiddenTab || !IsExecutionTokenCurrent(capturedToken),
                         forceGlUpload: true,
                         cancellationToken: texToken);
                 }
-                completed = !texToken.IsCancellationRequested;
+                completed = !texToken.IsCancellationRequested && !_isSuspendedForHiddenTab && IsExecutionTokenCurrent(capturedToken);
             }
             catch (OperationCanceledException)
             {
@@ -778,7 +875,10 @@ internal sealed class Scene3DCoordinator : IDisposable
             }
             finally
             {
-                _host.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: false, syncedTextures: true, completedSuccessfully: completed);
+                if (!_host.IsClosingOrClosed && IsExecutionTokenCurrent(capturedToken))
+                {
+                    _host.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes: false, syncedTextures: true, completedSuccessfully: completed);
+                }
                 _state.ReleaseGlTextureFallbackSyncCtsIfCurrent(texCts);
             }
         }, texToken);
@@ -1988,12 +2088,15 @@ internal sealed class Scene3DCoordinator : IDisposable
         if (!IsSessionEditingActive || !_state.SessionEdits.HasPendingEdits) return false;
         if (_state.LeavePromptActive) return true;
 
+        var capturedToken = _host.CaptureExecutionContextToken();
         _state.LeavePromptActive = true;
         _host.PostToUi(async () =>
         {
             try
             {
-                if (await ConfirmLeaveSessionAsync() && !_host.IsClosingOrClosed)
+                if (await ConfirmLeaveSessionAsync()
+                    && !_host.IsClosingOrClosed
+                    && IsExecutionTokenCurrent(capturedToken))
                 {
                     continuation();
                 }
@@ -2038,12 +2141,13 @@ internal sealed class Scene3DCoordinator : IDisposable
             return false;
         }
 
-        ApplyRevertedSessionEdits(reverted);
-        int stagedCount = EnqueueStagedSessionEdits(staged);
+        var batchQueue = _host.SessionModBatchQueue ?? ModBatchQueueService.Default;
+        ApplyRevertedSessionEdits(reverted, batchQueue);
+        int stagedCount = EnqueueStagedSessionEdits(staged, batchQueue);
         _state.SessionEdits.CompleteQueueRound();
 
-        int totalQueued = ModBatchQueueService.Default.Count;
-        int distinctFiles = ModBatchQueueService.Default.GroupBySourceFile().Count;
+        int totalQueued = batchQueue.Count;
+        int distinctFiles = batchQueue.GroupBySourceFile().Count;
         _host.StatusStripUpdate($"Queued {stagedCount} edit(s) from {staged.Count} scene object(s) or asset(s) ({totalQueued} total across {distinctFiles} file(s)). They stay visible in the scene and are marked as in the queue.");
 
         if (promptToOpenHub && _host.IsWindowVisible
@@ -2055,13 +2159,13 @@ internal sealed class Scene3DCoordinator : IDisposable
         return true;
     }
 
-    private void ApplyRevertedSessionEdits(List<Scene3DSessionEditEntry> reverted)
+    private void ApplyRevertedSessionEdits(List<Scene3DSessionEditEntry> reverted, ModBatchQueueService batchQueue)
     {
         foreach (var entry in reverted)
         {
             foreach (var id in entry.QueuedBatchItemIds)
             {
-                ModBatchQueueService.Default.Remove(id);
+                batchQueue.Remove(id);
             }
 
             switch (entry)
@@ -2073,20 +2177,22 @@ internal sealed class Scene3DCoordinator : IDisposable
         }
     }
 
-    private int EnqueueStagedSessionEdits(List<(Scene3DSessionEditEntry Entry, List<ModBatchQueuedItem> Items)> staged)
+    private int EnqueueStagedSessionEdits(
+        List<(Scene3DSessionEditEntry Entry, List<ModBatchQueuedItem> Items)> staged,
+        ModBatchQueueService batchQueue)
     {
         int stagedCount = 0;
         foreach (var (entry, items) in staged)
         {
             foreach (var id in entry.QueuedBatchItemIds)
             {
-                ModBatchQueueService.Default.Remove(id);
+                batchQueue.Remove(id);
             }
 
             var ids = new List<string>(items.Count);
             foreach (var item in items)
             {
-                ids.Add(ModBatchQueueService.Default.Enqueue(item, replaceExistingSameTarget: true).Id);
+                ids.Add(batchQueue.Enqueue(item, replaceExistingSameTarget: true).Id);
             }
 
             _state.SessionEdits.MarkQueued(entry, ids);

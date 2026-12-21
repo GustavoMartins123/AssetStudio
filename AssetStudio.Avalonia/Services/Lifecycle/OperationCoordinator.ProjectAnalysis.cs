@@ -15,8 +15,11 @@ public sealed partial class OperationCoordinator
 {
     private readonly object _projectAnalysisLock = new();
     private CancellationTokenSource? _projectAnalysisCts;
+    private long _projectAnalysisGeneration;
     private ProjectAnalysisResult? _currentProjectAnalysis;
     private ProjectAnalysisReport? _currentProjectAnalysisReport;
+
+    public Func<ExecutionContextToken>? ExecutionContextProvider { get; set; }
 
     public ProjectAnalysisReport? CurrentProjectAnalysisReport => _currentProjectAnalysisReport;
 
@@ -32,6 +35,31 @@ public sealed partial class OperationCoordinator
         ProjectLaunchContext? projectContext,
         Func<bool> isProgressiveIndexingActive,
         Action<string> reportStatus)
+    {
+        var readCurrent = ExecutionContextProvider;
+        var capturedToken = readCurrent?.Invoke() ?? ExecutionContextToken.Empty;
+        StartProjectAnalysis(
+            projectRoot,
+            forceRefresh,
+            projectSession,
+            isLazyMode,
+            projectContext,
+            isProgressiveIndexingActive,
+            reportStatus,
+            capturedToken,
+            readCurrent);
+    }
+
+    public void StartProjectAnalysis(
+        string projectRoot,
+        bool forceRefresh,
+        ProjectSessionViewModel projectSession,
+        bool isLazyMode,
+        ProjectLaunchContext? projectContext,
+        Func<bool> isProgressiveIndexingActive,
+        Action<string> reportStatus,
+        ExecutionContextToken capturedExecutionToken,
+        Func<ExecutionContextToken>? readCurrentExecutionToken)
     {
         ArgumentNullException.ThrowIfNull(projectSession);
         ArgumentNullException.ThrowIfNull(isProgressiveIndexingActive);
@@ -50,9 +78,11 @@ public sealed partial class OperationCoordinator
             isLazyMode: isLazyMode);
 
         CancellationTokenSource cts;
+        long analysisGeneration;
         lock (_projectAnalysisLock)
         {
             CancelProjectAnalysisNoLock();
+            analysisGeneration = Interlocked.Increment(ref _projectAnalysisGeneration);
             cts = new CancellationTokenSource();
             _projectAnalysisCts = cts;
         }
@@ -67,6 +97,9 @@ public sealed partial class OperationCoordinator
             targetHash,
             options,
             cts,
+            analysisGeneration,
+            capturedExecutionToken,
+            readCurrentExecutionToken,
             projectSession,
             projectContext,
             isProgressiveIndexingActive,
@@ -114,18 +147,43 @@ public sealed partial class OperationCoordinator
         };
     }
 
+    private bool IsProjectAnalysisCurrent(
+        long analysisGeneration,
+        ExecutionContextToken capturedToken,
+        Func<ExecutionContextToken>? readCurrentToken,
+        CancellationToken cancellationToken)
+    {
+        if (IsDisposed
+            || cancellationToken.IsCancellationRequested
+            || Volatile.Read(ref _projectAnalysisGeneration) != analysisGeneration)
+        {
+            return false;
+        }
+
+        if (capturedToken.HasSession && readCurrentToken != null)
+        {
+            return ExecutionContextValidator.IsSessionCurrent(capturedToken, readCurrentToken, cancellationToken);
+        }
+
+        return true;
+    }
+
     private async Task RunProjectAnalysisBackgroundAsync(
         ProjectAnalysisService service,
         string projectRoot,
         string targetHash,
         ProjectAnalysisOptions options,
         CancellationTokenSource cts,
+        long analysisGeneration,
+        ExecutionContextToken capturedToken,
+        Func<ExecutionContextToken>? readCurrentToken,
         ProjectSessionViewModel projectSession,
         ProjectLaunchContext? projectContext,
         Func<bool> isProgressiveIndexingActive,
         Action<string> reportStatus)
     {
         CancellationToken localToken = cts.Token;
+        int operationCancelled = 0;
         OperationScope? operationScope = BeginOperationScope(
             TaskCenterCategory.Analysis,
             "Project Analysis",
@@ -136,7 +194,8 @@ public sealed partial class OperationCoordinator
 
         void OnServiceAnalysisUpdated(string updatedRoot, ProjectAnalysisReport updatedReport)
         {
-            if (effectiveToken.IsCancellationRequested)
+            if (Volatile.Read(ref operationCancelled) != 0
+                || !IsProjectAnalysisCurrent(analysisGeneration, capturedToken, readCurrentToken, effectiveToken))
             {
                 return;
             }
@@ -149,6 +208,11 @@ public sealed partial class OperationCoordinator
             PublishProjectAnalysisReportToUi(
                 updatedReport,
                 fullResult: null,
+                analysisGeneration,
+                capturedToken,
+                readCurrentToken,
+                localToken,
+                () => Volatile.Read(ref operationCancelled) != 0,
                 projectSession,
                 isProgressiveIndexingActive,
                 reportStatus);
@@ -158,19 +222,31 @@ public sealed partial class OperationCoordinator
         try
         {
             ProjectAnalysisResult result = await service.AnalyzeProjectAsync(projectRoot, options, effectiveToken).ConfigureAwait(false);
-            if (effectiveToken.IsCancellationRequested)
+            if (!IsProjectAnalysisCurrent(analysisGeneration, capturedToken, readCurrentToken, effectiveToken))
             {
+                Interlocked.Exchange(ref operationCancelled, 1);
                 operationScope?.MarkCancelled("Project analysis cancelled.");
                 return;
             }
 
-            _currentProjectAnalysis = result;
             PublishProjectAnalysisReportToUi(
                 result.Report,
                 result,
+                analysisGeneration,
+                capturedToken,
+                readCurrentToken,
+                localToken,
+                () => Volatile.Read(ref operationCancelled) != 0,
                 projectSession,
                 isProgressiveIndexingActive,
                 reportStatus);
+
+            if (!IsProjectAnalysisCurrent(analysisGeneration, capturedToken, readCurrentToken, effectiveToken))
+            {
+                Interlocked.Exchange(ref operationCancelled, 1);
+                operationScope?.MarkCancelled("Project analysis superseded by session change.");
+                return;
+            }
 
             PersistProjectAnalysisSummary(projectContext, projectRoot, result.Report);
 
@@ -194,6 +270,7 @@ public sealed partial class OperationCoordinator
         }
         catch (OperationCanceledException)
         {
+            Interlocked.Exchange(ref operationCancelled, 1);
             operationScope?.MarkCancelled("Project analysis cancelled.");
         }
         catch (Exception ex)
@@ -248,17 +325,35 @@ public sealed partial class OperationCoordinator
     private void PublishProjectAnalysisReportToUi(
         ProjectAnalysisReport report,
         ProjectAnalysisResult? fullResult,
+        long analysisGeneration,
+        ExecutionContextToken capturedToken,
+        Func<ExecutionContextToken>? readCurrentToken,
+        CancellationToken uiCancellationToken,
+        Func<bool> isOperationCancelled,
         ProjectSessionViewModel projectSession,
         Func<bool> isProgressiveIndexingActive,
         Action<string> reportStatus)
     {
+        if (isOperationCancelled()
+            || !IsProjectAnalysisCurrent(analysisGeneration, capturedToken, readCurrentToken, uiCancellationToken))
+        {
+            return;
+        }
+
         ProjectAnalysisReport snapshot = report.Clone();
-        _currentProjectAnalysisReport = snapshot;
 
         _uiDispatcher.Post(() =>
         {
+            if (isOperationCancelled()
+                || !IsProjectAnalysisCurrent(analysisGeneration, capturedToken, readCurrentToken, uiCancellationToken))
+            {
+                return;
+            }
+
+            _currentProjectAnalysisReport = snapshot;
             if (fullResult is not null)
             {
+                _currentProjectAnalysis = fullResult;
                 projectSession.ApplyProjectAnalysis(fullResult);
             }
             else
@@ -277,6 +372,7 @@ public sealed partial class OperationCoordinator
 
     private void CancelProjectAnalysisNoLock()
     {
+        Interlocked.Increment(ref _projectAnalysisGeneration);
         if (_projectAnalysisCts is null)
         {
             return;

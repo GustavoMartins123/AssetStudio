@@ -27,11 +27,14 @@ namespace AssetStudio.Avalonia
                     MathF.Atan2(direction.X, direction.Z), MathF.Asin(Math.Clamp(direction.Y / scale, -0.99f, 0.99f)),
                     Math.Clamp(4 / scale, 1.45f, 12f), new System.Numerics.Vector2(viewMatrixData.Row3.X, viewMatrixData.Row3.Y) / scale));
             }
-            if (NativeMeshPresentationActive)
+            if (NativeMeshPresentationActive && !_suspendedForHiddenTab)
             {
                 RequestNativeMeshRender();
             }
-            RequestNextFrameRendering();
+            if (!_suspendedForHiddenTab)
+            {
+                RequestNextFrameRendering();
+            }
         }
 
         // Pointer drag anchor
@@ -295,6 +298,137 @@ namespace AssetStudio.Avalonia
 
             viewMatrixData *= Matrix4.CreateRotationX((float)(-Math.PI / 2));
             InvalidatePreviewCamera();
+        }
+
+        public bool TryCaptureAssetCameraState(
+            out float yaw,
+            out float pitch,
+            out float distance,
+            out float targetX,
+            out float targetY,
+            out float targetZ,
+            out float fovDegrees,
+            out float[]? viewMatrix16,
+            out float[]? modelMatrix16)
+        {
+            if (isScene3DMode && !isUnifiedAssetPreviewMode)
+            {
+                yaw = 0f;
+                pitch = 0f;
+                distance = 0f;
+                targetX = 0f;
+                targetY = 0f;
+                targetZ = 0f;
+                fovDegrees = assetCameraFovDegrees;
+                viewMatrix16 = null;
+                modelMatrix16 = null;
+                return false;
+            }
+
+            var orbit = NavigationOrbit;
+            yaw = float.IsFinite(orbit.Yaw) ? orbit.Yaw : 0f;
+            pitch = float.IsFinite(orbit.Pitch) ? orbit.Pitch : 0f;
+            distance = float.IsFinite(orbit.Distance) ? MathF.Max(0.05f, orbit.Distance) : 2.5f;
+            targetX = float.IsFinite(orbit.Target.X) ? orbit.Target.X : 0f;
+            targetY = float.IsFinite(orbit.Target.Y) ? orbit.Target.Y : 0f;
+            targetZ = float.IsFinite(orbit.Target.Z) ? orbit.Target.Z : 0f;
+            fovDegrees = float.IsFinite(assetCameraFovDegrees) ? assetCameraFovDegrees : 50f;
+            viewMatrix16 = Matrix4ToFloatArray16(viewMatrixData);
+            modelMatrix16 = Matrix4ToFloatArray16(modelMatrixData);
+            return true;
+        }
+
+        public bool TryRestoreAssetCameraState(
+            float yaw,
+            float pitch,
+            float distance,
+            float targetX,
+            float targetY,
+            float targetZ,
+            float fovDegrees,
+            float[]? viewMatrix16,
+            float[]? modelMatrix16)
+        {
+            if (isScene3DMode && !isUnifiedAssetPreviewMode)
+            {
+                return false;
+            }
+
+            var orbit = NavigationOrbit;
+            if (float.IsFinite(yaw))
+            {
+                orbit.Yaw = yaw;
+            }
+
+            if (float.IsFinite(pitch))
+            {
+                orbit.Pitch = Math.Clamp(pitch, -1.52f, 1.52f);
+            }
+
+            if (float.IsFinite(distance) && distance > 0f)
+            {
+                orbit.Distance = MathF.Max(0.05f, distance);
+            }
+
+            if (float.IsFinite(targetX) && float.IsFinite(targetY) && float.IsFinite(targetZ))
+            {
+                orbit.Target = new System.Numerics.Vector3(targetX, targetY, targetZ);
+            }
+
+            if (float.IsFinite(fovDegrees) && fovDegrees >= 10f && fovDegrees <= 140f)
+            {
+                assetCameraFovDegrees = fovDegrees;
+            }
+
+            if (TryFloatArray16ToMatrix4(viewMatrix16, out var restoredView))
+            {
+                viewMatrixData = restoredView;
+            }
+
+            if (TryFloatArray16ToMatrix4(modelMatrix16, out var restoredModel))
+            {
+                modelMatrixData = restoredModel;
+            }
+
+            if (!_suspendedForHiddenTab)
+            {
+                InvalidatePreviewCamera();
+            }
+
+            return true;
+        }
+
+        private static float[] Matrix4ToFloatArray16(Matrix4 matrix) =>
+            new[]
+            {
+                matrix.M11, matrix.M12, matrix.M13, matrix.M14,
+                matrix.M21, matrix.M22, matrix.M23, matrix.M24,
+                matrix.M31, matrix.M32, matrix.M33, matrix.M34,
+                matrix.M41, matrix.M42, matrix.M43, matrix.M44
+            };
+
+        private static bool TryFloatArray16ToMatrix4(float[]? values, out Matrix4 matrix)
+        {
+            matrix = Matrix4.Identity;
+            if (values == null || values.Length != 16)
+            {
+                return false;
+            }
+
+            for (var i = 0; i < 16; i++)
+            {
+                if (!float.IsFinite(values[i]))
+                {
+                    return false;
+                }
+            }
+
+            matrix = new Matrix4(
+                values[0], values[1], values[2], values[3],
+                values[4], values[5], values[6], values[7],
+                values[8], values[9], values[10], values[11],
+                values[12], values[13], values[14], values[15]);
+            return true;
         }
 
         private bool TryGetSubMeshBounds(int subMeshIndex, out Vector3 min, out Vector3 max)
@@ -717,7 +851,7 @@ namespace AssetStudio.Avalonia
 
         private void EnsureSceneFlyTimerRunning()
         {
-            if (sceneFlyLoopActive)
+            if (sceneFlyLoopActive || _suspendedForHiddenTab || scene3DSuspendedByHiddenTab)
             {
                 return;
             }

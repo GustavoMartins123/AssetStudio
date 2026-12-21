@@ -254,6 +254,52 @@ public sealed class Live2DPreviewViewModel : ViewModelBase, IDisposable
         }
     }
 
+    public float PanX
+    {
+        get => _panX;
+        set
+        {
+            float safe = float.IsFinite(value) ? value : 0f;
+            if (SetProperty(ref _panX, safe))
+            {
+                FrameInvalidated?.Invoke();
+            }
+        }
+    }
+
+    public float PanY
+    {
+        get => _panY;
+        set
+        {
+            float safe = float.IsFinite(value) ? value : 0f;
+            if (SetProperty(ref _panY, safe))
+            {
+                FrameInvalidated?.Invoke();
+            }
+        }
+    }
+
+    public void SetViewport(float panX, float panY, double zoom)
+    {
+        float safePanX = float.IsFinite(panX) ? panX : 0f;
+        float safePanY = float.IsFinite(panY) ? panY : 0f;
+        double clampedZoom = double.IsFinite(zoom) ? Math.Clamp(zoom, 0.25, 6.0) : 1.0;
+
+        bool changed = SetProperty(ref _panX, safePanX, nameof(PanX));
+        changed |= SetProperty(ref _panY, safePanY, nameof(PanY));
+        if (SetProperty(ref _zoom, clampedZoom, nameof(Zoom)))
+        {
+            OnPropertyChanged(nameof(ZoomText));
+            changed = true;
+        }
+
+        if (changed)
+        {
+            FrameInvalidated?.Invoke();
+        }
+    }
+
     public string ZoomText => string.Create(CultureInfo.InvariantCulture, $"{_zoom * 100.0:F0}%");
 
     public string StatusSummary
@@ -301,8 +347,15 @@ public sealed class Live2DPreviewViewModel : ViewModelBase, IDisposable
 
     public void ApplyPanDelta(float deltaX, float deltaY)
     {
+        if (!float.IsFinite(deltaX) || !float.IsFinite(deltaY))
+        {
+            return;
+        }
+
         _panX += deltaX;
         _panY += deltaY;
+        OnPropertyChanged(nameof(PanX));
+        OnPropertyChanged(nameof(PanY));
         FrameInvalidated?.Invoke();
     }
 
@@ -382,10 +435,7 @@ public sealed class Live2DPreviewViewModel : ViewModelBase, IDisposable
 
     public void ResetView()
     {
-        _panX = 0f;
-        _panY = 0f;
-        Zoom = 1.0;
-        FrameInvalidated?.Invoke();
+        SetViewport(0f, 0f, 1.0);
     }
 
     private void BindActiveModelState()
@@ -394,6 +444,8 @@ public sealed class Live2DPreviewViewModel : ViewModelBase, IDisposable
         _panX = 0f;
         _panY = 0f;
         _zoom = 1.0;
+        OnPropertyChanged(nameof(PanX));
+        OnPropertyChanged(nameof(PanY));
         OnPropertyChanged(nameof(Zoom));
         OnPropertyChanged(nameof(ZoomText));
 

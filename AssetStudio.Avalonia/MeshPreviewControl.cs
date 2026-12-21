@@ -96,6 +96,8 @@ namespace AssetStudio.Avalonia
         private Matrix4 initialModelMatrix = Matrix4.Identity;
         private Matrix4 automaticViewMatrix = CreateUnityAutoViewMatrix();
         private MeshPreviewViewPreset viewPreset = MeshPreviewViewPreset.Auto;
+        private float assetCameraFovDegrees = 50f;
+        private volatile bool _suspendedForHiddenTab;
         private float boneScale = 1.0f;
         private Vector3[]? staticBonePositions;
         private int[]? staticParentIndices;
@@ -170,6 +172,10 @@ namespace AssetStudio.Avalonia
         }
 
         public bool IsScene3DMode => isScene3DMode;
+
+        public bool IsSuspendedForHiddenTab => _suspendedForHiddenTab;
+
+        public int FocusedSubMeshIndex => isUnifiedAssetPreviewMode ? scene3DSelectedItemIndex : -1;
 
         public float BoneScale
         {

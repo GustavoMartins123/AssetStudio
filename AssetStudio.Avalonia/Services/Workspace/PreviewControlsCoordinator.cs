@@ -32,6 +32,21 @@ public readonly record struct GlPreviewDisplaySnapshot(
     bool ShowSkeleton,
     bool SkeletonXRay);
 
+public sealed record TabPreviewVisualizationSnapshot(
+    int WireframeMode,
+    int ShadeMode,
+    int NormalMode,
+    bool ShowMesh,
+    bool UseTextures,
+    bool ShowSkeleton,
+    bool SkeletonXRay,
+    MeshPreviewViewPreset ViewPreset,
+    double BoneScale,
+    double MeshDensityPercent,
+    bool ShowFullModelGroup,
+    bool IncludeInactiveFullObjectParts,
+    IReadOnlyDictionary<int, float[]> MaterialSlotTintOverrides);
+
 public readonly record struct MaterialColorDisplayState(
     double AlphaPercent,
     double RedPercent,
@@ -88,6 +103,10 @@ public sealed class PreviewControlsHostContext
     public required Action<Avatar, Mesh?, string?, PreviewCandidateItem?, IReadOnlyList<PreviewCandidateItem>?> PreviewAvatar { get; init; }
     public required Action<PreviewCandidateItem> PreviewModelGroupCandidate { get; init; }
     public required Action<AssetItem, Mesh, bool, PreviewCandidateItem?, bool?> PreviewMesh { get; init; }
+    public Func<ExecutionContextToken>? CaptureExecutionContextToken { get; init; }
+    public Func<GlPreviewDisplaySnapshot>? CaptureGlDisplaySnapshot { get; init; }
+    public Action<int>? SetGlShadeMode { get; init; }
+    public Action<int>? SetGlNormalMode { get; init; }
 }
 
 public sealed class PreviewControlsCoordinator
@@ -118,6 +137,8 @@ public sealed class PreviewControlsCoordinator
     private readonly PreviewControlsHostContext _host;
     private readonly IUiDispatcher _uiDispatcher;
     private MeshPreviewBlendShapeSession? _activeBlendShapeSession;
+    private Dictionary<string, float>? _pendingTabBlendShapeWeights;
+    private bool _suppressGlobalSettingsPersistence;
     private long _previewCandidateListVersion;
     private long _previewCandidateSelectionVersion;
 
@@ -283,35 +304,53 @@ public sealed class PreviewControlsCoordinator
         switch (propertyName)
         {
             case nameof(MeshPreviewViewModel.ShowMesh):
-                settings.ModelPreviewShowMesh = meshPreview.ShowMesh;
                 _host.SetGlShowMesh(meshPreview.ShowMesh);
-                _host.QueueSettingsSave();
+                if (!_suppressGlobalSettingsPersistence)
+                {
+                    settings.ModelPreviewShowMesh = meshPreview.ShowMesh;
+                    _host.QueueSettingsSave();
+                }
                 break;
 
             case nameof(MeshPreviewViewModel.UseTextures):
-                settings.ModelPreviewUseTextures = meshPreview.UseTextures;
                 _host.SetGlUseTextures(meshPreview.UseTextures);
-                _host.QueueSettingsSave();
+                if (!_suppressGlobalSettingsPersistence)
+                {
+                    settings.ModelPreviewUseTextures = meshPreview.UseTextures;
+                    _host.QueueSettingsSave();
+                }
                 break;
 
             case nameof(MeshPreviewViewModel.ShowSkeleton):
-                settings.ModelPreviewShowSkeleton = meshPreview.ShowSkeleton;
                 _host.SetGlShowSkeleton(meshPreview.ShowSkeleton);
-                _host.QueueSettingsSave();
+                if (!_suppressGlobalSettingsPersistence)
+                {
+                    settings.ModelPreviewShowSkeleton = meshPreview.ShowSkeleton;
+                    _host.QueueSettingsSave();
+                }
                 break;
 
             case nameof(MeshPreviewViewModel.SkeletonXRay):
-                settings.ModelPreviewSkeletonXRay = meshPreview.SkeletonXRay;
                 _host.SetGlSkeletonXRay(meshPreview.SkeletonXRay);
-                _host.QueueSettingsSave();
+                if (!_suppressGlobalSettingsPersistence)
+                {
+                    settings.ModelPreviewSkeletonXRay = meshPreview.SkeletonXRay;
+                    _host.QueueSettingsSave();
+                }
                 break;
 
             case nameof(MeshPreviewViewModel.ShowFullModelGroup):
-                HandleShowFullModelGroupChanged();
+                if (!_suppressGlobalSettingsPersistence)
+                {
+                    HandleShowFullModelGroupChanged();
+                }
                 break;
 
             case nameof(MeshPreviewViewModel.IncludeInactiveFullObjectParts):
-                HandleIncludeInactiveFullObjectPartsChanged();
+                if (!_suppressGlobalSettingsPersistence)
+                {
+                    HandleIncludeInactiveFullObjectPartsChanged();
+                }
                 break;
 
             case nameof(MeshPreviewViewModel.IsLooping):
@@ -319,6 +358,214 @@ public sealed class PreviewControlsCoordinator
                 _host.SyncActiveAnimationLoopAndSpeed();
                 break;
         }
+    }
+
+    public TabPreviewVisualizationSnapshot CaptureTabVisualizationState()
+    {
+        var meshPreview = _host.GetMeshPreview();
+        var glSnapshot = _host.CaptureGlDisplaySnapshot?.Invoke();
+
+        var tintOverrides = new Dictionary<int, float[]>(MaterialPreviewSlots.Count);
+        for (var i = 0; i < MaterialPreviewSlots.Count; i++)
+        {
+            var slot = MaterialPreviewSlots[i];
+            tintOverrides[slot.SlotIndex] = new[]
+            {
+                slot.CurrentColor.X,
+                slot.CurrentColor.Y,
+                slot.CurrentColor.Z,
+                slot.CurrentColor.W
+            };
+        }
+
+        return new TabPreviewVisualizationSnapshot(
+            WireframeMode: NormalizeWireframeMode(glSnapshot?.WireframeMode ?? meshPreview.WireframeMode),
+            ShadeMode: glSnapshot?.ShadeMode ?? meshPreview.ShadeMode,
+            NormalMode: glSnapshot?.NormalMode ?? meshPreview.NormalMode,
+            ShowMesh: glSnapshot?.ShowMesh ?? meshPreview.ShowMesh,
+            UseTextures: glSnapshot?.UseTextures ?? meshPreview.UseTextures,
+            ShowSkeleton: glSnapshot?.ShowSkeleton ?? meshPreview.ShowSkeleton,
+            SkeletonXRay: glSnapshot?.SkeletonXRay ?? meshPreview.SkeletonXRay,
+            ViewPreset: meshPreview.ViewPreset,
+            BoneScale: ClampBoneScale(meshPreview.BoneScale),
+            MeshDensityPercent: ClampMeshDensityPercent(meshPreview.MeshDensityPercent),
+            ShowFullModelGroup: meshPreview.ShowFullModelGroup,
+            IncludeInactiveFullObjectParts: meshPreview.IncludeInactiveFullObjectParts,
+            MaterialSlotTintOverrides: tintOverrides);
+    }
+
+    public void RestoreTabVisualizationState(TabPreviewVisualizationSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        var meshPreview = _host.GetMeshPreview();
+        var wf = NormalizeWireframeMode(snapshot.WireframeMode);
+        var boneScale = ClampBoneScale(snapshot.BoneScale);
+        var meshDensity = ClampMeshDensityPercent(snapshot.MeshDensityPercent);
+        var viewPreset = Enum.IsDefined(snapshot.ViewPreset) ? snapshot.ViewPreset : MeshPreviewViewPreset.Auto;
+
+        var previousSuppress = _suppressGlobalSettingsPersistence;
+        _suppressGlobalSettingsPersistence = true;
+        try
+        {
+            meshPreview.WireframeMode = wf;
+            meshPreview.ShadeMode = snapshot.ShadeMode;
+            meshPreview.NormalMode = snapshot.NormalMode;
+            meshPreview.ShowMesh = snapshot.ShowMesh;
+            meshPreview.UseTextures = snapshot.UseTextures;
+            meshPreview.ShowSkeleton = snapshot.ShowSkeleton;
+            meshPreview.SkeletonXRay = snapshot.SkeletonXRay;
+            meshPreview.ViewPreset = viewPreset;
+            meshPreview.BoneScale = boneScale;
+            meshPreview.MeshDensityPercent = meshDensity;
+            meshPreview.IncludeInactiveFullObjectParts = snapshot.IncludeInactiveFullObjectParts;
+
+            _host.SetShowFullModelGroupSilently(snapshot.ShowFullModelGroup);
+            _host.SyncRenderModeSelectorIndex(wf);
+            _host.SetGlWireframeMode(wf);
+            _host.SetGlShadeMode?.Invoke(snapshot.ShadeMode);
+            _host.SetGlNormalMode?.Invoke(snapshot.NormalMode);
+            _host.SetGlShowMesh(snapshot.ShowMesh);
+            _host.SetGlUseTextures(snapshot.UseTextures);
+            _host.SetGlShowSkeleton(snapshot.ShowSkeleton);
+            _host.SetGlSkeletonXRay(snapshot.SkeletonXRay);
+            _host.SetGlViewPreset(viewPreset);
+            _host.SetGlBoneScale((float)boneScale);
+            _host.SetGlMeshDensityPercent((float)meshDensity);
+
+            if (snapshot.MaterialSlotTintOverrides != null && snapshot.MaterialSlotTintOverrides.Count > 0 && MaterialPreviewSlots.Count > 0)
+            {
+                var updatedAny = false;
+                for (var i = 0; i < MaterialPreviewSlots.Count; i++)
+                {
+                    var slot = MaterialPreviewSlots[i];
+                    if (snapshot.MaterialSlotTintOverrides.TryGetValue(slot.SlotIndex, out var rgba) && rgba is { Length: >= 4 })
+                    {
+                        slot.CurrentColor = new global::OpenTK.Mathematics.Vector4(
+                            ClampPreviewColor(rgba[0]),
+                            ClampPreviewColor(rgba[1]),
+                            ClampPreviewColor(rgba[2]),
+                            ClampPreviewColor(rgba[3]));
+                        updatedAny = true;
+                    }
+                }
+
+                if (updatedAny)
+                {
+                    ApplyMaterialOverrides();
+                }
+            }
+        }
+        finally
+        {
+            _suppressGlobalSettingsPersistence = previousSuppress;
+        }
+    }
+
+    public Dictionary<string, float> CaptureBlendShapeWeights()
+    {
+        var weights = new Dictionary<string, float>(StringComparer.Ordinal);
+        var session = _activeBlendShapeSession;
+        if (session != null && session.HasBlendShapes)
+        {
+            for (var i = 0; i < session.Channels.Count; i++)
+            {
+                var ch = session.Channels[i];
+                var weight = session.GetWeight(ch.GlobalIndex);
+                if (!string.IsNullOrEmpty(ch.ChannelName) && Math.Abs(weight - ch.DefaultWeight) > 1e-4f)
+                {
+                    weights[ch.ChannelName] = weight;
+                }
+            }
+
+            return weights;
+        }
+
+        var vmChannels = _host.GetMeshPreview().BlendShapes;
+        for (var i = 0; i < vmChannels.Count; i++)
+        {
+            var ch = vmChannels[i];
+            if (!string.IsNullOrEmpty(ch.ChannelName) && Math.Abs(ch.Weight - ch.DefaultWeight) > 1e-4)
+            {
+                weights[ch.ChannelName] = (float)ch.Weight;
+            }
+        }
+
+        return weights;
+    }
+
+    public void SetPendingTabBlendShapeWeights(IReadOnlyDictionary<string, float>? weights)
+    {
+        if (weights == null || weights.Count == 0)
+        {
+            _pendingTabBlendShapeWeights = null;
+            return;
+        }
+
+        var copy = new Dictionary<string, float>(weights.Count, StringComparer.Ordinal);
+        foreach (var kv in weights)
+        {
+            if (!string.IsNullOrEmpty(kv.Key) && float.IsFinite(kv.Value))
+            {
+                copy[kv.Key] = kv.Value;
+            }
+        }
+
+        _pendingTabBlendShapeWeights = copy.Count > 0 ? copy : null;
+    }
+
+    public void ClearPendingTabBlendShapeWeights()
+    {
+        _pendingTabBlendShapeWeights = null;
+    }
+
+    public bool RestoreBlendShapeWeights(IReadOnlyDictionary<string, float>? weights)
+    {
+        if (weights == null || weights.Count == 0)
+        {
+            return false;
+        }
+
+        var session = _activeBlendShapeSession;
+        var vmChannels = _host.GetMeshPreview().BlendShapes;
+        var appliedAny = false;
+
+        if (session != null && session.HasBlendShapes)
+        {
+            for (var i = 0; i < session.Channels.Count; i++)
+            {
+                var ch = session.Channels[i];
+                if (!string.IsNullOrEmpty(ch.ChannelName) && weights.TryGetValue(ch.ChannelName, out var weight) && float.IsFinite(weight))
+                {
+                    session.SetWeight(ch.GlobalIndex, weight);
+                    appliedAny = true;
+                }
+            }
+        }
+
+        for (var i = 0; i < vmChannels.Count; i++)
+        {
+            var ch = vmChannels[i];
+            if (!string.IsNullOrEmpty(ch.ChannelName) && weights.TryGetValue(ch.ChannelName, out var weight) && float.IsFinite(weight))
+            {
+                ch.SetWeightSilently(weight);
+                appliedAny = true;
+            }
+        }
+
+        if (appliedAny && session != null && _host.IsGlScene3DMode())
+        {
+            if (session.HasAnyNonZeroWeight)
+            {
+                _host.SetGlScene3DAnimationFrame(session.EvaluateFrame());
+            }
+            else
+            {
+                _host.ClearGlScene3DAnimationFrame();
+            }
+        }
+
+        return appliedAny;
     }
 
     public void HandleShowFullModelGroupChanged()
@@ -555,6 +802,22 @@ public sealed class PreviewControlsCoordinator
         }
 
         _activeBlendShapeSession = session;
+        var pendingWeights = _pendingTabBlendShapeWeights;
+        _pendingTabBlendShapeWeights = null;
+        if (pendingWeights != null)
+        {
+            for (int i = 0; i < session.Channels.Count; i++)
+            {
+                var ch = session.Channels[i];
+                if (!string.IsNullOrEmpty(ch.ChannelName)
+                    && pendingWeights.TryGetValue(ch.ChannelName, out var pendingWeight)
+                    && float.IsFinite(pendingWeight))
+                {
+                    session.SetWeight(ch.GlobalIndex, pendingWeight);
+                }
+            }
+        }
+
         var channelVms = new List<MeshBlendShapeChannelViewModel>(session.Channels.Count);
         for (int i = 0; i < session.Channels.Count; i++)
         {
@@ -702,7 +965,8 @@ public sealed class PreviewControlsCoordinator
 
         if (initialCount < candidates.Count)
         {
-            _ = AppendPreviewCandidatesAsync(candidates.Skip(initialCount).ToList(), version);
+            var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
+            _ = AppendPreviewCandidatesAsync(candidates.Skip(initialCount).ToList(), version, capturedToken);
         }
     }
 
@@ -774,6 +1038,24 @@ public sealed class PreviewControlsCoordinator
         }
     }
 
+    private bool IsCandidateExecutionCurrent(ExecutionContextToken capturedToken, CancellationToken ct)
+    {
+        if (_host.IsClosingOrClosed() || ct.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        if (!capturedToken.IsEmpty && _host.CaptureExecutionContextToken != null)
+        {
+            var current = _host.CaptureExecutionContextToken();
+            return capturedToken.HasTab
+                ? ExecutionContextValidator.IsTabCurrent(capturedToken, current, ct)
+                : ExecutionContextValidator.IsSessionCurrent(capturedToken, current, ct);
+        }
+
+        return true;
+    }
+
     public void QueuePreviewCandidateSelection(PreviewCandidateItem candidate)
     {
         ArgumentNullException.ThrowIfNull(candidate);
@@ -783,6 +1065,7 @@ public sealed class PreviewControlsCoordinator
         CandidateSelectionCts = new CancellationTokenSource();
         var token = CandidateSelectionCts.Token;
         var version = ++_previewCandidateSelectionVersion;
+        var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
 
         if (candidate.AnimationClip != null
             && _host.TryApplyCachedAnimationTargetPreview(candidate.AnimationClip, candidate))
@@ -802,7 +1085,8 @@ public sealed class PreviewControlsCoordinator
 
                 await _uiDispatcher.InvokeAsync(() =>
                 {
-                    if (token.IsCancellationRequested || version != _previewCandidateSelectionVersion)
+                    if (version != _previewCandidateSelectionVersion
+                        || !IsCandidateExecutionCurrent(capturedToken, token))
                     {
                         return;
                     }
@@ -818,7 +1102,8 @@ public sealed class PreviewControlsCoordinator
                 _host.LogError($"Preview candidate selection failed: {ex}");
                 _uiDispatcher.Post(() =>
                 {
-                    if (version == _previewCandidateSelectionVersion)
+                    if (version == _previewCandidateSelectionVersion
+                        && IsCandidateExecutionCurrent(capturedToken, token))
                     {
                         _host.UpdateStatus($"Preview target error: {ex.Message}");
                     }
@@ -1211,24 +1496,31 @@ public sealed class PreviewControlsCoordinator
         }
     }
 
-    private async Task AppendPreviewCandidatesAsync(IReadOnlyList<PreviewCandidateItem> candidates, long version)
+    private async Task AppendPreviewCandidatesAsync(
+        IReadOnlyList<PreviewCandidateItem> candidates,
+        long version,
+        ExecutionContextToken capturedToken)
     {
         var index = 0;
-        while (index < candidates.Count && version == _previewCandidateListVersion)
+        while (index < candidates.Count
+            && version == _previewCandidateListVersion
+            && IsCandidateExecutionCurrent(capturedToken, CancellationToken.None))
         {
             var start = index;
             var count = Math.Min(PreviewCandidateAppendBatchSize, candidates.Count - index);
             index += count;
 
             await Task.Delay(1).ConfigureAwait(false);
-            if (version != _previewCandidateListVersion)
+            if (version != _previewCandidateListVersion
+                || !IsCandidateExecutionCurrent(capturedToken, CancellationToken.None))
             {
                 return;
             }
 
             await _uiDispatcher.InvokeAsync(() =>
             {
-                if (version != _previewCandidateListVersion)
+                if (version != _previewCandidateListVersion
+                    || !IsCandidateExecutionCurrent(capturedToken, CancellationToken.None))
                 {
                     return;
                 }

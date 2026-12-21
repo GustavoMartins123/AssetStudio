@@ -1606,7 +1606,15 @@ namespace AssetStudio.Avalonia
                 Interval = TimeSpan.FromMilliseconds(16)
             };
             animTimer.Tick += OnAnimationTick;
-            PlayAnimation();
+            if (_suspendedForHiddenTab)
+            {
+                isAnimPlaying = false;
+                animPausedByHiddenTab = true;
+            }
+            else
+            {
+                PlayAnimation();
+            }
         }
 
         internal void StartMaterialShaderAnimation(int frames, float fps)
@@ -1680,31 +1688,101 @@ namespace AssetStudio.Avalonia
             SeekAnimationFrame(nextFrame);
         }
 
+        public readonly record struct MeshPreviewQuiescenceMetrics(
+            bool IsAnimTimerRunning,
+            bool IsSceneFlyActive,
+            bool IsColliderBuildRunning,
+            bool IsNativeMeshRenderPending,
+            bool IsSuspendedForHiddenTab)
+        {
+            public bool IsQuiescent =>
+                !IsAnimTimerRunning
+                && !IsSceneFlyActive
+                && !IsColliderBuildRunning
+                && !IsNativeMeshRenderPending;
+        }
+
+        public MeshPreviewQuiescenceMetrics CaptureQuiescenceMetrics()
+        {
+            return new MeshPreviewQuiescenceMetrics(
+                IsAnimTimerRunning: isAnimPlaying || (animTimer?.IsEnabled == true),
+                IsSceneFlyActive: sceneFlyLoopActive || (sceneFlyTimer?.IsEnabled == true),
+                IsColliderBuildRunning: IsColliderIndexBuildActive,
+                IsNativeMeshRenderPending: System.Threading.Volatile.Read(ref nativeMeshRenderPending) != 0,
+                IsSuspendedForHiddenTab: _suspendedForHiddenTab);
+        }
+
+        private double? suspendedAnimTimeSeconds;
+        private long suspendedAnimSeekGeneration;
+
         public void SuspendForHiddenTab()
         {
-            if (animTimer != null && isAnimPlaying)
+            _suspendedForHiddenTab = true;
+            if (isAnimPlaying)
             {
-                animClock.Pause();
-                animTimer.Stop();
+                if (animClock != null)
+                {
+                    var paused = animClock.Pause();
+                    suspendedAnimTimeSeconds = paused.CurrentTimeSeconds;
+                    suspendedAnimSeekGeneration = paused.SeekGeneration;
+                }
+                animTimer?.Stop();
                 isAnimPlaying = false;
                 animPausedByHiddenTab = true;
             }
+            else
+            {
+                if (animClock != null)
+                {
+                    var snapshot = animClock.GetSnapshot();
+                    suspendedAnimTimeSeconds = snapshot.CurrentTimeSeconds;
+                    suspendedAnimSeekGeneration = snapshot.SeekGeneration;
+                }
+                if (animTimer != null && animTimer.IsEnabled)
+                {
+                    animTimer.Stop();
+                }
+            }
 
+            SuspendNativeMeshForHiddenTab();
             SuspendScene3DForHiddenTab();
         }
 
         public void ResumeAfterHiddenTab()
         {
-            if (animPausedByHiddenTab)
+            ResumeAfterHiddenTab(resumeAnimationOverride: null);
+        }
+
+        internal void ResumeAfterHiddenTab(bool? resumeAnimationOverride)
+        {
+            _suspendedForHiddenTab = false;
+            bool shouldResumeAnim = resumeAnimationOverride ?? animPausedByHiddenTab;
+            animPausedByHiddenTab = false;
+            var savedTime = suspendedAnimTimeSeconds;
+            var savedSeekGen = suspendedAnimSeekGeneration;
+            suspendedAnimTimeSeconds = null;
+
+            if (animClock != null
+                && savedTime is double preservedTime
+                && preservedTime > 0.0
+                && animClock.SeekGeneration == savedSeekGen
+                && Math.Abs(animClock.CurrentTimeSeconds - preservedTime) > 1e-6)
             {
-                animPausedByHiddenTab = false;
-                if (AnimTotalFrames > 0 && animTimer != null && !isAnimPlaying)
+                var restored = animClock.SeekTime(preservedTime);
+                ApplyAnimationFrame(restored.CurrentFrame, forceUpdate: false);
+            }
+
+            if (shouldResumeAnim)
+            {
+                if (AnimTotalFrames > 0 && !isAnimPlaying)
                 {
-                    animClock.Resume();
-                    animTimer.Start();
+                    animClock?.Resume();
+                    animTimer?.Start();
                     isAnimPlaying = true;
                 }
             }
+
+            ResumeNativeMeshAfterHiddenTab();
 
             if (isScene3DMode)
             {
@@ -1893,6 +1971,8 @@ namespace AssetStudio.Avalonia
             animCurrentFrame = 0;
             isAnimPlaying = false;
             animPausedByHiddenTab = false;
+            suspendedAnimTimeSeconds = null;
+            suspendedAnimSeekGeneration = 0;
             animatedMeshVertices = null;
             animatedMeshNormals = null;
             ClearDynamicSkinScratchBuffers();

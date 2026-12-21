@@ -148,10 +148,18 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         host.AssetsManager.ShouldKeepFileCallback = null;
         host.AssetsManager.ConfirmExternalCascadeCallback = null;
         host.AssetsManager.DecompressionCache = null;
-        BundleFile.CacheDirectory = string.Empty;
-        host.ClearAuxiliaryStaticCaches();
-        SpriteHelper.ClearAtlasCache();
-        AssetExportHelper.ClearShaderGuidCache();
+        host.AssetsManager.InstanceCacheDirectory = string.Empty;
+        host.ProjectSessionScope?.ShaderSceneCache.Clear();
+
+        var canClearProcessWideStaticCaches = !ActiveSessionRegistry.HasOtherActiveSessions(host.ProjectSessionScope);
+        if (canClearProcessWideStaticCaches)
+        {
+            BundleFile.CacheDirectory = string.Empty;
+            host.ClearAuxiliaryStaticCaches();
+            SpriteHelper.ClearAtlasCache();
+            AssetExportHelper.ClearShaderGuidCache();
+        }
+
         lock (host.AssemblyLoader)
         {
             host.AssemblyLoader.Clear();
@@ -177,11 +185,12 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
             host.PreviewResolutionCoordinatorService.Dispose();
             host.ProjectSessionCoordinatorService.Dispose();
             host.SqliteCache.Dispose();
-            host.AssetsManager.Dispose();
+            host.AssetsManager.Dispose(resetSharedState: !ActiveSessionRegistry.HasActiveSessions);
         }
 
         host.OwnedCompositionRoot?.Dispose();
-        _ = ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync();
+        _ = ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(
+            clearSharedCaches: !ActiveSessionRegistry.HasActiveSessions);
         return true;
     }
 

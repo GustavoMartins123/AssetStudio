@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Indexing;
@@ -72,6 +73,11 @@ public interface IWorkspaceHost
     bool FocusNavigationRegion();
     bool FocusPreviewRegion();
     bool FocusTaskCenterRegion();
+
+    ExecutionContextToken CaptureExecutionContextToken() => ExecutionContextToken.Empty;
+    CancellationToken SessionCancellationToken => CancellationToken.None;
+    CancellationToken ActiveTabCancellationToken => CancellationToken.None;
+    ModBatchQueueService? SessionModBatchQueue => null;
 }
 
 public sealed class WorkspaceCoordinator : IDisposable
@@ -80,6 +86,7 @@ public sealed class WorkspaceCoordinator : IDisposable
 
     private readonly IWorkspaceHost _host;
     private readonly Func<SessionRestorePlan, Task> _restoreWorkspaceHandler;
+    private readonly ScopedAsyncGate _advancedFilterGate = new("advanced-filter");
     private bool _initialized;
     private bool _disposed;
     private int _currentLandmarkIndex;
@@ -93,6 +100,8 @@ public sealed class WorkspaceCoordinator : IDisposable
     public bool IsInitialized => _initialized;
 
     public int CurrentLandmarkIndex => _currentLandmarkIndex;
+
+    public void CancelPendingAdvancedFilterQuery() => _advancedFilterGate.CancelCurrent();
 
     public void Initialize()
     {
@@ -135,6 +144,7 @@ public sealed class WorkspaceCoordinator : IDisposable
         }
 
         _initialized = false;
+        _advancedFilterGate.CancelCurrent();
 
         var viewModel = _host.ViewModel;
         viewModel.WorkspaceLayout.LayoutApplied -= OnWorkspaceLayoutApplied;
@@ -160,6 +170,7 @@ public sealed class WorkspaceCoordinator : IDisposable
         }
 
         Teardown();
+        _advancedFilterGate.Dispose();
         _disposed = true;
     }
 
@@ -507,7 +518,7 @@ public sealed class WorkspaceCoordinator : IDisposable
                 viewModel.KeyboardShortcuts));
         }
 
-        var modifiedTargets = SnapshotModifiedAssetTargets();
+        var modifiedTargets = SnapshotModifiedAssetTargets(_host.SessionModBatchQueue);
         var assetSource = BuildCommandPaletteAssetSource(modifiedTargets);
 
         return includeWorkspaceCommands
@@ -622,6 +633,7 @@ public sealed class WorkspaceCoordinator : IDisposable
 
         if (!needsAdvancedEngine)
         {
+            _advancedFilterGate.CancelCurrent();
             _ = _host.FilterAssetListAsync(CancellationToken.None);
             _host.ReportStatus($"Applied saved filter: {query.Name}");
             return;
@@ -633,7 +645,7 @@ public sealed class WorkspaceCoordinator : IDisposable
             return;
         }
 
-        _ = ApplyAdvancedSavedFilterQueryAsync(query, spec);
+        _ = ApplyAdvancedSavedFilterQueryAsync(query, spec, CancellationToken.None);
     }
 
     public async Task<bool> TryApplyAdvancedInlineAssetListFilterAsync(string? rawSearchText, CancellationToken token)
@@ -664,20 +676,68 @@ public sealed class WorkspaceCoordinator : IDisposable
         };
         var spec = AssetAdvancedFilterEngine.FromSavedQuery(inlineQuery);
         token.ThrowIfCancellationRequested();
-        await ApplyAdvancedSavedFilterQueryAsync(inlineQuery, spec);
+        await ApplyAdvancedSavedFilterQueryAsync(inlineQuery, spec, token);
         return true;
     }
 
-    public async Task ApplyAdvancedSavedFilterQueryAsync(SavedFilterQueryEntry query, AssetAdvancedFilterSpec spec)
+    public Task ApplyAdvancedSavedFilterQueryAsync(SavedFilterQueryEntry query, AssetAdvancedFilterSpec spec) =>
+        ApplyAdvancedSavedFilterQueryAsync(query, spec, CancellationToken.None);
+
+    public async Task ApplyAdvancedSavedFilterQueryAsync(
+        SavedFilterQueryEntry query,
+        AssetAdvancedFilterSpec spec,
+        CancellationToken externalCancellationToken)
     {
         ArgumentNullException.ThrowIfNull(query);
         ArgumentNullException.ThrowIfNull(spec);
+
+        if (_disposed || _host.IsClosingOrClosed || externalCancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var baseToken = _host.CaptureExecutionContextToken();
+        var (opToken, ct) = _advancedFilterGate.BeginNext(
+            sessionId: baseToken.SessionId,
+            sessionGeneration: baseToken.SessionGeneration,
+            tabId: baseToken.TabId,
+            tabGeneration: baseToken.TabGeneration,
+            operationId: null,
+            sessionCancellationToken: _host.SessionCancellationToken,
+            tabCancellationToken: _host.ActiveTabCancellationToken,
+            externalCancellationToken: externalCancellationToken);
+
+        bool IsQueryCurrent()
+        {
+            if (_disposed || _host.IsClosingOrClosed || ct.IsCancellationRequested || !_advancedFilterGate.IsCurrent(opToken, ct))
+            {
+                return false;
+            }
+
+            if (!baseToken.IsEmpty)
+            {
+                var current = _host.CaptureExecutionContextToken();
+                if (baseToken.HasTab)
+                {
+                    if (!ExecutionContextValidator.IsTabCurrent(baseToken, current, ct))
+                    {
+                        return false;
+                    }
+                }
+                else if (!ExecutionContextValidator.IsSessionCurrent(baseToken, current, ct))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
 
         try
         {
             var projectKey = GetCurrentProductivityProjectKey();
             var bookmarkedIds = _host.ProductivityStore.GetBookmarkedUniqueIds(projectKey);
-            var modifiedTargets = SnapshotModifiedAssetTargets();
+            var modifiedTargets = SnapshotModifiedAssetTargets(_host.SessionModBatchQueue);
 
             if (_host.IsArenaAssetListMode)
             {
@@ -689,6 +749,11 @@ public sealed class WorkspaceCoordinator : IDisposable
                     var matched = new List<int>(Math.Min(exportableIndices.Length, 1024));
                     for (var i = 0; i < exportableIndices.Length; i++)
                     {
+                        if ((i & 255) == 0)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                        }
+
                         var arenaIndex = exportableIndices[i];
                         var uniqueId = arena.GetUniqueId(arenaIndex);
                         var type = arena.GetType(arenaIndex);
@@ -713,9 +778,9 @@ public sealed class WorkspaceCoordinator : IDisposable
                     }
 
                     return matched.ToArray();
-                });
+                }, ct);
 
-                if (_host.IsClosingOrClosed)
+                if (!IsQueryCurrent())
                 {
                     return;
                 }
@@ -731,6 +796,11 @@ public sealed class WorkspaceCoordinator : IDisposable
                 var matched = new List<AssetItem>(Math.Min(eagerSnapshot.Count, 1024));
                 for (var i = 0; i < eagerSnapshot.Count; i++)
                 {
+                    if ((i & 255) == 0)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                    }
+
                     var item = eagerSnapshot[i];
                     var uniqueId = ResolveCanonicalAssetUniqueId(item);
                     var sourceFile = ResolveAssetSourceFileName(item);
@@ -752,9 +822,9 @@ public sealed class WorkspaceCoordinator : IDisposable
                 }
 
                 return matched;
-            });
+            }, ct);
 
-            if (_host.IsClosingOrClosed)
+            if (!IsQueryCurrent())
             {
                 return;
             }
@@ -762,10 +832,16 @@ public sealed class WorkspaceCoordinator : IDisposable
             _host.ApplyFilteredEagerAssets(filteredEager);
             _host.ReportStatus($"Applied saved filter '{query.Name}': {filteredEager.Count:N0} matching asset(s).");
         }
+        catch (OperationCanceledException)
+        {
+        }
         catch (Exception ex)
         {
-            _host.LogError($"Failed to apply saved filter '{query.Name}': {ex.Message}");
-            _host.ReportStatus($"Failed to apply saved filter '{query.Name}'.");
+            if (IsQueryCurrent())
+            {
+                _host.LogError($"Failed to apply saved filter '{query.Name}': {ex.Message}");
+                _host.ReportStatus($"Failed to apply saved filter '{query.Name}'.");
+            }
         }
     }
 
@@ -1413,10 +1489,13 @@ public sealed class WorkspaceCoordinator : IDisposable
         return $"Filter {DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}";
     }
 
-    public static HashSet<(string FileKey, long PathId)> SnapshotModifiedAssetTargets()
+    public static HashSet<(string FileKey, long PathId)> SnapshotModifiedAssetTargets() =>
+        SnapshotModifiedAssetTargets(batchQueue: null);
+
+    public static HashSet<(string FileKey, long PathId)> SnapshotModifiedAssetTargets(ModBatchQueueService? batchQueue)
     {
         var set = new HashSet<(string FileKey, long PathId)>();
-        var queued = ModBatchQueueService.Default.GetSnapshot();
+        var queued = (batchQueue ?? ModBatchQueueService.Default).GetSnapshot();
         for (var i = 0; i < queued.Count; i++)
         {
             var entry = queued[i];

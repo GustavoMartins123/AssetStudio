@@ -6,10 +6,23 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
+using AssetStudio.Avalonia.Composition;
 
 namespace AssetStudio.Avalonia.Services.Scene3D;
 
 using Matrix4x4 = System.Numerics.Matrix4x4;
+
+internal readonly record struct Scene3DShaderQuiescenceMetrics(
+    bool IsRafActive,
+    bool IsPrepRunning,
+    bool IsEnvironmentLoading,
+    bool IsSuspendedForHiddenTab)
+{
+    public bool IsQuiescent =>
+        !IsRafActive
+        && !IsPrepRunning
+        && !IsEnvironmentLoading;
+}
 
 internal sealed class Scene3DShaderViewSessionState : IDisposable
 {
@@ -29,7 +42,52 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public const long MaxPendingFastMeshBytes = 64L * 1024 * 1024;
     public const long WaveLohTrimAllocationIntervalBytes = 512L * 1024 * 1024;
 
+    private readonly object _executionTokenLock = new();
+    private ExecutionContextToken _activeExecutionToken = ExecutionContextToken.Empty;
+    private volatile bool _isSuspendedForHiddenTab;
+    private volatile bool _environmentLoading;
     private int _disposed;
+
+    public bool IsSuspendedForHiddenTab
+    {
+        get => _isSuspendedForHiddenTab;
+        set => _isSuspendedForHiddenTab = value;
+    }
+
+    public bool EnvironmentLoading
+    {
+        get => _environmentLoading;
+        set => _environmentLoading = value;
+    }
+
+    public ExecutionContextToken ActiveExecutionToken
+    {
+        get
+        {
+            lock (_executionTokenLock)
+            {
+                return _activeExecutionToken;
+            }
+        }
+        set
+        {
+            lock (_executionTokenLock)
+            {
+                _activeExecutionToken = value;
+            }
+        }
+    }
+
+    public Scene3DShaderQuiescenceMetrics CaptureQuiescenceMetrics()
+    {
+        var rafActive = RafActive || Volatile.Read(ref ScheduledRafGeneration) != 0;
+        var envLoading = _environmentLoading || DeferredLightmapLoading;
+        return new Scene3DShaderQuiescenceMetrics(
+            IsRafActive: rafActive,
+            IsPrepRunning: Preparing,
+            IsEnvironmentLoading: envLoading,
+            IsSuspendedForHiddenTab: _isSuspendedForHiddenTab);
+    }
 
     public Scene3DShaderTransitionGate TransitionGate { get; } = new();
     public Scene3DShaderResizeDebouncer ResizeDebouncer { get; } = new();
@@ -400,6 +458,7 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         FailedLightmapIndices.Clear();
         DeferredInactiveLightmaps = null;
         DeferredLightmapLoading = false;
+        _environmentLoading = false;
         EnvironmentLoadCompleted = false;
         ReflectionProbeBounds = Array.Empty<Scene3DReflectionProbeBounds>();
         HasSkybox = false;

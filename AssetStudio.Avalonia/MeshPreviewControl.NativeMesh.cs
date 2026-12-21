@@ -34,10 +34,58 @@ public partial class MeshPreviewControl
     private int nativeMeshPresentationGeneration;
     private int nativeMeshRenderPending;
     private int nativeMeshRenderInFlight;
+    private int _nativeMeshDisposed;
+    private int _nativeMeshTeardownPending;
+
+    internal Func<long>? ReadPreviewGenerationCallback { get; set; }
+    internal Func<bool>? IsMeshPreviewSurfaceActiveCallback { get; set; }
+
+    private bool IsNativeMeshPreviewStillCurrent(int localGeneration, long expectedPreviewGeneration)
+    {
+        if (Volatile.Read(ref _nativeMeshDisposed) != 0
+            || _suspendedForHiddenTab
+            || localGeneration != Volatile.Read(ref nativeMeshPresentationGeneration)
+            || IsScene3DMode
+            || IsMaterialShaderPreview
+            || !showMesh)
+        {
+            return false;
+        }
+
+        if (ReadPreviewGenerationCallback is { } readGen && readGen() != expectedPreviewGeneration)
+        {
+            return false;
+        }
+
+        if (IsMeshPreviewSurfaceActiveCallback is { } isMeshSurfaceActive && !isMeshSurfaceActive())
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    internal void ScheduleNativeMeshRender() => RequestNativeMeshRender();
+
+    internal void SuspendNativeMeshForHiddenTab()
+    {
+        Interlocked.Exchange(ref nativeMeshRenderPending, 0);
+        Interlocked.Increment(ref nativeMeshPresentationGeneration);
+    }
+
+    internal void ResumeNativeMeshAfterHiddenTab()
+    {
+        if (_suspendedForHiddenTab || IsScene3DMode || IsMaterialShaderPreview || !showMesh || !NativeMeshPresentationActive)
+        {
+            return;
+        }
+
+        RequestNativeMeshRender();
+    }
 
     internal void RequestNativeMeshRender()
     {
-        if (IsScene3DMode || IsMaterialShaderPreview || !showMesh || !NativeMeshPresentationActive)
+        if (_suspendedForHiddenTab || IsScene3DMode || IsMaterialShaderPreview || !showMesh || !NativeMeshPresentationActive)
         {
             return;
         }
@@ -64,8 +112,9 @@ public partial class MeshPreviewControl
         {
             while (Interlocked.Exchange(ref nativeMeshRenderPending, 0) != 0)
             {
-                if (IsScene3DMode || IsMaterialShaderPreview || !showMesh || !NativeMeshPresentationActive)
+                if (_suspendedForHiddenTab || IsScene3DMode || IsMaterialShaderPreview || !showMesh || !NativeMeshPresentationActive)
                 {
+                    Interlocked.Exchange(ref nativeMeshRenderPending, 0);
                     break;
                 }
 
@@ -79,7 +128,8 @@ public partial class MeshPreviewControl
         finally
         {
             Interlocked.Exchange(ref nativeMeshRenderInFlight, 0);
-            if (Volatile.Read(ref nativeMeshRenderPending) != 0
+            if (!_suspendedForHiddenTab
+                && Volatile.Read(ref nativeMeshRenderPending) != 0
                 && !IsScene3DMode
                 && !IsMaterialShaderPreview
                 && showMesh
@@ -143,7 +193,15 @@ public partial class MeshPreviewControl
 
     internal async Task RenderNativeMeshAsync()
     {
-        if (IsScene3DMode || IsMaterialShaderPreview || !showMesh)
+        if (Volatile.Read(ref _nativeMeshDisposed) != 0
+            || _suspendedForHiddenTab
+            || IsScene3DMode
+            || IsMaterialShaderPreview
+            || !showMesh)
+        {
+            return;
+        }
+        if (IsMeshPreviewSurfaceActiveCallback is { } initialActiveCheck && !initialActiveCheck())
         {
             return;
         }
@@ -153,14 +211,27 @@ public partial class MeshPreviewControl
             return;
         }
 
+        if (nativeMeshRenderGate == null)
+        {
+            return;
+        }
+
         int generation = Volatile.Read(ref nativeMeshPresentationGeneration);
-        await nativeMeshRenderGate.WaitAsync().ConfigureAwait(true);
+        long expectedPreviewGen = ReadPreviewGenerationCallback?.Invoke() ?? 0L;
+        bool gateAcquired = false;
         try
         {
-            if (generation != Volatile.Read(ref nativeMeshPresentationGeneration)
-                || IsScene3DMode
-                || IsMaterialShaderPreview
-                || !showMesh)
+            await nativeMeshRenderGate.WaitAsync().ConfigureAwait(true);
+            gateAcquired = true;
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!IsNativeMeshPreviewStillCurrent(generation, expectedPreviewGen))
             {
                 return;
             }
@@ -170,10 +241,7 @@ public partial class MeshPreviewControl
             }
 
             var surface = await GetNativeMeshSurfaceAsync().ConfigureAwait(true);
-            if (generation != Volatile.Read(ref nativeMeshPresentationGeneration)
-                || IsScene3DMode
-                || IsMaterialShaderPreview
-                || !showMesh)
+            if (!IsNativeMeshPreviewStillCurrent(generation, expectedPreviewGen))
             {
                 return;
             }
@@ -254,7 +322,7 @@ public partial class MeshPreviewControl
                         }
                         return Task.CompletedTask;
                     }).ConfigureAwait(true);
-                if (generation != Volatile.Read(ref nativeMeshPresentationGeneration) || IsScene3DMode)
+                if (!IsNativeMeshPreviewStillCurrent(generation, expectedPreviewGen))
                 {
                     return;
                 }
@@ -273,16 +341,45 @@ public partial class MeshPreviewControl
                 d3dFrame.Width,
                 d3dFrame.Height,
                 d3dFrame.PresentSlotIndex >= 0 ? d3dFrame.PresentSlotIndex : 0).ConfigureAwait(true);
-            if (generation != Volatile.Read(ref nativeMeshPresentationGeneration) || IsScene3DMode)
+            if (!IsNativeMeshPreviewStillCurrent(generation, expectedPreviewGen))
             {
                 return;
             }
             NativeMeshPresentationActive = true;
             surface.SetVisible(true);
         }
+        catch (ObjectDisposedException)
+        {
+        }
         finally
         {
-            nativeMeshRenderGate.Release();
+            if (gateAcquired)
+            {
+                int pendingTeardown = Interlocked.Exchange(ref _nativeMeshTeardownPending, 0);
+                if (pendingTeardown != 0 || Volatile.Read(ref _nativeMeshDisposed) != 0)
+                {
+                    DisposeNativeMeshResourcesUnlocked();
+                }
+
+                try
+                {
+                    nativeMeshRenderGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                if (pendingTeardown == 2 || Volatile.Read(ref _nativeMeshDisposed) != 0)
+                {
+                    try
+                    {
+                        nativeMeshRenderGate.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
         }
     }
 
@@ -293,11 +390,90 @@ public partial class MeshPreviewControl
         NativeMeshPresentationActive = false;
     }
 
-    internal void DisposeNativeMeshRenderer()
+    internal void DisposeNativeMeshRenderer(bool finalTeardown = false)
     {
+        if (finalTeardown)
+        {
+            Interlocked.Exchange(ref _nativeMeshDisposed, 1);
+            ReadPreviewGenerationCallback = null;
+            IsMeshPreviewSurfaceActiveCallback = null;
+        }
+
         Interlocked.Increment(ref nativeMeshPresentationGeneration);
         Interlocked.Exchange(ref nativeMeshRenderPending, 0);
         NativeMeshPresentationActive = false;
+
+        if (nativeMeshRenderGate == null)
+        {
+            DisposeNativeMeshResourcesUnlocked();
+            return;
+        }
+
+        if (TryAcquireNativeMeshGateImmediately())
+        {
+            try
+            {
+                Interlocked.Exchange(ref _nativeMeshTeardownPending, 0);
+                DisposeNativeMeshResourcesUnlocked();
+            }
+            finally
+            {
+                try { nativeMeshRenderGate.Release(); } catch (ObjectDisposedException) { }
+            }
+
+            if (finalTeardown)
+            {
+                try { nativeMeshRenderGate.Dispose(); } catch (ObjectDisposedException) { }
+            }
+
+            return;
+        }
+
+        int desiredMode = finalTeardown ? 2 : 1;
+        while (true)
+        {
+            int current = Volatile.Read(ref _nativeMeshTeardownPending);
+            int next = Math.Max(current, desiredMode);
+            if (current == next || Interlocked.CompareExchange(ref _nativeMeshTeardownPending, next, current) == current)
+            {
+                break;
+            }
+        }
+
+        if (TryAcquireNativeMeshGateImmediately())
+        {
+            int pendingMode;
+            try
+            {
+                pendingMode = Interlocked.Exchange(ref _nativeMeshTeardownPending, 0);
+                DisposeNativeMeshResourcesUnlocked();
+            }
+            finally
+            {
+                try { nativeMeshRenderGate.Release(); } catch (ObjectDisposedException) { }
+            }
+
+            if (finalTeardown || pendingMode == 2)
+            {
+                try { nativeMeshRenderGate.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private bool TryAcquireNativeMeshGateImmediately()
+    {
+        try
+        {
+            return nativeMeshRenderGate.Wait(0);
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+    }
+
+    private void DisposeNativeMeshResourcesUnlocked()
+    {
         nativeMeshVulkanRing?.Dispose();
         nativeMeshVulkanRing = null;
         nativeMeshRenderer?.Dispose();
@@ -327,7 +503,7 @@ public partial class MeshPreviewControl
             {
                 return;
             }
-            DisposeNativeMeshRenderer();
+            DisposeNativeMeshResourcesUnlocked();
         }
         if (preferredBackend == ShaderPreviewBackendKind.Vulkan && preferredAdapterLuid is > 0)
         {

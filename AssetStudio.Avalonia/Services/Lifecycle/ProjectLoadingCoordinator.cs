@@ -137,12 +137,59 @@ internal interface IProjectLoadingHost
     void RememberLazyHandleSourcePath(AssetHandle handle);
     void RememberLazySourcePathForSerializedFile(string? serializedFileName, string? sourcePath);
     OperationScope? BeginScopedOperation(TaskCenterCategory category, string title, string? detail = null, bool canCancel = true, CancellationToken externalCancellationToken = default);
+    ExecutionContextToken CaptureExecutionContextToken() => ExecutionContextToken.Empty;
+    ShaderPreviewSceneCache? SessionShaderSceneCache => null;
+    ProjectSessionScope? ProjectSessionScope => null;
 }
 
 internal sealed class ProjectLoadingCoordinator
 {
     private CancellationTokenSource? _progressiveScanCts;
     private long _lastConnectionDbWriteTicks;
+    private long _loadGeneration;
+
+    private static void ClearAssetsManagerForSession(IProjectLoadingHost host)
+    {
+        var hasOtherSessions = host.ProjectSessionScope != null
+            ? ActiveSessionRegistry.HasOtherActiveSessions(host.ProjectSessionScope)
+            : ActiveSessionRegistry.HasOtherActiveSessionsForAssetsManager(host.AssetsManager);
+        host.AssetsManager.Clear(resetSharedState: !hasOtherSessions);
+    }
+
+    public void InvalidateActiveLoads() => Interlocked.Increment(ref _loadGeneration);
+
+    private bool IsLoadSessionCurrent(
+        IProjectLoadingHost host,
+        ExecutionContextToken capturedToken,
+        long expectedLoadGeneration,
+        long expectedLazySessionId)
+    {
+        if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+        {
+            return false;
+        }
+
+        if (expectedLoadGeneration != 0L && Volatile.Read(ref _loadGeneration) != expectedLoadGeneration)
+        {
+            return false;
+        }
+
+        if (expectedLazySessionId != host.LazyIndexingSessionId)
+        {
+            return false;
+        }
+
+        if (capturedToken.HasSession)
+        {
+            var current = host.CaptureExecutionContextToken();
+            if (!ExecutionContextValidator.IsSessionCurrent(capturedToken, current))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     public void CancelProgressiveScan()
     {
@@ -195,12 +242,16 @@ internal sealed class ProjectLoadingCoordinator
             return;
         }
 
+        var loadGeneration = Interlocked.Increment(ref _loadGeneration);
+        var preResetToken = host.CaptureExecutionContextToken();
+        var preResetSessionId = host.LazyIndexingSessionId;
+
         var parentFolder = Path.GetDirectoryName(filePaths[0]);
         host.EnsureLocalDecryptionLoaded(parentFolder);
         host.RecordLoadedSourcePaths(filePaths, isEager: true, isSingleFiles: true, statusPrefix: statusPrefix);
 
         var (readableCount, encryptedCount, barriers) = await host.InspectSingleFilesForEncryptionAsync(filePaths, allowPrompt);
-        if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+        if (!IsLoadSessionCurrent(host, preResetToken, loadGeneration, preResetSessionId))
         {
             return;
         }
@@ -208,14 +259,17 @@ internal sealed class ProjectLoadingCoordinator
         host.CurrentScanResult = null;
         host.SaveLoadFolder(filePaths[0]);
         host.ResetFormPreservingWorkspaceTabs();
+        var activeToken = host.CaptureExecutionContextToken();
+        var activeSessionId = host.LazyIndexingSessionId;
         host.PrepareWorkspaceTabsForLoadedProject();
         host.ViewModel.UnreadableFiles.BeginLoad(parentFolder);
         host.ApplyManualCoverageToUi(readableCount, encryptedCount, barriers);
         host.StatusStripUpdate($"{statusPrefix}...");
-        host.AssetsManager.Clear();
+        ClearAssetsManagerForSession(host);
         host.AssetsManager.ProjectRoot = host.AppSettings.ProjectRoot;
         host.AssetsManager.LazyLoading = false;
         host.AssetsManager.DecompressionCache = null;
+        host.AssetsManager.InstanceCacheDirectory = string.Empty;
         host.ApplyUnityVersionOption();
         host.AssetsManager.ConfirmExternalCascadeCallback = allowPrompt ? host.PromptConfirmExternalCascade : null;
         try
@@ -224,7 +278,7 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (MemoryPressureException ex)
         {
-            if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
             {
                 return;
             }
@@ -233,7 +287,7 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (Exception ex)
         {
-            if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
             {
                 return;
             }
@@ -244,15 +298,18 @@ internal sealed class ProjectLoadingCoordinator
         finally
         {
             host.AssetsManager.ConfirmExternalCascadeCallback = null;
-            host.ViewModel.UnreadableFiles.Publish();
+            if (IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
+            {
+                host.ViewModel.UnreadableFiles.Publish();
+            }
         }
 
-        if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+        if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
         {
             return;
         }
 
-        await BuildAssetStructuresAsync(host);
+        await BuildAssetStructuresCoreAsync(host, incremental: false, showStructureProgress: false, expectedLoadGeneration: loadGeneration);
     }
 
     public async Task LoadFolderAsync(IProjectLoadingHost host)
@@ -307,11 +364,15 @@ internal sealed class ProjectLoadingCoordinator
             return;
         }
 
+        var loadGeneration = Interlocked.Increment(ref _loadGeneration);
+        var preResetToken = host.CaptureExecutionContextToken();
+        var preResetSessionId = host.LazyIndexingSessionId;
+
         host.EnsureLocalDecryptionLoaded(folderPath);
         host.RecordLoadedSourcePaths(new[] { folderPath }, isEager: true, isSingleFiles: false, statusPrefix: "Loading folder (Full / Scene Hierarchy)");
 
         var choice = await host.ConfirmFolderLoadIfRiskyAsync(folderPath);
-        if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+        if (!IsLoadSessionCurrent(host, preResetToken, loadGeneration, preResetSessionId))
         {
             return;
         }
@@ -325,7 +386,7 @@ internal sealed class ProjectLoadingCoordinator
         if (promptForDecryptionKey && host.CurrentScanResult != null && host.CurrentScanResult.HasEncryptedFiles)
         {
             host.CurrentScanResult = await host.PromptForDecryptionKeyOnScanIfNeededAsync(folderPath, host.CurrentScanResult, "Loading folder");
-            if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, preResetToken, loadGeneration, preResetSessionId))
             {
                 return;
             }
@@ -340,13 +401,16 @@ internal sealed class ProjectLoadingCoordinator
 
         host.SaveLoadFolder(folderPath);
         host.ResetFormPreservingWorkspaceTabs();
+        var activeToken = host.CaptureExecutionContextToken();
+        var activeSessionId = host.LazyIndexingSessionId;
         host.PrepareWorkspaceTabsForLoadedProject();
         host.ViewModel.UnreadableFiles.BeginLoad(folderPath);
         host.ApplyScanCoverageToUi(host.CurrentScanResult);
         host.StatusStripUpdate("Loading folder (Full / Scene Hierarchy)...");
-        host.AssetsManager.Clear();
+        ClearAssetsManagerForSession(host);
         host.AssetsManager.LazyLoading = false;
         host.AssetsManager.DecompressionCache = null;
+        host.AssetsManager.InstanceCacheDirectory = string.Empty;
         host.AssetsManager.ProjectRoot = !string.IsNullOrWhiteSpace(host.AppSettings.ProjectRoot)
             ? host.AppSettings.ProjectRoot
             : folderPath;
@@ -358,7 +422,7 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (MemoryPressureException ex)
         {
-            if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
             {
                 return;
             }
@@ -367,7 +431,7 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (Exception ex)
         {
-            if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
             {
                 return;
             }
@@ -377,15 +441,18 @@ internal sealed class ProjectLoadingCoordinator
         }
         finally
         {
-            host.ViewModel.UnreadableFiles.Publish();
+            if (IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
+            {
+                host.ViewModel.UnreadableFiles.Publish();
+            }
         }
 
-        if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+        if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
         {
             return;
         }
 
-        await BuildAssetStructuresAsync(host);
+        await BuildAssetStructuresCoreAsync(host, incremental: false, showStructureProgress: false, expectedLoadGeneration: loadGeneration);
     }
 
     public Task LoadDroppedPathsAsync(IProjectLoadingHost host, string[] paths)
@@ -423,22 +490,35 @@ internal sealed class ProjectLoadingCoordinator
         host.EnsureLocalDecryptionLoaded(projectRoot);
         host.RecordLoadedSourcePaths(paths, isEager: false, isSingleFiles: false, statusPrefix: statusPrefix);
 
+        var preScanLoadGeneration = Volatile.Read(ref _loadGeneration);
+        var preScanToken = host.CaptureExecutionContextToken();
+        var preScanSessionId = host.LazyIndexingSessionId;
+
         host.CurrentScanResult = null;
         if (paths.Length == 1 && Directory.Exists(paths[0]))
         {
             host.CurrentScanResult = await ScanFolderForProgressiveIndexAsync(host, paths[0], statusPrefix);
-            if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, preScanToken, preScanLoadGeneration, preScanSessionId))
             {
                 return;
             }
 
-            if (promptForDecryptionKey && host.CurrentScanResult != null && host.CurrentScanResult.HasEncryptedFiles)
+            if (host.CurrentScanResult == null)
+            {
+                return;
+            }
+
+            if (promptForDecryptionKey && host.CurrentScanResult.HasEncryptedFiles)
             {
                 host.CurrentScanResult = await host.PromptForDecryptionKeyOnScanIfNeededAsync(paths[0], host.CurrentScanResult, statusPrefix);
+                if (!IsLoadSessionCurrent(host, preScanToken, preScanLoadGeneration, preScanSessionId))
+                {
+                    return;
+                }
             }
         }
 
-        if (host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+        if (!IsLoadSessionCurrent(host, preScanToken, preScanLoadGeneration, preScanSessionId))
         {
             return;
         }
@@ -555,10 +635,11 @@ internal sealed class ProjectLoadingCoordinator
             return;
         }
 
+        var loadGeneration = Interlocked.Increment(ref _loadGeneration);
         host.ResetFormPreservingWorkspaceTabs();
         host.ViewModel.UnreadableFiles.BeginLoad(paths.Length > 0 && Directory.Exists(paths[0]) ? paths[0] : Path.GetDirectoryName(paths.FirstOrDefault() ?? string.Empty));
         host.ApplyScanCoverageToUi(host.CurrentScanResult);
-        host.AssetsManager.Clear();
+        ClearAssetsManagerForSession(host);
         host.AssetsManager.LazyLoading = true;
         host.IsArenaAssetListMode = true;
         host.ApplyUnityVersionOption();
@@ -574,9 +655,9 @@ internal sealed class ProjectLoadingCoordinator
             cacheTargetFolder = Path.GetDirectoryName(Path.GetFullPath(paths[0])) ?? string.Empty;
         }
 
+        host.AssetsManager.InstanceCacheDirectory = string.Empty;
         if (!string.IsNullOrEmpty(cacheTargetFolder))
         {
-            BundleFile.CacheDirectory = string.Empty;
             host.AssetsManager.DecompressionCache = host.AppSettings.UseDiskDecompressionCache
                 ? new DecompressedBundleCache(gameScopePath: cacheTargetFolder)
                 : null;
@@ -584,11 +665,11 @@ internal sealed class ProjectLoadingCoordinator
         }
         else
         {
-            BundleFile.CacheDirectory = string.Empty;
             host.AssetsManager.DecompressionCache = null;
         }
 
         var sessionId = host.LazyIndexingSessionId;
+        var capturedToken = host.CaptureExecutionContextToken();
         try
         {
             if (paths.Length == 1 && Directory.Exists(paths[0]))
@@ -632,7 +713,13 @@ internal sealed class ProjectLoadingCoordinator
                         if (missingPaths)
                         {
                             host.AssetsManager.ProjectIndex.Clear();
-                            host.UiDispatcher.Post(host.ResetAssetGalleryThumbnails);
+                            host.UiDispatcher.Post(() =>
+                            {
+                                if (IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
+                                {
+                                    host.ResetAssetGalleryThumbnails();
+                                }
+                            });
                             return (Loaded: false, MissingPaths: true, ExportableIndices: (List<int>?)null, ExportableBitset: (ulong[]?)null, ExportableTypes: (HashSet<ClassIDType>?)null, ClassItems: (List<AssetClassItem>?)null, VisibleIndices: (int[]?)null);
                         }
 
@@ -683,7 +770,7 @@ internal sealed class ProjectLoadingCoordinator
                         return (Loaded: true, MissingPaths: false, ExportableIndices: localExportable, ExportableBitset: bitset, ExportableTypes: localTypes, ClassItems: classItems, VisibleIndices: visible);
                     });
 
-                    if (sessionId != host.LazyIndexingSessionId)
+                    if (!IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
                     {
                         return;
                     }
@@ -733,7 +820,7 @@ internal sealed class ProjectLoadingCoordinator
                             }
 
                             await BuildLazyConnectionsIfNeededAsync(host, paths);
-                            if (sessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+                            if (!IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
                             {
                                 return;
                             }
@@ -760,7 +847,7 @@ internal sealed class ProjectLoadingCoordinator
                                 return;
                             }
 
-                            await BuildAssetStructuresAsync(host, incremental: true, showStructureProgress: true);
+                            await BuildAssetStructuresCoreAsync(host, incremental: true, showStructureProgress: true, expectedLoadGeneration: loadGeneration);
                             return;
                         }
                         finally
@@ -878,7 +965,7 @@ internal sealed class ProjectLoadingCoordinator
                         VisibleIndices: (int[]?)visible);
                 });
 
-                if (sessionId != host.LazyIndexingSessionId)
+                if (!IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
                 {
                     return;
                 }
@@ -925,7 +1012,7 @@ internal sealed class ProjectLoadingCoordinator
                                 reindexedFilePaths: Array.Empty<string>(),
                                 showProgressPanel: (update, decimals) => host.ShowIndexingProgressPanel(update, decimals)));
 
-                            if (sessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+                            if (!IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
                             {
                                 return;
                             }
@@ -952,12 +1039,12 @@ internal sealed class ProjectLoadingCoordinator
                                 await BuildLazyConnectionsIfNeededAsync(host, paths);
                             }
 
-                            if (sessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+                            if (!IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
                             {
                                 return;
                             }
 
-                            await BuildAssetStructuresAsync(host, incremental: true, showStructureProgress: true);
+                            await BuildAssetStructuresCoreAsync(host, incremental: true, showStructureProgress: true, expectedLoadGeneration: loadGeneration);
                             return;
                         }
                         finally
@@ -1007,7 +1094,7 @@ internal sealed class ProjectLoadingCoordinator
                 .Distinct(StringComparer.OrdinalIgnoreCase);
             var files = await Task.Run(() => ImportHelper.ProcessingSplitFiles(list).ToList());
 
-            if (sessionId != host.LazyIndexingSessionId)
+            if (!IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
             {
                 return;
             }
@@ -1027,7 +1114,7 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (Exception ex)
         {
-            if (host.IsWindowClosingOrClosed || sessionId != host.LazyIndexingSessionId)
+            if (!IsLoadSessionCurrent(host, capturedToken, loadGeneration, sessionId))
             {
                 return;
             }
@@ -1051,6 +1138,8 @@ internal sealed class ProjectLoadingCoordinator
         host.ShowIndexingProgressPanel("running", 0, files.Count, files.Count, 0, string.Empty, string.Empty, null);
 
         var indexingSessionId = host.LazyIndexingSessionId;
+        var indexingLoadGeneration = Volatile.Read(ref _loadGeneration);
+        var indexingExecutionToken = host.CaptureExecutionContextToken();
         string? committedIndexSignature = null;
         var activeFilters = host.GetActiveFilterTypesList();
 
@@ -1066,7 +1155,7 @@ internal sealed class ProjectLoadingCoordinator
             {
                 host.UiDispatcher.Post(() =>
                 {
-                    if (indexingSessionId != host.LazyIndexingSessionId)
+                    if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                     {
                         return;
                     }
@@ -1082,7 +1171,7 @@ internal sealed class ProjectLoadingCoordinator
             {
                 host.UiDispatcher.Post(() =>
                 {
-                    if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed)
+                    if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                     {
                         return;
                     }
@@ -1096,7 +1185,7 @@ internal sealed class ProjectLoadingCoordinator
             {
                 host.UiDispatcher.Post(() =>
                 {
-                    if (indexingSessionId == host.LazyIndexingSessionId)
+                    if (IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                     {
                         AppendNewLazyAssetsFromProjectIndex(host);
                     }
@@ -1104,7 +1193,7 @@ internal sealed class ProjectLoadingCoordinator
             },
             (folderPath, scanResult) =>
             {
-                if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+                if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                 {
                     return;
                 }
@@ -1136,7 +1225,7 @@ internal sealed class ProjectLoadingCoordinator
             },
             update =>
             {
-                if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+                if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                 {
                     return;
                 }
@@ -1148,6 +1237,8 @@ internal sealed class ProjectLoadingCoordinator
                 host.UiDispatcher.Post(() => _ = FinalizeProgressiveIndexingOnUiAsync(
                     host,
                     indexingSessionId,
+                    indexingLoadGeneration,
+                    indexingExecutionToken,
                     paths,
                     files,
                     incrementalDeltaPlan,
@@ -1209,7 +1300,7 @@ internal sealed class ProjectLoadingCoordinator
 
                 host.UiDispatcher.Post(() =>
                 {
-                    if (indexingSessionId == host.LazyIndexingSessionId)
+                    if (IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                     {
                         AppendLazyArenaIndices(host, arenaIndices);
                     }
@@ -1218,7 +1309,7 @@ internal sealed class ProjectLoadingCoordinator
             handleFlushBatchSize: AssetLoadingService.DefaultHandleFlushBatchSize,
             saveReconciledCacheCallback: (folderPath, validatedScanResult, reconciledHandles) =>
             {
-                if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+                if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                 {
                     return;
                 }
@@ -1254,6 +1345,8 @@ internal sealed class ProjectLoadingCoordinator
     private async Task FinalizeProgressiveIndexingOnUiAsync(
         IProjectLoadingHost host,
         long indexingSessionId,
+        long indexingLoadGeneration,
+        ExecutionContextToken indexingExecutionToken,
         string[] paths,
         List<string> files,
         SQLiteProjectIndexCache.IncrementalProjectDeltaPlan? incrementalDeltaPlan,
@@ -1262,7 +1355,7 @@ internal sealed class ProjectLoadingCoordinator
         int finalLoadedCount,
         int originalTotal)
     {
-        if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+        if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
         {
             return;
         }
@@ -1310,7 +1403,7 @@ internal sealed class ProjectLoadingCoordinator
                     await BuildLazyConnectionsIfNeededAsync(host, paths, force: true);
                 }
 
-                if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+                if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
                 {
                     return;
                 }
@@ -1327,16 +1420,16 @@ internal sealed class ProjectLoadingCoordinator
                 }
             }
 
-            if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
             {
                 return;
             }
 
-            await BuildAssetStructuresAsync(host, incremental: true, showStructureProgress: !wasCancelled);
+            await BuildAssetStructuresCoreAsync(host, incremental: true, showStructureProgress: !wasCancelled, expectedLoadGeneration: indexingLoadGeneration);
         }
         catch (Exception ex)
         {
-            if (indexingSessionId != host.LazyIndexingSessionId || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
+            if (!IsLoadSessionCurrent(host, indexingExecutionToken, indexingLoadGeneration, indexingSessionId))
             {
                 return;
             }
@@ -1406,10 +1499,17 @@ internal sealed class ProjectLoadingCoordinator
         assetItem.Container = handle.Container ?? string.Empty;
     }
 
-    public async Task BuildAssetStructuresAsync(
+    public Task BuildAssetStructuresAsync(
         IProjectLoadingHost host,
         bool incremental = false,
-        bool showStructureProgress = false)
+        bool showStructureProgress = false) =>
+        BuildAssetStructuresCoreAsync(host, incremental, showStructureProgress, expectedLoadGeneration: 0L);
+
+    private async Task BuildAssetStructuresCoreAsync(
+        IProjectLoadingHost host,
+        bool incremental,
+        bool showStructureProgress,
+        long expectedLoadGeneration)
     {
         ArgumentNullException.ThrowIfNull(host);
         if (host.IsBuildingAssetStructures || host.IsWindowClosingOrClosed || host.IsReturningToProjectManager)
@@ -1419,14 +1519,13 @@ internal sealed class ProjectLoadingCoordinator
 
         host.IsBuildingAssetStructures = true;
         var structureSessionId = host.LazyIndexingSessionId;
+        var structureExecutionToken = host.CaptureExecutionContextToken();
         var isLazyStructure = host.AssetsManager.LazyLoading;
         var publishStructureProgress = showStructureProgress && isLazyStructure && host.CurrentScanResult != null;
         const int structureBuildSteps = 6;
 
         bool IsStructureAborted() =>
-            host.IsWindowClosingOrClosed
-            || host.IsReturningToProjectManager
-            || (isLazyStructure && structureSessionId != host.LazyIndexingSessionId);
+            !IsLoadSessionCurrent(host, structureExecutionToken, expectedLoadGeneration, structureSessionId);
 
         void PublishStructureStage(int processedSteps, string stage)
         {
@@ -1842,10 +1941,19 @@ internal sealed class ProjectLoadingCoordinator
         {
             var clearResult = new CacheObservabilityService(host.SqliteCache.CacheDirectory)
                 .SafeClearProjectCache(host.SqliteCache, folderPath);
-            SpriteHelper.ClearAtlasCache();
-            AssetExportHelper.ClearShaderGuidCache();
+            host.SessionShaderSceneCache?.Clear();
             host.ClearPreviewSessionCachesAfterCacheClear();
-            ShaderPreviewSceneCache.Shared.Clear();
+
+            var currentSessionId = host.CaptureExecutionContextToken().SessionId;
+            var hasOtherSessions = host.ProjectSessionScope != null
+                ? ActiveSessionRegistry.HasOtherActiveSessions(host.ProjectSessionScope)
+                : ActiveSessionRegistry.HasOtherActiveSessions(currentSessionId);
+            if (!hasOtherSessions)
+            {
+                SpriteHelper.ClearAtlasCache();
+                AssetExportHelper.ClearShaderGuidCache();
+                ShaderPreviewSceneCache.Shared.Clear();
+            }
 
             host.StatusStripUpdate($"Cleared project cache for: {folderPath} ({CacheObservabilityService.FormatBytes(clearResult.ReclaimedBytes)} freed)");
         }
@@ -1946,10 +2054,9 @@ internal sealed class ProjectLoadingCoordinator
         }
 
         var connectionSessionId = host.LazyIndexingSessionId;
+        var connectionToken = host.CaptureExecutionContextToken();
         bool IsConnectionAborted() =>
-            host.IsWindowClosingOrClosed
-            || host.IsReturningToProjectManager
-            || connectionSessionId != host.LazyIndexingSessionId;
+            !IsLoadSessionCurrent(host, connectionToken, expectedLoadGeneration: 0L, connectionSessionId);
 
         host.IsBuildingLazyConnections = true;
         host.ViewModel.IsIndexingActive = true;
@@ -2254,6 +2361,8 @@ internal sealed class ProjectLoadingCoordinator
     public void EnsureLazyAssetReadyForPreview(IProjectLoadingHost host, AssetItem assetItem)
     {
         ArgumentNullException.ThrowIfNull(host);
+        var capturedToken = host.CaptureExecutionContextToken();
+        var capturedSessionId = host.LazyIndexingSessionId;
         LazyAssetResolutionService.EnsureLazyAssetReadyForPreview(
             host.AssetsManager,
             assetItem,
@@ -2262,13 +2371,29 @@ internal sealed class ProjectLoadingCoordinator
             host.ResolvedSourcePathCache,
             host.ViewModel.LoadingService.PendingFilesToIndex,
             host.RemovePendingFileFromProgressiveQueue,
-            sourcePath => host.UiDispatcher.Post(() => host.StatusStripUpdate($"Loading preview source: {Path.GetFileName(sourcePath)}")),
+            sourcePath => host.UiDispatcher.Post(() =>
+            {
+                if (IsLoadSessionCurrent(host, capturedToken, expectedLoadGeneration: 0L, capturedSessionId))
+                {
+                    host.StatusStripUpdate($"Loading preview source: {Path.GetFileName(sourcePath)}");
+                }
+            }),
             host.Log,
             sourcePath =>
             {
+                if (!IsLoadSessionCurrent(host, capturedToken, expectedLoadGeneration: 0L, capturedSessionId))
+                {
+                    return;
+                }
+
                 host.ClearObjectToAssetItemCache();
                 host.UiDispatcher.Post(() =>
                 {
+                    if (!IsLoadSessionCurrent(host, capturedToken, expectedLoadGeneration: 0L, capturedSessionId))
+                    {
+                        return;
+                    }
+
                     var addedAssets = AppendNewLazyAssetsFromProjectIndex(host);
                     if (addedAssets > 0)
                     {
@@ -2281,6 +2406,8 @@ internal sealed class ProjectLoadingCoordinator
     public void EnsureLazyAssetReadyForPreload(IProjectLoadingHost host, AssetItem assetItem)
     {
         ArgumentNullException.ThrowIfNull(host);
+        var capturedToken = host.CaptureExecutionContextToken();
+        var capturedSessionId = host.LazyIndexingSessionId;
         LazyAssetResolutionService.EnsureLazyAssetReadyForPreview(
             host.AssetsManager,
             assetItem,
@@ -2293,7 +2420,13 @@ internal sealed class ProjectLoadingCoordinator
             logWarning: null,
             onSourceLoaded: _ =>
             {
-                host.UiDispatcher.Post(() => AppendNewLazyAssetsFromProjectIndex(host));
+                host.UiDispatcher.Post(() =>
+                {
+                    if (IsLoadSessionCurrent(host, capturedToken, expectedLoadGeneration: 0L, capturedSessionId))
+                    {
+                        AppendNewLazyAssetsFromProjectIndex(host);
+                    }
+                });
             });
     }
 

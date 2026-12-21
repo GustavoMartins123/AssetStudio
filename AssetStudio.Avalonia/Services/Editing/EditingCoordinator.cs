@@ -96,8 +96,24 @@ public sealed class EditingCoordinator
 {
     private const int Scene3DTexturePreviewCacheLimit = 16;
 
+    private readonly ModBatchQueueService? _defaultBatchQueue;
     private readonly object _texturePreviewCacheLock = new();
     private readonly Dictionary<string, MaterialLiveTexturePayload?> _scene3DTexturePreviewCache = new(StringComparer.OrdinalIgnoreCase);
+
+    public EditingCoordinator()
+        : this(batchQueue: null)
+    {
+    }
+
+    public EditingCoordinator(ModBatchQueueService? batchQueue)
+    {
+        _defaultBatchQueue = batchQueue;
+    }
+
+    private ModBatchQueueService ResolveBatchQueue(
+        IEditingWorkflowHost? host = null,
+        ModBatchQueueService? explicitQueue = null) =>
+        explicitQueue ?? host?.SessionBatchQueue ?? _defaultBatchQueue ?? ModBatchQueueService.Default;
 
     public void InitializeEditHistoryHooks(IEditingWorkflowHost host)
     {
@@ -1026,9 +1042,10 @@ public sealed class EditingCoordinator
                     materialSourcePath, materialSerializedEntryName, item.PathID, materialDisplayName,
                     spec, resolution.Targets, projectRoot, host.FindMatchingAddressablesCatalog);
 
+                var batchQueue = ResolveBatchQueue(host);
                 var queuedIds = new List<string>(stagedItems.Count);
                 foreach (var queued in stagedItems)
-                    queuedIds.Add(ModBatchQueueService.Default.Enqueue(queued, replaceExistingSameTarget: sessionEdit != null).Id);
+                    queuedIds.Add(batchQueue.Enqueue(queued, replaceExistingSameTarget: sessionEdit != null).Id);
 
                 host.CloseDockedMaterialEditor(restoreLivePreview: true);
                 host.MarkScene3DSessionEntryQueued(sessionEdit, queuedIds);
@@ -1036,7 +1053,8 @@ public sealed class EditingCoordinator
                 var batchSummary = ModdingCoordinator.BuildMultiItemBatchSummary(
                     subjectLabel: $"Material '{materialDisplayName}'",
                     statusSubjectLabel: $"from Material '{materialDisplayName}'",
-                    addedCount: stagedItems.Count);
+                    addedCount: stagedItems.Count,
+                    batchQueue: batchQueue);
                 await host.Modding.NotifyMultiBatchQueuedAsync(host, batchSummary);
             }
             catch (Exception ex)
@@ -1090,16 +1108,19 @@ public sealed class EditingCoordinator
 
         if (vm.Outcome == SceneTransformEditorOutcome.AddToBatchQueue)
         {
+            var batchQueue = ResolveBatchQueue(host);
             var queuedIds = EnqueueTransformAndGameObjectBatchItems(
                 sourcePath, serializedEntryName, vm.ObjectName, vm.TransformPathId, trSpec,
-                vm.GameObjectPathId, goSpec, catalogPath, projectRoot, replaceExistingSameTarget: sessionEdit != null);
+                vm.GameObjectPathId, goSpec, catalogPath, projectRoot, replaceExistingSameTarget: sessionEdit != null,
+                batchQueue: batchQueue);
             host.CloseDockedTransformEditor(restoreLivePreview: true);
             host.MarkScene3DSessionEntryQueued(sessionEdit, queuedIds);
 
             var batchSummary = ModdingCoordinator.BuildMultiItemBatchSummary(
                 subjectLabel: $"'{vm.ObjectName}'",
                 statusSubjectLabel: $"Transform/GameObject for '{vm.ObjectName}'",
-                addedCount: queuedIds.Count);
+                addedCount: queuedIds.Count,
+                batchQueue: batchQueue);
             await host.Modding.NotifyMultiBatchQueuedAsync(host, batchSummary);
             return;
         }
@@ -1781,7 +1802,7 @@ public sealed class EditingCoordinator
         bool replaceExistingSameTarget,
         ModBatchQueueService? batchQueue = null)
     {
-        var queue = batchQueue ?? ModBatchQueueService.Default;
+        var queue = batchQueue ?? _defaultBatchQueue ?? ModBatchQueueService.Default;
         var queuedIds = new List<string>(2);
         if (transformSpec != null && transformPathId != 0)
         {
@@ -1973,7 +1994,7 @@ public sealed class EditingCoordinator
             return;
         }
 
-        var queue = batchQueue ?? ModBatchQueueService.Default;
+        var queue = batchQueue ?? _defaultBatchQueue ?? ModBatchQueueService.Default;
         var newIds = new HashSet<string>(batchItemIds, StringComparer.OrdinalIgnoreCase);
         foreach (var oldId in entry.QueuedBatchItemIds)
         {

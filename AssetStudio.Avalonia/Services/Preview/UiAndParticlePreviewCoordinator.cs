@@ -94,6 +94,8 @@ public sealed class UiAndParticlePreviewCoordinator
 
     private bool _particleWasPlayingBeforeTabSwitch;
     private bool _particleAnimationLoopActive;
+    private long _particleRafGeneration;
+    private long _scheduledParticleRafGeneration;
     private DateTime _particleLastTickUtc;
     private TimeSpan _particleLastFrameTimestamp;
 
@@ -110,6 +112,7 @@ public sealed class UiAndParticlePreviewCoordinator
     public IReadOnlyList<UiOrParticleTargetDescriptor> ActiveParticleTargets => _activeParticleTargets;
     public bool ParticleWasPlayingBeforeTabSwitch => _particleWasPlayingBeforeTabSwitch;
     public bool IsParticleAnimationLoopActive => _particleAnimationLoopActive;
+    public long ParticleRafGeneration => Interlocked.Read(ref _particleRafGeneration);
 
     private UiAndParticlePreviewHost RequireHost() =>
         _host ?? throw new InvalidOperationException("UiAndParticlePreviewHost has not been configured.");
@@ -166,8 +169,7 @@ public sealed class UiAndParticlePreviewCoordinator
 
     public void ClearAllState()
     {
-        _particleAnimationLoopActive = false;
-        _particleLastFrameTimestamp = TimeSpan.Zero;
+        StopParticleRafLoop();
         _particleWasPlayingBeforeTabSwitch = false;
         _activeUiRootGameObject = null;
         _activeUiTargets.Clear();
@@ -193,6 +195,38 @@ public sealed class UiAndParticlePreviewCoordinator
         }
     }
 
+    public bool IsParticleRafCurrent(long generation) =>
+        _particleAnimationLoopActive
+        && generation > 0L
+        && Interlocked.Read(ref _particleRafGeneration) == generation;
+
+    public bool BeginParticleRafLoop(out long generation)
+    {
+        _particleLastTickUtc = DateTime.UtcNow;
+        var currentGen = Interlocked.Read(ref _particleRafGeneration);
+        if (_particleAnimationLoopActive
+            && currentGen > 0L
+            && Interlocked.Read(ref _scheduledParticleRafGeneration) == currentGen)
+        {
+            generation = currentGen;
+            return false;
+        }
+
+        generation = Interlocked.Increment(ref _particleRafGeneration);
+        Interlocked.Exchange(ref _scheduledParticleRafGeneration, generation);
+        _particleAnimationLoopActive = true;
+        _particleLastFrameTimestamp = TimeSpan.Zero;
+        return true;
+    }
+
+    public long StopParticleRafLoop()
+    {
+        _particleAnimationLoopActive = false;
+        _particleLastFrameTimestamp = TimeSpan.Zero;
+        Interlocked.Exchange(ref _scheduledParticleRafGeneration, 0L);
+        return Interlocked.Increment(ref _particleRafGeneration);
+    }
+
     public bool BeginParticleAnimationLoop(bool hasVSyncSurface)
     {
         _particleLastTickUtc = DateTime.UtcNow;
@@ -201,20 +235,12 @@ public sealed class UiAndParticlePreviewCoordinator
             return false;
         }
 
-        if (_particleAnimationLoopActive)
-        {
-            return false;
-        }
-
-        _particleAnimationLoopActive = true;
-        _particleLastFrameTimestamp = TimeSpan.Zero;
-        return true;
+        return BeginParticleRafLoop(out _);
     }
 
     public void StopParticleAnimationLoop()
     {
-        _particleAnimationLoopActive = false;
-        _particleLastFrameTimestamp = TimeSpan.Zero;
+        StopParticleRafLoop();
     }
 
     public void HandleFallbackTimerTick(bool isClosingOrClosed, Action stopLoop)
@@ -240,7 +266,7 @@ public sealed class UiAndParticlePreviewCoordinator
         var particleVm = RequireHost().GetParticleSystemPreview();
         if (!_particleAnimationLoopActive || isClosingOrClosed || !particleVm.IsActive)
         {
-            _particleAnimationLoopActive = false;
+            StopParticleRafLoop();
             return false;
         }
 
@@ -257,20 +283,34 @@ public sealed class UiAndParticlePreviewCoordinator
         return _particleAnimationLoopActive;
     }
 
+    public bool HandleParticleAnimationFrame(long callbackGeneration, TimeSpan frameTimestamp, bool isClosingOrClosed)
+    {
+        if (!IsParticleRafCurrent(callbackGeneration))
+        {
+            Interlocked.CompareExchange(ref _scheduledParticleRafGeneration, 0L, callbackGeneration);
+            return false;
+        }
+
+        Interlocked.CompareExchange(ref _scheduledParticleRafGeneration, 0L, callbackGeneration);
+        var shouldContinue = HandleParticleAnimationFrame(frameTimestamp, isClosingOrClosed);
+        if (!shouldContinue || !IsParticleRafCurrent(callbackGeneration))
+        {
+            return false;
+        }
+
+        return Interlocked.CompareExchange(ref _scheduledParticleRafGeneration, callbackGeneration, 0L) == 0L;
+    }
+
     public void MarkParticleAnimationLoopStopped()
     {
-        _particleAnimationLoopActive = false;
+        StopParticleRafLoop();
     }
 
     public void SuspendForHiddenTab(Action stopParticleLoop)
     {
         var particleVm = RequireHost().GetParticleSystemPreview();
-        if (!particleVm.IsActive)
-        {
-            return;
-        }
-
-        _particleWasPlayingBeforeTabSwitch = particleVm.IsPlaying;
+        _particleWasPlayingBeforeTabSwitch = particleVm.IsActive && particleVm.IsPlaying;
+        StopParticleRafLoop();
         stopParticleLoop();
     }
 

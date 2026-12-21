@@ -10,6 +10,7 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Vulkan;
 
@@ -23,24 +24,128 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     private readonly Scene3DShaderViewSessionState _state;
     private readonly ISceneRenderingHost _host;
     private readonly Scene3DEnvironmentCoordinator _environment;
+    private ShaderPreviewSceneCache? _sessionShaderCache;
+    private Func<ExecutionContextToken>? _executionTokenProvider;
+    private ExecutionContextToken _environmentLoadToken = ExecutionContextToken.Empty;
 
     public SceneRenderingCoordinator(Scene3DShaderViewSessionState state, ISceneRenderingHost host)
+        : this(state, host, shaderSceneCache: null, executionTokenProvider: null)
+    {
+    }
+
+    public SceneRenderingCoordinator(
+        Scene3DShaderViewSessionState state,
+        ISceneRenderingHost host,
+        ShaderPreviewSceneCache? shaderSceneCache,
+        Func<ExecutionContextToken>? executionTokenProvider = null)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(host);
         _state = state;
         _host = host;
+        _sessionShaderCache = shaderSceneCache;
+        _executionTokenProvider = executionTokenProvider;
         _environment = new Scene3DEnvironmentCoordinator(
             state,
             host,
             LogWarningOnce,
-            HandleFatalDeviceFailure,
-            UpdateStatus,
-            Tick,
-            TryReleaseIdleSessionHeaders);
+            OnEnvironmentFatalDeviceFailure,
+            OnEnvironmentUpdateStatus,
+            OnEnvironmentTick,
+            OnEnvironmentTryReleaseIdleHeaders,
+            shaderSceneCacheProvider: () => _sessionShaderCache);
     }
 
     public Scene3DShaderViewSessionState State => _state;
+
+    public ShaderPreviewSceneCache? SessionShaderCache
+    {
+        get => _sessionShaderCache;
+        set => _sessionShaderCache = value;
+    }
+
+    public Func<ExecutionContextToken>? ExecutionTokenProvider
+    {
+        get => _executionTokenProvider;
+        set => _executionTokenProvider = value;
+    }
+
+    private ExecutionContextToken CaptureExecutionToken()
+    {
+        var token = _executionTokenProvider?.Invoke() ?? ExecutionContextToken.Empty;
+        _state.ActiveExecutionToken = token;
+        return token;
+    }
+
+    private bool IsExecutionTokenCurrent(ExecutionContextToken captured)
+    {
+        if (captured.IsEmpty)
+        {
+            return true;
+        }
+
+        var current = _executionTokenProvider?.Invoke() ?? _state.ActiveExecutionToken;
+        if (current.IsEmpty)
+        {
+            return false;
+        }
+
+        return captured.HasTab
+            ? ExecutionContextValidator.IsTabCurrent(captured, current)
+            : ExecutionContextValidator.IsSessionCurrent(captured, current);
+    }
+
+    private void OnEnvironmentFatalDeviceFailure(int generation, string reason)
+    {
+        if (_state.IsSuspendedForHiddenTab || !IsExecutionTokenCurrent(_environmentLoadToken))
+        {
+            return;
+        }
+
+        _state.EnvironmentLoading = false;
+        HandleFatalDeviceFailure(generation, reason);
+    }
+
+    private void OnEnvironmentUpdateStatus(int renderedCount, bool force)
+    {
+        if (_state.IsSuspendedForHiddenTab || !IsExecutionTokenCurrent(_environmentLoadToken))
+        {
+            return;
+        }
+
+        if (_state.EnvironmentLoadCompleted)
+        {
+            _state.EnvironmentLoading = false;
+        }
+
+        UpdateStatus(renderedCount, force);
+    }
+
+    private void OnEnvironmentTick()
+    {
+        if (_state.IsSuspendedForHiddenTab || !IsExecutionTokenCurrent(_environmentLoadToken))
+        {
+            return;
+        }
+
+        if (_state.EnvironmentLoadCompleted)
+        {
+            _state.EnvironmentLoading = false;
+        }
+
+        Tick();
+    }
+
+    private void OnEnvironmentTryReleaseIdleHeaders(int generation)
+    {
+        _state.EnvironmentLoading = false;
+        if (_state.IsSuspendedForHiddenTab || !IsExecutionTokenCurrent(_environmentLoadToken))
+        {
+            return;
+        }
+
+        TryReleaseIdleSessionHeaders(generation);
+    }
 
     public static int MaxPrepConcurrency =>
         Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: false, Environment.ProcessorCount);
@@ -481,7 +586,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void OnLiveUpdateRequested()
     {
-        if (_state.DeferShaderViewStartDuringSceneLoad
+        if (_state.IsSuspendedForHiddenTab
+            || _state.DeferShaderViewStartDuringSceneLoad
             || !_host.IsShaderViewEnabled
             || !_host.IsSceneModeActive
             || _host.IsClosingOrClosed)
@@ -519,6 +625,77 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
     }
 
+    public void SuspendForHiddenTab()
+    {
+        _state.IsSuspendedForHiddenTab = true;
+        _state.DeferShaderViewStartDuringSceneLoad = false;
+        _state.PendingTransitionSnapshot = null;
+        _state.PendingTransitionGeneration = 0;
+        _state.Generation++;
+        _state.PresentedGeneration = 0;
+        _state.LatestD3D11PresentSeq = 0;
+        _state.LatestVulkanPresentSeq = 0;
+        _state.DeferredPresentRetry = false;
+        _state.Preparing = false;
+        _state.EnvironmentLoading = false;
+        _state.DeferredLightmapLoading = false;
+        _state.RafActive = false;
+        _state.RafGeneration++;
+        Volatile.Write(ref _state.ScheduledRafGeneration, 0L);
+
+        _host.StopFrameLoop();
+        _state.ReplacePrepCts(null);
+        _state.Worker?.ClearPendingWork();
+        _host.NativeScenePresentationActive = false;
+        _host.IsGpuPreviewHostVisible = false;
+        _host.SetOverlayHostVisible(false);
+        _host.InvalidatePendingSurfacePresents();
+
+        _state.NeedsFrameRefresh = true;
+        if (_state.Snapshot != null && !_state.EnvironmentLoadCompleted)
+        {
+            _state.HasMoreToPrepare = true;
+        }
+    }
+
+    public void ResumeAfterHiddenTab()
+    {
+        if (!_state.IsSuspendedForHiddenTab)
+        {
+            return;
+        }
+
+        _state.IsSuspendedForHiddenTab = false;
+        if (_host.IsClosingOrClosed
+            || !_host.IsSceneModeActive
+            || !_host.IsShaderViewEnabled
+            || !_host.IsShaderViewAvailable)
+        {
+            return;
+        }
+
+        _ = CaptureExecutionToken();
+        if (_state.Worker != null && _state.Snapshot != null && _state.PrepCts == null)
+        {
+            var prepToken = _state.ReplacePrepCts(new CancellationTokenSource())!.Token;
+            if (_state.AssetSession != null && !_state.EnvironmentLoadCompleted)
+            {
+                var freshReq = _host.CaptureViewRequest();
+                if (freshReq != null && ReferenceEquals(freshReq.Snapshot, _state.Snapshot))
+                {
+                    _environmentLoadToken = _state.ActiveExecutionToken;
+                    _state.EnvironmentLoading = true;
+                    _environment.StartEnvironmentLoadAsync(_state.Worker, _state.AssetSession, freshReq, _state.Generation, prepToken);
+                }
+            }
+        }
+
+        _state.NeedsFrameRefresh = true;
+        Volatile.Write(ref _state.LastRenderedSignature, 0);
+        _host.EnsureFrameLoopRunning();
+        Tick();
+    }
+
     public void PauseForSceneTransition()
     {
         _state.DeferShaderViewStartDuringSceneLoad = true;
@@ -546,6 +723,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void EndSceneTransition()
     {
+        _state.IsSuspendedForHiddenTab = false;
+        _state.EnvironmentLoading = false;
+        _environmentLoadToken = ExecutionContextToken.Empty;
         _state.DeferShaderViewStartDuringSceneLoad = false;
         if (_host.IsSceneModeActive
             && _host.IsShaderViewEnabled
@@ -558,6 +738,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void ResumeAfterAbortedTransition()
     {
+        _state.IsSuspendedForHiddenTab = false;
+        _state.EnvironmentLoading = false;
+        _environmentLoadToken = ExecutionContextToken.Empty;
         _state.DeferShaderViewStartDuringSceneLoad = false;
         if (!_host.IsClosingOrClosed && _host.IsSceneModeActive && _host.CurrentSnapshot != null)
         {
@@ -586,6 +769,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
+        _state.IsSuspendedForHiddenTab = false;
+        _ = CaptureExecutionToken();
         _state.Clock.Restart();
         _state.DeviceFailed = false;
         Volatile.Write(ref _state.LastRenderedSignature, 0);
@@ -609,6 +794,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void Stop(bool synchronousDispose = false)
     {
+        _state.IsSuspendedForHiddenTab = false;
+        _state.EnvironmentLoading = false;
+        _environmentLoadToken = ExecutionContextToken.Empty;
         _state.DeferShaderViewStartDuringSceneLoad = false;
         _state.ShaderEnabledFlag = _host.IsShaderViewEnabled;
         _state.Generation++;
@@ -735,14 +923,17 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void OnMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot)
     {
-        if (snapshot == null || _host.IsClosingOrClosed)
+        if (snapshot == null || _host.IsClosingOrClosed || _state.IsSuspendedForHiddenTab)
         {
             return;
         }
 
+        var executionToken = CaptureExecutionToken();
         _host.PostToUi(() =>
         {
             if (_host.IsClosingOrClosed
+                || _state.IsSuspendedForHiddenTab
+                || !IsExecutionTokenCurrent(executionToken)
                 || !_host.IsShaderViewEnabled
                 || _state.Worker == null
                 || !ReferenceEquals(snapshot, _state.Snapshot)
@@ -761,11 +952,12 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch)
     {
-        if (snapshot == null || batch == null || batch.Count == 0 || _host.IsClosingOrClosed)
+        if (snapshot == null || batch == null || batch.Count == 0 || _host.IsClosingOrClosed || _state.IsSuspendedForHiddenTab)
         {
             return;
         }
 
+        var executionToken = CaptureExecutionToken();
         bool workerReadyForSnapshot = _state.Worker != null && ReferenceEquals(_state.Snapshot, snapshot);
         if (!_state.TryFilterAndStageStreamedMeshBatch(snapshot, batch, workerReadyForSnapshot, out var toUpload))
         {
@@ -774,7 +966,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _host.PostToUi(() =>
         {
-            if (_host.IsClosingOrClosed || !ReferenceEquals(snapshot, _state.StreamUsageMap?.Snapshot))
+            if (_host.IsClosingOrClosed
+                || _state.IsSuspendedForHiddenTab
+                || !IsExecutionTokenCurrent(executionToken)
+                || !ReferenceEquals(snapshot, _state.StreamUsageMap?.Snapshot))
             {
                 return;
             }
@@ -964,7 +1159,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
     public void Tick()
     {
-        if (!_host.IsShaderViewEnabled
+        if (_state.IsSuspendedForHiddenTab
+            || !_host.IsShaderViewEnabled
             || _state.DeviceFailed
             || !_host.IsSceneModeActive
             || _host.IsClosingOrClosed
@@ -1290,12 +1486,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                     forceRender, time, renderToken, requireVulkanPresent),
                 prepToken);
 
+        var renderExecutionToken = CaptureExecutionToken();
         renderTask.ContinueWith(
             task =>
             {
                 if (task.IsCanceled) return;
                 _host.PostToUi(
-                    () => HandleRenderTaskCompletion(task, worker, generation, renderSequence, renderedViewProj),
+                    () => HandleRenderTaskCompletion(task, worker, generation, renderSequence, renderedViewProj, renderExecutionToken),
                     Scene3DUiDispatchPriority.Render);
             },
             TaskScheduler.Default);
@@ -1306,9 +1503,14 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Scene3DShaderViewWorker worker,
         int generation,
         long renderSequence,
-        Matrix4x4 renderedViewProj)
+        Matrix4x4 renderedViewProj,
+        ExecutionContextToken executionToken)
     {
-        if (generation != _state.Generation || _host.IsClosingOrClosed || !_host.IsShaderViewEnabled)
+        if (_state.IsSuspendedForHiddenTab
+            || generation != _state.Generation
+            || _host.IsClosingOrClosed
+            || !_host.IsShaderViewEnabled
+            || !IsExecutionTokenCurrent(executionToken))
         {
             if (task.IsCompletedSuccessfully) ReleaseUnpresentedFrame(worker, task.Result.Frame);
             return;
@@ -1851,7 +2053,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.PendingTransitionGeneration = generation;
         _host.SetShaderViewStatusText("Switching scene...");
 
-        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, surfaceResetTask, snapshot, request, generation, prepToken, recycleResetState)
+        var transitionExecutionToken = CaptureExecutionToken();
+        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, surfaceResetTask, snapshot, request, generation, prepToken, transitionExecutionToken, recycleResetState)
             .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
     }
 
@@ -1927,6 +2130,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Scene3DShaderViewRequest request,
         int generation,
         CancellationToken prepToken,
+        ExecutionContextToken executionToken,
         Scene3DShaderRecycleResetState? recycleResetState = null)
     {
         if (!teardownTask.IsCompleted)
@@ -1942,11 +2146,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             try { await surfaceInitTask.ConfigureAwait(true); } catch { }
         }
 
-        if (generation != _state.Generation
+        if (_state.IsSuspendedForHiddenTab
+            || generation != _state.Generation
             || prepToken.IsCancellationRequested
             || _host.IsClosingOrClosed
             || !_host.IsSceneModeActive
-            || !_host.IsShaderViewEnabled)
+            || !_host.IsShaderViewEnabled
+            || !IsExecutionTokenCurrent(executionToken))
         {
             return;
         }
@@ -1960,9 +2166,11 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         var (shouldAbort, recycledWorker) = await EvaluateRecycledWorkerStateAsync(recycleResetState, generation).ConfigureAwait(true);
         if (shouldAbort
+            || _state.IsSuspendedForHiddenTab
             || generation != _state.Generation
             || prepToken.IsCancellationRequested
             || _host.IsClosingOrClosed
+            || !IsExecutionTokenCurrent(executionToken)
             || !ReferenceEquals(_host.CurrentSnapshot, snapshot))
         {
             return;
@@ -2076,6 +2284,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             DispatchFastFallbackMeshUploads(_state.Worker!, initialFastBatch, generation, prepToken);
         }
 
+        _environmentLoadToken = CaptureExecutionToken();
+        _state.EnvironmentLoading = true;
         _environment.StartEnvironmentLoadAsync(_state.Worker!, _state.AssetSession, request, generation, prepToken);
     }
 
@@ -2159,6 +2369,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         int snapshotHash = RuntimeHelpers.GetHashCode(snapshot);
+        var executionToken = CaptureExecutionToken();
         _ = Task.Run(async () =>
         {
             var prepared = PrepareFallbackTextureUploads(batch, usageMap, snapshotHash, prepToken);
@@ -2185,7 +2396,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             }
             catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
             {
-                _host.PostToUi(() => HandleFatalDeviceFailure(generation, ex.Message), Scene3DUiDispatchPriority.Normal);
+                _host.PostToUi(() =>
+                {
+                    if (!_state.IsSuspendedForHiddenTab && IsExecutionTokenCurrent(executionToken))
+                    {
+                        HandleFatalDeviceFailure(generation, ex.Message);
+                    }
+                }, Scene3DUiDispatchPriority.Normal);
                 return;
             }
             catch (Exception ex)
@@ -2197,7 +2414,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             var uploadedMeta = BuildUploadedFallbackTextureMetadata(prepared);
             _host.PostToUi(() =>
             {
-                if (generation != _state.Generation || _host.IsClosingOrClosed) return;
+                if (_state.IsSuspendedForHiddenTab
+                    || generation != _state.Generation
+                    || _host.IsClosingOrClosed
+                    || !IsExecutionTokenCurrent(executionToken))
+                {
+                    return;
+                }
                 for (int i = 0; i < uploadedMeta.Length; i++)
                 {
                     _state.FallbackTextureMeta[uploadedMeta[i].TextureIndex] = uploadedMeta[i].Meta;
@@ -2586,6 +2809,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     {
         var metaSnapshot = _state.FallbackTextureMeta;
         var sessionTexOverrides = request.SessionTextureOverrides;
+        var executionToken = CaptureExecutionToken();
         _ = Task.Run(async () =>
         {
             var prepared = new List<(int Key, FallbackPbrMaterialData Data)>(updatesCopy.Count);
@@ -2618,7 +2842,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
             _host.PostToUi(() =>
             {
-                if (generation != _state.Generation || _host.IsClosingOrClosed) return;
+                if (_state.IsSuspendedForHiddenTab
+                    || generation != _state.Generation
+                    || _host.IsClosingOrClosed
+                    || !IsExecutionTokenCurrent(executionToken))
+                {
+                    return;
+                }
                 for (int i = 0; i < prepared.Count; i++)
                 {
                     if (_state.DispatchedLiveOverrideVersions.ContainsKey(prepared[i].Key))
@@ -2722,9 +2952,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         var waveInput = CapturePrepWaveInput(request, showInactiveObjects);
+        var executionToken = CaptureExecutionToken();
         _state.Preparing = true;
         UpdateStatus(_state.LastRenderedCount, force: false);
-        _ = RunPrepWaveAsync(worker, session, waveInput, generation, prepToken);
+        _ = RunPrepWaveAsync(worker, session, waveInput, generation, prepToken, executionToken);
     }
 
     private PrepWaveInput CapturePrepWaveInput(Scene3DShaderViewRequest request, bool showInactiveObjects)
@@ -2796,7 +3027,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Scene3DShaderAssetSession session,
         PrepWaveInput input,
         int generation,
-        CancellationToken prepToken)
+        CancellationToken prepToken,
+        ExecutionContextToken executionToken)
     {
         var acc = new PrepWaveAccumulator(input.ExistingMaterialMeshIndex, input.StartIndex);
 
@@ -2821,7 +3053,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                     }
                 }
 
-                CommitPrepWaveResultsOnUi(input, acc, generation, prepToken, wasCanceled);
+                CommitPrepWaveResultsOnUi(input, acc, generation, prepToken, executionToken, wasCanceled);
             }).ConfigureAwait(false);
     }
 
@@ -2841,7 +3073,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         int prepConcurrency = Scene3DShaderWavePlanner.ResolvePrepConcurrency(_host.IsAssetStreamingActive, Environment.ProcessorCount);
-        var cache = ShaderPreviewSceneCache.Shared.CreateScopedView(worker.TryGetUploadedTextureStub);
+        var cache = (_sessionShaderCache ?? ShaderPreviewSceneCache.Shared).CreateScopedView(worker.TryGetUploadedTextureStub);
         var orderedMaterials = OrderWaveMaterialsByBundle(session, selection.WaveMaterials);
         var orderedMeshes = OrderWaveMeshesByBundle(session, selection.WaveMeshes);
 
@@ -3523,6 +3755,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         PrepWaveAccumulator acc,
         int generation,
         CancellationToken prepToken,
+        ExecutionContextToken executionToken,
         bool wasCanceled)
     {
         string? capturedFatal = Volatile.Read(ref acc.FatalDeviceError);
@@ -3537,7 +3770,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _host.PostToUi(() =>
         {
-            if (generation != _state.Generation || _host.IsClosingOrClosed)
+            if (_state.IsSuspendedForHiddenTab
+                || generation != _state.Generation
+                || _host.IsClosingOrClosed
+                || !IsExecutionTokenCurrent(executionToken))
             {
                 return;
             }
@@ -3784,6 +4020,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         int generation,
         CancellationToken prepToken)
     {
+        var executionToken = CaptureExecutionToken();
         return Task.Run(async () =>
         {
             var uploadedSessionIndices = new List<int>(sequencedSession.Length);
@@ -3822,7 +4059,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
             _host.PostToUi(() =>
             {
-                if (generation != _state.Generation || _host.IsClosingOrClosed) return;
+                if (_state.IsSuspendedForHiddenTab
+                    || generation != _state.Generation
+                    || _host.IsClosingOrClosed
+                    || !IsExecutionTokenCurrent(executionToken))
+                {
+                    return;
+                }
                 for (int i = 0; i < uploadedSessionIndices.Count; i++)
                 {
                     int idx = uploadedSessionIndices[i];

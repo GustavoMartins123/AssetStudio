@@ -7,6 +7,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
@@ -35,6 +36,7 @@ public interface IModdingWorkflowHost
     Task<bool> ShowConfirmationAsync(string message, string title, string confirmLabel, string cancelLabel);
     Task OpenModdingHubAsync(int initialTabIndex);
     string? FindMatchingAddressablesCatalog(string sourcePath);
+    ModBatchQueueService? SessionBatchQueue => null;
 }
 
 public sealed record ResolvedLocalTextureEditTarget(
@@ -81,6 +83,33 @@ public sealed record ModPackageOperationReport(
 
 public sealed class ModdingCoordinator
 {
+    private ModBatchQueueService? _defaultBatchQueue;
+
+    public ModdingCoordinator()
+        : this(batchQueue: null)
+    {
+    }
+
+    public ModdingCoordinator(ModBatchQueueService? batchQueue)
+    {
+        _defaultBatchQueue = batchQueue;
+    }
+
+    public ModBatchQueueService? DefaultBatchQueue
+    {
+        get => _defaultBatchQueue;
+        set => _defaultBatchQueue = value;
+    }
+
+    public ModBatchQueueService ResolveBatchQueue(
+        IModdingWorkflowHost? host = null,
+        ModBatchQueueService? explicitQueue = null) =>
+        explicitQueue
+        ?? host?.SessionBatchQueue
+        ?? _defaultBatchQueue
+        ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
+        ?? ModBatchQueueService.Default;
+
     public string? ResolveCurrentProjectRootForHistory(string? projectFolderPath, string? cacheFolderPath)
     {
         if (!string.IsNullOrWhiteSpace(projectFolderPath))
@@ -92,6 +121,19 @@ public sealed class ModdingCoordinator
     }
 
     public ModdingHubViewModel CreateModdingHubViewModel(
+        IModdingWorkflowHost host,
+        int initialTabIndex = 0,
+        ModHistoryStore? historyStore = null)
+    {
+        ArgumentNullException.ThrowIfNull(host);
+        return CreateModdingHubViewModel(
+            currentProjectRoot: ResolveCurrentProjectRootForHistory(host.ProjectFolderPath, host.CacheFolderPath),
+            initialTabIndex: initialTabIndex,
+            historyStore: historyStore,
+            batchQueue: ResolveBatchQueue(host));
+    }
+
+    public ModdingHubViewModel CreateModdingHubViewModel(
         string? currentProjectRoot,
         int initialTabIndex = 0,
         ModHistoryStore? historyStore = null,
@@ -100,7 +142,10 @@ public sealed class ModdingCoordinator
         return new ModdingHubViewModel(
             historyStore: historyStore ?? ModHistoryStore.Default,
             currentProjectRoot: currentProjectRoot,
-            batchQueue: batchQueue ?? ModBatchQueueService.Default)
+            batchQueue: batchQueue
+                ?? _defaultBatchQueue
+                ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
+                ?? ModBatchQueueService.Default)
         {
             SelectedTabIndex = initialTabIndex
         };
@@ -112,7 +157,10 @@ public sealed class ModdingCoordinator
         string changeSummary,
         ModBatchQueueService? batchQueue = null)
     {
-        int existingCount = (batchQueue ?? ModBatchQueueService.Default).Count;
+        int existingCount = (batchQueue
+            ?? _defaultBatchQueue
+            ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
+            ?? ModBatchQueueService.Default).Count;
         string queueHint = existingCount > 0
             ? $"There are currently {existingCount} edit(s) staged in the Batch Queue."
             : "Use the Batch Queue to combine multiple edits into one single repack/re-encryption pass per bundle or build a .asmod package directly.";
@@ -160,7 +208,7 @@ public sealed class ModdingCoordinator
             return ModEditDispatchChoice.SaveImmediate;
         }
 
-        var vm = BuildSaveNowOrQueueMessageBox(dialogTitle, assetLabel, changeSummary);
+        var vm = BuildSaveNowOrQueueMessageBox(dialogTitle, assetLabel, changeSummary, ResolveBatchQueue(host));
         var result = await host.ShowMessageBoxAsync(vm);
         return MapSaveNowOrQueueResult(result);
     }
@@ -178,7 +226,10 @@ public sealed class ModdingCoordinator
         bool replaceExistingSameTarget = false,
         ModBatchQueueService? batchQueue = null)
     {
-        var queue = batchQueue ?? ModBatchQueueService.Default;
+        var queue = batchQueue
+            ?? _defaultBatchQueue
+            ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
+            ?? ModBatchQueueService.Default;
         var queued = queue.Enqueue(ModBatchQueuedItem.Create(
             sourceFilePath: sourcePath,
             serializedEntryName: serializedEntryName,
@@ -232,7 +283,8 @@ public sealed class ModdingCoordinator
             operation,
             host.FindMatchingAddressablesCatalog(sourcePath),
             ResolveCurrentProjectRootForHistory(host.ProjectFolderPath, host.CacheFolderPath),
-            replaceExistingSameTarget);
+            replaceExistingSameTarget,
+            ResolveBatchQueue(host));
 
         host.UpdateStatus(outcome.StatusMessage);
         if (host.IsUiVisible && await host.ShowConfirmationAsync(
@@ -247,13 +299,29 @@ public sealed class ModdingCoordinator
         return outcome.QueuedItem;
     }
 
+    public MultiBatchEnqueueSummary BuildMultiItemBatchSummary(
+        IModdingWorkflowHost? host,
+        string subjectLabel,
+        string statusSubjectLabel,
+        int addedCount,
+        ModBatchQueueService? batchQueue = null)
+    {
+        return BuildMultiItemBatchSummary(
+            subjectLabel,
+            statusSubjectLabel,
+            addedCount,
+            ResolveBatchQueue(host, batchQueue));
+    }
+
     public static MultiBatchEnqueueSummary BuildMultiItemBatchSummary(
         string subjectLabel,
         string statusSubjectLabel,
         int addedCount,
         ModBatchQueueService? batchQueue = null)
     {
-        var queue = batchQueue ?? ModBatchQueueService.Default;
+        var queue = batchQueue
+            ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
+            ?? ModBatchQueueService.Default;
         int totalQueued = queue.Count;
         int distinctFiles = queue.GroupBySourceFile().Count;
         string statusMessage =

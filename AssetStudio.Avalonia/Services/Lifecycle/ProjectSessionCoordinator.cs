@@ -66,6 +66,11 @@ public sealed class ProjectSessionCoordinator
     {
         var activation = _sessionService.BeginSessionTransition(projectKey);
         Volatile.Write(ref _lazyIndexingSessionId, activation.Generation);
+        if (_sessionScope != null && !_sessionScope.IsTearingDownOrDisposed)
+        {
+            _sessionScope.AdvanceSessionGeneration();
+        }
+
         return activation;
     }
 
@@ -73,7 +78,59 @@ public sealed class ProjectSessionCoordinator
     {
         _sessionService.TeardownCurrentSession();
         Volatile.Write(ref _lazyIndexingSessionId, _sessionService.ActiveGeneration);
-        ShaderPreviewSceneCache.Shared.Clear();
+        _sessionScope?.ShaderSceneCache.Clear();
+        if (!ActiveSessionRegistry.HasOtherActiveSessions(_sessionScope))
+        {
+            ShaderPreviewSceneCache.Shared.Clear();
+        }
+    }
+
+    public ExecutionContextToken CaptureCurrentExecutionToken(
+        long requestGeneration = 0L,
+        string operationId = "",
+        bool includeActiveTab = true)
+    {
+        if (includeActiveTab)
+        {
+            var activeTab = _workspaceScope?.ActiveTabScope;
+            if (activeTab != null && !activeTab.IsDisposed)
+            {
+                var tabToken = activeTab.CreateExecutionToken(requestGeneration, operationId);
+                if (tabToken.HasSession || _sessionScope == null)
+                {
+                    return tabToken;
+                }
+
+                return _sessionScope.CreateExecutionToken(
+                    tabId: activeTab.TabId,
+                    tabGeneration: activeTab.TabGeneration,
+                    requestGeneration: requestGeneration,
+                    operationId: operationId);
+            }
+        }
+
+        if (_sessionScope != null && !_sessionScope.IsTearingDownOrDisposed)
+        {
+            return _sessionScope.CreateExecutionToken(
+                tabId: string.Empty,
+                tabGeneration: 0L,
+                requestGeneration: requestGeneration,
+                operationId: operationId);
+        }
+
+        var activeGen = Volatile.Read(ref _lazyIndexingSessionId);
+        if (activeGen == 0L)
+        {
+            activeGen = _sessionService.ActiveGeneration;
+        }
+
+        return new ExecutionContextToken(
+            SessionId: _sessionScope?.SessionId ?? string.Empty,
+            SessionGeneration: activeGen,
+            TabId: string.Empty,
+            TabGeneration: 0L,
+            RequestGeneration: requestGeneration,
+            OperationId: operationId ?? string.Empty);
     }
 
     public PreviewScope? BeginScopedPreview(

@@ -35,6 +35,27 @@ internal sealed class Scene3DEnvironmentCoordinator
         Action<int, bool> updateStatus,
         Action tickRender,
         Action<int> tryReleaseIdleHeaders)
+        : this(
+            state,
+            host,
+            logWarningOnce,
+            handleFatalDeviceFailure,
+            updateStatus,
+            tickRender,
+            tryReleaseIdleHeaders,
+            shaderSceneCacheProvider: null)
+    {
+    }
+
+    public Scene3DEnvironmentCoordinator(
+        Scene3DShaderViewSessionState state,
+        ISceneRenderingHost host,
+        Action<string, string, string> logWarningOnce,
+        Action<int, string> handleFatalDeviceFailure,
+        Action<int, bool> updateStatus,
+        Action tickRender,
+        Action<int> tryReleaseIdleHeaders,
+        Func<ShaderPreviewSceneCache?>? shaderSceneCacheProvider)
     {
         _state = state;
         _host = host;
@@ -43,7 +64,13 @@ internal sealed class Scene3DEnvironmentCoordinator
         _updateStatus = updateStatus;
         _tickRender = tickRender;
         _tryReleaseIdleHeaders = tryReleaseIdleHeaders;
+        ShaderSceneCacheProvider = shaderSceneCacheProvider;
     }
+
+    public Func<ShaderPreviewSceneCache?>? ShaderSceneCacheProvider { get; set; }
+
+    private ShaderPreviewSceneCache ResolveShaderSceneCache()
+        => ShaderSceneCacheProvider?.Invoke() ?? ShaderPreviewSceneCache.Shared;
 
     public void StartEnvironmentLoadAsync(
         Scene3DShaderViewWorker worker,
@@ -115,7 +142,7 @@ internal sealed class Scene3DEnvironmentCoordinator
             var attempted = new HashSet<int>(entries.Length);
             try
             {
-                var cache = ShaderPreviewSceneCache.Shared.CreateScopedView(worker.TryGetUploadedTextureStub);
+                var cache = ResolveShaderSceneCache().CreateScopedView(worker.TryGetUploadedTextureStub);
                 await LoadLightmapEntriesAsync(
                     worker,
                     session,
@@ -172,7 +199,7 @@ internal sealed class Scene3DEnvironmentCoordinator
 
         try
         {
-            var cache = ShaderPreviewSceneCache.Shared.CreateScopedView(worker.TryGetUploadedTextureStub);
+            var cache = ResolveShaderSceneCache().CreateScopedView(worker.TryGetUploadedTextureStub);
             var env = snapshot.Environment;
 
             if (await LoadSkyboxMaterialAsync(worker, session, env, cache, prepToken, err => fatalError = err).ConfigureAwait(false))
