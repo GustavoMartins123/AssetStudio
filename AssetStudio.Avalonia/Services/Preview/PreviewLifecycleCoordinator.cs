@@ -519,7 +519,6 @@ namespace AssetStudio.Avalonia.Services.Preview
             }
 
             DisposePreviousSafely(previousSession, previousScope);
-            _assemblyLoaderGate.Dispose();
         }
 
         public async ValueTask DisposeAsync()
@@ -565,8 +564,6 @@ namespace AssetStudio.Avalonia.Services.Preview
                     Logger.Warning($"Failed to dispose preview scope asynchronously: {ex.Message}");
                 }
             }
-
-            _assemblyLoaderGate.Dispose();
         }
 
         private static void DisposePreviousSafely(PreviewSession? session, PreviewScope? scope)

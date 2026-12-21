@@ -1166,15 +1166,21 @@ namespace AssetStudio.Avalonia.Services.Middleware
 
         public string EnsureSessionTempDirectory()
         {
-            if (string.IsNullOrWhiteSpace(_sessionTempDirectory))
+            string dir;
+            lock (_tempTrackingGate)
             {
-                _sessionTempDirectory = Path.Combine(
-                    Path.GetTempPath(),
-                    "AssetStudio_ExtMedia_" + Guid.NewGuid().ToString("N"));
+                if (string.IsNullOrWhiteSpace(_sessionTempDirectory))
+                {
+                    _sessionTempDirectory = Path.Combine(
+                        Path.GetTempPath(),
+                        "AssetStudio_ExtMedia_" + Guid.NewGuid().ToString("N"));
+                }
+
+                dir = _sessionTempDirectory;
             }
 
-            Directory.CreateDirectory(_sessionTempDirectory);
-            return _sessionTempDirectory;
+            Directory.CreateDirectory(dir);
+            return dir;
         }
 
         public Task<ExternalBatchExportSummary> ExportResourcesAsync(
@@ -1624,9 +1630,9 @@ namespace AssetStudio.Avalonia.Services.Middleware
             long gen = Interlocked.Increment(ref _videoGeneration);
             var loadCts = ReplaceCts(ref _videoLoadCts, out var token);
 
-            viewModel.IsVideoLoading = true;
             try
             {
+                viewModel.IsVideoLoading = true;
                 string? previousTempPath = viewModel.ActiveVideoPreviewIsTemporary ? viewModel.ActiveVideoPreviewPath : null;
                 if (!string.IsNullOrWhiteSpace(previousTempPath))
                 {
@@ -1699,7 +1705,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
             finally
             {
                 ReleaseCtsIfCurrent(ref _videoLoadCts, loadCts);
-                if (!host.IsClosed)
+                if (!host.IsClosed && gen == Volatile.Read(ref _videoGeneration))
                 {
                     viewModel.IsVideoLoading = false;
                 }
@@ -1796,22 +1802,49 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 }
             }
 
-            string? tempDirToRemove = Interlocked.Exchange(ref _sessionTempDirectory, null);
+            var dirsToDelete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (_tempTrackingGate)
+            {
+                if (!string.IsNullOrWhiteSpace(_sessionTempDirectory))
+                {
+                    dirsToDelete.Add(_sessionTempDirectory);
+                    _sessionTempDirectory = null;
+                }
+
+                foreach (var trackedDir in _trackedTempDirectories)
+                {
+                    if (!string.IsNullOrWhiteSpace(trackedDir))
+                    {
+                        dirsToDelete.Add(trackedDir);
+                    }
+                }
+
+                _trackedTempDirectories.Clear();
+                _tempFileToDirectory.Clear();
+            }
+
+            void DeleteAllTempDirs()
+            {
+                foreach (var dir in dirsToDelete)
+                {
+                    TryDeleteDirectoryQuietly(dir);
+                }
+            }
 
             if (host != null && host.HasVideoPlayer)
             {
                 try
                 {
-                    host.ResetVideoMedia(() => TryDeleteDirectoryQuietly(tempDirToRemove));
+                    host.ResetVideoMedia(DeleteAllTempDirs);
                 }
                 catch
                 {
-                    TryDeleteDirectoryQuietly(tempDirToRemove);
+                    DeleteAllTempDirs();
                 }
             }
             else
             {
-                TryDeleteDirectoryQuietly(tempDirToRemove);
+                DeleteAllTempDirs();
             }
         }
 
@@ -1823,8 +1856,6 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
 
             CleanupPlaybackAndTempFiles();
-            CleanupTempVideoPreviews();
-            _pcmLoadGate.Dispose();
         }
 
         public static string BuildSummaryBadge(ExternalDiscoveryReport report, int shownCount)
@@ -2003,9 +2034,9 @@ namespace AssetStudio.Avalonia.Services.Middleware
             long gen = Interlocked.Increment(ref _audioGeneration);
             var loadCts = ReplaceCts(ref _audioLoadCts, out var token);
 
-            viewModel.IsAudioLoading = true;
             try
             {
+                viewModel.IsAudioLoading = true;
                 var service = EnsureAudioPlaybackService(host, viewModel.AudioVolume);
                 if (!service.IsLoaded(streamKey))
                 {
@@ -2098,7 +2129,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
             finally
             {
                 ReleaseCtsIfCurrent(ref _audioLoadCts, loadCts);
-                if (!host.IsClosed)
+                if (!host.IsClosed && gen == Volatile.Read(ref _audioGeneration))
                 {
                     viewModel.IsAudioLoading = false;
                 }
@@ -2679,15 +2710,12 @@ namespace AssetStudio.Avalonia.Services.Middleware
         {
             var next = new CancellationTokenSource();
             var previous = Interlocked.Exchange(ref slot, next);
-            DisposeCtsQuietly(previous);
+            CancelCtsOnly(previous);
 
             if (Volatile.Read(ref _disposed) != 0)
             {
-                if (Interlocked.CompareExchange(ref slot, null, next) == next)
-                {
-                    DisposeCtsQuietly(next);
-                }
-
+                Interlocked.CompareExchange(ref slot, null, next);
+                CancelCtsOnly(next);
                 token = new CancellationToken(canceled: true);
                 return next;
             }
@@ -2698,19 +2726,23 @@ namespace AssetStudio.Avalonia.Services.Middleware
 
         private static void ReleaseCtsIfCurrent(ref CancellationTokenSource? slot, CancellationTokenSource expected)
         {
-            if (Interlocked.CompareExchange(ref slot, null, expected) == expected)
+            Interlocked.CompareExchange(ref slot, null, expected);
+            try
             {
-                DisposeCtsQuietly(expected);
+                expected.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
 
         private static void CancelCts(ref CancellationTokenSource? cts)
         {
             var previous = Interlocked.Exchange(ref cts, null);
-            DisposeCtsQuietly(previous);
+            CancelCtsOnly(previous);
         }
 
-        private static void DisposeCtsQuietly(CancellationTokenSource? cts)
+        private static void CancelCtsOnly(CancellationTokenSource? cts)
         {
             if (cts == null)
             {
@@ -2723,16 +2755,6 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
             catch (ObjectDisposedException)
             {
-            }
-            finally
-            {
-                try
-                {
-                    cts.Dispose();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
             }
         }
 

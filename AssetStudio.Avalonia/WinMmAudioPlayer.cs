@@ -52,8 +52,16 @@ namespace AssetStudio.Avalonia
             public uint reserved4;
         }
 
+        private sealed class WavPlaybackCancellation
+        {
+            private volatile bool _stopRequested;
+            public bool IsStopRequested => _stopRequested;
+            public void RequestStop() => _stopRequested = true;
+        }
+
         private readonly record struct PlaybackState(
             int Serial,
+            WavPlaybackCancellation Cancellation,
             byte[] PcmData,
             int SampleRate,
             short Channels,
@@ -127,7 +135,7 @@ namespace AssetStudio.Avalonia
         private long _startByte;
         private IntPtr _waveOut; // waveOut handle for static WAV playback
         private Thread? _playThread;
-        private volatile bool _stopRequested;
+        private WavPlaybackCancellation _activeWavCancellation = new();
         private volatile bool _isPlaying;
         private volatile bool _isPaused;
         private volatile bool _isCompleted;
@@ -476,11 +484,13 @@ namespace AssetStudio.Avalonia
             {
                 StopWavLocked();
                 _startByte = AlignBytePosition((long)(positionMs * _byteRate / 1000.0));
-                _stopRequested = false;
+                var cancellation = new WavPlaybackCancellation();
+                _activeWavCancellation = cancellation;
                 _isCompleted = false;
                 _isPaused = false;
                 var state = new PlaybackState(
                     ++_playbackSerial,
+                    cancellation,
                     _pcmData,
                     _wavSampleRate,
                     _wavChannels,
@@ -605,7 +615,7 @@ namespace AssetStudio.Avalonia
 
         private void StopWavLocked()
         {
-            _stopRequested = true;
+            _activeWavCancellation.RequestStop();
             _playbackSerial++;
             var handle = _waveOut;
             _waveOut = IntPtr.Zero;
@@ -652,7 +662,7 @@ namespace AssetStudio.Avalonia
 
             lock (_lock)
             {
-                if (state.Serial != _playbackSerial)
+                if (state.Serial != _playbackSerial || state.Cancellation.IsStopRequested)
                 {
                     waveOutClose(handle);
                     return;
@@ -671,7 +681,7 @@ namespace AssetStudio.Avalonia
                 {
                     offset = state.PcmData.Length;
                 }
-                else if (WriteBufferWav(handle, state.PcmData, offset, count))
+                else if (WriteBufferWav(handle, state.PcmData, offset, count, state.Cancellation))
                 {
                     offset = state.PcmData.Length;
                 }
@@ -680,7 +690,7 @@ namespace AssetStudio.Avalonia
                 {
                     if (state.Serial == _playbackSerial)
                     {
-                        _isCompleted = !_stopRequested && offset >= state.PcmData.Length;
+                        _isCompleted = !state.Cancellation.IsStopRequested && offset >= state.PcmData.Length;
                     }
                 }
             }
@@ -704,7 +714,7 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private bool WriteBufferWav(IntPtr handle, byte[] pcmData, int offset, int count)
+        private bool WriteBufferWav(IntPtr handle, byte[] pcmData, int offset, int count, WavPlaybackCancellation cancellation)
         {
             var bufferHandle = GCHandle.Alloc(pcmData, GCHandleType.Pinned);
             var headerPtr = IntPtr.Zero;
@@ -727,13 +737,18 @@ namespace AssetStudio.Avalonia
                 }
                 headerPrepared = true;
 
+                if (cancellation.IsStopRequested)
+                {
+                    return false;
+                }
+
                 if (waveOutWrite(handle, headerPtr, headerSize) != MMSYSERR_NOERROR)
                 {
                     return false;
                 }
                 headerQueued = true;
 
-                while (!_stopRequested)
+                while (!cancellation.IsStopRequested)
                 {
                     var currentHeader = Marshal.PtrToStructure<WaveHeader>(headerPtr);
                     if ((currentHeader.dwFlags & WHDR_DONE) == WHDR_DONE)
@@ -744,13 +759,13 @@ namespace AssetStudio.Avalonia
                     Thread.Sleep(5);
                 }
 
-                return !_stopRequested;
+                return !cancellation.IsStopRequested;
             }
             finally
             {
                 if (headerPrepared && headerPtr != IntPtr.Zero)
                 {
-                    if (headerQueued && _stopRequested)
+                    if (headerQueued && cancellation.IsStopRequested)
                     {
                         waveOutReset(handle);
                     }

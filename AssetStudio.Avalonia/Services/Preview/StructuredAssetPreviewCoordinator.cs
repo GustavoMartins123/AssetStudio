@@ -1522,10 +1522,18 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
 
     public CancellationToken BeginStructuredInspectorLoad()
     {
-        var nextHolder = new InspectorCtsHolder(initialRefCount: 1);
         InspectorCtsHolder? previousHolder;
+        InspectorCtsHolder nextHolder;
+        CancellationToken token;
         lock (_structuredInspectorCtsLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new CancellationToken(canceled: true);
+            }
+
+            nextHolder = new InspectorCtsHolder(initialRefCount: 1);
+            token = nextHolder.Cts.Token;
             previousHolder = _structuredInspectorLoadHolder;
             _structuredInspectorLoadHolder = nextHolder;
         }
@@ -1536,13 +1544,18 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
             previousHolder.Release();
         }
 
-        return nextHolder.Cts.Token;
+        return token;
     }
 
     public CancellationToken GetCurrentStructuredInspectorToken()
     {
         lock (_structuredInspectorCtsLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new CancellationToken(canceled: true);
+            }
+
             var holder = _structuredInspectorLoadHolder;
             if (holder == null)
             {
@@ -1557,10 +1570,18 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
 
     private InspectorTokenLease BeginStructuredInspectorLoadLease()
     {
-        var nextHolder = new InspectorCtsHolder(initialRefCount: 2);
         InspectorCtsHolder? previousHolder;
+        InspectorCtsHolder nextHolder;
+        CancellationToken token;
         lock (_structuredInspectorCtsLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new InspectorTokenLease(null, new CancellationToken(canceled: true));
+            }
+
+            nextHolder = new InspectorCtsHolder(initialRefCount: 2);
+            token = nextHolder.Cts.Token;
             previousHolder = _structuredInspectorLoadHolder;
             _structuredInspectorLoadHolder = nextHolder;
         }
@@ -1571,13 +1592,18 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
             previousHolder.Release();
         }
 
-        return new InspectorTokenLease(nextHolder, nextHolder.Cts.Token);
+        return new InspectorTokenLease(nextHolder, token);
     }
 
     private InspectorTokenLease AcquireStructuredInspectorTokenLease()
     {
         lock (_structuredInspectorCtsLock)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return new InspectorTokenLease(null, new CancellationToken(canceled: true));
+            }
+
             var holder = _structuredInspectorLoadHolder;
             if (holder == null)
             {
@@ -1596,7 +1622,7 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
     public async Task<StructuredInspectorDocument?> PrepareStructuredInspectorDocumentAsync(
         StructuredInspectorSelection selection)
     {
-        if (_host.IsClosingOrClosed())
+        if (Volatile.Read(ref _disposed) != 0 || _host.IsClosingOrClosed())
         {
             return null;
         }
@@ -1609,6 +1635,10 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
 
         using var tokenLease = BeginStructuredInspectorLoadLease();
         var token = tokenLease.Token;
+        if (token.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
+        {
+            return null;
+        }
         _host.PrioritizeUserInteraction();
         var scanResultSnapshot = _host.GetCurrentScanResult();
         var folderPath = _host.GetCurrentCacheFolderPath();

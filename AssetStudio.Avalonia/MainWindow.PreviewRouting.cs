@@ -603,8 +603,9 @@ public partial class MainWindow : Window
 
     private async Task<string?> PickAssemblyFolderOnUiThreadAsync()
     {
+        if (IsWindowClosingOrClosed || (_projectSessionScope?.IsTearingDownOrDisposed ?? false)) return null;
         var localPath = await PickLoadFolderDialogAsync("Select Assembly Folder");
-        if (string.IsNullOrWhiteSpace(localPath)) return null;
+        if (string.IsNullOrWhiteSpace(localPath) || IsWindowClosingOrClosed || (_projectSessionScope?.IsTearingDownOrDisposed ?? false)) return null;
         _lastLoadedAssemblyDirectory = localPath; SaveLoadFolder(localPath); return localPath;
     }
 
@@ -624,7 +625,8 @@ public partial class MainWindow : Window
             (pptr, sf) => sf != null ? ResolvePPtr(pptr, sf) : null, ResolveScene3DAssetItem, ResolveAssetForPreview, sf => EnsureLocalHierarchyObjectsLoadedForFile(sf),
             TraverseGameObjectHierarchy, FindMaterialHandleForPPtr, ResolveSemanticRelationHandleForPreview,
             ResolveUnifiedPbrSurfaceForMaterial, TryLoadResolvedMeshMaterialsForPreview, BuildUnifiedPbrSurfaceFromResolvedSlot, FormatPrefabCore,
-            (item, go) => TryOpenUiOrParticlePreviewForNonMeshGameObjectBackground(item, go, requestId, previewVersion, token));
+            static (_, _) => false,
+            (item, go, ct) => TryOpenUiOrParticlePreviewForNonMeshGameObjectBackgroundAsync(item, go, requestId, previewVersion, ct));
 
         _ = _previewCoordinator.RunPrefabOrGameObject3DPreviewAsync(
             ctx, () => !IsWindowClosingOrClosed && IsPreviewRequestCurrent(requestId, previewVersion, token), msg => logger.Log(LoggerEvent.Error, msg),

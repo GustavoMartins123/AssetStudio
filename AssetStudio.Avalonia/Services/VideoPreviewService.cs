@@ -212,10 +212,18 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
+        private sealed record PostDisposeWorkItem(
+            Action TeardownAction,
+            Action? OnCompleted,
+            int TimeoutMs,
+            TaskCompletionSource Completion);
+
         private readonly BlockingCollection<Action> _queue = new(new ConcurrentQueue<Action>());
+        private readonly ConcurrentQueue<PostDisposeWorkItem> _postDisposeQueue = new();
         private readonly object _executorLock = new();
         private readonly Thread _workerThread;
         private ReusableTeardownExecutor? _executor;
+        private int _postDisposePumpRunning;
         private int _pendingCount;
         private int _completedCount;
         private int _disposed;
@@ -278,51 +286,81 @@ namespace AssetStudio.Avalonia.Services
             int timeoutMs,
             TaskCompletionSource tcs)
         {
-            AsyncTaskObserver.Observe(
-                Task.Run(() => ExecutePostDisposeIsolated(teardownAction, onCompleted, timeoutMs, tcs)),
-                "VideoPlayerTeardownQueue.PostDisposeTeardown");
+            _postDisposeQueue.Enqueue(new PostDisposeWorkItem(teardownAction, onCompleted, timeoutMs, tcs));
+            if (Interlocked.CompareExchange(ref _postDisposePumpRunning, 1, 0) == 0)
+            {
+                AsyncTaskObserver.Observe(
+                    Task.Run(DrainPostDisposeQueueAsync),
+                    "VideoPlayerTeardownQueue.PostDisposeTeardown");
+            }
         }
 
-        private static void ExecutePostDisposeIsolated(
-            Action teardownAction,
-            Action? onCompleted,
-            int timeoutMs,
-            TaskCompletionSource tcs)
+        private async Task DrainPostDisposeQueueAsync()
         {
             try
             {
-                if (timeoutMs > 0)
+                while (true)
                 {
-                    var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    var thread = new Thread(() =>
+                    while (_postDisposeQueue.TryDequeue(out var item))
+                    {
+                        await ExecutePostDisposeIsolatedAsync(item).ConfigureAwait(false);
+                    }
+
+                    Interlocked.Exchange(ref _postDisposePumpRunning, 0);
+                    if (_postDisposeQueue.IsEmpty || Interlocked.CompareExchange(ref _postDisposePumpRunning, 1, 0) != 0)
+                    {
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _postDisposePumpRunning, 0);
+                if (!_postDisposeQueue.IsEmpty && Interlocked.CompareExchange(ref _postDisposePumpRunning, 1, 0) == 0)
+                {
+                    AsyncTaskObserver.Observe(
+                        Task.Run(DrainPostDisposeQueueAsync),
+                        "VideoPlayerTeardownQueue.PostDisposeTeardown");
+                }
+
+                throw;
+            }
+        }
+
+        private static async Task ExecutePostDisposeIsolatedAsync(PostDisposeWorkItem item)
+        {
+            try
+            {
+                if (item.TimeoutMs > 0)
+                {
+                    var workTask = Task.Run(() =>
                     {
                         try
                         {
-                            teardownAction();
+                            item.TeardownAction();
                         }
                         catch (Exception ex)
                         {
                             Logger.Debug($"Suppressed exception in video teardown action: {ex.Message}");
                         }
-                        finally
-                        {
-                            done.TrySetResult();
-                        }
-                    })
-                    {
-                        Name = "AssetStudio.VideoPostDisposeTeardown",
-                        IsBackground = true
-                    };
-                    thread.Start();
+                    });
 
-                    if (!done.Task.Wait(timeoutMs))
+                    using var delayCts = new CancellationTokenSource();
+                    var delayTask = Task.Delay(item.TimeoutMs, delayCts.Token);
+                    var finished = await Task.WhenAny(workTask, delayTask).ConfigureAwait(false);
+                    if (ReferenceEquals(finished, workTask))
                     {
-                        Logger.Warning($"Video teardown action exceeded {timeoutMs}ms timeout; abandoning post-dispose teardown thread.");
+                        delayCts.Cancel();
+                    }
+                    else
+                    {
+                        Logger.Warning($"Video teardown action exceeded {item.TimeoutMs}ms timeout; continuing post-dispose drain.");
+                        AsyncTaskObserver.Observe(workTask, "VideoPlayerTeardownQueue.PostDisposeAbandoned");
                     }
                 }
                 else
                 {
-                    teardownAction();
+                    item.TeardownAction();
                 }
             }
             catch (Exception ex)
@@ -333,14 +371,14 @@ namespace AssetStudio.Avalonia.Services
             {
                 try
                 {
-                    onCompleted?.Invoke();
+                    item.OnCompleted?.Invoke();
                 }
                 catch (Exception ex)
                 {
                     Logger.Warning($"Unexpected exception in video teardown completion callback: {ex.Message}");
                 }
 
-                tcs.TrySetResult();
+                item.Completion.TrySetResult();
             }
         }
 
@@ -476,6 +514,7 @@ namespace AssetStudio.Avalonia.Services
             public required long SessionId { get; init; }
             public required CancellationTokenSource Cts { get; init; }
             public required Task<VideoPreviewPreparedFile?> Task { get; init; }
+            public int ActiveWaiterCount;
         }
 
         private readonly object _gate = new();
@@ -616,7 +655,7 @@ namespace AssetStudio.Avalonia.Services
                 return null;
             }
 
-            // 1) Snapshot cached entry metadata under lock, then validate on disk OUTSIDE _gate.
+            // Snapshot cached entry metadata under lock, then validate on disk outside _gate.
             CachedTempEntry? cachedSnapshot;
             lock (_gate)
             {
@@ -663,7 +702,8 @@ namespace AssetStudio.Avalonia.Services
                 }
             }
 
-            // 2) Coalesce onto matching in-flight preparation, or install a new TCS slot and launch Task.Run OUTSIDE _gate.
+            // Coalesce onto matching in-flight preparation, or install a new TCS slot and launch Task.Run outside _gate.
+            InFlightPreparation flight;
             Task<VideoPreviewPreparedFile?> taskToAwait;
             CancellationTokenSource? ownedCts = null;
             CancellationTokenSource? supersededInFlightCts = null;
@@ -683,7 +723,9 @@ namespace AssetStudio.Avalonia.Services
                     && string.Equals(_inFlight.AssetIdKey, assetIdKey, StringComparison.Ordinal)
                     && !_inFlight.Cts.IsCancellationRequested)
                 {
-                    taskToAwait = _inFlight.Task;
+                    flight = _inFlight;
+                    flight.ActiveWaiterCount++;
+                    taskToAwait = flight.Task;
                 }
                 else
                 {
@@ -694,18 +736,18 @@ namespace AssetStudio.Avalonia.Services
                         _inFlight = null;
                     }
 
-                    ownedCts = externalCancellationToken.CanBeCanceled
-                        ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken)
-                        : new CancellationTokenSource();
+                    ownedCts = new CancellationTokenSource();
                     ownedTcs = new TaskCompletionSource<VideoPreviewPreparedFile?>(TaskCreationOptions.RunContinuationsAsynchronously);
                     taskToAwait = ownedTcs.Task;
-                    _inFlight = new InFlightPreparation
+                    flight = new InFlightPreparation
                     {
                         AssetIdKey = assetIdKey,
                         SessionId = sessionId,
                         Cts = ownedCts,
-                        Task = taskToAwait
+                        Task = taskToAwait,
+                        ActiveWaiterCount = 1
                     };
+                    _inFlight = flight;
                 }
             }
 
@@ -769,6 +811,7 @@ namespace AssetStudio.Avalonia.Services
                 AsyncTaskObserver.Observe(launchTask, "VideoPreviewSessionCoordinator.PrepareOrReuseFile");
             }
 
+            bool waiterActive = true;
             try
             {
                 return externalCancellationToken.CanBeCanceled
@@ -777,7 +820,39 @@ namespace AssetStudio.Avalonia.Services
             }
             catch (OperationCanceledException)
             {
+                CancellationTokenSource? ctsToCancel = null;
+                lock (_gate)
+                {
+                    if (waiterActive)
+                    {
+                        waiterActive = false;
+                        flight.ActiveWaiterCount--;
+                        if (flight.ActiveWaiterCount <= 0)
+                        {
+                            if (ReferenceEquals(_inFlight, flight))
+                            {
+                                _inFlight = null;
+                                Interlocked.Increment(ref _cancelledSessionCount);
+                            }
+
+                            ctsToCancel = flight.Cts;
+                        }
+                    }
+                }
+
+                TryCancelQuietly(ctsToCancel);
                 return null;
+            }
+            finally
+            {
+                if (waiterActive)
+                {
+                    lock (_gate)
+                    {
+                        waiterActive = false;
+                        flight.ActiveWaiterCount--;
+                    }
+                }
             }
         }
 
@@ -1585,13 +1660,13 @@ namespace AssetStudio.Avalonia.Services
 
                 long expectedSize = extRes.m_Size;
 
-                // 1) Try zero-copy direct file path if the video occupies an entire uncompressed standalone file on disk at offset 0.
+                // Try zero-copy direct file path if the video occupies an entire uncompressed standalone file on disk at offset 0.
                 if (TryResolveDirectStandaloneVideoFile(videoClip, expectedSize, out var directPath))
                 {
                     return new VideoPreviewPreparedFile(assetIdKey, directPath, expectedSize, isOwnedTempFile: false);
                 }
 
-                // 2) Stream-extract with 1 MiB chunks and responsive cancellation.
+                // Stream-extract with 1 MiB chunks and responsive cancellation.
                 var safeName = SanitizeFileNamePart(exportBaseName);
                 var prefix = $"{TempVideoFilePrefix}{safeName}_{pathId.ToString(CultureInfo.InvariantCulture)}_";
                 var tempPath = MediaTempFiles.CreateUniquePath(tempDirectory, prefix, ext);
@@ -1931,7 +2006,7 @@ namespace AssetStudio.Avalonia.Services
             var normalizedResource = NormalizeArchiveResourcePath(extRes.m_Source);
             var resourceFileName = Path.GetFileName(normalizedResource);
 
-            // 1) Try reading directly from DecompressedBundleCache without reloading the SerializedFile.
+            // Try reading directly from DecompressedBundleCache without reloading the SerializedFile.
             if (assetsManager.DecompressionCache != null
                 && assetsManager.DecompressionCache.TryOpenCachedStreamFiles(bundlePath, out var streamFiles, decryptionFingerprint: ReadDecryptionFingerprint(bundlePath)))
             {
@@ -1968,7 +2043,7 @@ namespace AssetStudio.Avalonia.Services
                 }
             }
 
-            // 2) If the bundle was loaded with serializedFilesOnly=true and skipDecompressionCache=true,
+            // If the bundle was loaded with serializedFilesOnly=true and skipDecompressionCache=true,
             // reload the bundle for preview so resourceFileReaders is populated, then extract with cancellation.
             cancellationToken.ThrowIfCancellationRequested();
             assetsManager.LoadFilesForPreview(bundlePath);

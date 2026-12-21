@@ -81,7 +81,8 @@ internal sealed record Prefab3DPreviewPrepareContext(
     Func<Mesh, string?, List<ResolvedMeshSubMeshMaterial>> TryLoadResolvedMeshMaterialsForPreview,
     Func<ResolvedMeshSubMeshMaterial, string?, string?, string?, Scene3DResolvedSurface> BuildUnifiedPbrSurfaceFromResolvedSlot,
     Func<Object, CancellationToken, string> FormatPrefabCore,
-    Func<AssetItem, GameObject, bool> TryOpenUiOrParticlePreviewForNonMeshGameObject);
+    Func<AssetItem, GameObject, bool> TryOpenUiOrParticlePreviewForNonMeshGameObject,
+    Func<AssetItem, GameObject, CancellationToken, Task<bool>>? TryOpenUiOrParticlePreviewForNonMeshGameObjectAsync = null);
 
 public sealed record Prefab3DPreviewPrepareResult(
     bool HandledByUiOrParticle,
@@ -585,7 +586,9 @@ public sealed class PreviewCoordinator
             }
             catch (OperationCanceledException)
             {
-                AsyncTaskObserver.Observe(promptTask, "PreviewCoordinator.AssemblyFolderPicker");
+                AsyncTaskObserver.Observe(
+                    ApplyLateFolderPromptResultAsync(assemblyLoader, gate, promptTask),
+                    "PreviewCoordinator.AssemblyFolderPicker");
                 throw;
             }
         }
@@ -628,6 +631,42 @@ public sealed class PreviewCoordinator
                     assemblyLoader.Loaded = true;
                 }
             }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static async Task ApplyLateFolderPromptResultAsync(
+        AssemblyLoader assemblyLoader,
+        SemaphoreSlim gate,
+        Task<string?> promptTask)
+    {
+        var selectedFolder = await promptTask.ConfigureAwait(false);
+        if (string.IsNullOrEmpty(selectedFolder) || assemblyLoader.Loaded)
+        {
+            return;
+        }
+
+        await gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (assemblyLoader.Loaded)
+            {
+                return;
+            }
+
+            await Task.Run(() =>
+            {
+                lock (assemblyLoader)
+                {
+                    if (!assemblyLoader.Loaded)
+                    {
+                        assemblyLoader.Load(selectedFolder);
+                    }
+                }
+            }).ConfigureAwait(false);
         }
         finally
         {
@@ -830,7 +869,7 @@ public sealed class PreviewCoordinator
         {
             try
             {
-                var result = PreparePrefabOrGameObject3D(ctx, token);
+                var result = await PreparePrefabOrGameObject3DAsync(ctx, token).ConfigureAwait(false);
                 if (result.HandledByUiOrParticle)
                 {
                     return;
@@ -876,6 +915,82 @@ public sealed class PreviewCoordinator
                 onTextFallback(fallbackKind, errorText, $"{kindLabel} preview error: {ex.Message}");
             }
         }, token);
+    }
+
+    internal Task<Prefab3DPreviewPrepareResult> PreparePrefabOrGameObject3DAsync(
+        Prefab3DPreviewPrepareContext ctx,
+        CancellationToken token)
+    {
+        if (ctx.TryOpenUiOrParticlePreviewForNonMeshGameObjectAsync == null)
+        {
+            return Task.FromResult(PreparePrefabOrGameObject3D(ctx, token));
+        }
+
+        return PreparePrefabOrGameObject3DCoreAsync(ctx, token);
+    }
+
+    private async Task<Prefab3DPreviewPrepareResult> PreparePrefabOrGameObject3DCoreAsync(
+        Prefab3DPreviewPrepareContext ctx,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        bool isPrefab = ctx.PrefabAsset != null;
+        var rootGo = ResolvePrefabRootGameObject(ctx);
+
+        if (rootGo != null)
+        {
+            token.ThrowIfCancellationRequested();
+            ctx.EnsureLocalHierarchyObjectsLoadedForFile(rootGo.assetsFile);
+            SceneGlbExportService.EnsureGameObjectComponentsLinked(rootGo);
+
+            var gameObjects = new List<GameObject>();
+            var visitedGos = new HashSet<GameObject>();
+            var components = new List<Component>();
+            var hierarchyObjects = new HashSet<Object>();
+            ctx.TraverseGameObjectHierarchy(rootGo, gameObjects, visitedGos, components, hierarchyObjects, token);
+
+            var rawParts = CollectRenderableMeshParts(ctx, rootGo, gameObjects, token);
+            if (rawParts.Count > 0)
+            {
+                return BuildRenderablePrefabResult(ctx, rootGo, gameObjects.Count, components.Count, rawParts, token);
+            }
+
+            if (await ctx.TryOpenUiOrParticlePreviewForNonMeshGameObjectAsync!(ctx.AssetItem, rootGo, token).ConfigureAwait(false))
+            {
+                return new Prefab3DPreviewPrepareResult(
+                    HandledByUiOrParticle: true,
+                    HasRenderableMeshes: false,
+                    Title: !string.IsNullOrWhiteSpace(rootGo.m_Name) ? rootGo.m_Name : ctx.AssetItem.Name,
+                    PrimaryMesh: null,
+                    Snapshot: null,
+                    AllSurfaces: null,
+                    UnifiedPartCount: 0,
+                    OverlayInfo: string.Empty,
+                    FallbackText: null,
+                    FallbackStatusMessage: string.Empty);
+            }
+        }
+
+        string formatted = isPrefab && ctx.PrefabAsset != null
+            ? ctx.FormatPrefabCore(ctx.PrefabAsset, token)
+            : (ctx.DirectGameObject?.Dump() ?? "No Dump Available");
+        token.ThrowIfCancellationRequested();
+        var truncated = PreviewSessionViewModel.TruncatePreviewText(ctx.FbxHeader + formatted);
+        var fallbackStatus = isPrefab
+            ? $"Prefab preview loaded (no 3D meshes): {ctx.AssetItem.Name}"
+            : $"GameObject dump loaded (no 3D meshes): {ctx.AssetItem.Name}";
+
+        return new Prefab3DPreviewPrepareResult(
+            HandledByUiOrParticle: false,
+            HasRenderableMeshes: false,
+            Title: ctx.AssetItem.Name,
+            PrimaryMesh: null,
+            Snapshot: null,
+            AllSurfaces: null,
+            UnifiedPartCount: 0,
+            OverlayInfo: string.Empty,
+            FallbackText: truncated,
+            FallbackStatusMessage: fallbackStatus);
     }
 
     internal Prefab3DPreviewPrepareResult PreparePrefabOrGameObject3D(

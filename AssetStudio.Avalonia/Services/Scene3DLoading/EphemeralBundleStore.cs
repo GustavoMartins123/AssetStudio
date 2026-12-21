@@ -272,9 +272,9 @@ internal sealed class EphemeralBundleStore : IDisposable
         finally
         {
             _evictionLock.ExitWriteLock();
+            DisposeEvictedResources(evictedEntries, oldManagerStreams);
         }
 
-        DisposeEvictedResources(evictedEntries, oldManagerStreams);
         return releasedStandaloneCount;
     }
 
@@ -342,44 +342,49 @@ internal sealed class EphemeralBundleStore : IDisposable
             finally
             {
                 CachedBundleEntry? entryToDispose = null;
-                lock (_bundleTableLock)
+                try
                 {
-                    try
+                    lock (_bundleTableLock)
                     {
-                        if (_disposed)
+                        try
                         {
-                            entryToDispose = openedEntry;
-                            openedEntry = null;
-                        }
-                        else if (openedEntry != null && openedEntry.SerializedFiles.Count > 0)
-                        {
-                            AttachOpenedEntryLocked(activeManager, openedEntry);
-                        }
-                        else
-                        {
-                            entryToDispose = openedEntry;
-                            openedEntry = null;
-                            if (failed)
+                            if (_disposed)
                             {
-                                _failedDiskPaths.Add(fullPath);
+                                entryToDispose = openedEntry;
+                                openedEntry = null;
+                            }
+                            else if (openedEntry != null && openedEntry.SerializedFiles.Count > 0)
+                            {
+                                AttachOpenedEntryLocked(activeManager, openedEntry);
+                            }
+                            else
+                            {
+                                entryToDispose = openedEntry;
+                                openedEntry = null;
+                                if (failed)
+                                {
+                                    _failedDiskPaths.Add(fullPath);
+                                }
                             }
                         }
-                    }
-                    catch
-                    {
-                        entryToDispose = openedEntry;
-                        openedEntry = null;
-                        _failedDiskPaths.Add(fullPath);
-                        throw;
-                    }
-                    finally
-                    {
-                        _inFlightOpens.Remove(fullPath);
+                        catch
+                        {
+                            entryToDispose = openedEntry;
+                            openedEntry = null;
+                            _failedDiskPaths.Add(fullPath);
+                            throw;
+                        }
+                        finally
+                        {
+                            _inFlightOpens.Remove(fullPath);
+                        }
                     }
                 }
-
-                ownedGate!.TrySetResult(null);
-                entryToDispose?.Dispose();
+                finally
+                {
+                    ownedGate?.TrySetResult(null);
+                    entryToDispose?.Dispose();
+                }
             }
 
             return openedEntry;
@@ -1229,9 +1234,8 @@ internal sealed class EphemeralBundleStore : IDisposable
         finally
         {
             _evictionLock.ExitWriteLock();
+            DisposeEvictedResources(evictedEntries, oldManagerStreams);
         }
-
-        DisposeEvictedResources(evictedEntries, oldManagerStreams);
     }
 
     private void RebuildActiveManagerAfterEvictionLocked(
@@ -1335,7 +1339,7 @@ internal sealed class EphemeralBundleStore : IDisposable
         {
             for (int i = 0; i < evictedEntries.Count; i++)
             {
-                evictedEntries[i].Dispose();
+                try { evictedEntries[i].Dispose(); } catch { }
             }
         }
 

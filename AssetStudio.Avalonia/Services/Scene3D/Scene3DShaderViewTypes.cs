@@ -524,7 +524,7 @@ internal sealed class Scene3DShaderTransitionGate
         lock (_sync)
         {
             var previous = _tailTask;
-            var next = RunSerializedTeardownAsync(previous, disposeResources, awaitCompletion, requestLohCompaction);
+            var next = Task.Run(() => RunSerializedTeardownAsync(previous, disposeResources, awaitCompletion, requestLohCompaction));
             _tailTask = next;
             return next;
         }
@@ -567,11 +567,16 @@ internal sealed class Scene3DShaderTransitionGate
         {
             await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            return;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            Logger.Warning("Scene shader teardown wait was cancelled before completion.");
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex)
         {
             Logger.Warning($"Scene shader teardown wait failed: {ex.Message}");
         }

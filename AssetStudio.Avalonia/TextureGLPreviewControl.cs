@@ -192,6 +192,7 @@ void main()
         }
 
         private readonly SemaphoreSlim _nativeWork = new(1, 1);
+        private readonly object _glReadyLock = new();
         private GlView? _glView;
         private PreviewGpuSurface? _surface;
         private TexturePreviewRenderer? _renderer;
@@ -243,7 +244,20 @@ void main()
 
                 await InitializeBackendAsync();
                 if (_glView != null)
-                    _capabilities = await _glReady.Task;
+                {
+                    TaskCompletionSource<GlCapabilities> glReady;
+                    lock (_glReadyLock)
+                    {
+                        glReady = _glReady;
+                    }
+
+                    if (!_attached)
+                    {
+                        throw new OperationCanceledException("The texture preview was detached before OpenGL initialization completed.");
+                    }
+
+                    _capabilities = await glReady.Task;
+                }
                 return (CurrentGlCapabilities, _renderer?.Device.BackendName ?? "OpenGL");
             }
             finally
@@ -314,6 +328,13 @@ void main()
         {
             base.OnAttachedToVisualTree(e);
             _attached = true;
+            lock (_glReadyLock)
+            {
+                if (!IsDisposed && _glReady.Task.IsCompleted && !HasGlCapabilities)
+                {
+                    _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+            }
             foreach (var parent in this.GetVisualAncestors()) parent.PropertyChanged += OnVisibilityChanged;
             RequestNextFrameRendering();
         }
@@ -322,6 +343,12 @@ void main()
         {
             _attached = false;
             foreach (var parent in this.GetVisualAncestors()) parent.PropertyChanged -= OnVisibilityChanged;
+            TaskCompletionSource<GlCapabilities> pendingReady;
+            lock (_glReadyLock)
+            {
+                pendingReady = _glReady;
+            }
+            pendingReady.TrySetCanceled();
             RequestNextFrameRendering();
             base.OnDetachedFromVisualTree(e);
         }
@@ -337,7 +364,16 @@ void main()
                 _glView.RequestNextFrameRendering();
                 return;
             }
-            if (_renderer == null && _surface == null && _nativeWork.CurrentCount != 0 && (_payload == null || !_attached || !IsEffectivelyVisible))
+            int currentCount;
+            try
+            {
+                currentCount = _nativeWork.CurrentCount;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            if (_renderer == null && _surface == null && currentCount != 0 && (_payload == null || !_attached || !IsEffectivelyVisible))
                 return;
             Volatile.Write(ref _pending, 1);
             if (Interlocked.CompareExchange(ref _scheduled, 1, 0) != 0) return;
@@ -366,7 +402,12 @@ void main()
             _attached = false;
             _payload = null;
             PropertyChanged -= OnVisibilityChanged;
-            _glReady.TrySetCanceled();
+            TaskCompletionSource<GlCapabilities> pendingReady;
+            lock (_glReadyLock)
+            {
+                pendingReady = _glReady;
+            }
+            pendingReady.TrySetCanceled();
 
             AsyncTaskObserver.Observe(
                 DisposeGpuResourcesAfterInFlightWorkAsync(),
@@ -520,7 +561,7 @@ void main()
                 Logger.Warning($"TextureGLPreviewControl render failed: {ex.Message}");
                 if (!IsDisposed)
                 {
-                    GpuErrorOccurred?.Invoke(ex.Message);
+                    RaiseGpuError(ex.Message);
                 }
             }
             finally
@@ -920,15 +961,32 @@ void main()
             return true;
         }
 
+        private void RaiseGpuError(string message)
+        {
+            try
+            {
+                GpuErrorOccurred?.Invoke(message);
+            }
+            catch (Exception handlerEx)
+            {
+                Logger.Warning($"TextureGLPreviewControl GpuErrorOccurred handler failed: {handlerEx.Message}");
+            }
+        }
+
         private void OnOpenGlInit(GlInterface gl)
         {
+            TaskCompletionSource<GlCapabilities> ready;
+            lock (_glReadyLock)
+            {
+                ready = _glReady;
+            }
             try
             {
                 GL.LoadBindings(new AvaloniaBindingsContext(gl));
                 var queriedCapabilities = QueryGlCapabilities(gl);
                 _capabilities = queriedCapabilities;
                 HasGlCapabilities = true;
-                _glReady.TrySetResult(queriedCapabilities);
+                ready.TrySetResult(queriedCapabilities);
 
                 bool isGles = queriedCapabilities.IsOpenGles;
                 string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
@@ -959,8 +1017,8 @@ void main()
             }
             catch (Exception ex)
             {
-                _glReady.TrySetException(ex);
-                GpuErrorOccurred?.Invoke($"OpenGL initialization failed: {ex.Message}");
+                ready.TrySetException(ex);
+                RaiseGpuError($"OpenGL initialization failed: {ex.Message}");
             }
         }
 
@@ -981,7 +1039,16 @@ void main()
                 }
                 hasTexture = false;
                 HasGlCapabilities = false;
-                _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                TaskCompletionSource<GlCapabilities> previousReady;
+                lock (_glReadyLock)
+                {
+                    previousReady = _glReady;
+                    if (!IsDisposed)
+                    {
+                        _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    }
+                }
+                previousReady.TrySetCanceled();
             }
             catch
             {
@@ -1111,7 +1178,7 @@ void main()
             }
             catch (Exception ex)
             {
-                GpuErrorOccurred?.Invoke($"OpenGL rendering failed: {ex.Message}");
+                RaiseGpuError($"OpenGL rendering failed: {ex.Message}");
             }
         }
 

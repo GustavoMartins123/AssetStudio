@@ -105,9 +105,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         return existingResult with { FromCache = true };
                     }
 
-                    if (cancellationToken.CanBeCanceled)
+                    if (effectiveExternalToken.CanBeCanceled)
                     {
-                        return await session.CompletionTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                        return await session.CompletionTask.WaitAsync(effectiveExternalToken).ConfigureAwait(false);
                     }
 
                     return await session.CompletionTask.ConfigureAwait(false);
@@ -290,7 +290,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 return BuildCancelledResult(session, sw.Elapsed);
             }
 
-            // Stage 2: Normal capability resolution (providers returning CanHandle == false are skipped naturally; this is not failure fallback).
+            // Normal capability resolution (providers returning CanHandle == false are skipped naturally; this is not failure fallback).
             session.TryTransitionState(PreviewSessionState.VerifyingCapabilities);
             session.ReportProgress(2, TotalPipelineSteps, "VerifyingCapabilities", request.Identity.DisplayName);
 
@@ -370,7 +370,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                 try
                 {
-                    // Stage 3: Dependency Loading (shared read leases keep concurrent tabs/projects parallel while blocking writers).
+                    // Dependency Loading (shared read leases keep concurrent tabs/projects parallel while blocking writers).
                     using var dependencyReadLease = await AcquireDependencyReadLeaseAsync(
                         request,
                         capabilityContext,
@@ -388,7 +388,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         return BuildCancelledResult(session, sw.Elapsed);
                     }
 
-                    // Stage 4: Decoding
+                    // Decoding
                     currentStage = "Decoding";
                     session.TryTransitionState(PreviewSessionState.Decoding);
                     session.ReportProgress(4, TotalPipelineSteps, "Decoding", provider.Descriptor.DisplayName);
@@ -410,7 +410,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         session.RecordMemoryMetrics(decoded.EstimatedMemory);
                     }
 
-                    // Stage 5: Data Preparation
+                    // Data Preparation
                     currentStage = "PreparingData";
                     session.TryTransitionState(PreviewSessionState.PreparingData);
                     session.ReportProgress(5, TotalPipelineSteps, "PreparingData", provider.Descriptor.DisplayName);
@@ -437,7 +437,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         session.RecordMemoryMetrics(prepared.EstimatedMemory);
                     }
 
-                    // Stage 6: Presentation Model Construction
+                    // Presentation Model Construction
                     currentStage = "BuildingPresentation";
                     session.TryTransitionState(PreviewSessionState.BuildingPresentation);
                     session.ReportProgress(6, TotalPipelineSteps, "BuildingPresentation", provider.Descriptor.DisplayName);
@@ -459,7 +459,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         session.AddDiagnostics(presentation.Diagnostics);
                     }
 
-                    // Stage 7 & 9: Resource Initialization & Rendering
+                    // Resource Initialization & Rendering
                     currentStage = "InitializingResources";
                     session.TryTransitionState(PreviewSessionState.InitializingResources);
                     session.ReportProgress(7, TotalPipelineSteps, "InitializingResources", provider.Descriptor.DisplayName);
@@ -532,7 +532,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         ClearLoadingIfUsable(surfaceHost, session);
                     }
 
-                    // Stage 8: Optional Incremental Updates
+                    // Optional Incremental Updates
                     if (provider is IIncrementalPreviewProvider incremental
                         && provider.Descriptor.SupportsIncrementalUpdates
                         && committedHandle != null
@@ -597,7 +597,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         break;
                     }
 
-                    // Stage 13A: Try in-provider recovery before falling back to next provider
+                    // Try in-provider recovery before falling back to next provider
                     var recovered = await TryInProviderRecoveryAsync(
                         session,
                         pipelineContext,
@@ -616,7 +616,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                         return BuildCancelledResult(session, sw.Elapsed);
                     }
 
-                    // Stage 13B: Explicit fallback chain to next eligible provider
+                    // Explicit fallback chain to next eligible provider
                     bool canFallback = provider.Descriptor.FallbackAllowed
                         && candidate.Verdict.FallbackAllowed
                         && (i + 1 < candidates.Count);

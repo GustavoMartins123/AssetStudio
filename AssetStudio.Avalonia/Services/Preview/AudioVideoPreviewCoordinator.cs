@@ -189,7 +189,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             var previous = Interlocked.Exchange(ref _videoPreviewLoadCts, value);
             if (previous != null && !ReferenceEquals(previous, value))
             {
-                CancelAndDisposeVideoCtsQuietly(previous);
+                CancelVideoCtsOnly(previous);
             }
         }
     }
@@ -801,16 +801,16 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             _videoLoopReopenCts = null;
         }
 
-        CancelAndDisposeVideoCtsQuietly(prevThumbCts);
-        CancelAndDisposeVideoCtsQuietly(prevLoopCts);
-        CancelAndDisposeVideoCtsQuietly(prevSessionCts);
+        CancelVideoCtsOnly(prevThumbCts);
+        CancelVideoCtsOnly(prevLoopCts);
+        CancelVideoCtsOnly(prevSessionCts);
 
         var nextSession = _videoPreviewCoordinator.BeginSession(assetIdKey);
         Interlocked.Exchange(ref _videoSessionCounter, nextSession);
         return nextSession;
     }
 
-    private static void CancelAndDisposeVideoCtsQuietly(CancellationTokenSource? cts)
+    private static void CancelVideoCtsOnly(CancellationTokenSource? cts)
     {
         if (cts == null)
         {
@@ -823,6 +823,14 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         }
         catch (ObjectDisposedException)
         {
+        }
+    }
+
+    private static void DisposeVideoCtsQuietly(CancellationTokenSource? cts)
+    {
+        if (cts == null)
+        {
+            return;
         }
 
         try
@@ -859,7 +867,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             }
         }
 
-        CancelAndDisposeVideoCtsQuietly(prevSlot);
+        CancelVideoCtsOnly(prevSlot);
         return linked;
     }
 
@@ -1075,7 +1083,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         }
 
         var previousLoadCts = Interlocked.Exchange(ref _videoPreviewLoadCts, null);
-        CancelAndDisposeVideoCtsQuietly(previousLoadCts);
+        CancelVideoCtsOnly(previousLoadCts);
     }
 
     public void VideoReset(bool clearTempCache = false)
@@ -1554,14 +1562,13 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
         var loadCts = new CancellationTokenSource();
         var previousLoadCts = Interlocked.Exchange(ref _videoPreviewLoadCts, loadCts);
-        CancelAndDisposeVideoCtsQuietly(previousLoadCts);
+        CancelVideoCtsOnly(previousLoadCts);
 
         if (IsDisposed)
         {
-            if (Interlocked.CompareExchange(ref _videoPreviewLoadCts, null, loadCts) == loadCts)
-            {
-                CancelAndDisposeVideoCtsQuietly(loadCts);
-            }
+            Interlocked.CompareExchange(ref _videoPreviewLoadCts, null, loadCts);
+            CancelVideoCtsOnly(loadCts);
+            DisposeVideoCtsQuietly(loadCts);
             return false;
         }
 
@@ -1624,10 +1631,8 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         }
         finally
         {
-            if (Interlocked.CompareExchange(ref _videoPreviewLoadCts, null, loadCts) == loadCts)
-            {
-                CancelAndDisposeVideoCtsQuietly(loadCts);
-            }
+            Interlocked.CompareExchange(ref _videoPreviewLoadCts, null, loadCts);
+            DisposeVideoCtsQuietly(loadCts);
 
             if (!IsDisposed && IsVideoSourceCurrent(source, sessionId))
             {
@@ -2108,10 +2113,10 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         }
 
         var loadCts = Interlocked.Exchange(ref _videoPreviewLoadCts, null);
-        CancelAndDisposeVideoCtsQuietly(loadCts);
-        CancelAndDisposeVideoCtsQuietly(thumbCts);
-        CancelAndDisposeVideoCtsQuietly(loopCts);
-        CancelAndDisposeVideoCtsQuietly(sessionCts);
+        CancelVideoCtsOnly(loadCts);
+        CancelVideoCtsOnly(thumbCts);
+        CancelVideoCtsOnly(loopCts);
+        CancelVideoCtsOnly(sessionCts);
 
         try { AudioReset(recreateAudioPlayer: false); } catch { }
 
@@ -2123,6 +2128,5 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         catch { }
 
         try { _videoPreviewCoordinator.Dispose(); } catch { }
-        try { _pcmWaveLoadGate.Dispose(); } catch { }
     }
 }

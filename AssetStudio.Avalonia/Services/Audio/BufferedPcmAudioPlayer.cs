@@ -100,7 +100,7 @@ namespace AssetStudio.Avalonia.Services.Audio
         public void Play(long positionMs = 0)
         {
             IPcmStreamSink? previousSink;
-            Thread? threadToStart = null;
+            int reservedSerial;
 
             lock (_gate)
             {
@@ -110,12 +110,24 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
 
                 previousSink = CancelPlaybackLocked(out _);
+                reservedSerial = _playbackSerial;
+            }
+
+            FlushQuietly(previousSink);
+
+            lock (_gate)
+            {
+                if (_disposed || reservedSerial != _playbackSerial || _pcmData.Length == 0 || !_format.IsValid)
+                {
+                    return;
+                }
+
                 var alignedStart = _format.MillisecondsToAlignedByteOffset(positionMs, _pcmData.Length);
                 _startByte = alignedStart;
                 _writtenBytes = alignedStart;
                 _pausedByte = alignedStart;
                 _isPaused = false;
-                _pauseGate.Set();
+                SetPauseGateQuietly(set: true);
 
                 if (alignedStart >= _pcmData.Length)
                 {
@@ -126,19 +138,16 @@ namespace AssetStudio.Avalonia.Services.Audio
                 {
                     _isCompleted = false;
                     _isPlaying = true;
-                    var serial = ++_playbackSerial;
-                    var request = new PlaybackRequest(serial, _format, _pcmData, alignedStart);
-                    threadToStart = new Thread(() => PlaybackLoop(request))
+                    var request = new PlaybackRequest(reservedSerial, _format, _pcmData, alignedStart);
+                    var threadToStart = new Thread(() => PlaybackLoop(request))
                     {
                         IsBackground = true,
                         Name = $"PCM Preview ({_backendName})"
                     };
                     _playThread = threadToStart;
+                    threadToStart.Start();
                 }
             }
-
-            FlushQuietly(previousSink);
-            threadToStart?.Start();
         }
 
         public void Pause()
@@ -155,14 +164,15 @@ namespace AssetStudio.Avalonia.Services.Audio
                 // so non-native-pause sinks (PulseAudio/ALSA) rewind accurately on resume.
                 _pausedByte = _format.AlignByteOffset(ComputeEffectiveBytePositionLocked(), _pcmData.Length);
                 _isPaused = true;
-                _pauseGate.Reset();
+                SetPauseGateQuietly(set: false);
                 sinkToPause = _activeSink;
             }
 
             if (sinkToPause != null)
             {
                 try { sinkToPause.Pause(); }
-                catch (Exception ex) when (ex is not ObjectDisposedException)
+                catch (ObjectDisposedException) { }
+                catch (Exception ex)
                 {
                     Logger.Warning($"PCM audio sink pause failed: {ex.Message}");
                 }
@@ -180,14 +190,15 @@ namespace AssetStudio.Avalonia.Services.Audio
                 }
 
                 _isPaused = false;
-                _pauseGate.Set();
+                SetPauseGateQuietly(set: true);
                 sinkToResume = _activeSink;
             }
 
             if (sinkToResume != null)
             {
                 try { sinkToResume.Resume(); }
-                catch (Exception ex) when (ex is not ObjectDisposedException)
+                catch (ObjectDisposedException) { }
+                catch (Exception ex)
                 {
                     Logger.Warning($"PCM audio sink resume failed: {ex.Message}");
                 }
@@ -268,7 +279,8 @@ namespace AssetStudio.Avalonia.Services.Audio
             if (sink != null && sink.SupportsNativeVolume)
             {
                 try { sink.SetVolume(clamped / 100f); }
-                catch (Exception ex) when (ex is not ObjectDisposedException)
+                catch (ObjectDisposedException) { }
+                catch (Exception ex)
                 {
                     Logger.Warning($"PCM audio sink set volume failed: {ex.Message}");
                 }
@@ -297,7 +309,25 @@ namespace AssetStudio.Avalonia.Services.Audio
                 try { playThread.Join(TimeSpan.FromMilliseconds(500)); } catch { }
             }
 
-            _pauseGate.Dispose();
+            try { _pauseGate.Dispose(); } catch (ObjectDisposedException) { }
+        }
+
+        private void SetPauseGateQuietly(bool set)
+        {
+            try
+            {
+                if (set)
+                {
+                    _pauseGate.Set();
+                }
+                else
+                {
+                    _pauseGate.Reset();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         private IPcmStreamSink? CancelPlaybackLocked(out Thread? thread)
@@ -309,7 +339,7 @@ namespace AssetStudio.Avalonia.Services.Audio
             _playThread = null;
             _isPlaying = false;
             _isPaused = false;
-            _pauseGate.Set();
+            SetPauseGateQuietly(set: true);
             return sink;
         }
 
@@ -360,6 +390,11 @@ namespace AssetStudio.Avalonia.Services.Audio
             IPcmStreamSink? sink = null;
             try
             {
+                if (!IsGenerationCurrent(request.Serial))
+                {
+                    return;
+                }
+
                 sink = _sinkFactory(request.Format);
                 if (sink == null)
                 {
@@ -390,7 +425,8 @@ namespace AssetStudio.Avalonia.Services.Audio
                 if (sink.SupportsNativeVolume)
                 {
                     try { sink.SetVolume(currentVolume / 100f); }
-                    catch (Exception ex) when (ex is not ObjectDisposedException)
+                    catch (ObjectDisposedException) { return; }
+                    catch (Exception ex)
                     {
                         Logger.Warning($"PCM audio sink initial volume update failed: {ex.Message}");
                     }
@@ -467,19 +503,22 @@ namespace AssetStudio.Avalonia.Services.Audio
                         {
                             lastAppliedNativeVolume = vol;
                             try { sink.SetVolume(vol / 100f); }
-                            catch (Exception ex) when (ex is not ObjectDisposedException)
+                            catch (ObjectDisposedException) { break; }
+                            catch (Exception ex)
                             {
                                 Logger.Warning($"PCM audio sink volume update failed: {ex.Message}");
                             }
                         }
 
-                        wrote = sink.Write(sourceSpan);
+                        try { wrote = sink.Write(sourceSpan); }
+                        catch (ObjectDisposedException) { break; }
                     }
                     else
                     {
                         var destSpan = gainBuffer.AsSpan(0, count);
                         PcmSampleConverter.ApplyGain(sourceSpan, destSpan, request.Format.BitsPerSample, vol / 100f);
-                        wrote = sink.Write(destSpan);
+                        try { wrote = sink.Write(destSpan); }
+                        catch (ObjectDisposedException) { break; }
                     }
 
                     if (!wrote)
@@ -494,7 +533,8 @@ namespace AssetStudio.Avalonia.Services.Audio
                 if (offset >= totalLength && IsGenerationCurrent(request.Serial))
                 {
                     try { sink.Drain(); }
-                    catch (Exception ex) when (ex is not ObjectDisposedException)
+                    catch (ObjectDisposedException) { }
+                    catch (Exception ex)
                     {
                         Logger.Warning($"PCM audio sink drain failed: {ex.Message}");
                     }
@@ -585,7 +625,8 @@ namespace AssetStudio.Avalonia.Services.Audio
             if (_sink.SupportsNativeVolume)
             {
                 try { _sink.SetVolume(_volume); }
-                catch (Exception ex) when (ex is not ObjectDisposedException)
+                catch (ObjectDisposedException) { }
+                catch (Exception ex)
                 {
                     Logger.Warning($"Streaming audio sink initial volume update failed: {ex.Message}");
                 }
@@ -612,7 +653,8 @@ namespace AssetStudio.Avalonia.Services.Audio
             if (_sink.SupportsNativeVolume)
             {
                 try { _sink.SetVolume(clamped); }
-                catch (Exception ex) when (ex is not ObjectDisposedException)
+                catch (ObjectDisposedException) { }
+                catch (Exception ex)
                 {
                     Logger.Warning($"Streaming audio sink set volume failed: {ex.Message}");
                 }
@@ -632,7 +674,8 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
 
             try { _sink.Pause(); }
-            catch (Exception ex) when (ex is not ObjectDisposedException)
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
             {
                 Logger.Warning($"Streaming audio sink pause failed: {ex.Message}");
             }
@@ -652,7 +695,8 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
 
             try { _sink.Resume(); }
-            catch (Exception ex) when (ex is not ObjectDisposedException)
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
             {
                 Logger.Warning($"Streaming audio sink resume failed: {ex.Message}");
             }
@@ -675,7 +719,8 @@ namespace AssetStudio.Avalonia.Services.Audio
             }
 
             try { _sink.Flush(); }
-            catch (Exception ex) when (ex is not ObjectDisposedException)
+            catch (ObjectDisposedException) { }
+            catch (Exception ex)
             {
                 Logger.Warning($"Streaming audio sink flush failed: {ex.Message}");
             }
@@ -828,7 +873,8 @@ namespace AssetStudio.Avalonia.Services.Audio
                 bool wrote;
                 if (_sink.SupportsNativeVolume || volume >= 0.9999f)
                 {
-                    wrote = _sink.Write(chunk.AsSpan(0, alignedLen));
+                    try { wrote = _sink.Write(chunk.AsSpan(0, alignedLen)); }
+                    catch (ObjectDisposedException) { return; }
                 }
                 else
                 {
@@ -838,7 +884,8 @@ namespace AssetStudio.Avalonia.Services.Audio
                     }
 
                     PcmSampleConverter.ApplyGain(chunk.AsSpan(0, alignedLen), scaledBuffer.AsSpan(0, alignedLen), 16, volume);
-                    wrote = _sink.Write(scaledBuffer.AsSpan(0, alignedLen));
+                    try { wrote = _sink.Write(scaledBuffer.AsSpan(0, alignedLen)); }
+                    catch (ObjectDisposedException) { return; }
                 }
 
                 if (wrote)

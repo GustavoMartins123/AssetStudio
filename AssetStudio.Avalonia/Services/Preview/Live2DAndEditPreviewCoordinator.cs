@@ -436,6 +436,10 @@ internal sealed class Live2DAndEditPreviewCoordinator
                 _host.OpenFolder(result.OutputDirectory);
             }
         }
+        catch (OperationCanceledException)
+        {
+            _host.UpdateStatus("Mesh GLB reimport cancelled.");
+        }
         catch (Exception ex)
         {
             Logger.Error("Error creating verified Mesh edited copy", ex);
@@ -602,6 +606,10 @@ internal sealed class Live2DAndEditPreviewCoordinator
             {
                 _host.OpenFolder(result.OutputDirectory);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _host.UpdateStatus("TextAsset copy edit cancelled.");
         }
         catch (Exception ex)
         {
@@ -772,6 +780,10 @@ internal sealed class Live2DAndEditPreviewCoordinator
             {
                 _host.OpenFolder(result.OutputDirectory);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _host.UpdateStatus("Texture2D copy edit cancelled.");
         }
         catch (Exception ex)
         {
@@ -973,6 +985,10 @@ internal sealed class Live2DAndEditPreviewCoordinator
             {
                 _host.OpenFolder(result.OutputDirectory);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _host.UpdateStatus("MonoBehaviour field edit cancelled.");
         }
         catch (Exception ex)
         {

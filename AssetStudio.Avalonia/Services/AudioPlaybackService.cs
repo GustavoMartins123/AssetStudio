@@ -533,7 +533,7 @@ namespace AssetStudio.Avalonia.Services
         private bool _ownsTempPath;
         private string? _assetId;
         private int _volume = 80;
-        private bool _disposed;
+        private volatile bool _disposed;
 
         public AudioPlaybackService(
             IEnumerable<IAudioPreviewBackendFactory> factories,
@@ -730,7 +730,10 @@ namespace AssetStudio.Avalonia.Services
             CancellationToken externalCancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(prepareSource);
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+            }
 
             if (!IsExecutionContextCurrent(executionContext, readCurrentContext, externalCancellationToken))
             {
@@ -745,6 +748,12 @@ namespace AssetStudio.Avalonia.Services
             long session;
             lock (_gate)
             {
+                if (_disposed)
+                {
+                    loadCts.Dispose();
+                    throw new ObjectDisposedException(nameof(AudioPlaybackService));
+                }
+
                 session = Interlocked.Increment(ref _sessionId);
                 _loadCts = loadCts;
                 _assetId = assetId;
@@ -788,6 +797,14 @@ namespace AssetStudio.Avalonia.Services
                         return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
                     }
 
+                    lock (_gate)
+                    {
+                        if (_disposed || session != Interlocked.Read(ref _sessionId))
+                        {
+                            return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                        }
+                    }
+
                     var path = MediaTempFiles.CreateUniquePath(tempDirectory, TempFilePrefix, source.Extension);
                     try
                     {
@@ -799,7 +816,9 @@ namespace AssetStudio.Avalonia.Services
                         throw;
                     }
 
-                    if (token.IsCancellationRequested || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
+                    if (_disposed
+                        || token.IsCancellationRequested
+                        || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                     {
                         MediaTempFiles.TryDeleteNow(path);
                         token.ThrowIfCancellationRequested();
@@ -826,7 +845,8 @@ namespace AssetStudio.Avalonia.Services
 
                 lock (_gate)
                 {
-                    if (session != Interlocked.Read(ref _sessionId)
+                    if (_disposed
+                        || session != Interlocked.Read(ref _sessionId)
                         || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                     {
                         return AudioPreviewResult.Cancelled;
@@ -891,7 +911,8 @@ namespace AssetStudio.Avalonia.Services
                     var adopted = candidate;
                     lock (_gate)
                     {
-                        if (session != Interlocked.Read(ref _sessionId)
+                        if (_disposed
+                            || session != Interlocked.Read(ref _sessionId)
                             || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                         {
                             return AudioPreviewResult.Cancelled;
@@ -973,6 +994,12 @@ namespace AssetStudio.Avalonia.Services
             CancellationTokenSource? previous;
             lock (_gate)
             {
+                if (_disposed)
+                {
+                    playCts.Dispose();
+                    return AudioPreviewResult.Cancelled;
+                }
+
                 backend = _backend;
                 session = Interlocked.Read(ref _sessionId);
                 previous = _playCts;
@@ -1137,12 +1164,16 @@ namespace AssetStudio.Avalonia.Services
 
         public void Dispose()
         {
-            if (_disposed)
+            lock (_gate)
             {
-                return;
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
             }
 
-            _disposed = true;
             Reset();
         }
 
@@ -1173,7 +1204,7 @@ namespace AssetStudio.Avalonia.Services
 
         private bool IsCurrent(long session, CancellationToken token)
         {
-            return !token.IsCancellationRequested && session == Interlocked.Read(ref _sessionId);
+            return !_disposed && !token.IsCancellationRequested && session == Interlocked.Read(ref _sessionId);
         }
 
         private static bool IsExecutionContextCurrent(

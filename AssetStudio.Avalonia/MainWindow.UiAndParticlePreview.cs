@@ -235,51 +235,82 @@ public partial class MainWindow
         TryApplyPendingWorkspaceTabPostLoadState();
     }
 
-    private bool TryOpenUiOrParticlePreviewForNonMeshGameObjectBackground(
+    private async Task<bool> TryOpenUiOrParticlePreviewForNonMeshGameObjectBackgroundAsync(
         AssetItem assetItem, GameObject rootGo, long requestId, long previewVersion, CancellationToken token)
     {
         var capturedToken = CaptureCurrentExecutionToken();
         var coordinator = GetUiParticleCoordinator();
-        var prepared = coordinator.TryPrepareNonMeshPreview(rootGo, token);
+        var prepared = await coordinator.TryPrepareNonMeshPreviewAsync(rootGo, token).ConfigureAwait(false);
+
         if (prepared.ParticleDocument != null)
         {
+            var particleDocument = prepared.ParticleDocument;
             Dispatcher.UIThread.Post(() =>
             {
                 if (IsWindowClosingOrClosed
                     || !IsPreviewRequestCurrent(requestId, previewVersion, token)
                     || !IsExecutionTokenCurrentForActiveContext(capturedToken))
                 {
-                    prepared.ParticleDocument.Dispose();
+                    particleDocument.Dispose();
                     return;
                 }
-                _2dAnimWasPlayingBeforeTabSwitch = false; CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
-                VideoReset(); AudioReset(); ResetNonMeshPreviewOverlays(); ClearCurrentPreviewAssetPins();
-                ActivateInteractivePreviewSurface(PreviewSurfaceKind.ParticleSystem, assetItem);
-                coordinator.CommitNonMeshParticlePreview(prepared.ParticleRoot!, prepared.ParticleDocument, assetItem.Name);
-                StartParticleAnimationLoop();
-                TryApplyPendingWorkspaceTabPostLoadState();
+
+                var committed = false;
+                try
+                {
+                    _2dAnimWasPlayingBeforeTabSwitch = false; CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
+                    VideoReset(); AudioReset(); ResetNonMeshPreviewOverlays(); ClearCurrentPreviewAssetPins();
+                    ActivateInteractivePreviewSurface(PreviewSurfaceKind.ParticleSystem, assetItem);
+                    coordinator.CommitNonMeshParticlePreview(prepared.ParticleRoot!, particleDocument, assetItem.Name);
+                    committed = true;
+                    StartParticleAnimationLoop();
+                    TryApplyPendingWorkspaceTabPostLoadState();
+                }
+                finally
+                {
+                    if (!committed)
+                    {
+                        particleDocument.Dispose();
+                    }
+                }
             });
             return true;
         }
+
         if (prepared.UiDocument != null)
         {
+            var uiDocument = prepared.UiDocument;
             Dispatcher.UIThread.Post(() =>
             {
                 if (IsWindowClosingOrClosed
                     || !IsPreviewRequestCurrent(requestId, previewVersion, token)
                     || !IsExecutionTokenCurrentForActiveContext(capturedToken))
                 {
-                    prepared.UiDocument.Dispose();
+                    uiDocument.Dispose();
                     return;
                 }
-                _2dAnimWasPlayingBeforeTabSwitch = false; CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
-                VideoReset(); AudioReset(); ResetNonMeshPreviewOverlays(); ClearCurrentPreviewAssetPins();
-                ActivateInteractivePreviewSurface(PreviewSurfaceKind.UiCanvas, assetItem);
-                coordinator.CommitNonMeshUiPreview(prepared.UiRoot!, prepared.UiDocument, assetItem.Name);
-                TryApplyPendingWorkspaceTabPostLoadState();
+
+                var committed = false;
+                try
+                {
+                    _2dAnimWasPlayingBeforeTabSwitch = false; CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
+                    VideoReset(); AudioReset(); ResetNonMeshPreviewOverlays(); ClearCurrentPreviewAssetPins();
+                    ActivateInteractivePreviewSurface(PreviewSurfaceKind.UiCanvas, assetItem);
+                    coordinator.CommitNonMeshUiPreview(prepared.UiRoot!, uiDocument, assetItem.Name);
+                    committed = true;
+                    TryApplyPendingWorkspaceTabPostLoadState();
+                }
+                finally
+                {
+                    if (!committed)
+                    {
+                        uiDocument.Dispose();
+                    }
+                }
             });
             return true;
         }
+
         return false;
     }
 

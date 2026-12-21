@@ -73,9 +73,9 @@ namespace AssetStudio.Avalonia.Controls
                     previousHandle = _activeHandle;
                     _activeHandle = null;
                     nextGeneration = ++_generation;
+                    onReset?.Invoke();
                 }
 
-                onReset?.Invoke();
                 return nextGeneration;
             }
 
@@ -87,9 +87,9 @@ namespace AssetStudio.Avalonia.Controls
                     previousHandle = _activeHandle;
                     _activeHandle = null;
                     nextGeneration = ++_generation;
+                    onDetached?.Invoke();
                 }
 
-                onDetached?.Invoke();
                 return nextGeneration;
             }
 
@@ -137,12 +137,8 @@ namespace AssetStudio.Avalonia.Controls
                     else
                     {
                         committed = true;
+                        onCommitted?.Invoke();
                     }
-                }
-
-                if (committed)
-                {
-                    onCommitted?.Invoke();
                 }
 
                 return committed;
@@ -162,9 +158,72 @@ namespace AssetStudio.Avalonia.Controls
             }
         }
 
+        private sealed class VideoRendererSlot
+        {
+            public readonly IVideoRenderer Renderer;
+            private int _refCount = 1;
+
+            public VideoRendererSlot(IVideoRenderer renderer)
+            {
+                Renderer = renderer;
+            }
+
+            public bool TryAcquire()
+            {
+                while (true)
+                {
+                    var current = Volatile.Read(ref _refCount);
+                    if (current <= 0)
+                    {
+                        return false;
+                    }
+
+                    if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            public void Release()
+            {
+                if (Interlocked.Decrement(ref _refCount) != 0)
+                {
+                    return;
+                }
+
+                if (Renderer is IDisposable disposable)
+                {
+                    if (Dispatcher.UIThread.CheckAccess())
+                    {
+                        disposable.Dispose();
+                    }
+                    else
+                    {
+                        Dispatcher.UIThread.Post(disposable.Dispose);
+                    }
+                }
+            }
+        }
+
+        private sealed class PendingSeekRequest
+        {
+            public PendingSeekRequest(PlayerHandle handle, long seekGeneration, float percent)
+            {
+                Handle = handle;
+                SeekGeneration = seekGeneration;
+                Percent = percent;
+            }
+
+            public PlayerHandle Handle { get; }
+            public long SeekGeneration { get; }
+            public float Percent { get; }
+        }
+
         private readonly VideoPlaybackTimelineTracker _timeline = new();
         private readonly HandleGenerationSlot<PlayerHandle> _handleSlot = new();
         private readonly object _mediaStateLock = new();
+        private readonly object _pendingSeekLock = new();
         private readonly object _commandLock = new();
         private readonly Queue<PlayerCommand> _commandQueue = new();
         private readonly object _openCtsLock = new();
@@ -173,7 +232,7 @@ namespace AssetStudio.Avalonia.Controls
         private int _commandPumpRunning;
         private bool _lastEnqueuedWasSeek;
         private PlayerHandle? _lastEnqueuedSeekHandle;
-        private IVideoRenderer? _videoRenderer;
+        private VideoRendererSlot? _videoRendererSlot;
         private Border? _videoBorder;
         private string? _currentMediaPath;
         private volatile bool _hasMediaLoaded;
@@ -183,8 +242,7 @@ namespace AssetStudio.Avalonia.Controls
         private Func<int, int, IAudioPlayer?>? _audioPlayerFactoryFunc;
         private bool _autoPlayCached;
         private bool _frameRenderErrorLogged;
-        private float _pendingSeekPercent = float.NaN;
-        private long _pendingSeekGeneration;
+        private PendingSeekRequest? _pendingSeek;
 
         public static readonly StyledProperty<int> VolumeProperty =
             AvaloniaProperty.Register<VideoPlayerControl, int>(nameof(Volume), defaultValue: 100);
@@ -495,7 +553,7 @@ namespace AssetStudio.Avalonia.Controls
 
                 if (!string.IsNullOrEmpty(Source))
                 {
-                    _ = OpenAsync(Source);
+                    AsyncTaskObserver.Observe(OpenAsync(Source), "VideoPlayerControl.InitializeOpen");
                 }
             }
             catch (Exception ex)
@@ -504,18 +562,56 @@ namespace AssetStudio.Avalonia.Controls
             }
         }
 
+        private VideoRendererSlot? AcquireVideoRendererSlot()
+        {
+            while (true)
+            {
+                var slot = Volatile.Read(ref _videoRendererSlot);
+                if (slot == null)
+                {
+                    return null;
+                }
+
+                if (slot.TryAcquire())
+                {
+                    return slot;
+                }
+            }
+        }
+
+        private void ClearVideoRenderer()
+        {
+            var slot = AcquireVideoRendererSlot();
+            if (slot == null)
+            {
+                return;
+            }
+
+            try
+            {
+                slot.Renderer.Clear();
+            }
+            finally
+            {
+                slot.Release();
+            }
+        }
+
+        private void DisposeVideoRenderer()
+        {
+            var previousSlot = Interlocked.Exchange(ref _videoRendererSlot, null);
+            previousSlot?.Release();
+        }
+
         private void SetupVideoRenderer()
         {
             if (_videoBorder == null)
                 return;
 
-            if (_videoRenderer != null)
-            {
-                (_videoRenderer as IDisposable)?.Dispose();
-                _videoRenderer = null;
-            }
+            DisposeVideoRenderer();
 
             _videoBorder.Child = null;
+            IVideoRenderer? newRenderer = null;
             Control? rendererControl = null;
 
             try
@@ -523,20 +619,20 @@ namespace AssetStudio.Avalonia.Controls
                 switch (RenderingMode)
                 {
                     case VideoRenderingMode.Cpu:
-                        _videoRenderer = new CpuVideoRenderer();
-                        rendererControl = (Control)_videoRenderer;
+                        newRenderer = new CpuVideoRenderer();
+                        rendererControl = (Control)newRenderer;
                         break;
                     case VideoRenderingMode.OpenGL:
                         try
                         {
-                            _videoRenderer = new OpenGLVideoRenderer();
-                            rendererControl = (Control)_videoRenderer;
+                            newRenderer = new OpenGLVideoRenderer();
+                            rendererControl = (Control)newRenderer;
                         }
                         catch (Exception ex)
                         {
                             Logger.Warning($"OpenGL video renderer failed to initialize, falling back to CPU: {ex.Message}");
-                            _videoRenderer = new CpuVideoRenderer();
-                            rendererControl = (Control)_videoRenderer;
+                            newRenderer = new CpuVideoRenderer();
+                            rendererControl = (Control)newRenderer;
                         }
                         break;
                 }
@@ -544,8 +640,13 @@ namespace AssetStudio.Avalonia.Controls
             catch (Exception ex)
             {
                 Logger.Warning($"Failed to setup video renderer, falling back to CPU: {ex.Message}");
-                _videoRenderer = new CpuVideoRenderer();
-                rendererControl = (Control)_videoRenderer;
+                newRenderer = new CpuVideoRenderer();
+                rendererControl = (Control)newRenderer;
+            }
+
+            if (newRenderer != null)
+            {
+                Volatile.Write(ref _videoRendererSlot, new VideoRendererSlot(newRenderer));
             }
 
             if (rendererControl != null)
@@ -554,11 +655,11 @@ namespace AssetStudio.Avalonia.Controls
                 rendererControl.VerticalAlignment = VerticalAlignment.Stretch;
                 _videoBorder.Child = rendererControl;
 
-                if (_videoRenderer is CpuVideoRenderer cpuVideoRenderer)
+                if (newRenderer is CpuVideoRenderer cpuVideoRenderer)
                 {
                     cpuVideoRenderer.Stretch = VideoStretch;
                 }
-                else if (_videoRenderer is OpenGLVideoRenderer openGLVideoRenderer)
+                else if (newRenderer is OpenGLVideoRenderer openGLVideoRenderer)
                 {
                     openGLVideoRenderer.Stretch = VideoStretch;
                 }
@@ -572,7 +673,7 @@ namespace AssetStudio.Avalonia.Controls
                 string? text = e.NewValue as string;
                 if (!string.IsNullOrEmpty(text) && _isInitialized)
                 {
-                    _ = OpenAsync(text);
+                    AsyncTaskObserver.Observe(OpenAsync(text), "VideoPlayerControl.SourceChangedOpen");
                 }
             }
             else if (e.Property == VideoBackgroundProperty)
@@ -586,11 +687,12 @@ namespace AssetStudio.Avalonia.Controls
             {
                 if (e.NewValue is Stretch stretch)
                 {
-                    if (_videoRenderer is CpuVideoRenderer cpuVideoRenderer)
+                    var renderer = Volatile.Read(ref _videoRendererSlot)?.Renderer;
+                    if (renderer is CpuVideoRenderer cpuVideoRenderer)
                     {
                         cpuVideoRenderer.Stretch = stretch;
                     }
-                    else if (_videoRenderer is OpenGLVideoRenderer openGLVideoRenderer)
+                    else if (renderer is OpenGLVideoRenderer openGLVideoRenderer)
                     {
                         openGLVideoRenderer.Stretch = stretch;
                     }
@@ -675,7 +777,7 @@ namespace AssetStudio.Avalonia.Controls
             if (Dispatcher.UIThread.CheckAccess())
             {
                 PlaybackStopped?.Invoke(this, EventArgs.Empty);
-                _videoRenderer?.Clear();
+                ClearVideoRenderer();
             }
             else
             {
@@ -684,7 +786,7 @@ namespace AssetStudio.Avalonia.Controls
                     if (IsSenderActivePlayer(sender))
                     {
                         PlaybackStopped?.Invoke(this, EventArgs.Empty);
-                        _videoRenderer?.Clear();
+                        ClearVideoRenderer();
                     }
                 });
             }
@@ -750,7 +852,18 @@ namespace AssetStudio.Avalonia.Controls
                     return;
                 }
 
-                _videoRenderer?.RenderFrame(e.Data, e.Width, e.Height, e.Stride);
+                var rendererSlot = AcquireVideoRendererSlot();
+                if (rendererSlot != null)
+                {
+                    try
+                    {
+                        rendererSlot.Renderer.RenderFrame(e.Data, e.Width, e.Height, e.Stride);
+                    }
+                    finally
+                    {
+                        rendererSlot.Release();
+                    }
+                }
 
                 if (Volatile.Read(ref handle.State) == 1)
                 {
@@ -778,7 +891,10 @@ namespace AssetStudio.Avalonia.Controls
         private long BeginOpenGeneration(CancellationToken externalToken, out CancellationTokenSource ownedOpenCts)
         {
             _frameRenderErrorLogged = false;
-            Volatile.Write(ref _pendingSeekPercent, float.NaN);
+            lock (_pendingSeekLock)
+            {
+                _pendingSeek = null;
+            }
             _timeline.Reset(0L);
             ClearQueuedCommands();
 
@@ -1055,7 +1171,10 @@ namespace AssetStudio.Avalonia.Controls
 
         public void Stop()
         {
-            Volatile.Write(ref _pendingSeekPercent, float.NaN);
+            lock (_pendingSeekLock)
+            {
+                _pendingSeek = null;
+            }
             var handle = _handleSlot.ActiveHandle;
             if (handle != null && Volatile.Read(ref handle.State) == 1)
             {
@@ -1075,11 +1194,11 @@ namespace AssetStudio.Avalonia.Controls
 
             if (Dispatcher.UIThread.CheckAccess())
             {
-                _videoRenderer?.Clear();
+                ClearVideoRenderer();
             }
             else
             {
-                Dispatcher.UIThread.Post(() => _videoRenderer?.Clear());
+                Dispatcher.UIThread.Post(ClearVideoRenderer);
             }
         }
 
@@ -1090,7 +1209,10 @@ namespace AssetStudio.Avalonia.Controls
         /// </summary>
         public void ResetMedia(Action? onTeardownCompleted = null)
         {
-            Volatile.Write(ref _pendingSeekPercent, float.NaN);
+            lock (_pendingSeekLock)
+            {
+                _pendingSeek = null;
+            }
             _timeline.Reset(0L);
             CancelOpenGeneration();
             ClearQueuedCommands();
@@ -1107,11 +1229,11 @@ namespace AssetStudio.Avalonia.Controls
 
             if (Dispatcher.UIThread.CheckAccess())
             {
-                _videoRenderer?.Clear();
+                ClearVideoRenderer();
             }
             else
             {
-                Dispatcher.UIThread.Post(() => _videoRenderer?.Clear());
+                Dispatcher.UIThread.Post(ClearVideoRenderer);
             }
         }
 
@@ -1149,8 +1271,16 @@ namespace AssetStudio.Avalonia.Controls
                 : 0L;
             var seekGen = _timeline.BeginSeek(targetMs);
 
-            Volatile.Write(ref _pendingSeekGeneration, seekGen);
-            Volatile.Write(ref _pendingSeekPercent, clamped);
+            lock (_pendingSeekLock)
+            {
+                if (!ReferenceEquals(_handleSlot.ActiveHandle, handle) || Volatile.Read(ref handle.State) != 1)
+                {
+                    return;
+                }
+
+                _pendingSeek = new PendingSeekRequest(handle, seekGen, clamped);
+            }
+
             var seq = Interlocked.Increment(ref _commandSequence);
             EnqueueCommand(new PlayerCommand(PlayerCommandKind.Seek, handle, seq, Completion: null));
         }
@@ -1347,17 +1477,23 @@ namespace AssetStudio.Avalonia.Controls
                     break;
 
                 case PlayerCommandKind.Seek:
-                    var target = Interlocked.Exchange(ref _pendingSeekPercent, float.NaN);
-                    if (float.IsNaN(target))
+                    PendingSeekRequest? pending;
+                    lock (_pendingSeekLock)
                     {
-                        break;
+                        if (!ReferenceEquals(_handleSlot.ActiveHandle, handle)
+                            || Volatile.Read(ref handle.State) != 1
+                            || _pendingSeek == null
+                            || !ReferenceEquals(_pendingSeek.Handle, handle))
+                        {
+                            break;
+                        }
+
+                        pending = _pendingSeek;
+                        _pendingSeek = null;
                     }
 
-                    var currentSeekGen = Volatile.Read(ref _pendingSeekGeneration);
-                    if (!ReferenceEquals(_handleSlot.ActiveHandle, handle) || Volatile.Read(ref handle.State) != 1)
-                    {
-                        break;
-                    }
+                    var target = pending.Percent;
+                    var currentSeekGen = pending.SeekGeneration;
 
                     await WaitForPendingStopAsync(handle).ConfigureAwait(false);
                     if (!ReferenceEquals(_handleSlot.ActiveHandle, handle) || Volatile.Read(ref handle.State) != 1)
@@ -1441,11 +1577,7 @@ namespace AssetStudio.Avalonia.Controls
         {
             ResetMedia();
 
-            if (_videoRenderer != null)
-            {
-                (_videoRenderer as IDisposable)?.Dispose();
-                _videoRenderer = null;
-            }
+            DisposeVideoRenderer();
 
             _isInitialized = false;
         }

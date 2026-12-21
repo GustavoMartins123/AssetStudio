@@ -1159,6 +1159,7 @@ public sealed class UiAndParticlePreviewCoordinator
     public void CommitSceneHierarchyUiPreview(SceneUiPreviewPreparationResult prepared)
     {
         var host = RequireHost();
+        bool documentLoaded = false;
         try
         {
             var uiVm = host.GetUiCanvasPreview();
@@ -1172,10 +1173,16 @@ public sealed class UiAndParticlePreviewCoordinator
                 .ToList();
             uiVm.SetTargetOptions(uiOptions, prepared.SelectedIndex);
             uiVm.LoadDocument(prepared.Document);
+            documentLoaded = true;
             host.StatusStripUpdate($"UI Preview: {prepared.Document.Title} ({uiVm.StatusSummary})");
         }
         catch (Exception ex)
         {
+            if (!documentLoaded)
+            {
+                prepared.Document.Dispose();
+            }
+
             host.GetLogger().Log(LoggerEvent.Warning, $"Scene UI preview failed for '{prepared.TargetNodeName}': {ex.Message}");
             host.StatusStripUpdate($"UI preview failed: {ex.Message}");
         }
@@ -1314,6 +1321,7 @@ public sealed class UiAndParticlePreviewCoordinator
     public void CommitSceneHierarchyParticlePreview(SceneParticlePreviewPreparationResult prepared)
     {
         var host = RequireHost();
+        bool documentLoaded = false;
         try
         {
             var particleVm = host.GetParticleSystemPreview();
@@ -1327,11 +1335,17 @@ public sealed class UiAndParticlePreviewCoordinator
                 .ToList();
             particleVm.SetTargetOptions(fxOptions, prepared.SelectedIndex);
             particleVm.LoadDocument(prepared.Document);
+            documentLoaded = true;
             host.StartParticleAnimationLoop();
             host.StatusStripUpdate($"ParticleSystem Preview: {prepared.Document.Title} ({particleVm.StatusSummary})");
         }
         catch (Exception ex)
         {
+            if (!documentLoaded)
+            {
+                prepared.Document.Dispose();
+            }
+
             host.GetLogger().Log(LoggerEvent.Warning, $"Scene ParticleSystem preview failed for '{prepared.TargetNodeName}': {ex.Message}");
             host.StatusStripUpdate($"ParticleSystem preview failed: {ex.Message}");
         }
@@ -1473,6 +1487,30 @@ public sealed class UiAndParticlePreviewCoordinator
         }
     }
 
+    public bool CanPossiblyPreviewNonMesh(GameObject rootGo, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+
+        var particleRoot = UiAndParticleSceneLoader.MaterializeSubtreeOnly(
+            rootGo,
+            walkUpToCanvas: false,
+            walkUpToParticleRoot: true,
+            token) ?? rootGo;
+
+        if (ParticleSystemPreviewBuilder.CanPreviewObject(particleRoot, CreateParticleAssetResolver()))
+        {
+            return true;
+        }
+
+        var uiRoot = UiAndParticleSceneLoader.MaterializeSubtreeOnly(
+            rootGo,
+            walkUpToCanvas: true,
+            walkUpToParticleRoot: false,
+            token) ?? rootGo;
+
+        return UiCanvasPreviewBuilder.CanPreviewAsUi(uiRoot);
+    }
+
     public NonMeshPreviewPreparationResult TryPrepareNonMeshPreview(GameObject rootGo, CancellationToken token)
         => TryPrepareNonMeshPreviewAsync(rootGo, token).GetAwaiter().GetResult();
 
@@ -1553,7 +1591,15 @@ public sealed class UiAndParticlePreviewCoordinator
         _activeUiExportName = !string.IsNullOrWhiteSpace(rootGo?.m_Name) ? rootGo.m_Name : fallbackName;
         _activeUiTargets.Clear();
         uiVm.SetTargetOptions(Array.Empty<UiPreviewTargetOption>());
-        uiVm.LoadDocument(doc);
+        try
+        {
+            uiVm.LoadDocument(doc);
+        }
+        catch
+        {
+            doc.Dispose();
+            throw;
+        }
         host.StatusStripUpdate($"UI Preview: {doc.Title} ({uiVm.StatusSummary})");
     }
 
@@ -1565,7 +1611,15 @@ public sealed class UiAndParticlePreviewCoordinator
         _activeParticleExportName = !string.IsNullOrWhiteSpace(rootGo?.m_Name) ? rootGo.m_Name : fallbackName;
         _activeParticleTargets.Clear();
         particleVm.SetTargetOptions(Array.Empty<ParticlePreviewTargetOption>());
-        particleVm.LoadDocument(doc);
+        try
+        {
+            particleVm.LoadDocument(doc);
+        }
+        catch
+        {
+            doc.Dispose();
+            throw;
+        }
         host.StatusStripUpdate($"ParticleSystem Preview: {doc.Title} ({particleVm.StatusSummary})");
     }
 
