@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.Preview;
 using AssetStudio.Avalonia.ViewModels;
 
@@ -47,6 +48,12 @@ public partial class MainWindow : IAudioVideoPreviewHost
         string? readyInfoText = null, bool defaultLoop = false) =>
         AudioVideoPreview.PreviewEmbeddedVideoBytes(assetItem, title, videoBytes, assetIdKey, extension, formatLabel, resolutionText, frameRateText, audioText, readyInfoText, defaultLoop);
 
+    internal void PreviewExternalVideoFile(
+        AssetItem? assetItem, string title, string filePath, string assetIdKey, string extension,
+        string formatLabel, string resolutionText, string frameRateText, string audioText,
+        string? readyInfoText = null, bool defaultLoop = false) =>
+        AudioVideoPreview.PreviewExternalVideoFile(assetItem, title, filePath, assetIdKey, extension, formatLabel, resolutionText, frameRateText, audioText, readyInfoText, defaultLoop);
+
     private void PreviewVideoPlayer(AssetItem assetItem, VideoPlayer m_VideoPlayer)
     {
         if (m_VideoPlayer.m_VideoClip.TryGet(out var m_VideoClip) && m_VideoClip != null) AudioVideoPreview.PreviewVideoPlayerWithClip(assetItem, m_VideoPlayer, m_VideoClip);
@@ -62,10 +69,18 @@ public partial class MainWindow : IAudioVideoPreviewHost
 
     private void FfmpegVideoPlayer_MediaEnded(object? sender, EventArgs e)
     {
+        var capturedToken = CaptureCurrentExecutionToken();
         Dispatcher.UIThread.Post(async () =>
         {
             try
             {
+                if (IsWindowClosingOrClosed
+                    || _tabSuspensionCoordinator.IsSuspended
+                    || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+                {
+                    return;
+                }
+
                 if (!AudioVideoPreview.TryBeginVideoLoopReopen(out var loopPath, out var sessionId)) { AudioVideoPreview.CompleteVideoMediaEndedStop(sessionId); return; }
                 var loopCts = CreateLinkedVideoSessionCts(forLoopReopen: true);
                 if (loopCts == null) return;
@@ -73,6 +88,14 @@ public partial class MainWindow : IAudioVideoPreviewHost
                 try { reopened = await FfmpegVideoPlayer.OpenAsync(loopPath, loopCts.Token); }
                 catch (OperationCanceledException) { return; }
                 finally { AudioVideoPreview.ReleaseLinkedVideoSessionCts(loopCts, forLoopReopen: true); }
+
+                if (IsWindowClosingOrClosed
+                    || _tabSuspensionCoordinator.IsSuspended
+                    || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+                {
+                    return;
+                }
+
                 AudioVideoPreview.FinishVideoLoopReopen(reopened, sessionId);
             }
             catch { AudioVideoPreview.HandleVideoMediaEndedError(); }
@@ -81,13 +104,14 @@ public partial class MainWindow : IAudioVideoPreviewHost
 
     private void SetVideoProgressBarPermilleSafe(double value)
     {
-        if (VideoProgressBar == null) return;
+        if (IsWindowClosingOrClosed || VideoProgressBar == null) return;
         _isUpdatingVideoProgress = true;
         try { VideoProgressBar.Value = value; } finally { _isUpdatingVideoProgress = false; }
     }
 
     private void ApplyVideoMetadataDisplayUi(VideoMetadataDisplay display)
     {
+        if (IsWindowClosingOrClosed) return;
         if (display.HideTextAndImageBoxes) { if (TextPreviewBox != null) TextPreviewBox.IsVisible = false; if (ImagePreviewBox != null) ImagePreviewBox.IsVisible = false; }
         if (VideoResolutionLabel != null) VideoResolutionLabel.Text = display.ResolutionText;
         if (VideoFrameRateLabel != null) VideoFrameRateLabel.Text = display.FrameRateText;
@@ -113,8 +137,22 @@ public partial class MainWindow : IAudioVideoPreviewHost
     long IAudioVideoPreviewHost.VideoPlayerPositionMs => FfmpegVideoPlayer?.Position ?? 0L;
     long IAudioVideoPreviewHost.VideoPlayerDurationMs => FfmpegVideoPlayer?.Duration ?? 0L;
     int IAudioVideoPreviewHost.VideoPlayerVolume { set { if (FfmpegVideoPlayer != null) FfmpegVideoPlayer.Volume = value; } }
-    void IAudioVideoPreviewHost.PostToUi(Action action) => Dispatcher.UIThread.Post(action);
-    void IAudioVideoPreviewHost.DispatchMediaPlaybackToUi(Action action) => DispatchMediaPlaybackToUi(action);
+    void IAudioVideoPreviewHost.PostToUi(Action action)
+    {
+        if (IsWindowClosingOrClosed) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!IsWindowClosingOrClosed) action();
+        });
+    }
+    void IAudioVideoPreviewHost.DispatchMediaPlaybackToUi(Action action)
+    {
+        if (IsWindowClosingOrClosed) return;
+        DispatchMediaPlaybackToUi(() =>
+        {
+            if (!IsWindowClosingOrClosed) action();
+        });
+    }
     void IAudioVideoPreviewHost.StatusStripUpdate(string text) => StatusStripUpdate(text);
     void IAudioVideoPreviewHost.LogWarning(string message) => logger.Log(LoggerEvent.Warning, message);
     void IAudioVideoPreviewHost.LogError(string message) => logger.Log(LoggerEvent.Error, message);
@@ -129,8 +167,8 @@ public partial class MainWindow : IAudioVideoPreviewHost
     void IAudioVideoPreviewHost.SeekVideoPlayer(float ratio) => FfmpegVideoPlayer?.Seek(ratio);
     void IAudioVideoPreviewHost.ResetVideoPlayerMedia(Action onTeardownCompleted) { if (FfmpegVideoPlayer != null) FfmpegVideoPlayer.ResetMedia(onTeardownCompleted); else onTeardownCompleted(); }
     void IAudioVideoPreviewHost.ApplyVideoMetadataUi(VideoMetadataDisplay display) => ApplyVideoMetadataDisplayUi(display);
-    void IAudioVideoPreviewHost.SetVideoTransportButtonsEnabled(bool? playEnabled, bool? stopEnabled) { if (playEnabled.HasValue && VideoPlayButton != null) VideoPlayButton.IsEnabled = playEnabled.Value; if (stopEnabled.HasValue && VideoStopButton != null) VideoStopButton.IsEnabled = stopEnabled.Value; }
-    void IAudioVideoPreviewHost.ShowVideoFallbackText(string text) { if (TextPreviewBox != null) { TextPreviewBox.Text = text; TextPreviewBox.IsVisible = true; } if (PreviewLabel != null) PreviewLabel.IsVisible = false; }
+    void IAudioVideoPreviewHost.SetVideoTransportButtonsEnabled(bool? playEnabled, bool? stopEnabled) { if (IsWindowClosingOrClosed) return; if (playEnabled.HasValue && VideoPlayButton != null) VideoPlayButton.IsEnabled = playEnabled.Value; if (stopEnabled.HasValue && VideoStopButton != null) VideoStopButton.IsEnabled = stopEnabled.Value; }
+    void IAudioVideoPreviewHost.ShowVideoFallbackText(string text) { if (IsWindowClosingOrClosed) return; if (TextPreviewBox != null) { TextPreviewBox.Text = text; TextPreviewBox.IsVisible = true; } if (PreviewLabel != null) PreviewLabel.IsVisible = false; }
     CancellationToken IAudioVideoPreviewHost.BeginAsyncPreviewRequest(out long requestId, out long previewVersion) => BeginAsyncPreviewRequest(out requestId, out previewVersion);
     bool IAudioVideoPreviewHost.IsPreviewRequestCurrent(long requestId, long previewVersion, CancellationToken token) => IsPreviewRequestCurrent(requestId, previewVersion, token);
     Task<string?> IAudioVideoPreviewHost.PickExportFolderDialogAsync(string title) => PickExportFolderDialogAsync(title);

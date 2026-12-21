@@ -12,17 +12,27 @@ public partial class MainWindow
 
     private void PreviewAnimatorGraph(AssetStudio.Object asset)
     {
+        if (IsWindowClosingOrClosed) return;
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
+        var capturedContext = CaptureCurrentExecutionToken();
         PreviewSession.ActivateSurface(PreviewSurfaceKind.AnimatorGraph, AssetListDataGrid?.SelectedItem as AssetItem, isLoading: true, loadingStatusText: "Loading animator preview...");
         PreviewSession.TextContent = "Loading animator preview...";
         TextPreviewBox.Text = PreviewSession.TextContent; TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false;
 
         AnimatorAnimationPreviewCoordinator.StartAnimatorGraphPreview(
             assetsManager, asset, PreviewSession,
-            isCurrent: () => IsPreviewRequestCurrent(requestId, previewVersion, token),
-            dispatchToUi: action => Dispatcher.UIThread.Post(action),
+            isCurrent: () => !IsWindowClosingOrClosed && IsPreviewRequestCurrent(requestId, previewVersion, token) && IsExecutionTokenCurrentForActiveContext(capturedContext),
+            dispatchToUi: action =>
+            {
+                if (IsWindowClosingOrClosed) return;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!IsWindowClosingOrClosed && IsExecutionTokenCurrentForActiveContext(capturedContext)) action();
+                });
+            },
             applyTextOnUi: (text, errorStatus) =>
             {
+                if (IsWindowClosingOrClosed) return;
                 TextPreviewBox.Text = text; TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false;
                 if (errorStatus != null) StatusStripUpdate(errorStatus);
             },

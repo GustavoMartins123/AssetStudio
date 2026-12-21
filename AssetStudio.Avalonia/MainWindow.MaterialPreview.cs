@@ -20,6 +20,7 @@ public partial class MainWindow
 
     private void PreviewMaterial(AssetItem assetItem, Material m_Material, bool forceInteractivePbrForLiveEdit = false)
     {
+        if (IsWindowClosingOrClosed) return;
         HideAnimationPlayback();
         if (forceInteractivePbrForLiveEdit && PreviewSession.ShaderPreview.IsActive) PreviewSession.ShaderPreview.Clear();
         if (GLPreviewControl != null) { GLPreviewControl.StopAnimation(); GLPreviewControl.IsVisible = false; }
@@ -28,6 +29,7 @@ public partial class MainWindow
 
         var currentId = Interlocked.Increment(ref texturePreviewIdCounter);
         var token = BeginAsyncPreviewRequest(out var requestId, out _);
+        var capturedContext = CaptureCurrentExecutionToken();
         var initialText = $"Material: {m_Material.m_Name}\n\nLoading material preview...";
         PreviewSession.ActivateSurface(PreviewSurfaceKind.Material, assetItem, isLoading: true, loadingStatusText: "Loading material preview...");
         PreviewSession.TextContent = initialText;
@@ -37,9 +39,16 @@ public partial class MainWindow
 
         _materialShaderPreviewCoordinator.StartMaterialPreview(
             m_Material, forceInteractivePbrForLiveEdit, CreateMaterialPreviewHostCallbacks(),
-            isRequestCurrent: () => IsPreviewRequestCurrent(requestId, currentId, token),
-            isAssetSelected: () => ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem),
-            dispatchToUi: action => Dispatcher.UIThread.Post(action),
+            isRequestCurrent: () => !IsWindowClosingOrClosed && IsPreviewRequestCurrent(requestId, currentId, token) && IsExecutionTokenCurrentForActiveContext(capturedContext),
+            isAssetSelected: () => !IsWindowClosingOrClosed && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem),
+            dispatchToUi: action =>
+            {
+                if (IsWindowClosingOrClosed) return;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!IsWindowClosingOrClosed && IsExecutionTokenCurrentForActiveContext(capturedContext)) action();
+                });
+            },
             openShaderPreviewOnUi: prepared => OpenPreparedMaterialShaderPreviewOnUi(assetItem, m_Material, prepared),
             applyFallbackOnUi: result => ApplyMaterialFallbackResultOnUi(assetItem, m_Material, result, currentId, requestId, token),
             showErrorOnUi: ShowMaterialTextFallbackOnUi, token: token);
@@ -47,12 +56,21 @@ public partial class MainWindow
 
     private void OpenPreparedMaterialShaderPreviewOnUi(AssetItem assetItem, Material m_Material, MaterialPreparationResult prepared)
     {
+        if (IsWindowClosingOrClosed) return;
         var projectPipelineHint = GetDetectedProjectRenderPipelineHint();
+        var capturedContext = CaptureCurrentExecutionToken();
         var fallback = _materialShaderPreviewCoordinator.CreateD3D11MaterialFallbackHandler(
             m_Material, prepared, CreateMaterialPreviewHostCallbacks,
             beginFallbackRequest: () => { var fid = Interlocked.Increment(ref texturePreviewIdCounter); var tok = BeginAsyncPreviewRequest(out var rid, out _); return (fid, rid, tok); },
-            isErrorTargetCurrent: (fid, rid, tok) => !tok.IsCancellationRequested && (rid == 0 || _previewRequestCoordinator.IsCurrent(rid)) && fid == texturePreviewIdCounter && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem),
-            dispatchToUi: action => Dispatcher.UIThread.Post(action),
+            isErrorTargetCurrent: (fid, rid, tok) => !IsWindowClosingOrClosed && !tok.IsCancellationRequested && (rid == 0 || _previewRequestCoordinator.IsCurrent(rid)) && fid == texturePreviewIdCounter && IsExecutionTokenCurrentForActiveContext(capturedContext) && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem),
+            dispatchToUi: action =>
+            {
+                if (IsWindowClosingOrClosed) return;
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!IsWindowClosingOrClosed && IsExecutionTokenCurrentForActiveContext(capturedContext)) action();
+                });
+            },
             applyFallbackOnUi: (res, fid, rid, tok) => ApplyMaterialFallbackResultOnUi(assetItem, m_Material, res, fid, rid, tok),
             showErrorOnUi: ShowMaterialTextFallbackOnUi);
         OpenMaterialShaderPreview(
@@ -65,6 +83,7 @@ public partial class MainWindow
         AssetItem assetItem, Material m_Material, MaterialFallbackPreviewResult result,
         long currentId, long requestId, CancellationToken cancellationToken)
     {
+        if (IsWindowClosingOrClosed) return;
         if (result.Kind == MaterialFallbackRenderOutcomeKind.TextOnly)
         {
             if (currentId != texturePreviewIdCounter || !ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem)) return;
@@ -75,7 +94,7 @@ public partial class MainWindow
 
         try
         {
-            if (cancellationToken.IsCancellationRequested || (requestId != 0 && !_previewRequestCoordinator.IsCurrent(requestId)) || currentId != texturePreviewIdCounter
+            if (IsWindowClosingOrClosed || cancellationToken.IsCancellationRequested || (requestId != 0 && !_previewRequestCoordinator.IsCurrent(requestId)) || currentId != texturePreviewIdCounter
                 || (!ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem) && !ReferenceEquals(_dockedMaterialEditorItem, assetItem)))
                 return;
 
@@ -94,17 +113,19 @@ public partial class MainWindow
             SetPreviewInfoOverlay(result.OverlayInfoText ?? string.Empty);
             if (result.PreviewTexture != null && !result.BaseDecodeUnavailable) UpdatePreviewCacheBadge(fromCache: result.MaterialPreviewFromCache, sourceKind: "material");
             else ClearPreviewCacheBadge();
+            TryApplyPendingWorkspaceTabPostLoadState();
             StatusStripUpdate(result.StatusText);
         }
         catch (Exception ex)
         {
             logger.Log(LoggerEvent.Error, $"Material preview UI failed for {m_Material.m_Name}: {ex}");
-            if (currentId == texturePreviewIdCounter) ShowMaterialTextFallbackOnUi(result.InfoText + "\n[Error showing preview texture: " + ex.Message + "]", "Material preview UI error.", clearLoading: false);
+            if (!IsWindowClosingOrClosed && currentId == texturePreviewIdCounter) ShowMaterialTextFallbackOnUi(result.InfoText + "\n[Error showing preview texture: " + ex.Message + "]", "Material preview UI error.", clearLoading: false);
         }
     }
 
     private void ShowMaterialTextFallbackOnUi(string text, string statusText, bool clearLoading)
     {
+        if (IsWindowClosingOrClosed) return;
         if (clearLoading) PreviewSession.IsLoading = false;
         TextPreviewBox.Text = text; TextPreviewBox.IsVisible = true; ImagePreviewBox.IsVisible = false;
         ClearPreviewInfoOverlay(); if (GLPreviewControl != null) GLPreviewControl.IsVisible = false; ClearPreviewCacheBadge(); StatusStripUpdate(statusText);

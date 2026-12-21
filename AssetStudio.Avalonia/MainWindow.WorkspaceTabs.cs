@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
@@ -9,6 +10,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Models;
@@ -34,6 +36,16 @@ public partial class MainWindow : IWorkspaceTabHost
     }
 
     private bool IsSuppressingWorkspaceTabFeedback => WorkspaceTabsCoordinator.IsSuppressingFeedback;
+
+    private bool TryApplyPendingWorkspaceTabPostLoadState()
+    {
+        if (_workspaceTabCoordinator == null || IsWindowClosingOrClosed)
+        {
+            return false;
+        }
+
+        return _workspaceTabCoordinator.ApplyPendingPostLoadStateForActiveTab(CaptureCurrentExecutionToken());
+    }
 
     private void InitializeWorkspaceTabs()
     {
@@ -256,6 +268,16 @@ public partial class MainWindow : IWorkspaceTabHost
     void IWorkspaceTabHost.CancelPendingScene3DPreview() => CancelPendingScene3DPreview();
     void IWorkspaceTabHost.SuspendPreviewForHiddenTab() => SuspendPreviewForHiddenTab();
     void IWorkspaceTabHost.ResumeGlPreviewAfterHiddenTab() => GLPreviewControl?.ResumeAfterHiddenTab();
+    void IWorkspaceTabHost.ResumePreviewAfterHiddenTab()
+    {
+        _previewLifecycle.ResumeActiveSession();
+        _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+        if (RightTabControl == null || RightTabControl.SelectedIndex == 0)
+        {
+            PreviewSession.ShaderPreview.SetSuspended(false);
+        }
+    }
+    void IWorkspaceTabHost.ClearTabSuspensionSnapshot(string tabId) => _tabSuspensionCoordinator.ClearSnapshot(tabId);
     void IWorkspaceTabHost.ClearScene3DAndLive2DPreviewState() => ClearScene3DAndLive2DPreviewState();
 
     void IWorkspaceTabHost.ClearPreview(string? message)
@@ -301,6 +323,642 @@ public partial class MainWindow : IWorkspaceTabHost
 
     void IWorkspaceTabHost.SyncScene3DSettingsFromViewModel() => GLPreviewControl?.SyncScene3DSettingsFromViewModel();
     void IWorkspaceTabHost.ReportStatus(string message) => StatusStripUpdate(message);
+
+    WorkspaceTabExtendedScrollOffsets IWorkspaceTabHost.CaptureExtendedScrollOffsets()
+    {
+        return new WorkspaceTabExtendedScrollOffsets(
+            AssetListY: FindVisualChild<ScrollViewer>(AssetListDataGrid)?.Offset.Y ?? 0.0,
+            SceneTreeY: FindVisualChild<ScrollViewer>(SceneTreeView)?.Offset.Y ?? 0.0,
+            ContainerTreeY: FindVisualChild<ScrollViewer>(ContainersTreeView)?.Offset.Y ?? 0.0,
+            AssetClassesY: FindVisualChild<ScrollViewer>(AssetClassesDataGrid)?.Offset.Y ?? 0.0,
+            GalleryY: FindVisualChild<ScrollViewer>(AssetGalleryListBox)?.Offset.Y ?? 0.0,
+            TextDumpY: FindVisualChild<ScrollViewer>(DumpTextBox)?.Offset.Y
+                ?? FindVisualChild<ScrollViewer>(TextPreviewBox)?.Offset.Y
+                ?? 0.0,
+            ScriptY: FindVisualChild<ScrollViewer>(ScriptCodeTextBox)?.Offset.Y ?? 0.0,
+            ReferencesY: FindVisualChild<ScrollViewer>(ReferencesListBox)?.Offset.Y
+                ?? FindVisualChild<ScrollViewer>(ReferencedByListBox)?.Offset.Y
+                ?? 0.0);
+    }
+
+    void IWorkspaceTabHost.RestoreExtendedScrollOffsets(WorkspaceTabExtendedScrollOffsets offsets)
+    {
+        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(AssetListDataGrid), offsets.AssetListY);
+        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(SceneTreeView), offsets.SceneTreeY);
+        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(ContainersTreeView), offsets.ContainerTreeY);
+        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(AssetClassesDataGrid), offsets.AssetClassesY);
+        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(AssetGalleryListBox), offsets.GalleryY);
+        RestoreScrollViewerVerticalOffset(
+            FindVisualChild<ScrollViewer>(DumpTextBox) ?? FindVisualChild<ScrollViewer>(TextPreviewBox),
+            offsets.TextDumpY);
+        RestoreScrollViewerVerticalOffset(FindVisualChild<ScrollViewer>(ScriptCodeTextBox), offsets.ScriptY);
+        RestoreScrollViewerVerticalOffset(
+            FindVisualChild<ScrollViewer>(ReferencesListBox) ?? FindVisualChild<ScrollViewer>(ReferencedByListBox),
+            offsets.ReferencesY);
+    }
+
+    IReadOnlyList<string> IWorkspaceTabHost.CaptureMultiSelectedAssetKeys()
+    {
+        var selected = AssetListDataGrid?.SelectedItems;
+        if (selected == null || selected.Count == 0)
+        {
+            return Array.Empty<string>();
+        }
+
+        var keys = new List<string>(selected.Count);
+        foreach (var entry in selected)
+        {
+            if (entry is AssetItem item)
+            {
+                var key = ResolveCanonicalAssetUniqueId(item);
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    keys.Add(key);
+                }
+            }
+        }
+
+        return keys;
+    }
+
+    void IWorkspaceTabHost.RestoreMultiSelectedAssetKeys(IReadOnlyList<string> assetKeys)
+    {
+        if (AssetListDataGrid?.SelectedItems is not { } selectedItems || assetKeys == null || assetKeys.Count == 0)
+        {
+            return;
+        }
+
+        var targetKeys = new HashSet<string>(assetKeys, StringComparer.OrdinalIgnoreCase);
+        var matched = new List<AssetItem>(Math.Min(assetKeys.Count, visibleAssetItems.Count));
+        for (var i = 0; i < visibleAssetItems.Count && matched.Count < targetKeys.Count; i++)
+        {
+            var candidate = visibleAssetItems[i];
+            if (candidate == null)
+            {
+                continue;
+            }
+
+            var key = ResolveCanonicalAssetUniqueId(candidate);
+            if (!string.IsNullOrWhiteSpace(key) && targetKeys.Contains(key))
+            {
+                matched.Add(candidate);
+            }
+        }
+
+        if (matched.Count == 0)
+        {
+            return;
+        }
+
+        var previousRefreshing = isRefreshingFilterList;
+        isRefreshingFilterList = true;
+        try
+        {
+            selectedItems.Clear();
+            for (var i = 0; i < matched.Count; i++)
+            {
+                selectedItems.Add(matched[i]);
+            }
+        }
+        finally
+        {
+            isRefreshingFilterList = previousRefreshing;
+        }
+
+        CaptureDataGridSelectionToViewModel();
+        SyncAssetGallerySelection();
+    }
+
+    string? IWorkspaceTabHost.GetSelectedAssetClassKey()
+        => WorkspaceTabStateCapturer.BuildAssetClassKey(AssetClassesDataGrid?.SelectedItem as AssetClassItem);
+
+    void IWorkspaceTabHost.RestoreSelectedAssetClassKey(string? assetClassKey)
+    {
+        if (AssetClassesDataGrid == null || string.IsNullOrWhiteSpace(assetClassKey))
+        {
+            return;
+        }
+
+        for (var i = 0; i < visibleAssetClassItems.Count; i++)
+        {
+            var candidate = visibleAssetClassItems[i];
+            if (string.Equals(WorkspaceTabStateCapturer.BuildAssetClassKey(candidate), assetClassKey, StringComparison.Ordinal))
+            {
+                AssetClassesDataGrid.SelectedItem = candidate;
+                return;
+            }
+        }
+    }
+
+    void IWorkspaceTabHost.SelectContainerTreeNode(ContainerTreeNode? node, bool scrollIntoView)
+    {
+        if (ContainersTreeView == null)
+        {
+            return;
+        }
+
+        _suppressContainerTreeSelectionChanged = true;
+        try
+        {
+            ContainersTreeView.SelectedItem = node;
+            SceneHierarchy.SelectedContainerNode = node;
+            if (scrollIntoView && node != null)
+            {
+                ContainersTreeView.ScrollIntoView(node);
+            }
+        }
+        finally
+        {
+            _suppressContainerTreeSelectionChanged = false;
+        }
+    }
+
+    int IWorkspaceTabHost.GetSceneTreeNextSearchMatchIndex() => nextGameObjectSearchIndex;
+
+    void IWorkspaceTabHost.RestoreSceneTreeSearchState(string searchQuery, int nextMatchIndex)
+    {
+        var query = searchQuery ?? string.Empty;
+        if (treeSearch != null && !string.Equals(treeSearch.Text ?? string.Empty, query, StringComparison.Ordinal))
+        {
+            treeSearch.Text = query;
+        }
+
+        SceneHierarchy.SearchQuery = query;
+        nextGameObjectSearchIndex = Math.Max(0, nextMatchIndex);
+    }
+
+    IReadOnlyList<string> IWorkspaceTabHost.CaptureExpandedInspectorSections()
+    {
+        var expanded = new List<string>(5);
+        if (PreviewSession.IsInfoExpanded) expanded.Add("PreviewInfo");
+        if (MeshPreview.IsControlsExpanded) expanded.Add("MeshControls");
+        if (MeshPreview.IsBlendShapesExpanded) expanded.Add("BlendShapes");
+        if (PreviewSession.IsVisualReferencesExpanded) expanded.Add("VisualReferences");
+        if (PreviewSession.IsAssemblyExplorerVisible) expanded.Add("AssemblyExplorer");
+        return expanded;
+    }
+
+    void IWorkspaceTabHost.RestoreExpandedInspectorSections(IReadOnlyList<string> sectionKeys)
+    {
+        var set = sectionKeys is { Count: > 0 }
+            ? new HashSet<string>(sectionKeys, StringComparer.OrdinalIgnoreCase)
+            : null;
+        if (set == null)
+        {
+            return;
+        }
+
+        PreviewSession.IsInfoExpanded = set.Contains("PreviewInfo");
+        MeshPreview.IsControlsExpanded = set.Contains("MeshControls");
+        MeshPreview.IsBlendShapesExpanded = set.Contains("BlendShapes");
+        PreviewSession.IsVisualReferencesExpanded = set.Contains("VisualReferences");
+        PreviewSession.IsAssemblyExplorerVisible = set.Contains("AssemblyExplorer");
+    }
+
+    bool IWorkspaceTabHost.TryCaptureAssetCameraState(out WorkspaceTabAssetCameraCapture camera)
+    {
+        if (GLPreviewControl != null
+            && GLPreviewControl.TryCaptureAssetCameraState(
+                out var yaw,
+                out var pitch,
+                out var distance,
+                out var targetX,
+                out var targetY,
+                out var targetZ,
+                out var fovDegrees,
+                out var viewMatrix16,
+                out var modelMatrix16))
+        {
+            camera = new WorkspaceTabAssetCameraCapture(
+                HasOrbit: true,
+                Yaw: yaw,
+                Pitch: pitch,
+                Distance: distance,
+                TargetX: targetX,
+                TargetY: targetY,
+                TargetZ: targetZ,
+                FieldOfViewDegrees: fovDegrees,
+                HasLegacyMatrices: viewMatrix16 != null || modelMatrix16 != null,
+                ViewMatrix16: viewMatrix16,
+                ModelMatrix16: modelMatrix16);
+            return true;
+        }
+
+        camera = default;
+        return false;
+    }
+
+    bool IWorkspaceTabHost.TryRestoreAssetCameraState(WorkspaceTabAssetCameraCapture camera)
+        => GLPreviewControl != null
+            && GLPreviewControl.TryRestoreAssetCameraState(
+                camera.Yaw,
+                camera.Pitch,
+                camera.Distance,
+                camera.TargetX,
+                camera.TargetY,
+                camera.TargetZ,
+                camera.FieldOfViewDegrees,
+                camera.ViewMatrix16,
+                camera.ModelMatrix16);
+
+    bool IWorkspaceTabHost.TryCaptureShaderPreviewCamera(
+        out float yaw,
+        out float pitch,
+        out float distance,
+        out float panX,
+        out float panY)
+    {
+        if (PreviewSession.ShaderPreview.IsActive && _lastMaterialShaderCamera is { } cam)
+        {
+            yaw = cam.Yaw;
+            pitch = cam.Pitch;
+            distance = cam.Distance;
+            panX = cam.Pan.X;
+            panY = cam.Pan.Y;
+            return true;
+        }
+
+        yaw = 0f;
+        pitch = 0f;
+        distance = 4f;
+        panX = 0f;
+        panY = 0f;
+        return false;
+    }
+
+    bool IWorkspaceTabHost.TryRestoreShaderPreviewCamera(float yaw, float pitch, float distance, float panX, float panY)
+    {
+        if (!PreviewSession.ShaderPreview.IsActive)
+        {
+            return false;
+        }
+
+        var camera = new ShaderPreviewCamera(yaw, pitch, distance, new global::System.Numerics.Vector2(panX, panY));
+        _lastMaterialShaderCamera = camera;
+        PreviewSession.ShaderPreview.UpdateCamera(camera);
+        return true;
+    }
+
+    bool IWorkspaceTabHost.TryCaptureTextureViewport(out WorkspaceTab2DViewportCapture viewport)
+    {
+        if (TextureGLPreview != null
+            && TextureGLPreview.TryCaptureViewport(out var panX, out var panY, out var zoom))
+        {
+            viewport = new WorkspaceTab2DViewportCapture(
+                HasViewport: true,
+                PanX: panX,
+                PanY: panY,
+                Zoom: zoom);
+            return true;
+        }
+
+        viewport = default;
+        return false;
+    }
+
+    bool IWorkspaceTabHost.TryRestoreTextureViewport(WorkspaceTab2DViewportCapture viewport)
+    {
+        if (TextureGLPreview == null || !viewport.HasViewport)
+        {
+            return false;
+        }
+
+        return TextureGLPreview.TryRestoreViewport((float)viewport.PanX, (float)viewport.PanY, (float)viewport.Zoom);
+    }
+
+    bool IWorkspaceTabHost.TryCaptureLive2DViewport(out WorkspaceTab2DViewportCapture viewport)
+    {
+        if (ViewModel.Live2DPreview.IsActive)
+        {
+            viewport = new WorkspaceTab2DViewportCapture(
+                HasViewport: true,
+                PanX: ViewModel.Live2DPreview.PanX,
+                PanY: ViewModel.Live2DPreview.PanY,
+                Zoom: ViewModel.Live2DPreview.Zoom);
+            return true;
+        }
+
+        viewport = default;
+        return false;
+    }
+
+    bool IWorkspaceTabHost.TryRestoreLive2DViewport(WorkspaceTab2DViewportCapture viewport)
+    {
+        if (!ViewModel.Live2DPreview.IsActive || !viewport.HasViewport)
+        {
+            return false;
+        }
+
+        ViewModel.Live2DPreview.SetViewport((float)viewport.PanX, (float)viewport.PanY, viewport.Zoom);
+        RenderLive2DPreviewFrame();
+        return true;
+    }
+
+    WorkspaceTabTransformCapture IWorkspaceTabHost.CaptureTransformState()
+    {
+        var focusedSubMesh = GLPreviewControl?.FocusedSubMeshIndex ?? -1;
+        var activeTransformVm = _dockedEditorSessions.ActiveTransformEditorVm;
+        var gizmoMode = (activeTransformVm?.GizmoMode ?? _dockedEditorSessions.PreferredGizmoMode).ToString();
+        var gizmoSpace = (activeTransformVm?.GizmoSpace ?? _dockedEditorSessions.PreferredGizmoSpace).ToString();
+        var overrides = _scene3DSessionEdits.Transforms.Count > 0
+            ? _scene3DSessionEdits.Transforms
+                .Where(static t => t.IsModified)
+                .Select(static t => $"{t.SourceFileName}#{t.GameObjectPathId}")
+                .ToArray()
+            : Array.Empty<string>();
+
+        return new WorkspaceTabTransformCapture(
+            FocusedSubMeshIndex: focusedSubMesh,
+            GizmoMode: gizmoMode,
+            GizmoSpace: gizmoSpace,
+            PendingTransformOverrideKeys: overrides);
+    }
+
+    void IWorkspaceTabHost.RestoreTransformState(WorkspaceTabTransformCapture transform)
+    {
+        if (transform.FocusedSubMeshIndex >= 0 && GLPreviewControl != null)
+        {
+            GLPreviewControl.FocusSubMesh(transform.FocusedSubMeshIndex);
+        }
+
+        if (!string.IsNullOrWhiteSpace(transform.GizmoMode)
+            && Enum.TryParse<Scene3DGizmoMode>(transform.GizmoMode, ignoreCase: true, out var parsedMode))
+        {
+            _dockedEditorSessions.PreferredGizmoMode = parsedMode;
+            if (_dockedEditorSessions.ActiveTransformEditorVm != null)
+            {
+                _dockedEditorSessions.SetGizmoMode(parsedMode);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(transform.GizmoSpace)
+            && Enum.TryParse<Scene3DGizmoSpace>(transform.GizmoSpace, ignoreCase: true, out var parsedSpace))
+        {
+            _dockedEditorSessions.PreferredGizmoSpace = parsedSpace;
+            if (_dockedEditorSessions.ActiveTransformEditorVm != null)
+            {
+                _dockedEditorSessions.SetGizmoSpace(parsedSpace);
+            }
+        }
+    }
+
+    bool IWorkspaceTabHost.TryRestorePreviewCandidate(string candidateKey)
+    {
+        if (string.IsNullOrWhiteSpace(candidateKey) || previewCandidateItems.Count == 0)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < previewCandidateItems.Count; i++)
+        {
+            var candidate = previewCandidateItems[i];
+            if (string.Equals(WorkspaceTabStateCapturer.BuildPreviewCandidateKey(candidate), candidateKey, StringComparison.Ordinal))
+            {
+                if (!ReferenceEquals(SelectedPreviewCandidate, candidate))
+                {
+                    QueuePreviewCandidateSelection(candidate);
+                }
+
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    bool IWorkspaceTabHost.TryRestoreActiveAnimationState(WorkspaceTabAnimationSnapshotState animationState)
+    {
+        ArgumentNullException.ThrowIfNull(animationState);
+
+        var applied = false;
+        if (!string.IsNullOrWhiteSpace(animationState.ActiveClipUniqueId) && MeshPreview.AvailableAnimations.Count > 0)
+        {
+            for (var i = 0; i < MeshPreview.AvailableAnimations.Count; i++)
+            {
+                var candidate = MeshPreview.AvailableAnimations[i];
+                var clip = candidate.AnimationClip;
+                var candidateId = clip != null && clip.assetsFile != null
+                    ? AssetHandle.BuildUniqueID(clip.assetsFile, clip.m_PathID)
+                    : candidate.Label;
+                if (string.Equals(candidateId, animationState.ActiveClipUniqueId, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(candidate.Label, animationState.ActiveClipUniqueId, StringComparison.OrdinalIgnoreCase))
+                {
+                    MeshPreview.SelectedAnimation = candidate;
+                    applied = true;
+                    break;
+                }
+            }
+        }
+
+        MeshPreview.IsLooping = animationState.IsLooping;
+        if (double.IsFinite(animationState.PlaybackSpeed) && animationState.PlaybackSpeed > 0.0)
+        {
+            MeshPreview.SetPlaybackSpeed(animationState.PlaybackSpeed);
+        }
+
+        SyncActiveAnimationLoopAndSpeed();
+
+        if (_is2dAnimationPreviewActive)
+        {
+            var seeked2D = _2dAnimClock.SeekTime(Math.Max(0.0, animationState.CurrentTimeSeconds));
+            Render2DAnimationFrame(seeked2D.CurrentTimeSeconds, forceUpdate: true);
+            if (animationState.IsPlaying)
+            {
+                _2dAnimClock.Resume();
+                _2dAnimTimer?.Start();
+                SetAnimationPlaybackPaused(false);
+            }
+            else
+            {
+                _2dAnimClock.Pause();
+                _2dAnimTimer?.Stop();
+                SetAnimationPlaybackPaused(true);
+            }
+
+            return true;
+        }
+
+        if (_scene3DAnimationPlayback != null)
+        {
+            var seekedScene = _scene3DAnimationClock.SeekTime(Math.Max(0.0, animationState.CurrentTimeSeconds));
+            if (animationState.IsPlaying)
+            {
+                ApplyScene3DAnimationTime(_scene3DAnimationClock.Play(), render: true);
+            }
+            else
+            {
+                _scene3DAnimationClock.Pause();
+                ApplyScene3DAnimationTime(seekedScene with { IsPlaying = false }, render: true);
+            }
+
+            return true;
+        }
+
+        if (GLPreviewControl != null && GLPreviewControl.IsVisible && GLPreviewControl.AnimTotalFrames > 0)
+        {
+            var fps = GLPreviewControl.AnimFps > 0f ? GLPreviewControl.AnimFps : 30f;
+            var targetFrame = Math.Clamp(
+                (int)Math.Round(Math.Max(0.0, animationState.CurrentTimeSeconds) * fps),
+                0,
+                Math.Max(0, GLPreviewControl.AnimTotalFrames - 1));
+            GLPreviewControl.SeekAnimationFrame(targetFrame);
+            if (animationState.IsPlaying)
+            {
+                GLPreviewControl.PlayAnimation();
+                SetAnimationPlaybackPaused(false);
+            }
+            else
+            {
+                GLPreviewControl.PauseAnimation();
+                SetAnimationPlaybackPaused(true);
+            }
+
+            return true;
+        }
+
+        return applied;
+    }
+
+    void IWorkspaceTabHost.ApplyRestoredBlendShapeWeights(IReadOnlyDictionary<string, float> weights)
+    {
+        ControlsCoordinator.SetPendingTabBlendShapeWeights(weights);
+        ControlsCoordinator.RestoreBlendShapeWeights(weights);
+    }
+
+    bool IWorkspaceTabHost.TryRestoreMediaPosition(double positionSeconds)
+    {
+        if (!double.IsFinite(positionSeconds) || positionSeconds < 0.0)
+        {
+            return false;
+        }
+
+        if (MediaPlayback.IsVideoActive && FfmpegVideoPlayer is { HasMediaLoaded: true, Duration: > 0 })
+        {
+            var ratio = (float)Math.Clamp((positionSeconds * 1000.0) / FfmpegVideoPlayer.Duration, 0.0, 1.0);
+            FfmpegVideoPlayer.Seek(ratio);
+            MediaPlayback.UpdatePosition(positionSeconds);
+            return true;
+        }
+
+        if (MediaPlayback.IsAudioActive && _audioPlaybackService is { HasActiveBackend: true })
+        {
+            var positionMs = (long)Math.Round(positionSeconds * 1000.0);
+            _audioPlaybackService.Seek(positionMs);
+            MediaPlayback.UpdatePosition(positionSeconds);
+            return true;
+        }
+
+        return false;
+    }
+
+    void IWorkspaceTabHost.ApplyTabVisualizationState(WorkspaceTabVisualizationState visualization)
+    {
+        ArgumentNullException.ThrowIfNull(visualization);
+
+        var preset = (MeshPreviewViewPreset)visualization.ViewPreset;
+        if (!Enum.IsDefined(preset))
+        {
+            preset = MeshPreviewViewPreset.Auto;
+        }
+
+        ControlsCoordinator.RestoreTabVisualizationState(new TabPreviewVisualizationSnapshot(
+            WireframeMode: visualization.WireframeMode,
+            ShadeMode: visualization.ShadeMode,
+            NormalMode: visualization.NormalMode,
+            ShowMesh: visualization.ShowMesh,
+            UseTextures: visualization.UseTextures,
+            ShowSkeleton: visualization.ShowSkeleton,
+            SkeletonXRay: visualization.SkeletonXRay,
+            ViewPreset: preset,
+            BoneScale: visualization.BoneScale,
+            MeshDensityPercent: visualization.MeshDensityPercent,
+            ShowFullModelGroup: visualization.ShowFullModelGroup,
+            IncludeInactiveFullObjectParts: visualization.IncludeInactiveFullObjectParts,
+            MaterialSlotTintOverrides: visualization.MaterialSlotTintOverrides));
+
+        PreviewSession.CopyChannelsTo(textureChannels);
+        if (useGpuTexturePreview && TextureGLPreview?.IsVisible == true)
+        {
+            TextureGLPreview.SetChannels(textureChannels);
+            UpdateGpuTextureInfo();
+        }
+
+        var textureChanged = false;
+        if (currentPreviewTexture != null && _mediaPreview.TrySelectTextureMipLevel(true, visualization.TextureMipIndex))
+        {
+            textureChanged = true;
+        }
+
+        if (_mediaPreview.CurrentTextureArray != null && _mediaPreview.TrySelectTextureArraySlice(visualization.TextureArraySliceIndex))
+        {
+            textureChanged = true;
+        }
+
+        if (textureChanged)
+        {
+            UpdateImagePreview();
+        }
+
+        if (ViewModel.Scene3DPreview.IsSceneModeActive)
+        {
+            GLPreviewControl?.SyncScene3DSettingsFromViewModel();
+        }
+    }
+
+    void IWorkspaceTabHost.ApplyRestoredMaterialSlotTints(IReadOnlyDictionary<int, float[]> slotTints)
+    {
+        if (slotTints == null || slotTints.Count == 0 || meshMaterialPreviewSlots.Count == 0)
+        {
+            return;
+        }
+
+        var updated = false;
+        for (var i = 0; i < meshMaterialPreviewSlots.Count; i++)
+        {
+            var slot = meshMaterialPreviewSlots[i];
+            if (slotTints.TryGetValue(slot.SlotIndex, out var rgba) && rgba is { Length: >= 4 })
+            {
+                slot.CurrentColor = new global::OpenTK.Mathematics.Vector4(
+                    ClampPreviewColor(rgba[0]),
+                    ClampPreviewColor(rgba[1]),
+                    ClampPreviewColor(rgba[2]),
+                    ClampPreviewColor(rgba[3]));
+                updated = true;
+            }
+        }
+
+        if (updated)
+        {
+            UpdateMeshMaterialControlValues();
+            ControlsCoordinator.ApplyMaterialOverrides();
+        }
+    }
+
+    void IWorkspaceTabHost.ApplyTabPanelState(WorkspaceTabPanelState panelState)
+    {
+        ArgumentNullException.ThrowIfNull(panelState);
+        ApplyWorkspaceSplitColumns(WorkspaceCoordinator.ComputeSplitLayout(panelState.ShowLeftPane, panelState.LeftPaneWidthRatio));
+    }
+
+    bool IWorkspaceTabHost.TryRestoreDockedEditor(WorkspaceTabDockedEditorMetadata metadata)
+    {
+        if (string.IsNullOrWhiteSpace(metadata.Kind))
+        {
+            return false;
+        }
+
+        var current = ((IWorkspaceTabHost)this).CaptureDockedEditorMetadata();
+        if (string.Equals(current.Kind, metadata.Kind, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(current.TargetId ?? string.Empty, metadata.TargetId ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+        {
+            UpdateDockedEditorHostVisibility();
+            return true;
+        }
+
+        return false;
+    }
+
+    ExecutionContextToken IWorkspaceTabHost.CaptureCurrentExecutionToken() => CaptureCurrentExecutionToken();
 
     private static void RestoreScrollViewerVerticalOffset(ScrollViewer? scrollViewer, double verticalOffset)
     {

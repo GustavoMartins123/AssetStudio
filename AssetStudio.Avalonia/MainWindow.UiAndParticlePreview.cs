@@ -3,6 +3,7 @@ using System;
 using System.Collections.Specialized;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.Preview;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
@@ -16,6 +17,8 @@ public partial class MainWindow
     private Point _uiCanvasLastPointerPoint;
     private bool _uiCanvasIsPanning;
     private DispatcherTimer? _particlePreviewTimer;
+    private Action<TimeSpan>? _cachedParticleRafCallback;
+    private long _activeParticleRafGeneration;
     private Point _particleLastPointerPoint;
     private bool _particleIsOrbiting;
     private bool _particleIsPanning;
@@ -84,25 +87,50 @@ public partial class MainWindow
 
     private void StartParticleAnimationLoop()
     {
-        if (IsWindowClosingOrClosed || !ViewModel.ParticleSystemPreview.IsActive) return;
+        if (IsWindowClosingOrClosed || _tabSuspensionCoordinator.IsSuspended || !ViewModel.ParticleSystemPreview.IsActive) return;
+        var coordinator = GetUiParticleCoordinator();
         if (global::Avalonia.Controls.TopLevel.GetTopLevel(this) is { } topLevel)
         {
             _particlePreviewTimer?.Stop();
-            if (GetUiParticleCoordinator().BeginParticleAnimationLoop(hasVSyncSurface: true)) topLevel.RequestAnimationFrame(OnParticleAnimationFrame);
+            if (coordinator.BeginParticleRafLoop(out var generation))
+            {
+                Volatile.Write(ref _activeParticleRafGeneration, generation);
+                _cachedParticleRafCallback ??= OnParticleAnimationFrame;
+                topLevel.RequestAnimationFrame(_cachedParticleRafCallback);
+            }
             return;
         }
-        GetUiParticleCoordinator().BeginParticleAnimationLoop(hasVSyncSurface: false);
+        coordinator.BeginParticleAnimationLoop(hasVSyncSurface: false);
         _particlePreviewTimer?.Start();
     }
 
-    private void StopParticleAnimationLoop() { GetUiParticleCoordinator().StopParticleAnimationLoop(); _particlePreviewTimer?.Stop(); }
+    private void StopParticleAnimationLoop()
+    {
+        Volatile.Write(ref _activeParticleRafGeneration, 0L);
+        GetUiParticleCoordinator().StopParticleAnimationLoop();
+        _particlePreviewTimer?.Stop();
+    }
 
     private void OnParticleAnimationFrame(TimeSpan frameTimestamp)
     {
+        var generation = Volatile.Read(ref _activeParticleRafGeneration);
         var coordinator = GetUiParticleCoordinator();
-        if (!coordinator.HandleParticleAnimationFrame(frameTimestamp, IsWindowClosingOrClosed)) return;
-        if (global::Avalonia.Controls.TopLevel.GetTopLevel(this) is { } topLevel) topLevel.RequestAnimationFrame(OnParticleAnimationFrame);
-        else coordinator.MarkParticleAnimationLoopStopped();
+        if (generation == 0L || IsWindowClosingOrClosed || _tabSuspensionCoordinator.IsSuspended)
+        {
+            coordinator.StopParticleRafLoop();
+            return;
+        }
+
+        if (!coordinator.HandleParticleAnimationFrame(generation, frameTimestamp, IsWindowClosingOrClosed)) return;
+        if (Volatile.Read(ref _activeParticleRafGeneration) == generation
+            && global::Avalonia.Controls.TopLevel.GetTopLevel(this) is { } topLevel)
+        {
+            topLevel.RequestAnimationFrame(_cachedParticleRafCallback ??= OnParticleAnimationFrame);
+        }
+        else
+        {
+            coordinator.MarkParticleAnimationLoopStopped();
+        }
     }
 
     internal void ClearUiAndParticlePreviewState()
@@ -169,45 +197,67 @@ public partial class MainWindow
 
     internal async Task PreviewSceneHierarchyNodeUiAsync(GameObjectNode? selectedNode)
     {
+        var capturedToken = CaptureCurrentExecutionToken();
         var coordinator = GetUiParticleCoordinator();
         var prepared = await coordinator.PrepareSceneHierarchyUiPreviewAsync(selectedNode, SceneTreeView?.SelectedItem as GameObjectNode);
         if (prepared == null) return;
+        if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+        {
+            prepared.Document.Dispose();
+            return;
+        }
         PrepareScenePreviewTabSwitch();
         CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
         VideoReset(); AudioReset(); Stop2DAnimation(); HideAnimationPlayback(); ClearTextAssetPreview();
         PreviewSession.ClearGameObjectInspector(); PreviewSession.ClearMonoBehaviourTree(); ClearPreviewOverlaysAndControls(); ClearCurrentPreviewAssetPins();
         ActivateInteractivePreviewSurface(PreviewSurfaceKind.UiCanvas, null);
         coordinator.CommitSceneHierarchyUiPreview(prepared);
+        TryApplyPendingWorkspaceTabPostLoadState();
     }
 
     internal async Task PreviewSceneHierarchyNodeParticlesAsync(GameObjectNode? selectedNode)
     {
+        var capturedToken = CaptureCurrentExecutionToken();
         var coordinator = GetUiParticleCoordinator();
         var prepared = await coordinator.PrepareSceneHierarchyParticlePreviewAsync(selectedNode, SceneTreeView?.SelectedItem as GameObjectNode);
         if (prepared == null) return;
+        if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+        {
+            prepared.Document.Dispose();
+            return;
+        }
         PrepareScenePreviewTabSwitch();
         CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
         VideoReset(); AudioReset(); Stop2DAnimation(); HideAnimationPlayback(); ClearTextAssetPreview();
         PreviewSession.ClearGameObjectInspector(); PreviewSession.ClearMonoBehaviourTree(); ClearPreviewOverlaysAndControls(); ClearCurrentPreviewAssetPins();
         ActivateInteractivePreviewSurface(PreviewSurfaceKind.ParticleSystem, null);
         coordinator.CommitSceneHierarchyParticlePreview(prepared);
+        TryApplyPendingWorkspaceTabPostLoadState();
     }
 
     private bool TryOpenUiOrParticlePreviewForNonMeshGameObjectBackground(
         AssetItem assetItem, GameObject rootGo, long requestId, long previewVersion, CancellationToken token)
     {
+        var capturedToken = CaptureCurrentExecutionToken();
         var coordinator = GetUiParticleCoordinator();
         var prepared = coordinator.TryPrepareNonMeshPreview(rootGo, token);
         if (prepared.ParticleDocument != null)
         {
             Dispatcher.UIThread.Post(() =>
             {
-                if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) { prepared.ParticleDocument.Dispose(); return; }
+                if (IsWindowClosingOrClosed
+                    || !IsPreviewRequestCurrent(requestId, previewVersion, token)
+                    || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+                {
+                    prepared.ParticleDocument.Dispose();
+                    return;
+                }
                 _2dAnimWasPlayingBeforeTabSwitch = false; CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
                 VideoReset(); AudioReset(); ResetNonMeshPreviewOverlays(); ClearCurrentPreviewAssetPins();
                 ActivateInteractivePreviewSurface(PreviewSurfaceKind.ParticleSystem, assetItem);
                 coordinator.CommitNonMeshParticlePreview(prepared.ParticleRoot!, prepared.ParticleDocument, assetItem.Name);
                 StartParticleAnimationLoop();
+                TryApplyPendingWorkspaceTabPostLoadState();
             });
             return true;
         }
@@ -215,11 +265,18 @@ public partial class MainWindow
         {
             Dispatcher.UIThread.Post(() =>
             {
-                if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) { prepared.UiDocument.Dispose(); return; }
+                if (IsWindowClosingOrClosed
+                    || !IsPreviewRequestCurrent(requestId, previewVersion, token)
+                    || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+                {
+                    prepared.UiDocument.Dispose();
+                    return;
+                }
                 _2dAnimWasPlayingBeforeTabSwitch = false; CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ClearScene3DAndLive2DPreviewState();
                 VideoReset(); AudioReset(); ResetNonMeshPreviewOverlays(); ClearCurrentPreviewAssetPins();
                 ActivateInteractivePreviewSurface(PreviewSurfaceKind.UiCanvas, assetItem);
                 coordinator.CommitNonMeshUiPreview(prepared.UiRoot!, prepared.UiDocument, assetItem.Name);
+                TryApplyPendingWorkspaceTabPostLoadState();
             });
             return true;
         }

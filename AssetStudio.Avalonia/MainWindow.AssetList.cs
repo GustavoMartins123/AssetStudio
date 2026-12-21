@@ -62,7 +62,9 @@ public partial class MainWindow
                 RestoreSelectionFromViewModel = () => RestoreDataGridSelectionFromViewModel(),
                 UpdateSortHeaderIndicators = () => UpdateAssetListSortHeaderIndicators(),
                 CopyTextToClipboardAsync = text => ViewModel.DialogService.CopyTextToClipboardAsync(text),
-                ShowOriginalFile = item => ShowOriginalFile(item)
+                ShowOriginalFile = item => ShowOriginalFile(item),
+                CaptureExecutionContextToken = () => CaptureCurrentExecutionToken(),
+                GetProjectSelectionState = () => _projectSessionScope?.Selection
             },
             CompositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);
     }
@@ -147,6 +149,7 @@ public partial class MainWindow
 
     private async Task FilterAssetListAsync(CancellationToken token)
     {
+        var capturedToken = CaptureCurrentExecutionToken();
         SyncFilterInputsToAssetListViewModel();
         var oldSelectedKey = CaptureDataGridSelectionToViewModel();
         var scrollViewer = FindVisualChild<ScrollViewer>(AssetListDataGrid);
@@ -156,6 +159,7 @@ public partial class MainWindow
         {
             if (await TryApplyAdvancedInlineAssetListFilterAsync(ViewModel.AssetList.SearchText, token)) return;
             if (!await ViewModel.AssetList.FilterAsync(token)) return;
+            if (token.IsCancellationRequested || !IsExecutionTokenCurrentForActiveContext(capturedToken)) return;
 
             isRefreshingFilterList = true;
             try
@@ -168,7 +172,13 @@ public partial class MainWindow
 
             if (scrollViewer != null && scrollOffset != default)
             {
-                Dispatcher.UIThread.Post(() => scrollViewer.Offset = scrollOffset, DispatcherPriority.Background);
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!token.IsCancellationRequested && IsExecutionTokenCurrentForActiveContext(capturedToken))
+                    {
+                        scrollViewer.Offset = scrollOffset;
+                    }
+                }, DispatcherPriority.Background);
             }
 
             var newSelectedItem = AssetListDataGrid.SelectedItem as AssetItem;

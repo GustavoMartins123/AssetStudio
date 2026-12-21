@@ -101,15 +101,37 @@ public partial class MainWindow
 
     private async Task ApplyScene3DTextureOverrideAsync(Scene3DAssetSessionEdit edit, Scene3DTextureEditState state)
     {
-        var result = await _editingCoordinator.BuildScene3DTextureOverridePayloadAsync(ViewModel.Scene3DPreview.CurrentSnapshot, edit, state);
-        if (result == null || IsWindowClosingOrClosed || !ReferenceEquals(edit.Current, state) || GLPreviewControl == null) return;
+        var expectedToken = CaptureCurrentExecutionToken();
+        var expectedSnapshot = ViewModel.Scene3DPreview.CurrentSnapshot;
+        var result = await _editingCoordinator.BuildScene3DTextureOverridePayloadAsync(expectedSnapshot, edit, state);
+        if (result == null
+            || IsWindowClosingOrClosed
+            || !ReferenceEquals(edit.Current, state)
+            || GLPreviewControl == null
+            || !ViewModel.Scene3DPreview.IsSceneModeActive
+            || !ReferenceEquals(ViewModel.Scene3DPreview.CurrentSnapshot, expectedSnapshot)
+            || !IsExecutionTokenCurrentForActiveContext(expectedToken))
+        {
+            return;
+        }
         GLPreviewControl.SetScene3DSessionTextureOverride(edit.Key, result.TextureIndices, result.Payload);
     }
 
     private async Task ApplyScene3DMeshOverrideAsync(Scene3DAssetSessionEdit edit, Scene3DMeshEditState state)
     {
-        var payloads = await _editingCoordinator.BuildScene3DMeshOverridePayloadsAsync(ViewModel.Scene3DPreview.CurrentSnapshot, edit, state);
-        if (payloads == null || IsWindowClosingOrClosed || !ReferenceEquals(edit.Current, state) || GLPreviewControl == null) return;
+        var expectedToken = CaptureCurrentExecutionToken();
+        var expectedSnapshot = ViewModel.Scene3DPreview.CurrentSnapshot;
+        var payloads = await _editingCoordinator.BuildScene3DMeshOverridePayloadsAsync(expectedSnapshot, edit, state);
+        if (payloads == null
+            || IsWindowClosingOrClosed
+            || !ReferenceEquals(edit.Current, state)
+            || GLPreviewControl == null
+            || !ViewModel.Scene3DPreview.IsSceneModeActive
+            || !ReferenceEquals(ViewModel.Scene3DPreview.CurrentSnapshot, expectedSnapshot)
+            || !IsExecutionTokenCurrentForActiveContext(expectedToken))
+        {
+            return;
+        }
         GLPreviewControl.SetScene3DSessionMeshOverride(edit.Key, payloads);
     }
 

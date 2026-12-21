@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Controls;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Editing;
@@ -16,6 +17,8 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
+    private readonly ScopedAsyncGate _dockedTexturePreviewGate = new("docked-tex-preview");
+
     private IReadOnlyList<Scene3DResolvedSurface>? _lastPreviewMeshUnifiedSurfaces
     {
         get => _dockedEditorSessions.LastPreviewMeshUnifiedSurfaces;
@@ -49,6 +52,7 @@ public partial class MainWindow
         CloseDockedTransformEditor(restoreLivePreview, updateHostVisibility: false);
         if (IsWindowClosingOrClosed)
         {
+            _dockedTexturePreviewGate.Dispose();
             _dockedEditorSessions.Dispose();
             _editingCoordinator.ClearPreviewCaches();
         }
@@ -122,6 +126,7 @@ public partial class MainWindow
 
     internal void CloseDockedTexture2DEditor(bool restoreLivePreview = true, bool updateHostVisibility = true)
     {
+        _dockedTexturePreviewGate.CancelCurrent();
         var closed = _dockedEditorSessions.CloseTexture2DSession(restoreLivePreview, currentPreviewTexture != null);
         if (closed.ClosedVm != null)
         {
@@ -156,9 +161,18 @@ public partial class MainWindow
 
         if (!_dockedEditorSessions.TryGetLiveTexturePreviewReplacementPath(vm, out string filePath, out bool shouldRestore))
         {
+            _dockedTexturePreviewGate.CancelCurrent();
             if (shouldRestore && currentPreviewTexture != null) UpdateImagePreview();
             return;
         }
+
+        var scopeToken = CaptureCurrentExecutionToken();
+        var (requestToken, decodeCt) = _dockedTexturePreviewGate.BeginNext(
+            scopeToken,
+            operationId: null,
+            parentCancellationToken: _workspaceScope?.ActiveTabScope?.CancellationToken
+                ?? _projectSessionScope?.CancellationToken
+                ?? CancellationToken.None);
 
         bool useGpu = useGpuTexturePreview && TextureGLPreview != null;
         var glCaps = TextureGLPreview?.CurrentGlCapabilities ?? default;
@@ -167,19 +181,42 @@ public partial class MainWindow
         {
             try
             {
+                if (decodeCt.IsCancellationRequested || !_dockedTexturePreviewGate.IsCurrent(requestToken, decodeCt))
+                {
+                    return;
+                }
+
                 using var decoded = DockedEditorSessionCoordinator.TryDecodeReplacementBitmap(filePath);
-                if (decoded == null) return;
+                if (decoded == null
+                    || decodeCt.IsCancellationRequested
+                    || !_dockedTexturePreviewGate.IsCurrent(requestToken, decodeCt))
+                {
+                    return;
+                }
 
                 int width = decoded.Width;
                 int height = decoded.Height;
 
                 if (useGpu)
                 {
-                    var prepared = TextureGLPreviewControl.PrepareGpuImagePayload(decoded, glCaps, CancellationToken.None);
+                    var prepared = TextureGLPreviewControl.PrepareGpuImagePayload(decoded, glCaps, decodeCt);
+                    if (decodeCt.IsCancellationRequested || !_dockedTexturePreviewGate.IsCurrent(requestToken, decodeCt))
+                    {
+                        return;
+                    }
+
                     Dispatcher.UIThread.Post(() =>
                     {
-                        if (IsWindowClosingOrClosed || !ReferenceEquals(_dockedEditorSessions.ActiveTexture2DEditorVm, vm) || !vm.LivePreviewEnabled || TextureGLPreview == null)
+                        if (IsWindowClosingOrClosed
+                            || decodeCt.IsCancellationRequested
+                            || !_dockedTexturePreviewGate.IsCurrent(requestToken, decodeCt)
+                            || !IsExecutionTokenCurrentForActiveContext(requestToken)
+                            || !ReferenceEquals(_dockedEditorSessions.ActiveTexture2DEditorVm, vm)
+                            || !vm.LivePreviewEnabled
+                            || TextureGLPreview == null)
+                        {
                             return;
+                        }
                         try
                         {
                             ImagePreviewBox.IsVisible = false;
@@ -200,9 +237,20 @@ public partial class MainWindow
                 else
                 {
                     var wb = CreateWriteableBitmapFromSKBitmap(decoded);
+                    if (decodeCt.IsCancellationRequested || !_dockedTexturePreviewGate.IsCurrent(requestToken, decodeCt))
+                    {
+                        wb.Dispose();
+                        return;
+                    }
+
                     Dispatcher.UIThread.Post(() =>
                     {
-                        if (IsWindowClosingOrClosed || !ReferenceEquals(_dockedEditorSessions.ActiveTexture2DEditorVm, vm) || !vm.LivePreviewEnabled)
+                        if (IsWindowClosingOrClosed
+                            || decodeCt.IsCancellationRequested
+                            || !_dockedTexturePreviewGate.IsCurrent(requestToken, decodeCt)
+                            || !IsExecutionTokenCurrentForActiveContext(requestToken)
+                            || !ReferenceEquals(_dockedEditorSessions.ActiveTexture2DEditorVm, vm)
+                            || !vm.LivePreviewEnabled)
                         {
                             wb.Dispose();
                             return;
@@ -226,18 +274,26 @@ public partial class MainWindow
                     });
                 }
             }
+            catch (OperationCanceledException)
+            {
+            }
             catch (Exception ex)
             {
                 logger.Log(LoggerEvent.Warning, $"Docked Texture2D live preview failed for '{Path.GetFileName(filePath)}': {ex.Message}");
                 Dispatcher.UIThread.Post(() =>
                 {
-                    if (IsWindowClosingOrClosed || !ReferenceEquals(_dockedEditorSessions.ActiveTexture2DEditorVm, vm))
+                    if (IsWindowClosingOrClosed
+                        || !_dockedTexturePreviewGate.IsCurrent(requestToken, decodeCt)
+                        || !IsExecutionTokenCurrentForActiveContext(requestToken)
+                        || !ReferenceEquals(_dockedEditorSessions.ActiveTexture2DEditorVm, vm))
+                    {
                         return;
+                    }
                     PreviewSession.IsLoading = false;
                     StatusStripUpdate($"Live Texture2D preview failed: {ex.Message}");
                 });
             }
-        });
+        }, decodeCt);
     }
 
     private void OnDockedTexture2DEditorRequestClose(bool confirmed)
@@ -300,8 +356,14 @@ public partial class MainWindow
         PreviewLabel.IsVisible = false;
         _dockedEditorSessions.MeshLivePreviewApplied = true;
         if (snapshot.UniqueTextureCount > 0)
+        {
+            var meshToken = CaptureCurrentExecutionToken();
             _ = Task.Run(() => StreamSnapshotTexturesToGpu(
-                snapshot, shouldCancel: () => IsWindowClosingOrClosed || !ReferenceEquals(_dockedEditorSessions.ActiveMeshEditorVm, vm)));
+                snapshot,
+                shouldCancel: () => IsWindowClosingOrClosed
+                    || !IsExecutionTokenCurrentForActiveContext(meshToken)
+                    || !ReferenceEquals(_dockedEditorSessions.ActiveMeshEditorVm, vm)));
+        }
 
         StatusStripUpdate($"Live Mesh preview: {vm.ReplacementFileName} ({vm.ReplacementStatsSummary}) — toggle Live Preview to compare before/after.");
     }
@@ -316,10 +378,17 @@ public partial class MainWindow
     {
         if (IsWindowClosingOrClosed || item == null || item.GameObjectPathId == 0) return;
 
+        var expectedToken = CaptureCurrentExecutionToken();
         int requestVersion = ++_scene3DTransformEditRequestVersion;
         var prepared = await _editingCoordinator.ResolveAndPrepareScene3DTransformEditAsync(this, item);
-        if (prepared == null || IsWindowClosingOrClosed || prepared.Target.GoPathId == 0 || requestVersion != _scene3DTransformEditRequestVersion)
+        if (prepared == null
+            || IsWindowClosingOrClosed
+            || prepared.Target.GoPathId == 0
+            || requestVersion != _scene3DTransformEditRequestVersion
+            || !IsExecutionTokenCurrentForActiveContext(expectedToken))
+        {
             return;
+        }
 
         string sfKey = !string.IsNullOrWhiteSpace(item.SourceFileName) ? item.SourceFileName : (prepared.SerializedEntryName ?? string.Empty);
         OpenDockedTransformEditor(sfKey, prepared);

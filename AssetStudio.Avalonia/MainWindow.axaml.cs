@@ -9,8 +9,11 @@ using AssetStudio;
 using AssetStudio.Analysis;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Editing;
 using AssetStudio.Avalonia.Services.Lifecycle;
+using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Editing;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -21,17 +24,20 @@ using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia;
 
-public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetimeTeardownHost
+public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetimeTeardownHost, ITabSuspensionTarget
 {
     private readonly ApplicationCompositionRoot? _compositionRoot;
     private readonly bool _ownsCompositionRoot;
     private readonly ProjectSessionScope? _projectSessionScope;
     private readonly WorkspaceScope? _workspaceScope;
+    private readonly SharedResourceLease<RenderDeviceScope>? _renderDeviceLease;
     private readonly RenderDeviceScope? _renderDeviceScope;
+    private readonly TabSuspensionCoordinator _tabSuspensionCoordinator = new();
     private ApplicationLifecycleCoordinator? _applicationLifecycleCoordinator;
     private ProjectSessionCoordinator? _sessionLifecycleCoordinator;
     private ProjectLoadingCoordinator? _loadingCoordinator;
     private ResourceLifetimeCoordinator? _resourceLifetimeCoordinator;
+    private ShaderPreviewCamera? _lastMaterialShaderCamera;
 
     public MainWindowViewModel ViewModel { get; }
     private AssetsManager assetsManager;
@@ -101,45 +107,59 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         set => ViewModel.AssetList.SortDescending = value;
     }
     private bool updatingFilterTypeMenu;
-    private WeakPreviewNullableListCache<Mesh, Material>? meshToMaterialsCache;
-    private WeakPreviewValueCache<Mesh, List<string>>? meshAssociatedRenderersCache;
-    private WeakPreviewValueCache<Mesh, HashSet<string>>? meshSourceTypesCache;
-    private WeakPreviewObjectCache<Material, Texture2D>? materialMainTextureCache;
-    private WeakPreviewObjectCache<Material, Material>? materialPreviewMaterialCache;
-    private WeakPreviewTextureSlotsCache? materialTextureSlotsCache;
-    private WeakPreviewValueCache<AssetStudio.Object, AssetItem>? objectToAssetItemCache;
-    private WeakPreviewObjectCache<AnimationClip, Avatar>? animationClipAvatarCache;
-    private WeakPreviewObjectCache<Avatar, Mesh>? avatarMeshCache;
-    private WeakPreviewObjectListCache<Avatar, Mesh>? avatarMeshesCache;
-    private WeakPreviewObjectCache<Mesh, Avatar>? meshAvatarCache;
-    private WeakPreviewObjectListCache<Mesh, SkinnedMeshRenderer>? meshSkinnedRenderersCache;
-    private WeakPreviewValueCache<AnimationClip, HashSet<uint>>? animationClipTransformBindingsCache;
-    private readonly object previewCacheLock = new object();
+    private ProjectRelationCaches? _fallbackRelationCaches;
+    private readonly object previewCacheLock = new();
+    private ProjectRelationCaches RelationCaches => _projectSessionScope?.RelationCaches ?? (_fallbackRelationCaches ??= new ProjectRelationCaches());
+    private WeakPreviewNullableListCache<Mesh, Material>? meshToMaterialsCache { get => RelationCaches.MeshToMaterialsCache; set => RelationCaches.MeshToMaterialsCache = value; }
+    private WeakPreviewValueCache<Mesh, List<string>>? meshAssociatedRenderersCache { get => RelationCaches.MeshAssociatedRenderersCache; set => RelationCaches.MeshAssociatedRenderersCache = value; }
+    private WeakPreviewValueCache<Mesh, HashSet<string>>? meshSourceTypesCache { get => RelationCaches.MeshSourceTypesCache; set => RelationCaches.MeshSourceTypesCache = value; }
+    private WeakPreviewObjectCache<Material, Texture2D>? materialMainTextureCache { get => RelationCaches.MaterialMainTextureCache; set => RelationCaches.MaterialMainTextureCache = value; }
+    private WeakPreviewObjectCache<Material, Material>? materialPreviewMaterialCache { get => RelationCaches.MaterialPreviewMaterialCache; set => RelationCaches.MaterialPreviewMaterialCache = value; }
+    private WeakPreviewTextureSlotsCache? materialTextureSlotsCache { get => RelationCaches.MaterialTextureSlotsCache; set => RelationCaches.MaterialTextureSlotsCache = value; }
+    private WeakPreviewValueCache<AssetStudio.Object, AssetItem>? objectToAssetItemCache { get => RelationCaches.ObjectToAssetItemCache; set => RelationCaches.ObjectToAssetItemCache = value; }
+    private WeakPreviewObjectCache<AnimationClip, Avatar>? animationClipAvatarCache { get => RelationCaches.AnimationClipAvatarCache; set => RelationCaches.AnimationClipAvatarCache = value; }
+    private WeakPreviewObjectCache<Avatar, Mesh>? avatarMeshCache { get => RelationCaches.AvatarMeshCache; set => RelationCaches.AvatarMeshCache = value; }
+    private WeakPreviewObjectListCache<Avatar, Mesh>? avatarMeshesCache { get => RelationCaches.AvatarMeshesCache; set => RelationCaches.AvatarMeshesCache = value; }
+    private WeakPreviewObjectCache<Mesh, Avatar>? meshAvatarCache { get => RelationCaches.MeshAvatarCache; set => RelationCaches.MeshAvatarCache = value; }
+    private WeakPreviewObjectListCache<Mesh, SkinnedMeshRenderer>? meshSkinnedRenderersCache { get => RelationCaches.MeshSkinnedRenderersCache; set => RelationCaches.MeshSkinnedRenderersCache = value; }
+    private WeakPreviewValueCache<AnimationClip, HashSet<uint>>? animationClipTransformBindingsCache { get => RelationCaches.AnimationClipTransformBindingsCache; set => RelationCaches.AnimationClipTransformBindingsCache = value; }
 
-    private void ResetPreviewRelationCaches()
-    {
-        lock (previewCacheLock)
-        {
-            meshToMaterialsCache = null;
-            meshAssociatedRenderersCache = null;
-            meshSourceTypesCache = null;
-            materialMainTextureCache = null;
-            materialPreviewMaterialCache = null;
-            materialTextureSlotsCache = null;
-            objectToAssetItemCache = null;
-            animationClipAvatarCache = null;
-            avatarMeshCache = null;
-            avatarMeshesCache = null;
-            meshAvatarCache = null;
-            meshSkinnedRenderersCache = null;
-            animationClipTransformBindingsCache = null;
-        }
-    }
+    private void ResetPreviewRelationCaches() => RelationCaches.Clear();
 
     private readonly SQLiteProjectIndexCache _sqliteCache;
-    private ProjectScanResult? currentScanResult;
-    private bool isBuildingAssetStructures;
-    private bool isBuildingLazyConnections;
+    private ProjectScanResult? currentScanResult
+    {
+        get => _projectSessionScope?.LoadState.CurrentScanResult;
+        set
+        {
+            if (_projectSessionScope != null)
+            {
+                _projectSessionScope.LoadState.CurrentScanResult = value;
+            }
+        }
+    }
+    private bool isBuildingAssetStructures
+    {
+        get => _projectSessionScope?.LoadState.IsBuildingAssetStructures ?? false;
+        set
+        {
+            if (_projectSessionScope != null)
+            {
+                _projectSessionScope.LoadState.IsBuildingAssetStructures = value;
+            }
+        }
+    }
+    private bool isBuildingLazyConnections
+    {
+        get => _projectSessionScope?.LoadState.IsBuildingLazyConnections ?? false;
+        set
+        {
+            if (_projectSessionScope != null)
+            {
+                _projectSessionScope.LoadState.IsBuildingLazyConnections = value;
+            }
+        }
+    }
     private readonly ConcurrentDictionary<string, string> lazySourcePathBySerializedFile;
     private readonly ConcurrentDictionary<string, string> lazySourceFileSearchCache;
     private readonly ConcurrentDictionary<string, string> resolvedSourcePathCache;
@@ -190,11 +210,40 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private readonly Action<string> _glGpuErrorHandler;
     private readonly Action<int, int> _glAnimationFrameChangedHandler;
     private readonly Action<bool> _glAnimationPlaybackStateChangedHandler;
+    private readonly Action<ShaderPreviewCamera> _glMaterialShaderCameraChangedHandler;
 
     internal ApplicationCompositionRoot? CompositionRoot => _compositionRoot;
     internal ProjectSessionScope? ActiveProjectSessionScope => _projectSessionScope;
     internal WorkspaceScope? ActiveWorkspaceScope => _workspaceScope;
     internal RenderDeviceScope? ActiveRenderDeviceScope => _renderDeviceScope;
+    internal SharedResourceLease<RenderDeviceScope>? ActiveRenderDeviceLease => _renderDeviceLease;
+    internal TabSuspensionCoordinator TabSuspensionCoordinator => _tabSuspensionCoordinator;
+
+    internal ExecutionContextToken CaptureCurrentExecutionToken(
+        long requestGeneration = 0L,
+        string operationId = "",
+        bool includeActiveTab = true)
+        => _sessionLifecycleCoordinator?.CaptureCurrentExecutionToken(requestGeneration, operationId, includeActiveTab)
+            ?? _projectSessionScope?.CreateExecutionToken(requestGeneration: requestGeneration, operationId: operationId)
+            ?? ExecutionContextToken.Empty;
+
+    private bool IsExecutionTokenCurrentForActiveContext(ExecutionContextToken token)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return false;
+        }
+
+        if (token.IsEmpty)
+        {
+            return true;
+        }
+
+        var current = CaptureCurrentExecutionToken(includeActiveTab: token.HasTab);
+        return token.HasTab
+            ? ExecutionContextValidator.IsTabCurrent(token, current)
+            : ExecutionContextValidator.IsSessionCurrent(token, current);
+    }
 
     private ProjectLoadingCoordinator GetLoadingCoordinator() => _loadingCoordinator ??= new ProjectLoadingCoordinator();
     private ResourceLifetimeCoordinator GetResourceLifetimeCoordinator() => _resourceLifetimeCoordinator ??= new ResourceLifetimeCoordinator(_compositionRoot?.UiDispatcher);
@@ -260,6 +309,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             IsLazyMode = false
         });
         _projectSessionScope = projectSessionScope;
+        previewCacheLock = projectSessionScope.RelationCaches.SyncRoot;
+        _moddingCoordinator.DefaultBatchQueue = projectSessionScope.ModBatchQueue;
         assetsManager = projectSessionScope.AssetsManager;
         _sqliteCache = projectSessionScope.SqliteIndexCache;
         assemblyLoader = projectSessionScope.AssemblyLoader;
@@ -276,12 +327,13 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             dialogService: dialogService,
             clipboard: clipboardService);
         _workspaceScope = workspaceScope;
-        var renderDeviceScope = compositionRoot.CreateRenderDeviceScope("main-window");
+        _renderDeviceLease = compositionRoot.Scope.AcquireRenderDeviceLease(projectSessionScope.SessionId);
+        var renderDeviceScope = _renderDeviceLease.Value;
         _renderDeviceScope = renderDeviceScope;
 
         var appLifecycle = new ApplicationLifecycleCoordinator(
             compositionRoot.Scope,
-            renderDeviceScope,
+            renderDeviceScope: null,
             () => compositionRoot.UpdateCoordinator);
         _applicationLifecycleCoordinator = appLifecycle;
         _sessionLifecycleCoordinator = new ProjectSessionCoordinator(
@@ -295,8 +347,57 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
                 compositionRoot.CreateOperationScope(category, title, projectSessionScope, detail, canCancel, ct));
         _loadingCoordinator = new ProjectLoadingCoordinator();
         _resourceLifetimeCoordinator = new ResourceLifetimeCoordinator(compositionRoot.UiDispatcher);
+        _resourceLifetimeCoordinator.TrackResource(_renderDeviceLease);
 
-        ViewModel = compositionRoot.CreateMainWindowViewModel(workspaceScope, projectSessionScope);
+        Action<Action> dispatchToUi = action =>
+        {
+            if (compositionRoot.UiDispatcher.CheckAccess())
+            {
+                action();
+            }
+            else
+            {
+                compositionRoot.UiDispatcher.Post(action, UiDispatchPriority.Normal);
+            }
+        };
+        var previewSessionVm = new PreviewSessionViewModel(
+            dispatchToUi: dispatchToUi,
+            dialogueCardBuilder: null,
+            textureMipmap: null,
+            textureArraySlice: null,
+            navigationHistory: projectSessionScope.NavigationHistory);
+        previewSessionVm.ShaderPreview.SetSceneCache(projectSessionScope.ShaderSceneCache);
+        previewSessionVm.ShaderPreview.SetDevicePool(compositionRoot.SharedPreviewDevicePool);
+
+        ViewModel = new MainWindowViewModel(
+            loadingService: projectSessionScope.AssetLoadingService,
+            assetList: null,
+            indexingProgress: null,
+            previewSession: previewSessionVm,
+            meshPreview: null,
+            export: null,
+            sceneHierarchy: null,
+            projectSession: null,
+            mediaPlayback: null,
+            options: workspaceScope.Options,
+            dialogService: workspaceScope.DialogService,
+            dispatchToUi: dispatchToUi,
+            updateState: compositionRoot.EnsureUpdateViewModel(),
+            unexpectedErrors: compositionRoot.UnexpectedErrors.Errors,
+            localizationService: compositionRoot.Localization,
+            productivityStore: compositionRoot.ProductivityStore,
+            taskCenterService: compositionRoot.TaskCenterService,
+            sessionRecoveryService: compositionRoot.SessionRecovery,
+            keyboardShortcuts: compositionRoot.KeyboardShortcuts,
+            workspaceTabs: workspaceScope.Tabs,
+            workspaceLayout: workspaceScope.Layout,
+            sessionRecovery: workspaceScope.SessionRecovery,
+            editHistory: workspaceScope.EditHistory,
+            scene3DPreview: null,
+            live2DPreview: null,
+            uiCanvasPreview: null,
+            particleSystemPreview: null,
+            unreadableFiles: null);
         DataContext = ViewModel;
 
         ViewModel.Options.LoadFromSettings(appSettings);
@@ -333,18 +434,29 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
         logger = new GUILogger(StatusStripUpdate, compositionRoot.Notifications);
         logger.ShowErrorMessage = ViewModel.Options.ShowErrorMessage;
-        Logger.Default = logger;
+        assetsManager.InstanceLogger = logger;
+        var isSoleActiveSession = !ActiveSessionRegistry.HasOtherActiveSessions(projectSessionScope);
+        if (isSoleActiveSession)
+        {
+            Logger.Default = logger;
+        }
         exportOptions.CopyFrom(appSettings.ExportOptions);
         _specifyUnityVersionLostFocusHandler = (_, _) => ApplyUnityVersionOption();
         SpecifyUnityVersionTextBox.LostFocus += _specifyUnityVersionLostFocusHandler;
         ApplyUnityVersionOption();
         WireViewModelCommandsAndOptions();
         WireUnreadableFiles();
+        OperationCoordinator.ProjectSessionScope = projectSessionScope;
+        OperationCoordinator.ExecutionContextProvider = () => CaptureCurrentExecutionToken();
         EnsureLocalDecryptionLoaded(projectContext?.Project.ProjectRoot);
         EnsurePluginRuntimeInitialized(EnsureExternalMiddlewareRegistry());
+        InitializePreviewPipeline();
+        SyncPluginPreviewersWithRegistry();
         assetsManager.ProjectRoot = appSettings.ProjectRoot;
+        assetsManager.InstanceCacheDirectory = string.Empty;
         _shouldYieldForUserInteractionDelegate = ShouldPauseBackgroundWork;
-        AssetsManager.ShouldYieldForUserInteraction = _shouldYieldForUserInteractionDelegate;
+        assetsManager.InstanceShouldYieldForUserInteraction = _shouldYieldForUserInteractionDelegate;
+        assetsManager.InstanceDisableMemoryPressureCheck = AssetsManager.DisableMemoryPressureCheck;
         assetsManager.ShouldKeepFileCallback = fileName => Services.Lifecycle.ProjectSessionCoordinator.ShouldKeepFile(
             fileName,
             preloaderLock,
@@ -352,7 +464,11 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             () => _currentlySelectedUniqueID,
             _activePreviewDependencyFileNames);
         _progressReporter = new Progress<int>(SetProgressBarValue);
-        Progress.Default = _progressReporter;
+        assetsManager.InstanceProgress = _progressReporter;
+        if (isSoleActiveSession)
+        {
+            Progress.Default = _progressReporter;
+        }
         DragDrop.SetAllowDrop(this, true);
         AddHandler(DragDrop.DragOverEvent, Window_DragOver);
         AddHandler(DragDrop.DropEvent, Window_Drop);
@@ -364,7 +480,9 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
                 operation,
                 loadPercent,
                 limitPercent);
-        AssetsManager.MemoryPressureCallback = _memoryPressureCallback;
+        assetsManager.InstanceMemoryPressureCallback = _memoryPressureCallback;
+        projectSessionScope.TryTrackResource(
+            projectSessionScope.CancellationToken.Register(() => ViewModel.Export.RequestCancel()));
 
         VideoProgressBar.AddHandler(global::Avalonia.Controls.Primitives.Thumb.DragStartedEvent, VideoProgressBar_DragStarted);
         VideoProgressBar.AddHandler(global::Avalonia.Controls.Primitives.Thumb.DragCompletedEvent, VideoProgressBar_DragCompleted);
@@ -425,14 +543,28 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
                 if (!IsWindowClosingOrClosed && !_is2dAnimationPreviewActive) SetAnimationPlaybackPaused(!isPlaying);
             });
         };
+        _glMaterialShaderCameraChangedHandler = camera =>
+        {
+            _lastMaterialShaderCamera = camera;
+            PreviewSession.ShaderPreview.UpdateCamera(camera);
+        };
         if (GLPreviewControl != null)
         {
+            GLPreviewControl.ReadPreviewGenerationCallback = () => Volatile.Read(ref texturePreviewIdCounter);
+            GLPreviewControl.IsMeshPreviewSurfaceActiveCallback = () =>
+                !IsWindowClosingOrClosed
+                && RightTabControl?.SelectedIndex == 0
+                && PreviewSession.ActiveKind is PreviewSurfaceKind.Mesh3D
+                    or PreviewSurfaceKind.Animation3D
+                    or PreviewSurfaceKind.Avatar
+                    or PreviewSurfaceKind.Prefab
+                    or PreviewSurfaceKind.Terrain;
             GLPreviewControl.GpuErrorOccurred += _glGpuErrorHandler;
             GLPreviewControl.AnimationFrameChanged += _glAnimationFrameChangedHandler;
             GLPreviewControl.AnimationPlaybackStateChanged += _glAnimationPlaybackStateChangedHandler;
             GLPreviewControl.IsAnimationLooping = MeshPreview.IsLooping;
             GLPreviewControl.AnimationPlaybackSpeed = MeshPreview.PlaybackSpeed;
-            GLPreviewControl.MaterialShaderCameraChanged += PreviewSession.ShaderPreview.UpdateCamera;
+            GLPreviewControl.MaterialShaderCameraChanged += _glMaterialShaderCameraChangedHandler;
             GLPreviewControl.MeshGeometryLoaded += OnMeshPreviewGeometryLoaded;
             GLPreviewControl.DisplayOptionsChanged += OnGlPreviewDisplayOptionsChanged;
         }
@@ -780,6 +912,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     SQLiteProjectIndexCache IProjectLoadingHost.SqliteCache => _sqliteCache;
     AppSettings IProjectLoadingHost.AppSettings => appSettings;
     ProjectLaunchContext? IProjectLoadingHost.ProjectContext => projectContext;
+    ProjectSessionScope? IProjectLoadingHost.ProjectSessionScope => _projectSessionScope;
     IUiDispatcher IProjectLoadingHost.UiDispatcher => _compositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance;
     ProjectScanResult? IProjectLoadingHost.CurrentScanResult { get => currentScanResult; set => currentScanResult = value; }
     bool IProjectLoadingHost.IsWindowClosingOrClosed => IsWindowClosingOrClosed;
@@ -806,7 +939,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     ConcurrentDictionary<string, string> IProjectLoadingHost.LazySourcePathBySerializedFile => lazySourcePathBySerializedFile;
     ConcurrentDictionary<string, string> IProjectLoadingHost.LazySourceFileSearchCache => lazySourceFileSearchCache;
     ConcurrentDictionary<string, string> IProjectLoadingHost.ResolvedSourcePathCache => resolvedSourcePathCache;
-    object IProjectLoadingHost.PreviewCacheLock => previewCacheLock;
+    object IProjectLoadingHost.PreviewCacheLock => previewCacheLock ?? RelationCaches.SyncRoot;
     object IProjectLoadingHost.PreloaderLock => preloaderLock;
     HashSet<string> IProjectLoadingHost.PreloadedUniqueIds => preloadedUniqueIds;
     HashSet<ClassIDType>? IProjectLoadingHost.GetSelectedFilterTypesIfNotAll() => filterTypeAll.IsChecked != true ? GetFilterTypeItems().Where(x => x.IsChecked == true && x.Tag is ClassIDType).Select(x => (ClassIDType)x.Tag!).ToHashSet() : null;
@@ -847,10 +980,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     void IProjectLoadingHost.ResetAssetGalleryThumbnails() => ResetAssetGalleryThumbnails();
     void IProjectLoadingHost.TriggerAutoRefreshActivePreviewIfNeeded() => TriggerAutoRefreshActivePreviewIfNeeded();
     void IProjectLoadingHost.SaveCurrentProjectAfterLoad(string? productName, int assetCount, int exportableAssetCount) => SaveCurrentProjectAfterLoad(productName, assetCount, exportableAssetCount);
-    void IProjectLoadingHost.ClearObjectToAssetItemCache() { lock (previewCacheLock) { objectToAssetItemCache = null; } }
+    void IProjectLoadingHost.ClearObjectToAssetItemCache() { lock (previewCacheLock ?? RelationCaches.SyncRoot) { objectToAssetItemCache = null; } }
     void IProjectLoadingHost.ClearPreviewSessionCachesAfterCacheClear()
     {
-        lock (previewCacheLock)
+        lock (previewCacheLock ?? RelationCaches.SyncRoot)
         {
             meshToMaterialsCache = null;
             meshAssociatedRenderersCache = null;
@@ -912,6 +1045,14 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     void IProjectLoadingHost.RememberLazyHandleSourcePath(AssetHandle handle) => RememberLazyHandleSourcePath(handle);
     void IProjectLoadingHost.RememberLazySourcePathForSerializedFile(string? serializedFileName, string? sourcePath) => RememberLazySourcePathForSerializedFile(serializedFileName, sourcePath);
     OperationScope? IProjectLoadingHost.BeginScopedOperation(TaskCenterCategory category, string title, string? detail, bool canCancel, CancellationToken externalCancellationToken) => BeginScopedOperation(category, title, detail, canCancel, externalCancellationToken);
+    ExecutionContextToken IProjectLoadingHost.CaptureExecutionContextToken() => CaptureCurrentExecutionToken(includeActiveTab: false);
+    ShaderPreviewSceneCache? IProjectLoadingHost.SessionShaderSceneCache => _projectSessionScope?.ShaderSceneCache;
+
+    ModBatchQueueService? IModdingWorkflowHost.SessionBatchQueue => _projectSessionScope?.ModBatchQueue;
+    ExecutionContextToken IWorkspaceHost.CaptureExecutionContextToken() => CaptureCurrentExecutionToken();
+    CancellationToken IWorkspaceHost.SessionCancellationToken => _projectSessionScope?.CancellationToken ?? CancellationToken.None;
+    CancellationToken IWorkspaceHost.ActiveTabCancellationToken => _workspaceScope?.ActiveTabScope?.CancellationToken ?? CancellationToken.None;
+    ModBatchQueueService? IWorkspaceHost.SessionModBatchQueue => _projectSessionScope?.ModBatchQueue;
 
     // Explicit IResourceLifetimeTeardownHost implementation
     AssetLoadingService IResourceLifetimeNavigationHost.LoadingService => ViewModel.LoadingService;
@@ -956,7 +1097,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     PreviewResolutionCoordinatorService IResourceLifetimeTeardownHost.PreviewResolutionCoordinatorService => _previewResolutionCoordinator;
     ProjectSessionScope? IResourceLifetimeTeardownHost.ProjectSessionScope => _projectSessionScope;
     WorkspaceScope? IResourceLifetimeTeardownHost.WorkspaceScope => _workspaceScope;
-    RenderDeviceScope? IResourceLifetimeTeardownHost.RenderDeviceScope => _renderDeviceScope;
+    RenderDeviceScope? IResourceLifetimeTeardownHost.RenderDeviceScope => null;
     ApplicationCompositionRoot? IResourceLifetimeTeardownHost.OwnedCompositionRoot => _ownsCompositionRoot ? _compositionRoot : null;
     void IResourceLifetimeTeardownHost.CancelAdditionalTeardownWork()
     {
@@ -966,9 +1107,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         previewCandidateSelectionCts?.Cancel();
         previewCandidateSelectionCts?.Dispose();
         previewCandidateSelectionCts = null;
-        _videoPreviewLoadCts?.Cancel();
-        _videoPreviewLoadCts?.Dispose();
-        _videoPreviewLoadCts = null;
+        _audioVideoPreviewCoordinator?.CancelVideoPreviewLoad();
     }
     void IResourceLifetimeTeardownHost.ClearPreviewAndAnimationCaches()
     {
@@ -979,11 +1118,19 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     }
     void IResourceLifetimeTeardownHost.TeardownWorkspaceAndPreviews()
     {
+        _tabSuspensionCoordinator.ClearAllSnapshots();
         TeardownWorkspaceTabs();
         ClearPreview();
+        ClearMaterialShaderPreviewSession();
         StopScene3DShaderView(synchronousDispose: true);
-        GLPreviewControl?.DisposeNativeMeshRenderer();
+        GLPreviewControl?.DisposeNativeMeshRenderer(finalTeardown: true);
         ReleaseGlPreviewResources();
+        TextureGLPreview?.Dispose();
+        Interlocked.Exchange(ref _previewSurfaceHost, null)?.Dispose();
+        TeardownPreviewPipelineTelemetry();
+        _previewLifecycle.Dispose();
+        Interlocked.Exchange(ref _meshPreviewCoordinator, null)?.Dispose();
+        Interlocked.Exchange(ref _scene3DCoordinator, null)?.Dispose();
         TeardownWorkspaceUx();
         UnwireViewModelOptions();
         ViewModel.CommandHandlers.Clear();
@@ -1019,7 +1166,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             GLPreviewControl.GpuErrorOccurred -= _glGpuErrorHandler;
             GLPreviewControl.AnimationFrameChanged -= _glAnimationFrameChangedHandler;
             GLPreviewControl.AnimationPlaybackStateChanged -= _glAnimationPlaybackStateChangedHandler;
-            GLPreviewControl.MaterialShaderCameraChanged -= PreviewSession.ShaderPreview.UpdateCamera;
+            GLPreviewControl.MaterialShaderCameraChanged -= _glMaterialShaderCameraChangedHandler;
             GLPreviewControl.MeshGeometryLoaded -= OnMeshPreviewGeometryLoaded;
             GLPreviewControl.DisplayOptionsChanged -= OnGlPreviewDisplayOptionsChanged;
             GLPreviewControl.LoadMeshPreviewGeometryCache = null;
@@ -1034,12 +1181,16 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     void IResourceLifetimeTeardownHost.DisposeMediaAndAudioServices()
     {
         _mediaPreview.Dispose();
-        AudioReset(recreateAudioPlayer: false);
-        VideoReset(clearTempCache: true);
-        _audioPlaybackService?.Dispose();
-        _audioPlaybackService = null;
-        _pcmWavePreviewPlayer?.Dispose();
-        _pcmWavePreviewPlayer = null;
+        if (_audioVideoPreviewCoordinator != null)
+        {
+            AudioReset(recreateAudioPlayer: false);
+            VideoReset(clearTempCache: true);
+            _audioPlaybackService?.Dispose();
+            _audioPlaybackService = null;
+            _pcmWavePreviewPlayer?.Dispose();
+            _pcmWavePreviewPlayer = null;
+            Interlocked.Exchange(ref _audioVideoPreviewCoordinator, null)?.Dispose();
+        }
     }
     void IResourceLifetimeTeardownHost.ClearUiCollectionsAndSessionState()
     {
@@ -1065,10 +1216,19 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     }
     void IResourceLifetimeTeardownHost.RestoreStaticHooks()
     {
-        if (ReferenceEquals(Logger.Default, logger)) Logger.Default = new DummyLogger();
-        if (ReferenceEquals(Progress.Default, _progressReporter)) Progress.Default = new Progress<int>();
-        if (ReferenceEquals(AssetsManager.ShouldYieldForUserInteraction, _shouldYieldForUserInteractionDelegate)) AssetsManager.ShouldYieldForUserInteraction = null;
-        if (ReferenceEquals(AssetsManager.MemoryPressureCallback, _memoryPressureCallback)) AssetsManager.MemoryPressureCallback = null;
+        assetsManager.InstanceLogger = null;
+        assetsManager.InstanceProgress = null;
+        assetsManager.InstanceShouldYieldForUserInteraction = null;
+        assetsManager.InstanceMemoryPressureCallback = null;
+        assetsManager.InstanceDisableMemoryPressureCheck = null;
+        assetsManager.InstanceCacheDirectory = null;
+        if (!ActiveSessionRegistry.HasOtherActiveSessions(_projectSessionScope))
+        {
+            if (ReferenceEquals(Logger.Default, logger)) Logger.Default = new DummyLogger();
+            if (ReferenceEquals(Progress.Default, _progressReporter)) Progress.Default = new Progress<int>();
+            if (ReferenceEquals(AssetsManager.ShouldYieldForUserInteraction, _shouldYieldForUserInteractionDelegate)) AssetsManager.ShouldYieldForUserInteraction = null;
+            if (ReferenceEquals(AssetsManager.MemoryPressureCallback, _memoryPressureCallback)) AssetsManager.MemoryPressureCallback = null;
+        }
     }
     void IResourceLifetimeTeardownHost.ClearAuxiliaryStaticCaches() => Volatile.Write(ref _spriteDependenciesLoadedFor, null);
     void IResourceLifetimeTeardownHost.DisposeAuxiliaryRuntimes()
@@ -1078,4 +1238,277 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         _applicationLifecycleCoordinator?.Dispose();
     }
     void IResourceLifetimeTeardownHost.DetachDataContext() => DataContext = null;
+
+    string ITabSuspensionTarget.ActiveTabId => ViewModel.WorkspaceTabs.ActiveTabId;
+    bool ITabSuspensionTarget.Is3DAnimPlaying => GLPreviewControl?.IsPlaying == true;
+    bool ITabSuspensionTarget.Is2DAnimPlaying => _is2dAnimationPreviewActive && !_2dAnimPaused;
+    bool ITabSuspensionTarget.IsScene3DAnimPlaying => _scene3DAnimationPlayback != null && _scene3DAnimationClock.IsPlaying;
+    bool ITabSuspensionTarget.IsLive2DPlaying => ViewModel.Live2DPreview.IsActive && ViewModel.Live2DPreview.IsPlaying && (_live2DPreviewTimer?.IsEnabled == true);
+    bool ITabSuspensionTarget.IsParticlePlaying => ViewModel.ParticleSystemPreview.IsActive && ViewModel.ParticleSystemPreview.IsPlaying;
+    bool ITabSuspensionTarget.IsAudioPlaying => _audioPlaybackService is { HasActiveBackend: true, IsPlaying: true };
+    bool ITabSuspensionTarget.IsVideoPlaying => FfmpegVideoPlayer?.IsPlaying == true;
+    bool ITabSuspensionTarget.IsShaderPreviewActive => PreviewSession.ShaderPreview.IsActive;
+
+    void ITabSuspensionTarget.CancelPendingPreviewAndLoads()
+    {
+        if (PreviewSession.IsLoading || IsVideoPreparationInFlight()) _lastPreviewedAssetUniqueId = null;
+        CancelPendingPreview();
+    }
+
+    void ITabSuspensionTarget.SuspendScene3DShaderAndRendering()
+    {
+        StopScene3DShaderFrameLoop();
+        _sceneRenderingCoordinator?.SuspendForHiddenTab();
+        if (SceneGpuPreviewHost != null) SceneGpuPreviewHost.IsVisible = false;
+        if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = false;
+    }
+
+    void ITabSuspensionTarget.SuspendScene3DStreaming() => _scene3DCoordinator?.SuspendForHiddenTab();
+
+    void ITabSuspensionTarget.SuspendMeshPreview() => GLPreviewControl?.SuspendForHiddenTab();
+
+    void ITabSuspensionTarget.Suspend2DAnimation()
+    {
+        _2dAnimWasPlayingBeforeTabSwitch = _is2dAnimationPreviewActive && !_2dAnimPaused;
+        if (_2dAnimWasPlayingBeforeTabSwitch) _2dAnimClock.Pause();
+        _2dAnimTimer?.Stop();
+    }
+
+    void ITabSuspensionTarget.SuspendScene3DAnimation()
+    {
+        _scene3DAnimWasPlayingBeforeTabSwitch = _scene3DAnimationPlayback != null && _scene3DAnimationClock.IsPlaying;
+        if (_scene3DAnimWasPlayingBeforeTabSwitch) _scene3DAnimationClock.Pause();
+        _scene3DAnimationTimer?.Stop();
+    }
+
+    void ITabSuspensionTarget.SuspendLive2D()
+    {
+        _live2DWasPlayingBeforeTabSwitch = ViewModel.Live2DPreview.IsActive && ViewModel.Live2DPreview.IsPlaying;
+        _live2DPreviewTimer?.Stop();
+    }
+
+    void ITabSuspensionTarget.SuspendParticleSystem() => SuspendUiAndParticlePreviewForHiddenTab();
+
+    void ITabSuspensionTarget.SuspendAudioAndVideo()
+    {
+        try
+        {
+            CancelVideoPreviewLoad();
+            if (FfmpegVideoPlayer?.IsPlaying == true)
+            {
+                ClearVideoAutoPlaySession();
+                FfmpegVideoPlayer.Pause();
+                if (MediaPlayback.IsVideoActive) MediaPlayback.SetPaused();
+            }
+            _ffmpegVideoTimer?.Stop();
+        }
+        catch { }
+
+        try
+        {
+            var audioService = _audioPlaybackService;
+            if (audioService != null && audioService.HasActiveBackend && audioService.IsPlaying)
+            {
+                audioService.Pause();
+                if (MediaPlayback.IsAudioActive) MediaPlayback.SetPaused();
+            }
+            _audioTimer?.Stop();
+        }
+        catch { }
+    }
+
+    void ITabSuspensionTarget.SuspendMaterialShaderPreview() => PreviewSession.ShaderPreview.SetSuspended(true, cancelInFlight: true);
+
+    void ITabSuspensionTarget.SuspendGalleryThumbnailDecodes() => _assetSelectionCoordinator?.SuspendGalleryDecodes();
+
+    void ITabSuspensionTarget.ResumeMeshPreview(bool resume3DAnimation)
+    {
+        if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading)
+        {
+            bool loading = ViewModel.Scene3DPreview.IsLoading || _deferScene3DShaderViewStartDuringSceneLoad;
+            if (!loading) GLPreviewControl?.ResumeAfterHiddenTab();
+            return;
+        }
+
+        if (_previewLifecycle.CanResumeCurrentPreviewAsset(_currentlySelectedUniqueID))
+        {
+            GLPreviewControl?.ResumeAfterHiddenTab(resume3DAnimation);
+            if (SceneGpuPreviewHost != null && GLPreviewControl?.NativeMeshPresentationActive == true)
+            {
+                SceneGpuPreviewHost.IsVisible = true;
+            }
+        }
+    }
+
+    void ITabSuspensionTarget.ResumeScene3DShaderAndRendering()
+    {
+        if (!ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading || _deferScene3DShaderViewStartDuringSceneLoad)
+        {
+            return;
+        }
+
+        _sceneRenderingCoordinator?.ResumeAfterHiddenTab();
+        if (_scene3DShaderWorker != null)
+        {
+            EnsureScene3DShaderFrameLoopRunning();
+            TickScene3DShaderView();
+        }
+    }
+
+    void ITabSuspensionTarget.ResumeScene3DStreaming() => _scene3DCoordinator?.ResumeAfterHiddenTab();
+
+    void ITabSuspensionTarget.Resume2DAnimation()
+    {
+        if (_is2dAnimationPreviewActive && !_2dAnimPaused)
+        {
+            _2dAnimWasPlayingBeforeTabSwitch = false;
+            _2dAnimClock.Resume();
+            _2dAnimTimer?.Start();
+        }
+    }
+
+    void ITabSuspensionTarget.ResumeScene3DAnimation()
+    {
+        if (_scene3DAnimationPlayback != null)
+        {
+            _scene3DAnimWasPlayingBeforeTabSwitch = false;
+            ApplyScene3DAnimationTime(_scene3DAnimationClock.Play(), render: false);
+        }
+    }
+
+    void ITabSuspensionTarget.ResumeLive2D(bool restartTimer)
+    {
+        if (!ViewModel.Live2DPreview.IsActive)
+        {
+            return;
+        }
+
+        _live2DWasPlayingBeforeTabSwitch = false;
+        _live2DLastTickUtc = DateTime.UtcNow;
+        if (restartTimer && ViewModel.Live2DPreview.IsPlaying)
+        {
+            _live2DPreviewTimer?.Start();
+        }
+        else
+        {
+            _live2DPreviewTimer?.Stop();
+        }
+
+        RenderLive2DPreviewFrame();
+    }
+
+    void ITabSuspensionTarget.ResumeParticleSystem(bool restartLoop)
+    {
+        if (!IsUiOrParticlePreviewActive)
+        {
+            return;
+        }
+
+        if (ViewModel.UiCanvasPreview.IsActive)
+        {
+            RenderUiCanvasPreviewFrame();
+        }
+
+        if (ViewModel.ParticleSystemPreview.IsActive)
+        {
+            if (restartLoop)
+            {
+                ViewModel.ParticleSystemPreview.IsPlaying = true;
+                StartParticleAnimationLoop();
+            }
+            else
+            {
+                StopParticleAnimationLoop();
+            }
+
+            RenderParticlePreviewFrame();
+        }
+    }
+
+    void ITabSuspensionTarget.ResumeAudio(bool resumePlayback)
+    {
+        if (resumePlayback && _audioPlaybackService is { HasActiveBackend: true } && MediaPlayback.IsAudioActive)
+        {
+            _ = ExecuteAudioPlayAsync();
+        }
+    }
+
+    void ITabSuspensionTarget.ResumeVideo(bool resumePlayback)
+    {
+        if (resumePlayback && FfmpegVideoPlayer is { HasMediaLoaded: true } && MediaPlayback.IsVideoActive && !FfmpegVideoPlayer.IsPlaying)
+        {
+            _ = ExecuteVideoPlayPauseAsync();
+        }
+    }
+
+    void ITabSuspensionTarget.ResumeMaterialShaderPreview()
+    {
+        if (PreviewSession.ActiveRightTab == RightPanelTab.Preview)
+        {
+            PreviewSession.ShaderPreview.SetSuspended(false);
+        }
+    }
+
+    void ITabSuspensionTarget.RequestCleanSurfaceRedraw()
+    {
+        if (PreviewSession.ActiveRightTab == RightPanelTab.Preview)
+        {
+            PreviewSession.ShaderPreview.SetSuspended(false);
+        }
+        _assetSelectionCoordinator?.ResumeGalleryDecodes();
+        TextureGLPreview?.RequestNextFrameRendering();
+    }
+
+    int ITabSuspensionTarget.GetActiveTimerCount()
+    {
+        var count = 0;
+        if (_audioTimer?.IsEnabled == true) count++;
+        if (_ffmpegVideoTimer?.IsEnabled == true) count++;
+        if (_2dAnimTimer?.IsEnabled == true) count++;
+        if (_live2DPreviewTimer?.IsEnabled == true) count++;
+        if (_scene3DAnimationTimer?.IsEnabled == true) count++;
+        if (_scene3DShaderTimer?.IsEnabled == true) count++;
+        if (_particlePreviewTimer?.IsEnabled == true) count++;
+        if (GLPreviewControl?.CaptureQuiescenceMetrics().IsAnimTimerRunning == true) count++;
+        return count;
+    }
+
+    int ITabSuspensionTarget.GetActiveRafLoopCount()
+    {
+        var count = 0;
+        if (_sceneRenderingCoordinator?.State.CaptureQuiescenceMetrics().IsRafActive == true) count++;
+        if (_uiAndParticlePreviewCoordinator?.IsParticleAnimationLoopActive == true) count++;
+        if (GLPreviewControl?.CaptureQuiescenceMetrics().IsSceneFlyActive == true) count++;
+        return count;
+    }
+
+    int ITabSuspensionTarget.GetActivePrepWaveCount()
+    {
+        var count = 0;
+        if (_sceneRenderingCoordinator != null)
+        {
+            var m = _sceneRenderingCoordinator.State.CaptureQuiescenceMetrics();
+            if (m.IsPrepRunning) count++;
+            if (m.IsEnvironmentLoading) count++;
+        }
+        if (GLPreviewControl?.CaptureQuiescenceMetrics().IsColliderBuildRunning == true) count++;
+        return count;
+    }
+
+    int ITabSuspensionTarget.GetActiveStreamCount() =>
+        _scene3DCoordinator?.IsStreamingActive == true ? 1 : 0;
+
+    int ITabSuspensionTarget.GetPendingNativeMeshRenderCount() =>
+        GLPreviewControl?.CaptureQuiescenceMetrics().IsNativeMeshRenderPending == true ? 1 : 0;
+
+    int ITabSuspensionTarget.GetActiveMediaPlayerCount()
+    {
+        var count = 0;
+        if (_audioPlaybackService is { HasActiveBackend: true, IsPlaying: true }) count++;
+        if (FfmpegVideoPlayer?.IsPlaying == true) count++;
+        return count;
+    }
+
+    int ITabSuspensionTarget.GetActiveBackgroundDecodeCount() =>
+        _assetSelectionCoordinator?.ActiveBackgroundDecodeCount ?? 0;
 }

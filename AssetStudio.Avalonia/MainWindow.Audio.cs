@@ -50,6 +50,15 @@ public partial class MainWindow
     private void AudioProgressBar_ValueChanged(object? sender, global::Avalonia.Controls.Primitives.RangeBaseValueChangedEventArgs e) { if (!_isUpdatingAudioProgress) AudioVideoPreview.OnAudioProgressChanged(AudioProgressBar.Value); }
     private void PreviewAudioClip(AssetItem assetItem, AudioClip m_AudioClip) => AudioVideoPreview.PreviewAudioClip(m_AudioClip);
 
+    private void PreviewExternalAudioFile(
+        AssetItem? assetItem, string title, string filePath, string extension, double durationSeconds,
+        string metadataSummary, string infoText, string statusText)
+    {
+        if (IsWindowClosingOrClosed) return;
+        HidePreviewSurfaces(clearInfo: true);
+        AudioVideoPreview.PreviewExternalAudioFile(assetItem, title, filePath, extension, durationSeconds, metadataSummary, infoText, statusText);
+    }
+
     private void SetAudioProgressBarPermilleSafe(double permille)
     {
         if (AudioProgressBar == null) return;

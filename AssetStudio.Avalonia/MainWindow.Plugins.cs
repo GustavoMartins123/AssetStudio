@@ -20,7 +20,10 @@ public partial class MainWindow
         operationScopeFactory: (category, title, detail, canCancel, cancellationToken) =>
             BeginScopedOperation(category, title, detail, canCancel, cancellationToken),
         projectAnalysisService: CompositionRoot?.ProjectAnalysis,
-        externalMiddlewareRegistry: CompositionRoot?.ExternalMiddleware);
+        externalMiddlewareRegistry: CompositionRoot?.ExternalMiddleware)
+    {
+        ProjectSessionScope = _projectSessionScope
+    };
 
     internal ExternalMiddlewareRegistry PluginMiddlewareRegistry
         => EnsurePluginRuntimeInitialized().MiddlewareRegistry;

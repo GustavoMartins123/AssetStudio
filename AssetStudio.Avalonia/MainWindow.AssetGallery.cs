@@ -39,7 +39,7 @@ public partial class MainWindow
             AssetGalleryListBox.ItemsSource = null;
         }
 
-        _assetSelectionCoordinator?.DisposeGallery();
+        _assetSelectionCoordinator?.Dispose();
     }
 
     private void ResetAssetGalleryThumbnails()

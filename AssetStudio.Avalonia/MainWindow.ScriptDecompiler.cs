@@ -75,6 +75,7 @@ public partial class MainWindow
 
     private void PreviewMonoScript(AssetItem assetItem, MonoScript m_MonoScript)
     {
+        if (IsWindowClosingOrClosed) return;
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         var fullName = ScriptDecompilerPreviewHelper.FormatMonoScriptFullName(m_MonoScript);
         PreviewSession.ActivateSurface(PreviewSurfaceKind.Text, assetItem, title: string.IsNullOrWhiteSpace(fullName) ? assetItem.Name : fullName, isLoading: true, loadingStatusText: $"Decompiling script: {fullName}...");
@@ -85,12 +86,14 @@ public partial class MainWindow
 
     private async Task PreviewMonoScriptCoreAsync(AssetItem assetItem, MonoScript m_MonoScript, long requestId, long previewVersion, CancellationToken token)
     {
+        var capturedContext = CaptureCurrentExecutionToken();
         try
         {
             var prepared = await StructuredPreview.ResolveMonoScriptPreviewAsync(assetItem, m_MonoScript, token);
+            if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
             Dispatcher.UIThread.Post(() =>
             {
-                if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+                if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token) || !IsExecutionTokenCurrentForActiveContext(capturedContext)) return;
                 PreviewSession.ShowScriptResult(prepared.Result);
                 PreviewSession.ShowTextPreview(prepared.DisplayCode, PreviewSurfaceKind.Text, assetItem, title: prepared.Result.Title, truncate: false);
                 ApplyMonoScriptTextSurface(prepared.DisplayCode);
@@ -102,7 +105,13 @@ public partial class MainWindow
         {
             logger.Log(LoggerEvent.Error, $"MonoScript preview failed for {assetItem.Name}: {ex}");
             var fallback = ScriptDecompilerPreviewHelper.FormatMonoScriptErrorFallback(m_MonoScript, ex.Message);
-            Dispatcher.UIThread.Post(() => { if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return; PreviewSession.ShowTextPreview(fallback, PreviewSurfaceKind.Text, assetItem, truncate: false); TextPreviewBox.Text = fallback; TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false; StatusStripUpdate($"Script preview error: {ex.Message}"); });
+            if (IsWindowClosingOrClosed) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token) || !IsExecutionTokenCurrentForActiveContext(capturedContext)) return;
+                PreviewSession.ShowTextPreview(fallback, PreviewSurfaceKind.Text, assetItem, truncate: false);
+                TextPreviewBox.Text = fallback; TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false; StatusStripUpdate($"Script preview error: {ex.Message}");
+            });
         }
     }
 

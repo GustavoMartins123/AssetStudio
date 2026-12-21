@@ -1,13 +1,19 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Controls;
+using Avalonia.Media;
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Presentation;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview;
+using AssetStudio.Avalonia.Services.Preview.Pipeline;
+using AssetStudio.Avalonia.Services.Preview.Providers;
 using AssetStudio.Avalonia.ViewModels;
 using Object = AssetStudio.Object;
 
@@ -19,8 +25,21 @@ public partial class MainWindow : Window
     internal const string PreviewCacheBadgeBorderControlName = "PreviewCacheBadgeBorder";
     internal const string PreviewCacheBadgeTextControlName = "PreviewCacheBadgeText";
 
+    private static readonly IReadOnlyDictionary<string, object?> InteractivePipelineOptions =
+        new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            [PreviewPipelineOptionKeys.PreferInteractiveHostDecode] = true,
+            [MaterialPreviewProvider.ForceInteractivePbrOptionKey] = true
+        };
+
     private readonly PreviewLifecycleCoordinator _previewLifecycle = new();
     private readonly PreviewCoordinator _previewCoordinator = new();
+    private readonly object _telemetrySessionLock = new();
+    private PreviewSession? _observedTelemetrySession;
+    private bool _previewLifecycleTelemetrySubscribed;
+    private PreviewSurfaceHost? _previewSurfaceHost;
+    private PreviewPipelineRunner? _previewPipelineRunner;
+    private MainWindowPreviewScopeContextProvider? _previewScopeContextProvider;
 
     internal PreviewSessionViewModel PreviewSession => ViewModel.PreviewSession;
     internal MediaPlaybackViewModel MediaPlayback => ViewModel.MediaPlayback;
@@ -52,7 +71,293 @@ public partial class MainWindow : Window
         _previewLifecycle.BeginAsyncPreviewRequest(PreviewSession, () => Volatile.Read(ref texturePreviewIdCounter), out requestId, out previewVersion);
 
     private bool IsPreviewRequestCurrent(long requestId, long previewVersion, CancellationToken token) =>
-        _previewLifecycle.IsPreviewRequestCurrent(PreviewSession, requestId, previewVersion, () => Volatile.Read(ref texturePreviewIdCounter), token);
+        !IsWindowClosingOrClosed
+        && _previewLifecycle.IsPreviewRequestCurrent(PreviewSession, requestId, previewVersion, () => Volatile.Read(ref texturePreviewIdCounter), token);
+
+    private bool IsExternallyOwnedPreviewBitmap(IDisposable bitmap)
+    {
+        if (bitmap is global::Avalonia.Media.Imaging.Bitmap typed)
+        {
+            if (ReferenceEquals(typed, _2dAnimCurrentBitmap))
+            {
+                return true;
+            }
+
+            foreach (var owned in _2dAnimBitmaps.Values)
+            {
+                if (ReferenceEquals(owned, typed))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private void ReplaceImagePreviewBitmap(IImage? next, bool showImageBox)
+    {
+        var host = _previewSurfaceHost;
+        if (host != null)
+        {
+            host.ReplaceImageSource(next, showImageBox);
+            return;
+        }
+
+        if (IsWindowClosingOrClosed)
+        {
+            if (next is IDisposable d && !IsExternallyOwnedPreviewBitmap(d))
+            {
+                try { d.Dispose(); } catch { }
+            }
+            return;
+        }
+
+        if (ImagePreviewBox == null)
+        {
+            if (next is IDisposable d && !IsExternallyOwnedPreviewBitmap(d))
+            {
+                try { d.Dispose(); } catch { }
+            }
+            return;
+        }
+
+        PreviewSurfaceHost.ReplaceDisposableValue(
+            getter: () => ImagePreviewBox.Source,
+            setter: value => ImagePreviewBox.Source = value,
+            next: next,
+            isExternallyOwned: IsExternallyOwnedPreviewBitmap);
+        ImagePreviewBox.IsVisible = showImageBox && next != null;
+    }
+
+    private void ClearImagePreviewBitmap() => ReplaceImagePreviewBitmap(null, showImageBox: false);
+
+    private void InitializePreviewPipeline()
+    {
+        var registry = _compositionRoot?.PreviewProviderRegistry
+            ?? BuiltInPreviewProviderRegistration.CreateDefaultRegistry(EnsureExternalMiddlewareRegistry());
+        var uiDispatcher = _compositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance;
+
+        _previewScopeContextProvider = new MainWindowPreviewScopeContextProvider(this);
+        _previewSurfaceHost = new PreviewSurfaceHost(new PreviewSurfaceHostAdapters
+        {
+            UiDispatcher = uiDispatcher,
+            IsWindowClosingOrClosed = () => IsWindowClosingOrClosed,
+            GetPreviewSession = () => PreviewSession,
+            GetImagePreviewBox = () => ImagePreviewBox,
+            GetTextPreviewBox = () => TextPreviewBox,
+            GetPreviewLabel = () => PreviewLabel,
+            GetTextureGlPreview = () => TextureGLPreview,
+            GetGlPreviewControl = () => GLPreviewControl,
+            GetSceneGpuPreviewHost = () => SceneGpuPreviewHost,
+            GetSceneOverlayHost = () => SceneOverlayHost,
+            IsExternallyOwnedImage = IsExternallyOwnedPreviewBitmap,
+            IsDisplayInfoEnabled = () => ViewModel.Options.DisplayInfo,
+            IsLazyMode = () => assetsManager.LazyLoading,
+            GetMonospaceFontFamily = () => TextAssetMonoFontFamily,
+            StatusStripUpdate = StatusStripUpdate,
+            SetPreviewInfoOverlay = SetPreviewInfoOverlay,
+            ClearPreviewInfoOverlay = ClearPreviewInfoOverlay,
+            ClearPreviewCacheBadge = ClearPreviewCacheBadge,
+            UpdatePreviewCacheBadge = UpdatePreviewCacheBadge,
+            TryApplyPendingWorkspaceTabPostLoadState = () => TryApplyPendingWorkspaceTabPostLoadState(),
+            ClearPreview = ClearPreview,
+            PrepareSurfacesForSwitch = PreparePreviewSurfacesForAsset,
+            SuspendActiveSurface = () => _previewLifecycle.SuspendActiveSession(),
+            ResumeActiveSurface = () => _previewLifecycle.ResumeActiveSession(),
+            PresentTexture2D = PreviewTexture2D,
+            PresentTextureArray = PreviewTexture2DArray,
+            PresentSprite = PreviewSprite,
+            PresentFontLazy = PreviewFont,
+            PresentAudioClip = PreviewAudioClip,
+            PresentExternalAudioFile = PreviewExternalAudioFile,
+            PresentEmbeddedAudioPlan = PreviewTextAssetEmbeddedAudioPlan,
+            PresentVideoClip = PreviewVideoClip,
+            PresentVideoPlayer = PreviewVideoPlayer,
+            PresentVideoPlayerWithClip = (item, player, clip) => AudioVideoPreview.PreviewVideoPlayerWithClip(item, player, clip),
+            PresentMovieTexture = PreviewMovieTexture,
+            PresentEmbeddedVideo = PreviewTextAssetEmbeddedVideo,
+            PresentExternalVideoBytes = PreviewEmbeddedVideoBytes,
+            PresentExternalVideoFile = PreviewExternalVideoFile,
+            PresentDialogueCards = (item, preview) => ShowTextAssetDialoguePreview(item, preview),
+            PresentMonoBehaviourLazy = PreviewMonoBehaviour,
+            PresentMonoScript = PreviewMonoScript,
+            PresentMesh = (item, mesh) => PreviewMesh(item, mesh),
+            PresentGameObject3D = PreviewGameObject3DAsync,
+            PresentPrefab3D = PreviewPrefabInstanceAsync,
+            PresentAnimatorGraph = PreviewAnimatorGraph,
+            PresentAnimationClip = clip => PreviewAnimationClip(clip),
+            PresentAvatar = avatar => PreviewAvatar(avatar),
+            PresentMaterial = (item, mat) => PreviewMaterial(item, mat),
+            PresentShader = PreviewShader,
+            PresentComputeShader = ShowComputeShaderPreview,
+            PresentUiObject = PreviewUiObjectAsync,
+            TryPresentUiMonoBehaviour = TryStartUiMonoBehaviourPreview,
+            PresentParticleObject = PreviewParticleObjectAsync,
+            PresentLive2DBundle = PresentLive2DBundleFromPipeline,
+            PresentUnified3DSnapshot = PresentUnified3DSnapshotFromPipeline,
+            PresentDefaultDump = PreviewDefaultDumpAsync
+        });
+
+        _previewPipelineRunner = new PreviewPipelineRunner(
+            registry: registry,
+            lifecycle: _previewLifecycle,
+            scopeContextProvider: _previewScopeContextProvider,
+            sharedDevicePool: _compositionRoot?.SharedPreviewDevicePool);
+
+        InitializePreviewPipelineTelemetry();
+    }
+
+    private void InitializePreviewPipelineTelemetry()
+    {
+        lock (_telemetrySessionLock)
+        {
+            if (_previewLifecycleTelemetrySubscribed)
+            {
+                return;
+            }
+
+            _previewLifecycleTelemetrySubscribed = true;
+        }
+
+        _previewLifecycle.ActiveSessionChanged += OnActivePreviewSessionChanged;
+        OnActivePreviewSessionChanged(_previewLifecycle.ActiveSession);
+    }
+
+    private void TeardownPreviewPipelineTelemetry()
+    {
+        PreviewSession? previous;
+        bool wasSubscribed;
+        lock (_telemetrySessionLock)
+        {
+            wasSubscribed = _previewLifecycleTelemetrySubscribed;
+            _previewLifecycleTelemetrySubscribed = false;
+            previous = _observedTelemetrySession;
+            _observedTelemetrySession = null;
+        }
+
+        if (wasSubscribed)
+        {
+            _previewLifecycle.ActiveSessionChanged -= OnActivePreviewSessionChanged;
+        }
+
+        if (previous != null)
+        {
+            previous.StateChanged -= OnPreviewSessionStateChanged;
+            previous.ProgressChanged -= OnPreviewSessionProgressChanged;
+        }
+    }
+
+    private void OnActivePreviewSessionChanged(PreviewSession? nextSession)
+    {
+        PreviewSession? previous;
+        bool shouldObserve;
+        lock (_telemetrySessionLock)
+        {
+            previous = _observedTelemetrySession;
+            shouldObserve = _previewLifecycleTelemetrySubscribed && !IsWindowClosingOrClosed && nextSession != null;
+            _observedTelemetrySession = shouldObserve ? nextSession : null;
+        }
+
+        if (previous != null && !ReferenceEquals(previous, nextSession))
+        {
+            previous.StateChanged -= OnPreviewSessionStateChanged;
+            previous.ProgressChanged -= OnPreviewSessionProgressChanged;
+        }
+
+        if (shouldObserve && nextSession != null && !ReferenceEquals(previous, nextSession))
+        {
+            nextSession.StateChanged += OnPreviewSessionStateChanged;
+            nextSession.ProgressChanged += OnPreviewSessionProgressChanged;
+        }
+
+        PublishPreviewSessionTelemetry(shouldObserve ? nextSession : null);
+    }
+
+    private void OnPreviewSessionStateChanged(PreviewSession session, PreviewSessionState _, PreviewSessionState __)
+    {
+        if (ReferenceEquals(Volatile.Read(ref _observedTelemetrySession), session))
+        {
+            PublishPreviewSessionTelemetry(session);
+        }
+    }
+
+    private void OnPreviewSessionProgressChanged(PreviewSession session, PreviewProgressSnapshot _)
+    {
+        if (ReferenceEquals(Volatile.Read(ref _observedTelemetrySession), session))
+        {
+            PublishPreviewSessionTelemetry(session);
+        }
+    }
+
+    private void PublishPreviewSessionTelemetry(PreviewSession? session)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        var previewSession = PreviewSession;
+        if (previewSession.IsDisposed)
+        {
+            return;
+        }
+
+        previewSession.UpdateFromPreviewSession(session);
+    }
+
+    private void SyncPluginPreviewersWithRegistry()
+    {
+        if (_compositionRoot?.PreviewProviderRegistry is { } registry)
+        {
+            OperationCoordinator.SyncPreviewerPluginsWithRegistry(registry);
+        }
+    }
+
+    private void PresentUnified3DSnapshotFromPipeline(Scene3DPreviewSnapshot snapshot, bool showBoneControls)
+    {
+        if (IsWindowClosingOrClosed || GLPreviewControl == null)
+        {
+            return;
+        }
+
+        GLPreviewControl.LoadUnifiedAssetScene(snapshot);
+        GLPreviewControl.IsVisible = true;
+        ShowPreviewGeometryControls(showBoneControls: showBoneControls);
+        GLPreviewControl.Focus();
+    }
+
+    private void PresentLive2DBundleFromPipeline(AssetItem assetItem, Live2DPreviewPresentationPayload payload)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        var detached = payload.DetachModelBundle();
+        if (detached == null)
+        {
+            return;
+        }
+
+        ClearImagePreviewBitmap();
+        TextPreviewBox.Text = string.Empty;
+        TextPreviewBox.IsVisible = false;
+        if (GLPreviewControl != null) GLPreviewControl.IsVisible = false;
+        if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
+        if (SceneGpuPreviewHost != null) SceneGpuPreviewHost.IsVisible = false;
+        if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = false;
+        PreviewLabel.IsVisible = false;
+        PreviewSession.ActivateSurface(PreviewSurfaceKind.Live2D, assetItem, title: payload.ModelName, metadataSummary: payload.SummaryText, isLoading: false);
+        ViewModel.Live2DPreview.LoadModels(new[] { detached });
+        RenderLive2DPreviewFrame();
+        _live2DLastTickUtc = DateTime.UtcNow;
+        if (ViewModel.Live2DPreview.IsPlaying && !_tabSuspensionCoordinator.IsSuspended)
+        {
+            _live2DPreviewTimer?.Start();
+        }
+        StatusStripUpdate($"Interactive Live2D preview loaded: {payload.ModelName}");
+    }
 
     private async void AssetListDataGrid_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
@@ -62,7 +367,12 @@ public partial class MainWindow : Window
         if ((sender is DataGrid grid ? grid.SelectedItem : AssetListDataGrid.SelectedItem) is AssetItem assetItem)
         {
             var id = assetItem.Handle != null ? assetItem.Handle.UniqueID : assetItem.UniqueID;
-            if (!string.Equals(_currentlySelectedUniqueID, id, StringComparison.Ordinal)) { PreviewSession.ShaderPreview.Clear(); PreviewSession.ClearComputeShaderPreview(); }
+            if (!string.Equals(_currentlySelectedUniqueID, id, StringComparison.Ordinal))
+            {
+                PreviewSession.ShaderPreview.Clear();
+                ClearMaterialShaderPreviewSession();
+                PreviewSession.ClearComputeShaderPreview();
+            }
             _currentlySelectedUniqueID = id;
             RecordRecentAssetSelection(assetItem);
             if (RightTabControl.SelectedIndex == 1) await UpdateDumpForSelectedAsset();
@@ -84,39 +394,45 @@ public partial class MainWindow : Window
         lock (preloaderLock) { preloaderCts?.Cancel(); }
     }
 
-    private void SuspendPreviewMediaAndTimersForHiddenTab()
+    private void EnsurePreviewTabUnsuspendedForFreshAsset()
     {
-        try
+        if (IsWindowClosingOrClosed)
         {
-            if (FfmpegVideoPlayer?.IsPlaying == true) { ClearVideoAutoPlaySession(); FfmpegVideoPlayer.Pause(); if (MediaPlayback.IsVideoActive) MediaPlayback.SetPaused(); }
-            _ffmpegVideoTimer?.Stop();
+            return;
         }
-        catch { }
 
-        try
+        if (_tabSuspensionCoordinator.IsSuspended)
         {
-            var audioService = _audioPlaybackService;
-            if (audioService != null && audioService.HasActiveBackend && audioService.IsPlaying) { audioService.Pause(); if (MediaPlayback.IsAudioActive) MediaPlayback.SetPaused(); }
-            _audioTimer?.Stop();
-        }
-        catch { }
+            var tabScope = ActiveWorkspaceScope?.ActiveTabScope;
+            var activeTabId = ViewModel.WorkspaceTabs.ActiveTabId;
+            if (tabScope != null
+                && (tabScope.IsDisposed
+                    || (!string.IsNullOrWhiteSpace(activeTabId)
+                        && !string.Equals(tabScope.TabId, activeTabId, StringComparison.Ordinal))))
+            {
+                tabScope = null;
+            }
 
-        _2dAnimWasPlayingBeforeTabSwitch = _is2dAnimationPreviewActive && !_2dAnimPaused;
-        if (_2dAnimWasPlayingBeforeTabSwitch) _2dAnimClock.Pause();
-        _2dAnimTimer?.Stop(); _live2DPreviewTimer?.Stop();
-        _scene3DAnimWasPlayingBeforeTabSwitch = _scene3DAnimationPlayback != null && _scene3DAnimationClock.IsPlaying;
-        if (_scene3DAnimWasPlayingBeforeTabSwitch) _scene3DAnimationClock.Pause();
-        _scene3DAnimationTimer?.Stop(); _scene3DShaderTimer?.Stop();
+            var tabId = tabScope?.TabId ?? activeTabId ?? string.Empty;
+            _tabSuspensionCoordinator.ResumeTab(
+                tabScope,
+                this,
+                Services.Workspace.TabSuspensionSnapshot.CreateInactive(tabId, _tabSuspensionCoordinator.CurrentSuspensionEpoch));
+        }
+
+        if (RightTabControl == null || RightTabControl.SelectedIndex == 0)
+        {
+            PreviewSession.ShaderPreview.SetSuspended(false);
+        }
+
+        _assetSelectionCoordinator?.ResumeGalleryDecodes();
     }
 
     private void SuspendPreviewForHiddenTab()
     {
         if (PreviewSession.IsLoading || IsVideoPreparationInFlight()) _lastPreviewedAssetUniqueId = null;
-        CancelPendingPreview(); SuspendPreviewMediaAndTimersForHiddenTab();
-        GLPreviewControl?.SuspendForHiddenTab();
-        if (SceneGpuPreviewHost != null) SceneGpuPreviewHost.IsVisible = false;
-        if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = false;
-        SuspendUiAndParticlePreviewForHiddenTab();
+        _previewLifecycle.SuspendActiveSession();
+        _tabSuspensionCoordinator.SuspendTab(ActiveWorkspaceScope?.ActiveTabScope, this);
     }
 
     private async void RightTabControl_SelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -146,16 +462,23 @@ public partial class MainWindow : Window
 
             if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading) { ResumeScene3DPreviewForVisibleTab(); return; }
             if (ViewModel.Live2DPreview.IsActive) { ResumeLive2DPreviewForVisibleTab(); return; }
-            if (IsUiOrParticlePreviewActive) { ResumeUiAndParticlePreviewAfterHiddenTab(); return; }
+            if (IsUiOrParticlePreviewActive)
+            {
+                _previewLifecycle.ResumeActiveSession();
+                _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                return;
+            }
 
             if (_previewLifecycle.CanResumeCurrentPreviewAsset(_currentlySelectedUniqueID))
             {
-                GLPreviewControl?.ResumeAfterHiddenTab();
-                if (SceneGpuPreviewHost != null && GLPreviewControl?.NativeMeshPresentationActive == true) SceneGpuPreviewHost.IsVisible = true;
-                TextureGLPreview?.RequestNextFrameRendering();
-                if (_2dAnimWasPlayingBeforeTabSwitch && _is2dAnimationPreviewActive && !_2dAnimPaused) { _2dAnimWasPlayingBeforeTabSwitch = false; _2dAnimClock.Resume(); _2dAnimTimer?.Start(); }
+                _previewLifecycle.ResumeActiveSession();
+                _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
             }
-            else PreviewSelectedAssetImmediately();
+            else
+            {
+                EnsurePreviewTabUnsuspendedForFreshAsset();
+                PreviewSelectedAssetImmediately();
+            }
         }
     }
 
@@ -174,8 +497,8 @@ public partial class MainWindow : Window
             if (SceneGpuPreviewHost != null) { SceneGpuPreviewHost.IsVisible = showNativeScene; if (showNativeScene) _sceneGpuSurface?.Resize(); }
             SyncSceneOverlayHostVisibility(allowOverlay: showNativeScene);
         }
-        if (_scene3DShaderWorker != null && !ViewModel.Scene3DPreview.IsLoading && !_deferScene3DShaderViewStartDuringSceneLoad) { EnsureScene3DShaderFrameLoopRunning(); TickScene3DShaderView(); }
-        if (_scene3DAnimWasPlayingBeforeTabSwitch && _scene3DAnimationPlayback != null) { _scene3DAnimWasPlayingBeforeTabSwitch = false; ApplyScene3DAnimationTime(_scene3DAnimationClock.Play(), render: false); }
+        _previewLifecycle.ResumeActiveSession();
+        _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
     }
 
     private void ResumeLive2DPreviewForVisibleTab()
@@ -186,11 +509,15 @@ public partial class MainWindow : Window
         if (GLPreviewControl != null) GLPreviewControl.IsVisible = false;
         if (SceneGpuPreviewHost != null) SceneGpuPreviewHost.IsVisible = false;
         if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = false;
-        _live2DLastTickUtc = DateTime.UtcNow; _live2DPreviewTimer?.Start(); RenderLive2DPreviewFrame();
+        _previewLifecycle.ResumeActiveSession();
+        _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
     }
 
-    private void CancelPendingPreview() =>
+    private void CancelPendingPreview()
+    {
+        ClearMaterialShaderPreviewSession();
         _previewLifecycle.CancelPendingPreview(_previewResolutionCoordinator, PreviewSession, CancelVideoPreviewLoad, () => Interlocked.Increment(ref texturePreviewIdCounter));
+    }
 
     private void PreviewSelectedAssetImmediately()
     {
@@ -247,7 +574,7 @@ public partial class MainWindow : Window
         {
             var outcome = await _previewCoordinator.LoadDumpForAssetAsync(assetItem, assetsManager, EnsureLazyAssetReadyForPreview, MonoBehaviourToTypeTree,
                 () => Interlocked.Increment(ref foregroundLazyLoadCount), () => Interlocked.Decrement(ref foregroundLazyLoadCount), token);
-            if (token.IsCancellationRequested || !_dumpRequestCoordinator.IsCurrent(requestId) || !IsInspectionTargetStillCurrent(assetItem, isScene3DTarget, pickedItemSnapshot)) return;
+            if (IsWindowClosingOrClosed || token.IsCancellationRequested || !_dumpRequestCoordinator.IsCurrent(requestId) || !IsInspectionTargetStillCurrent(assetItem, isScene3DTarget, pickedItemSnapshot)) return;
             if (!outcome.IsSuccess) PreviewSession.FailDumpRequest(requestId, outcome.ErrorMessage ?? "Dump failed.");
             else PreviewSession.CompleteDumpRequest(requestId, outcome.IsEmpty ? null : outcome.DumpText, "No Dump Available", truncate: false);
         }
@@ -275,6 +602,7 @@ public partial class MainWindow : Window
 
     private void PreviewPrefabOrGameObject3DAsync(AssetItem assetItem, GameObject? directGameObject, Object? prefabAsset, string fbxHeader)
     {
+        if (IsWindowClosingOrClosed) return;
         bool isPrefab = prefabAsset != null; string kindLabel = isPrefab ? "prefab" : "GameObject";
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         PreviewSession.ActivateSurface(isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Mesh3D, assetItem, isLoading: true, loadingStatusText: $"Loading {kindLabel} 3D preview: {assetItem.Name}...");
@@ -296,7 +624,7 @@ public partial class MainWindow : Window
             {
                 try
                 {
-                    if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+                    if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
                     PreviewSession.ActivateSurface(isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Mesh3D, assetItem, isLoading: false);
                     PreviewSession.PreviewMetadataSummary = result.OverlayInfo; TextPreviewBox.IsVisible = false; PreviewLabel.IsVisible = false;
                     if (GLPreviewControl != null && result.Snapshot != null)
@@ -306,6 +634,7 @@ public partial class MainWindow : Window
                         ShowPreviewGeometryControls(showBoneControls: false); GLPreviewControl.Focus();
                     }
                     if (includeInfo && !string.IsNullOrEmpty(result.OverlayInfo)) SetPreviewInfoOverlay(result.OverlayInfo);
+                    TryApplyPendingWorkspaceTabPostLoadState();
                     StatusStripUpdate($"OpenGL PBR Preview | {(isPrefab ? "Prefab" : "GameObject")}: {result.Title} | Parts: {result.UnifiedPartCount} | {result.Snapshot?.UniqueTextureCount ?? 0} PBR texture(s)");
                 }
                 finally { signalUiApplied(); }
@@ -314,95 +643,302 @@ public partial class MainWindow : Window
             (kind, text, status) => PostTextFallbackResult(assetItem, kind, requestId, previewVersion, token, text, status), token);
     }
 
-    private void PostTextFallbackResult(AssetItem assetItem, PreviewSurfaceKind surfaceKind, long requestId, long previewVersion, CancellationToken token, string text, string status) =>
-        Dispatcher.UIThread.Post(() => { if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return; PreviewSession.ShowTextPreview(text, surfaceKind, assetItem, truncate: false); TextPreviewBox.Text = text; TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false; StatusStripUpdate(status); });
+    private void PostTextFallbackResult(AssetItem assetItem, PreviewSurfaceKind surfaceKind, long requestId, long previewVersion, CancellationToken token, string text, string status)
+    {
+        if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+            PreviewSession.ShowTextPreview(text, surfaceKind, assetItem, truncate: false);
+            TextPreviewBox.Text = text; TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false; StatusStripUpdate(status);
+        });
+    }
 
     private void PreviewDefaultDumpAsync(AssetItem assetItem, Object asset, string fbxHeader)
     {
+        if (IsWindowClosingOrClosed) return;
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         PreviewSession.ActivateSurface(PreviewSurfaceKind.Text, assetItem, isLoading: true, loadingStatusText: $"Loading asset preview: {assetItem.Name}...");
         PreviewSession.TextContent = "Loading asset preview..."; TextPreviewBox.Text = PreviewSession.TextContent; TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false;
         _ = _previewCoordinator.RunDefaultDumpPreviewAsync(
             assetItem, asset, fbxHeader, msg => logger.Log(LoggerEvent.Error, msg),
-            truncated => Dispatcher.UIThread.Post(() => { if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return; PreviewSession.ShowTextPreview(truncated ?? string.Empty, truncated != null ? PreviewSurfaceKind.Text : PreviewSurfaceKind.None, assetItem, truncate: false); TextPreviewBox.Text = truncated ?? string.Empty; TextPreviewBox.IsVisible = truncated != null; PreviewLabel.IsVisible = truncated == null && ViewModel.Options.DisplayInfo; }),
+            truncated => Dispatcher.UIThread.Post(() =>
+            {
+                if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+                PreviewSession.ShowTextPreview(truncated ?? string.Empty, truncated != null ? PreviewSurfaceKind.Text : PreviewSurfaceKind.None, assetItem, truncate: false);
+                TextPreviewBox.Text = truncated ?? string.Empty; TextPreviewBox.IsVisible = truncated != null; PreviewLabel.IsVisible = truncated == null && ViewModel.Options.DisplayInfo;
+            }),
             (errText, status) => PostTextFallbackResult(assetItem, PreviewSurfaceKind.Text, requestId, previewVersion, token, errText, status), token);
+    }
+
+    private PreviewAssetIdentity BuildPreviewAssetIdentity(AssetItem assetItem, Object asset, string assetKey) =>
+        new(
+            ProjectSessionId: _projectSessionScope?.SessionId,
+            TabId: ActiveWorkspaceScope?.ActiveTabScope?.TabId,
+            AssetUniqueId: assetKey,
+            PathId: asset.m_PathID,
+            SerializedFileName: asset.assetsFile?.fileName ?? assetItem.SourceFile?.fileName ?? string.Empty,
+            ClassId: asset.type,
+            DisplayName: assetItem.Name ?? string.Empty,
+            ContainerPath: assetItem.Container);
+
+    private bool CanCoalesceOntoActivePreviewSurface(PreviewAssetIdentity identity, out PreviewSession? activeSession)
+    {
+        activeSession = _previewLifecycle.ActiveSession;
+        if (activeSession == null
+            || activeSession.IsDisposed
+            || activeSession.CancellationToken.IsCancellationRequested
+            || !activeSession.Identity.MatchesSingleFlight(identity))
+        {
+            return false;
+        }
+
+        var state = activeSession.State;
+        if (state is >= PreviewSessionState.Resolving and <= PreviewSessionState.Updating)
+        {
+            return true;
+        }
+
+        if (state is PreviewSessionState.Active or PreviewSessionState.DegradedFallback or PreviewSessionState.Suspended)
+        {
+            return PreviewSession.ActiveKind != PreviewSurfaceKind.None
+                && (_previewSurfaceHost == null || _previewSurfaceHost.ActiveSurfaceKind != PreviewSurfaceKind.None);
+        }
+
+        return false;
     }
 
     private void PreviewAsset(AssetItem assetItem, Object? resolvedAsset = null, bool assetResolutionAttempted = false)
     {
+        if (IsWindowClosingOrClosed) return;
         if (DeferUntilScene3DSessionResolved(() => PreviewAsset(assetItem, resolvedAsset, assetResolutionAttempted))) return;
-        _previewRequestCoordinator.CancelCurrent(); _animationPreviewCoordinator.CancelCurrent(); _previewLifecycle.ResetTabResumeFlags();
-        PreviewSession.ShaderPreview.Clear(); PreviewSession.ClearComputeShaderPreview();
-        Interlocked.Increment(ref texturePreviewIdCounter);
-        var assetKey = assetItem.Handle != null ? assetItem.Handle.UniqueID : assetItem.UniqueID;
-        _lastPreviewedAssetUniqueId = assetKey;
         if (!ViewModel.Options.EnablePreview) { ClearPreview("Preview disabled"); return; }
 
+        var assetKey = assetItem.Handle != null ? assetItem.Handle.UniqueID : assetItem.UniqueID;
         var asset = assetResolutionAttempted ? resolvedAsset : (resolvedAsset ?? ResolveAssetForPreview(assetItem));
-        if (asset == null) { ClearPreview("Preview Panel"); SetTextWithTruncation(TextPreviewBox, PreviewCoordinator.BuildPreviewUnavailableMessage(assetItem)); TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false; StatusStripUpdate($"Preview unavailable for {assetItem.Name}."); return; }
+        if (asset == null)
+        {
+            _previewRequestCoordinator.CancelCurrent(); _animationPreviewCoordinator.CancelCurrent(); _previewLifecycle.ResetTabResumeFlags();
+            PreviewSession.ShaderPreview.Clear(); ClearMaterialShaderPreviewSession(); PreviewSession.ClearComputeShaderPreview();
+            Interlocked.Increment(ref texturePreviewIdCounter);
+            _lastPreviewedAssetUniqueId = assetKey;
+            ClearPreview("Preview Panel");
+            TextPreviewBox.Text = PreviewCoordinator.BuildPreviewUnavailableMessage(assetItem);
+            TextPreviewBox.IsVisible = true;
+            PreviewLabel.IsVisible = false;
+            StatusStripUpdate($"Preview unavailable for {assetItem.Name}.");
+            return;
+        }
+
+        var identity = BuildPreviewAssetIdentity(assetItem, asset, assetKey ?? string.Empty);
+        if (CanCoalesceOntoActivePreviewSurface(identity, out var existingSession))
+        {
+            _lastPreviewedAssetUniqueId = assetKey;
+            if ((RightTabControl == null || RightTabControl.SelectedIndex == 0)
+                && (existingSession?.State == PreviewSessionState.Suspended || _tabSuspensionCoordinator.IsSuspended))
+            {
+                _previewLifecycle.ResumeActiveSession();
+                _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                PreviewSession.ShaderPreview.SetSuspended(false);
+            }
+            return;
+        }
+
+        if (RightTabControl == null || RightTabControl.SelectedIndex == 0)
+        {
+            EnsurePreviewTabUnsuspendedForFreshAsset();
+        }
+
+        _previewRequestCoordinator.CancelCurrent(); _animationPreviewCoordinator.CancelCurrent(); _previewLifecycle.ResetTabResumeFlags();
+        PreviewSession.ShaderPreview.Clear(); ClearMaterialShaderPreviewSession(); PreviewSession.ClearComputeShaderPreview();
+        Interlocked.Increment(ref texturePreviewIdCounter);
+        _lastPreviewedAssetUniqueId = assetKey;
+
+        if (_previewSurfaceHost == null || _previewPipelineRunner == null)
+        {
+            InitializePreviewPipeline();
+        }
 
         var capability = PreviewCoordinator.AssessAssetCapability(asset);
-        _previewLifecycle.BeginPreviewScope(assetItem.DisplayType, assetKey ?? string.Empty);
-        PreparePreviewSurfacesForAsset(capability);
+        _previewSurfaceHost!.ResetSurfaceHostState(
+            keepGlControlVisible: capability.KeepGlControlVisible,
+            keepAudioSession: capability.KeepAudioSession,
+            keepVideoSession: capability.KeepVideoSession,
+            keepAvatarCompositeBuffers: capability.KeepAvatarCompositeBuffers);
         ScheduleLazyLruEviction(keepAtLeastOne: true);
         PreviewLabel.IsVisible = ViewModel.Options.DisplayInfo;
         PreviewLabel.Text = ViewModel.Options.DisplayInfo ? $"{assetItem.DisplayType}: {assetItem.Name}" : string.Empty;
-        try { DispatchAssetPreview(capability.Kind, assetItem, asset, PreviewCoordinator.BuildFbxSubAssetHeader(assetItem)); }
-        catch (Exception ex) { HandlePreviewDispatchError(assetItem, ex); }
+
+        string fbxHeader = PreviewCoordinator.BuildFbxSubAssetHeader(assetItem);
+        _ = RunPreviewPipelineAsync(assetItem, asset, identity, fbxHeader, forceReload: true);
     }
 
-    private void PreparePreviewSurfacesForAsset(PreviewCapabilityAssessment capability)
+    private async Task RunPreviewPipelineAsync(
+        AssetItem assetItem,
+        Object asset,
+        PreviewAssetIdentity identity,
+        string fbxHeader,
+        bool forceReload)
+    {
+        if (IsWindowClosingOrClosed || _previewSurfaceHost == null || _previewPipelineRunner == null)
+        {
+            return;
+        }
+
+        var capabilityContext = PreviewCoordinator.BuildCapabilityContext(
+            asset: asset,
+            assetItem: assetItem,
+            identity: identity,
+            platformCapabilities: _compositionRoot?.PlatformCapabilities,
+            enablePreview: ViewModel.Options.EnablePreview,
+            isLazyMode: assetsManager.LazyLoading);
+
+        var request = new PreviewResolutionRequest(
+            Identity: identity,
+            AssetItem: assetItem,
+            AssetObject: asset,
+            ForceReload: forceReload,
+            AllowFallback: false,
+            Options: InteractivePipelineOptions);
+
+        var structuredPreview = StructuredPreview;
+        var scanSnapshot = currentScanResult;
+        var cacheFolder = GetCurrentCacheFolderPath();
+
+        var services = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            [StructuredMonoBehaviourSupport.TypeTreeConverterServiceKey] = (Func<MonoBehaviour, CancellationToken, Task<TypeTree>>)MonoBehaviourToTypeTree,
+            [StructuredMonoBehaviourSupport.PPtrResolverServiceKey] = (Func<MonoBehaviour?, Func<int, long, AssetReferenceItem?>?>)(mono =>
+            {
+                if (mono == null)
+                {
+                    return null;
+                }
+
+                var sourceFile = mono.assetsFile;
+                var semanticLookup = structuredPreview.BuildSemanticOutgoingLookupBackground(
+                    sourceFile,
+                    mono.m_PathID,
+                    scanSnapshot,
+                    cacheFolder);
+
+                return (fileId, pathId) => structuredPreview.ResolvePPtrMetadataForInspector(
+                    sourceFile,
+                    fileId,
+                    pathId,
+                    ClassIDType.UnknownType,
+                    relation: string.Empty,
+                    semanticLookup);
+            }),
+            [Live2DPreviewProvider.LoadedSerializedFilesServiceKey] = GetLoadedFilesSnapshot(),
+            [Live2DPreviewProvider.AssetsManagerServiceKey] = assetsManager,
+            [AnimatorPreviewProvider.AssetsManagerServiceKey] = assetsManager
+        };
+
+        try
+        {
+            var result = await _previewSurfaceHost.ExecuteRequestAsync(
+                _previewPipelineRunner,
+                request,
+                capabilityContext,
+                services,
+                fbxHeader).ConfigureAwait(false);
+
+            if (result.Status == PreviewExecutionStatus.Failed
+                && !IsWindowClosingOrClosed
+                && _previewLifecycle.ActiveSession?.Identity.MatchesSingleFlight(identity) == true)
+            {
+                var failureMessage = result.FailureMessage ?? "Preview execution failed.";
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!IsWindowClosingOrClosed && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                    {
+                        HandlePreviewDispatchError(assetItem, new InvalidOperationException(failureMessage));
+                    }
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            if (!IsWindowClosingOrClosed)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!IsWindowClosingOrClosed && ReferenceEquals(AssetListDataGrid.SelectedItem, assetItem))
+                    {
+                        HandlePreviewDispatchError(assetItem, ex);
+                    }
+                });
+            }
+        }
+    }
+
+    private void PreparePreviewSurfacesForAsset(
+        bool keepGlControlVisible,
+        bool keepAudioSession,
+        bool keepVideoSession,
+        bool keepAvatarCompositeBuffers)
     {
         ClearScene3DAndLive2DPreviewState(); PreviewSession.ClearGameObjectInspector();
         TextPreviewBox.IsVisible = false; TextPreviewBox.FontFamily = global::Avalonia.Media.FontFamily.Default; TextPreviewBox.FontSize = 14; ClearTextAssetPreview();
-        if (ImagePreviewBox != null) { ImagePreviewBox.Source = null; ImagePreviewBox.IsVisible = false; }
-        if (GLPreviewControl != null && !capability.KeepGlControlVisible) GLPreviewControl.IsVisible = false;
+        ClearImagePreviewBitmap();
+        if (GLPreviewControl != null && !keepGlControlVisible) GLPreviewControl.IsVisible = false;
         if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
-        ClearPreviewInfoOverlay(); if (!capability.KeepAudioSession) AudioReset(); if (!capability.KeepVideoSession) VideoReset();
+        ClearPreviewInfoOverlay(); if (!keepAudioSession) AudioReset(); if (!keepVideoSession) VideoReset();
         ClearMeshMaterialControls(); ClearPreviewCandidateControls(); ClearPreviewCacheBadge(); PreviewSession.ClearShaderPreviewDiagnostic();
         Stop2DAnimation(); HideAnimationPlayback(); GLPreviewControl?.StopAnimation();
-        if (GLPreviewControl != null && !capability.KeepAvatarCompositeBuffers) GLPreviewControl.ClearAvatarCompositeAndMediaBuffers();
+        if (GLPreviewControl != null && !keepAvatarCompositeBuffers) GLPreviewControl.ClearAvatarCompositeAndMediaBuffers();
         currentPreviewMesh = null; currentPreviewAvatar = null; currentPreviewAnimationClip = null; currentPreviewTexture = null; currentPreviewSprite = null;
         ResetTextureArrayPreview(); ResetTextureMipmapPreview(); currentPreviewAudioClip = null; currentPreviewVideoClip = null;
     }
 
-    private void DispatchAssetPreview(PreviewDispatchKind kind, AssetItem assetItem, Object asset, string fbxHeader)
-    {
-        switch (kind)
-        {
-            case PreviewDispatchKind.AudioClip: PreviewAudioClip(assetItem, (AudioClip)asset); break;
-            case PreviewDispatchKind.Texture2D: PreviewTexture2D(assetItem, (Texture2D)asset); break;
-            case PreviewDispatchKind.Texture2DArray: PreviewTexture2DArray(assetItem, new Texture2DArrayConverter((Texture2DArray)asset)); break;
-            case PreviewDispatchKind.Cubemap: PreviewTexture2DArray(assetItem, Texture2DArrayConverter.FromCubemap((Cubemap)asset)); break;
-            case PreviewDispatchKind.Sprite: PreviewSprite(assetItem, (Sprite)asset); break;
-            case PreviewDispatchKind.Font: PreviewFont(assetItem, (AssetStudio.Font)asset); break;
-            case PreviewDispatchKind.Material: PreviewMaterial(assetItem, (Material)asset); break;
-            case PreviewDispatchKind.TextAsset: PreviewTextAsset(assetItem, (TextAsset)asset, fbxHeader); break;
-            case PreviewDispatchKind.Shader: PreviewShader(assetItem, (Shader)asset); break;
-            case PreviewDispatchKind.ComputeShader: ShowComputeShaderPreview(assetItem, asset); break;
-            case PreviewDispatchKind.MonoBehaviour: PreviewMonoBehaviour(assetItem, (MonoBehaviour)asset, fbxHeader); break;
-            case PreviewDispatchKind.MonoScript: PreviewMonoScript(assetItem, (MonoScript)asset); break;
-            case PreviewDispatchKind.Mesh: PreviewMesh(assetItem, (Mesh)asset); break;
-            case PreviewDispatchKind.GameObject: PreviewGameObject3DAsync(assetItem, (GameObject)asset, fbxHeader); break;
-            case PreviewDispatchKind.PrefabInstance: PreviewPrefabInstanceAsync(assetItem, asset, fbxHeader); break;
-            case PreviewDispatchKind.VideoClip: PreviewVideoClip(assetItem, (VideoClip)asset); break;
-            case PreviewDispatchKind.VideoPlayer: PreviewVideoPlayer(assetItem, (VideoPlayer)asset); break;
-            case PreviewDispatchKind.MovieTexture: PreviewMovieTexture(assetItem, (MovieTexture)asset); break;
-            case PreviewDispatchKind.AnimatorGraph: PreviewAnimatorGraph(asset); break;
-            case PreviewDispatchKind.Avatar: PreviewAvatar((Avatar)asset); break;
-            case PreviewDispatchKind.AnimationClip: PreviewAnimationClip((AnimationClip)asset); break;
-            case PreviewDispatchKind.UiObject: PreviewUiObjectAsync(assetItem, asset); break;
-            case PreviewDispatchKind.ParticleObject: PreviewParticleObjectAsync(assetItem, asset); break;
-            default: PreviewDefaultDumpAsync(assetItem, asset, fbxHeader); break;
-        }
-    }
-
     private void HandlePreviewDispatchError(AssetItem assetItem, Exception ex)
     {
+        if (IsWindowClosingOrClosed) return;
         logger.Log(LoggerEvent.Error, $"Error displaying preview for {assetItem.Name}: {ex.Message}"); StatusStripUpdate($"Preview error: {ex.Message}");
         if (GLPreviewControl != null) GLPreviewControl.IsVisible = false; if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
-        if (ImagePreviewBox != null) { ImagePreviewBox.Source = null; ImagePreviewBox.IsVisible = false; }
-        ClearTextAssetPreview(); SetTextWithTruncation(TextPreviewBox, PreviewCoordinator.BuildPreviewErrorMessage(assetItem, ex));
+        ClearImagePreviewBitmap();
+        ClearTextAssetPreview(); TextPreviewBox.Text = PreviewCoordinator.BuildPreviewErrorMessage(assetItem, ex);
         TextPreviewBox.IsVisible = true; PreviewLabel.IsVisible = false;
+    }
+
+    private sealed class MainWindowPreviewScopeContextProvider(MainWindow window) : IPreviewScopeContextProvider
+    {
+        public string? CurrentProjectSessionId => window._projectSessionScope?.SessionId;
+        public string? CurrentTabId => window.ActiveWorkspaceScope?.ActiveTabScope?.TabId;
+
+        public CancellationToken ParentCancellationToken =>
+            window.ActiveWorkspaceScope?.ActiveTabScope?.CancellationToken
+            ?? window._projectSessionScope?.CancellationToken
+            ?? CancellationToken.None;
+
+        public PreviewScope? CreatePreviewScope(string previewIdentity, string assetKey, PreviewSurfaceKind surfaceKind)
+        {
+            if (window.IsWindowClosingOrClosed)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (window.ActiveWorkspaceScope?.ActiveTabScope is { IsDisposed: false } activeTab)
+                {
+                    return activeTab.BeginPreview(previewIdentity, assetKey, surfaceKind);
+                }
+
+                if (window._projectSessionScope is { IsTearingDownOrDisposed: false } session)
+                {
+                    return session.CreatePreviewScope(previewIdentity, assetKey, surfaceKind);
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            return null;
+        }
     }
 }

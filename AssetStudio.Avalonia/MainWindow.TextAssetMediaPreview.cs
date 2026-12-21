@@ -10,20 +10,9 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
-    private bool TryPreviewTextAssetEmbeddedMedia(AssetItem assetItem, TextAsset m_TextAsset, byte[] data, TextAssetFormatDetectionResult detected, string fbxHeader)
-    {
-        switch (TextAssetMediaPreviewHelper.ClassifyEmbeddedMedia(detected))
-        {
-            case TextAssetEmbeddedDispatchKind.Video: PreviewTextAssetEmbeddedVideo(assetItem, m_TextAsset, data, detected); return true;
-            case TextAssetEmbeddedDispatchKind.Audio: PreviewTextAssetEmbeddedAudio(assetItem, m_TextAsset, data, detected); return true;
-            case TextAssetEmbeddedDispatchKind.Image: PreviewTextAssetEmbeddedImageAsync(assetItem, data, detected, fbxHeader); return true;
-            case TextAssetEmbeddedDispatchKind.Font: PreviewTextAssetEmbeddedFontAsync(assetItem, data, detected, fbxHeader); return true;
-            default: return false;
-        }
-    }
-
     private void PreviewTextAssetEmbeddedVideo(AssetItem assetItem, TextAsset m_TextAsset, byte[] data, TextAssetFormatDetectionResult detected)
     {
+        if (IsWindowClosingOrClosed) return;
         var d = BuildTextAssetEmbeddedVideoDescriptor(assetItem, m_TextAsset, detected);
         if (GLPreviewControl != null) GLPreviewControl.IsVisible = false;
         if (TextureGLPreview != null) TextureGLPreview.IsVisible = false;
@@ -32,13 +21,19 @@ public partial class MainWindow
         StatusStripUpdate($"Loaded embedded {detected.FormatName} TextAsset: {assetItem.Name} ({data.Length:N0} bytes)");
     }
 
-    private void PreviewTextAssetEmbeddedAudio(AssetItem assetItem, TextAsset m_TextAsset, byte[] data, TextAssetFormatDetectionResult detected)
+    private void PreviewTextAssetEmbeddedAudioPlan(AssetItem assetItem, TextAssetEmbeddedAudioPlan plan)
     {
-        var plan = TextAssetMediaPreviewHelper.PrepareEmbeddedAudioPlan(assetItem, m_TextAsset, data, detected);
+        if (IsWindowClosingOrClosed) return;
         HidePreviewSurfaces(clearInfo: true);
         PreviewSession.ActivateSurface(PreviewSurfaceKind.Audio, assetItem, title: plan.Title, metadataSummary: plan.MetadataSummary);
         AudioReset(); currentPreviewAudioClip = plan.SyntheticClip; EnsureAudioPlaybackService();
         MediaPlayback.SelectAudio(plan.Title, plan.InfoText); StatusStripUpdate(plan.StatusText);
+    }
+
+    private void PreviewTextAssetEmbeddedAudio(AssetItem assetItem, TextAsset m_TextAsset, byte[] data, TextAssetFormatDetectionResult detected)
+    {
+        var plan = TextAssetMediaPreviewHelper.PrepareEmbeddedAudioPlan(assetItem, m_TextAsset, data, detected);
+        PreviewTextAssetEmbeddedAudioPlan(assetItem, plan);
     }
 
     private CancellationToken BeginEmbeddedMediaPreview(AssetItem assetItem, PreviewSurfaceKind kind, string loadingStatus, string stripStatus, out long requestId, out long previewVersion)

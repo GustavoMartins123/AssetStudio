@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.Settings;
 using AssetStudio.Avalonia.ViewModels;
 using System;
@@ -34,12 +35,14 @@ public partial class MainWindow
         appliedTreeSearchMatches = null;
         CloseAllDockedEditors(restoreLivePreview: false);
         VideoReset(clearTempCache: true);
+        StopScene3DShaderView(synchronousDispose: true);
         ClearPreview();
         ResetAssetGalleryThumbnails();
         ReleaseGlPreviewResources();
         _sqliteCache.ReleaseReadConnections();
         assetsManager.DecompressionCache = null;
-        BundleFile.CacheDirectory = "";
+        assetsManager.InstanceCacheDirectory = string.Empty;
+        _projectSessionScope?.ShaderSceneCache.Clear();
         lock (preloaderLock)
         {
             preloaderCts?.Cancel();
@@ -49,8 +52,12 @@ public partial class MainWindow
         }
         ResetPreviewRelationCaches();
         Volatile.Write(ref _spriteDependenciesLoadedFor, null);
-        SpriteHelper.ClearAtlasCache();
-        AssetExportHelper.ClearShaderGuidCache();
+        if (!ActiveSessionRegistry.HasOtherActiveSessions(_projectSessionScope))
+        {
+            BundleFile.CacheDirectory = "";
+            SpriteHelper.ClearAtlasCache();
+            AssetExportHelper.ClearShaderGuidCache();
+        }
         logger.ClearErrors();
         ViewModel.AssetList.Reset();
         lazySourcePathBySerializedFile.Clear();
@@ -140,6 +147,7 @@ public partial class MainWindow
 
     private void ClearPreviewOverlaysAndControls()
     {
+        _lastMaterialShaderCamera = null;
         PreviewSession.ShaderPreview.Clear();
         PreviewSession.ClearShaderPreviewDiagnostic();
         ApplyAvatarPreviewControlSettings();
@@ -155,9 +163,12 @@ public partial class MainWindow
         _lastPreviewedAssetUniqueId = null;
         _2dAnimWasPlayingBeforeTabSwitch = false;
         _scene3DAnimWasPlayingBeforeTabSwitch = false;
+        _live2DWasPlayingBeforeTabSwitch = false;
 
         _previewRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
+        _previewLifecycle.ReleaseActiveSession();
+        ClearMaterialShaderPreviewSession();
         _previewResolutionCoordinator.ClearActivePreview();
         var nextVersion = Interlocked.Increment(ref texturePreviewIdCounter);
         PreviewSession.SyncPreviewVersion(nextVersion);
@@ -174,11 +185,7 @@ public partial class MainWindow
         TextPreviewBox.FontFamily = global::Avalonia.Media.FontFamily.Default;
         TextPreviewBox.FontSize = 14;
         ClearTextAssetPreview();
-        if (ImagePreviewBox != null)
-        {
-            ImagePreviewBox.Source = null;
-            ImagePreviewBox.IsVisible = false;
-        }
+        ClearImagePreviewBitmap();
         if (GLPreviewControl != null)
         {
             GLPreviewControl.ClearNativeMeshPresentation();
@@ -226,8 +233,7 @@ public partial class MainWindow
         {
             if (TextureGLPreview != null)
             {
-                using var emptyPixel = new SkiaSharp.SKBitmap(1, 1, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Unpremul);
-                TextureGLPreview.SetImage(emptyPixel);
+                TextureGLPreview.ReleasePreviewResourcesForClearOrMemoryPressure();
                 TextureGLPreview.IsVisible = false;
             }
         }

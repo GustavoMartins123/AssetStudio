@@ -45,7 +45,7 @@ namespace AssetStudio.Avalonia
         internal bool Premultiplied { get; init; }
     }
 
-    public class TextureGLPreviewControl : Decorator
+    public class TextureGLPreviewControl : Decorator, IDisposable
     {
         private const string vsSource = @"
 layout(location = 0) in vec2 vertexPosition;
@@ -200,12 +200,15 @@ void main()
         private bool _scheduled;
         private bool _pending;
         private bool _attached;
+        private bool _explicitReleaseRequested;
+        private int _disposed;
         private bool currentNeedsYFlip;
         private GlCapabilities _capabilities;
         private TaskCompletionSource<GlCapabilities> _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public event Action<string>? GpuErrorOccurred;
         public bool HasGlCapabilities { get; private set; }
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
         public GlCapabilities CurrentGlCapabilities => HasGlCapabilities ? _capabilities : ConservativeUninitializedCapabilities;
 
         public TextureGLPreviewControl()
@@ -223,9 +226,21 @@ void main()
 
         internal async Task<(GlCapabilities Capabilities, string Name)> GetBackendAsync()
         {
-            await _nativeWork.WaitAsync();
+            if (IsDisposed)
+            {
+                throw new ObjectDisposedException(nameof(TextureGLPreviewControl));
+            }
+
+            bool acquired = false;
             try
             {
+                await _nativeWork.WaitAsync();
+                acquired = true;
+                if (IsDisposed)
+                {
+                    throw new ObjectDisposedException(nameof(TextureGLPreviewControl));
+                }
+
                 await InitializeBackendAsync();
                 if (_glView != null)
                     _capabilities = await _glReady.Task;
@@ -233,7 +248,10 @@ void main()
             }
             finally
             {
-                _nativeWork.Release();
+                if (acquired)
+                {
+                    try { _nativeWork.Release(); } catch (ObjectDisposedException) { }
+                }
             }
         }
 
@@ -271,6 +289,12 @@ void main()
                     kind == ShaderPreviewBackendKind.Vulkan
                         ? new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: luid))
                         : factory.CreateDevice(luid));
+                if (IsDisposed || !_attached)
+                {
+                    try { await surface.DisposeAsync(); } catch { }
+                    try { device.Dispose(); } catch { }
+                    throw new ObjectDisposedException(nameof(TextureGLPreviewControl));
+                }
                 _renderer = new TexturePreviewRenderer(device);
                 _surface = surface;
                 var caps = device.Capabilities;
@@ -304,6 +328,10 @@ void main()
 
         public void RequestNextFrameRendering()
         {
+            if (IsDisposed)
+            {
+                return;
+            }
             if (_glView != null)
             {
                 _glView.RequestNextFrameRendering();
@@ -317,17 +345,124 @@ void main()
             Dispatcher.UIThread.Post(RenderPending, DispatcherPriority.Render);
         }
 
+        public void ReleasePreviewResourcesForClearOrMemoryPressure()
+        {
+            _payload = null;
+            _explicitReleaseRequested = true;
+            _uploadPending = true;
+            if (!IsDisposed)
+            {
+                RequestNextFrameRendering();
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
+            _pending = false;
+            _attached = false;
+            _payload = null;
+            PropertyChanged -= OnVisibilityChanged;
+            _glReady.TrySetCanceled();
+
+            _ = DisposeGpuResourcesAfterInFlightWorkAsync();
+        }
+
+        private async Task DisposeGpuResourcesAfterInFlightWorkAsync()
+        {
+            bool acquired = false;
+            try
+            {
+                await _nativeWork.WaitAsync().ConfigureAwait(true);
+                acquired = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+
+            try
+            {
+                var surface = _surface;
+                var renderer = _renderer;
+                _surface = null;
+                _renderer = null;
+                HasGlCapabilities = false;
+
+                try
+                {
+                    if (surface != null)
+                    {
+                        await surface.DisposeAsync().ConfigureAwait(true);
+                    }
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    if (renderer != null)
+                    {
+                        try { renderer.Dispose(); } catch { }
+                    }
+                }
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    try { _nativeWork.Release(); } catch (ObjectDisposedException) { }
+                }
+
+                try { _nativeWork.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
+
         private async void RenderPending()
         {
-            await _nativeWork.WaitAsync();
+            if (IsDisposed)
+            {
+                _scheduled = false;
+                _pending = false;
+                return;
+            }
+
+            bool acquired = false;
+            try
+            {
+                await _nativeWork.WaitAsync();
+                acquired = true;
+            }
+            catch (ObjectDisposedException)
+            {
+                _scheduled = false;
+                _pending = false;
+                return;
+            }
+
             try
             {
                 while (_pending)
                 {
                     _pending = false;
-                    if (!_attached || !IsEffectivelyVisible || _payload == null || Bounds.Width <= 0 || Bounds.Height <= 0)
+                    if (IsDisposed || !_attached)
                     {
-                        await ReleaseResourcesAsync();
+                        await ReleaseResourcesAsync(explicitClear: true);
+                        continue;
+                    }
+                    if (_explicitReleaseRequested)
+                    {
+                        _explicitReleaseRequested = false;
+                        await ReleaseResourcesAsync(explicitClear: true);
+                        continue;
+                    }
+                    // Transient preview hide: keep the GPU device and swapchain targets alive to avoid redundant recreation.
+                    if (!IsEffectivelyVisible || _payload == null || Bounds.Width <= 0 || Bounds.Height <= 0)
+                    {
                         continue;
                     }
                     await InitializeBackendAsync();
@@ -336,9 +471,13 @@ void main()
                         _glView.RequestNextFrameRendering();
                         return;
                     }
-                    if (!_attached || !IsEffectivelyVisible || _payload == null || Bounds.Width <= 0 || Bounds.Height <= 0)
+                    if (IsDisposed || !_attached)
                     {
-                        await ReleaseResourcesAsync();
+                        await ReleaseResourcesAsync(explicitClear: true);
+                        continue;
+                    }
+                    if (!IsEffectivelyVisible || _payload == null || Bounds.Width <= 0 || Bounds.Height <= 0)
+                    {
                         continue;
                     }
                     var surface = _surface!;
@@ -355,31 +494,41 @@ void main()
                     {
                         _uploadPending = false;
                         await Task.Run(() => renderer.SetImage(upload));
-                        if (_pending || !_attached || !IsEffectivelyVisible) continue;
+                        if (_pending || IsDisposed || !_attached || !IsEffectivelyVisible) continue;
                     }
                     var handle = renderer.Render(size.Width, size.Height, panOffset.X, panOffset.Y, zoomLevel, channelMask);
                     await surface.PresentAsync(renderer.Device, handle, size.Width, size.Height);
                 }
             }
+            catch (ObjectDisposedException)
+            {
+                _pending = false;
+            }
             catch (Exception ex)
             {
                 _pending = false;
-                GpuErrorOccurred?.Invoke(ex.Message);
+                if (!IsDisposed)
+                {
+                    GpuErrorOccurred?.Invoke(ex.Message);
+                }
             }
             finally
             {
                 _scheduled = false;
-                _nativeWork.Release();
-                if (_pending) RequestNextFrameRendering();
+                if (acquired)
+                {
+                    try { _nativeWork.Release(); } catch (ObjectDisposedException) { }
+                }
+                if (_pending && !IsDisposed) RequestNextFrameRendering();
             }
         }
 
-        private async Task ReleaseResourcesAsync()
+        private async Task ReleaseResourcesAsync(bool explicitClear)
         {
             if (_surface == null) return;
             var surface = _surface;
             var renderer = _renderer!;
-            if (!_attached)
+            if (!_attached || IsDisposed)
             {
                 _surface = null;
                 _renderer = null;
@@ -387,7 +536,7 @@ void main()
                 try { await surface.DisposeAsync(); }
                 finally { renderer.Dispose(); }
             }
-            else if (renderer.TargetWidth > 0 || !_uploadPending)
+            else if (explicitClear && (renderer.TargetWidth > 0 || !_uploadPending))
             {
                 await surface.ResetAsync();
                 renderer.ReleaseImages(includeSource: true);
@@ -729,6 +878,35 @@ void main()
             panOffset = Vector2.Zero;
             zoomLevel = 1.0f;
             RequestNextFrameRendering();
+        }
+
+        public bool TryCaptureViewport(out float panX, out float panY, out float zoom)
+        {
+            if (IsDisposed || (!hasTexture && _payload == null))
+            {
+                panX = 0f;
+                panY = 0f;
+                zoom = 1.0f;
+                return false;
+            }
+
+            panX = panOffset.X;
+            panY = panOffset.Y;
+            zoom = zoomLevel;
+            return true;
+        }
+
+        public bool TryRestoreViewport(float panX, float panY, float zoom)
+        {
+            if (IsDisposed || !float.IsFinite(panX) || !float.IsFinite(panY) || !float.IsFinite(zoom) || zoom <= 0f)
+            {
+                return false;
+            }
+
+            panOffset = new Vector2(panX, panY);
+            zoomLevel = Math.Clamp(zoom, 0.05f, 100f);
+            RequestNextFrameRendering();
+            return true;
         }
 
         private void OnOpenGlInit(GlInterface gl)

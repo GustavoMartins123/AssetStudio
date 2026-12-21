@@ -88,7 +88,14 @@ public partial class MainWindow
     private static bool LimitPreviewImage(ref SKBitmap image, int maxDimension) => MediaPreviewCoordinator.LimitPreviewImage(ref image, maxDimension);
     private void UpdateGpuTextureInfo() { if (_mediaPreview.BuildGpuTextureInfoOverlay(textureChannels) is { } overlay) SetPreviewInfoOverlay(overlay); }
     private CancellationToken BeginMediaPreviewRequest(out long requestId, out long previewVersion) { Interlocked.Increment(ref texturePreviewIdCounter); return BeginAsyncPreviewRequest(out requestId, out previewVersion); }
-    private void DispatchIfCurrent(long requestId, long previewVersion, CancellationToken token, Action action) => Dispatcher.UIThread.Post(() => { if (IsPreviewRequestCurrent(requestId, previewVersion, token)) action(); });
+    private void DispatchIfCurrent(long requestId, long previewVersion, CancellationToken token, Action action)
+    {
+        if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!IsWindowClosingOrClosed && IsPreviewRequestCurrent(requestId, previewVersion, token)) action();
+        });
+    }
     private static global::Avalonia.Media.Imaging.Bitmap CreateBitmapFromPngBytes(byte[] pngBytes) { using var ms = new ReadOnlyMemoryStream(pngBytes); return new global::Avalonia.Media.Imaging.Bitmap(ms); }
     public static unsafe void CopyBgraBitmapToFramebuffer(SKBitmap source, IntPtr destinationAddress, int destinationRowBytes) => MediaPreviewCoordinator.CopyBgraBitmapToFramebuffer(source, destinationAddress, destinationRowBytes);
 
@@ -101,6 +108,7 @@ public partial class MainWindow
 
     private void ShowTextureGpuError(string reason)
     {
+        if (IsWindowClosingOrClosed) return;
         string message = $"GPU texture preview failed: {reason}";
         logger.Log(LoggerEvent.Warning, message);
         PreviewSession.IsLoading = false;
@@ -110,6 +118,7 @@ public partial class MainWindow
 
     private void UpdateImagePreview()
     {
+        if (IsWindowClosingOrClosed) return;
         var tex = currentPreviewTexture; var mip = _mediaPreview.CurrentTextureMipLevel;
         var sprite = currentPreviewSprite; var texArray = _mediaPreview.CurrentTextureArray; var slice = _mediaPreview.CurrentTextureArraySlice;
         if (tex == null && sprite == null && texArray == null) return;
@@ -120,12 +129,16 @@ public partial class MainWindow
         if (useGpuTexturePreview && TextureGLPreview != null)
         {
             var control = TextureGLPreview; HidePreviewSurfaces(hideTextureGl: false); control.IsVisible = true; StatusStripUpdate("Loading preview (GPU)...");
-            _ = Dispatcher.UIThread.InvokeAsync(async () => await MediaPreviewCoordinator.RunGpuTexturePreparationAsync(
-                control.GetBackendOnUiAsync, tex, mip, sprite, texArray, slice, EnsureSpriteDependenciesInBackground,
-                (t, caps, ct) => TextureGLPreviewControl.PrepareGpuTexturePayload(t, caps, ct),
-                (bmp, caps, ct) => TextureGLPreviewControl.PrepareGpuImagePayload(bmp, caps, ct),
-                (payload, info, backend) => DispatchIfCurrent(requestId, previewVersion, token, () => ApplyPreparedGpuTexture(control, payload, info, backend)),
-                err => DispatchIfCurrent(requestId, previewVersion, token, () => ShowTextureGpuError(err)), token));
+            _ = Dispatcher.UIThread.InvokeAsync(async () =>
+            {
+                if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+                await MediaPreviewCoordinator.RunGpuTexturePreparationAsync(
+                    control.GetBackendOnUiAsync, tex, mip, sprite, texArray, slice, EnsureSpriteDependenciesInBackground,
+                    (t, caps, ct) => TextureGLPreviewControl.PrepareGpuTexturePayload(t, caps, ct),
+                    (bmp, caps, ct) => TextureGLPreviewControl.PrepareGpuImagePayload(bmp, caps, ct),
+                    (payload, info, backend) => DispatchIfCurrent(requestId, previewVersion, token, () => ApplyPreparedGpuTexture(control, payload, info, backend)),
+                    err => DispatchIfCurrent(requestId, previewVersion, token, () => ShowTextureGpuError(err)), token);
+            });
             return;
         }
 
@@ -158,12 +171,14 @@ public partial class MainWindow
 
     private void ApplyPreparedGpuTexture(TextureGLPreviewControl control, PreparedGpuTexturePayload payload, string infoText, string backendName)
     {
+        if (IsWindowClosingOrClosed) return;
         try
         {
             HidePreviewSurfaces(hideTextureGl: false); control.IsVisible = true; control.Focus();
             control.SetPreparedTexture(payload); control.SetChannels(textureChannels);
             PreviewSession.IsLoading = false;
             _mediaPreview.SetGpuTextureInfo(infoText, backendName); UpdateGpuTextureInfo(); ClearPreviewCacheBadge();
+            TryApplyPendingWorkspaceTabPostLoadState();
             StatusStripUpdate("'Ctrl'+'R'/'G'/'B'/'A' for Channel Toggle | Drag to Pan, Scroll to Zoom");
         }
         catch (Exception ex) { ShowTextureGpuError(ex.Message); }
@@ -171,6 +186,7 @@ public partial class MainWindow
 
     private void HidePreviewSurfaces(bool hideTextureGl = true, bool clearInfo = false)
     {
+        if (IsWindowClosingOrClosed) return;
         TextPreviewBox.IsVisible = false; ImagePreviewBox.IsVisible = false;
         if (GLPreviewControl != null) GLPreviewControl.IsVisible = false;
         if (hideTextureGl && TextureGLPreview != null) TextureGLPreview.IsVisible = false;
@@ -180,13 +196,16 @@ public partial class MainWindow
     private void PostPreviewBitmap(long requestId, long previewVersion, CancellationToken token, global::Avalonia.Media.Imaging.Bitmap bitmap,
         string infoText, string statusText, bool clearLoading = true, bool updateCacheBadge = false, bool fromCache = false, string? sourceKind = null)
     {
-        if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) { bitmap.Dispose(); return; }
+        if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) { bitmap.Dispose(); return; }
         Dispatcher.UIThread.Post(() =>
         {
-            if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) { bitmap.Dispose(); return; }
+            if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) { bitmap.Dispose(); return; }
             if (clearLoading) PreviewSession.IsLoading = false;
-            ImagePreviewBox.Source = bitmap; ImagePreviewBox.IsVisible = true; TextPreviewBox.IsVisible = false; PreviewLabel.IsVisible = false;
-            SetPreviewInfoOverlay(infoText); if (updateCacheBadge) UpdatePreviewCacheBadge(fromCache: fromCache, sourceKind: sourceKind); StatusStripUpdate(statusText);
+            ReplaceImagePreviewBitmap(bitmap, showImageBox: true);
+            TextPreviewBox.IsVisible = false; PreviewLabel.IsVisible = false;
+            SetPreviewInfoOverlay(infoText); if (updateCacheBadge) UpdatePreviewCacheBadge(fromCache: fromCache, sourceKind: sourceKind);
+            if (clearLoading) TryApplyPendingWorkspaceTabPostLoadState();
+            StatusStripUpdate(statusText);
         });
     }
 

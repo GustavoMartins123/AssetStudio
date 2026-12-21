@@ -151,7 +151,27 @@ public partial class MainWindow
                     PreviewAvatar(avatar, mesh, meshId, selected, preparedCandidates: prepared),
                 PreviewModelGroupCandidate = candidate => PreviewModelGroupCandidate(candidate),
                 PreviewMesh = (asset, mesh, rebuild, selected, preferGroup) =>
-                    PreviewMesh(asset, mesh, rebuildCandidateControls: rebuild, selectedCandidate: selected, preferModelGroup: preferGroup)
+                    PreviewMesh(asset, mesh, rebuildCandidateControls: rebuild, selectedCandidate: selected, preferModelGroup: preferGroup),
+                CaptureExecutionContextToken = () => CaptureCurrentExecutionToken(),
+                CaptureGlDisplaySnapshot = () => GLPreviewControl != null
+                    ? new GlPreviewDisplaySnapshot(
+                        GLPreviewControl.WireframeMode,
+                        GLPreviewControl.ShadeMode,
+                        GLPreviewControl.NormalMode,
+                        GLPreviewControl.ShowMesh,
+                        GLPreviewControl.UseTextures,
+                        GLPreviewControl.ShowSkeleton,
+                        GLPreviewControl.SkeletonXRay)
+                    : new GlPreviewDisplaySnapshot(
+                        MeshPreview.WireframeMode,
+                        MeshPreview.ShadeMode,
+                        MeshPreview.NormalMode,
+                        MeshPreview.ShowMesh,
+                        MeshPreview.UseTextures,
+                        MeshPreview.ShowSkeleton,
+                        MeshPreview.SkeletonXRay),
+                SetGlShadeMode = mode => { if (GLPreviewControl != null) GLPreviewControl.ShadeMode = mode; },
+                SetGlNormalMode = mode => { if (GLPreviewControl != null) GLPreviewControl.NormalMode = mode; }
             },
             CompositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);
     }
@@ -256,14 +276,22 @@ public partial class MainWindow
             }));
     }
 
-    private void ShowPreviewGeometryControls(bool showBoneControls) => ControlsCoordinator.ShowGeometryControls(showBoneControls);
+    private void ShowPreviewGeometryControls(bool showBoneControls)
+    {
+        ControlsCoordinator.ShowGeometryControls(showBoneControls);
+        TryApplyPendingWorkspaceTabPostLoadState();
+    }
+
     private void HidePreviewGeometryControls() => ControlsCoordinator.HideGeometryControls();
 
     private void AttachInteractiveBlendShapes(
         AssetStudio.Models.Scene3DPreviewSnapshot snapshot,
         IReadOnlyList<Services.UnifiedMeshPartInput> parts,
         bool preserveMatchingWeights = false)
-        => ControlsCoordinator.AttachInteractiveBlendShapes(snapshot, parts, preserveMatchingWeights);
+    {
+        ControlsCoordinator.AttachInteractiveBlendShapes(snapshot, parts, preserveMatchingWeights);
+        TryApplyPendingWorkspaceTabPostLoadState();
+    }
 
     private void ExecuteResetBlendShapes() => ControlsCoordinator.ResetBlendShapes();
     private float[]? TryFindInMemoryBlendShapeWeights(Mesh mesh) => PreviewControlsCoordinator.TryFindInMemoryBlendShapeWeights(assetsManager, mesh);
@@ -297,6 +325,7 @@ public partial class MainWindow
                 }
             }),
             () => PreviewCandidateSelector?.SelectedItem as PreviewCandidateItem);
+        TryApplyPendingWorkspaceTabPostLoadState();
     }
 
     private static void ResetSelectorControl(ComboBox? selector, System.Collections.IEnumerable itemsSource)
@@ -370,6 +399,7 @@ public partial class MainWindow
             }
         });
         ControlsCoordinator.CommitMaterialSlots(UpdateMeshMaterialControlValues);
+        TryApplyPendingWorkspaceTabPostLoadState();
     }
 
     private global::OpenTK.Mathematics.Vector4 GetMeshMaterialBaseColor(AssetStudio.Material? material)

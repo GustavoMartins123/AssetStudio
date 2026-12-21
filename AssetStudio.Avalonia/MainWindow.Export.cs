@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Export;
 using AssetStudio.Avalonia.ViewModels;
@@ -26,6 +27,24 @@ public partial class MainWindow
     {
         var presets = new ExportPresetCoordinator();
         var validation = new ExportValidationCoordinator();
+        var exportSessionToken = CaptureCurrentExecutionToken(
+            requestGeneration: _projectSessionScope?.ExportState.ExportGeneration ?? 0L,
+            operationId: "export",
+            includeActiveTab: false);
+
+        bool IsExportSessionCurrent()
+        {
+            if (IsWindowClosingOrClosed || (_projectSessionScope?.IsTearingDownOrDisposed ?? false))
+            {
+                return false;
+            }
+
+            return exportSessionToken.IsEmpty
+                || ExecutionContextValidator.IsSessionCurrent(
+                    exportSessionToken,
+                    CaptureCurrentExecutionToken(includeActiveTab: false));
+        }
+
         var host = new ExportHostContext
         {
             GetAssetsManager = () => assetsManager,
@@ -86,7 +105,7 @@ public partial class MainWindow
             TryGetCachedMaterialMainTexture = m => materialMainTextureCache != null && materialMainTextureCache.TryGetValue(m, out var tex) ? tex : null,
             CacheMaterialMainTexture = (m, t) =>
             {
-                lock (previewCacheLock)
+                lock (previewCacheLock ?? RelationCaches.SyncRoot)
                 {
                     materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
                     materialMainTextureCache[m] = t;
@@ -124,11 +143,65 @@ public partial class MainWindow
                     Clear = ctx.Clear
                 };
             },
-            StatusUpdate = StatusStripUpdate,
-            PostLoadingProgress = p => Dispatcher.UIThread.Post(() => ViewModel.LoadingProgress = p),
-            PostProgressBarValue = p => Dispatcher.UIThread.Post(() => { if (progressBar != null) progressBar.Value = p; }),
-            SetProgressBarValue = v => { if (progressBar != null) progressBar.Value = v; },
-            DispatchToUi = a => Dispatcher.UIThread.Post(a),
+            StatusUpdate = text =>
+            {
+                if (IsExportSessionCurrent())
+                {
+                    StatusStripUpdate(text);
+                }
+            },
+            PostLoadingProgress = p =>
+            {
+                if (!IsExportSessionCurrent())
+                {
+                    return;
+                }
+
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsExportSessionCurrent())
+                    {
+                        ViewModel.LoadingProgress = p;
+                    }
+                });
+            },
+            PostProgressBarValue = p =>
+            {
+                if (!IsExportSessionCurrent())
+                {
+                    return;
+                }
+
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsExportSessionCurrent() && progressBar != null)
+                    {
+                        progressBar.Value = p;
+                    }
+                });
+            },
+            SetProgressBarValue = v =>
+            {
+                if (IsExportSessionCurrent() && progressBar != null)
+                {
+                    progressBar.Value = v;
+                }
+            },
+            DispatchToUi = a =>
+            {
+                if (!IsExportSessionCurrent())
+                {
+                    return;
+                }
+
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (IsExportSessionCurrent())
+                    {
+                        a();
+                    }
+                });
+            },
             PickExportFolderAsync = PickExportFolderDialogAsync,
             PickLoadFolderAsync = PickLoadFolderDialogAsync,
             PickOpenFilesAsync = PickOpenFilesDialogAsync,

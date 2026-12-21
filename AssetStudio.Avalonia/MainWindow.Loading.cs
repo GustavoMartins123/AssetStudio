@@ -13,7 +13,12 @@ public partial class MainWindow
     internal PreviewResolutionCoordinatorService PreviewResolutionCoordinator => _previewResolutionCoordinator;
 
     private ProjectSessionActivation BeginProjectSessionTransition(string? projectKey = null)
-        => GetSessionLifecycleCoordinator().BeginSessionTransition(projectKey);
+    {
+        var activation = GetSessionLifecycleCoordinator().BeginSessionTransition(projectKey);
+        System.Threading.Interlocked.Exchange(ref _exportCoordinator, null);
+        SyncSceneRenderingSessionCache();
+        return activation;
+    }
 
     private void TeardownActiveProjectSession()
         => GetSessionLifecycleCoordinator().TeardownActiveSession();

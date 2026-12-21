@@ -82,14 +82,14 @@ public partial class MainWindow
 
     private void PreviewTextAsset(AssetItem assetItem, TextAsset m_TextAsset, string fbxHeader)
     {
+        if (IsWindowClosingOrClosed) return;
         var data = m_TextAsset.m_Script ?? Array.Empty<byte>();
-        var detected = TextAssetMediaPreviewHelper.DetectEmbeddedMedia(assetItem, data);
-        if (detected != null && TryPreviewTextAssetEmbeddedMedia(assetItem, m_TextAsset, data, detected, fbxHeader)) return;
         PreviewTextAssetStandardAsync(assetItem, data, fbxHeader);
     }
 
     private void PreviewTextAssetStandardAsync(AssetItem assetItem, byte[] data, string fbxHeader)
     {
+        if (IsWindowClosingOrClosed) return;
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         bool isDark = IsDarkTheme;
         PreviewSession.ActivateSurface(PreviewSurfaceKind.Text, assetItem, isLoading: true, loadingStatusText: $"Loading TextAsset preview: {assetItem.Name}...");

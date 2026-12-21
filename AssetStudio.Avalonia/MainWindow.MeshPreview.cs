@@ -460,7 +460,7 @@ public partial class MainWindow : IMeshPreviewHost
     AssetItem? IMeshPreviewHost.SelectedAssetItem => AssetListDataGrid?.SelectedItem as AssetItem;
     object? IMeshPreviewHost.SelectedAssetListItem => AssetListDataGrid?.SelectedItem;
     object IMeshPreviewHost.PreloaderLock => preloaderLock;
-    object IMeshPreviewHost.PreviewCacheLock => previewCacheLock;
+    object IMeshPreviewHost.PreviewCacheLock => previewCacheLock ?? RelationCaches.SyncRoot;
     ConcurrentDictionary<string, string> IMeshPreviewHost.LazySourcePathBySerializedFile => lazySourcePathBySerializedFile;
     long IMeshPreviewHost.TexturePreviewIdCounter => texturePreviewIdCounter;
     int IMeshPreviewHost.MaxCachedPreviewTextureDimension => 512;

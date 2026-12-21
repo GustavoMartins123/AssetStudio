@@ -36,7 +36,7 @@ public partial class MainWindow : IEditingWorkflowHost
     internal async Task OpenModdingHubCommandHandlerAsync(int initialTabIndex)
     {
         if (IsWindowClosingOrClosed) return;
-        var window = new ModdingHubWindow(_moddingCoordinator.CreateModdingHubViewModel(ResolveCurrentProjectRootForHistory(), initialTabIndex));
+        var window = new ModdingHubWindow(_moddingCoordinator.CreateModdingHubViewModel(this, initialTabIndex));
         if (IsVisible) await window.ShowDialog(this);
         else window.Show();
     }

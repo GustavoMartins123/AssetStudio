@@ -30,7 +30,7 @@ public partial class MainWindow
 
     private void PreviewMonoBehaviour(AssetItem assetItem, MonoBehaviour m_MonoBehaviour, string fbxHeader)
     {
-        if (TryStartUiMonoBehaviourPreview(assetItem, m_MonoBehaviour)) return;
+        if (IsWindowClosingOrClosed) return;
         var token = BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
         PreviewSession.ClearMonoBehaviourTree();
         PreviewSession.ActivateSurface(PreviewSurfaceKind.MonoBehaviour, assetItem, isLoading: true, loadingStatusText: $"Loading MonoBehaviour preview: {assetItem.Name}...");
@@ -65,9 +65,10 @@ public partial class MainWindow
 
     private void ApplyMonoBehaviourTreePreview(AssetItem assetItem, long requestId, long previewVersion, CancellationToken token, PreparedMonoBehaviourTreeResult prepared)
     {
+        if (IsWindowClosingOrClosed) return;
         Dispatcher.UIThread.Post(() =>
         {
-            if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+            if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
             PreviewSession.ShowMonoBehaviourTree(assetItem, prepared.TreeResult, prepared.FullJsonText, prepared.DisplayJsonText);
             TextPreviewBox.Text = string.Empty;
             TextPreviewBox.IsVisible = false;
@@ -78,18 +79,18 @@ public partial class MainWindow
 
     private void ApplyTmpFontPreview(AssetItem assetItem, long requestId, long previewVersion, CancellationToken token, PreparedTmpFontPreviewResult tmpPreview)
     {
+        if (IsWindowClosingOrClosed) { tmpPreview.Dispose(); return; }
         Dispatcher.UIThread.Post(() =>
         {
             using var owned = tmpPreview;
-            if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+            if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
             global::Avalonia.Media.Imaging.WriteableBitmap? bitmap = null;
             try
             {
                 bitmap = CreateWriteableBitmapFromSKBitmap(owned.Image);
                 PreviewSession.ActivateSurface(PreviewSurfaceKind.Font, assetItem, metadataSummary: owned.InfoText, isLoading: false);
-                ImagePreviewBox.Source = bitmap;
+                ReplaceImagePreviewBitmap(bitmap, showImageBox: true);
                 bitmap = null;
-                ImagePreviewBox.IsVisible = true;
                 TextPreviewBox.IsVisible = false;
                 PreviewLabel.IsVisible = false;
                 SetPreviewInfoOverlay(owned.InfoText);
@@ -101,7 +102,7 @@ public partial class MainWindow
                 logger.Log(LoggerEvent.Error, $"MonoBehaviour TMP font preview failed for {assetItem.Name}: {ex}");
                 var errorText = TruncatePreviewText($"Failed to preview MonoBehaviour {assetItem.Name}:{Environment.NewLine}{ex.Message}");
                 PreviewSession.ShowTextPreview(errorText, PreviewSurfaceKind.MonoBehaviour, assetItem, truncate: false);
-                ImagePreviewBox.IsVisible = false;
+                ClearImagePreviewBitmap();
                 TextPreviewBox.Text = errorText;
                 TextPreviewBox.IsVisible = true;
                 PreviewLabel.IsVisible = false;
@@ -113,9 +114,10 @@ public partial class MainWindow
 
     private void ApplyMonoBehaviourPreviewText(long requestId, long previewVersion, CancellationToken token, string? truncatedText, string statusMessage)
     {
+        if (IsWindowClosingOrClosed) return;
         Dispatcher.UIThread.Post(() =>
         {
-            if (!IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
+            if (IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, previewVersion, token)) return;
             PreviewSession.ShowTextPreview(truncatedText ?? string.Empty, PreviewSurfaceKind.MonoBehaviour, truncate: false);
             TextPreviewBox.Text = truncatedText ?? string.Empty;
             TextPreviewBox.IsVisible = truncatedText != null;

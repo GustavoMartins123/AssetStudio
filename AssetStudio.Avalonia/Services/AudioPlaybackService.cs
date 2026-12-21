@@ -24,6 +24,7 @@ namespace AssetStudio.Avalonia.Services
         }
 
         public byte[] Data { get; }
+        public string? ExistingFilePath { get; init; }
         public string Extension { get; }
         public long DurationMs { get; }
         public string SourceDescription { get; }
@@ -528,6 +529,7 @@ namespace AssetStudio.Avalonia.Services
         private IAudioPreviewBackend? _backend;
         private AudioPreviewMedia? _media;
         private string? _tempPath;
+        private bool _ownsTempPath;
         private string? _assetId;
         private int _volume = 80;
         private bool _disposed;
@@ -678,6 +680,7 @@ namespace AssetStudio.Avalonia.Services
             CancellationTokenSource? playCts;
             IAudioPreviewBackend? backend;
             string? tempPath;
+            bool ownsTempPath;
             lock (_gate)
             {
                 Interlocked.Increment(ref _sessionId);
@@ -685,11 +688,13 @@ namespace AssetStudio.Avalonia.Services
                 playCts = _playCts;
                 backend = _backend;
                 tempPath = _tempPath;
+                ownsTempPath = _ownsTempPath;
                 _loadCts = null;
                 _playCts = null;
                 _backend = null;
                 _media = null;
                 _tempPath = null;
+                _ownsTempPath = false;
                 _assetId = null;
             }
 
@@ -697,7 +702,10 @@ namespace AssetStudio.Avalonia.Services
             TryCancel(loadCts);
             TryCancel(playCts);
             DisposeBackend(backend);
-            MediaTempFiles.DeleteInBackground(tempPath, TempDeleteAttempts, TempDeleteRetryDelayMs);
+            if (ownsTempPath)
+            {
+                MediaTempFiles.DeleteInBackground(tempPath, TempDeleteAttempts, TempDeleteRetryDelayMs);
+            }
         }
 
         /// <summary>
@@ -727,14 +735,26 @@ namespace AssetStudio.Avalonia.Services
             IAudioPreviewBackend? candidate = null;
             try
             {
-                var media = await Task.Run(() =>
+                var prepared = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
                     var source = prepareSource(token);
                     token.ThrowIfCancellationRequested();
-                    if (source == null || source.Data.Length == 0)
+                    if (source == null)
                     {
-                        return null;
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                    }
+
+                    if (!string.IsNullOrWhiteSpace(source.ExistingFilePath) && File.Exists(source.ExistingFilePath))
+                    {
+                        return (
+                            Media: new AudioPreviewMedia(source.ExistingFilePath, source.Extension, source.DurationMs, source.SourceDescription),
+                            OwnsTempFile: false);
+                    }
+
+                    if (source.Data.Length == 0)
+                    {
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
                     }
 
                     var path = MediaTempFiles.CreateUniquePath(tempDirectory, TempFilePrefix, source.Extension);
@@ -754,10 +774,14 @@ namespace AssetStudio.Avalonia.Services
                         token.ThrowIfCancellationRequested();
                     }
 
-                    return new AudioPreviewMedia(path, source.Extension, source.DurationMs, source.SourceDescription);
+                    return (
+                        Media: new AudioPreviewMedia(path, source.Extension, source.DurationMs, source.SourceDescription),
+                        OwnsTempFile: true);
                 }, token);
 
-                orphanTempPath = media?.FilePath;
+                var media = prepared.Media;
+                var ownsTempFile = prepared.OwnsTempFile;
+                orphanTempPath = ownsTempFile ? media?.FilePath : null;
                 if (!IsCurrent(session, token))
                 {
                     return AudioPreviewResult.Cancelled;
@@ -777,6 +801,7 @@ namespace AssetStudio.Avalonia.Services
 
                     _media = media;
                     _tempPath = media.FilePath;
+                    _ownsTempPath = ownsTempFile;
                 }
 
                 orphanTempPath = null; // ownership transferred to the session
@@ -854,8 +879,9 @@ namespace AssetStudio.Avalonia.Services
                 {
                     if (session == Interlocked.Read(ref _sessionId))
                     {
-                        orphanTempPath = _tempPath;
+                        orphanTempPath = _ownsTempPath ? _tempPath : null;
                         _tempPath = null;
+                        _ownsTempPath = false;
                         _media = null;
                     }
                 }

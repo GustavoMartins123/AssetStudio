@@ -11,6 +11,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview;
 using AssetStudio.Avalonia.Services.Scene3D;
@@ -26,6 +27,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     private DispatcherTimer? _live2DPreviewTimer;
     private DateTime _live2DLastTickUtc;
     private WriteableBitmap? _live2DDisplayBitmap;
+    private bool _live2DWasPlayingBeforeTabSwitch;
 
     private Live2DAndEditPreviewCoordinator Live2DAndEdit => _live2DAndEditCoordinator ??= new Live2DAndEditPreviewCoordinator(this);
 
@@ -92,7 +94,14 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             Live2DPreviewViewport.PointerMoved += Live2DPreviewViewport_PointerMoved; Live2DPreviewViewport.PointerWheelChanged += Live2DPreviewViewport_PointerWheelChanged;
         }
         _live2DPreviewTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
-        _live2DPreviewTimer.Tick += (_, _) => { if (!Live2DAndEdit.TryStepLive2DAnimationFrame(IsWindowClosingOrClosed, ViewModel.Live2DPreview, ref _live2DLastTickUtc)) _live2DPreviewTimer.Stop(); };
+        _live2DPreviewTimer.Tick += (_, _) =>
+        {
+            if (_tabSuspensionCoordinator.IsSuspended
+                || !Live2DAndEdit.TryStepLive2DAnimationFrame(IsWindowClosingOrClosed, ViewModel.Live2DPreview, ref _live2DLastTickUtc))
+            {
+                _live2DPreviewTimer.Stop();
+            }
+        };
     }
 
     private void CancelPendingScene3DPreview() => _scene3DCoordinator?.CancelPendingPreview();
@@ -101,6 +110,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     {
         _activeScene3DTabState = null;
         _scene3DAnimWasPlayingBeforeTabSwitch = false;
+        _live2DWasPlayingBeforeTabSwitch = false;
         CloseAllDockedEditors(restoreLivePreview: true);
         bool willClearScene = ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading;
         ResetScene3DSessionEdits(stopShaderView: !willClearScene);
@@ -152,7 +162,11 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
 
         var buildReq = CreateScene3DSnapshotBuildRequest(targetNode, entireScene, restoreSceneState, loadedFilesSnapshot);
         CancelPendingScene3DPreview();
-        var cts = Scene3D.State.ReplacePreviewCts(new CancellationTokenSource())!;
+        var capturedToken = CaptureCurrentExecutionToken();
+        var sessionLinkedCts = _projectSessionScope != null
+            ? _projectSessionScope.CreateLinkedCancellationTokenSource()
+            : new CancellationTokenSource();
+        var cts = Scene3D.State.ReplacePreviewCts(sessionLinkedCts)!;
         var token = cts.Token;
         bool previewFinishedLoading = false;
 
@@ -161,7 +175,13 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             if (token.IsCancellationRequested || Volatile.Read(ref previewFinishedLoading)) return;
             Dispatcher.UIThread.Post(() =>
             {
-                if (IsWindowClosingOrClosed || token.IsCancellationRequested || Volatile.Read(ref previewFinishedLoading)) return;
+                if (IsWindowClosingOrClosed
+                    || token.IsCancellationRequested
+                    || Volatile.Read(ref previewFinishedLoading)
+                    || !IsExecutionTokenCurrentForActiveContext(capturedToken))
+                {
+                    return;
+                }
                 ViewModel.Scene3DPreview.UpdateLoadingProgress(percent, status);
                 StatusStripUpdate(status);
             }, DispatcherPriority.Background);
@@ -201,7 +221,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         try
         {
             var result = await Scene3D.BuildSceneSnapshotAsync(buildReq, ReportPreviewLoading, token);
-            if (IsWindowClosingOrClosed || token.IsCancellationRequested) return;
+            if (IsWindowClosingOrClosed || token.IsCancellationRequested || !IsExecutionTokenCurrentForActiveContext(capturedToken)) return;
 
             var snapshot = result.Snapshot;
             if (snapshot == null || !snapshot.CanPreview(entireScene, buildReq.ReportedRenderers))
@@ -214,7 +234,15 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             {
                 var snapshotToCache = snapshot;
                 var signatureToCache = result.CacheSignature!;
-                _ = Task.Run(() => _sqliteCache.SaveCachedScene3DLayout(buildReq.CacheFolder!, signatureToCache, buildReq.SceneCacheKey!, snapshotToCache));
+                var sessionCt = _projectSessionScope?.CancellationToken ?? CancellationToken.None;
+                var cacheWriteTask = Task.Run(() =>
+                {
+                    if (!sessionCt.IsCancellationRequested && !IsWindowClosingOrClosed)
+                    {
+                        _sqliteCache.SaveCachedScene3DLayout(buildReq.CacheFolder!, signatureToCache, buildReq.SceneCacheKey!, snapshotToCache);
+                    }
+                }, sessionCt);
+                _projectSessionScope?.RegisterInFlightTask(cacheWriteTask);
             }
 
             Volatile.Write(ref previewFinishedLoading, true);
@@ -376,6 +404,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         }
         GLPreviewControl.Focus();
         SyncActiveScene3DTabStateAfterLoad(activeSceneState, req.Title, persist: !skipWorkspaceTabUpdate);
+        TryApplyPendingWorkspaceTabPostLoadState();
         return useStreamingGpuUpload;
     }
 
@@ -503,14 +532,18 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         MaterialPendingLocalTextureEdit localEdit, SerializedFile? materialSourceFile, string materialDiskPath,
         string? materialSerializedEntryName, out string? targetDiskPath, out string? targetSerializedEntry) =>
         TryResolveLocalTextureEditTarget(localEdit, materialSourceFile, materialDiskPath, materialSerializedEntryName, out targetDiskPath, out targetSerializedEntry);
+    ExecutionContextToken IScene3DHost.CaptureExecutionContextToken() => CaptureCurrentExecutionToken();
+    ModBatchQueueService? IScene3DHost.SessionModBatchQueue => _projectSessionScope?.ModBatchQueue;
 
     internal async Task OpenLive2DInteractivePreviewCommandHandlerAsync()
     {
+        var capturedToken = CaptureCurrentExecutionToken();
         var models = await Live2DAndEdit.DiscoverLive2DModelsAsync(assetsManager.assetsFileList.ToList());
-        if (models == null || !await ConfirmLeaveScene3DSessionAsync()) return;
+        if (models == null || IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken) || !await ConfirmLeaveScene3DSessionAsync()) return;
+        if (IsWindowClosingOrClosed || !IsExecutionTokenCurrentForActiveContext(capturedToken)) return;
         try
         {
-            _lastPreviewedAssetUniqueId = null; _2dAnimWasPlayingBeforeTabSwitch = false; _scene3DAnimWasPlayingBeforeTabSwitch = false;
+            _lastPreviewedAssetUniqueId = null; _2dAnimWasPlayingBeforeTabSwitch = false; _scene3DAnimWasPlayingBeforeTabSwitch = false; _live2DWasPlayingBeforeTabSwitch = false;
             CancelPendingPreview(); CloseAllDockedEditors(restoreLivePreview: false); ResetScene3DSessionEdits(stopShaderView: false);
             CancelPendingScene3DPreview(); ViewModel.Scene3DPreview.ClearScene(); GLPreviewControl.ClearScene3DMode(); GLPreviewControl.StopAnimation();
             ClearUiAndParticlePreviewState(); VideoReset(); AudioReset(); Stop2DAnimation(); HideAnimationPlayback(); ClearTextAssetPreview();
@@ -523,7 +556,12 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             ViewModel.Live2DPreview.LoadModels(models);
             if (RightTabControl != null && RightTabControl.SelectedIndex != 0) { _suppressNextRightTabSelectionPreview = true; RightTabControl.SelectedIndex = 0; }
             PreviewSession.ActiveRightTab = RightPanelTab.Preview; RenderLive2DPreviewFrame();
-            _live2DLastTickUtc = DateTime.UtcNow; _live2DPreviewTimer?.Start();
+            _live2DLastTickUtc = DateTime.UtcNow;
+            if (ViewModel.Live2DPreview.IsPlaying && !_tabSuspensionCoordinator.IsSuspended)
+            {
+                _live2DPreviewTimer?.Start();
+            }
+            TryApplyPendingWorkspaceTabPostLoadState();
             StatusStripUpdate($"Interactive Live2D Preview loaded: {models.Count} model(s). Move pointer to steer gaze or use parameter sliders.");
         }
         catch (Exception ex) { await Live2DAndEdit.HandleLive2DPreviewFailureAsync(ex); }

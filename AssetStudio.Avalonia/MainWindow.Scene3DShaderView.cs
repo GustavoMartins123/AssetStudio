@@ -5,6 +5,7 @@ using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.OpenGl;
 using AssetStudio.Avalonia.Services.Scene3D;
@@ -31,8 +32,27 @@ public partial class MainWindow : ISceneRenderingHost
     private bool _scene3DShaderHooksAttached;
     private bool _scene3DShaderGlHooksAttached;
 
-    private SceneRenderingCoordinator SceneRendering =>
-        _sceneRenderingCoordinator ??= new SceneRenderingCoordinator(new Scene3DShaderViewSessionState(), this);
+    private SceneRenderingCoordinator SceneRendering
+    {
+        get
+        {
+            var coordinator = _sceneRenderingCoordinator ??= new SceneRenderingCoordinator(
+                new Scene3DShaderViewSessionState(),
+                this,
+                shaderSceneCache: _projectSessionScope?.ShaderSceneCache,
+                executionTokenProvider: () => CaptureCurrentExecutionToken());
+            coordinator.SessionShaderCache = _projectSessionScope?.ShaderSceneCache;
+            return coordinator;
+        }
+    }
+
+    private void SyncSceneRenderingSessionCache()
+    {
+        if (_sceneRenderingCoordinator != null)
+        {
+            _sceneRenderingCoordinator.SessionShaderCache = _projectSessionScope?.ShaderSceneCache;
+        }
+    }
 
     private bool _deferScene3DShaderViewStartDuringSceneLoad =>
         _sceneRenderingCoordinator?.State.DeferShaderViewStartDuringSceneLoad ?? false;
@@ -161,6 +181,12 @@ public partial class MainWindow : ISceneRenderingHost
     private void StartScene3DShaderFrameLoop()
     {
         var state = SceneRendering.State;
+        if (state.IsSuspendedForHiddenTab || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        state.ActiveExecutionToken = CaptureCurrentExecutionToken();
         state.RafActive = true;
         state.RafGeneration++;
         ScheduleNextScene3DShaderFrame();
@@ -168,6 +194,11 @@ public partial class MainWindow : ISceneRenderingHost
 
     private void EnsureScene3DShaderFrameLoopRunning()
     {
+        if (SceneRendering.State.IsSuspendedForHiddenTab || IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
         if (!SceneRendering.State.RafActive)
         {
             StartScene3DShaderFrameLoop();
@@ -183,7 +214,7 @@ public partial class MainWindow : ISceneRenderingHost
         {
             var state = _sceneRenderingCoordinator.State;
             state.RafActive = false;
-            state.ScheduledRafGeneration = 0;
+            Volatile.Write(ref state.ScheduledRafGeneration, 0);
             state.RafGeneration++;
         }
         _scene3DShaderTimer?.Stop();
@@ -192,7 +223,7 @@ public partial class MainWindow : ISceneRenderingHost
     private void ScheduleNextScene3DShaderFrame()
     {
         var state = SceneRendering.State;
-        if (!state.RafActive || IsWindowClosingOrClosed)
+        if (!state.RafActive || state.IsSuspendedForHiddenTab || IsWindowClosingOrClosed)
         {
             return;
         }
@@ -229,6 +260,8 @@ public partial class MainWindow : ISceneRenderingHost
 
         var state = _sceneRenderingCoordinator.State;
         if (IsWindowClosingOrClosed
+            || state.IsSuspendedForHiddenTab
+            || !IsExecutionTokenCurrentForActiveContext(state.ActiveExecutionToken)
             || !SceneRenderingCoordinator.TryConsumeRafCallback(
                 state.RafActive,
                 generation,
@@ -247,7 +280,7 @@ public partial class MainWindow : ISceneRenderingHost
         GLPreviewControl?.StepActiveNavigationFrameFromHost();
         _sceneRenderingCoordinator.Tick();
 
-        if (state.RafActive && generation == state.RafGeneration)
+        if (state.RafActive && !state.IsSuspendedForHiddenTab && generation == state.RafGeneration)
         {
             ScheduleNextScene3DShaderFrame();
         }
@@ -258,6 +291,12 @@ public partial class MainWindow : ISceneRenderingHost
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Scene3DShaderViewIntervalMs) };
         timer.Tick += (_, _) =>
         {
+            if (IsWindowClosingOrClosed || _sceneRenderingCoordinator?.State.IsSuspendedForHiddenTab == true)
+            {
+                timer.Stop();
+                return;
+            }
+
             if (TopLevel.GetTopLevel(this) != null)
             {
                 timer.Stop();
@@ -385,8 +424,10 @@ public partial class MainWindow : ISceneRenderingHost
     {
         var host = SceneGpuPreviewHost;
         var coordinator = _sceneRenderingCoordinator;
+        var capturedToken = CaptureCurrentExecutionToken();
         if (host == null
             || coordinator == null
+            || coordinator.State.IsSuspendedForHiddenTab
             || !coordinator.IsPresentGenerationCurrent(generation)
             || presentSeq != coordinator.State.LatestD3D11PresentSeq)
         {
@@ -397,7 +438,9 @@ public partial class MainWindow : ISceneRenderingHost
         try
         {
             surface = await EnsureSceneGpuSurfaceAsync(ShaderPreviewBackendKind.Direct3D11).ConfigureAwait(true);
-            if (!coordinator.IsPresentGenerationCurrent(generation)
+            if (coordinator.State.IsSuspendedForHiddenTab
+                || !IsExecutionTokenCurrentForActiveContext(capturedToken)
+                || !coordinator.IsPresentGenerationCurrent(generation)
                 || presentSeq != coordinator.State.LatestD3D11PresentSeq)
             {
                 return;
@@ -449,8 +492,10 @@ public partial class MainWindow : ISceneRenderingHost
     {
         var host = SceneGpuPreviewHost;
         var coordinator = _sceneRenderingCoordinator;
+        var capturedToken = CaptureCurrentExecutionToken();
         if (host == null
             || coordinator == null
+            || coordinator.State.IsSuspendedForHiddenTab
             || !coordinator.IsPresentGenerationCurrent(generation)
             || presentSeq != coordinator.State.LatestVulkanPresentSeq)
         {
@@ -463,7 +508,9 @@ public partial class MainWindow : ISceneRenderingHost
         try
         {
             surface = await EnsureSceneGpuSurfaceAsync(ShaderPreviewBackendKind.Vulkan).ConfigureAwait(true);
-            if (!coordinator.IsPresentGenerationCurrent(generation)
+            if (coordinator.State.IsSuspendedForHiddenTab
+                || !IsExecutionTokenCurrentForActiveContext(capturedToken)
+                || !coordinator.IsPresentGenerationCurrent(generation)
                 || presentSeq != coordinator.State.LatestVulkanPresentSeq)
             {
                 SceneRenderingCoordinator.DiscardVulkanFrame(worker, packet);
