@@ -770,6 +770,8 @@ internal interface IShaderPreviewDevice : IDisposable
     GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride);
     void DestroyComputeBuffer(GpuComputeBufferHandle buffer) { }
     GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride);
+    void DestroyAppendBuffer(GpuAppendBufferHandle handle) =>
+        throw new NotSupportedException("This device cannot release append buffers.");
     GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount) =>
         throw new NotSupportedException($"{BackendName} does not support indirect draw argument buffers.");
     void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data) =>

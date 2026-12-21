@@ -1,0 +1,469 @@
+#nullable enable
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
+using BitOperations = System.Numerics.BitOperations;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal sealed partial class D3D11ShaderPreviewRenderer
+{
+    internal sealed partial class SceneRenderer
+    {
+        private struct PassBindState
+        {
+            public GpuGraphicsPipelineHandle LastPipeline;
+            public byte LastStencilRef;
+            public GpuBufferHandle LastVertexBuffer;
+            public GpuBufferHandle LastIndexBuffer;
+            public int LastIndexByteOffset;
+            public PreviewVertexLayoutKind LastVertexLayout;
+            public PreviewPrimitiveTopology LastTopology;
+            public bool HasVertexBinding;
+            public CompiledPass? LastMaterialPass;
+            public bool HasPipeline;
+            public bool IsFallbackBound;
+            public int LastFallbackMaterialKey;
+            public GpuSamplerHandle LastFallbackSampler;
+            public int LastLightmapIndex;
+            public GpuTextureHandle LastSpecCubeImage;
+            public GpuTextureHandle LastSpecCube1Image;
+            public CompiledReflectionProbe? HdrpFirstProbe;
+            public CompiledReflectionProbe? HdrpSecondProbe;
+            public BoundCbSlots LastVsCbIds;
+            public BoundCbSlots LastPsCbIds;
+
+            public void InvalidateConstantBuffers()
+            {
+                LastVsCbIds = default;
+                LastPsCbIds = default;
+            }
+        }
+
+        private struct DrawMatrixCache
+        {
+            public NumericsMatrix4x4 World;
+            public NumericsMatrix4x4 InverseWorld;
+            public NumericsMatrix4x4 ModelView;
+            public NumericsMatrix4x4 ModelViewProjection;
+            public NumericsMatrix4x4 InverseTransposeModelView;
+            public bool IsMirrored;
+            public bool HasInverseWorld;
+            public bool HasModelView;
+            public bool HasModelViewProjection;
+            public bool HasInverseTransposeModelView;
+        }
+
+        private sealed class SceneFrameContext
+        {
+            public long FrameId;
+            public int Width;
+            public int Height;
+            public float Near;
+            public float Far;
+            public float Time;
+            public float DeltaTime;
+            public NumericsMatrix4x4 View;
+            public NumericsMatrix4x4 RenderProjection;
+            public NumericsMatrix4x4 ViewProj;
+            public NumericsMatrix4x4 InvViewProj;
+            public NumericsVector3 Eye;
+            public Scene3DEffectiveLighting? SceneLighting;
+            public (Scene3DHeightFogVolume? Volume, float Weight) HeightFog;
+            public Scene3DShaderRenderOptions Options;
+
+            public NumericsVector3 MainLightDirLH;
+            public NumericsVector3 MainLightColorLinear;
+            public NumericsVector3 MainLightColorGamma;
+            public float MainLightShadowStrength;
+            public bool MainLightSoftShadows;
+            public float MainLightShadowBias;
+            public float MainLightShadowNormalBias;
+
+            public bool ShadowActive;
+            public bool ScreenSpaceShadowReady;
+            public NumericsMatrix4x4 LightView;
+            public NumericsMatrix4x4 LightOrthoRev;
+            public NumericsMatrix4x4 LightViewProj;
+            public NumericsMatrix4x4 WorldToShadow0;
+            public NumericsVector4 ShadowBiasUrp;
+            public NumericsVector4 ShadowBiasBuiltIn;
+            public PackedMainLightShadowUniforms PackedShadows;
+
+            internal static readonly PackedUrpAdditionalLights EmptyUrpLights = UrpRenderPipelineProvider.PackAdditionalLights(null);
+            public PackedUrpAdditionalLights PackedAdditionalLinear = EmptyUrpLights;
+            public bool HasDynamicAdditionalLights;
+            public uint HdrpDirectionalLightCount;
+            public bool IsHdrpScene;
+            public bool UseBuiltInStandard;
+            public bool HasHdrpVolumeState;
+            public EvaluatedHdrpVolumeState HdrpVolumeState;
+            public float HdrpExposureMultiplier = 1f;
+            public float HdrpInverseExposureMultiplier = 1f;
+            public bool HasHdrpSky;
+            public bool HasHdrpLightingIbl;
+            public GpuTextureHandle HdrpSkyCube;
+            public GpuTextureHandle HdrpSkyCubeArray;
+            public GpuTextureHandle HdrpDeferredIblCube;
+            public float HdrpDeferredIblMaxMip;
+            public float HdrpDeferredIblIntensity;
+            public uint HdrpDeferredIblLayers = 255u;
+            public bool HdrpDirectionalShadowActive;
+            public bool HdrpPunctualShadowActive;
+            public uint HdrpCascadeShadowCount;
+            public int HdrpDirectionalShadowIndex = -1;
+            public NumericsVector4 HdrpCascadeShadowAtlasSize = NumericsVector4.One;
+            public NumericsVector4 HdrpShadowAtlasSize = NumericsVector4.One;
+            public NumericsVector3 HdrpDirectionalShadowTintLinear;
+            public float HdrpDirectionalShadowDimmer;
+            public float HdrpDirectionalShadowPenumbraTint;
+            public bool HdrpDecalPrepassActive;
+            public uint HdrpActiveProbeCount;
+            public bool HasHdrpLitDraws;
+            public bool HasHdrpLitLightTiles;
+            public bool InstanceByMaterial;
+            public bool HdrpLitScreenActive;
+            public bool HdrpLitSsr;
+            public bool HdrpSubsurfaceActive;
+            public int HdrpSubsurfaceSamples;
+            public bool HdrpLitApv;
+            public bool HdrpLitContactShadows;
+            public bool HasHdrpMaterials;
+            public ShaderPreviewRenderer.GpuTexture HdrpSceneReflection;
+            public NumericsVector4 HdrpSceneReflectionParams;
+            public HdrpRenderPipelineProvider.HdrpFogShaderParams HdrpFog;
+            public NumericsVector4[]? HdrpDpShapeParams;
+            public NumericsVector4[]? HdrpDpTransmissionTints;
+            public NumericsVector4[]? HdrpDpWorldScales;
+            public NumericsVector4[]? HdrpDpDualLobe;
+            public uint[]? HdrpDpHashTable;
+            public uint HdrpDpCount = 1u;
+            public uint HdrpDpTexturingModeFlags;
+            public uint HdrpDpTransmissionFlags;
+            public NumericsVector4 HdrpCookieAtlasSize = NumericsVector4.One;
+            public NumericsVector4 HdrpCookieAtlasData = new(1f, 1f, 0f, 0f);
+            public bool HdrpSsaoReady;
+            public bool HdrpAutoExposureActive;
+            public bool HdrpAutoExposureSnapImmediate;
+            public float HdrpAutoExposureDeltaTime;
+            public GpuTextureHandle HdrpAutoExposureStateTex;
+            public GpuTextureHandle HdrpBloomTexture;
+            public bool UrpDepthNormalsReady;
+            public bool UrpRenderingLayersReady;
+            public bool UrpSsaoReady;
+            public float UrpSsaoDirectLightingStrength;
+
+            public NumericsVector4 FogParamsLinear;
+            public NumericsVector4 FogColorLinear;
+            public NumericsVector4 FogParamsGamma;
+            public NumericsVector4 FogColorGamma;
+            public int ActiveFogMode;
+            public UnityShaderShVectors AmbientSh;
+            public NumericsVector3 AmbientSkyLinear;
+            public NumericsVector3 AmbientEquatorLinear;
+            public NumericsVector3 AmbientGroundLinear;
+            public float ReflectionIntensity = 1f;
+            public ProbeAtlas? ReflectionAtlas;
+
+            public ShaderPreviewRenderer.GpuTexture DefaultSpecCube;
+            public NumericsVector4 DefaultSpecCubeHdrLinear;
+            public NumericsVector4 DefaultSpecCubeHdrGamma;
+            public NumericsVector4 DefaultSpecCubeHdrFallback;
+
+            public EvaluatedAdvancedPostFxState AdvancedPostFx;
+            public bool HasAdvancedPostFx;
+            public bool PlanarReflectionReady;
+            public NumericsMatrix4x4 PlanarReflViewProj;
+            public Scene3DPlanarReflectionProbe? ActivePlanarProbe;
+            public bool ApvActive;
+            public UnityShaderShVectors ApvBaseSh;
+        }
+
+        private struct DrawContext
+        {
+            public Scene3DShaderDraw Draw;
+            public NumericsVector3 WorldCenterLH;
+            public NumericsVector4 LightmapST;
+            public CompiledLightmap? Lightmap;
+            public ShaderPreviewRenderer.GpuTexture SpecCube;
+            public NumericsVector4 SpecCubeHdrLinear;
+            public NumericsVector4 SpecCubeHdrGamma;
+            public NumericsVector4 SpecCubeHdrFallback;
+            public CompiledReflectionProbe? HdrpFirstProbe;
+            public CompiledReflectionProbe? HdrpSecondProbe;
+            public NumericsVector4 SpecCubeBoxMin;
+            public NumericsVector4 SpecCubeBoxMax;
+            public NumericsVector4 SpecCubeProbePos;
+            public NumericsVector4 SpecCubeRotation;
+            public ShaderPreviewRenderer.GpuTexture SpecCube1;
+            public NumericsVector4 SpecCube1HdrLinear;
+            public NumericsVector4 SpecCube1HdrGamma;
+            public NumericsVector4 SpecCube1BoxMin;
+            public NumericsVector4 SpecCube1BoxMax;
+            public NumericsVector4 SpecCube1ProbePos;
+            public NumericsVector4 SpecCube1Rotation;
+            public bool HasUrpLightIndices;
+            public NumericsVector4 UrpLightData;
+            public NumericsVector4 UrpLightIndices0;
+            public NumericsVector4 UrpLightIndices1;
+            public bool HasBuiltInVertexLights;
+            public PackedBuiltInVertexLights BuiltInVertexLights;
+            public NumericsMatrix4x4 ForwardAddWorldToLight;
+            public NumericsVector4 ForwardAddLightPos;
+            public NumericsVector4 ForwardAddLightColor;
+            public bool IsForwardAddPass;
+            public NumericsMatrix4x4 HdrpDecalNormalToWorld;
+            public uint HdrpDecalLayerMask;
+        }
+
+        private float ComputeFrameDeltaTime(float time)
+        {
+            if (!_hasLastFrameTime || !float.IsFinite(time))
+            {
+                _hasLastFrameTime = float.IsFinite(time);
+                _lastFrameTime = float.IsFinite(time) ? time : 0f;
+                return 1f / 60f;
+            }
+
+            float dt = time - _lastFrameTime;
+            _lastFrameTime = time;
+            return float.IsFinite(dt) && dt > 0f
+                ? Math.Clamp(dt, 1e-4f, 0.25f)
+                : 1f / 60f;
+        }
+
+        private void PopulateSceneFrameContext(
+            SceneFrameContext ctx,
+            long frameId,
+            NumericsMatrix4x4 view,
+            NumericsMatrix4x4 renderProjection,
+            NumericsVector3 eye,
+            int width,
+            int height,
+            float near,
+            float far,
+            float time,
+            float deltaTime,
+            Scene3DEffectiveLighting? sceneLighting,
+            Scene3DShaderRenderOptions options,
+            bool anyForwardPlusMaterial,
+            bool anyHdrpMaterial,
+            bool needsProbeAtlas,
+            CancellationToken token)
+        {
+            ctx.FrameId = frameId;
+            ctx.Width = width;
+            ctx.Height = height;
+            ctx.Near = near;
+            ctx.Far = far;
+            ctx.Time = time;
+            ctx.DeltaTime = deltaTime;
+            ctx.View = view;
+            ctx.RenderProjection = renderProjection;
+            ctx.ViewProj = view * renderProjection;
+            ctx.InvViewProj = NumericsMatrix4x4.Invert(ctx.ViewProj, out var invVp) ? invVp : NumericsMatrix4x4.Identity;
+            ctx.Eye = eye;
+            ctx.SceneLighting = sceneLighting;
+            ctx.HeightFog = options.EnableFog ? (sceneLighting?.Environment?.HeightFog?.SelectVolume(eye) ?? default) : default;
+            ctx.Options = options;
+            ctx.ShadowActive = false;
+            ctx.ScreenSpaceShadowReady = false;
+            ctx.ReflectionAtlas = null;
+
+            // Main directional light resolution (RH -> Unity LH -X)
+            var fallbackLightDirLH = NumericsVector3.Normalize(new NumericsVector3(-0.45f, 0.78f, 0.42f));
+            if (sceneLighting?.MainLightInfo is { IsEnabled: true } mainInfo)
+            {
+                var forwardLH = UrpRenderPipelineProvider.ConvertDirectionRhToLh(mainInfo.EffectiveDirectionRH, -fallbackLightDirLH);
+                ctx.MainLightDirLH = -forwardLH;
+                if (mainInfo.IsRealtimeContributor)
+                {
+                    float intensity = float.IsFinite(mainInfo.Intensity) ? Math.Clamp(mainInfo.Intensity, 0f, 16f) : 1f;
+                    var srgbRgb = mainInfo.EffectiveColorRgb;
+                    var linRgb = SrgbVectorToLinear(srgbRgb);
+                    ctx.MainLightColorLinear = SanitizeColor(linRgb * intensity, maxChannel: 16f);
+                    ctx.MainLightColorGamma = SanitizeColor(srgbRgb * intensity, maxChannel: 16f);
+                    ctx.MainLightShadowStrength = mainInfo.ShadowType != 0
+                        ? Math.Clamp(float.IsFinite(mainInfo.ShadowStrength) ? mainInfo.ShadowStrength : 1f, 0f, 1f)
+                        : 0f;
+                    ctx.MainLightSoftShadows = mainInfo.ShadowType >= 2;
+                    ctx.MainLightShadowBias = float.IsFinite(mainInfo.ShadowBias) ? mainInfo.ShadowBias : 0.05f;
+                    ctx.MainLightShadowNormalBias = float.IsFinite(mainInfo.ShadowNormalBias) ? mainInfo.ShadowNormalBias : 0.4f;
+                }
+                else
+                {
+                    // Baked-only or zero-intensity main light contributes zero realtime direct illumination and casts no realtime shadow.
+                    ctx.MainLightColorLinear = NumericsVector3.Zero;
+                    ctx.MainLightColorGamma = NumericsVector3.Zero;
+                    ctx.MainLightShadowStrength = 0f;
+                    ctx.MainLightSoftShadows = false;
+                    ctx.MainLightShadowBias = 0.05f;
+                    ctx.MainLightShadowNormalBias = 0.4f;
+                }
+            }
+            else if (sceneLighting != null)
+            {
+                ctx.MainLightDirLH = NormalizeDirectionOrDefault(
+                    new NumericsVector3(-sceneLighting.KeyLightDirection.X, sceneLighting.KeyLightDirection.Y, sceneLighting.KeyLightDirection.Z),
+                    fallbackLightDirLH);
+                float keyScale = sceneLighting.UsingSceneLights ? 1f : 0.55f;
+                ctx.MainLightColorLinear = SanitizeColor(sceneLighting.KeyLightColor * keyScale, maxChannel: 16f);
+                ctx.MainLightColorGamma = ToSrgbVector(SanitizeColor(ctx.MainLightColorLinear, maxChannel: 1f));
+                ctx.MainLightShadowStrength = ctx.MainLightColorLinear.LengthSquared() > 1e-6f ? 0.85f : 0f;
+                ctx.MainLightSoftShadows = true;
+                ctx.MainLightShadowBias = 0.05f;
+                ctx.MainLightShadowNormalBias = 0.4f;
+            }
+            else
+            {
+                ctx.MainLightDirLH = fallbackLightDirLH;
+                ctx.MainLightColorLinear = new NumericsVector3(1.1f, 1.06f, 0.98f);
+                ctx.MainLightColorGamma = new NumericsVector3(1f, 0.98f, 0.95f);
+                ctx.MainLightShadowStrength = 0.85f;
+                ctx.MainLightSoftShadows = true;
+                ctx.MainLightShadowBias = 0.05f;
+                ctx.MainLightShadowNormalBias = 0.4f;
+            }
+
+            var urpSettings = sceneLighting?.Environment?.UrpSettings;
+            var additionalLights = sceneLighting?.AdditionalLights;
+            bool isHdrpEnv = sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+            bool urpForwardPlusActive = !isHdrpEnv
+                && (anyForwardPlusMaterial
+                    || urpSettings is { IsForwardPlus: true }
+                    || (additionalLights?.Count ?? 0) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights
+                    || _reflectionProbes.Count > 2);
+
+            if ((needsProbeAtlas || (urpForwardPlusActive && _reflectionProbes.Count > 0)) && options.UnifiedMode)
+            {
+                ctx.ReflectionAtlas = GetProbeAtlas(token);
+            }
+
+            // Pack additional lights (URP Forward + Forward+ with Z-bin/tile clustering and probe bounds), cached across unchanged frames
+            int probeCount = ctx.ReflectionAtlas?.Position.Length ?? 0;
+            ForwardPlusClusterCamera? clusterCam = null;
+            if (urpForwardPlusActive && ((additionalLights?.Count ?? 0) + probeCount) > UrpRenderPipelineProvider.MaxPerObjectAdditionalLights)
+            {
+                clusterCam = new ForwardPlusClusterCamera(
+                    ViewLH: view,
+                    ProjectionLH: renderProjection,
+                    NearClip: near,
+                    FarClip: far,
+                    IsOrthographic: PipelineUniformContext.IsOrthographic(renderProjection),
+                    FlipScreenY: true);
+            }
+            ctx.PackedAdditionalLinear = isHdrpEnv
+                ? SceneFrameContext.EmptyUrpLights
+                : GetOrPackAdditionalLights(additionalLights, probeCount, clusterCam, ctx.ReflectionAtlas);
+            ctx.HasDynamicAdditionalLights = ctx.PackedAdditionalLinear.Count > 0;
+
+            if ((anyForwardPlusMaterial || urpForwardPlusActive) && (options.UnifiedMode || ctx.HasDynamicAdditionalLights))
+            {
+                UploadForwardPlusStructuredBuffers(ctx.PackedAdditionalLinear);
+            }
+
+            bool isHdrp = anyHdrpMaterial || sceneLighting?.Environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition;
+            ctx.IsHdrpScene = isHdrp;
+            ctx.HasHdrpLitDraws &= isHdrp;
+            ctx.HasHdrpLitLightTiles = false;
+            ctx.HdrpLitScreenActive = false;
+            ctx.HdrpLitSsr = false;
+            ctx.HdrpSubsurfaceActive = false;
+            ctx.HdrpSubsurfaceSamples = sceneLighting?.Camera?.Hdrp is { } camera
+                ? camera.SubsurfaceSampleBudget
+                : sceneLighting?.Environment?.HdrpSettings?.SubsurfaceSampleBudget ?? 0;
+            ctx.HdrpLitApv = false;
+            ctx.HdrpLitContactShadows = false;
+            ctx.HasHdrpMaterials = anyHdrpMaterial;
+            ctx.HdrpDirectionalShadowActive = false;
+            ctx.HdrpPunctualShadowActive = false;
+            ctx.HdrpCascadeShadowCount = 0;
+            ctx.HdrpDirectionalShadowIndex = -1;
+            ctx.HdrpCascadeShadowAtlasSize = NumericsVector4.One;
+            ctx.HdrpShadowAtlasSize = NumericsVector4.One;
+            ctx.HdrpDirectionalShadowTintLinear = default;
+            ctx.HdrpDirectionalShadowDimmer = 0f;
+            ctx.HdrpDirectionalShadowPenumbraTint = 0f;
+            ctx.HdrpDecalPrepassActive = false;
+            ctx.HdrpSsaoReady = false;
+            ctx.HdrpAutoExposureActive = false;
+            ctx.HdrpAutoExposureSnapImmediate = false;
+            ctx.HdrpAutoExposureDeltaTime = 0f;
+            ctx.HdrpAutoExposureStateTex = default;
+            ctx.HdrpBloomTexture = default;
+            if (isHdrp)
+            {
+                if (!options.UnifiedMode)
+                {
+                    PrepareHdrpDirectionalLights(ctx);
+                }
+            }
+            else
+            {
+                ctx.HdrpDirectionalLightCount = 0;
+                ctx.HasHdrpVolumeState = false;
+                ctx.HdrpExposureMultiplier = 1f;
+                ctx.HdrpInverseExposureMultiplier = 1f;
+                ctx.HasHdrpSky = false;
+                ctx.HasHdrpLightingIbl = false;
+                ctx.HdrpDeferredIblCube = default;
+                ctx.HdrpDeferredIblIntensity = 0f;
+            }
+
+            // Resolve Fog, L2 SH, Environment Reflection, and bake Skybox Cubemap IBL if needed.
+            ResolveFrameEnvironmentAndBakeIbl(ctx, token);
+
+            // Evaluate optional advanced post-processing & rendering overrides (zero cost when none active).
+            ctx.PlanarReflectionReady = false;
+            ctx.ActivePlanarProbe = null;
+            ctx.PlanarReflViewProj = NumericsMatrix4x4.Identity;
+            if (_advancedPostFxOverride.HasValue)
+            {
+                var ov = _advancedPostFxOverride.Value;
+                if (!options.EnableFog && ov.HasVolumetricFog)
+                {
+                    ov = ov with { VolumetricFog = EvaluatedAdvancedVolumetricFog.Default };
+                }
+                ctx.AdvancedPostFx = ov;
+            }
+            else if (_advancedPostFxStack != null
+                || (ctx.HasHdrpVolumeState && options.EnableFog && ctx.HdrpVolumeState.Fog.Enabled && ctx.HdrpVolumeState.Fog.EnableVolumetricFog))
+            {
+                var hdrpFog = ctx.HdrpVolumeState.Fog;
+                var evaluatedAdv = HdrpVolumeSettings.EvaluateAdvancedPostFx(
+                    _advancedPostFxStack,
+                    eye,
+                    sceneLighting?.Camera,
+                    in hdrpFog,
+                    ctx.HasHdrpVolumeState && options.EnableFog);
+                if (!options.EnableFog && evaluatedAdv.HasVolumetricFog)
+                {
+                    evaluatedAdv = evaluatedAdv with { VolumetricFog = EvaluatedAdvancedVolumetricFog.Default };
+                }
+                ctx.AdvancedPostFx = evaluatedAdv;
+            }
+            else
+            {
+                ctx.AdvancedPostFx = EvaluatedAdvancedPostFxState.Disabled;
+            }
+            ctx.HasAdvancedPostFx = ctx.AdvancedPostFx.HasAnyActiveEffect;
+        }
+    }
+}

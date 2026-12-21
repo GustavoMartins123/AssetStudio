@@ -1,0 +1,851 @@
+#nullable enable
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal sealed partial class D3D11ShaderPreviewRenderer
+{
+    internal sealed partial class SceneRenderer
+    {
+        public readonly record struct SharedMeshSliceDesc(
+            int MeshKey,
+            int StartIndex,
+            int IndexCount,
+            NumericsVector3 LocalMin,
+            NumericsVector3 LocalMax);
+
+        private sealed class SharedGpuMeshBuffers(
+            GpuBufferHandle stream0,
+            GpuBufferHandle stream1,
+            GpuBufferHandle stream2,
+            GpuBufferHandle monolithicVertices,
+            GpuBufferHandle sharedIndices,
+            int initialRefCount)
+        {
+            private int _refCount = initialRefCount;
+
+            public GpuBufferHandle Stream0 { get; } = stream0;
+            public GpuBufferHandle Stream1 { get; } = stream1;
+            public GpuBufferHandle Stream2 { get; } = stream2;
+            public GpuBufferHandle MonolithicVertices { get; } = monolithicVertices;
+            public GpuBufferHandle SharedIndices { get; } = sharedIndices;
+
+            public bool ReleaseRef() => Interlocked.Decrement(ref _refCount) == 0;
+        }
+
+        private readonly record struct SceneMesh(
+            GpuBufferHandle Stream0,
+            GpuBufferHandle Stream1,
+            GpuBufferHandle Stream2,
+            GpuBufferHandle MonolithicVertices,
+            bool IsExtended,
+            bool HasUv0Zw,
+            GpuBufferHandle Indices,
+            int Count,
+            NumericsVector3 LocalMin,
+            NumericsVector3 LocalMax,
+            int StartIndex = 0,
+            bool IsIndex16 = false,
+            SharedGpuMeshBuffers? SharedBuffers = null)
+        {
+            public ulong ShadowRevision { get; init; }
+            public int IndexByteOffset => StartIndex * (IsIndex16 ? sizeof(ushort) : sizeof(uint));
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryGetMeshSlot(int key, out int slot)
+        {
+            if ((uint)key < DirectTableLimit)
+            {
+                slot = _meshDirectSlots[key];
+                return slot >= 0;
+            }
+            return _meshOverflowSlots.TryGetValue(key, out slot);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryGetMesh(int key, out SceneMesh mesh)
+        {
+            if (TryGetMeshSlot(key, out int slot))
+            {
+                mesh = _denseMeshes[slot];
+                return true;
+            }
+            mesh = default;
+            return false;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ref readonly SceneMesh GetMeshByKey(int key)
+        {
+            if ((uint)key < DirectTableLimit)
+            {
+                int slot = _meshDirectSlots[key];
+                if (slot >= 0)
+                {
+                    return ref _denseMeshes[slot];
+                }
+            }
+            else if (_meshOverflowSlots.TryGetValue(key, out int slot))
+            {
+                return ref _denseMeshes[slot];
+            }
+            throw new KeyNotFoundException($"Mesh key {key} was not found.");
+        }
+
+        private void SetMeshEntry(int key, in SceneMesh mesh)
+        {
+            var entry = mesh with { ShadowRevision = ++_shadowResourceRevision };
+            if (TryGetMeshSlot(key, out int existingSlot))
+            {
+                _denseMeshes[existingSlot] = entry;
+                _denseMeshOccupied[existingSlot] = true;
+                return;
+            }
+
+            int slot = _freeMeshSlots.Count > 0 ? _freeMeshSlots.Pop() : _meshSlotHighWater++;
+            if (slot >= _denseMeshes.Length)
+            {
+                int newLen = _denseMeshes.Length * 2;
+                Array.Resize(ref _denseMeshes, newLen);
+                Array.Resize(ref _denseMeshOccupied, newLen);
+            }
+            _denseMeshes[slot] = entry;
+            _denseMeshOccupied[slot] = true;
+            if ((uint)key < DirectTableLimit)
+            {
+                _meshDirectSlots[key] = slot;
+            }
+            else
+            {
+                _meshOverflowSlots[key] = slot;
+            }
+            _meshCount++;
+        }
+
+        private bool RemoveMeshEntry(int key, out SceneMesh previous)
+        {
+            int slot;
+            if ((uint)key < DirectTableLimit)
+            {
+                slot = _meshDirectSlots[key];
+                if (slot < 0)
+                {
+                    previous = default;
+                    return false;
+                }
+                _meshDirectSlots[key] = -1;
+            }
+            else if (!_meshOverflowSlots.Remove(key, out slot))
+            {
+                previous = default;
+                return false;
+            }
+
+            previous = _denseMeshes[slot];
+            _denseMeshes[slot] = default;
+            _denseMeshOccupied[slot] = false;
+            _freeMeshSlots.Push(slot);
+            _meshCount--;
+            return true;
+        }
+
+        internal int Index16MeshCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < _meshSlotHighWater; i++)
+                {
+                    if (_denseMeshOccupied[i] && _denseMeshes[i].IsIndex16)
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+
+        internal int SharedBufferMeshCount
+        {
+            get
+            {
+                int count = 0;
+                for (int i = 0; i < _meshSlotHighWater; i++)
+                {
+                    if (_denseMeshOccupied[i] && _denseMeshes[i].SharedBuffers != null)
+                    {
+                        count++;
+                    }
+                }
+                return count;
+            }
+        }
+
+        internal int DistinctSharedBufferGroupCount
+        {
+            get
+            {
+                HashSet<SharedGpuMeshBuffers>? groups = null;
+                for (int i = 0; i < _meshSlotHighWater; i++)
+                {
+                    if (_denseMeshOccupied[i] && _denseMeshes[i].SharedBuffers is { } shared)
+                    {
+                        groups ??= new HashSet<SharedGpuMeshBuffers>(ReferenceEqualityComparer.Instance);
+                        groups.Add(shared);
+                    }
+                }
+                return groups?.Count ?? 0;
+            }
+        }
+
+        private void EnsureDefaultVertexStreamBuffer()
+        {
+            if (!_defaultVertexStreamBuffer.IsValid)
+            {
+                _defaultVertexStreamBuffer = ShaderPreviewRenderer.CreateDefaultVertexStreamBuffer(_device);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static PreviewVertexLayoutKind ResolveMeshVertexLayout(in SceneMesh mesh, bool depthOrShadowPass, bool canUseSplitDepth20)
+        {
+            if (mesh.MonolithicVertices.IsValid)
+            {
+                return PreviewVertexLayoutKind.Monolithic240;
+            }
+            if (depthOrShadowPass && canUseSplitDepth20 && !mesh.HasUv0Zw)
+            {
+                return PreviewVertexLayoutKind.SplitDepth20;
+            }
+            return mesh.IsExtended ? PreviewVertexLayoutKind.SplitExtended240 : PreviewVertexLayoutKind.SplitCompact64;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int ResolveDrawStartIndex(in SceneMesh mesh) =>
+            _deviceSupportsIndexBufferOffset ? 0 : mesh.StartIndex;
+
+        internal static bool CanPackIndices16(ReadOnlySpan<uint> indices, int vertexCount)
+        {
+            if (vertexCount <= 0 || vertexCount > 65535)
+            {
+                return false;
+            }
+            for (int i = 0; i < indices.Length; i++)
+            {
+                if (indices[i] >= 65535u)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private GpuBufferHandle CreateIndexBuffer(ReadOnlySpan<uint> indices, int vertexCount, out bool isIndex16)
+        {
+            if (UsesIndex16Buffers && CanPackIndices16(indices, vertexCount))
+            {
+                // Keep pooled scratch strictly below the 85 KB LOH threshold so large shared IBs never pin TLS pool buckets.
+                const int MaxPooledIndex16Length = 32768;
+                ushort[]? rented = indices.Length <= MaxPooledIndex16Length
+                    ? ArrayPool<ushort>.Shared.Rent(indices.Length)
+                    : null;
+                var packed = rented ?? new ushort[indices.Length];
+                try
+                {
+                    for (int i = 0; i < indices.Length; i++)
+                    {
+                        packed[i] = (ushort)indices[i];
+                    }
+                    isIndex16 = true;
+                    return _device.CreateBuffer<ushort>(packed.AsSpan(0, indices.Length), PreviewBufferKind.Index16);
+                }
+                finally
+                {
+                    if (rented != null)
+                    {
+                        ArrayPool<ushort>.Shared.Return(rented);
+                    }
+                }
+            }
+
+            isIndex16 = false;
+            return _device.CreateBuffer<uint>(indices, PreviewBufferKind.Index);
+        }
+
+        private void BindMeshGeometry(
+            in SceneMesh mesh,
+            PreviewVertexLayoutKind layout,
+            PreviewPrimitiveTopology topology,
+            ref PassBindState bindState)
+        {
+            var primaryVb = layout == PreviewVertexLayoutKind.Monolithic240 ? mesh.MonolithicVertices : mesh.Stream0;
+            int indexByteOffset = _deviceSupportsIndexBufferOffset ? mesh.IndexByteOffset : 0;
+            if (bindState.HasVertexBinding
+                && bindState.LastVertexBuffer == primaryVb
+                && bindState.LastIndexBuffer == mesh.Indices
+                && bindState.LastIndexByteOffset == indexByteOffset
+                && bindState.LastVertexLayout == layout
+                && bindState.LastTopology == topology)
+            {
+                return;
+            }
+
+            if (layout == PreviewVertexLayoutKind.Monolithic240)
+            {
+                if (indexByteOffset == 0)
+                {
+                    _device.SetGeometry(mesh.MonolithicVertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, topology);
+                }
+                else
+                {
+                    _device.SetGeometry(mesh.MonolithicVertices, mesh.Indices, ShaderPreviewRenderer.VertexStride, topology, indexByteOffset);
+                }
+            }
+            else
+            {
+                EnsureDefaultVertexStreamBuffer();
+                if (layout == PreviewVertexLayoutKind.SplitDepth20)
+                {
+                    ReadOnlySpan<GpuVertexStreamBinding> streams =
+                    [
+                        new(mesh.Stream0, ShaderPreviewRenderer.PositionUv0VertexStride),
+                        new(_defaultVertexStreamBuffer, 0)
+                    ];
+                    if (indexByteOffset == 0)
+                    {
+                        _device.SetVertexStreams(streams, mesh.Indices);
+                    }
+                    else
+                    {
+                        _device.SetVertexStreams(streams, mesh.Indices, indexByteOffset);
+                    }
+                }
+                else if (layout == PreviewVertexLayoutKind.SplitCompact64)
+                {
+                    ReadOnlySpan<GpuVertexStreamBinding> streams =
+                    [
+                        new(mesh.Stream0, ShaderPreviewRenderer.PositionUv0VertexStride),
+                        new(mesh.Stream1, ShaderPreviewRenderer.ShadingVertexStride),
+                        new(_defaultVertexStreamBuffer, 0)
+                    ];
+                    if (indexByteOffset == 0)
+                    {
+                        _device.SetVertexStreams(streams, mesh.Indices);
+                    }
+                    else
+                    {
+                        _device.SetVertexStreams(streams, mesh.Indices, indexByteOffset);
+                    }
+                }
+                else
+                {
+                    ReadOnlySpan<GpuVertexStreamBinding> streams =
+                    [
+                        new(mesh.Stream0, ShaderPreviewRenderer.PositionUv0VertexStride),
+                        new(mesh.Stream1, ShaderPreviewRenderer.ShadingVertexStride),
+                        new(mesh.Stream2, ShaderPreviewRenderer.ExtendedVertexStride),
+                        new(_defaultVertexStreamBuffer, 0)
+                    ];
+                    if (indexByteOffset == 0)
+                    {
+                        _device.SetVertexStreams(streams, mesh.Indices);
+                    }
+                    else
+                    {
+                        _device.SetVertexStreams(streams, mesh.Indices, indexByteOffset);
+                    }
+                }
+                _device.SetTopology(topology);
+            }
+
+            bindState.HasVertexBinding = true;
+            bindState.LastVertexBuffer = primaryVb;
+            bindState.LastIndexBuffer = mesh.Indices;
+            bindState.LastIndexByteOffset = indexByteOffset;
+            bindState.LastVertexLayout = layout;
+            bindState.LastTopology = topology;
+        }
+
+        private SceneMesh CreateSceneMesh(ShaderPreviewRenderer.Vertex[] vertices, uint[] indices, NumericsVector3 min, NumericsVector3 max)
+        {
+            if (UsesSplitVertexStreams)
+            {
+                ShaderPreviewRenderer.PackSplitStreams(vertices, out var stream0, out var stream1, out var stream2, out bool isExtended);
+                bool hasUv0Zw = false;
+                if (isExtended)
+                {
+                    for (int i = 0; i < vertices.Length; i++)
+                    {
+                        var uv = vertices[i].Uv;
+                        if (uv.Z != 0f || uv.W != 0f)
+                        {
+                            hasUv0Zw = true;
+                            break;
+                        }
+                    }
+                }
+                var vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
+                var vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                var vb2 = isExtended && stream2 != null
+                    ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2, PreviewBufferKind.Vertex)
+                    : default;
+                var ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
+                return new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, min, max, StartIndex: 0, IsIndex16: isIndex16);
+            }
+
+            var monoIb = CreateIndexBuffer(indices, vertices.Length, out bool monoIsIndex16);
+            return new SceneMesh(
+                Stream0: default,
+                Stream1: default,
+                Stream2: default,
+                MonolithicVertices: _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex),
+                IsExtended: false,
+                HasUv0Zw: false,
+                Indices: monoIb,
+                Count: indices.Length,
+                LocalMin: min,
+                LocalMax: max,
+                StartIndex: 0,
+                IsIndex16: monoIsIndex16);
+        }
+
+        private void ReleaseSceneMesh(in SceneMesh mesh)
+        {
+            if (mesh.SharedBuffers is { } shared)
+            {
+                if (mesh.Indices.IsValid && mesh.Indices != shared.SharedIndices)
+                {
+                    ReleaseBuffer(mesh.Indices);
+                }
+                if (shared.ReleaseRef())
+                {
+                    ReleaseBuffer(shared.Stream0);
+                    ReleaseBuffer(shared.Stream1);
+                    ReleaseBuffer(shared.Stream2);
+                    ReleaseBuffer(shared.MonolithicVertices);
+                    ReleaseBuffer(shared.SharedIndices);
+                }
+                return;
+            }
+
+            ReleaseBuffer(mesh.Stream0);
+            ReleaseBuffer(mesh.Stream1);
+            ReleaseBuffer(mesh.Stream2);
+            ReleaseBuffer(mesh.MonolithicVertices);
+            ReleaseBuffer(mesh.Indices);
+        }
+
+        public void AddMesh(int key, float[] interleavedRightHanded, int[] indicesRightHanded)
+        {
+            ArgumentNullException.ThrowIfNull(interleavedRightHanded);
+            ArgumentNullException.ThrowIfNull(indicesRightHanded);
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            int vertexCount = interleavedRightHanded.Length / 8;
+            var vertices = new ShaderPreviewRenderer.Vertex[vertexCount];
+            for (int v = 0; v < vertexCount; v++)
+            {
+                int o = v * 8;
+                vertices[v] = new ShaderPreviewRenderer.Vertex(
+                    new NumericsVector4(-interleavedRightHanded[o], interleavedRightHanded[o + 1], interleavedRightHanded[o + 2], 1f),
+                    new NumericsVector4(-interleavedRightHanded[o + 3], interleavedRightHanded[o + 4], interleavedRightHanded[o + 5], 0f),
+                    new NumericsVector4(1f, 0f, 0f, 1f),
+                    NumericsVector4.One,
+                    new NumericsVector4(interleavedRightHanded[o + 6], interleavedRightHanded[o + 7], 0f, 0f),
+                    BlendWeights: NumericsVector4.UnitX);
+            }
+
+            var indices = ConvertSceneIndices(indicesRightHanded);
+            SynthesizeUvSpaceTangents(vertices, indices);
+            AddMesh(key, vertices, indices);
+        }
+
+        public void AddMesh(int key, ShaderPreviewRenderer.Vertex[] vertices, uint[] indices)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (vertices.Length == 0 || indices.Length < 3)
+            {
+                throw new InvalidDataException("The scene mesh has no triangles.");
+            }
+
+            var min = new NumericsVector3(float.PositiveInfinity);
+            var max = new NumericsVector3(float.NegativeInfinity);
+            for (int i = 0; i < vertices.Length; i++)
+            {
+                var p = vertices[i].Position;
+                if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                {
+                    var v = new NumericsVector3(p.X, p.Y, p.Z);
+                    min = NumericsVector3.Min(min, v);
+                    max = NumericsVector3.Max(max, v);
+                }
+            }
+            if (!float.IsFinite(min.X) || !float.IsFinite(max.X))
+            {
+                min = new NumericsVector3(-0.5f);
+                max = new NumericsVector3(0.5f);
+            }
+
+            using (_device.EnterContextScope())
+            {
+                var mesh = CreateSceneMesh(vertices, indices, min, max);
+                bool replacing = TryGetMesh(key, out var previous);
+                SetMeshEntry(key, in mesh);
+                if (replacing)
+                {
+                    ReleaseSceneMesh(in previous);
+                }
+            }
+            InvalidateGpuOcclusionHistory();
+        }
+
+        public void AddPrepackedMesh(
+            int key,
+            ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+            ShaderPreviewRenderer.ShadingVertex[] stream1,
+            ShaderPreviewRenderer.ExtendedVertex[]? stream2,
+            uint[] indices,
+            NumericsVector3 localMin,
+            NumericsVector3 localMax)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ArgumentNullException.ThrowIfNull(stream0);
+            ArgumentNullException.ThrowIfNull(stream1);
+            ArgumentNullException.ThrowIfNull(indices);
+            if (stream0.Length == 0 || indices.Length < 3)
+            {
+                throw new InvalidDataException("The scene mesh has no triangles.");
+            }
+            if (stream1.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 1 vertex count must match stream 0 vertex count.", nameof(stream1));
+            }
+            if (stream2 != null && stream2.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 2 vertex count must match stream 0 vertex count.", nameof(stream2));
+            }
+
+            if (!float.IsFinite(localMin.X) || !float.IsFinite(localMin.Y) || !float.IsFinite(localMin.Z)
+                || !float.IsFinite(localMax.X) || !float.IsFinite(localMax.Y) || !float.IsFinite(localMax.Z))
+            {
+                localMin = new NumericsVector3(float.PositiveInfinity);
+                localMax = new NumericsVector3(float.NegativeInfinity);
+                for (int i = 0; i < stream0.Length; i++)
+                {
+                    var p = stream0[i].Position;
+                    if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                    {
+                        localMin = NumericsVector3.Min(localMin, p);
+                        localMax = NumericsVector3.Max(localMax, p);
+                    }
+                }
+                if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+                {
+                    localMin = new NumericsVector3(-0.5f);
+                    localMax = new NumericsVector3(0.5f);
+                }
+            }
+
+            using (_device.EnterContextScope())
+            {
+                SceneMesh mesh;
+                if (UsesSplitVertexStreams)
+                {
+                    bool isExtended = stream2 != null;
+                    bool hasUv0Zw = false;
+                    if (isExtended)
+                    {
+                        for (int i = 0; i < stream2!.Length; i++)
+                        {
+                            var uv = stream2[i].Uv0Ext;
+                            if (uv.Z != 0f || uv.W != 0f)
+                            {
+                                hasUv0Zw = true;
+                                break;
+                            }
+                        }
+                    }
+                    var vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
+                    var vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                    var vb2 = isExtended
+                        ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2!, PreviewBufferKind.Vertex)
+                        : default;
+                    var ib = CreateIndexBuffer(indices, stream0.Length, out bool isIndex16);
+                    mesh = new SceneMesh(vb0, vb1, vb2, default, isExtended, hasUv0Zw, ib, indices.Length, localMin, localMax, StartIndex: 0, IsIndex16: isIndex16);
+                }
+                else
+                {
+                    var vertices = UnpackSplitStreamsToMonolithic(stream0, stream1, stream2);
+                    mesh = CreateSceneMesh(vertices, indices, localMin, localMax);
+                }
+
+                bool replacing = TryGetMesh(key, out var previous);
+                SetMeshEntry(key, in mesh);
+                if (replacing)
+                {
+                    ReleaseSceneMesh(in previous);
+                }
+            }
+            InvalidateGpuOcclusionHistory();
+        }
+
+        public void AddSharedVertexMeshSlices(
+            ShaderPreviewRenderer.PositionUv0Vertex[] stream0,
+            ShaderPreviewRenderer.ShadingVertex[] stream1,
+            ShaderPreviewRenderer.ExtendedVertex[]? stream2,
+            uint[] combinedIndices,
+            IReadOnlyList<SharedMeshSliceDesc> slices)
+        {
+            ArgumentNullException.ThrowIfNull(stream0);
+            ArgumentNullException.ThrowIfNull(stream1);
+            ArgumentNullException.ThrowIfNull(combinedIndices);
+            AddSharedVertexMeshSlices(
+                stream0.AsSpan(),
+                stream1.AsSpan(),
+                stream2 != null ? stream2.AsSpan() : ReadOnlySpan<ShaderPreviewRenderer.ExtendedVertex>.Empty,
+                combinedIndices.AsSpan(),
+                slices);
+        }
+
+        internal void AddSharedVertexMeshSlices(
+            ReadOnlySpan<ShaderPreviewRenderer.PositionUv0Vertex> stream0,
+            ReadOnlySpan<ShaderPreviewRenderer.ShadingVertex> stream1,
+            ReadOnlySpan<ShaderPreviewRenderer.ExtendedVertex> stream2,
+            ReadOnlySpan<uint> combinedIndices,
+            IReadOnlyList<SharedMeshSliceDesc> slices)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            ArgumentNullException.ThrowIfNull(slices);
+            if (stream0.Length == 0 || combinedIndices.Length < 3 || slices.Count == 0)
+            {
+                throw new InvalidDataException("The shared scene mesh has no triangles.");
+            }
+            if (stream1.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 1 vertex count must match stream 0 vertex count.", nameof(stream1));
+            }
+            bool hasStream2 = !stream2.IsEmpty;
+            if (hasStream2 && stream2.Length != stream0.Length)
+            {
+                throw new ArgumentException("Stream 2 vertex count must match stream 0 vertex count.", nameof(stream2));
+            }
+
+            for (int i = 0; i < slices.Count; i++)
+            {
+                var s = slices[i];
+                if (s.StartIndex < 0 || s.IndexCount < 3 || (long)s.StartIndex + s.IndexCount > combinedIndices.Length)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(slices),
+                        $"Slice {i} range [{s.StartIndex}, {s.StartIndex + s.IndexCount}) is outside combined index buffer length {combinedIndices.Length}.");
+                }
+            }
+
+            using (_device.EnterContextScope())
+            {
+                GpuBufferHandle vb0 = default;
+                GpuBufferHandle vb1 = default;
+                GpuBufferHandle vb2 = default;
+                GpuBufferHandle monolithicVb = default;
+                bool isExtended = false;
+                bool hasUv0Zw = false;
+
+                if (UsesSplitVertexStreams)
+                {
+                    isExtended = hasStream2;
+                    if (isExtended)
+                    {
+                        for (int i = 0; i < stream2.Length; i++)
+                        {
+                            var uv = stream2[i].Uv0Ext;
+                            if (uv.Z != 0f || uv.W != 0f)
+                            {
+                                hasUv0Zw = true;
+                                break;
+                            }
+                        }
+                    }
+                    vb0 = _device.CreateBuffer<ShaderPreviewRenderer.PositionUv0Vertex>(stream0, PreviewBufferKind.Vertex);
+                    vb1 = _device.CreateBuffer<ShaderPreviewRenderer.ShadingVertex>(stream1, PreviewBufferKind.Vertex);
+                    vb2 = isExtended
+                        ? _device.CreateBuffer<ShaderPreviewRenderer.ExtendedVertex>(stream2, PreviewBufferKind.Vertex)
+                        : default;
+                }
+                else
+                {
+                    var vertices = UnpackSplitStreamsToMonolithic(stream0, stream1, stream2);
+                    monolithicVb = _device.CreateBuffer<ShaderPreviewRenderer.Vertex>(vertices, PreviewBufferKind.Vertex);
+                }
+
+                bool canShareIndexBuffer = _deviceSupportsIndexBufferOffset || !_deviceSupportsIndirectDrawing;
+                GpuBufferHandle sharedIb = default;
+                bool sharedIsIndex16 = false;
+                if (canShareIndexBuffer)
+                {
+                    sharedIb = CreateIndexBuffer(combinedIndices, stream0.Length, out sharedIsIndex16);
+                }
+
+                var sharedGroup = new SharedGpuMeshBuffers(vb0, vb1, vb2, monolithicVb, sharedIb, initialRefCount: slices.Count);
+
+                for (int i = 0; i < slices.Count; i++)
+                {
+                    var slice = slices[i];
+                    var localMin = slice.LocalMin;
+                    var localMax = slice.LocalMax;
+                    if (!float.IsFinite(localMin.X) || !float.IsFinite(localMin.Y) || !float.IsFinite(localMin.Z)
+                        || !float.IsFinite(localMax.X) || !float.IsFinite(localMax.Y) || !float.IsFinite(localMax.Z))
+                    {
+                        localMin = new NumericsVector3(float.PositiveInfinity);
+                        localMax = new NumericsVector3(float.NegativeInfinity);
+                        int end = slice.StartIndex + slice.IndexCount;
+                        for (int idx = slice.StartIndex; idx < end; idx++)
+                        {
+                            uint vi = combinedIndices[idx];
+                            if (vi < (uint)stream0.Length)
+                            {
+                                var p = stream0[(int)vi].Position;
+                                if (float.IsFinite(p.X) && float.IsFinite(p.Y) && float.IsFinite(p.Z))
+                                {
+                                    localMin = NumericsVector3.Min(localMin, p);
+                                    localMax = NumericsVector3.Max(localMax, p);
+                                }
+                            }
+                        }
+                        if (!float.IsFinite(localMin.X) || !float.IsFinite(localMax.X))
+                        {
+                            localMin = new NumericsVector3(-0.5f);
+                            localMax = new NumericsVector3(0.5f);
+                        }
+                    }
+
+                    GpuBufferHandle sliceIb;
+                    int sliceStart;
+                    bool sliceIsIndex16;
+                    if (canShareIndexBuffer)
+                    {
+                        sliceIb = sharedIb;
+                        sliceStart = slice.StartIndex;
+                        sliceIsIndex16 = sharedIsIndex16;
+                    }
+                    else
+                    {
+                        sliceIb = CreateIndexBuffer(combinedIndices.Slice(slice.StartIndex, slice.IndexCount), stream0.Length, out sliceIsIndex16);
+                        sliceStart = 0;
+                    }
+
+                    var mesh = new SceneMesh(
+                        Stream0: vb0,
+                        Stream1: vb1,
+                        Stream2: vb2,
+                        MonolithicVertices: monolithicVb,
+                        IsExtended: isExtended,
+                        HasUv0Zw: hasUv0Zw,
+                        Indices: sliceIb,
+                        Count: slice.IndexCount,
+                        LocalMin: localMin,
+                        LocalMax: localMax,
+                        StartIndex: sliceStart,
+                        IsIndex16: sliceIsIndex16,
+                        SharedBuffers: sharedGroup);
+
+                    bool replacing = TryGetMesh(slice.MeshKey, out var previous);
+                    SetMeshEntry(slice.MeshKey, in mesh);
+                    if (replacing)
+                    {
+                        ReleaseSceneMesh(in previous);
+                    }
+                }
+            }
+            InvalidateGpuOcclusionHistory();
+        }
+
+        private static ShaderPreviewRenderer.Vertex[] UnpackSplitStreamsToMonolithic(
+            ReadOnlySpan<ShaderPreviewRenderer.PositionUv0Vertex> stream0,
+            ReadOnlySpan<ShaderPreviewRenderer.ShadingVertex> stream1,
+            ReadOnlySpan<ShaderPreviewRenderer.ExtendedVertex> stream2)
+        {
+            const float inv255 = 1f / 255f;
+            bool hasStream2 = !stream2.IsEmpty;
+            var vertices = new ShaderPreviewRenderer.Vertex[stream0.Length];
+            for (int i = 0; i < stream0.Length; i++)
+            {
+                ref readonly var s0 = ref stream0[i];
+                ref readonly var s1 = ref stream1[i];
+                if (hasStream2)
+                {
+                    ref readonly var s2 = ref stream2[i];
+                    var bi = s2.BoneIndices;
+                    var blendIndicesBits = new NumericsVector4(
+                        BitConverter.UInt32BitsToSingle(bi.X),
+                        BitConverter.UInt32BitsToSingle(bi.Y),
+                        BitConverter.UInt32BitsToSingle(bi.Z),
+                        BitConverter.UInt32BitsToSingle(bi.W));
+                    var blendIndicesFloat = new NumericsVector4(bi.X, bi.Y, bi.Z, bi.W);
+                    vertices[i] = new ShaderPreviewRenderer.Vertex(
+                        new NumericsVector4(s0.Position, 1f),
+                        new NumericsVector4(s1.Normal, 0f),
+                        s1.Tangent,
+                        s2.ColorHdr,
+                        s2.Uv0Ext,
+                        s2.Uv1Ext,
+                        s2.Uv2,
+                        s2.Uv3,
+                        s2.Uv4,
+                        s2.Uv5,
+                        s2.Uv6,
+                        s2.Uv7,
+                        s2.BoneWeights,
+                        blendIndicesBits,
+                        blendIndicesFloat);
+                }
+                else
+                {
+                    uint rgba = s1.ColorRgba8;
+                    var color = new NumericsVector4(
+                        (rgba & 0xFFu) * inv255,
+                        ((rgba >> 8) & 0xFFu) * inv255,
+                        ((rgba >> 16) & 0xFFu) * inv255,
+                        ((rgba >> 24) & 0xFFu) * inv255);
+                    vertices[i] = new ShaderPreviewRenderer.Vertex(
+                        new NumericsVector4(s0.Position, 1f),
+                        new NumericsVector4(s1.Normal, 0f),
+                        s1.Tangent,
+                        color,
+                        new NumericsVector4(s0.Uv0.X, s0.Uv0.Y, 0f, 0f),
+                        new NumericsVector4(s1.Uv1.X, s1.Uv1.Y, 0f, 0f),
+                        BlendWeights: NumericsVector4.UnitX);
+                }
+            }
+            return vertices;
+        }
+
+        public void RemoveMesh(int key)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (RemoveMeshEntry(key, out var previous))
+            {
+                using (_device.EnterContextScope())
+                {
+                    ReleaseSceneMesh(in previous);
+                }
+                InvalidateGpuOcclusionHistory();
+            }
+        }
+    }
+}
