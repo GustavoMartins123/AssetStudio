@@ -1451,6 +1451,9 @@ namespace AssetStudio.ExternalMiddleware.Video
             double maxDuration = options.MaxDurationSeconds > 0
                 ? options.MaxDurationSeconds
                 : ExternalPreviewOptions.DefaultMaxPreviewDurationSeconds;
+            double? effectiveMaxDuration = double.IsFinite(maxDuration) && maxDuration < double.MaxValue
+                ? maxDuration
+                : null;
             int maxBytes = options.MaxPreviewBytes > 0
                 ? options.MaxPreviewBytes
                 : ExternalPreviewOptions.DefaultMaxPreviewBytes;
@@ -1498,6 +1501,7 @@ namespace AssetStudio.ExternalMiddleware.Video
 
                 demuxBuffer.Position = 0;
                 using var wavOut = new MemoryStream();
+                long? effectiveMaxBytes = maxBytes == int.MaxValue ? null : maxBytes;
                 bool ok = TryDecodeAudioStreamToWavStream(
                     demuxBuffer,
                     wavOut,
@@ -1507,8 +1511,8 @@ namespace AssetStudio.ExternalMiddleware.Video
                     options.DecryptionSubkey,
                     options.KeyProfiles,
                     sourceName,
-                    maxDuration,
-                    maxBytes,
+                    effectiveMaxDuration,
+                    effectiveMaxBytes,
                     out int outSampleRate,
                     out int outChannels,
                     out int outBitsPerSample,
@@ -1793,12 +1797,12 @@ namespace AssetStudio.ExternalMiddleware.Video
             {
                 int frameBytes = track.Channels * 2;
                 long pcmBytes = source.Length - (source.Length % frameBytes);
-                if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0)
+                if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0 && double.IsFinite(maxDurationSeconds.Value) && maxDurationSeconds.Value < double.MaxValue)
                 {
-                    long maxByDur = (long)Math.Floor(maxDurationSeconds.Value * track.SampleRate) * frameBytes;
-                    if (maxByDur > 0 && maxByDur < pcmBytes)
+                    double rawByDur = Math.Floor(maxDurationSeconds.Value * track.SampleRate) * frameBytes;
+                    if (double.IsFinite(rawByDur) && rawByDur > 0 && rawByDur < pcmBytes)
                     {
-                        pcmBytes = maxByDur;
+                        pcmBytes = (long)rawByDur;
                         truncated = true;
                     }
                 }

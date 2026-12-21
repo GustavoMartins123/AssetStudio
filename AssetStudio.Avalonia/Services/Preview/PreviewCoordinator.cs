@@ -10,7 +10,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Analysis;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
@@ -126,6 +128,161 @@ public sealed class PreviewCoordinator
             || asset.type == ClassIDType.PrefabInstance;
 
         return new PreviewCapabilityAssessment(kind, keepGl, keepAudio, keepVideo, keepAvatarComposite);
+    }
+
+    public static IReadOnlyList<ResolvedPreviewCandidate> ResolveProviderCandidates(
+        IPreviewProviderRegistry registry,
+        PreviewResolutionRequest request,
+        PreviewCapabilityContext capabilityContext)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(capabilityContext);
+
+        return registry.ResolveCandidates(request, capabilityContext);
+    }
+
+    public static IReadOnlyList<ResolvedPreviewCandidate> ResolveProviderCandidates(
+        IPreviewProviderRegistry registry,
+        Object asset,
+        AssetItem? assetItem = null,
+        PreviewCapabilityContext? capabilityContext = null,
+        string? capabilityPinKey = null,
+        bool allowFallback = true)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(asset);
+
+        var identity = BuildAssetIdentity(asset, assetItem);
+        var effectiveCapability = capabilityContext ?? BuildCapabilityContext(asset, assetItem, identity);
+        var request = new PreviewResolutionRequest(
+            Identity: identity,
+            AssetItem: assetItem,
+            AssetObject: asset,
+            CapabilityPinKey: capabilityPinKey,
+            AllowFallback: allowFallback);
+
+        return registry.ResolveCandidates(request, effectiveCapability);
+    }
+
+    public static PreviewCapabilityContext BuildCapabilityContext(
+        Object? asset,
+        AssetItem? assetItem = null,
+        PreviewAssetIdentity? identity = null,
+        IPlatformCapabilitiesService? platformCapabilities = null,
+        bool enablePreview = true,
+        bool retainTextureData = true,
+        bool retainMeshData = true,
+        bool retainAudioData = true,
+        bool retainVideoData = true,
+        bool isLazyMode = false)
+    {
+        var effectiveIdentity = identity ?? BuildAssetIdentity(asset, assetItem);
+        string? scriptClassName = null;
+        string? scriptNamespace = null;
+        string? scriptAssemblyName = null;
+
+        if (asset is MonoScript monoScript)
+        {
+            scriptClassName = monoScript.m_ClassName;
+            scriptNamespace = monoScript.m_Namespace;
+            scriptAssemblyName = monoScript.m_AssemblyName;
+        }
+        else if (asset is MonoBehaviour monoBehaviour
+            && monoBehaviour.m_Script != null
+            && !monoBehaviour.m_Script.IsNull
+            && monoBehaviour.m_Script.TryGet(out var resolvedScript)
+            && resolvedScript != null)
+        {
+            scriptClassName = resolvedScript.m_ClassName;
+            scriptNamespace = resolvedScript.m_Namespace;
+            scriptAssemblyName = resolvedScript.m_AssemblyName;
+        }
+
+        string? fileExtension = ExtractExtensionHint(
+            effectiveIdentity.ContainerPath,
+            assetItem?.Container,
+            (asset as TextAsset)?.m_PathName,
+            effectiveIdentity.DisplayName,
+            assetItem?.Name,
+            (asset as NamedObject)?.m_Name);
+
+        ReadOnlyMemory<byte> headerBytes = ReadOnlyMemory<byte>.Empty;
+        if (asset is TextAsset ta && ta.m_Script is { Length: > 0 } scriptBytes)
+        {
+            headerBytes = scriptBytes.AsMemory();
+        }
+
+        return new PreviewCapabilityContext
+        {
+            Identity = effectiveIdentity,
+            AssetItem = assetItem,
+            AssetObject = asset,
+            ClassId = effectiveIdentity.ClassId,
+            PlatformCapabilities = platformCapabilities,
+            EnablePreview = enablePreview,
+            RetainTextureData = retainTextureData,
+            RetainMeshData = retainMeshData,
+            RetainAudioData = retainAudioData,
+            RetainVideoData = retainVideoData,
+            IsLazyMode = isLazyMode,
+            ScriptClassName = scriptClassName,
+            ScriptNamespace = scriptNamespace,
+            ScriptAssemblyName = scriptAssemblyName,
+            FileExtension = fileExtension,
+            HeaderBytes = headerBytes
+        };
+    }
+
+    private static PreviewAssetIdentity BuildAssetIdentity(Object? asset, AssetItem? assetItem)
+    {
+        string serializedFileName = asset?.assetsFile?.fileName
+            ?? assetItem?.SourceFile?.fileName
+            ?? string.Empty;
+        long pathId = asset?.m_PathID ?? assetItem?.PathID ?? 0L;
+        ClassIDType classId = asset?.type ?? assetItem?.Type ?? ClassIDType.UnknownType;
+        string displayName = !string.IsNullOrWhiteSpace(assetItem?.Name)
+            ? assetItem.Name
+            : (asset is NamedObject named && !string.IsNullOrWhiteSpace(named.m_Name)
+                ? named.m_Name
+                : (asset is MonoBehaviour mb && !string.IsNullOrWhiteSpace(mb.m_Name)
+                    ? mb.m_Name
+                    : classId.ToString()));
+        string uniqueId = !string.IsNullOrWhiteSpace(assetItem?.UniqueID)
+            ? assetItem.UniqueID
+            : (asset?.assetsFile != null
+                ? AssetHandle.BuildUniqueID(asset.assetsFile, pathId)
+                : $"{serializedFileName}#{pathId.ToString(CultureInfo.InvariantCulture)}");
+
+        return new PreviewAssetIdentity(
+            ProjectSessionId: null,
+            TabId: null,
+            AssetUniqueId: uniqueId,
+            PathId: pathId,
+            SerializedFileName: serializedFileName,
+            ClassId: classId,
+            DisplayName: displayName,
+            ContainerPath: assetItem?.Container);
+    }
+
+    private static string? ExtractExtensionHint(params string?[] candidates)
+    {
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            var candidate = candidates[i];
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                continue;
+            }
+
+            var ext = Path.GetExtension(candidate);
+            if (!string.IsNullOrWhiteSpace(ext))
+            {
+                return ext;
+            }
+        }
+
+        return null;
     }
 
     public static PreviewDispatchKind ClassifyAssetForPreview(Object asset)
@@ -621,13 +778,30 @@ public sealed class PreviewCoordinator
                 if (result.HasRenderableMeshes && result.Snapshot != null)
                 {
                     using var loadedReady = new ManualResetEventSlim(false);
-                    onRenderableReady(result, () => loadedReady.Set());
+                    onRenderableReady(result, () =>
+                    {
+                        try
+                        {
+                            loadedReady.Set();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    });
                     if (result.Snapshot.UniqueTextureCount > 0)
                     {
-                        loadedReady.Wait(TimeSpan.FromSeconds(5));
-                        if (isStillCurrent())
+                        try
                         {
-                            streamTexturesToGpu(result.Snapshot, () => !isStillCurrent());
+                            loadedReady.Wait(TimeSpan.FromSeconds(5), token);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            return;
+                        }
+
+                        if (!token.IsCancellationRequested && isStillCurrent())
+                        {
+                            streamTexturesToGpu(result.Snapshot, () => token.IsCancellationRequested || !isStillCurrent());
                         }
                     }
 

@@ -826,6 +826,9 @@ namespace AssetStudio.ExternalMiddleware.Fmod
             double maxDur = options.MaxDurationSeconds > 0d
                 ? options.MaxDurationSeconds
                 : ExternalPreviewOptions.DefaultMaxPreviewDurationSeconds;
+            double? decodeMaxDur = double.IsFinite(maxDur) && maxDur < double.MaxValue
+                ? maxDur
+                : null;
 
             var decoded = _module.DecodeStream(
                 input,
@@ -833,7 +836,7 @@ namespace AssetStudio.ExternalMiddleware.Fmod
                 new ExternalDecodeOptions
                 {
                     Limits = options.Limits,
-                    MaxDurationSeconds = maxDur,
+                    MaxDurationSeconds = decodeMaxDur,
                     FsbDecryptionKey = options.FsbDecryptionKey,
                     FsbCipherMode = options.FsbCipherMode,
                     KeyProfiles = options.KeyProfiles ?? _module.KeyProfiles

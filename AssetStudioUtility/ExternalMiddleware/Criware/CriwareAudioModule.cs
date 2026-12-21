@@ -1487,6 +1487,9 @@ namespace AssetStudio.ExternalMiddleware.Criware
             double maxDur = options.MaxDurationSeconds > 0d
                 ? options.MaxDurationSeconds
                 : ExternalPreviewOptions.DefaultMaxPreviewDurationSeconds;
+            double? decodeMaxDur = double.IsFinite(maxDur) && maxDur < double.MaxValue
+                ? maxDur
+                : null;
 
             var decoded = _decoder.DecodeStream(
                 input,
@@ -1494,7 +1497,7 @@ namespace AssetStudio.ExternalMiddleware.Criware
                 new ExternalDecodeOptions
                 {
                     Limits = options.Limits,
-                    MaxDurationSeconds = maxDur,
+                    MaxDurationSeconds = decodeMaxDur,
                     DecryptionKey = options.DecryptionKey,
                     DecryptionSubkey = options.DecryptionSubkey,
                     KeyProfiles = options.KeyProfiles ?? _module.KeyProfiles

@@ -137,6 +137,9 @@ namespace AssetStudio.ExternalMiddleware
             double maxDuration = options.MaxDurationSeconds > 0
                 ? Math.Min(options.MaxDurationSeconds, limits.MaxMediaDurationSeconds > 0 ? limits.MaxMediaDurationSeconds : options.MaxDurationSeconds)
                 : ExternalPreviewOptions.DefaultMaxPreviewDurationSeconds;
+            double? decodeMaxDuration = double.IsFinite(maxDuration) && maxDuration < double.MaxValue
+                ? maxDuration
+                : null;
 
             var decodeResult = _decoder.DecodeStream(
                 input,
@@ -144,7 +147,7 @@ namespace AssetStudio.ExternalMiddleware
                 new ExternalDecodeOptions
                 {
                     Limits = limits,
-                    MaxDurationSeconds = maxDuration,
+                    MaxDurationSeconds = decodeMaxDuration,
                     DecryptionKey = options.DecryptionKey
                 },
                 cancellationToken);
@@ -244,9 +247,15 @@ namespace AssetStudio.ExternalMiddleware
             int frameBytes = Math.Max(1, info.Channels * Math.Max(1, info.BitsPerSample / 8));
             int headerOverhead = 44;
             int maxDataBytesByMemory = Math.Max(0, maxBytes - headerOverhead);
-            int maxDataBytesByDuration = info.SampleRate > 0 && maxDurationSeconds > 0
-                ? (int)Math.Min(int.MaxValue, Math.Floor(maxDurationSeconds * info.SampleRate) * frameBytes)
-                : dataLength;
+            int maxDataBytesByDuration = dataLength;
+            if (info.SampleRate > 0 && maxDurationSeconds > 0 && double.IsFinite(maxDurationSeconds) && maxDurationSeconds < double.MaxValue)
+            {
+                double rawBytes = Math.Floor(maxDurationSeconds * info.SampleRate) * frameBytes;
+                if (double.IsFinite(rawBytes) && rawBytes < dataLength)
+                {
+                    maxDataBytesByDuration = (int)Math.Max(0.0, Math.Min(int.MaxValue, rawBytes));
+                }
+            }
 
             int allowedDataBytes = Math.Min(dataLength, Math.Min(maxDataBytesByMemory, maxDataBytesByDuration));
             allowedDataBytes -= allowedDataBytes % frameBytes;

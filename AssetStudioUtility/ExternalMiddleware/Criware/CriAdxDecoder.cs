@@ -288,12 +288,12 @@ namespace AssetStudio.ExternalMiddleware.Criware
             }
 
             long samplesToDecode = header.TotalSamples;
-            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d)
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && double.IsFinite(maxDurationSeconds.Value))
             {
-                long capped = (long)Math.Ceiling(maxDurationSeconds.Value * header.SampleRate);
-                if (capped < samplesToDecode)
+                double rawCapped = maxDurationSeconds.Value * header.SampleRate;
+                if (double.IsFinite(rawCapped) && rawCapped < samplesToDecode)
                 {
-                    samplesToDecode = Math.Max(0L, capped);
+                    samplesToDecode = Math.Max(0L, (long)Math.Ceiling(rawCapped));
                 }
             }
 
@@ -508,12 +508,12 @@ namespace AssetStudio.ExternalMiddleware.Criware
             int channels = header.ChannelCount;
             long samplesToDecode = header.TotalSamples;
             bool truncated = false;
-            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d)
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && double.IsFinite(maxDurationSeconds.Value))
             {
-                long capped = (long)Math.Ceiling(maxDurationSeconds.Value * header.SampleRate);
-                if (capped < samplesToDecode)
+                double rawCapped = maxDurationSeconds.Value * header.SampleRate;
+                if (double.IsFinite(rawCapped) && rawCapped < samplesToDecode)
                 {
-                    samplesToDecode = Math.Max(0L, capped);
+                    samplesToDecode = Math.Max(0L, (long)Math.Ceiling(rawCapped));
                     truncated = true;
                 }
             }

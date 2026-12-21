@@ -484,13 +484,17 @@ namespace AssetStudio.ExternalMiddleware.Criware
             long targetSamples = Math.Min(totalDeclaredSamples, maxAvailableSamples);
             bool truncated = false;
 
-            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d)
+            if (maxDurationSeconds.HasValue && maxDurationSeconds.Value > 0d && double.IsFinite(maxDurationSeconds.Value))
             {
-                long durCap = (long)Math.Floor(maxDurationSeconds.Value * header.SampleRate);
-                if (durCap > 0 && durCap < targetSamples)
+                double rawCap = maxDurationSeconds.Value * header.SampleRate;
+                if (double.IsFinite(rawCap) && rawCap < targetSamples)
                 {
-                    targetSamples = durCap;
-                    truncated = true;
+                    long durCap = (long)Math.Floor(rawCap);
+                    if (durCap > 0 && durCap < targetSamples)
+                    {
+                        targetSamples = durCap;
+                        truncated = true;
+                    }
                 }
             }
 
