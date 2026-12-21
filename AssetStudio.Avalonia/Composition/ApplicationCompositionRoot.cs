@@ -6,6 +6,9 @@ using AssetStudio;
 using AssetStudio.Analysis;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Audio;
+using AssetStudio.Avalonia.Services.Lifecycle;
+using AssetStudio.Avalonia.Services.Preview.Pipeline;
+using AssetStudio.Avalonia.Services.Preview.Providers;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
 using AssetStudio.ExternalMiddleware;
@@ -65,6 +68,7 @@ public sealed class ProjectSessionScopeOptions
     public SQLiteProjectIndexCache? SqliteIndexCache { get; init; }
     public AssemblyLoader? AssemblyLoader { get; init; }
     public AssetLoadingService? AssetLoadingService { get; init; }
+    public ModBatchQueueService? ModBatchQueue { get; init; }
     public Action<string>? OnTeardownStage { get; init; }
     public Action? OnAfterTeardown { get; init; }
     public TimeSpan? TeardownAwaitTimeout { get; init; }
@@ -72,8 +76,8 @@ public sealed class ProjectSessionScopeOptions
 
 public sealed class ProjectSessionScopeFactory
 {
+    private static long s_globalSessionGenerationCounter;
     private readonly ApplicationScope _applicationScope;
-    private long _sessionGenerationCounter;
 
     public ProjectSessionScopeFactory(ApplicationScope applicationScope)
     {
@@ -83,7 +87,7 @@ public sealed class ProjectSessionScopeFactory
     public ProjectSessionScope Create(ProjectSessionScopeOptions? options = null)
     {
         var opt = options ?? new ProjectSessionScopeOptions();
-        var generation = Interlocked.Increment(ref _sessionGenerationCounter);
+        var generation = Interlocked.Increment(ref s_globalSessionGenerationCounter);
         var projectRoot = opt.ProjectRootPath ?? opt.ProjectContext?.Project.ProjectRoot ?? string.Empty;
         var projectKey = !string.IsNullOrWhiteSpace(opt.ProjectKey)
             ? opt.ProjectKey!
@@ -121,7 +125,7 @@ public sealed class ProjectSessionScopeFactory
             sessionCoordinator: new ProjectSessionCoordinatorService(),
             previewCoordinator: new PreviewResolutionCoordinatorService(),
             navigationHistory: new AssetNavigationHistory(),
-            modBatchQueue: new ModBatchQueueService(),
+            modBatchQueue: opt.ModBatchQueue ?? new ModBatchQueueService(),
             onTeardownStage: opt.OnTeardownStage,
             onAfterTeardown: opt.OnAfterTeardown,
             teardownAwaitTimeout: opt.TeardownAwaitTimeout);
@@ -187,6 +191,8 @@ public sealed class ApplicationCompositionOptions
     public WorkspaceProductivityStore? ProductivityStore { get; init; }
     public SessionRecoveryService? SessionRecovery { get; init; }
     public ExternalMiddlewareRegistry? ExternalMiddleware { get; init; }
+    public IPreviewProviderRegistry? PreviewProviderRegistry { get; init; }
+    public SharedPreviewDevicePool? SharedPreviewDevicePool { get; init; }
     public ProjectAnalysisService? ProjectAnalysis { get; init; }
     public ModHistoryStore? ModHistory { get; init; }
     public IUnexpectedErrorPresenter? UnexpectedErrors { get; init; }
@@ -202,6 +208,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     private readonly object _updateLock = new();
     private readonly Func<Window?, IDialogService> _dialogServiceFactory;
     private readonly Func<Window?, IClipboardService> _clipboardServiceFactory;
+    private readonly bool _ownsSharedPreviewDevicePool;
     private long _workspaceGenerationCounter;
     private long _appOperationGenerationCounter;
     private GitHubReleaseClient? _releaseClient;
@@ -273,6 +280,15 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
 
         ProjectSessionFactory = new ProjectSessionScopeFactory(Scope);
         RenderDeviceScopeFactory = new RenderDeviceScopeFactory(Scope, ShaderPreviewRendererFactory.Default);
+        PreviewProviderRegistry = opt.PreviewProviderRegistry
+            ?? BuiltInPreviewProviderRegistration.CreateDefaultRegistry(externalMiddleware);
+        _ownsSharedPreviewDevicePool = opt.SharedPreviewDevicePool == null;
+        SharedPreviewDevicePool = opt.SharedPreviewDevicePool ?? new SharedPreviewDevicePool();
+        ProjectSessionRegistry = new ProjectSessionRegistry(
+            applicationScope: Scope,
+            projectSessionFactory: CreateProjectSessionScope,
+            workspaceFactory: session => CreateWorkspaceScope(projectSession: session),
+            renderDeviceLeaseFactory: ownerTag => Scope.AcquireRenderDeviceLease(ownerTag));
     }
 
     public ApplicationScope Scope { get; }
@@ -300,6 +316,10 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
 
     public ProjectSessionScopeFactory ProjectSessionFactory { get; }
     public RenderDeviceScopeFactory RenderDeviceScopeFactory { get; }
+    public IPreviewProviderRegistry PreviewProviderRegistry { get; }
+    public SharedPreviewDevicePool SharedPreviewDevicePool { get; }
+    public ActiveSessionRegistry ActiveSessionRegistry => Scope.ActiveSessionRegistry;
+    public ProjectSessionRegistry ProjectSessionRegistry { get; }
 
     public AppUpdateCoordinator? UpdateCoordinator
     {
@@ -425,6 +445,12 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
         return RenderDeviceScopeFactory.Create(label);
     }
 
+    public SharedResourceLease<RenderDeviceScope> AcquireRenderDeviceLease(string ownerTag)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        return Scope.AcquireRenderDeviceLease(ownerTag);
+    }
+
     public OperationScope CreateOperationScope(
         TaskCenterCategory category,
         string title,
@@ -478,11 +504,29 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
         ModBatchQueueService? batchQueue = null)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
+        var effectiveBatchQueue = batchQueue ?? ResolveActiveModBatchQueue();
         return new ModdingHubViewModel(
             historyStore: ModHistory,
             currentProjectRoot: currentProjectRoot,
             defaultBackupDirectory: defaultBackupDirectory,
-            batchQueue: batchQueue);
+            batchQueue: effectiveBatchQueue);
+    }
+
+    private ModBatchQueueService ResolveActiveModBatchQueue()
+    {
+        var activeManaged = ProjectSessionRegistry.ActiveSession?.ProjectSession;
+        if (activeManaged != null && !activeManaged.IsTearingDownOrDisposed)
+        {
+            return activeManaged.ModBatchQueue;
+        }
+
+        var sessions = Scope.ActiveSessionRegistry.GetSnapshot();
+        if (sessions.Count == 1)
+        {
+            return sessions[0].ModBatchQueue;
+        }
+
+        return ModBatchQueueService.Default;
     }
 
     public ProjectManagerWindow CreateProjectManagerWindow(
@@ -579,11 +623,36 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
         ObjectDisposedException.ThrowIf(IsDisposed, this);
 
         var session = projectSession ?? workspaceScope.ProjectSession;
+        Action<Action> dispatchToUi = action =>
+        {
+            if (UiDispatcher.CheckAccess())
+            {
+                action();
+            }
+            else
+            {
+                UiDispatcher.Post(action, UiDispatchPriority.Normal);
+            }
+        };
+
+        var previewSession = new PreviewSessionViewModel(
+            dispatchToUi: dispatchToUi,
+            dialogueCardBuilder: null,
+            textureMipmap: null,
+            textureArraySlice: null,
+            navigationHistory: session?.NavigationHistory);
+        if (session != null)
+        {
+            previewSession.ShaderPreview.SetSceneCache(session.ShaderSceneCache);
+        }
+
+        previewSession.ShaderPreview.SetDevicePool(SharedPreviewDevicePool);
+
         return new MainWindowViewModel(
             loadingService: session?.AssetLoadingService,
             assetList: null,
             indexingProgress: null,
-            previewSession: null,
+            previewSession: previewSession,
             meshPreview: null,
             export: null,
             sceneHierarchy: null,
@@ -591,17 +660,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             mediaPlayback: null,
             options: workspaceScope.Options,
             dialogService: workspaceScope.DialogService,
-            dispatchToUi: action =>
-            {
-                if (UiDispatcher.CheckAccess())
-                {
-                    action();
-                }
-                else
-                {
-                    UiDispatcher.Post(action, UiDispatchPriority.Normal);
-                }
-            },
+            dispatchToUi: dispatchToUi,
             updateState: EnsureUpdateViewModel(),
             unexpectedErrors: UnexpectedErrors.Errors,
             localizationService: Localization,
@@ -627,8 +686,16 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             return;
         }
 
-        DisposeUpdateServices();
-        Scope.Dispose();
+        try
+        {
+            DisposeUpdateServices();
+            ProjectSessionRegistry.Dispose();
+            Scope.Dispose();
+        }
+        finally
+        {
+            DisposePreviewServices();
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -638,8 +705,26 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             return;
         }
 
-        DisposeUpdateServices();
-        await Scope.DisposeAsync().ConfigureAwait(false);
+        try
+        {
+            DisposeUpdateServices();
+            await ProjectSessionRegistry.DisposeAsync().ConfigureAwait(false);
+            await Scope.DisposeAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            DisposePreviewServices();
+        }
+    }
+
+    private void DisposePreviewServices()
+    {
+        if (!_ownsSharedPreviewDevicePool)
+        {
+            return;
+        }
+
+        try { SharedPreviewDevicePool.Dispose(); } catch { }
     }
 
     private void DisposeUpdateServices()

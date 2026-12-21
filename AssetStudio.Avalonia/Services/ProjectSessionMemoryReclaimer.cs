@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using Microsoft.Data.Sqlite;
 
 namespace AssetStudio.Avalonia.Services;
@@ -41,11 +42,33 @@ public static class ProjectSessionMemoryReclaimer
         bool clearSharedCaches = true,
         bool trimOsWorkingSet = true)
     {
+        return ReclaimAfterProjectCloseCore(
+            clearSharedCaches: clearSharedCaches,
+            trimOsWorkingSet: trimOsWorkingSet,
+            forceGlobalCaches: false);
+    }
+
+    internal static MemoryReclaimResult ReclaimAfterProjectClose(
+        bool clearSharedCaches,
+        bool trimOsWorkingSet,
+        bool forceGlobalCaches)
+    {
+        return ReclaimAfterProjectCloseCore(
+            clearSharedCaches: clearSharedCaches,
+            trimOsWorkingSet: trimOsWorkingSet,
+            forceGlobalCaches: forceGlobalCaches);
+    }
+
+    private static MemoryReclaimResult ReclaimAfterProjectCloseCore(
+        bool clearSharedCaches,
+        bool trimOsWorkingSet,
+        bool forceGlobalCaches)
+    {
         lock (s_reclaimExecutionLock)
         {
             var before = CaptureMemorySnapshot();
 
-            if (clearSharedCaches)
+            if (clearSharedCaches && (forceGlobalCaches || !ActiveSessionRegistry.HasActiveSessions))
             {
                 ClearSharedSessionCaches();
             }

@@ -115,6 +115,30 @@ namespace AssetStudio
         public static long LowMemoryThreshold { get; set; } = 200L * 1024 * 1024;
         public static string TemporaryDirectory { get; set; } = "";
         public static string CacheDirectory { get; set; } = "";
+        private static readonly System.Threading.AsyncLocal<string?> ambientCacheDirectoryOverride = new();
+        internal static string? AmbientCacheDirectoryOverride
+        {
+            get => ambientCacheDirectoryOverride.Value;
+            set => ambientCacheDirectoryOverride.Value = value;
+        }
+
+        internal readonly struct CacheDirectoryScope : IDisposable
+        {
+            private readonly string? previous;
+
+            internal CacheDirectoryScope(string? cacheDirectory)
+            {
+                previous = ambientCacheDirectoryOverride.Value;
+                ambientCacheDirectoryOverride.Value = cacheDirectory;
+            }
+
+            public void Dispose()
+            {
+                ambientCacheDirectoryOverride.Value = previous;
+            }
+        }
+
+        internal static CacheDirectoryScope PushCacheDirectoryScope(string? cacheDirectory) => new(cacheDirectory);
         internal static int MaxPooledLazyFileHandles
         {
             get => PooledFileHandleStream.MaxOpenHandles;
@@ -186,6 +210,7 @@ namespace AssetStudio
         private readonly IBlockTransform? blockTransform;
         private readonly IBlockCompressionProvider? blockCodecOverride;
         private readonly bool encryptUncompressedBlocks;
+        private readonly string? instanceCacheDirectory;
 
         public StreamFile[] fileList = Array.Empty<StreamFile>();
         public Stream? BlocksStream { get; set; }
@@ -292,6 +317,21 @@ namespace AssetStudio
         {
         }
 
+        internal BundleFile(
+            FileReader reader,
+            DecompressedBundleCache? decompressionCache,
+            bool allowParallelDecompression,
+            long? lowMemoryThresholdOverride,
+            bool serializedFilesOnly,
+            bool lazyBlockDecompression,
+            AssetReaderLimits? limits,
+            MemoryBudgetTracker? memoryBudget,
+            bool readLargeBundlesInPlace,
+            string? cacheDirectoryOverride)
+            : this(reader, decompressionCache, allowParallelDecompression, lowMemoryThresholdOverride, serializedFilesOnly, lazyBlockDecompression, editSizeLimit: null, limits: limits, memoryBudget: memoryBudget, readLargeBundlesInPlace: readLargeBundlesInPlace, cacheDirectoryOverride: cacheDirectoryOverride)
+        {
+        }
+
         internal BundleFile(FileReader reader, int editSizeLimit)
             : this(reader, null, false, long.MaxValue, false, false, editSizeLimit, limits: null, memoryBudget: null)
         {
@@ -352,7 +392,7 @@ namespace AssetStudio
 
         private BundleFile(FileReader reader, DecompressedBundleCache? decompressionCache,
             bool allowParallelDecompression, long? lowMemoryThresholdOverride, bool serializedFilesOnly, bool lazyBlockDecompression, int? editSizeLimit, AssetReaderLimits? limits, MemoryBudgetTracker? memoryBudget = null, bool readLargeBundlesInPlace = false,
-            bool streamingEdit = false, bool metadataOnly = false, bool validateEditLayout = false)
+            bool streamingEdit = false, bool metadataOnly = false, bool validateEditLayout = false, string? cacheDirectoryOverride = null)
         {
             bool editing = streamingEdit || editSizeLimit.HasValue || (metadataOnly && validateEditLayout);
             this.allowParallelDecompression = allowParallelDecompression;
@@ -360,6 +400,9 @@ namespace AssetStudio
             this.hasExplicitLimits = limits != null && !ReferenceEquals(limits, AssetReaderLimits.Default);
             this.readerLimits = limits ?? AssetReaderLimits.Default;
             this.memoryBudget = memoryBudget;
+            this.instanceCacheDirectory = !string.IsNullOrEmpty(cacheDirectoryOverride)
+                ? cacheDirectoryOverride
+                : ambientCacheDirectoryOverride.Value;
             if (ObfuscatedBundleReader.TryReadMetadata(reader, this.readerLimits, this.memoryBudget, out var obfuscatedMeta))
             {
                 if (editing)
@@ -1069,6 +1112,22 @@ namespace AssetStudio
             LegacyEditLayout?.CaptureDirectoryInfo(blocksReader.Position, m_DirectoryInfo);
         }
 
+        private string ResolveEffectiveCacheDirectory()
+        {
+            if (!string.IsNullOrEmpty(instanceCacheDirectory))
+            {
+                return instanceCacheDirectory!;
+            }
+
+            var ambient = ambientCacheDirectoryOverride.Value;
+            if (!string.IsNullOrEmpty(ambient))
+            {
+                return ambient!;
+            }
+
+            return CacheDirectory;
+        }
+
         private Stream CreateBlocksStream(FileReader reader, out bool isCached, out string? tempCachePath, out string? targetCachePath)
         {
             var path = reader.FullPath;
@@ -1076,16 +1135,17 @@ namespace AssetStudio
             tempCachePath = null;
             targetCachePath = null;
             var uncompressedSizeSum = m_BlocksInfo.Sum(x => (long)x.uncompressedSize);
+            var effectiveCacheDir = ResolveEffectiveCacheDirectory();
             // Virtual paths (e.g. the second bundle stored inside one file) have no on-disk identity to key a cache entry on.
-            if (!string.IsNullOrEmpty(CacheDirectory) && !string.IsNullOrEmpty(path) && File.Exists(path))
+            if (!string.IsNullOrEmpty(effectiveCacheDir) && !string.IsNullOrEmpty(path) && File.Exists(path))
             {
                 try
                 {
                     var fileInfo = new FileInfo(path);
                     var cachedFileName = CreatePersistentBlocksCacheFileName(path, fileInfo.Length);
-                    var cachedFilePath = Path.Combine(CacheDirectory, cachedFileName);
+                    var cachedFilePath = Path.Combine(effectiveCacheDir, cachedFileName);
 
-                    Directory.CreateDirectory(CacheDirectory);
+                    Directory.CreateDirectory(effectiveCacheDir);
 
                     if (File.Exists(cachedFilePath))
                     {
@@ -1108,7 +1168,7 @@ namespace AssetStudio
                         }
                     }
 
-                    EnsureFreeDiskSpace(CacheDirectory, uncompressedSizeSum, path, suggestTemporaryDirectory: false);
+                    EnsureFreeDiskSpace(effectiveCacheDir, uncompressedSizeSum, path, suggestTemporaryDirectory: false);
                     targetCachePath = cachedFilePath;
                     tempCachePath = cachedFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                     return new FileStream(tempCachePath, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);

@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.ProjectStorage;
@@ -261,7 +262,11 @@ public sealed class SettingsCoordinator
             assetsManager.DecompressionCache = enabled && !string.IsNullOrWhiteSpace(cacheFolderPath)
                 ? new DecompressedBundleCache(gameScopePath: cacheFolderPath)
                 : null;
-            BundleFile.CacheDirectory = string.Empty;
+            assetsManager.InstanceCacheDirectory = string.Empty;
+            if (!ActiveSessionRegistry.HasOtherActiveSessionsForAssetsManager(assetsManager))
+            {
+                BundleFile.CacheDirectory = string.Empty;
+            }
         }
         else
         {

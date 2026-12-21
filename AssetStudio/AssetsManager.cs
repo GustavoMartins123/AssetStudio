@@ -39,6 +39,15 @@ namespace AssetStudio
             }
         }
 
+        private static int GetActiveManagerCount()
+        {
+            lock (activeManagersLock)
+            {
+                activeManagers.RemoveAll(static w => !w.TryGetTarget(out _));
+                return activeManagers.Count;
+            }
+        }
+
         private static void EvictLruCachesAcrossAllManagers(int count)
         {
             lock (activeManagersLock)
@@ -80,6 +89,159 @@ namespace AssetStudio
         public static Func<bool>? ShouldYieldForUserInteraction;
         public Func<string, bool>? ShouldKeepFileCallback;
         public static volatile bool ShouldStopLoading = false;
+
+        public bool? InstanceDisableMemoryPressureCheck { get; set; }
+        public Func<string, int, int, MemoryPressureResult>? InstanceMemoryPressureCallback { get; set; }
+        public Func<bool>? InstanceShouldYieldForUserInteraction { get; set; }
+
+        private volatile bool instanceShouldStopLoading;
+        private volatile bool instanceMemoryPressureBypassed;
+        private readonly object instanceProgressLock = new object();
+        private int instanceProgressPreValue;
+
+        public bool InstanceShouldStopLoading
+        {
+            get => instanceShouldStopLoading;
+            set => instanceShouldStopLoading = value;
+        }
+
+        public ILogger? InstanceLogger { get; set; }
+        public IProgress<int>? InstanceProgress { get; set; }
+        public string? InstanceCacheDirectory { get; set; }
+
+        internal string EffectiveCacheDirectory =>
+            !string.IsNullOrEmpty(InstanceCacheDirectory)
+                ? InstanceCacheDirectory!
+                : BundleFile.CacheDirectory;
+
+        private bool EffectiveDisableMemoryPressureCheck =>
+            instanceMemoryPressureBypassed
+            || (InstanceDisableMemoryPressureCheck ?? DisableMemoryPressureCheck);
+
+        private Func<string, int, int, MemoryPressureResult>? EffectiveMemoryPressureCallback =>
+            InstanceMemoryPressureCallback ?? MemoryPressureCallback;
+
+        private Func<bool>? EffectiveShouldYieldForUserInteraction =>
+            InstanceShouldYieldForUserInteraction ?? ShouldYieldForUserInteraction;
+
+        private bool EffectiveShouldStopLoading => instanceShouldStopLoading || ShouldStopLoading;
+
+        private bool HasInstanceIsolationHooks =>
+            InstanceDisableMemoryPressureCheck.HasValue
+            || InstanceMemoryPressureCallback != null
+            || InstanceShouldYieldForUserInteraction != null
+            || InstanceLogger != null
+            || InstanceProgress != null
+            || InstanceCacheDirectory != null;
+
+        private void ResetLoadRunState()
+        {
+            instanceShouldStopLoading = false;
+            instanceMemoryPressureBypassed = false;
+            if (!HasInstanceIsolationHooks && GetActiveManagerCount() <= 1)
+            {
+                DisableMemoryPressureCheck = false;
+                ShouldStopLoading = false;
+            }
+        }
+
+        private void LogInfo(string message)
+        {
+            var instanceLogger = InstanceLogger;
+            if (instanceLogger != null)
+            {
+                instanceLogger.Log(LoggerEvent.Info, message);
+            }
+            else
+            {
+                Logger.Info(message);
+            }
+        }
+
+        private void LogWarning(string message)
+        {
+            var instanceLogger = InstanceLogger;
+            if (instanceLogger != null)
+            {
+                instanceLogger.Log(LoggerEvent.Warning, message);
+            }
+            else
+            {
+                Logger.Warning(message);
+            }
+        }
+
+        private void LogError(string message)
+        {
+            var instanceLogger = InstanceLogger;
+            if (instanceLogger != null)
+            {
+                instanceLogger.Log(LoggerEvent.Error, message);
+            }
+            else
+            {
+                Logger.Error(message);
+            }
+        }
+
+        private void LogError(string message, Exception e)
+        {
+            var instanceLogger = InstanceLogger;
+            if (instanceLogger != null)
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine(message);
+                sb.AppendLine(e.ToString());
+                instanceLogger.Log(LoggerEvent.Error, sb.ToString());
+            }
+            else
+            {
+                Logger.Error(message, e);
+            }
+        }
+
+        private void ResetProgress()
+        {
+            var instanceProgress = InstanceProgress;
+            if (instanceProgress != null)
+            {
+                lock (instanceProgressLock)
+                {
+                    instanceProgressPreValue = 0;
+                    instanceProgress.Report(0);
+                }
+            }
+            else
+            {
+                Progress.Reset();
+            }
+        }
+
+        private void ReportProgress(int current, int total)
+        {
+            if (total <= 0)
+            {
+                return;
+            }
+
+            var instanceProgress = InstanceProgress;
+            if (instanceProgress != null)
+            {
+                var value = (int)(current * 100f / total);
+                lock (instanceProgressLock)
+                {
+                    if (value > instanceProgressPreValue)
+                    {
+                        instanceProgressPreValue = value;
+                        instanceProgress.Report(value);
+                    }
+                }
+            }
+            else
+            {
+                Progress.Report(current, total);
+            }
+        }
 
         public string SpecifyUnityVersion = string.Empty;
         public string? ProjectRoot;
@@ -220,10 +382,12 @@ namespace AssetStudio
 
         public readonly object loadLock = new object();
         private readonly object concurrencyGateLock = new object();
-        private System.Threading.SemaphoreSlim lazyLoadGate = new System.Threading.SemaphoreSlim(DefaultLazyLoadThreadCount);
-        private System.Threading.SemaphoreSlim lazyReadGate = new System.Threading.SemaphoreSlim(DefaultLazyReadThreadCount);
+        private System.Threading.SemaphoreSlim? lazyLoadGate = new System.Threading.SemaphoreSlim(DefaultLazyLoadThreadCount);
+        private System.Threading.SemaphoreSlim? lazyReadGate = new System.Threading.SemaphoreSlim(DefaultLazyReadThreadCount);
+        private readonly List<System.Threading.SemaphoreSlim> retiredLazyGates = new List<System.Threading.SemaphoreSlim>();
         private int lazyLoadGateLimit = DefaultLazyLoadThreadCount;
         private int lazyReadGateLimit = DefaultLazyReadThreadCount;
+        private int disposed;
 
         private static readonly AsyncLocal<ContainerExtractionBudget?> currentExtractionBudget = new AsyncLocal<ContainerExtractionBudget?>();
 
@@ -305,6 +469,7 @@ namespace AssetStudio
             public readonly bool AllowCompanionResourceFiles;
             public readonly HashSet<string>? ExplicitInputPaths;
             public readonly Action<AssetDiagnostic>? OnDiagnostic;
+            public readonly ILogger? LoggerOverride;
             public bool StrictInput { get; init; }
             public bool ReportFailures { get; init; }
             public string? ExplicitInput { get; init; }
@@ -378,11 +543,29 @@ namespace AssetStudio
 
                 if (occurrence <= MaxDetailedLogsPerErrorSignature)
                 {
-                    Logger.Error(message, error);
+                    if (LoggerOverride != null)
+                    {
+                        var sb = new StringBuilder();
+                        sb.AppendLine(message);
+                        sb.AppendLine(error.ToString());
+                        LoggerOverride.Log(LoggerEvent.Error, sb.ToString());
+                    }
+                    else
+                    {
+                        Logger.Error(message, error);
+                    }
                 }
                 else if (occurrence == MaxDetailedLogsPerErrorSignature + 1)
                 {
-                    Logger.Warning($"Suppressing detailed stack traces for repeated load error [{diagnostic.Code}] ({diagnostic.Message}).");
+                    var suppressionMessage = $"Suppressing detailed stack traces for repeated load error [{diagnostic.Code}] ({diagnostic.Message}).";
+                    if (LoggerOverride != null)
+                    {
+                        LoggerOverride.Log(LoggerEvent.Warning, suppressionMessage);
+                    }
+                    else
+                    {
+                        Logger.Warning(suppressionMessage);
+                    }
                 }
 
                 if (occurrence <= MaxDiagnosticsPerErrorSignature)
@@ -438,7 +621,8 @@ namespace AssetStudio
                 bool trackExplicitUnsupportedFiles = false,
                 bool allowCompanionResourceFiles = false,
                 HashSet<string>? explicitInputPaths = null,
-                Action<AssetDiagnostic>? onDiagnostic = null)
+                Action<AssetDiagnostic>? onDiagnostic = null,
+                ILogger? loggerOverride = null)
             {
                 TotalCount = totalCount;
                 IsolateStreams = isolateStreams;
@@ -453,6 +637,7 @@ namespace AssetStudio
                 AllowCompanionResourceFiles = allowCompanionResourceFiles;
                 ExplicitInputPaths = explicitInputPaths;
                 OnDiagnostic = onDiagnostic;
+                LoggerOverride = loggerOverride;
             }
         }
 
@@ -988,8 +1173,7 @@ namespace AssetStudio
                 return AssetOperationResult<int>.Canceled(new[] { cancelDiag }, value: 0);
             }
 
-            DisableMemoryPressureCheck = false;
-            ShouldStopLoading = false;
+            ResetLoadRunState();
             if (files == null || files.Length == 0)
             {
                 return AssetOperationResult<int>.Succeeded(0);
@@ -1058,8 +1242,7 @@ namespace AssetStudio
 
         public async System.Threading.Tasks.Task LoadFilesForConnectionsAsync(params string?[] files)
         {
-            DisableMemoryPressureCheck = false;
-            ShouldStopLoading = false;
+            ResetLoadRunState();
             if (files == null || files.Length == 0)
             {
                 return;
@@ -1131,8 +1314,7 @@ namespace AssetStudio
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            DisableMemoryPressureCheck = false;
-            ShouldStopLoading = false;
+            ResetLoadRunState();
             if (files == null || files.Length == 0)
             {
                 return;
@@ -1218,8 +1400,7 @@ namespace AssetStudio
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            DisableMemoryPressureCheck = false;
-            ShouldStopLoading = false;
+            ResetLoadRunState();
             long startGeneration = SessionGeneration;
             lock (loadLock)
             {
@@ -1284,8 +1465,7 @@ namespace AssetStudio
                 return AssetOperationResult<int>.Failed(missingDiag, value: 0);
             }
 
-            DisableMemoryPressureCheck = false;
-            ShouldStopLoading = false;
+            ResetLoadRunState();
             var fullFolderPath = Path.GetFullPath(path);
             lock (loadLock)
             {
@@ -1337,13 +1517,13 @@ namespace AssetStudio
                 return;
             }
 
-            var shouldYield = ShouldYieldForUserInteraction;
+            var shouldYield = EffectiveShouldYieldForUserInteraction;
             if (shouldYield == null)
             {
                 return;
             }
 
-            while (!ShouldStopLoading && !cancellationToken.IsCancellationRequested && shouldYield())
+            while (!EffectiveShouldStopLoading && !cancellationToken.IsCancellationRequested && shouldYield())
             {
                 await System.Threading.Tasks.Task.Delay(40, cancellationToken);
             }
@@ -1380,7 +1560,8 @@ namespace AssetStudio
                     {
                         RecordDiagnosticIfCurrent(contextRef, d);
                     }
-                })
+                },
+                loggerOverride: InstanceLogger)
             {
                 ReportFailures = ReportInputFailures,
                 ExplicitInput = explicitInput == null ? null : NormalizeInputPathKey(explicitInput)
@@ -1396,7 +1577,7 @@ namespace AssetStudio
                 context.Queue.Enqueue(file);
             }
 
-            Progress.Reset();
+            ResetProgress();
 
             int completedCount = 0;
             int configuredThreadCount = LazyLoading
@@ -1423,7 +1604,7 @@ namespace AssetStudio
                     return;
                 }
 
-                if (allowAutoDependencies && AutoLoadCatalogDependencies && !ShouldStopLoading)
+                if (allowAutoDependencies && AutoLoadCatalogDependencies && !EffectiveShouldStopLoading)
                 {
                     await ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, configuredThreadCount, () => Interlocked.Increment(ref completedCount));
                 }
@@ -1448,7 +1629,7 @@ namespace AssetStudio
                 LastSkippedExternalDependencyCount = context.SkippedExternalFiles.Count;
                 if (LastSkippedExternalDependencyCount > 0)
                 {
-                    Logger.Info($"Skipped {LastSkippedExternalDependencyCount} external .assets dependency file(s) due to cascade settings.");
+                    LogInfo($"Skipped {LastSkippedExternalDependencyCount} external .assets dependency file(s) due to cascade settings.");
                 }
 
                 await ReadAssetsAsync(highPriority, context);
@@ -1543,7 +1724,8 @@ namespace AssetStudio
                     {
                         RecordDiagnosticIfCurrent(contextRef, d);
                     }
-                })
+                },
+                loggerOverride: InstanceLogger)
             {
                 ReportFailures = false,
                 ExplicitInput = explicitInput == null ? null : NormalizeInputPathKey(explicitInput)
@@ -1559,7 +1741,7 @@ namespace AssetStudio
                 context.Queue.Enqueue(file);
             }
 
-            Progress.Reset();
+            ResetProgress();
 
             int completedCount = 0;
             int configuredThreadCount = LazyLoading
@@ -1574,7 +1756,7 @@ namespace AssetStudio
                     return BuildCanceledResultAndRollback(context, AssetOperationStage.Read);
                 }
 
-                if (allowAutoDependencies && AutoLoadCatalogDependencies && !LazyLoading && !ShouldStopLoading)
+                if (allowAutoDependencies && AutoLoadCatalogDependencies && !LazyLoading && !EffectiveShouldStopLoading)
                 {
                     await ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, configuredThreadCount, () => Interlocked.Increment(ref completedCount));
                 }
@@ -1586,7 +1768,7 @@ namespace AssetStudio
                 LastSkippedExternalDependencyCount = context.SkippedExternalFiles.Count;
                 if (LastSkippedExternalDependencyCount > 0)
                 {
-                    Logger.Info($"Skipped {LastSkippedExternalDependencyCount} external .assets dependency file(s) due to cascade settings.");
+                    LogInfo($"Skipped {LastSkippedExternalDependencyCount} external .assets dependency file(s) due to cascade settings.");
                 }
 
                 await ReadAssetsAsync(highPriority, context);
@@ -1681,16 +1863,16 @@ namespace AssetStudio
                         {
                             await YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
 
-                            if (ShouldStopLoading || IsCanceledOrSuperseded(context))
+                            if (EffectiveShouldStopLoading || IsCanceledOrSuperseded(context))
                             {
                                 break;
                             }
 
                             if (context.Queue.TryDequeue(out var file))
                             {
-                                ThrowIfMemoryPressureTooHigh("loading files");
+                                ThrowIfMemoryPressureTooHighForInstance("loading files");
 
-                                if (ShouldStopLoading || IsCanceledOrSuperseded(context))
+                                if (EffectiveShouldStopLoading || IsCanceledOrSuperseded(context))
                                 {
                                     break;
                                 }
@@ -1703,9 +1885,11 @@ namespace AssetStudio
 
                                 try
                                 {
+                                    bool gateEntered = false;
                                     if (lazyLoadGateForOperation != null)
                                     {
                                         await lazyLoadGateForOperation.WaitAsync(context.CancellationToken);
+                                        gateEntered = true;
                                     }
 
                                     try
@@ -1718,8 +1902,15 @@ namespace AssetStudio
                                     }
                                     finally
                                     {
-                                        lazyLoadGateForOperation?.Release();
+                                        if (gateEntered && lazyLoadGateForOperation != null)
+                                        {
+                                            try { lazyLoadGateForOperation.Release(); } catch (ObjectDisposedException) { }
+                                        }
                                     }
+                                }
+                                catch (ObjectDisposedException) when (Volatile.Read(ref disposed) != 0)
+                                {
+                                    break;
                                 }
                                 catch (OperationCanceledException)
                                 {
@@ -1730,7 +1921,7 @@ namespace AssetStudio
                                     context.ReportLoadError($"Error loading file {file}", ex, filePath: file, defaultStage: AssetOperationStage.Read);
                                 }
                                 var completed = incrementCompletedCount();
-                                Progress.Report(completed, Volatile.Read(ref context.TotalCount));
+                                ReportProgress(completed, Volatile.Read(ref context.TotalCount));
                             }
                             else
                             {
@@ -1750,7 +1941,7 @@ namespace AssetStudio
                                     break;
                                 }
 
-                                if (!context.Queue.IsEmpty || ShouldStopLoading || IsCanceledOrSuperseded(context))
+                                if (!context.Queue.IsEmpty || EffectiveShouldStopLoading || IsCanceledOrSuperseded(context))
                                 {
                                     continue;
                                 }
@@ -1804,7 +1995,7 @@ namespace AssetStudio
             const int maxWaves = 4;
             Action checkCancellation = () => ThrowIfCanceledOrSuperseded(context);
 
-            for (int wave = 0; wave < maxWaves && totalAutoLoaded < maxDeps && !ShouldStopLoading && !IsCanceledOrSuperseded(context); wave++)
+            for (int wave = 0; wave < maxWaves && totalAutoLoaded < maxDeps && !EffectiveShouldStopLoading && !IsCanceledOrSuperseded(context); wave++)
             {
                 int remainingBudget = maxDeps - totalAutoLoaded;
                 HashSet<string> loadedFileNames;
@@ -1828,7 +2019,7 @@ namespace AssetStudio
                     catalogProjectRoot,
                     checkCancellation);
 
-                if (resolvedDeps.Count == 0 || ShouldStopLoading)
+                if (resolvedDeps.Count == 0 || EffectiveShouldStopLoading)
                 {
                     break;
                 }
@@ -1880,7 +2071,7 @@ namespace AssetStudio
 
             if (totalAutoLoaded > 0)
             {
-                Logger.Info($"Auto-resolved {totalAutoLoaded} dependency bundle(s) via Addressables catalog/externals.");
+                LogInfo($"Auto-resolved {totalAutoLoaded} dependency bundle(s) via Addressables catalog/externals.");
             }
         }
 
@@ -1962,7 +2153,8 @@ namespace AssetStudio
                 1,
                 skipDecompressionCache: true,
                 limits: ReaderLimits,
-                sessionGeneration: SessionGeneration)
+                sessionGeneration: SessionGeneration,
+                loggerOverride: InstanceLogger)
             {
                 StrictInput = true
             };
@@ -2291,7 +2483,7 @@ namespace AssetStudio
 
             if (!alreadyLoaded)
             {
-                Logger.Info($"Loading {reader.FullPath}");
+                LogInfo($"Loading {reader.FullPath}");
                 string? parsedVersion = null;
                 try
                 {
@@ -2410,7 +2602,7 @@ namespace AssetStudio
             }
             else
             {
-                Logger.Info($"Skipping {reader.FullPath}");
+                LogInfo($"Skipping {reader.FullPath}");
                 reader.Dispose();
             }
         }
@@ -2565,7 +2757,7 @@ namespace AssetStudio
             }
             else
             {
-                Logger.Info($"Skipping {originalPath} ({reader.FileName})");
+                LogInfo($"Skipping {originalPath} ({reader.FileName})");
                 reader.Dispose();
                 if (context.StrictInput)
                     throw new InvalidDataException($"Duplicate serialized file name '{reader.FileName}' in the input.");
@@ -2575,7 +2767,7 @@ namespace AssetStudio
 
         private void LoadBundleFile(FileReader reader, LoadContext context, string? originalPath = null, int containerDepth = 1)
         {
-            Logger.Info("Loading " + reader.FullPath);
+            LogInfo("Loading " + reader.FullPath);
             BundleFile? bundleFile = null;
             int handedOffCount = 0;
             bool blocksStreamHandedOff = false;
@@ -2614,6 +2806,8 @@ namespace AssetStudio
                 {
                     bool useDecompressionCache = !skipDecompressionCache && DecompressionCache != null;
                     bool useLazyBlockDecompression = context.LazyBlockDecompression && !useDecompressionCache;
+                    var effectiveCacheDir = EffectiveCacheDirectory;
+                    using var cacheScope = BundleFile.PushCacheDirectoryScope(effectiveCacheDir);
                     bundleFile = new BundleFile(
                         reader,
                         decompressionCache: useDecompressionCache ? DecompressionCache : null,
@@ -2623,7 +2817,8 @@ namespace AssetStudio
                         lazyBlockDecompression: useLazyBlockDecompression,
                         limits: bundleLimits,
                         memoryBudget: MemoryBudget,
-                        readLargeBundlesInPlace: true);
+                        readLargeBundlesInPlace: true,
+                        cacheDirectoryOverride: effectiveCacheDir);
                 }
                 catch (InvalidDataException limitEx) when (tightenedForNestedVolume
                     && AssetLimitViolation.TryExtract(limitEx, out var code, out _, out _, out var offset)
@@ -2650,7 +2845,7 @@ namespace AssetStudio
                     blocksStreamHandedOff = true;
                     bundleFile.Dispose();
                     Interlocked.Increment(ref context.LoadedTypeTreeArchivesCount);
-                    Logger.Info($"Loaded {added} TypeTree(s) from TypeTree data archive {reader.FileName}");
+                    LogInfo($"Loaded {added} TypeTree(s) from TypeTree data archive {reader.FileName}");
                     return;
                 }
                 if (bundleFile.BlocksStream != null)
@@ -2848,7 +3043,7 @@ namespace AssetStudio
                 {
                     var segment = followingSegments[i];
                     ThrowIfCanceledOrSuperseded(context);
-                    Logger.Info($"Found additional {segment.Signature} bundle {segment.Index} at offset 0x{segment.Offset:X} ({segment.Size} bytes) in {reader.FileName}");
+                    LogInfo($"Found additional {segment.Signature} bundle {segment.Index} at offset 0x{segment.Offset:X} ({segment.Size} bytes) in {reader.FileName}");
                     var segmentReader = MultiBundleReader.OpenSegmentReader(reader, segment, sharedHandle);
                     if (segmentReader.FileType != FileType.BundleFile)
                     {
@@ -2867,7 +3062,7 @@ namespace AssetStudio
 
         private void LoadWebFile(FileReader reader, LoadContext context, int containerDepth = 1)
         {
-            Logger.Info("Loading " + reader.FullPath);
+            LogInfo("Loading " + reader.FullPath);
             WebFile? webFile = null;
             int handedOffCount = 0;
             try
@@ -2951,7 +3146,7 @@ namespace AssetStudio
 
         private void LoadZipFile(FileReader reader, LoadContext context, int containerDepth = 1)
         {
-            Logger.Info("Loading " + reader.FileName);
+            LogInfo("Loading " + reader.FileName);
             try
             {
                 EnsureContainerNestingDepth(containerDepth, reader.FullPath, context);
@@ -3380,7 +3575,7 @@ namespace AssetStudio
                     }
 
                     inferredUnityVersion = version;
-                    Logger.Info($"Inferred Unity version {version} from {dataDirectory}");
+                    LogInfo($"Inferred Unity version {version} from {dataDirectory}");
                     return inferredUnityVersion;
                 }
 
@@ -3395,7 +3590,7 @@ namespace AssetStudio
                     }
 
                     inferredUnityVersion = version;
-                    Logger.Info($"Inferred Unity version {version} from {directory}");
+                    LogInfo($"Inferred Unity version {version} from {directory}");
                     return inferredUnityVersion;
                 }
             }
@@ -4241,7 +4436,7 @@ namespace AssetStudio
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Could not infer Unity version from {path}: {ex.Message}");
+                LogWarning($"Could not infer Unity version from {path}: {ex.Message}");
             }
 
             return "";
@@ -4280,7 +4475,7 @@ namespace AssetStudio
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Could not infer Unity version from {path}: {ex.Message}");
+                LogWarning($"Could not infer Unity version from {path}: {ex.Message}");
             }
 
             return "";
@@ -4380,6 +4575,8 @@ namespace AssetStudio
         {
             AdvanceSessionGeneration();
             TypeTreePool.Clear();
+            instanceShouldStopLoading = false;
+            instanceMemoryPressureBypassed = false;
 
             if (resetSharedState)
             {
@@ -4587,7 +4784,51 @@ namespace AssetStudio
 
         public void Dispose()
         {
-            Clear();
+            Dispose(resetSharedState: true);
+        }
+
+        public void Dispose(bool resetSharedState)
+        {
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+            {
+                return;
+            }
+
+            Clear(resetSharedState);
+
+            List<System.Threading.SemaphoreSlim> gatesToDispose;
+            lock (concurrencyGateLock)
+            {
+                gatesToDispose = new List<System.Threading.SemaphoreSlim>(retiredLazyGates.Count + 2);
+                if (lazyLoadGate != null)
+                {
+                    gatesToDispose.Add(lazyLoadGate);
+                    lazyLoadGate = null;
+                }
+
+                if (lazyReadGate != null)
+                {
+                    gatesToDispose.Add(lazyReadGate);
+                    lazyReadGate = null;
+                }
+
+                if (retiredLazyGates.Count > 0)
+                {
+                    gatesToDispose.AddRange(retiredLazyGates);
+                    retiredLazyGates.Clear();
+                }
+            }
+
+            for (int i = 0; i < gatesToDispose.Count; i++)
+            {
+                try
+                {
+                    gatesToDispose[i].Dispose();
+                }
+                catch
+                {
+                }
+            }
         }
 
         private void InvalidateFileIndices()
@@ -4840,7 +5081,8 @@ namespace AssetStudio
                 toReadFiles.Length,
                 isolateStreams: true,
                 limits: ReaderLimits,
-                sessionGeneration: SessionGeneration);
+                sessionGeneration: SessionGeneration,
+                loggerOverride: InstanceLogger);
             context.OnLoadError = d => ReportFileReadFailure(context, d);
             foreach (var file in toReadFiles)
             {
@@ -4855,13 +5097,13 @@ namespace AssetStudio
                 while (context.Queue.TryDequeue(out var nextFile))
                 {
                     await YieldForUserInteractionIfNeededAsync(highPriority);
-                    if (ShouldStopLoading)
+                    if (EffectiveShouldStopLoading)
                     {
                         break;
                     }
 
-                    ThrowIfMemoryPressureTooHigh("loading files");
-                    if (ShouldStopLoading)
+                    ThrowIfMemoryPressureTooHighForInstance("loading files");
+                    if (EffectiveShouldStopLoading)
                     {
                         break;
                     }
@@ -4872,7 +5114,7 @@ namespace AssetStudio
                     }
                     catch (Exception ex)
                     {
-                        Logger.Error($"Error loading file {nextFile}: {ex.Message}", ex);
+                        LogError($"Error loading file {nextFile}: {ex.Message}", ex);
                         ReportFileReadFailure(context, CreateDiagnosticFromException(ex, nextFile, AssetOperationStage.Read));
                     }
                 }
@@ -4923,17 +5165,17 @@ namespace AssetStudio
                     await YieldForUserInteractionIfNeededAsync(highPriority);
                 }
 
-                if (ShouldStopLoading)
+                if (EffectiveShouldStopLoading)
                 {
                     break;
                 }
 
                 if ((objectIndex & 0xff) == 0)
                 {
-                    ThrowIfMemoryPressureTooHigh("reading assets (lazy)");
+                    ThrowIfMemoryPressureTooHighForInstance("reading assets (lazy)");
                 }
 
-                if (ShouldStopLoading)
+                if (EffectiveShouldStopLoading)
                 {
                     break;
                 }
@@ -4992,7 +5234,7 @@ namespace AssetStudio
                 ApplyIndexedAssetContainers(localContainers);
             }
 
-            if (onLazyIndexed != null && !ShouldStopLoading)
+            if (onLazyIndexed != null && !EffectiveShouldStopLoading)
             {
                 try
                 {
@@ -5477,7 +5719,7 @@ namespace AssetStudio
                 }
                 catch (Exception ex)
                 {
-                    Logger.Error($"Error materializing object {handle.TypeString} PathID={handle.PathID}", ex);
+                    LogError($"Error materializing object {handle.TypeString} PathID={handle.PathID}", ex);
                     return null;
                 }
             }
@@ -5875,6 +6117,8 @@ namespace AssetStudio
 
                 if (fileReader.FileType == FileType.BundleFile)
                 {
+                    var effectiveCacheDir = EffectiveCacheDirectory;
+                    using var cacheScope = BundleFile.PushCacheDirectoryScope(effectiveCacheDir);
                     using var bundleFile = new BundleFile(
                         fileReader,
                         decompressionCache: null,
@@ -5882,7 +6126,10 @@ namespace AssetStudio
                         lowMemoryThresholdOverride: null,
                         serializedFilesOnly: true,
                         lazyBlockDecompression: true,
-                        limits: ReaderLimits);
+                        limits: ReaderLimits,
+                        memoryBudget: null,
+                        readLargeBundlesInPlace: false,
+                        cacheDirectoryOverride: effectiveCacheDir);
                     for (int i = 0; i < bundleFile.fileList.Length; i++)
                     {
                         var entry = bundleFile.fileList[i];
@@ -5936,7 +6183,7 @@ namespace AssetStudio
                 if (file.ExternalTypeTreeCount > 0)
                 {
                     var message = $"{file.fileName}: {file.ExternalTypeTreeCount} type(s) keep their TypeTree in a separate TypeTree data archive (Unity ExtractTypeTree build). Open that archive together with the bundles to read script fields.";
-                    Logger.Warning(message);
+                    LogWarning(message);
                     var warning = new AssetDiagnostic(
                         AssetDiagnosticCode.TypeTreeMissing,
                         AssetOperationStage.Read,
@@ -5978,14 +6225,14 @@ namespace AssetStudio
 
         private async System.Threading.Tasks.Task ReadAssetsAsync(bool highPriority, LoadContext context)
         {
-            Logger.Info("Read assets...");
+            LogInfo("Read assets...");
 
             ResolveExternalTypeTrees(context.LoadedAssetsFiles, context);
             var filesForRead = context.LoadedAssetsFiles.ToArray();
             var progressCount = filesForRead.Sum(x => x.m_Objects.Count);
             int progressValue = 0;
             int errorCount = 0;
-            Progress.Reset();
+            ResetProgress();
 
             var budget = MemoryBudget;
             var workPriority = highPriority ? WorkPriority.Interactive : WorkPriority.Batch;
@@ -6012,9 +6259,18 @@ namespace AssetStudio
                         await semaphore.WaitAsync(context.CancellationToken);
                         try
                         {
+                            bool gateEntered = false;
                             if (lazyReadGateForOperation != null)
                             {
-                                await lazyReadGateForOperation.WaitAsync(context.CancellationToken);
+                                try
+                                {
+                                    await lazyReadGateForOperation.WaitAsync(context.CancellationToken);
+                                    gateEntered = true;
+                                }
+                                catch (ObjectDisposedException) when (Volatile.Read(ref disposed) != 0)
+                                {
+                                    return;
+                                }
                             }
 
                             try
@@ -6047,17 +6303,17 @@ namespace AssetStudio
                                         await YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
                                     }
 
-                                    if (ShouldStopLoading || IsCanceledOrSuperseded(context))
+                                    if (EffectiveShouldStopLoading || IsCanceledOrSuperseded(context))
                                     {
                                         break;
                                     }
 
                                     if ((Volatile.Read(ref progressValue) & 0xff) == 0)
                                     {
-                                        ThrowIfMemoryPressureTooHigh("reading assets (lazy)");
+                                        ThrowIfMemoryPressureTooHighForInstance("reading assets (lazy)");
                                     }
 
-                                    if (ShouldStopLoading || IsCanceledOrSuperseded(context))
+                                    if (EffectiveShouldStopLoading || IsCanceledOrSuperseded(context))
                                     {
                                         break;
                                     }
@@ -6096,7 +6352,7 @@ namespace AssetStudio
                                     AddLazyIndexedRecord(fileOrigin, objectInfo, type, name, sourceFile: assetsFile);
 
                                     var currentProgress = Interlocked.Increment(ref progressValue);
-                                    Progress.Report(currentProgress, progressCount);
+                                    ReportProgress(currentProgress, progressCount);
                                 }
 
                                 if (!IsCanceledOrSuperseded(context) && localContainers != null && localContainers.Count > 0)
@@ -6114,7 +6370,10 @@ namespace AssetStudio
                             }
                             finally
                             {
-                                lazyReadGateForOperation?.Release();
+                                if (gateEntered && lazyReadGateForOperation != null)
+                                {
+                                    try { lazyReadGateForOperation.Release(); } catch (ObjectDisposedException) { }
+                                }
                             }
                         }
                         finally
@@ -6158,7 +6417,7 @@ namespace AssetStudio
                     (objectIndex, state, localReader) =>
                     {
                         var objectInfo = assetsFile.m_Objects[objectIndex];
-                        if (ShouldStopLoading || IsCanceledOrSuperseded(context))
+                        if (EffectiveShouldStopLoading || IsCanceledOrSuperseded(context))
                         {
                             state.Stop();
                             return localReader;
@@ -6166,10 +6425,10 @@ namespace AssetStudio
 
                         if ((Volatile.Read(ref progressValue) & 0xff) == 0)
                         {
-                            ThrowIfMemoryPressureTooHigh("reading assets");
+                            ThrowIfMemoryPressureTooHighForInstance("reading assets");
                         }
 
-                        if (ShouldStopLoading || IsCanceledOrSuperseded(context))
+                        if (EffectiveShouldStopLoading || IsCanceledOrSuperseded(context))
                         {
                             state.Stop();
                             return localReader;
@@ -6230,16 +6489,16 @@ namespace AssetStudio
                                 }
 
                                 sb.Append(e);
-                                Logger.Error(sb.ToString());
+                                LogError(sb.ToString());
                             }
                             else if (errCount == 101)
                             {
-                                Logger.Error("Too many errors encountered. Further error details are suppressed to maintain stability.");
+                                LogError("Too many errors encountered. Further error details are suppressed to maintain stability.");
                             }
                         }
 
                         var currentProgress = Interlocked.Increment(ref progressValue);
-                        Progress.Report(currentProgress, progressCount);
+                        ReportProgress(currentProgress, progressCount);
 
                         return localReader;
                     },
@@ -6302,23 +6561,33 @@ namespace AssetStudio
             return Math.Min(MaxDefaultThreadCount, Math.Max(minThreads, scaled));
         }
 
-        private System.Threading.SemaphoreSlim GetLazyLoadGate(int limit)
+        private System.Threading.SemaphoreSlim? GetLazyLoadGate(int limit)
         {
             return GetLazyGate(ref lazyLoadGate, ref lazyLoadGateLimit, limit);
         }
 
-        private System.Threading.SemaphoreSlim GetLazyReadGate(int limit)
+        private System.Threading.SemaphoreSlim? GetLazyReadGate(int limit)
         {
             return GetLazyGate(ref lazyReadGate, ref lazyReadGateLimit, limit);
         }
 
-        private System.Threading.SemaphoreSlim GetLazyGate(ref System.Threading.SemaphoreSlim gate, ref int currentLimit, int requestedLimit)
+        private System.Threading.SemaphoreSlim? GetLazyGate(ref System.Threading.SemaphoreSlim? gate, ref int currentLimit, int requestedLimit)
         {
             requestedLimit = Math.Max(1, requestedLimit);
             lock (concurrencyGateLock)
             {
-                if (currentLimit != requestedLimit)
+                if (Volatile.Read(ref disposed) != 0)
                 {
+                    return null;
+                }
+
+                if (gate == null || currentLimit != requestedLimit)
+                {
+                    if (gate != null)
+                    {
+                        retiredLazyGates.Add(gate);
+                    }
+
                     gate = new System.Threading.SemaphoreSlim(requestedLimit);
                     currentLimit = requestedLimit;
                 }
@@ -6430,9 +6699,55 @@ namespace AssetStudio
             return 0;
         }
 
+        private void ThrowIfMemoryPressureTooHighForInstance(string operation)
+        {
+            var useInstanceScopedFlags = InstanceMemoryPressureCallback != null || InstanceDisableMemoryPressureCheck.HasValue;
+            ThrowIfMemoryPressureTooHighCore(
+                operation,
+                disableCheck: EffectiveDisableMemoryPressureCheck,
+                callback: EffectiveMemoryPressureCallback,
+                onContinue: () =>
+                {
+                    instanceMemoryPressureBypassed = true;
+                    if (!useInstanceScopedFlags)
+                    {
+                        DisableMemoryPressureCheck = true;
+                    }
+                },
+                onStopAndKeep: () =>
+                {
+                    instanceShouldStopLoading = true;
+                    instanceMemoryPressureBypassed = true;
+                    if (!useInstanceScopedFlags)
+                    {
+                        ShouldStopLoading = true;
+                        DisableMemoryPressureCheck = true;
+                    }
+                });
+        }
+
         public static void ThrowIfMemoryPressureTooHigh(string operation)
         {
-            if (DisableMemoryPressureCheck)
+            ThrowIfMemoryPressureTooHighCore(
+                operation,
+                disableCheck: DisableMemoryPressureCheck,
+                callback: MemoryPressureCallback,
+                onContinue: static () => DisableMemoryPressureCheck = true,
+                onStopAndKeep: static () =>
+                {
+                    ShouldStopLoading = true;
+                    DisableMemoryPressureCheck = true;
+                });
+        }
+
+        private static void ThrowIfMemoryPressureTooHighCore(
+            string operation,
+            bool disableCheck,
+            Func<string, int, int, MemoryPressureResult>? callback,
+            Action onContinue,
+            Action onStopAndKeep)
+        {
+            if (disableCheck)
             {
                 return;
             }
@@ -6492,18 +6807,17 @@ namespace AssetStudio
 
                 if (isRealPressure)
                 {
-                    if (MemoryPressureCallback != null)
+                    if (callback != null)
                     {
-                        var result = MemoryPressureCallback(operation, memoryLoadPercent, limitPercent);
+                        var result = callback(operation, memoryLoadPercent, limitPercent);
                         if (result == MemoryPressureResult.Continue)
                         {
-                            DisableMemoryPressureCheck = true;
+                            onContinue();
                             return;
                         }
                         else if (result == MemoryPressureResult.StopAndKeep)
                         {
-                            ShouldStopLoading = true;
-                            DisableMemoryPressureCheck = true;
+                            onStopAndKeep();
                             return;
                         }
                     }
@@ -6527,7 +6841,7 @@ namespace AssetStudio
 
         private void ProcessAssets(LoadContext? context = null)
         {
-            Logger.Info("Process Assets...");
+            LogInfo("Process Assets...");
 
             SerializedFile[] snapshot;
             lock (loadLock)
