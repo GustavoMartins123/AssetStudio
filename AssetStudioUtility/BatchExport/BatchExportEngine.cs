@@ -395,150 +395,60 @@ namespace AssetStudio.BatchExport
 
         public static BatchModelValidationInfo ValidateModelFile(string filePath, ModelExportFormat format)
         {
-            switch (format)
+            if (!Enum.IsDefined(format))
             {
-                case ModelExportFormat.Glb:
-                case ModelExportFormat.Gltf:
+                return new BatchModelValidationInfo
                 {
-                    var val = format == ModelExportFormat.Glb
-                        ? Gltf2StructuralValidator.ValidateGlbFile(filePath)
-                        : Gltf2StructuralValidator.ValidateGltfFile(filePath);
-                    return new BatchModelValidationInfo
-                    {
-                        Format = format.ToString(),
-                        IsValid = val.IsValid,
-                        ErrorCount = val.Errors.Count,
-                        WarningCount = val.Warnings.Count,
-                        MeshCount = val.MeshCount,
-                        MaterialCount = val.MaterialCount,
-                        TextureCount = val.TextureCount,
-                        SkinCount = val.SkinCount,
-                        AnimationCount = val.AnimationCount,
-                        Errors = new List<string>(val.Errors),
-                        Warnings = new List<string>(val.Warnings)
-                    };
-                }
-
-                case ModelExportFormat.Fbx:
-                {
-                    var val = FbxFormatValidator.ValidateFile(filePath);
-                    return new BatchModelValidationInfo
-                    {
-                        Format = format.ToString(),
-                        IsValid = val.IsValid,
-                        ErrorCount = val.Errors.Count,
-                        WarningCount = val.Warnings.Count,
-                        MeshCount = val.GeometryCount,
-                        MaterialCount = val.MaterialCount,
-                        TextureCount = val.TextureCount,
-                        MaxUvChannels = val.UvLayerCount,
-                        SkinCount = val.SkinCount,
-                        AnimationCount = val.AnimStackCount,
-                        Errors = new List<string>(val.Errors),
-                        Warnings = new List<string>(val.Warnings)
-                    };
-                }
-
-                case ModelExportFormat.Usda:
-                case ModelExportFormat.Usdz:
-                {
-                    var val = format == ModelExportFormat.Usdz
-                        ? UsdFormatValidator.ValidateUsdzFile(filePath)
-                        : UsdFormatValidator.ValidateUsdaFile(filePath);
-                    return new BatchModelValidationInfo
-                    {
-                        Format = format.ToString(),
-                        IsValid = val.IsValid,
-                        ErrorCount = val.Errors.Count,
-                        WarningCount = val.Warnings.Count,
-                        MeshCount = val.MeshCount,
-                        MaterialCount = val.MaterialCount,
-                        TextureCount = val.TextureEntryCount,
-                        Errors = new List<string>(val.Errors),
-                        Warnings = new List<string>(val.Warnings)
-                    };
-                }
-
-                default:
-                    return new BatchModelValidationInfo
-                    {
-                        Format = format.ToString(),
-                        IsValid = false,
-                        ErrorCount = 1,
-                        Errors = new List<string> { $"Unsupported model validation format '{format}'." }
-                    };
+                    Format = format.ToString(),
+                    IsValid = false,
+                    ErrorCount = 1,
+                    Errors = new List<string> { $"Unsupported model validation format '{format}'." }
+                };
             }
+            var validation = ModelOutputValidation.Inspect(filePath, format);
+            return ToBatchValidation(format, validation, summary: null)
+                ?? throw new InvalidOperationException($"No validation result for '{format}'.");
         }
 
         public static BatchModelValidationInfo? BuildModelValidationInfo(InterchangeExportReport report)
         {
             ArgumentNullException.ThrowIfNull(report);
-            var sum = report.ExportedSummary;
+            return ToBatchValidation(report.Format, new ModelOutputValidation(
+                report.GltfValidation, report.FbxValidation, report.UsdValidation), report.ExportedSummary);
+        }
 
-            if (report.GltfValidation != null)
-            {
-                var v = report.GltfValidation;
-                return new BatchModelValidationInfo
-                {
-                    Format = report.Format.ToString(),
-                    IsValid = v.IsValid,
-                    ErrorCount = v.Errors.Count,
-                    WarningCount = v.Warnings.Count,
-                    MeshCount = Math.Max(v.MeshCount, sum.MeshCount),
-                    TriangleCount = sum.TriangleCount,
-                    MaterialCount = Math.Max(v.MaterialCount, sum.MaterialCount),
-                    TextureCount = Math.Max(v.TextureCount, sum.TextureCount),
-                    MaxUvChannels = sum.MaxUvChannels,
-                    SkinCount = v.SkinCount,
-                    AnimationCount = v.AnimationCount,
-                    Errors = new List<string>(v.Errors),
-                    Warnings = new List<string>(v.Warnings)
-                };
-            }
-
-            if (report.FbxValidation != null)
-            {
-                var v = report.FbxValidation;
-                return new BatchModelValidationInfo
-                {
-                    Format = report.Format.ToString(),
-                    IsValid = v.IsValid,
-                    ErrorCount = v.Errors.Count,
-                    WarningCount = v.Warnings.Count,
-                    MeshCount = Math.Max(v.GeometryCount, sum.MeshCount),
-                    TriangleCount = sum.TriangleCount,
-                    MaterialCount = Math.Max(v.MaterialCount, sum.MaterialCount),
-                    TextureCount = Math.Max(v.TextureCount, sum.TextureCount),
-                    MaxUvChannels = Math.Max(sum.MaxUvChannels, v.UvLayerCount),
-                    SkinCount = v.SkinCount,
-                    AnimationCount = v.AnimStackCount,
-                    Errors = new List<string>(v.Errors),
-                    Warnings = new List<string>(v.Warnings)
-                };
-            }
-
-            if (report.UsdValidation != null)
-            {
-                var v = report.UsdValidation;
-                return new BatchModelValidationInfo
-                {
-                    Format = report.Format.ToString(),
-                    IsValid = v.IsValid,
-                    ErrorCount = v.Errors.Count,
-                    WarningCount = v.Warnings.Count,
-                    MeshCount = Math.Max(v.MeshCount, sum.MeshCount),
-                    TriangleCount = sum.TriangleCount,
-                    MaterialCount = Math.Max(v.MaterialCount, sum.MaterialCount),
-                    TextureCount = Math.Max(v.TextureEntryCount, sum.TextureCount),
-                    MaxUvChannels = sum.MaxUvChannels,
-                    SkinCount = 0,
-                    AnimationCount = 0,
-                    Errors = new List<string>(v.Errors),
-                    Warnings = new List<string>(v.Warnings)
-                };
-            }
-
+        private static BatchModelValidationInfo? ToBatchValidation(
+            ModelExportFormat format, ModelOutputValidation validation, InterchangeAssetSummary? summary)
+        {
+            if (validation.Gltf is { } gltf)
+                return Project(gltf.IsValid, gltf.Errors, gltf.Warnings, gltf.MeshCount, gltf.MaterialCount,
+                    gltf.TextureCount, gltf.SkinCount, gltf.AnimationCount, 0);
+            if (validation.Fbx is { } fbx)
+                return Project(fbx.IsValid, fbx.Errors, fbx.Warnings, fbx.GeometryCount, fbx.MaterialCount,
+                    fbx.TextureCount, fbx.SkinCount, fbx.AnimStackCount, fbx.UvLayerCount);
+            if (validation.Usd is { } usd)
+                return Project(usd.IsValid, usd.Errors, usd.Warnings, usd.MeshCount, usd.MaterialCount,
+                    usd.TextureEntryCount, 0, 0, 0);
             return null;
+
+            BatchModelValidationInfo Project(bool isValid, IReadOnlyList<string> errors,
+                IReadOnlyList<string> warnings, int meshCount, int materialCount, int textureCount,
+                int skinCount, int animationCount, int uvChannels) => new()
+            {
+                Format = format.ToString(),
+                IsValid = isValid,
+                ErrorCount = errors.Count,
+                WarningCount = warnings.Count,
+                MeshCount = Math.Max(meshCount, summary?.MeshCount ?? 0),
+                TriangleCount = summary?.TriangleCount ?? 0,
+                MaterialCount = Math.Max(materialCount, summary?.MaterialCount ?? 0),
+                TextureCount = Math.Max(textureCount, summary?.TextureCount ?? 0),
+                MaxUvChannels = Math.Max(uvChannels, summary?.MaxUvChannels ?? 0),
+                SkinCount = skinCount,
+                AnimationCount = animationCount,
+                Errors = new List<string>(errors),
+                Warnings = new List<string>(warnings)
+            };
         }
 
         private BatchExportManifest BuildManifestSnapshot(
@@ -893,7 +803,7 @@ namespace AssetStudio.BatchExport
                     bool isNormal = false;
                     if (_preset.Format.UnpackNormalMaps)
                     {
-                        _knownNormalMaps ??= AssetExportHelper.BuildKnownNormalMapLookup(_assetsManager.assetsFileList);
+                        _knownNormalMaps ??= AssetExportHelper.BuildKnownNormalMapLookup(_assetsManager.SnapshotAssetsFiles());
                         isNormal = _knownNormalMaps.Contains(tex2d);
                     }
 

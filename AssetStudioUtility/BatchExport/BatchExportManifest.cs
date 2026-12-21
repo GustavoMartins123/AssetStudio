@@ -241,11 +241,7 @@ namespace AssetStudio.BatchExport
 
         internal static string ComputeFileSha256(string filePath, CancellationToken cancellationToken)
         {
-            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 64 * 1024);
-            byte[] hash = cancellationToken.CanBeCanceled
-                ? SHA256.HashDataAsync(stream, cancellationToken).AsTask().GetAwaiter().GetResult()
-                : SHA256.HashData(stream);
-            return Convert.ToHexStringLower(hash);
+            return Convert.ToHexStringLower(ExportFileIntegrity.Read(filePath, cancellationToken).Digest);
         }
 
         internal static string ComputeStreamSliceSha256(

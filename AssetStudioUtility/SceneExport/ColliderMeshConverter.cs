@@ -837,6 +837,16 @@ public static class ColliderMeshConverter
         return null;
     }
 
+    internal static Mesh? ResolveReferencedMesh(PPtr<Mesh> pointer)
+    {
+        if (!pointer.TryGetAssetsFile(out var file))
+            return null;
+
+        // PathIDs are file-local. Resolve lazily in the referenced file without probing unrelated files.
+        var local = pointer.m_FileID == 0 ? pointer : new PPtr<Mesh>(0, pointer.m_PathID, file);
+        return local.TryGet(out var mesh) && ReferenceEquals(mesh.assetsFile, file) ? mesh : null;
+    }
+
     private static ColliderMeshGeometry? TryBuildMeshCollider(
         AssetStudio.Object colliderObj,
         string baseName,
@@ -851,24 +861,21 @@ public static class ColliderMeshConverter
         }
 
         var meshPtr = new PPtr<Mesh>(props.MeshFileId, props.MeshPathId, colliderObj.assetsFile);
-        Mesh? resolvedMesh = null;
-        if (meshResolver != null)
+        Mesh? resolvedMesh;
+        try
         {
-            try
-            {
-                resolvedMesh = meshResolver(meshPtr);
-            }
-            catch
-            {
-                resolvedMesh = null;
-            }
+            resolvedMesh = meshResolver == null ? ResolveReferencedMesh(meshPtr) : meshResolver(meshPtr);
         }
-
-        if (resolvedMesh == null && !meshPtr.IsNull)
+        catch (Exception ex)
         {
-            meshPtr.TryGet(out resolvedMesh);
+            Logger.Warning($"Skipping MeshCollider '{baseName}': mesh resolver failed for '{colliderObj.assetsFile?.fileName}' (FileID {props.MeshFileId}, PathID {props.MeshPathId}): {ex.Message}");
+            return null;
         }
-
+        if (resolvedMesh == null)
+        {
+            Logger.Warning($"Skipping MeshCollider '{baseName}': cannot resolve mesh in '{colliderObj.assetsFile?.fileName}' (FileID {props.MeshFileId}, PathID {props.MeshPathId}).");
+            return null;
+        }
         return BuildMeshColliderMesh($"{baseName}_Collider_Mesh", resolvedMesh, props.IsTrigger);
     }
 

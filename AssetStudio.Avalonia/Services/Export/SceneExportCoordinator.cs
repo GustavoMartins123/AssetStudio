@@ -840,33 +840,12 @@ internal sealed class SceneExportCoordinator
         bool resolveStaticScriptSpawns,
         bool includeUnityProjectExtras)
     {
-        var required = SceneGlbExportService.GetRequiredSceneObjectTypes(
-            includeAnimations: includeAnimations,
-            exportCamerasAndLights: includeCamerasAndLights,
-            resolveStaticScriptSpawns: resolveStaticScriptSpawns);
-
-        if (includeUnityProjectExtras)
-        {
-            required.Add(ClassIDType.Texture2D);
-            required.Add(ClassIDType.Sprite);
-            required.Add(ClassIDType.Font);
-            required.Add(ClassIDType.RectTransform);
-            required.Add(ClassIDType.Canvas);
-            required.Add(ClassIDType.CanvasGroup);
-            required.Add(ClassIDType.CanvasRenderer);
-            required.Add(ClassIDType.ParticleSystem);
-            required.Add(ClassIDType.ParticleSystemRenderer);
-            required.Add(ClassIDType.MonoBehaviour);
-            required.Add(ClassIDType.MonoScript);
-            required.Add(ClassIDType.BoxCollider);
-            required.Add(ClassIDType.SphereCollider);
-            required.Add(ClassIDType.CapsuleCollider);
-            required.Add(ClassIDType.MeshCollider);
-            required.Add(ClassIDType.TerrainCollider);
-        }
-
-        return required;
+        return SceneExportPlan.RequiredTypes(includeAnimations, includeCamerasAndLights, resolveStaticScriptSpawns,
+            includeUnityProjectExtras, includeUi: true, includeParticles: true, preloadTextures: true);
     }
+
+    private void ReportExportProgress(int percent, int total, string status) =>
+        _host.ReportProgress(20 + (int)(Math.Clamp(percent, 0, 100) * 0.8), status);
 
     private SceneGlbExportResult ExecuteSceneGlbExportWorker(
         List<SceneCandidateBinding> selectedBindings,
@@ -930,36 +909,25 @@ internal sealed class SceneExportCoordinator
                 ctsToken);
         }
 
-        var effectiveIncludeInactive = sceneExportOptions.IncludeInactive
-            || prepared.UsedInactiveFallback
-            || !prepared.RootGameObjects.Any(static go => go != null && go.m_IsActive);
+        var plan = new SceneExportPlan(outputSceneName, primaryCandidate.ScenePath, sceneExportOptions,
+            SceneExportPlan.IncludeInactiveRoots(prepared.RootGameObjects,
+                sceneExportOptions.IncludeInactive || prepared.UsedInactiveFallback))
+        {
+            AdditionalSceneNames = selectedBindings.Skip(1).Select(static binding => binding.Candidate.Name).ToList(),
+            ResolvedDependencies = prepared.DependencyClosure?.ResolvedDependencies,
+            MissingDependencies = prepared.DependencyClosure?.MissingDependencies
+        };
 
         var resolverContext = new SceneExportResolverContext();
-        var options = new SceneGlbExportOptions
+        var options = new SceneGlbExportOptions(plan, SceneGlbExportOptions.IsBinaryOutput(saveFile))
         {
             OutputPath = saveFile,
-            SceneName = outputSceneName,
-            ScenePath = primaryCandidate.ScenePath,
             BuildIndex = primaryCandidate.BuildIndex,
-            AdditionalSceneNames = selectedBindings.Skip(1).Select(static b => b.Candidate.Name).ToList(),
-            IncludeInactive = effectiveIncludeInactive,
-            SkipDisabledRenderers = true,
-            LodMode = sceneExportOptions.LodMode,
-            ExportCamerasAndLights = sceneExportOptions.ExportCamerasAndLights,
-            HideAuxiliaryAndShadowOnlyRenderers = sceneExportOptions.HideAuxiliaryAndShadowOnlyRenderers,
-            PreferredStagePresetName = sceneExportOptions.PreferredStagePresetName,
-            ResolveStaticScriptSpawns = sceneExportOptions.ResolveStaticScriptSpawns,
-            WriteManifest = sceneExportOptions.WriteManifest,
-            MaxScriptSpawnInstances = sceneExportOptions.MaxScriptSpawnInstances,
             IncludeAnimations = includeAnimations,
             ExportSkins = exportOpts.ExportSkins,
             ExportBlendShape = exportOpts.ExportBlendShape,
-            EnableInstancing = true,
             ScaleFactor = (float)exportOpts.ScaleFactor,
             ImageFormat = exportOpts.ConvertTextureFormat,
-            Binary = !saveFile.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase),
-            ResolvedDependencies = prepared.DependencyClosure?.ResolvedDependencies,
-            MissingDependencies = prepared.DependencyClosure?.MissingDependencies,
             SceneSerializedFiles = prepared.ClosureSeeds,
             ScriptSpawnAnalysisOptions = scriptSpawnOptions,
             PreResolvedScriptSpawnAttachments = prepared.CompanionAttachments,
@@ -974,11 +942,7 @@ internal sealed class SceneExportCoordinator
             prepared.RootGameObjects,
             options,
             textureResolver: _host.ResolveTextureForModelConverter,
-            progressCallback: (pct, _, status) =>
-            {
-                var mappedPct = 20 + (int)(Math.Clamp(pct, 0, 100) * 0.8);
-                _host.ReportProgress(mappedPct, status);
-            },
+            progressCallback: ReportExportProgress,
             cancellationToken: ctsToken,
             meshResolver: renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
             materialResolver: (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext));
@@ -1059,56 +1023,27 @@ internal sealed class SceneExportCoordinator
             }
         }
 
-        var effectiveIncludeInactive = sceneExportOptions.IncludeInactive
-            || prepared.UsedInactiveFallback
-            || !prepared.RootGameObjects.Any(static go => go != null && go.m_IsActive);
+        var plan = new SceneExportPlan(outputSceneName, primaryCandidate.ScenePath, sceneExportOptions,
+            SceneExportPlan.IncludeInactiveRoots(prepared.RootGameObjects,
+                sceneExportOptions.IncludeInactive || prepared.UsedInactiveFallback))
+        {
+            AdditionalSceneNames = selectedBindings.Skip(1).Select(static binding => binding.Candidate.Name).ToList(),
+            ResolvedDependencies = prepared.DependencyClosure?.ResolvedDependencies,
+            MissingDependencies = prepared.DependencyClosure?.MissingDependencies
+        };
 
         var includeScriptsCallback = BuildUnityProjectIncludeScriptsCallback(
             includeScriptsInUnityProject,
             discoveredScripts,
             outputSceneName);
 
-        var resolverContext = new SceneExportResolverContext();
-        var unityOptions = new UnityProjectExportOptions
-        {
-            OutputDirectory = dest.ProjectOutputDir,
-            SceneName = outputSceneName,
-            ScenePath = primaryCandidate.ScenePath,
-            IncludeInactive = effectiveIncludeInactive,
-            ExportMeshes = true,
-            ExportTextures = true,
-            ExportMaterials = true,
-            ExportMonoBehaviours = true,
-            ExportTerrains = true,
-            ExportColliders = true,
-            ExportColliderAuxiliaryMeshes = true,
-            TargetLodLevel = sceneExportOptions.LodMode == SceneLodExportMode.Lod0Only ? 0 : null,
-            AlsoBuildUnityPackage = dest.AlsoBuildUnityPackage,
-            UnityPackageOutputPath = dest.UnityPackageOutputPath,
-            WriteManifest = !packageOnlyMode && sceneExportOptions.WriteManifest,
-            IncludeScriptsCallback = includeScriptsCallback,
-            MeshResolver = renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
-            MaterialResolver = (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext),
-            TextureResolver = _host.ResolveTextureForModelConverter,
-            ObjectResolver = _host.ResolvePPtrObjectForUiOrParticles,
-            MonoBehaviourFieldProvider = _host.ReadMonoBehaviourFieldsSync,
-            NativeObjectFieldProvider = _host.ReadNativeObjectFieldsWithFallback,
-            AssemblyLoader = _host.GetAssemblyLoader(),
-            AdditionalSceneNames = selectedBindings.Skip(1).Select(static b => b.Candidate.Name).ToList(),
-            ResolvedDependencies = prepared.DependencyClosure?.ResolvedDependencies,
-            MissingDependencies = prepared.DependencyClosure?.MissingDependencies,
-            ScriptSpawnAttachments = mergedSpawnAttachments.Count > 0 ? mergedSpawnAttachments : null,
-            MaxScriptSpawnInstances = sceneExportOptions.MaxScriptSpawnInstances
-        };
+        var unityOptions = BuildUnityOptions(plan, dest, packageOnlyMode, includeScriptsCallback,
+            mergedSpawnAttachments.Count > 0 ? mergedSpawnAttachments : null);
 
         return _host.GetUnityProjectExporterService().ExportSceneToUnityProject(
             prepared.RootGameObjects,
             unityOptions,
-            progressCallback: (pct, _, status) =>
-            {
-                var mappedPct = 20 + (int)(Math.Clamp(pct, 0, 100) * 0.8);
-                _host.ReportProgress(mappedPct, status);
-            },
+            progressCallback: ReportExportProgress,
             cancellationToken: ctsToken);
     }
 
@@ -1167,42 +1102,19 @@ internal sealed class SceneExportCoordinator
             discoveredScripts,
             safePrefabName);
 
-        var resolverContext = new SceneExportResolverContext();
-        var unityOptions = new UnityProjectExportOptions
+        var prefabOptions = new SceneExportOptions { LodMode = SceneLodExportMode.AllLods, WriteManifest = lastSceneOpts.WriteManifest };
+        var plan = new SceneExportPlan(safePrefabName, string.Empty, prefabOptions, IncludeInactive: true)
         {
-            OutputDirectory = dest.ProjectOutputDir,
-            SceneName = safePrefabName,
-            IncludeInactive = true,
-            ExportMeshes = true,
-            ExportTextures = true,
-            ExportMaterials = true,
-            ExportMonoBehaviours = true,
-            ExportTerrains = true,
-            ExportColliders = true,
-            ExportColliderAuxiliaryMeshes = true,
-            AlsoBuildUnityPackage = dest.AlsoBuildUnityPackage,
-            UnityPackageOutputPath = dest.UnityPackageOutputPath,
-            WriteManifest = !buildUnityPackage && lastSceneOpts.WriteManifest,
-            IncludeScriptsCallback = includeScriptsCallback,
-            MeshResolver = renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
-            MaterialResolver = (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext),
-            TextureResolver = _host.ResolveTextureForModelConverter,
-            ObjectResolver = _host.ResolvePPtrObjectForUiOrParticles,
-            MonoBehaviourFieldProvider = _host.ReadMonoBehaviourFieldsSync,
-            NativeObjectFieldProvider = _host.ReadNativeObjectFieldsWithFallback,
-            AssemblyLoader = _host.GetAssemblyLoader(),
             ResolvedDependencies = depClosure?.ResolvedDependencies,
             MissingDependencies = depClosure?.MissingDependencies
         };
+        var unityOptions = BuildUnityOptions(plan, dest, buildUnityPackage, includeScriptsCallback,
+            attachments: null);
 
         return _host.GetUnityProjectExporterService().ExportPrefabToUnityProject(
             prefabRoot,
             unityOptions,
-            progressCallback: (pct, _, status) =>
-            {
-                var mappedPct = 20 + (int)(Math.Clamp(pct, 0, 100) * 0.8);
-                _host.ReportProgress(mappedPct, status);
-            },
+            progressCallback: ReportExportProgress,
             cancellationToken: ctsToken);
     }
 
@@ -1236,9 +1148,9 @@ internal sealed class SceneExportCoordinator
         {
             var lastSceneOpts = _host.GetLastSceneExportOptions();
             var previewVm = _host.GetScene3DPreview();
-            var hasActiveRoot = rootGameObjects.Any(static go => go != null && go.m_IsActive);
             var scenePreviewShowsInactive = previewVm?.IsSceneModeActive == true && previewVm.ShowInactiveObjects;
-            var effectiveIncludeInactive = lastSceneOpts.IncludeInactive || scenePreviewShowsInactive || !hasActiveRoot;
+            var effectiveIncludeInactive = SceneExportPlan.IncludeInactiveRoots(
+                rootGameObjects, lastSceneOpts.IncludeInactive || scenePreviewShowsInactive);
 
             await Task.Run(() =>
             {
@@ -1306,11 +1218,7 @@ internal sealed class SceneExportCoordinator
                     rootGameObjects,
                     options,
                     textureResolver: _host.ResolveTextureForModelConverter,
-                    progressCallback: (pct, _, status) =>
-                    {
-                        var mappedPct = 20 + (int)(Math.Clamp(pct, 0, 100) * 0.8);
-                        _host.ReportProgress(mappedPct, status);
-                    },
+                    progressCallback: ReportExportProgress,
                     cancellationToken: ctsToken,
                     meshResolver: renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
                     materialResolver: (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext));
@@ -1882,6 +1790,28 @@ internal sealed class SceneExportCoordinator
         return materials;
     }
 
+    private UnityProjectExportOptions BuildUnityOptions(
+        SceneExportPlan plan, UnityProjectDestination dest, bool packageOnly,
+        Func<string, CancellationToken, UnityProjectScriptExportSummary?>? includeScriptsCallback,
+        List<SceneScriptSpawnAttachment>? attachments)
+    {
+        var resolverContext = new SceneExportResolverContext();
+        return new UnityProjectExportOptions(plan, dest.AlsoBuildUnityPackage, dest.UnityPackageOutputPath, packageOnly)
+        {
+            OutputDirectory = dest.ProjectOutputDir,
+            IncludeScriptsCallback = includeScriptsCallback,
+            MeshResolver = renderer => ResolveSceneMeshForRenderer(renderer, resolverContext),
+            MaterialResolver = (renderer, mesh, slotIndex) => ResolveSceneMaterialForSubmesh(renderer, mesh, slotIndex, resolverContext),
+            TextureResolver = _host.ResolveTextureForModelConverter,
+            ObjectResolver = _host.ResolvePPtrObjectForUiOrParticles,
+            MonoBehaviourFieldProvider = _host.ReadMonoBehaviourFieldsSync,
+            NativeObjectFieldProvider = _host.ReadNativeObjectFieldsWithFallback,
+            AssemblyLoader = _host.GetAssemblyLoader(),
+            ScriptSpawnAttachments = attachments,
+            MaxScriptSpawnInstances = plan.Options.MaxScriptSpawnInstances
+        };
+    }
+
     private SceneGlbExportOptions BuildSceneGlbExportOptions(
         string outputPath,
         string sceneName,
@@ -1895,30 +1825,22 @@ internal sealed class SceneExportCoordinator
     {
         var lastSceneOpts = _host.GetLastSceneExportOptions();
         var exportOpts = _host.GetExportOptions();
-        var binary = !outputPath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase);
-        return new SceneGlbExportOptions
+        var plan = new SceneExportPlan(sceneName, scenePath ?? string.Empty, lastSceneOpts, includeInactive)
+        {
+            ResolvedDependencies = resolvedDependencies,
+            MissingDependencies = missingDependencies
+        };
+        return new SceneGlbExportOptions(plan, SceneGlbExportOptions.IsBinaryOutput(outputPath))
         {
             OutputPath = outputPath,
-            SceneName = sceneName,
-            ScenePath = scenePath ?? string.Empty,
             BuildIndex = buildIndex,
-            IncludeInactive = includeInactive,
-            SkipDisabledRenderers = true,
-            LodMode = lastSceneOpts.LodMode,
-            ExportCamerasAndLights = lastSceneOpts.ExportCamerasAndLights,
-            HideAuxiliaryAndShadowOnlyRenderers = lastSceneOpts.HideAuxiliaryAndShadowOnlyRenderers,
-            PreferredStagePresetName = lastSceneOpts.PreferredStagePresetName,
             ResolveStaticScriptSpawns = false,
             WriteManifest = lastSceneOpts.WriteManifest,
             IncludeAnimations = exportOpts.ExportAnimations,
             ExportSkins = exportOpts.ExportSkins,
             ExportBlendShape = exportOpts.ExportBlendShape,
-            EnableInstancing = true,
             ScaleFactor = (float)exportOpts.ScaleFactor,
             ImageFormat = exportOpts.ConvertTextureFormat,
-            Binary = binary,
-            ResolvedDependencies = resolvedDependencies,
-            MissingDependencies = missingDependencies,
             SceneSerializedFiles = sceneSerializedFiles,
             OnConversionCompleted = onConversionCompleted
         };
@@ -2495,11 +2417,7 @@ internal sealed class SceneExportCoordinator
             for (var i = 0; i < bundleFiles.Count; i++)
             {
                 var sf = bundleFiles[i];
-                AssetStudio.Object[] objs;
-                lock (sf)
-                {
-                    objs = sf.Objects.ToArray();
-                }
+                var objs = sf.SnapshotObjects();
 
                 for (var o = 0; o < objs.Length; o++)
                 {

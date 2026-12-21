@@ -28,6 +28,32 @@ public sealed class SceneExportOptions
 
 public sealed class SceneGlbExportOptions
 {
+    public SceneGlbExportOptions() { }
+
+    internal SceneGlbExportOptions(SceneExportPlan plan, bool binary)
+    {
+        SceneName = plan.Name;
+        ScenePath = plan.ScenePath;
+        IncludeInactive = plan.IncludeInactive;
+        LodMode = plan.Options.LodMode;
+        ExportCamerasAndLights = plan.Options.ExportCamerasAndLights;
+        HideAuxiliaryAndShadowOnlyRenderers = plan.Options.HideAuxiliaryAndShadowOnlyRenderers;
+        PreferredStagePresetName = plan.Options.PreferredStagePresetName ?? string.Empty;
+        ResolveStaticScriptSpawns = plan.Options.ResolveStaticScriptSpawns;
+        WriteManifest = plan.Options.WriteManifest;
+        MaxScriptSpawnInstances = plan.Options.MaxScriptSpawnInstances;
+        Binary = binary;
+        AdditionalSceneNames = plan.AdditionalSceneNames;
+        ResolvedDependencies = plan.ResolvedDependencies;
+        MissingDependencies = plan.MissingDependencies;
+        SelectedMaterials = plan.Materials;
+        SelectedTextures = plan.Textures;
+        ThrowOnCancellation = plan.ThrowOnCancellation;
+    }
+
+    internal static bool IsBinaryOutput(string path) =>
+        !path.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase);
+
     public required string OutputPath { get; init; }
     public bool RelativeManifestPaths { get; init; }
     public IReadOnlyList<Material> SelectedMaterials { get; init; } = [];
@@ -88,29 +114,16 @@ public sealed class SceneGlbExportOptions
         bool? binary = null)
     {
         ArgumentNullException.ThrowIfNull(sceneOptions);
-        var isBinary = binary ?? !outputPath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase);
-        return new SceneGlbExportOptions
+        var plan = new SceneExportPlan(sceneName, scenePath ?? string.Empty, sceneOptions, sceneOptions.IncludeInactive);
+        return new SceneGlbExportOptions(plan, binary ?? IsBinaryOutput(outputPath))
         {
             OutputPath = outputPath,
-            SceneName = sceneName,
-            ScenePath = scenePath ?? string.Empty,
             BuildIndex = buildIndex,
-            IncludeInactive = sceneOptions.IncludeInactive,
-            SkipDisabledRenderers = true,
-            LodMode = sceneOptions.LodMode,
-            ExportCamerasAndLights = sceneOptions.ExportCamerasAndLights,
-            HideAuxiliaryAndShadowOnlyRenderers = sceneOptions.HideAuxiliaryAndShadowOnlyRenderers,
-            PreferredStagePresetName = sceneOptions.PreferredStagePresetName ?? string.Empty,
-            ResolveStaticScriptSpawns = sceneOptions.ResolveStaticScriptSpawns,
-            WriteManifest = sceneOptions.WriteManifest,
-            MaxScriptSpawnInstances = sceneOptions.MaxScriptSpawnInstances,
             IncludeAnimations = includeAnimations,
             ExportSkins = exportSkins,
             ExportBlendShape = exportBlendShape,
-            EnableInstancing = true,
             ScaleFactor = scaleFactor,
-            ImageFormat = imageFormat,
-            Binary = isBinary
+            ImageFormat = imageFormat
         };
     }
 }
@@ -246,7 +259,7 @@ public sealed class SceneGlbExportResult
     public string? ErrorMessage { get; init; }
 }
 
-public class SceneGlbExporter
+public partial class SceneGlbExporter
 {
     protected virtual SceneScriptSpawnAnalysisResult AnalyzeScriptSpawns(
         IReadOnlyList<GameObject> roots, SceneScriptSpawnAnalysisOptions options, CancellationToken token) =>
@@ -270,14 +283,6 @@ public class SceneGlbExporter
         ClassIDType.Animator,
         ClassIDType.Animation,
         ClassIDType.Terrain
-    };
-
-    private static readonly HashSet<string> UnityBuiltInVirtualResources = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "unity default resources",
-        "unity_builtin_extra",
-        "tuanjie default resources",
-        "tuanjie_builtin_extra"
     };
 
     public static HashSet<ClassIDType> GetRequiredSceneObjectTypes(
@@ -366,543 +371,8 @@ public class SceneGlbExporter
         int maxAdditionalFiles = 64,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(assetsManager);
-        ArgumentNullException.ThrowIfNull(seedFiles);
-
-        var result = new SceneDependencyClosureResult();
-        var validSeeds = seedFiles.Where(static f => f != null).Distinct().ToList();
-        if (validSeeds.Count == 0)
-        {
-            return result;
-        }
-
-        var pathComparer = OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
-        var seedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var loadedFilesSet = new HashSet<SerializedFile>();
-        var loadedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var loadedDiskPaths = new HashSet<string>(pathComparer);
-        var resolvedDepsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var missingDepsSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var initialDiskPaths = new List<string>();
-        var searchDirectories = new HashSet<string>(pathComparer);
-
-        void TrackLoadedFile(SerializedFile sf, bool isSeed)
-        {
-            if (sf == null)
-            {
-                return;
-            }
-
-            if (loadedFilesSet.Add(sf))
-            {
-                result.AllLoadedFiles.Add(sf);
-                if (!isSeed)
-                {
-                    result.DependencyFiles.Add(sf);
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(sf.fileName))
-            {
-                loadedFileNames.Add(sf.fileName);
-                if (isSeed)
-                {
-                    seedFileNames.Add(sf.fileName);
-                }
-                else
-                {
-                    resolvedDepsSet.Add(sf.fileName);
-                }
-            }
-
-            var diskPath = ResolveExistingPath(sf.originalPath) ?? ResolveExistingPath(sf.fullName);
-            if (!string.IsNullOrWhiteSpace(diskPath))
-            {
-                var full = SafeGetFullPath(diskPath);
-                if (loadedDiskPaths.Add(full) && isSeed)
-                {
-                    initialDiskPaths.Add(full);
-                }
-
-                var dir = Path.GetDirectoryName(full);
-                if (!string.IsNullOrWhiteSpace(dir))
-                {
-                    searchDirectories.Add(dir);
-                }
-            }
-        }
-
-        // Snapshot already-loaded files so we don't needlessly reload what is already in RAM.
-        var existingSnapshot = SnapshotAssetsFiles(assetsManager);
-        var existingByFileName = new Dictionary<string, SerializedFile>(StringComparer.OrdinalIgnoreCase);
-        for (var i = 0; i < existingSnapshot.Length; i++)
-        {
-            var existing = existingSnapshot[i];
-            if (existing?.reader != null && !string.IsNullOrWhiteSpace(existing.fileName))
-            {
-                existingByFileName.TryAdd(existing.fileName, existing);
-            }
-        }
-
-        foreach (var seed in validSeeds)
-        {
-            TrackLoadedFile(seed, isSeed: true);
-        }
-
-        if (!string.IsNullOrWhiteSpace(projectRoot) && Directory.Exists(projectRoot))
-        {
-            searchDirectories.Add(SafeGetFullPath(projectRoot));
-        }
-
-        var effectiveMaxDepth = Math.Max(0, maxDepth);
-        var effectiveBudget = Math.Max(0, maxAdditionalFiles);
-        var newlyLoadedDiskFiles = 0;
-
-        bool TryLoadDependencyDiskFile(string diskPath, string? expectedFileName)
-        {
-            if (string.IsNullOrWhiteSpace(diskPath) || !File.Exists(diskPath))
-            {
-                return false;
-            }
-
-            var fullPath = SafeGetFullPath(diskPath);
-            if (loadedDiskPaths.Contains(fullPath))
-            {
-                return true;
-            }
-
-            if (newlyLoadedDiskFiles >= effectiveBudget)
-            {
-                return false;
-            }
-
-            try
-            {
-                AssetsManager.ThrowIfMemoryPressureTooHigh("scene dependency loading");
-            }
-            catch (MemoryPressureException)
-            {
-                return false;
-            }
-
-            try
-            {
-                beforeLoadFile?.Invoke(fullPath);
-                if (assetsManager.LazyLoading)
-                {
-                    assetsManager.LoadFilesForPreview(fullPath);
-                }
-                else
-                {
-                    assetsManager.LoadFiles(fullPath);
-                }
-
-                if (!string.IsNullOrWhiteSpace(expectedFileName))
-                {
-                    assetsManager.WaitForAssetsFileLoaded(expectedFileName, 3000);
-                }
-
-                newlyLoadedDiskFiles++;
-                loadedDiskPaths.Add(fullPath);
-
-                var dir = Path.GetDirectoryName(fullPath);
-                if (!string.IsNullOrWhiteSpace(dir))
-                {
-                    searchDirectories.Add(dir);
-                }
-
-                var afterSnapshot = SnapshotAssetsFiles(assetsManager);
-                for (var i = 0; i < afterSnapshot.Length; i++)
-                {
-                    var sf = afterSnapshot[i];
-                    if (sf == null)
-                    {
-                        continue;
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(sf.fileName))
-                    {
-                        existingByFileName[sf.fileName] = sf;
-                    }
-
-                    var sfOrig = ResolveExistingPath(sf.originalPath) ?? ResolveExistingPath(sf.fullName);
-                    if (!string.IsNullOrWhiteSpace(sfOrig)
-                        && string.Equals(SafeGetFullPath(sfOrig), fullPath, OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase))
-                    {
-                        TrackLoadedFile(sf, isSeed: false);
-                    }
-                    else if (!string.IsNullOrWhiteSpace(expectedFileName)
-                        && string.Equals(sf.fileName, expectedFileName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        TrackLoadedFile(sf, isSeed: false);
-                    }
-                }
-
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Scene export could not load dependency '{Path.GetFileName(fullPath)}': {ex.Message}");
-                return false;
-            }
-        }
-
-        string? TryResolveBuiltInResourceInSearchDirectories(string candidate)
-        {
-            foreach (var dir in searchDirectories)
-            {
-                if (string.IsNullOrWhiteSpace(dir))
-                {
-                    continue;
-                }
-
-                var directResources = ResolveExistingPath(Path.Combine(dir, "Resources", candidate));
-                if (!string.IsNullOrEmpty(directResources))
-                {
-                    return directResources;
-                }
-
-                try
-                {
-                    if (Directory.Exists(dir))
-                    {
-                        foreach (var dataDir in Directory.EnumerateDirectories(dir, "*_Data", SearchOption.TopDirectoryOnly))
-                        {
-                            var dataResources = ResolveExistingPath(Path.Combine(dataDir, "Resources", candidate));
-                            if (!string.IsNullOrEmpty(dataResources))
-                            {
-                                return dataResources;
-                            }
-                        }
-                    }
-                }
-                catch
-                {
-                }
-
-                // Bundles inside *_Data/StreamingAssets/... sit beneath the *_Data directory that owns Resources/.
-                try
-                {
-                    var parent = Directory.GetParent(dir);
-                    for (var depth = 0; depth < 4 && parent != null; depth++, parent = parent.Parent)
-                    {
-                        var ancestorResources = ResolveExistingPath(Path.Combine(parent.FullName, "Resources", candidate));
-                        if (!string.IsNullOrEmpty(ancestorResources))
-                        {
-                            return ancestorResources;
-                        }
-                    }
-                }
-                catch
-                {
-                }
-            }
-
-            return null;
-        }
-
-        string? ResolveCandidateDiskPath(
-            string externalName,
-            string? externalPathName,
-            Dictionary<string, string>? sqlitePathMap)
-        {
-            var leaf = NormalizeExternalLeafName(externalName);
-            var altLeaf = NormalizeExternalLeafName(externalPathName);
-
-            foreach (var candidate in new[] { leaf, altLeaf })
-            {
-                if (string.IsNullOrWhiteSpace(candidate))
-                {
-                    continue;
-                }
-
-                if (sqlitePathMap != null && sqlitePathMap.TryGetValue(candidate, out var fromSqlite) && File.Exists(fromSqlite))
-                {
-                    return fromSqlite;
-                }
-
-                if (resolveSourcePathByFileName != null)
-                {
-                    var resolved = resolveSourcePathByFileName(candidate);
-                    if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
-                    {
-                        return resolved;
-                    }
-                }
-
-                var indexedPath = assetsManager.ProjectIndex
-                    .GetHandlesForFile(candidate)
-                    .Select(static h => h?.OriginalPath)
-                    .FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
-                if (!string.IsNullOrWhiteSpace(indexedPath))
-                {
-                    return indexedPath;
-                }
-
-                foreach (var dir in searchDirectories)
-                {
-                    var direct = ResolveExistingPath(Path.Combine(dir, candidate));
-                    if (!string.IsNullOrEmpty(direct))
-                    {
-                        return direct;
-                    }
-                }
-
-                if (IsBuiltInVirtualResourceExternal(candidate))
-                {
-                    var builtInPath = TryResolveBuiltInResourceInSearchDirectories(candidate);
-                    if (!string.IsNullOrEmpty(builtInPath))
-                    {
-                        return builtInPath;
-                    }
-                }
-                else
-                {
-                    foreach (var dir in searchDirectories)
-                    {
-                        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir))
-                        {
-                            continue;
-                        }
-
-                        try
-                        {
-                            foreach (var dataDir in Directory.EnumerateDirectories(dir, "*_Data", SearchOption.TopDirectoryOnly))
-                            {
-                                var inDataDir = ResolveExistingPath(Path.Combine(dataDir, candidate));
-                                if (!string.IsNullOrEmpty(inDataDir))
-                                {
-                                    return inDataDir;
-                                }
-                            }
-                        }
-                        catch
-                        {
-                        }
-                    }
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(externalPathName) && File.Exists(externalPathName))
-            {
-                return externalPathName;
-            }
-
-            return null;
-        }
-
-        // Step 1: SQLite transitive SourceFileExternals BFS (O(1) query across entire project index).
-        Dictionary<string, string>? sqliteExternalPaths = null;
-        if (sqliteCache != null
-            && !string.IsNullOrWhiteSpace(cacheFolderPath)
-            && !string.IsNullOrWhiteSpace(cacheSignature)
-            && seedFileNames.Count > 0
-            && effectiveMaxDepth > 0)
-        {
-            var transitiveExternalNames = sqliteCache.GetTransitiveExternalFileNames(
-                cacheFolderPath,
-                cacheSignature,
-                seedFileNames,
-                effectiveMaxDepth);
-            if (transitiveExternalNames.Count > 0)
-            {
-                sqliteExternalPaths = sqliteCache.GetSourceFilePathsByNames(
-                    cacheFolderPath,
-                    cacheSignature,
-                    transitiveExternalNames);
-
-                for (var i = 0; i < transitiveExternalNames.Count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var extName = transitiveExternalNames[i];
-                    if (string.IsNullOrWhiteSpace(extName)
-                        || IsStreamingSidecarExternal(extName)
-                        || loadedFileNames.Contains(extName))
-                    {
-                        continue;
-                    }
-
-                    var isBuiltIn = IsBuiltInVirtualResourceExternal(extName);
-                    if (existingByFileName.TryGetValue(extName, out var alreadyInRam))
-                    {
-                        TrackLoadedFile(alreadyInRam, isSeed: false);
-                        continue;
-                    }
-
-                    var diskPath = ResolveCandidateDiskPath(extName, null, sqliteExternalPaths);
-                    if (!string.IsNullOrWhiteSpace(diskPath))
-                    {
-                        if (!TryLoadDependencyDiskFile(diskPath, extName) && !isBuiltIn)
-                        {
-                            missingDepsSet.Add(extName);
-                        }
-                    }
-                    else if (!isBuiltIn)
-                    {
-                        missingDepsSet.Add(extName);
-                    }
-                }
-            }
-        }
-
-        // Step 2: levelN <-> sharedassetsN pairing for all seed scene files.
-        foreach (var seed in validSeeds)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            foreach (var pairedName in GetPairedLevelSharedAssetsFileNames(seed.fileName))
-            {
-                if (loadedFileNames.Contains(pairedName))
-                {
-                    continue;
-                }
-
-                if (existingByFileName.TryGetValue(pairedName, out var alreadyLoadedPair))
-                {
-                    TrackLoadedFile(alreadyLoadedPair, isSeed: false);
-                    continue;
-                }
-
-                var pairedPath = ResolveCandidateDiskPath(pairedName, null, sqliteExternalPaths);
-                if (!string.IsNullOrWhiteSpace(pairedPath))
-                {
-                    TryLoadDependencyDiskFile(pairedPath, pairedName);
-                }
-            }
-        }
-
-        // Step 3: In-memory cycle-safe BFS over SerializedFile.m_Externals up to effectiveMaxDepth.
-        var bfsQueue = new Queue<(SerializedFile File, int Depth)>();
-        var visitedBfsFiles = new HashSet<SerializedFile>();
-        foreach (var loaded in result.AllLoadedFiles)
-        {
-            if (visitedBfsFiles.Add(loaded))
-            {
-                bfsQueue.Enqueue((loaded, 0));
-            }
-        }
-
-        while (bfsQueue.Count > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var (currentFile, depth) = bfsQueue.Dequeue();
-            if (depth >= effectiveMaxDepth || currentFile.m_Externals == null || currentFile.m_Externals.Count == 0)
-            {
-                continue;
-            }
-
-            for (var i = 0; i < currentFile.m_Externals.Count; i++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var ext = currentFile.m_Externals[i];
-                if (ext == null)
-                {
-                    continue;
-                }
-
-                var extName = NormalizeExternalLeafName(
-                    !string.IsNullOrWhiteSpace(ext.fileName) ? ext.fileName : ext.pathName);
-                if (string.IsNullOrWhiteSpace(extName) || IsStreamingSidecarExternal(extName))
-                {
-                    continue;
-                }
-
-                var isBuiltIn = IsBuiltInVirtualResourceExternal(extName);
-                if (loadedFileNames.Contains(extName))
-                {
-                    if (!seedFileNames.Contains(extName))
-                    {
-                        resolvedDepsSet.Add(extName);
-                    }
-                    missingDepsSet.Remove(extName);
-                    continue;
-                }
-
-                if (existingByFileName.TryGetValue(extName, out var alreadyLoaded))
-                {
-                    TrackLoadedFile(alreadyLoaded, isSeed: false);
-                    missingDepsSet.Remove(extName);
-                    if (visitedBfsFiles.Add(alreadyLoaded))
-                    {
-                        bfsQueue.Enqueue((alreadyLoaded, depth + 1));
-                    }
-                    continue;
-                }
-
-                var diskPath = ResolveCandidateDiskPath(extName, ext.pathName, sqliteExternalPaths);
-                if (!string.IsNullOrWhiteSpace(diskPath) && TryLoadDependencyDiskFile(diskPath, extName))
-                {
-                    missingDepsSet.Remove(extName);
-                    if (existingByFileName.TryGetValue(extName, out var newlyLoaded) && visitedBfsFiles.Add(newlyLoaded))
-                    {
-                        bfsQueue.Enqueue((newlyLoaded, depth + 1));
-                    }
-                    else
-                    {
-                        // Also enqueue any newly tracked SerializedFiles from that bundle.
-                        for (var f = 0; f < result.AllLoadedFiles.Count; f++)
-                        {
-                            var loadedSf = result.AllLoadedFiles[f];
-                            if (visitedBfsFiles.Add(loadedSf))
-                            {
-                                bfsQueue.Enqueue((loadedSf, depth + 1));
-                            }
-                        }
-                    }
-                }
-                else if (!isBuiltIn)
-                {
-                    missingDepsSet.Add(extName);
-                }
-            }
-        }
-
-        // Step 4: Addressables catalog DirectDependencyInternalIds resolution.
-        if (initialDiskPaths.Count > 0 || !string.IsNullOrWhiteSpace(projectRoot))
-        {
-            var catalogs = AddressablesCatalogDependencyResolver.LoadCatalogsForFiles(initialDiskPaths, projectRoot);
-            if (catalogs.Count > 0)
-            {
-                result.AddressablesCatalogs.AddRange(catalogs);
-            }
-
-            var remainingBudget = Math.Max(0, effectiveBudget - newlyLoadedDiskFiles);
-            if (initialDiskPaths.Count > 0 && remainingBudget > 0)
-            {
-                var addressablesDeps = AddressablesCatalogDependencyResolver.ResolveDependenciesForLoadedFiles(
-                    initialDiskPaths,
-                    result.AllLoadedFiles,
-                    loadedFileNames,
-                    maxDependencies: remainingBudget,
-                    projectRoot: projectRoot);
-
-                for (var i = 0; i < addressablesDeps.Count; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var depBundlePath = addressablesDeps[i];
-                    if (string.IsNullOrWhiteSpace(depBundlePath) || !File.Exists(depBundlePath))
-                    {
-                        continue;
-                    }
-
-                    var depLeaf = Path.GetFileName(depBundlePath);
-                    if (TryLoadDependencyDiskFile(depBundlePath, expectedFileName: null))
-                    {
-                        resolvedDepsSet.Add(depLeaf);
-                        missingDepsSet.Remove(depLeaf);
-                    }
-                }
-            }
-        }
-
-        // Reconcile any external names that got satisfied by a multi-CAB Addressables bundle load.
-        foreach (var loadedName in loadedFileNames)
-        {
-            missingDepsSet.Remove(loadedName);
-        }
-
-        result.ResolvedDependencies.AddRange(resolvedDepsSet.OrderBy(static s => s, StringComparer.Ordinal));
-        result.MissingDependencies.AddRange(missingDepsSet.OrderBy(static s => s, StringComparer.Ordinal));
-        return result;
+        return SceneDependencyLoader.Load(assetsManager, seedFiles, sqliteCache, cacheFolderPath, cacheSignature,
+            projectRoot, resolveSourcePathByFileName, beforeLoadFile, maxDepth, maxAdditionalFiles, cancellationToken);
     }
 
     public static string NormalizeExternalLeafName(string? rawName)
@@ -1332,16 +802,6 @@ public class SceneGlbExporter
         ArgumentNullException.ThrowIfNull(options);
         var sw = Stopwatch.StartNew();
         var runtimeDiagnostics = new List<ExportDiagnostic>();
-        var runtimeDiagnosticsLock = new object();
-
-        void RecordRuntimeDiagnostic(ExportDiagnostic diagnostic)
-        {
-            lock (runtimeDiagnosticsLock)
-            {
-                runtimeDiagnostics.Add(diagnostic);
-            }
-        }
-
         if (string.IsNullOrWhiteSpace(options.OutputPath))
         {
             sw.Stop();
@@ -1386,383 +846,10 @@ public class SceneGlbExporter
                 runtimeDiagnostics);
         }
 
-        string? writtenManifestPath = null;
-        try
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-
-            // 1. Optional opt-in static script-spawn resolution + pre-resolved modular stage attachments.
-            SceneScriptSpawnAnalysisResult? spawnAnalysis = options.PreComputedScriptSpawnAnalysis;
-            IReadOnlyList<SceneScriptSpawnAttachment>? spawnAttachments = options.PreResolvedScriptSpawnAttachments;
-            if (options.ResolveStaticScriptSpawns)
-            {
-                progressCallback?.Invoke(3, 100, $"Analyzing static script spawns for '{options.SceneName}'...");
-                if (spawnAnalysis == null)
-                {
-                    var analysisOptions = options.ScriptSpawnAnalysisOptions ?? new SceneScriptSpawnAnalysisOptions
-                    {
-                        IncludeInactiveGameObjects = options.IncludeInactive,
-                        MaxSpawnedInstances = options.MaxScriptSpawnInstances
-                    };
-                    spawnAnalysis = AnalyzeScriptSpawns(rootGameObjects, analysisOptions, cancellationToken);
-                }
-
-                var analyzedAttachments = spawnAnalysis.ToModelConverterAttachments();
-                if (spawnAttachments is { Count: > 0 })
-                {
-                    var merged = new List<SceneScriptSpawnAttachment>(spawnAttachments.Count + analyzedAttachments.Count);
-                    merged.AddRange(spawnAttachments);
-                    merged.AddRange(analyzedAttachments);
-                    spawnAttachments = merged;
-                }
-                else
-                {
-                    spawnAttachments = analyzedAttachments;
-                }
-            }
-
-            // 2. Collect SCENE-11 diagnostics (inactive objects, unsupported components, missing assets, externals).
-            var missingAssetsTracker = new MissingAssetTracker();
-            var unsupportedComponents = new SortedDictionary<string, int>(StringComparer.Ordinal);
-            var skippedInactiveObjects = 0;
-
-            InspectSceneForDiagnostics(
-                rootGameObjects,
-                options.IncludeInactive,
-                options.ExportCamerasAndLights,
-                unsupportedComponents,
-                missingAssetsTracker,
-                ref skippedInactiveObjects,
-                cancellationToken);
-
-            // Wrap resolvers so missing meshes/materials/textures and per-asset resolver exceptions
-            // are captured cleanly without silently aborting the scene export.
-            Func<Renderer, Mesh?> trackedMeshResolver = renderer =>
-            {
-                Mesh? resolved = null;
-                if (meshResolver != null)
-                {
-                    try
-                    {
-                        resolved = meshResolver(renderer);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        string ownerName = string.Empty;
-                        if (renderer?.m_GameObject != null && renderer.m_GameObject.TryGet(out var ownerGo) && ownerGo != null)
-                        {
-                            ownerName = ownerGo.m_Name ?? string.Empty;
-                        }
-                        RecordRuntimeDiagnostic(new ExportDiagnostic
-                        {
-                            Severity = ExportDiagnosticSeverity.Error,
-                            Outcome = ExportItemOutcome.Failed,
-                            Code = "MeshResolverError",
-                            AssetType = "Mesh",
-                            AssetName = ownerName,
-                            SourceFile = renderer?.assetsFile?.fileName ?? string.Empty,
-                            PathId = renderer?.m_PathID ?? 0,
-                            Message = $"Mesh resolver failed for renderer on '{ownerName}': {ex.Message}"
-                        });
-                    }
-                }
-                if (resolved == null && renderer != null)
-                {
-                    RecordMissingMeshIfNeeded(renderer, missingAssetsTracker);
-                }
-                return resolved;
-            };
-
-            Func<Renderer, Mesh, int, Material?> trackedMaterialResolver = (renderer, mesh, slotIndex) =>
-            {
-                Material? resolved = null;
-                if (materialResolver != null)
-                {
-                    try
-                    {
-                        resolved = materialResolver(renderer, mesh, slotIndex);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        string ownerName = string.Empty;
-                        if (renderer?.m_GameObject != null && renderer.m_GameObject.TryGet(out var ownerGo) && ownerGo != null)
-                        {
-                            ownerName = ownerGo.m_Name ?? string.Empty;
-                        }
-                        RecordRuntimeDiagnostic(new ExportDiagnostic
-                        {
-                            Severity = ExportDiagnosticSeverity.Error,
-                            Outcome = ExportItemOutcome.Failed,
-                            Code = "MaterialResolverError",
-                            AssetType = "Material",
-                            AssetName = ownerName,
-                            SourceFile = renderer?.assetsFile?.fileName ?? string.Empty,
-                            PathId = renderer?.m_PathID ?? 0,
-                            FieldOrResource = string.Create(CultureInfo.InvariantCulture, $"m_Materials[{slotIndex}]"),
-                            Message = $"Material resolver failed for slot {slotIndex} on '{ownerName}': {ex.Message}"
-                        });
-                    }
-                }
-                if (resolved == null && renderer != null)
-                {
-                    RecordMissingMaterialIfNeeded(renderer, slotIndex, missingAssetsTracker);
-                }
-                return resolved;
-            };
-
-            Func<Material, string, PPtr<Texture>?, Texture2D?> trackedTextureResolver = (material, propName, texPtr) =>
-            {
-                Texture2D? resolved = null;
-                if (textureResolver != null)
-                {
-                    try
-                    {
-                        resolved = textureResolver(material, propName, texPtr);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        RecordRuntimeDiagnostic(new ExportDiagnostic
-                        {
-                            Severity = ExportDiagnosticSeverity.Error,
-                            Outcome = ExportItemOutcome.Failed,
-                            Code = "TextureResolverError",
-                            AssetType = "Texture2D",
-                            AssetName = material?.m_Name ?? string.Empty,
-                            SourceFile = material?.assetsFile?.fileName ?? string.Empty,
-                            PathId = texPtr?.m_PathID ?? material?.m_PathID ?? 0,
-                            FieldOrResource = propName ?? string.Empty,
-                            Message = $"Texture resolver failed for '{material?.m_Name}'.'{propName}': {ex.Message}"
-                        });
-                    }
-                }
-                if (resolved == null && texPtr != null && !texPtr.IsNull && !texPtr.TryGet(out _))
-                {
-                    var sourceFile = ResolvePPtrSourceFileName(material?.assetsFile, texPtr.m_FileID);
-                    missingAssetsTracker.Add("Texture", texPtr.m_PathID, sourceFile, material?.m_Name ?? string.Empty);
-                }
-                return resolved;
-            };
-
-            progressCallback?.Invoke(8, 100, $"Converting scene '{options.SceneName}'...");
-            var effectiveMaxSpawnInstances = spawnAttachments is { Count: > 0 }
-                ? Math.Max(options.MaxScriptSpawnInstances, spawnAttachments.Count)
-                : options.MaxScriptSpawnInstances;
-            var conversionOptions = new SceneConversionOptions
-            {
-                SelectedClips = options.SelectedClips,
-                LodExportMode = options.LodMode,
-                IncludeCamerasAndLights = options.ExportCamerasAndLights,
-                SkipDisabledCamerasAndLights = options.SkipDisabledRenderers,
-                IncludeNodeProvenanceExtras = true,
-                HideAuxiliaryAndShadowOnlyRenderers = options.HideAuxiliaryAndShadowOnlyRenderers,
-                ScriptSpawnAttachments = spawnAttachments,
-                MaxScriptSpawnInstances = effectiveMaxSpawnInstances,
-                EnableTempSpillStorage = true
-            };
-
-            var terrainAuxTextures = new List<ImportedTexture>();
-            using var terrainAuxScope = TerrainMeshConverter.PushAuxiliaryTextureSink(terrainAuxTextures);
-            using var converted = ModelConverter.CreateForScene(
-                sceneName: options.SceneName,
-                rootGameObjects: rootGameObjects,
-                imageFormat: options.ImageFormat,
-                includeInactive: options.IncludeInactive,
-                includeAnimations: options.IncludeAnimations,
-                textureResolver: trackedTextureResolver,
-                progressCallback: (done, total, status) =>
-                {
-                    var pct = total > 0 ? 8 + (int)((double)done / total * 72.0) : 45;
-                    progressCallback?.Invoke(Math.Clamp(pct, 8, 80), 100, status);
-                },
-                cancellationToken: cancellationToken,
-                meshResolver: trackedMeshResolver,
-                materialResolver: trackedMaterialResolver,
-                skipDisabledRenderers: options.SkipDisabledRenderers,
-                sceneOptions: conversionOptions);
-            terrainAuxScope.Dispose();
-            if (terrainAuxTextures.Count > 0)
-            {
-                var existingTexNames = new HashSet<string>(
-                    converted.TextureList.Where(static t => !string.IsNullOrEmpty(t?.Name)).Select(static t => t.Name),
-                    StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < terrainAuxTextures.Count; i++)
-                {
-                    var auxTex = terrainAuxTextures[i];
-                    if (auxTex != null && !string.IsNullOrEmpty(auxTex.Name) && existingTexNames.Add(auxTex.Name))
-                    {
-                        converted.TextureList.Add(auxTex);
-                    }
-                }
-            }
-            converted.IncludeSelectedAssets(options.SelectedMaterials, options.SelectedTextures, cancellationToken);
-
-            ReleaseProcessedSceneMeshes(rootGameObjects, options.SceneSerializedFiles);
-            options.OnConversionCompleted?.Invoke();
-            if (conversionOptions.EnableTempSpillStorage)
-            {
-                SkiaSharp.SKGraphics.PurgeAllCaches();
-                System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            progressCallback?.Invoke(85, 100, $"Writing {Path.GetFileName(fullOutputPath)} with glTF instancing...");
-
-            var gltfExporter = new GltfExporter(
-                binary: options.Binary,
-                scaleFactor: options.ScaleFactor,
-                exportSkins: options.ExportSkins,
-                exportAnimations: options.IncludeAnimations,
-                exportBlendShape: options.ExportBlendShape,
-                enableInstancing: options.EnableInstancing)
-            {
-                ReleaseImportedBuffersAfterEncode = true
-            };
-            gltfExporter.Export(converted, fullOutputPath);
-            var stats = gltfExporter.LastExportStats;
-            converted.Dispose();
-
-            List<ExportDiagnostic> capturedRuntimeDiagnostics;
-            lock (runtimeDiagnosticsLock)
-            {
-                capturedRuntimeDiagnostics = new List<ExportDiagnostic>(runtimeDiagnostics);
-            }
-
-            var computedManifest = BuildSceneExportManifest(
-                options,
-                fullOutputPath,
-                rootGameObjects,
-                converted,
-                stats,
-                skippedInactiveObjects,
-                missingAssetsTracker,
-                unsupportedComponents,
-                spawnAnalysis,
-                capturedRuntimeDiagnostics,
-                out var outcomeStatus,
-                out var reportDiagnostics,
-                out var skippedCount,
-                out var partialCount,
-                out var failedCount);
-
-            SceneExportManifest? manifest = null;
-            if (options.WriteManifest)
-            {
-                progressCallback?.Invoke(94, 100, "Writing scene reconstruction manifest (.manifest.json)...");
-                manifest = computedManifest;
-                var manifestPath = GetManifestPathForOutput(fullOutputPath);
-                try
-                {
-                    using var manifestStream = new FileStream(
-                        manifestPath,
-                        FileMode.Create,
-                        FileAccess.Write,
-                        FileShare.None,
-                        bufferSize: 64 * 1024,
-                        FileOptions.SequentialScan);
-                    JsonSerializer.Serialize(manifestStream, manifest, ManifestJsonOptions);
-                }
-                catch
-                {
-                    TryDeletePartialFile(manifestPath);
-                    throw;
-                }
-                writtenManifestPath = manifestPath;
-            }
-
-            sw.Stop();
-            progressCallback?.Invoke(100, 100, "Scene export complete.");
-            var shaderFallbackCount = computedManifest.ShaderResolutions.Count(static r => r.RequiresFallbackDiagnostic);
-            var summary = BuildRichSummaryMessage(
-                Path.GetFileName(fullOutputPath),
-                stats,
-                converted.SkippedLodRendererCount,
-                converted.HiddenAuxiliaryRendererCount,
-                converted.AttachedScriptSpawnCount,
-                shaderFallbackCount,
-                writtenManifestPath);
-
-            var exportedCount = Math.Max(1, stats.TotalNodes > 0 ? stats.TotalNodes : rootGameObjects.Count);
-            var report = BuildSceneExportReport(
-                options,
-                fullOutputPath,
-                outcomeStatus,
-                sw.ElapsedMilliseconds,
-                exportedCount: exportedCount,
-                skippedCount: skippedCount,
-                partialCount: partialCount,
-                failedCount: failedCount,
-                cancelledCount: 0,
-                missingDependencies: computedManifest.MissingDependencies,
-                diagnostics: reportDiagnostics);
-
-            return new SceneGlbExportResult
-            {
-                Success = true,
-                Status = outcomeStatus,
-                IsPartial = outcomeStatus == ExportOutcomeStatus.Partial,
-                OutputPath = fullOutputPath,
-                ManifestPath = writtenManifestPath,
-                Manifest = manifest,
-                SceneName = options.SceneName,
-                RootGameObjectCount = rootGameObjects.Count,
-                SkippedLodRendererCount = converted.SkippedLodRendererCount,
-                HiddenAuxiliaryRendererCount = converted.HiddenAuxiliaryRendererCount,
-                AttachedScriptSpawnCount = converted.AttachedScriptSpawnCount,
-                SkippedInactiveObjectCount = skippedInactiveObjects,
-                Stats = stats,
-                Report = report,
-                SummaryMessage = summary
-            };
-        }
-        catch (OperationCanceledException)
-        {
-            sw.Stop();
-            TryDeletePartialFile(fullOutputPath);
-            if (!string.IsNullOrEmpty(writtenManifestPath))
-            {
-                TryDeletePartialFile(writtenManifestPath);
-            }
-            if (options.ThrowOnCancellation)
-            {
-                throw;
-            }
-
-            List<ExportDiagnostic> capturedRuntimeDiagnostics;
-            lock (runtimeDiagnosticsLock)
-            {
-                capturedRuntimeDiagnostics = new List<ExportDiagnostic>(runtimeDiagnostics);
-            }
-            return BuildSceneCancelledResult(
-                options,
-                fullOutputPath,
-                rootGameObjects.Count,
-                sw.ElapsedMilliseconds,
-                capturedRuntimeDiagnostics);
-        }
-        catch (Exception ex)
-        {
-            sw.Stop();
-            TryDeletePartialFile(fullOutputPath);
-            if (!string.IsNullOrEmpty(writtenManifestPath))
-            {
-                TryDeletePartialFile(writtenManifestPath);
-            }
-
-            List<ExportDiagnostic> capturedRuntimeDiagnostics;
-            lock (runtimeDiagnosticsLock)
-            {
-                capturedRuntimeDiagnostics = new List<ExportDiagnostic>(runtimeDiagnostics);
-            }
-            return BuildSceneFailureResult(
-                options,
-                fullOutputPath,
-                rootGameObjects.Count,
-                ex.Message,
-                "SceneExportError",
-                sw.ElapsedMilliseconds,
-                capturedRuntimeDiagnostics);
-        }
+        var resources = new SceneResourceResolvers(meshResolver, materialResolver, textureResolver, runtimeDiagnostics);
+        var session = new SceneExportSession(this, rootGameObjects, options, fullOutputPath,
+            resources, progressCallback, cancellationToken, sw);
+        return session.Run();
     }
 
     private static SceneExportManifest BuildSceneExportManifest(
@@ -2721,7 +1808,7 @@ public class SceneGlbExporter
         }
     }
 
-    private static SerializedFile[] SnapshotAssetsFiles(AssetsManager? manager)
+    internal static SerializedFile[] SnapshotAssetsFiles(AssetsManager? manager)
     {
         if (manager == null)
         {
@@ -2734,44 +1821,15 @@ public class SceneGlbExporter
         }
     }
 
-    private static bool IsStreamingSidecarExternal(string fileName)
+    internal static bool IsStreamingSidecarExternal(string fileName)
     {
         return fileName.EndsWith(".resS", StringComparison.OrdinalIgnoreCase)
             || fileName.EndsWith(".resource", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsBuiltInVirtualResourceExternal(string fileName)
+    internal static bool IsBuiltInVirtualResourceExternal(string fileName)
     {
-        return UnityBuiltInVirtualResources.Contains(fileName);
-    }
-
-    private static string? ResolveExistingPath(string? candidate)
-    {
-        if (string.IsNullOrWhiteSpace(candidate))
-        {
-            return null;
-        }
-
-        try
-        {
-            return File.Exists(candidate) ? candidate : null;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private static string SafeGetFullPath(string path)
-    {
-        try
-        {
-            return Path.GetFullPath(path);
-        }
-        catch
-        {
-            return path;
-        }
+        return SceneDependencyDiskPathCache.IsBuiltInUnityVirtualResourceName(fileName);
     }
 
     private static List<GameObject> CollectDistinctRoots(IReadOnlyList<SerializedFile> files, bool includeInactive)
