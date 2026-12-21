@@ -11,7 +11,6 @@ using Avalonia.Data.Converters;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Media.Immutable;
-using Avalonia.Platform.Storage;
 using SkiaSharp;
 
 namespace AssetStudio.Avalonia.Controls;
@@ -56,10 +55,15 @@ public sealed partial class MaterialEditorPanel : UserControl
             return decoded;
         });
 
+    public IDialogService? DialogService { get; set; }
+
     public MaterialEditorPanel()
     {
         InitializeComponent();
     }
+
+    private IDialogService ResolveDialogService()
+        => DialogService ?? new AvaloniaDialogService(() => TopLevel.GetTopLevel(this) as Window);
 
     protected override void OnDataContextChanged(EventArgs e)
     {
@@ -114,69 +118,43 @@ public sealed partial class MaterialEditorPanel : UserControl
 
     private async Task<string?> PickImportJsonFileAsync(string title)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = title,
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await ResolveDialogService().PickOpenFilesAsync(new FilePickerRequest(
+            title: title,
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Material Patch JSON") { Patterns = new[] { "*.json" } },
-                FilePickerFileTypes.All
-            }
-        });
+                new FileTypeFilterSpec("Material Patch JSON", "*.json"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
 
-        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+        return files.Count > 0 ? files[0] : null;
     }
 
-    private async Task<string?> PickExportJsonFileAsync(string title, string suggestedFileName)
+    private Task<string?> PickExportJsonFileAsync(string title, string suggestedFileName)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
-        {
-            Title = title,
-            SuggestedFileName = suggestedFileName,
-            DefaultExtension = "json",
-            FileTypeChoices = new[]
+        return ResolveDialogService().PickSaveFileAsync(new SaveFilePickerRequest(
+            title: title,
+            suggestedFileName: suggestedFileName,
+            defaultExtension: "json",
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Material Patch JSON") { Patterns = new[] { "*.json" } },
-                FilePickerFileTypes.All
-            }
-        });
-
-        return file?.Path.LocalPath;
+                new FileTypeFilterSpec("Material Patch JSON", "*.json"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
     }
 
     private async Task<string?> PickReplacementImageFileAsync(string title)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = title,
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await ResolveDialogService().PickOpenFilesAsync(new FilePickerRequest(
+            title: title,
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Image Files") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp" } },
-                FilePickerFileTypes.All
-            }
-        });
+                new FileTypeFilterSpec("Image Files", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
 
-        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+        return files.Count > 0 ? files[0] : null;
     }
 
     private static Task<(byte[]? ThumbnailPng, int Width, int Height)?> DecodeLocalReplacementThumbnailAsync(string filePath)

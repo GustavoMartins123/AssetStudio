@@ -3,22 +3,24 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.IO;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
-using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Data.Converters;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
-using Avalonia.Platform.Storage;
-using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
 public partial class ProjectManagerWindow : Window
 {
+    private readonly IDialogService _dialogService;
+    private readonly ApplicationCompositionRoot? _compositionRoot;
+    private readonly Action? _onOpenedStartupUpdateCheck;
+    private readonly Func<ProjectManagerWindow, ProjectLaunchContext?, bool>? _navigateToMainWindow;
     private bool _isLaunchingMainWindow;
 
     public ProjectManagerWindow()
@@ -28,13 +30,13 @@ public partial class ProjectManagerWindow : Window
 
     public ProjectManagerWindow(string? initialSelectedProjectId, bool autoRefresh = true)
         : this(
-            new ProjectManagerViewModel(
-                store: ProjectManagerStore.Shared,
-                dispatchToUi: action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background),
-                updateState: (Application.Current as App)?.UpdateViewModel,
-                unexpectedErrors: UnexpectedErrorDialog.Errors),
+            CreateDefaultViewModel(out var resolvedRoot),
             initialSelectedProjectId,
-            autoRefresh)
+            autoRefresh,
+            dialogService: null,
+            compositionRoot: resolvedRoot,
+            onOpenedStartupUpdateCheck: null,
+            navigateToMainWindow: null)
     {
     }
 
@@ -43,9 +45,35 @@ public partial class ProjectManagerWindow : Window
     {
     }
 
-    public ProjectManagerWindow(ProjectManagerViewModel viewModel, string? initialSelectedProjectId, bool autoRefresh = true)
+    public ProjectManagerWindow(
+        ProjectManagerViewModel viewModel,
+        string? initialSelectedProjectId,
+        bool autoRefresh = true)
+        : this(
+            viewModel,
+            initialSelectedProjectId,
+            autoRefresh,
+            dialogService: null,
+            compositionRoot: null,
+            onOpenedStartupUpdateCheck: null,
+            navigateToMainWindow: null)
+    {
+    }
+
+    internal ProjectManagerWindow(
+        ProjectManagerViewModel viewModel,
+        string? initialSelectedProjectId,
+        bool autoRefresh,
+        IDialogService? dialogService,
+        ApplicationCompositionRoot? compositionRoot,
+        Action? onOpenedStartupUpdateCheck,
+        Func<ProjectManagerWindow, ProjectLaunchContext?, bool>? navigateToMainWindow)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _compositionRoot = compositionRoot ?? App.TryGetCompositionRoot();
+        _dialogService = dialogService ?? _compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
+        _onOpenedStartupUpdateCheck = onOpenedStartupUpdateCheck;
+        _navigateToMainWindow = navigateToMainWindow;
         InitializeComponent();
 
         try
@@ -81,10 +109,29 @@ public partial class ProjectManagerWindow : Window
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
-        if (Application.Current is App app)
+        if (_onOpenedStartupUpdateCheck != null)
         {
-            app.EnsureStartupUpdateCheckStarted();
+            _onOpenedStartupUpdateCheck();
         }
+        else
+        {
+            App.TryEnsureStartupUpdateCheckStarted();
+        }
+    }
+
+    private static ProjectManagerViewModel CreateDefaultViewModel(out ApplicationCompositionRoot? compositionRoot)
+    {
+        compositionRoot = App.TryGetCompositionRoot();
+        if (compositionRoot != null)
+        {
+            return compositionRoot.CreateProjectManagerViewModel();
+        }
+
+        return new ProjectManagerViewModel(
+            store: new ProjectManagerStore(),
+            dispatchToUi: action => AvaloniaUiDispatcher.Instance.Post(action, UiDispatchPriority.Background),
+            updateState: null,
+            unexpectedErrors: UnexpectedErrorDialog.Errors);
     }
 
     protected override void OnClosed(EventArgs e)
@@ -126,7 +173,9 @@ public partial class ProjectManagerWindow : Window
 
     private async Task<ManagedProject?> ShowProjectEditorAsync(ManagedProject? project)
     {
-        var editor = new ProjectEditorWindow(ViewModel.Store, project);
+        var editor = _compositionRoot != null && ReferenceEquals(ViewModel.Store, _compositionRoot.ProjectManagerStore)
+            ? _compositionRoot.CreateProjectEditorWindow(project)
+            : new ProjectEditorWindow(ViewModel.Store, project);
         return await editor.ShowDialog<ManagedProject?>(this);
     }
 
@@ -144,28 +193,15 @@ public partial class ProjectManagerWindow : Window
 
     private async Task<string?> PickIl2CppDumperPathAsync()
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = "Select Il2CppDumper executable",
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest(
+            title: "Select Il2CppDumper executable",
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Executables")
-                {
-                    Patterns = new[] { "*.exe", "*" }
-                }
-            }
-        });
+                new FileTypeFilterSpec("Executables", "*.exe", "*")
+            }));
 
-        return files == null || files.Count == 0
-            ? null
-            : files[0].Path.LocalPath;
+        return files.Count == 0 ? null : files[0];
     }
 
     private void LaunchMainWindow(ProjectLaunchContext? context)
@@ -178,9 +214,9 @@ public partial class ProjectManagerWindow : Window
         _isLaunchingMainWindow = true;
         try
         {
-            if (Application.Current is App app)
+            if (_navigateToMainWindow != null)
             {
-                if (!app.NavigateToMainWindow(this, context))
+                if (!_navigateToMainWindow(this, context))
                 {
                     _isLaunchingMainWindow = false;
                     ViewModel.CancelLaunch();
@@ -188,9 +224,17 @@ public partial class ProjectManagerWindow : Window
                 return;
             }
 
-            var mainWindow = context == null ? new MainWindow() : new MainWindow(context);
+            if (App.TryNavigateFromProjectManagerToMainWindow(this, context))
+            {
+                return;
+            }
 
-            if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+            var mainWindow = _compositionRoot != null
+                ? new MainWindow(_compositionRoot, context)
+                : (context == null ? new MainWindow() : new MainWindow(context));
+
+            var desktop = App.TryGetDesktopLifetime();
+            if (desktop != null)
             {
                 desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;
                 desktop.MainWindow = mainWindow;

@@ -9,7 +9,7 @@ namespace AssetStudio.Avalonia;
 public partial class AppUpdateDialog : Window
 {
     public AppUpdateDialog()
-        : this(new AppUpdateViewModel())
+        : this(App.TryGetCompositionRoot()?.EnsureUpdateViewModel() ?? new AppUpdateViewModel())
     {
     }
 

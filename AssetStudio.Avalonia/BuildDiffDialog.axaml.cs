@@ -1,22 +1,47 @@
 using System;
 using System.IO;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia;
 
 public sealed partial class BuildDiffDialog : Window
 {
+    private readonly IDialogService _dialogService;
+
     public BuildDiffDialog()
-        : this(new BuildDiffDialogViewModel())
+        : this(new BuildDiffDialogViewModel(), dialogService: null, compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal BuildDiffDialog(ApplicationCompositionRoot compositionRoot, BuildDiffDialogViewModel? viewModel)
+        : this(
+            viewModel ?? new BuildDiffDialogViewModel(),
+            dialogService: null,
+            compositionRoot: compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot)))
     {
     }
 
     public BuildDiffDialog(BuildDiffDialogViewModel viewModel)
+        : this(viewModel, dialogService: null, compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal BuildDiffDialog(BuildDiffDialogViewModel viewModel, IDialogService? dialogService)
+        : this(viewModel, dialogService, compositionRoot: null)
+    {
+    }
+
+    private BuildDiffDialog(
+        BuildDiffDialogViewModel viewModel,
+        IDialogService? dialogService,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
         InitializeComponent();
         DataContext = ViewModel;
 
@@ -43,75 +68,44 @@ public sealed partial class BuildDiffDialog : Window
         Close();
     }
 
-    private async Task<string?> PickFolderAsync(string side, string suggestedPath)
+    private Task<string?> PickFolderAsync(string side, string suggestedPath)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var options = new FolderPickerOpenOptions
-        {
-            Title = $"Select {side} Build Folder",
-            AllowMultiple = false,
-            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedPath)
-        };
-
-        var folders = await topLevel.StorageProvider.OpenFolderPickerAsync(options);
-        if (folders == null || folders.Count == 0)
-        {
-            return null;
-        }
-
-        return folders[0].Path.LocalPath;
+        return _dialogService.PickOpenFolderAsync(new FolderPickerRequest(
+            title: $"Select {side} Build Folder",
+            allowMultiple: false,
+            suggestedStartDirectory: ResolveStartDirectory(suggestedPath)));
     }
 
     private async Task<string?> PickSnapshotAsync(string side, string suggestedPath)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
+        var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest(
+            title: $"Select {side} Build Snapshot",
+            allowMultiple: false,
+            suggestedStartDirectory: ResolveStartDirectory(suggestedPath),
+            fileTypeFilters: new[]
+            {
+                new FileTypeFilterSpec("Build Snapshot (JSON)", "*.json")
+            }));
 
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = $"Select {side} Build Snapshot",
-            AllowMultiple = false,
-            FileTypeFilter = new[] { new FilePickerFileType("Build Snapshot (JSON)") { Patterns = new[] { "*.json" } } },
-            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedPath)
-        });
-        return files.Count > 0 ? files[0].TryGetLocalPath() : null;
+        return files.Count > 0 ? files[0] : null;
     }
 
-    private async Task<string?> PickExportFileAsync(string suggestedFileName, string extension)
+    private Task<string?> PickExportFileAsync(string suggestedFileName, string extension)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
         var cleanExt = (extension ?? string.Empty).Trim().TrimStart('.');
         var fileType = string.Equals(cleanExt, "json", StringComparison.OrdinalIgnoreCase)
-            ? new FilePickerFileType("JSON Report") { Patterns = new[] { "*.json" } }
-            : new FilePickerFileType("CSV Report") { Patterns = new[] { "*.csv" } };
+            ? new FileTypeFilterSpec("JSON Report", "*.json")
+            : new FileTypeFilterSpec("CSV Report", "*.csv");
 
-        var options = new FilePickerSaveOptions
-        {
-            Title = $"Export Build Diff ({cleanExt.ToUpperInvariant()})",
-            SuggestedFileName = suggestedFileName,
-            DefaultExtension = cleanExt,
-            ShowOverwritePrompt = true,
-            FileTypeChoices = new[] { fileType }
-        };
-
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(options);
-        return file?.Path.LocalPath;
+        return _dialogService.PickSaveFileAsync(new SaveFilePickerRequest(
+            title: $"Export Build Diff ({cleanExt.ToUpperInvariant()})",
+            suggestedFileName: suggestedFileName,
+            defaultExtension: cleanExt,
+            showOverwritePrompt: true,
+            fileTypeFilters: new[] { fileType }));
     }
 
-    private static async Task<IStorageFolder?> TryGetStartFolderAsync(TopLevel topLevel, string? path)
+    private static string? ResolveStartDirectory(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -122,9 +116,7 @@ public sealed partial class BuildDiffDialog : Window
         {
             var absolute = Path.GetFullPath(path);
             var directory = File.Exists(absolute) ? Path.GetDirectoryName(absolute) : absolute;
-            return directory != null && Directory.Exists(directory)
-                ? await topLevel.StorageProvider.TryGetFolderFromPathAsync(new Uri(directory))
-                : null;
+            return directory != null && Directory.Exists(directory) ? directory : null;
         }
         catch
         {

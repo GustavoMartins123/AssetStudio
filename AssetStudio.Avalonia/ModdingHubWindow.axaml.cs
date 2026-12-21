@@ -1,27 +1,70 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Linq;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
-using Avalonia.Platform.Storage;
-using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
 public sealed partial class ModdingHubWindow : Window
 {
+    private readonly IDialogService _dialogService;
+    private readonly IUiDispatcher _uiDispatcher;
+    private readonly IProcessLauncher _processLauncher;
+
     public ModdingHubWindow()
-        : this(new ModdingHubViewModel())
+        : this(
+            App.TryGetCompositionRoot()?.CreateModdingHubViewModel() ?? new ModdingHubViewModel(),
+            dialogService: null,
+            uiDispatcher: App.TryGetCompositionRoot()?.UiDispatcher,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal ModdingHubWindow(ApplicationCompositionRoot compositionRoot, ModdingHubViewModel? viewModel)
+        : this(
+            viewModel ?? (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).CreateModdingHubViewModel(),
+            dialogService: null,
+            uiDispatcher: (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).UiDispatcher,
+            processLauncher: compositionRoot.ProcessLauncher,
+            compositionRoot: compositionRoot)
     {
     }
 
     public ModdingHubWindow(ModdingHubViewModel viewModel)
+        : this(
+            viewModel,
+            dialogService: null,
+            uiDispatcher: App.TryGetCompositionRoot()?.UiDispatcher,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal ModdingHubWindow(
+        ModdingHubViewModel viewModel,
+        IDialogService? dialogService,
+        IUiDispatcher? uiDispatcher = null,
+        IProcessLauncher? processLauncher = null)
+        : this(viewModel, dialogService, uiDispatcher, processLauncher, compositionRoot: null)
+    {
+    }
+
+    private ModdingHubWindow(
+        ModdingHubViewModel viewModel,
+        IDialogService? dialogService,
+        IUiDispatcher? uiDispatcher,
+        IProcessLauncher? processLauncher,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
+        _uiDispatcher = uiDispatcher ?? AvaloniaUiDispatcher.Instance;
+        _processLauncher = processLauncher ?? SystemProcessLauncher.Instance;
         InitializeComponent();
         DataContext = ViewModel;
 
@@ -32,7 +75,7 @@ public sealed partial class ModdingHubWindow : Window
         ViewModel.ShowMessageAsync = ShowMessageAsync;
         ViewModel.ShowErrorAsync = ShowErrorAsync;
         ViewModel.OpenFolderInShell = OpenFolderInShell;
-        ViewModel.DispatchToUi = action => Dispatcher.UIThread.Post(action);
+        ViewModel.DispatchToUi = action => _uiDispatcher.Post(action);
         ViewModel.RequestClose += OnRequestClose;
     }
 
@@ -75,72 +118,36 @@ public sealed partial class ModdingHubWindow : Window
 
     private async Task<string?> PickModPackageAsync()
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = "Select Mod Patch Package (.asmod / .zip)",
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest(
+            title: "Select Mod Patch Package (.asmod / .zip)",
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("AssetStudio Mod Package") { Patterns = new[] { "*.asmod", "*.zip" } },
-                FilePickerFileTypes.All
-            }
-        });
+                new FileTypeFilterSpec("AssetStudio Mod Package", "*.asmod", "*.zip"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
 
-        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+        return files.Count > 0 ? files[0] : null;
     }
 
-    private async Task<IReadOnlyList<string>> PickMultipleModPackagesAsync()
+    private Task<IReadOnlyList<string>> PickMultipleModPackagesAsync()
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return Array.Empty<string>();
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = "Select Two or More Mod Patch Packages (.asmod / .zip) to Check Conflicts",
-            AllowMultiple = true,
-            FileTypeFilter = new[]
+        return _dialogService.PickOpenFilesAsync(new FilePickerRequest(
+            title: "Select Two or More Mod Patch Packages (.asmod / .zip) to Check Conflicts",
+            allowMultiple: true,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("AssetStudio Mod Package") { Patterns = new[] { "*.asmod", "*.zip" } },
-                FilePickerFileTypes.All
-            }
-        });
-
-        if (files == null || files.Count == 0)
-        {
-            return Array.Empty<string>();
-        }
-
-        return files
-            .Select(static f => f.Path.LocalPath)
-            .Where(static p => !string.IsNullOrWhiteSpace(p))
-            .ToArray();
+                new FileTypeFilterSpec("AssetStudio Mod Package", "*.asmod", "*.zip"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
     }
 
-    private async Task<string?> PickFolderAsync(string title, string? suggestedDirectory)
+    private Task<string?> PickFolderAsync(string title, string? suggestedDirectory)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var folders = await topLevel.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-        {
-            Title = title,
-            AllowMultiple = false,
-            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedDirectory)
-        });
-
-        return folders != null && folders.Count > 0 ? folders[0].Path.LocalPath : null;
+        return _dialogService.PickOpenFolderAsync(new FolderPickerRequest(
+            title: title,
+            allowMultiple: false,
+            suggestedStartDirectory: suggestedDirectory));
     }
 
     private Task<bool> ConfirmActionAsync(string title, string message)
@@ -158,37 +165,8 @@ public sealed partial class ModdingHubWindow : Window
         await MessageBox.ShowDialogAsync(this, vm);
     }
 
-    private static void OpenFolderInShell(string path)
+    private void OpenFolderInShell(string path)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        }
-        catch
-        {
-        }
-    }
-
-    private static async Task<IStorageFolder?> TryGetStartFolderAsync(TopLevel topLevel, string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            var absolute = Path.GetFullPath(path).Replace('\\', '/');
-            if (!absolute.StartsWith("/", StringComparison.Ordinal))
-            {
-                absolute = "/" + absolute;
-            }
-
-            return await topLevel.StorageProvider.TryGetFolderFromPathAsync(new Uri("file://" + absolute));
-        }
-        catch
-        {
-            return null;
-        }
+        _processLauncher.OpenPathInExplorer(path);
     }
 }

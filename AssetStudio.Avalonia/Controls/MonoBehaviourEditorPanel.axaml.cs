@@ -1,10 +1,10 @@
 #nullable enable
 using System;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia.Controls;
 
@@ -12,10 +12,15 @@ public sealed partial class MonoBehaviourEditorPanel : UserControl
 {
     private MonoBehaviourEditorViewModel? _boundViewModel;
 
+    public IDialogService? DialogService { get; set; }
+
     public MonoBehaviourEditorPanel()
     {
         InitializeComponent();
     }
+
+    private IDialogService ResolveDialogService()
+        => DialogService ?? new AvaloniaDialogService(() => TopLevel.GetTopLevel(this) as Window);
 
     protected override void OnDataContextChanged(EventArgs e)
     {
@@ -64,47 +69,29 @@ public sealed partial class MonoBehaviourEditorPanel : UserControl
 
     private async Task<string?> PickImportPatchFileAsync(string title)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = title,
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await ResolveDialogService().PickOpenFilesAsync(new FilePickerRequest(
+            title: title,
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Patch Files (JSON / key=value)") { Patterns = new[] { "*.json", "*.txt", "*.cfg", "*.ini" } },
-                FilePickerFileTypes.All
-            }
-        });
+                new FileTypeFilterSpec("Patch Files (JSON / key=value)", "*.json", "*.txt", "*.cfg", "*.ini"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
 
-        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+        return files.Count > 0 ? files[0] : null;
     }
 
-    private async Task<string?> PickExportJsonFileAsync(string title, string suggestedFileName)
+    private Task<string?> PickExportJsonFileAsync(string title, string suggestedFileName)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
-        {
-            Title = title,
-            SuggestedFileName = suggestedFileName,
-            DefaultExtension = "json",
-            FileTypeChoices = new[]
+        return ResolveDialogService().PickSaveFileAsync(new SaveFilePickerRequest(
+            title: title,
+            suggestedFileName: suggestedFileName,
+            defaultExtension: "json",
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("MonoBehaviour Patch JSON") { Patterns = new[] { "*.json" } },
-                FilePickerFileTypes.All
-            }
-        });
-
-        return file?.Path.LocalPath;
+                new FileTypeFilterSpec("MonoBehaviour Patch JSON", "*.json"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
     }
 
     private async Task ShowPanelMessageAsync(string title, string message)

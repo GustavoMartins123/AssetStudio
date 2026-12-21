@@ -1,24 +1,65 @@
 #nullable enable
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia;
 
 public sealed partial class StructuredEditWorkbenchWindow : Window
 {
+    private readonly IDialogService _dialogService;
+    private readonly IProcessLauncher _processLauncher;
+
     public StructuredEditWorkbenchWindow()
-        : this(new StructuredEditWorkbenchViewModel())
+        : this(
+            new StructuredEditWorkbenchViewModel(),
+            dialogService: null,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal StructuredEditWorkbenchWindow(
+        ApplicationCompositionRoot compositionRoot,
+        StructuredEditWorkbenchViewModel? viewModel)
+        : this(
+            viewModel ?? new StructuredEditWorkbenchViewModel(),
+            dialogService: null,
+            processLauncher: (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).ProcessLauncher,
+            compositionRoot: compositionRoot)
     {
     }
 
     public StructuredEditWorkbenchWindow(StructuredEditWorkbenchViewModel viewModel)
+        : this(
+            viewModel,
+            dialogService: null,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal StructuredEditWorkbenchWindow(
+        StructuredEditWorkbenchViewModel viewModel,
+        IDialogService? dialogService,
+        IProcessLauncher? processLauncher = null)
+        : this(viewModel, dialogService, processLauncher, compositionRoot: null)
+    {
+    }
+
+    private StructuredEditWorkbenchWindow(
+        StructuredEditWorkbenchViewModel viewModel,
+        IDialogService? dialogService,
+        IProcessLauncher? processLauncher,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
+        _processLauncher = processLauncher ?? SystemProcessLauncher.Instance;
         InitializeComponent();
         DataContext = ViewModel;
 
@@ -49,37 +90,20 @@ public sealed partial class StructuredEditWorkbenchWindow : Window
 
     private async Task<string?> PickContainerFileAsync()
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = "Select Unity SerializedFile or UnityFS Bundle",
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest(
+            title: "Select Unity SerializedFile or UnityFS Bundle",
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Unity Assets & Bundles")
-                {
-                    Patterns = new[] { "*.assets", "*.bundle", "*.unity3d", "*.ab", "*.asset", "*" }
-                },
-                FilePickerFileTypes.All
-            }
-        });
+                new FileTypeFilterSpec("Unity Assets & Bundles", "*.assets", "*.bundle", "*.unity3d", "*.ab", "*.asset", "*"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
 
-        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+        return files.Count > 0 ? files[0] : null;
     }
 
-    private async Task<string?> PickOutputCopyFileAsync(string? currentOutputPath)
+    private Task<string?> PickOutputCopyFileAsync(string? currentOutputPath)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
         string? suggestedDir = !string.IsNullOrWhiteSpace(currentOutputPath)
             ? Path.GetDirectoryName(currentOutputPath)
             : (!string.IsNullOrWhiteSpace(ViewModel.ContainerFilePath)
@@ -90,66 +114,23 @@ public sealed partial class StructuredEditWorkbenchWindow : Window
             ? Path.GetFileName(currentOutputPath)
             : "edited_container";
 
-        var saved = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
-        {
-            Title = "Choose Destination for Verified Edited Copy",
-            SuggestedFileName = suggestedName,
-            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedDir),
-            ShowOverwritePrompt = true
-        });
-
-        return saved?.Path.LocalPath;
+        return _dialogService.PickSaveFileAsync(new SaveFilePickerRequest(
+            title: "Choose Destination for Verified Edited Copy",
+            suggestedFileName: suggestedName,
+            suggestedStartDirectory: suggestedDir,
+            showOverwritePrompt: true));
     }
 
-    private async Task<string?> PickJournalDirectoryAsync(string? currentDirectory)
+    private Task<string?> PickJournalDirectoryAsync(string? currentDirectory)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var folders = await topLevel.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-        {
-            Title = "Select Transaction Journal Directory",
-            AllowMultiple = false,
-            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, currentDirectory)
-        });
-
-        return folders != null && folders.Count > 0 ? folders[0].Path.LocalPath : null;
+        return _dialogService.PickOpenFolderAsync(new FolderPickerRequest(
+            title: "Select Transaction Journal Directory",
+            allowMultiple: false,
+            suggestedStartDirectory: currentDirectory));
     }
 
-    private static void OpenFolderInShell(string path)
+    private void OpenFolderInShell(string path)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        }
-        catch
-        {
-        }
-    }
-
-    private static async Task<IStorageFolder?> TryGetStartFolderAsync(TopLevel topLevel, string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            string absolute = Path.GetFullPath(path).Replace('\\', '/');
-            if (!absolute.StartsWith("/", StringComparison.Ordinal))
-            {
-                absolute = "/" + absolute;
-            }
-
-            return await topLevel.StorageProvider.TryGetFolderFromPathAsync(new Uri("file://" + absolute));
-        }
-        catch
-        {
-            return null;
-        }
+        _processLauncher.OpenPathInExplorer(path);
     }
 }

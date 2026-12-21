@@ -1,7 +1,8 @@
+#nullable enable
 using System;
-using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Updates;
@@ -54,14 +55,44 @@ internal static class AppWindowNavigation
 
 public partial class App : Application
 {
+    private readonly object _compositionLock = new();
     private int _windowTransitionGate;
     private int _startupUpdateCheckScheduled;
-    private GitHubReleaseClient? _releaseClient;
-    private AppUpdateCoordinator? _updateCoordinator;
-    private AppUpdateViewModel? _updateViewModel;
+    private ApplicationCompositionRoot? _compositionRoot;
     private AppUpdateDialog? _activeUpdateDialog;
 
+    internal ApplicationCompositionRoot CompositionRoot => EnsureCompositionRoot();
+
     internal AppUpdateViewModel UpdateViewModel => EnsureUpdateViewModel();
+
+    internal static ApplicationCompositionRoot? TryGetCompositionRoot()
+        => (Current as App)?.CompositionRoot;
+
+    internal static IClassicDesktopStyleApplicationLifetime? TryGetDesktopLifetime()
+        => Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;
+
+    internal static Window? TryGetActiveMainWindow()
+        => TryGetDesktopLifetime()?.MainWindow;
+
+    internal static void TryEnsureStartupUpdateCheckStarted()
+    {
+        if (Current is App app)
+        {
+            app.EnsureStartupUpdateCheckStarted();
+        }
+    }
+
+    internal static bool TryNavigateFromProjectManagerToMainWindow(
+        ProjectManagerWindow currentWindow,
+        ProjectLaunchContext? context)
+    {
+        if (Current is App app)
+        {
+            return app.NavigateToMainWindow(currentWindow, context);
+        }
+
+        return false;
+    }
 
     public override void Initialize()
     {
@@ -70,11 +101,15 @@ public partial class App : Application
 
     public override void OnFrameworkInitializationCompleted()
     {
+        var root = EnsureCompositionRoot();
+        MessageBox.ConfigureDispatcher(root.UiDispatcher);
+        UnexpectedErrorDialog.AttachPresenter(root.UnexpectedErrors);
+
         Dispatcher.UIThread.UnhandledException += (_, e) =>
         {
             var logPath = Program.WriteCrashLog("Dispatcher unhandled exception", e.Exception);
             e.Handled = true;
-            UnexpectedErrorDialog.Show("Dispatcher unhandled exception", e.Exception, logPath);
+            root.UnexpectedErrors.Report("Dispatcher unhandled exception", e.Exception, logPath);
         };
 
         try
@@ -105,7 +140,7 @@ public partial class App : Application
         }
 
         EnsureUpdateViewModel();
-        var coordinator = _updateCoordinator;
+        var coordinator = CompositionRoot.UpdateCoordinator;
         if (coordinator == null)
         {
             return;
@@ -126,6 +161,7 @@ public partial class App : Application
 
     internal Task ShowUpdateDialogAsync(Window? owner = null, bool checkIfIdle = false)
     {
+        var root = EnsureCompositionRoot();
         var vm = EnsureUpdateViewModel();
         vm.LoadPreferencesFromSettings();
 
@@ -134,7 +170,7 @@ public partial class App : Application
             _ = vm.CheckForUpdatesAsync();
         }
 
-        return Dispatcher.UIThread.InvokeAsync(async () =>
+        return root.UiDispatcher.InvokeAsync(async () =>
         {
             if (_activeUpdateDialog != null)
             {
@@ -149,7 +185,7 @@ public partial class App : Application
             }
 
             var resolvedOwner = owner ?? ResolveActiveDesktopWindow();
-            var dialog = new AppUpdateDialog(vm);
+            var dialog = root.CreateAppUpdateDialog();
             _activeUpdateDialog = dialog;
             try
             {
@@ -176,50 +212,57 @@ public partial class App : Application
         });
     }
 
+    private ApplicationCompositionRoot EnsureCompositionRoot()
+    {
+        lock (_compositionLock)
+        {
+            if (_compositionRoot != null)
+            {
+                return _compositionRoot;
+            }
+
+            var dispatcher = AvaloniaUiDispatcher.Instance;
+            var windowHost = new DesktopWindowInteractionHost(
+                lifetimeProvider: () => ApplicationLifetime as IClassicDesktopStyleApplicationLifetime,
+                windowProvider: ResolveActiveDesktopWindow,
+                uiDispatcher: dispatcher,
+                dialogServiceFactory: owner => new AvaloniaDialogService(owner ?? ResolveActiveDesktopWindow(), _compositionRoot));
+
+            var notifications = new AvaloniaNotificationService(ResolveActiveDesktopWindow, dispatcher);
+            var unexpectedErrors = new UnexpectedErrorPresenter(
+                uiDispatcher: dispatcher,
+                clock: SystemClock.Instance,
+                desktopLifetimeProvider: () => ApplicationLifetime as IClassicDesktopStyleApplicationLifetime,
+                compositionRootProvider: () => _compositionRoot);
+
+            _compositionRoot = new ApplicationCompositionRoot(new ApplicationCompositionOptions
+            {
+                UiDispatcher = dispatcher,
+                Clock = SystemClock.Instance,
+                FileSystem = SystemFileSystemService.Instance,
+                ProcessLauncher = SystemProcessLauncher.Instance,
+                Notifications = notifications,
+                UnexpectedErrors = unexpectedErrors,
+                WindowHost = windowHost
+            });
+
+            return _compositionRoot;
+        }
+    }
+
     private AppUpdateViewModel EnsureUpdateViewModel()
     {
-        if (_updateViewModel != null)
-        {
-            return _updateViewModel;
-        }
-
-        var environment = AppUpdateEnvironmentDetector.DetectCurrent(AppVersionInfo.Version);
-        _releaseClient = new GitHubReleaseClient(userAgentVersion: AppVersionInfo.Version);
-        _updateCoordinator = new AppUpdateCoordinator(
-            releaseClient: _releaseClient,
-            environment: environment,
-            loadSettings: static () => ProjectManagerStore.Shared.LoadGlobalSettings(),
-            saveSettings: static settings => ProjectManagerStore.Shared.SaveGlobalSettings(settings));
-
-        _updateCoordinator.StartupUpdatePromptRequested += OnStartupUpdatePromptRequested;
-
-        _updateViewModel = new AppUpdateViewModel(
-            coordinator: _updateCoordinator,
-            loadSettings: static () => ProjectManagerStore.Shared.LoadGlobalSettings(),
-            dispatchToUi: static action =>
-            {
-                if (Dispatcher.UIThread.CheckAccess())
-                {
-                    action();
-                }
-                else
-                {
-                    Dispatcher.UIThread.Post(action, DispatcherPriority.Background);
-                }
-            })
-        {
-            ShowUpdateDialogAsync = () => ShowUpdateDialogAsync(owner: null, checkIfIdle: true),
-            OpenUrlAsync = OpenExternalUrlAsync,
-            PrepareForShutdownAsync = PrepareForUpdateShutdownAsync,
-            ShutdownApplication = ShutdownForUpdate
-        };
-
-        return _updateViewModel;
+        var root = EnsureCompositionRoot();
+        return root.EnsureUpdateViewModel(
+            showUpdateDialogAsync: () => ShowUpdateDialogAsync(owner: null, checkIfIdle: true),
+            prepareForShutdownAsync: PrepareForUpdateShutdownAsync,
+            shutdownApplication: ShutdownForUpdate,
+            onStartupUpdatePromptRequested: OnStartupUpdatePromptRequested);
     }
 
     private void OnStartupUpdatePromptRequested(AppUpdateSnapshot snapshot)
     {
-        Dispatcher.UIThread.Post(() =>
+        CompositionRoot.UiDispatcher.Post(() =>
         {
             if (_activeUpdateDialog != null)
             {
@@ -227,12 +270,13 @@ public partial class App : Application
             }
 
             _ = ShowUpdateDialogAsync(owner: null, checkIfIdle: false);
-        }, DispatcherPriority.Background);
+        }, UiDispatchPriority.Background);
     }
 
     private async Task PrepareForUpdateShutdownAsync()
     {
-        await Dispatcher.UIThread.InvokeAsync(() =>
+        var root = EnsureCompositionRoot();
+        await root.UiDispatcher.InvokeAsync(() =>
         {
             if (_activeUpdateDialog != null)
             {
@@ -255,14 +299,21 @@ public partial class App : Application
                     }
                 }
             }
-        });
+        }).ConfigureAwait(false);
 
-        await Task.Run(static () => ProjectManagerStore.Shared.PrepareForApplicationShutdown()).ConfigureAwait(false);
+        await Task.Run(root.Settings.PrepareForApplicationShutdown).ConfigureAwait(false);
     }
 
     private void ShutdownForUpdate()
     {
-        Dispatcher.UIThread.Post(() =>
+        var root = EnsureCompositionRoot();
+        if (root.WindowHost != null)
+        {
+            root.WindowHost.RequestApplicationShutdown(0);
+            return;
+        }
+
+        root.UiDispatcher.Post(() =>
         {
             if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
@@ -296,40 +347,22 @@ public partial class App : Application
         return null;
     }
 
-    private static Task OpenExternalUrlAsync(string url)
-    {
-        if (string.IsNullOrWhiteSpace(url)
-            || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
-            || !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-        {
-            return Task.CompletedTask;
-        }
-
-        try
-        {
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = uri.AbsoluteUri,
-                UseShellExecute = true
-            });
-        }
-        catch
-        {
-        }
-
-        return Task.CompletedTask;
-    }
-
     private void OnDesktopExit(object? sender, ControlledApplicationLifetimeExitEventArgs e)
     {
-        if (_updateCoordinator != null)
+        ApplicationCompositionRoot? rootToDispose;
+        lock (_compositionLock)
         {
-            _updateCoordinator.StartupUpdatePromptRequested -= OnStartupUpdatePromptRequested;
+            rootToDispose = _compositionRoot;
+            _compositionRoot = null;
         }
 
-        _updateViewModel?.Dispose();
-        _updateCoordinator?.Dispose();
-        _releaseClient?.Dispose();
+        if (rootToDispose?.UpdateCoordinator != null)
+        {
+            rootToDispose.UpdateCoordinator.StartupUpdatePromptRequested -= OnStartupUpdatePromptRequested;
+        }
+
+        UnexpectedErrorDialog.AttachPresenter(null);
+        rootToDispose?.Dispose();
     }
 
     internal bool NavigateToMainWindow(ProjectManagerWindow currentWindow, ProjectLaunchContext? context)
@@ -338,7 +371,7 @@ public partial class App : Application
 
         return AppWindowNavigation.TryTransition(
             ref _windowTransitionGate,
-            createNextWindow: () => context == null ? new MainWindow() : new MainWindow(context),
+            createNextWindow: () => new MainWindow(EnsureCompositionRoot(), context),
             setMainWindow: AssignDesktopMainWindow,
             showAndActivateNextWindow: static nextWindow =>
             {
@@ -385,8 +418,13 @@ public partial class App : Application
         }
     }
 
-    private static ProjectManagerWindow CreateProjectManagerWindow(string? initialSelectedProjectId, bool autoRefresh)
+    private ProjectManagerWindow CreateProjectManagerWindow(string? initialSelectedProjectId, bool autoRefresh)
     {
-        return new ProjectManagerWindow(initialSelectedProjectId, autoRefresh);
+        EnsureUpdateViewModel();
+        return EnsureCompositionRoot().CreateProjectManagerWindow(
+            initialSelectedProjectId: initialSelectedProjectId,
+            autoRefresh: autoRefresh,
+            onOpenedStartupUpdateCheck: EnsureStartupUpdateCheckStarted,
+            navigateToMainWindow: NavigateToMainWindow);
     }
 }

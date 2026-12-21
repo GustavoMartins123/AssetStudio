@@ -1,25 +1,64 @@
 #nullable enable
 using System;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
 using Avalonia.Input;
-using Avalonia.Input.Platform;
-using Avalonia.Platform.Storage;
 using Avalonia.VisualTree;
 
 namespace AssetStudio.Avalonia;
 
 public sealed partial class StructuredInspectorWindow : Window
 {
+    private readonly IDialogService _dialogService;
+    private readonly IClipboardService _clipboardService;
+
     public StructuredInspectorWindow()
-        : this(new StructuredInspectorViewModel())
+        : this(
+            new StructuredInspectorViewModel(),
+            dialogService: null,
+            clipboardService: null,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal StructuredInspectorWindow(ApplicationCompositionRoot compositionRoot, StructuredInspectorViewModel? viewModel)
+        : this(
+            viewModel ?? new StructuredInspectorViewModel(),
+            dialogService: null,
+            clipboardService: null,
+            compositionRoot: compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot)))
     {
     }
 
     public StructuredInspectorWindow(StructuredInspectorViewModel viewModel)
+        : this(
+            viewModel,
+            dialogService: null,
+            clipboardService: null,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal StructuredInspectorWindow(
+        StructuredInspectorViewModel viewModel,
+        IDialogService? dialogService,
+        IClipboardService? clipboardService = null)
+        : this(viewModel, dialogService, clipboardService, compositionRoot: null)
+    {
+    }
+
+    private StructuredInspectorWindow(
+        StructuredInspectorViewModel viewModel,
+        IDialogService? dialogService,
+        IClipboardService? clipboardService,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
+        _clipboardService = clipboardService ?? compositionRoot?.CreateClipboardService(this) ?? new AvaloniaClipboardService(() => this);
         InitializeComponent();
         DataContext = ViewModel;
 
@@ -71,42 +110,23 @@ public sealed partial class StructuredInspectorWindow : Window
         }
     }
 
-    private async Task<bool> CopyTextToClipboardAsync(string text)
-    {
-        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
-        if (clipboard == null)
-        {
-            return false;
-        }
+    private Task<bool> CopyTextToClipboardAsync(string text)
+        => _clipboardService.SetTextAsync(text ?? string.Empty);
 
-        await clipboard.SetTextAsync(text ?? string.Empty);
-        return true;
-    }
-
-    private async Task<string?> PickSaveFileAsync(
+    private Task<string?> PickSaveFileAsync(
         string title,
         string suggestedFileName,
         string filterLabel,
         string filterPattern)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
-        {
-            Title = title,
-            SuggestedFileName = suggestedFileName,
-            FileTypeChoices = new[]
+        return _dialogService.PickSaveFileAsync(new SaveFilePickerRequest(
+            title: title,
+            suggestedFileName: suggestedFileName,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType(filterLabel) { Patterns = new[] { filterPattern } },
-                FilePickerFileTypes.All
-            }
-        });
-
-        return file?.Path.LocalPath;
+                new FileTypeFilterSpec(filterLabel, filterPattern),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
     }
 
     private async Task ShowErrorAsync(string title, string message)

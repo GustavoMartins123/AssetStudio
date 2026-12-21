@@ -1,16 +1,14 @@
 #nullable enable
 using System;
-using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Extensions;
 using Avalonia.Controls;
 using Avalonia.Data.Converters;
 using Avalonia.Media;
-using Avalonia.Platform.Storage;
-using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
@@ -140,14 +138,60 @@ public static class PluginManagerConverters
 
 public sealed partial class PluginManagerWindow : Window
 {
+    private readonly IDialogService _dialogService;
+    private readonly IUiDispatcher _uiDispatcher;
+    private readonly IProcessLauncher _processLauncher;
+
     public PluginManagerWindow()
-        : this(new PluginManagerViewModel(new PluginRuntimeManager(), initializeOnConstruct: true, ownsRuntimeManager: true))
+        : this(
+            new PluginManagerViewModel(new PluginRuntimeManager(), initializeOnConstruct: true, ownsRuntimeManager: true),
+            dialogService: null,
+            uiDispatcher: App.TryGetCompositionRoot()?.UiDispatcher,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal PluginManagerWindow(ApplicationCompositionRoot compositionRoot, PluginManagerViewModel? viewModel)
+        : this(
+            viewModel ?? new PluginManagerViewModel(new PluginRuntimeManager(), initializeOnConstruct: true, ownsRuntimeManager: true),
+            dialogService: null,
+            uiDispatcher: (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).UiDispatcher,
+            processLauncher: compositionRoot.ProcessLauncher,
+            compositionRoot: compositionRoot)
     {
     }
 
     public PluginManagerWindow(PluginManagerViewModel viewModel)
+        : this(
+            viewModel,
+            dialogService: null,
+            uiDispatcher: App.TryGetCompositionRoot()?.UiDispatcher,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal PluginManagerWindow(
+        PluginManagerViewModel viewModel,
+        IDialogService? dialogService,
+        IUiDispatcher? uiDispatcher = null,
+        IProcessLauncher? processLauncher = null)
+        : this(viewModel, dialogService, uiDispatcher, processLauncher, compositionRoot: null)
+    {
+    }
+
+    private PluginManagerWindow(
+        PluginManagerViewModel viewModel,
+        IDialogService? dialogService,
+        IUiDispatcher? uiDispatcher,
+        IProcessLauncher? processLauncher,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
+        _uiDispatcher = uiDispatcher ?? AvaloniaUiDispatcher.Instance;
+        _processLauncher = processLauncher ?? SystemProcessLauncher.Instance;
         InitializeComponent();
         DataContext = ViewModel;
 
@@ -155,13 +199,13 @@ public sealed partial class PluginManagerWindow : Window
         ViewModel.OpenFolderInShell = OpenFolderInShell;
         ViewModel.DispatchToUi = action =>
         {
-            if (Dispatcher.UIThread.CheckAccess())
+            if (_uiDispatcher.CheckAccess())
             {
                 action();
             }
             else
             {
-                Dispatcher.UIThread.Post(action);
+                _uiDispatcher.Post(action);
             }
         };
         ViewModel.RequestClose += OnRequestClose;
@@ -184,55 +228,16 @@ public sealed partial class PluginManagerWindow : Window
         Close();
     }
 
-    private async Task<string?> PickFolderAsync(string title, string? suggestedDirectory)
+    private Task<string?> PickFolderAsync(string title, string? suggestedDirectory)
     {
-        TopLevel? topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel is null)
-        {
-            return null;
-        }
-
-        var folders = await topLevel.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-        {
-            Title = title,
-            AllowMultiple = false,
-            SuggestedStartLocation = await TryGetStartFolderAsync(topLevel, suggestedDirectory)
-        });
-
-        return folders is { Count: > 0 } ? folders[0].Path.LocalPath : null;
+        return _dialogService.PickOpenFolderAsync(new FolderPickerRequest(
+            title: title,
+            allowMultiple: false,
+            suggestedStartDirectory: suggestedDirectory));
     }
 
-    private static void OpenFolderInShell(string path)
+    private void OpenFolderInShell(string path)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        }
-        catch
-        {
-        }
-    }
-
-    private static async Task<IStorageFolder?> TryGetStartFolderAsync(TopLevel topLevel, string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
-        {
-            return null;
-        }
-
-        try
-        {
-            string absolute = Path.GetFullPath(path).Replace('\\', '/');
-            if (!absolute.StartsWith("/", StringComparison.Ordinal))
-            {
-                absolute = "/" + absolute;
-            }
-
-            return await topLevel.StorageProvider.TryGetFolderFromPathAsync(new Uri("file://" + absolute));
-        }
-        catch
-        {
-            return null;
-        }
+        _processLauncher.OpenPathInExplorer(path);
     }
 }

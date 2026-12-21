@@ -1,67 +1,125 @@
+#nullable enable
 using System;
+using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using Avalonia.Controls;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia
 {
     internal static class ErrorExporter
     {
-        internal static async Task ExportErrorLog(Window window, GUILogger logger, Action<string> statusUpdate)
+        internal static string FormatErrorReport(IReadOnlyList<string> loadErrors, DateTime? timestamp = null)
         {
-            var loadErrors = logger.GetMessages(LoggerEvent.Error);
-            if (loadErrors.Length == 0)
+            ArgumentNullException.ThrowIfNull(loadErrors);
+
+            var effectiveTime = timestamp ?? DateTime.Now;
+            var sb = new StringBuilder(256 + loadErrors.Count * 64);
+            sb.AppendLine("AssetStudio error report");
+            sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Created at: {effectiveTime:yyyy-MM-dd HH:mm:ss}"));
+            sb.AppendLine();
+            sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Logged errors ({loadErrors.Count})"));
+            sb.AppendLine(new string('=', 80));
+
+            for (var i = 0; i < loadErrors.Count; i++)
             {
-                statusUpdate("No errors logged to export.");
-                return;
+                sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"[{i + 1}]"));
+                sb.AppendLine(loadErrors[i]);
+                sb.AppendLine();
             }
 
-            var topLevel = TopLevel.GetTopLevel(window);
-            if (topLevel == null) return;
+            return sb.ToString();
+        }
 
-            var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        internal static async Task<bool> ExportErrorLogAsync(
+            IDialogService dialogService,
+            ISessionLogStore logStore,
+            Action<string> statusUpdate,
+            IUiDispatcher? uiDispatcher = null,
+            IFileSystemService? fileSystem = null,
+            IClock? clock = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(logStore);
+            return await ExportErrorLogAsync(
+                dialogService,
+                () => logStore.GetMessages(LoggerEvent.Error),
+                statusUpdate,
+                uiDispatcher,
+                fileSystem,
+                clock,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        internal static async Task<bool> ExportErrorLogAsync(
+            IDialogService dialogService,
+            Func<IReadOnlyList<string>> getErrors,
+            Action<string> statusUpdate,
+            IUiDispatcher? uiDispatcher = null,
+            IFileSystemService? fileSystem = null,
+            IClock? clock = null,
+            CancellationToken cancellationToken = default)
+        {
+            ArgumentNullException.ThrowIfNull(dialogService);
+            ArgumentNullException.ThrowIfNull(getErrors);
+            ArgumentNullException.ThrowIfNull(statusUpdate);
+
+            var dispatcher = uiDispatcher ?? ImmediateUiDispatcher.Instance;
+            var fs = fileSystem ?? SystemFileSystemService.Instance;
+            var time = clock ?? SystemClock.Instance;
+
+            var loadErrors = getErrors();
+            if (loadErrors == null || loadErrors.Count == 0)
             {
-                Title = "Save error log",
-                SuggestedFileName = "errors.txt",
-                DefaultExtension = "txt",
-                ShowOverwritePrompt = true
-            });
+                dispatcher.Post(() => statusUpdate("No errors logged to export."));
+                return false;
+            }
 
-            if (file == null) return;
+            var errorReportPath = await dialogService.PickSaveFileAsync(new SaveFilePickerRequest(
+                title: "Save error log",
+                suggestedFileName: "errors.txt",
+                defaultExtension: "txt",
+                showOverwritePrompt: true)).ConfigureAwait(false);
 
-            var errorReportPath = file.Path.LocalPath;
-
-            statusUpdate("Exporting error log...");
-
-            await Task.Run(() =>
+            if (string.IsNullOrWhiteSpace(errorReportPath))
             {
-                try
-                {
-                    using (var writer = new StreamWriter(errorReportPath, false, Encoding.UTF8))
-                    {
-                        writer.WriteLine("AssetStudio error report");
-                        writer.WriteLine($"Created at: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-                        writer.WriteLine();
+                return false;
+            }
 
-                        writer.WriteLine($"Logged errors ({loadErrors.Length})");
-                        writer.WriteLine(new string('=', 80));
-                        for (int i = 0; i < loadErrors.Length; i++)
-                        {
-                            writer.WriteLine($"[{i + 1}]");
-                            writer.WriteLine(loadErrors[i]);
-                            writer.WriteLine();
-                        }
-                    }
+            dispatcher.Post(() => statusUpdate("Exporting error log..."));
 
-                    global::Avalonia.Threading.Dispatcher.UIThread.Post(() => statusUpdate($"Error log saved to {Path.GetFileName(errorReportPath)}."));
-                }
-                catch (Exception ex)
-                {
-                    global::Avalonia.Threading.Dispatcher.UIThread.Post(() => statusUpdate($"Failed to save error log: {ex.Message}"));
-                }
-            });
+            try
+            {
+                var content = FormatErrorReport(loadErrors, time.Now);
+                await fs.WriteAllTextAsync(errorReportPath, content, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+                dispatcher.Post(() => statusUpdate($"Error log saved to {Path.GetFileName(errorReportPath)}."));
+                return true;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                dispatcher.Post(() => statusUpdate($"Failed to save error log: {ex.Message}"));
+                return false;
+            }
+        }
+
+        internal static Task ExportErrorLog(Window window, GUILogger logger, Action<string> statusUpdate)
+        {
+            ArgumentNullException.ThrowIfNull(window);
+            ArgumentNullException.ThrowIfNull(logger);
+            ArgumentNullException.ThrowIfNull(statusUpdate);
+
+            return ExportErrorLogAsync(
+                new AvaloniaDialogService(window),
+                logger,
+                statusUpdate,
+                AvaloniaUiDispatcher.Instance,
+                SystemFileSystemService.Instance,
+                SystemClock.Instance);
         }
     }
 }

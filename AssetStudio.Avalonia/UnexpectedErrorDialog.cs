@@ -1,59 +1,100 @@
+#nullable enable
 using System;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
-using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
-using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
-internal static class UnexpectedErrorDialog
+public sealed class UnexpectedErrorPresenter : IUnexpectedErrorPresenter
 {
-    private static UnexpectedErrorSession? _session;
-    private static UnexpectedErrorWindow? _activeWindow;
+    private readonly IUiDispatcher _uiDispatcher;
+    private readonly IClock _clock;
+    private readonly Action<string, Exception> _writeCrashLog;
+    private readonly Func<IClassicDesktopStyleApplicationLifetime?> _desktopLifetimeProvider;
+    private readonly Func<ApplicationCompositionRoot?>? _compositionRootProvider;
+    private readonly UnexpectedErrorSession _session;
+    private UnexpectedErrorWindow? _activeWindow;
 
-    public static UnexpectedErrorViewModel Errors => Session.Errors;
+    public UnexpectedErrorPresenter(
+        IUiDispatcher? uiDispatcher = null,
+        IClock? clock = null,
+        Func<UnexpectedErrorViewModel, bool>? openWindow = null,
+        Action? activateWindow = null,
+        Action<string, Exception>? writeCrashLog = null,
+        UnexpectedErrorViewModel? viewModel = null,
+        Func<IClassicDesktopStyleApplicationLifetime?>? desktopLifetimeProvider = null,
+        Func<ApplicationCompositionRoot?>? compositionRootProvider = null)
+    {
+        _uiDispatcher = uiDispatcher ?? AvaloniaUiDispatcher.Instance;
+        _clock = clock ?? SystemClock.Instance;
+        _writeCrashLog = writeCrashLog ?? (static (source, ex) => Program.WriteCrashLog(source, ex));
+        _desktopLifetimeProvider = desktopLifetimeProvider ?? App.TryGetDesktopLifetime;
+        _compositionRootProvider = compositionRootProvider;
 
-    private static UnexpectedErrorSession Session => _session ??= new UnexpectedErrorSession(
-        new UnexpectedErrorViewModel(
+        var effectiveViewModel = viewModel ?? new UnexpectedErrorViewModel(
             UnexpectedErrorEnvironment.Current(),
-            UnexpectedErrorReport.CurrentPersonalNames()),
-        OpenWindow,
-        ActivateWindow);
+            UnexpectedErrorReport.CurrentPersonalNames());
 
-    public static void Show(string source, Exception? exception, string? logPath)
+        _session = new UnexpectedErrorSession(
+            effectiveViewModel,
+            openWindow ?? OpenDesktopWindow,
+            activateWindow ?? ActivateDesktopWindow);
+    }
+
+    public UnexpectedErrorViewModel Errors => _session.Errors;
+
+    public void Report(string source, Exception? exception, string? logPath)
     {
         var entry = new UnexpectedErrorEntry(
-            DateTime.Now,
+            _clock.Now,
             source,
             exception?.ToString() ?? "No managed exception object was available.");
 
-        Dispatcher.UIThread.Post(() =>
+        _uiDispatcher.Post(() =>
         {
             try
             {
-                Session.Report(entry, logPath);
+                _session.Report(entry, logPath);
             }
             catch (Exception ex)
             {
-                Program.WriteCrashLog("Unexpected error dialog failed", ex);
+                _writeCrashLog("Unexpected error dialog failed", ex);
             }
         });
     }
 
-    private static bool OpenWindow(UnexpectedErrorViewModel errors)
+    public void ShowReport()
     {
-        if (Application.Current?.ApplicationLifetime is not IClassicDesktopStyleApplicationLifetime desktop)
+        _uiDispatcher.Post(() =>
+        {
+            try
+            {
+                _session.ShowReport();
+            }
+            catch (Exception ex)
+            {
+                _writeCrashLog("Unexpected error dialog failed", ex);
+            }
+        });
+    }
+
+    private bool OpenDesktopWindow(UnexpectedErrorViewModel errors)
+    {
+        var desktop = _desktopLifetimeProvider();
+        if (desktop == null)
         {
             return false;
         }
 
         var owner = ResolveOwner(desktop);
-        var window = new UnexpectedErrorWindow(errors)
-        {
-            WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen
-        };
+        var compositionRoot = _compositionRootProvider?.Invoke();
+        var window = compositionRoot != null
+            ? compositionRoot.CreateUnexpectedErrorWindow(errors)
+            : new UnexpectedErrorWindow(errors);
+        window.WindowStartupLocation = owner != null ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen;
 
         var closedByUser = true;
         window.Closing += (_, e) =>
@@ -67,7 +108,7 @@ internal static class UnexpectedErrorDialog
             if (ReferenceEquals(_activeWindow, window))
             {
                 _activeWindow = null;
-                Session.WindowClosed(closedByUser);
+                _session.WindowClosed(closedByUser);
             }
         };
 
@@ -92,7 +133,7 @@ internal static class UnexpectedErrorDialog
         return true;
     }
 
-    private static void ActivateWindow()
+    private void ActivateDesktopWindow()
     {
         _activeWindow?.Activate();
     }
@@ -108,5 +149,34 @@ internal static class UnexpectedErrorDialog
         }
 
         return desktop.MainWindow is { IsVisible: true } mainWindow ? mainWindow : null;
+    }
+}
+
+internal static class UnexpectedErrorDialog
+{
+    private static readonly object PresenterLock = new();
+    private static IUnexpectedErrorPresenter? _presenter;
+
+    public static UnexpectedErrorViewModel Errors => GetOrCreatePresenter().Errors;
+
+    internal static void AttachPresenter(IUnexpectedErrorPresenter? presenter)
+    {
+        lock (PresenterLock)
+        {
+            _presenter = presenter;
+        }
+    }
+
+    public static void Show(string source, Exception? exception, string? logPath)
+    {
+        GetOrCreatePresenter().Report(source, exception, logPath);
+    }
+
+    private static IUnexpectedErrorPresenter GetOrCreatePresenter()
+    {
+        lock (PresenterLock)
+        {
+            return _presenter ??= new UnexpectedErrorPresenter();
+        }
     }
 }

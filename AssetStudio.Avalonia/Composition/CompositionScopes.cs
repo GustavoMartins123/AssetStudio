@@ -1,0 +1,1868 @@
+#nullable enable
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using AssetStudio;
+using AssetStudio.Analysis;
+using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Editing;
+using AssetStudio.ExternalMiddleware;
+using AssetStudio.Indexing;
+using AssetStudio.Modding;
+using AssetStudio.ProjectStorage;
+using Microsoft.Data.Sqlite;
+
+namespace AssetStudio.Avalonia.Composition;
+
+public interface ICompositionScope : IDisposable, IAsyncDisposable
+{
+    string ScopeId { get; }
+
+    long GenerationId { get; }
+
+    bool IsDisposed { get; }
+
+    OwnedResourceScope Resources { get; }
+
+    CancellationToken CancellationToken { get; }
+
+    void TrackResource(IDisposable resource);
+
+    bool TryTrackResource(IDisposable? resource);
+
+    void TrackAsyncResource(IAsyncDisposable resource);
+
+    void TrackCleanup(Action cleanup);
+
+    void TrackAsyncCleanup(Func<ValueTask> cleanup);
+}
+
+public abstract class CompositionScopeBase : ICompositionScope
+{
+    private readonly object _asyncCleanupLock = new();
+    private readonly List<Func<ValueTask>> _asyncCleanups = new();
+    private readonly CancellationTokenSource _cts;
+    private readonly CancellationToken _cancellationToken;
+    private readonly Action<Exception>? _onDisposalError;
+    private int _disposed;
+
+    protected CompositionScopeBase(
+        string scopeId,
+        long generationId,
+        CancellationToken parentCancellationToken = default,
+        Action<Exception>? onDisposalError = null)
+    {
+        ScopeId = string.IsNullOrWhiteSpace(scopeId) ? Guid.NewGuid().ToString("N") : scopeId;
+        GenerationId = generationId;
+        _onDisposalError = onDisposalError;
+        Resources = new OwnedResourceScope(onDisposalError);
+        _cts = parentCancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(parentCancellationToken)
+            : new CancellationTokenSource();
+        _cancellationToken = _cts.Token;
+    }
+
+    public string ScopeId { get; }
+
+    public long GenerationId { get; }
+
+    public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public OwnedResourceScope Resources { get; }
+
+    public virtual CancellationToken CancellationToken =>
+        IsDisposed ? new CancellationToken(canceled: true) : _cancellationToken;
+
+    public void TrackResource(IDisposable resource)
+    {
+        ArgumentNullException.ThrowIfNull(resource);
+        if (IsDisposed)
+        {
+            DisposeSafely(resource);
+            throw new ObjectDisposedException(GetType().Name);
+        }
+
+        Resources.Track(resource);
+    }
+
+    public bool TryTrackResource(IDisposable? resource)
+    {
+        if (resource == null)
+        {
+            return false;
+        }
+
+        if (IsDisposed)
+        {
+            DisposeSafely(resource);
+            return false;
+        }
+
+        return Resources.TryTrack(resource);
+    }
+
+    public void TrackAsyncResource(IAsyncDisposable resource)
+    {
+        ArgumentNullException.ThrowIfNull(resource);
+        TrackAsyncCleanup(() => resource.DisposeAsync());
+    }
+
+    public void TrackCleanup(Action cleanup)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        if (IsDisposed)
+        {
+            throw new ObjectDisposedException(GetType().Name);
+        }
+
+        Resources.TrackCleanup(cleanup);
+    }
+
+    public void TrackAsyncCleanup(Func<ValueTask> cleanup)
+    {
+        ArgumentNullException.ThrowIfNull(cleanup);
+        lock (_asyncCleanupLock)
+        {
+            if (IsDisposed)
+            {
+                throw new ObjectDisposedException(GetType().Name);
+            }
+
+            _asyncCleanups.Add(cleanup);
+        }
+    }
+
+    protected void CancelScopeToken()
+    {
+        try
+        {
+            _cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    protected void ThrowIfScopeDisposed()
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+    }
+
+    protected virtual void OnBeforeDispose()
+    {
+    }
+
+    protected virtual ValueTask OnBeforeDisposeAsync()
+    {
+        OnBeforeDispose();
+        return ValueTask.CompletedTask;
+    }
+
+    protected virtual void OnAfterDispose()
+    {
+    }
+
+    protected virtual ValueTask OnAfterDisposeAsync()
+    {
+        OnAfterDispose();
+        return ValueTask.CompletedTask;
+    }
+
+    public virtual void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        CancelScopeToken();
+        try
+        {
+            OnBeforeDispose();
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+
+        var asyncCleanups = DrainAsyncCleanups();
+        for (var i = asyncCleanups.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                asyncCleanups[i]().AsTask().GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                ReportDisposalError(ex);
+            }
+        }
+
+        Resources.Dispose();
+        DisposeSafely(_cts);
+
+        try
+        {
+            OnAfterDispose();
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+    }
+
+    public virtual async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        CancelScopeToken();
+        try
+        {
+            await OnBeforeDisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+
+        var asyncCleanups = DrainAsyncCleanups();
+        for (var i = asyncCleanups.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await asyncCleanups[i]().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ReportDisposalError(ex);
+            }
+        }
+
+        Resources.Dispose();
+        DisposeSafely(_cts);
+
+        try
+        {
+            await OnAfterDisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+    }
+
+    private List<Func<ValueTask>> DrainAsyncCleanups()
+    {
+        lock (_asyncCleanupLock)
+        {
+            var copy = new List<Func<ValueTask>>(_asyncCleanups);
+            _asyncCleanups.Clear();
+            return copy;
+        }
+    }
+
+    protected void DisposeSafely(IDisposable? disposable)
+    {
+        if (disposable == null)
+        {
+            return;
+        }
+
+        try
+        {
+            disposable.Dispose();
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+    }
+
+    protected void ReportDisposalError(Exception ex)
+    {
+        if (_onDisposalError == null)
+        {
+            return;
+        }
+
+        try
+        {
+            _onDisposalError(ex);
+        }
+        catch
+        {
+        }
+    }
+}
+
+public sealed class ApplicationScope : CompositionScopeBase
+{
+    private readonly object _childScopesLock = new();
+    private readonly List<ICompositionScope> _childScopes = new();
+
+    public ApplicationScope(
+        IClock clock,
+        IFileSystemService fileSystem,
+        IProcessLauncher processLauncher,
+        IUiDispatcher uiDispatcher,
+        IPlatformCapabilitiesService platformCapabilities,
+        ITaskCenterService taskCenter,
+        TaskCenterService taskCenterService,
+        LocalizationService localization,
+        KeyboardShortcutRegistry keyboardShortcuts,
+        ProjectManagerStore projectManagerStore,
+        WorkspaceProductivityStore productivityStore,
+        SessionRecoveryService sessionRecovery,
+        ExternalMiddlewareRegistry externalMiddleware,
+        ProjectAnalysisService projectAnalysis,
+        ModHistoryStore modHistory,
+        SettingsService settings,
+        IUnexpectedErrorPresenter unexpectedErrors,
+        INotificationService notifications,
+        Action<Exception>? onDisposalError = null)
+        : base("app-scope", generationId: 1, CancellationToken.None, onDisposalError)
+    {
+        Clock = clock ?? throw new ArgumentNullException(nameof(clock));
+        FileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+        ProcessLauncher = processLauncher ?? throw new ArgumentNullException(nameof(processLauncher));
+        UiDispatcher = uiDispatcher ?? throw new ArgumentNullException(nameof(uiDispatcher));
+        PlatformCapabilities = platformCapabilities ?? throw new ArgumentNullException(nameof(platformCapabilities));
+        TaskCenter = taskCenter ?? throw new ArgumentNullException(nameof(taskCenter));
+        TaskCenterService = taskCenterService ?? throw new ArgumentNullException(nameof(taskCenterService));
+        Localization = localization ?? throw new ArgumentNullException(nameof(localization));
+        KeyboardShortcuts = keyboardShortcuts ?? throw new ArgumentNullException(nameof(keyboardShortcuts));
+        ProjectManagerStore = projectManagerStore ?? throw new ArgumentNullException(nameof(projectManagerStore));
+        ProductivityStore = productivityStore ?? throw new ArgumentNullException(nameof(productivityStore));
+        SessionRecovery = sessionRecovery ?? throw new ArgumentNullException(nameof(sessionRecovery));
+        ExternalMiddleware = externalMiddleware ?? throw new ArgumentNullException(nameof(externalMiddleware));
+        ProjectAnalysis = projectAnalysis ?? throw new ArgumentNullException(nameof(projectAnalysis));
+        ModHistory = modHistory ?? throw new ArgumentNullException(nameof(modHistory));
+        Settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        UnexpectedErrors = unexpectedErrors ?? throw new ArgumentNullException(nameof(unexpectedErrors));
+        Notifications = notifications ?? throw new ArgumentNullException(nameof(notifications));
+
+        TrackResource(taskCenter);
+    }
+
+    public IClock Clock { get; }
+    public IFileSystemService FileSystem { get; }
+    public IProcessLauncher ProcessLauncher { get; }
+    public IUiDispatcher UiDispatcher { get; }
+    public IPlatformCapabilitiesService PlatformCapabilities { get; }
+    public ITaskCenterService TaskCenter { get; }
+    public TaskCenterService TaskCenterService { get; }
+    public LocalizationService Localization { get; }
+    public KeyboardShortcutRegistry KeyboardShortcuts { get; }
+    public ProjectManagerStore ProjectManagerStore { get; }
+    public WorkspaceProductivityStore ProductivityStore { get; }
+    public SessionRecoveryService SessionRecovery { get; }
+    public ExternalMiddlewareRegistry ExternalMiddleware { get; }
+    public ProjectAnalysisService ProjectAnalysis { get; }
+    public ModHistoryStore ModHistory { get; }
+    public SettingsService Settings { get; }
+    public IUnexpectedErrorPresenter UnexpectedErrors { get; }
+    public INotificationService Notifications { get; }
+
+    public int ActiveChildScopeCount
+    {
+        get
+        {
+            lock (_childScopesLock)
+            {
+                return _childScopes.Count;
+            }
+        }
+    }
+
+    public void RegisterChildScope(ICompositionScope childScope)
+    {
+        ArgumentNullException.ThrowIfNull(childScope);
+        lock (_childScopesLock)
+        {
+            ThrowIfScopeDisposed();
+            _childScopes.Add(childScope);
+        }
+    }
+
+    public void UnregisterChildScope(ICompositionScope childScope)
+    {
+        ArgumentNullException.ThrowIfNull(childScope);
+        lock (_childScopesLock)
+        {
+            _childScopes.Remove(childScope);
+        }
+    }
+
+    protected override void OnBeforeDispose()
+    {
+        var children = SnapshotAndClearChildren();
+        for (var i = children.Count - 1; i >= 0; i--)
+        {
+            DisposeSafely(children[i]);
+        }
+    }
+
+    protected override async ValueTask OnBeforeDisposeAsync()
+    {
+        var children = SnapshotAndClearChildren();
+        for (var i = children.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await children[i].DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ReportDisposalError(ex);
+            }
+        }
+    }
+
+    private List<ICompositionScope> SnapshotAndClearChildren()
+    {
+        lock (_childScopesLock)
+        {
+            var copy = new List<ICompositionScope>(_childScopes);
+            _childScopes.Clear();
+            return copy;
+        }
+    }
+}
+
+public sealed class ProjectSelectionState
+{
+    public string? SelectedAssetUniqueId { get; set; }
+    public long SelectedAssetPathId { get; set; }
+    public string ActiveSearchQuery { get; set; } = string.Empty;
+    public HashSet<ClassIDType> SelectedClassTypes { get; } = new();
+    public string? SortColumn { get; set; }
+    public bool SortDescending { get; set; }
+
+    public void Clear()
+    {
+        SelectedAssetUniqueId = null;
+        SelectedAssetPathId = 0;
+        ActiveSearchQuery = string.Empty;
+        SelectedClassTypes.Clear();
+        SortColumn = null;
+        SortDescending = false;
+    }
+}
+
+public sealed class ProjectSessionScope : CompositionScopeBase
+{
+    private readonly ApplicationScope _applicationScope;
+    private readonly object _lifecycleLock = new();
+    private readonly List<Task> _inFlightTasks = new();
+    private readonly List<PreviewScope> _activePreviews = new();
+    private readonly List<OperationScope> _activeOperations = new();
+    private readonly List<WorkspaceScope> _attachedWorkspaces = new();
+    private readonly ConcurrentDictionary<string, object> _perProjectCaches = new(StringComparer.Ordinal);
+    private readonly Action<string>? _onTeardownStage;
+    private readonly Action? _onAfterTeardown;
+    private readonly TimeSpan _teardownAwaitTimeout;
+    private long _previewGenerationCounter;
+    private long _operationGenerationCounter;
+    private int _teardownStarted;
+    private Task? _teardownTask;
+
+    public ProjectSessionScope(
+        ApplicationScope applicationScope,
+        long sessionGenerationId,
+        string projectKey,
+        string? projectRootPath,
+        ProjectLaunchContext? projectContext,
+        AppSettings settings,
+        bool isLazyMode,
+        AssetsManager assetsManager,
+        SQLiteProjectIndexCache sqliteIndexCache,
+        AssemblyLoader assemblyLoader,
+        AssetLoadingService assetLoadingService,
+        ProjectSessionCoordinatorService sessionCoordinator,
+        PreviewResolutionCoordinatorService previewCoordinator,
+        AssetNavigationHistory navigationHistory,
+        ModBatchQueueService modBatchQueue,
+        Action<string>? onTeardownStage = null,
+        Action? onAfterTeardown = null,
+        TimeSpan? teardownAwaitTimeout = null,
+        Action<Exception>? onDisposalError = null)
+        : base(
+            scopeId: $"project-session-{sessionGenerationId}",
+            generationId: sessionGenerationId,
+            parentCancellationToken: applicationScope?.CancellationToken ?? CancellationToken.None,
+            onDisposalError: onDisposalError)
+    {
+        _applicationScope = applicationScope ?? throw new ArgumentNullException(nameof(applicationScope));
+        ProjectKey = projectKey ?? string.Empty;
+        ProjectRootPath = projectRootPath ?? string.Empty;
+        ProjectContext = projectContext;
+        Settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        IsLazyMode = isLazyMode;
+        AssetsManager = assetsManager ?? throw new ArgumentNullException(nameof(assetsManager));
+        SqliteIndexCache = sqliteIndexCache ?? throw new ArgumentNullException(nameof(sqliteIndexCache));
+        AssemblyLoader = assemblyLoader ?? throw new ArgumentNullException(nameof(assemblyLoader));
+        AssetLoadingService = assetLoadingService ?? throw new ArgumentNullException(nameof(assetLoadingService));
+        SessionCoordinator = sessionCoordinator ?? throw new ArgumentNullException(nameof(sessionCoordinator));
+        PreviewCoordinator = previewCoordinator ?? throw new ArgumentNullException(nameof(previewCoordinator));
+        NavigationHistory = navigationHistory ?? throw new ArgumentNullException(nameof(navigationHistory));
+        ModBatchQueue = modBatchQueue ?? throw new ArgumentNullException(nameof(modBatchQueue));
+        ShaderSceneCache = new ShaderPreviewSceneCache(
+            maxReaderEntries: ShaderPreviewSceneCache.DefaultMaxReaderEntries,
+            maxTextureEntries: ShaderPreviewSceneCache.DefaultMaxTextureEntries,
+            maxTextureBytes: ShaderPreviewSceneCache.SharedMaxTextureBytes,
+            maxReaderBytes: ShaderPreviewSceneCache.SharedMaxReaderBytes);
+        Selection = new ProjectSelectionState();
+        _onTeardownStage = onTeardownStage;
+        _onAfterTeardown = onAfterTeardown;
+        _teardownAwaitTimeout = teardownAwaitTimeout ?? TimeSpan.FromSeconds(5);
+
+        _applicationScope.RegisterChildScope(this);
+    }
+
+    public string SessionId => ScopeId;
+    public long SessionGenerationId => GenerationId;
+    public string ProjectKey { get; }
+    public string ProjectRootPath { get; }
+    public ProjectLaunchContext? ProjectContext { get; }
+    public AppSettings Settings { get; }
+    public bool IsLazyMode { get; }
+    public bool IsTearingDownOrDisposed => Volatile.Read(ref _teardownStarted) != 0 || IsDisposed;
+
+    public AssetsManager AssetsManager { get; }
+    public ProjectIndex ProjectIndex => AssetsManager.ProjectIndex;
+    public SQLiteProjectIndexCache SqliteIndexCache { get; }
+    public AssemblyLoader AssemblyLoader { get; }
+    public AssetLoadingService AssetLoadingService { get; }
+    public ProjectSessionCoordinatorService SessionCoordinator { get; }
+    public PreviewResolutionCoordinatorService PreviewCoordinator { get; }
+    public AssetNavigationHistory NavigationHistory { get; }
+    public ModBatchQueueService ModBatchQueue { get; }
+    internal ShaderPreviewSceneCache ShaderSceneCache { get; }
+    public ProjectSelectionState Selection { get; }
+
+    public ConcurrentDictionary<string, string> LazySourcePathBySerializedFile { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public ConcurrentDictionary<string, string> LazySourceFileSearchCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public ConcurrentDictionary<string, string> ResolvedSourcePathCache { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    public TCache GetOrCreateCache<TCache>(string cacheKey, Func<TCache> factory) where TCache : class
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(cacheKey);
+        ArgumentNullException.ThrowIfNull(factory);
+        ThrowIfBlockingNewWork();
+
+        return (TCache)_perProjectCaches.GetOrAdd(cacheKey, _ =>
+        {
+            var created = factory();
+            if (created is IDisposable disposable)
+            {
+                TryTrackResource(disposable);
+            }
+
+            return created;
+        });
+    }
+
+    public bool TryGetCache<TCache>(string cacheKey, out TCache? cache) where TCache : class
+    {
+        if (!string.IsNullOrWhiteSpace(cacheKey)
+            && _perProjectCaches.TryGetValue(cacheKey, out var value)
+            && value is TCache typed)
+        {
+            cache = typed;
+            return true;
+        }
+
+        cache = null;
+        return false;
+    }
+
+    public void RegisterInFlightTask(Task task)
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        lock (_lifecycleLock)
+        {
+            ThrowIfBlockingNewWork();
+            PruneCompletedTasksUnsafe();
+            _inFlightTasks.Add(task);
+        }
+    }
+
+    public PreviewScope CreatePreviewScope(string previewIdentity, string? assetKey = null, PreviewSurfaceKind surfaceKind = PreviewSurfaceKind.None)
+    {
+        lock (_lifecycleLock)
+        {
+            ThrowIfBlockingNewWork();
+            var generation = Interlocked.Increment(ref _previewGenerationCounter);
+            var scope = new PreviewScope(
+                previewIdentity: previewIdentity,
+                assetKey: assetKey ?? previewIdentity,
+                generationId: generation,
+                surfaceKind: surfaceKind,
+                parentCancellationToken: CancellationToken,
+                onDisposed: UnregisterPreviewScope);
+            _activePreviews.Add(scope);
+            return scope;
+        }
+    }
+
+    public OperationScope CreateOperationScope(
+        TaskCenterCategory category,
+        string title,
+        string? detail = null,
+        bool canCancel = true,
+        CancellationToken externalCancellationToken = default)
+    {
+        lock (_lifecycleLock)
+        {
+            ThrowIfBlockingNewWork();
+            var generation = Interlocked.Increment(ref _operationGenerationCounter);
+            var scope = new OperationScope(
+                taskCenter: _applicationScope.TaskCenter,
+                fileSystem: _applicationScope.FileSystem,
+                category: category,
+                title: title,
+                generationId: generation,
+                projectSessionId: SessionId,
+                detail: detail,
+                canCancel: canCancel,
+                parentCancellationToken: CancellationToken,
+                externalCancellationToken: externalCancellationToken,
+                onDisposed: UnregisterOperationScope);
+            _activeOperations.Add(scope);
+            return scope;
+        }
+    }
+
+    internal void AttachWorkspace(WorkspaceScope workspaceScope)
+    {
+        lock (_lifecycleLock)
+        {
+            ThrowIfBlockingNewWork();
+            if (!_attachedWorkspaces.Contains(workspaceScope))
+            {
+                _attachedWorkspaces.Add(workspaceScope);
+            }
+        }
+    }
+
+    internal void DetachWorkspace(WorkspaceScope workspaceScope)
+    {
+        lock (_lifecycleLock)
+        {
+            _attachedWorkspaces.Remove(workspaceScope);
+        }
+    }
+
+    public Task TeardownAsync()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_teardownTask != null)
+            {
+                return _teardownTask;
+            }
+
+            Interlocked.Exchange(ref _teardownStarted, 1);
+            _teardownTask = ExecuteTeardownCoreAsync();
+            return _teardownTask;
+        }
+    }
+
+    public override void Dispose()
+    {
+        TeardownAsync().GetAwaiter().GetResult();
+        base.Dispose();
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await TeardownAsync().ConfigureAwait(false);
+        await base.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task ExecuteTeardownCoreAsync()
+    {
+        // Stage 1: Block new operations, previews, and cache allocations.
+        _onTeardownStage?.Invoke("block-new-ops");
+
+        // Stage 2: Cancel session token, active operations, indexing, and active previews.
+        _onTeardownStage?.Invoke("cancel");
+        CancelScopeToken();
+        try { AssetLoadingService.StopIndexing(); } catch (Exception ex) { ReportDisposalError(ex); }
+
+        List<OperationScope> operations;
+        List<PreviewScope> previews;
+        List<WorkspaceScope> workspaces;
+        List<Task> tasksToAwait;
+        lock (_lifecycleLock)
+        {
+            operations = new List<OperationScope>(_activeOperations);
+            _activeOperations.Clear();
+            previews = new List<PreviewScope>(_activePreviews);
+            _activePreviews.Clear();
+            workspaces = new List<WorkspaceScope>(_attachedWorkspaces);
+            _attachedWorkspaces.Clear();
+            tasksToAwait = _inFlightTasks.Where(static t => !t.IsCompleted).ToList();
+            _inFlightTasks.Clear();
+        }
+
+        var indexingTask = AssetLoadingService.ActiveIndexingTask;
+        if (indexingTask != null && !indexingTask.IsCompleted)
+        {
+            tasksToAwait.Add(indexingTask);
+        }
+
+        for (var i = 0; i < operations.Count; i++)
+        {
+            operations[i].Cancel();
+        }
+
+        for (var i = 0; i < previews.Count; i++)
+        {
+            previews[i].Cancel();
+        }
+
+        // Stage 3: Await in-flight tasks with bounded graceful timeout.
+        _onTeardownStage?.Invoke("await");
+        if (tasksToAwait.Count > 0)
+        {
+            try
+            {
+                var allTasks = Task.WhenAll(tasksToAwait);
+                if (_teardownAwaitTimeout > TimeSpan.Zero)
+                {
+                    await Task.WhenAny(allTasks, Task.Delay(_teardownAwaitTimeout)).ConfigureAwait(false);
+                }
+                else
+                {
+                    await allTasks.ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        // Stage 4: Dispose previews, active operations, and attached workspaces.
+        _onTeardownStage?.Invoke("dispose-previews");
+        for (var i = previews.Count - 1; i >= 0; i--)
+        {
+            try { await previews[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+        }
+
+        for (var i = operations.Count - 1; i >= 0; i--)
+        {
+            try { await operations[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+        }
+
+        for (var i = workspaces.Count - 1; i >= 0; i--)
+        {
+            try { await workspaces[i].DisposeAsync().ConfigureAwait(false); } catch (Exception ex) { ReportDisposalError(ex); }
+        }
+
+        try { PreviewCoordinator.ClearActivePreview(); } catch (Exception ex) { ReportDisposalError(ex); }
+
+        // Stage 5: Clear per-project caches & navigation/selection state.
+        _onTeardownStage?.Invoke("clear-caches");
+        LazySourcePathBySerializedFile.Clear();
+        LazySourceFileSearchCache.Clear();
+        ResolvedSourcePathCache.Clear();
+        _perProjectCaches.Clear();
+        Selection.Clear();
+        NavigationHistory.Clear();
+        try { ShaderSceneCache.Clear(); } catch (Exception ex) { ReportDisposalError(ex); }
+        lock (AssemblyLoader)
+        {
+            try { AssemblyLoader.Clear(); } catch (Exception ex) { ReportDisposalError(ex); }
+        }
+
+        // Stage 6: Release file handles & dispose coordinators, SQLite index, and AssetsManager.
+        _onTeardownStage?.Invoke("release-handles");
+        Resources.Dispose();
+        DisposeSafely(PreviewCoordinator);
+        DisposeSafely(SessionCoordinator);
+        DisposeSafely(SqliteIndexCache);
+        DisposeSafely(AssetsManager);
+        try { SqliteConnection.ClearAllPools(); } catch (Exception ex) { ReportDisposalError(ex); }
+
+        _applicationScope.UnregisterChildScope(this);
+
+        try
+        {
+            _onAfterTeardown?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+    }
+
+    private void ThrowIfBlockingNewWork()
+    {
+        if (IsTearingDownOrDisposed)
+        {
+            throw new ObjectDisposedException(nameof(ProjectSessionScope), "Project session is tearing down or already disposed.");
+        }
+    }
+
+    private void PruneCompletedTasksUnsafe()
+    {
+        for (var i = _inFlightTasks.Count - 1; i >= 0; i--)
+        {
+            if (_inFlightTasks[i].IsCompleted)
+            {
+                _inFlightTasks.RemoveAt(i);
+            }
+        }
+    }
+
+    private void UnregisterPreviewScope(PreviewScope scope)
+    {
+        lock (_lifecycleLock)
+        {
+            _activePreviews.Remove(scope);
+        }
+    }
+
+    private void UnregisterOperationScope(OperationScope scope)
+    {
+        lock (_lifecycleLock)
+        {
+            _activeOperations.Remove(scope);
+        }
+    }
+}
+
+public sealed class WorkspaceTabCameraState
+{
+    public bool HasPose { get; set; }
+    public float PositionX { get; set; }
+    public float PositionY { get; set; }
+    public float PositionZ { get; set; }
+    public float Yaw { get; set; }
+    public float Pitch { get; set; }
+    public float FieldOfViewDegrees { get; set; } = 60f;
+    public double MoveSpeed { get; set; } = 8.0;
+    public bool IsFreeCameraEnabled { get; set; } = true;
+    public WorkspaceTabScene3DState? Scene3DState { get; set; }
+
+    public WorkspaceTabCameraState Clone() => new()
+    {
+        HasPose = HasPose,
+        PositionX = PositionX,
+        PositionY = PositionY,
+        PositionZ = PositionZ,
+        Yaw = Yaw,
+        Pitch = Pitch,
+        FieldOfViewDegrees = FieldOfViewDegrees,
+        MoveSpeed = MoveSpeed,
+        IsFreeCameraEnabled = IsFreeCameraEnabled,
+        Scene3DState = Scene3DState?.Clone()
+    };
+}
+
+public sealed class WorkspaceTabAnimationState
+{
+    public string? ActiveClipUniqueId { get; set; }
+    public double CurrentTimeSeconds { get; set; }
+    public double PlaybackSpeed { get; set; } = 1.0;
+    public bool IsPlaying { get; set; }
+    public bool IsLooping { get; set; } = true;
+    public Dictionary<string, float> BlendShapeWeights { get; } = new(StringComparer.Ordinal);
+
+    public WorkspaceTabAnimationState Clone()
+    {
+        var clone = new WorkspaceTabAnimationState
+        {
+            ActiveClipUniqueId = ActiveClipUniqueId,
+            CurrentTimeSeconds = CurrentTimeSeconds,
+            PlaybackSpeed = PlaybackSpeed,
+            IsPlaying = IsPlaying,
+            IsLooping = IsLooping
+        };
+        foreach (var kv in BlendShapeWeights)
+        {
+            clone.BlendShapeWeights[kv.Key] = kv.Value;
+        }
+
+        return clone;
+    }
+}
+
+public sealed class WorkspaceTabInspectorState
+{
+    public WorkspaceLeftTab ActiveLeftTab { get; set; } = WorkspaceLeftTab.AssetList;
+    public WorkspaceRightTab ActiveRightTab { get; set; } = WorkspaceRightTab.Preview;
+    public string SearchQuery { get; set; } = string.Empty;
+    public string? SortColumn { get; set; }
+    public bool SortDescending { get; set; }
+    public HashSet<ClassIDType> SelectedClassTypes { get; } = new();
+    public HashSet<string> ExpandedInspectorSections { get; } = new(StringComparer.Ordinal);
+    public bool IsPreviewInfoExpanded { get; set; } = true;
+
+    public WorkspaceTabInspectorState Clone()
+    {
+        var clone = new WorkspaceTabInspectorState
+        {
+            ActiveLeftTab = ActiveLeftTab,
+            ActiveRightTab = ActiveRightTab,
+            SearchQuery = SearchQuery,
+            SortColumn = SortColumn,
+            SortDescending = SortDescending,
+            IsPreviewInfoExpanded = IsPreviewInfoExpanded
+        };
+        foreach (var type in SelectedClassTypes)
+        {
+            clone.SelectedClassTypes.Add(type);
+        }
+        foreach (var section in ExpandedInspectorSections)
+        {
+            clone.ExpandedInspectorSections.Add(section);
+        }
+
+        return clone;
+    }
+}
+
+public sealed record WorkspaceTabStateSnapshot(
+    string TabId,
+    string? SelectedAssetUniqueId,
+    long SelectedAssetPathId,
+    double AssetListScrollOffset,
+    double SceneTreeScrollOffset,
+    double ContainerTreeScrollOffset,
+    IReadOnlyList<string> ExpandedHierarchyNodeIds,
+    WorkspaceTabCameraState CameraState,
+    WorkspaceTabAnimationState AnimationState,
+    WorkspaceTabInspectorState InspectorState,
+    string? ActiveDockedEditorKind,
+    string? ActiveDockedEditorTargetId,
+    bool HasUnsavedDockedEditorChanges);
+
+public sealed class WorkspaceTabScope : CompositionScopeBase
+{
+    private readonly Action<WorkspaceTabScope>? _onDisposed;
+    private readonly object _previewLock = new();
+    private PreviewScope? _activePreviewScope;
+    private long _previewGenerationCounter;
+
+    public WorkspaceTabScope(
+        string tabId,
+        long generationId,
+        CancellationToken parentCancellationToken = default,
+        WorkspaceTabContext? initialContext = null,
+        Action<WorkspaceTabScope>? onDisposed = null,
+        Action<Exception>? onDisposalError = null)
+        : base($"workspace-tab-{tabId}", generationId, parentCancellationToken, onDisposalError)
+    {
+        TabId = string.IsNullOrWhiteSpace(tabId) ? Guid.NewGuid().ToString("N") : tabId.Trim();
+        _onDisposed = onDisposed;
+        ExpandedHierarchyNodeIds = new HashSet<string>(StringComparer.Ordinal);
+        CameraState = new WorkspaceTabCameraState();
+        AnimationState = new WorkspaceTabAnimationState();
+        InspectorState = new WorkspaceTabInspectorState();
+        LocalEditorHistory = new UndoRedoHistory();
+
+        if (initialContext != null)
+        {
+            var normalized = initialContext.Normalize();
+            SelectedAssetUniqueId = string.IsNullOrWhiteSpace(normalized.AssetUniqueId) ? null : normalized.AssetUniqueId;
+            SelectedAssetPathId = normalized.PathId;
+            InspectorState.ActiveLeftTab = normalized.ActiveLeftTab;
+            InspectorState.ActiveRightTab = normalized.ActiveRightTab;
+            InspectorState.SearchQuery = normalized.SearchQuery;
+            if (normalized.Scene3DState != null)
+            {
+                CameraState.Scene3DState = normalized.Scene3DState.Clone();
+                CameraState.HasPose = normalized.Scene3DState.HasCameraPose;
+                CameraState.PositionX = normalized.Scene3DState.CameraPosX;
+                CameraState.PositionY = normalized.Scene3DState.CameraPosY;
+                CameraState.PositionZ = normalized.Scene3DState.CameraPosZ;
+                CameraState.Yaw = normalized.Scene3DState.CameraYaw;
+                CameraState.Pitch = normalized.Scene3DState.CameraPitch;
+                CameraState.MoveSpeed = normalized.Scene3DState.CameraMoveSpeed;
+                CameraState.IsFreeCameraEnabled = normalized.Scene3DState.IsFreeCameraEnabled;
+            }
+        }
+    }
+
+    public string TabId { get; }
+    public string? SelectedAssetUniqueId { get; set; }
+    public long SelectedAssetPathId { get; set; }
+    public double AssetListScrollOffset { get; set; }
+    public double SceneTreeScrollOffset { get; set; }
+    public double ContainerTreeScrollOffset { get; set; }
+    public HashSet<string> ExpandedHierarchyNodeIds { get; }
+    public WorkspaceTabCameraState CameraState { get; set; }
+    public WorkspaceTabAnimationState AnimationState { get; set; }
+    public WorkspaceTabInspectorState InspectorState { get; set; }
+    public UndoRedoHistory LocalEditorHistory { get; }
+    public string? ActiveDockedEditorKind { get; set; }
+    public string? ActiveDockedEditorTargetId { get; set; }
+    public bool HasUnsavedDockedEditorChanges { get; set; }
+
+    public PreviewScope? ActivePreviewScope
+    {
+        get
+        {
+            lock (_previewLock)
+            {
+                return _activePreviewScope;
+            }
+        }
+    }
+
+    public PreviewScope BeginPreview(string previewIdentity, string? assetKey = null, PreviewSurfaceKind surfaceKind = PreviewSurfaceKind.None)
+    {
+        PreviewScope? previous;
+        PreviewScope next;
+        lock (_previewLock)
+        {
+            ThrowIfScopeDisposed();
+            previous = _activePreviewScope;
+            var gen = Interlocked.Increment(ref _previewGenerationCounter);
+            next = new PreviewScope(
+                previewIdentity: previewIdentity,
+                assetKey: assetKey ?? previewIdentity,
+                generationId: gen,
+                surfaceKind: surfaceKind,
+                parentCancellationToken: CancellationToken);
+            _activePreviewScope = next;
+        }
+
+        DisposeSafely(previous);
+        return next;
+    }
+
+    public void ClearPreview()
+    {
+        PreviewScope? previous;
+        lock (_previewLock)
+        {
+            previous = _activePreviewScope;
+            _activePreviewScope = null;
+        }
+
+        DisposeSafely(previous);
+    }
+
+    public WorkspaceTabStateSnapshot CaptureSnapshot()
+    {
+        return new WorkspaceTabStateSnapshot(
+            TabId: TabId,
+            SelectedAssetUniqueId: SelectedAssetUniqueId,
+            SelectedAssetPathId: SelectedAssetPathId,
+            AssetListScrollOffset: AssetListScrollOffset,
+            SceneTreeScrollOffset: SceneTreeScrollOffset,
+            ContainerTreeScrollOffset: ContainerTreeScrollOffset,
+            ExpandedHierarchyNodeIds: ExpandedHierarchyNodeIds.OrderBy(static id => id, StringComparer.Ordinal).ToArray(),
+            CameraState: CameraState.Clone(),
+            AnimationState: AnimationState.Clone(),
+            InspectorState: InspectorState.Clone(),
+            ActiveDockedEditorKind: ActiveDockedEditorKind,
+            ActiveDockedEditorTargetId: ActiveDockedEditorTargetId,
+            HasUnsavedDockedEditorChanges: HasUnsavedDockedEditorChanges);
+    }
+
+    public void RestoreSnapshot(WorkspaceTabStateSnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        SelectedAssetUniqueId = snapshot.SelectedAssetUniqueId;
+        SelectedAssetPathId = snapshot.SelectedAssetPathId;
+        AssetListScrollOffset = snapshot.AssetListScrollOffset;
+        SceneTreeScrollOffset = snapshot.SceneTreeScrollOffset;
+        ContainerTreeScrollOffset = snapshot.ContainerTreeScrollOffset;
+        ExpandedHierarchyNodeIds.Clear();
+        for (var i = 0; i < snapshot.ExpandedHierarchyNodeIds.Count; i++)
+        {
+            ExpandedHierarchyNodeIds.Add(snapshot.ExpandedHierarchyNodeIds[i]);
+        }
+
+        CameraState = snapshot.CameraState.Clone();
+        AnimationState = snapshot.AnimationState.Clone();
+        InspectorState = snapshot.InspectorState.Clone();
+        ActiveDockedEditorKind = snapshot.ActiveDockedEditorKind;
+        ActiveDockedEditorTargetId = snapshot.ActiveDockedEditorTargetId;
+        HasUnsavedDockedEditorChanges = snapshot.HasUnsavedDockedEditorChanges;
+    }
+
+    protected override void OnBeforeDispose()
+    {
+        ClearPreview();
+        LocalEditorHistory.Clear();
+        ExpandedHierarchyNodeIds.Clear();
+        AnimationState.BlendShapeWeights.Clear();
+        InspectorState.SelectedClassTypes.Clear();
+        InspectorState.ExpandedInspectorSections.Clear();
+    }
+
+    protected override void OnAfterDispose()
+    {
+        _onDisposed?.Invoke(this);
+    }
+}
+
+public sealed class WorkspaceScope : CompositionScopeBase
+{
+    private readonly ApplicationScope _applicationScope;
+    private readonly object _tabsLock = new();
+    private readonly Dictionary<string, WorkspaceTabScope> _tabScopes = new(StringComparer.Ordinal);
+    private WorkspaceTabScope? _activeTabScope;
+    private long _tabGenerationCounter;
+
+    public WorkspaceScope(
+        ApplicationScope applicationScope,
+        long generationId,
+        ProjectSessionScope? projectSession,
+        IDialogService dialogService,
+        IClipboardService? clipboard,
+        IWindowInteractionHost? windowHost,
+        WorkspaceLayoutViewModel layout,
+        WorkspaceTabsViewModel tabs,
+        SessionRecoveryViewModel sessionRecovery,
+        WindowOptionsViewModel options,
+        EditHistoryViewModel editHistory,
+        Action<Exception>? onDisposalError = null)
+        : base(
+            scopeId: $"workspace-{generationId}",
+            generationId: generationId,
+            parentCancellationToken: projectSession?.CancellationToken ?? applicationScope?.CancellationToken ?? CancellationToken.None,
+            onDisposalError: onDisposalError)
+    {
+        _applicationScope = applicationScope ?? throw new ArgumentNullException(nameof(applicationScope));
+        ProjectSession = projectSession;
+        DialogService = dialogService ?? throw new ArgumentNullException(nameof(dialogService));
+        Clipboard = clipboard;
+        WindowHost = windowHost;
+        Layout = layout ?? throw new ArgumentNullException(nameof(layout));
+        Tabs = tabs ?? throw new ArgumentNullException(nameof(tabs));
+        SessionRecovery = sessionRecovery ?? throw new ArgumentNullException(nameof(sessionRecovery));
+        Options = options ?? throw new ArgumentNullException(nameof(options));
+        EditHistory = editHistory ?? throw new ArgumentNullException(nameof(editHistory));
+
+        TrackResource(Tabs);
+
+        if (projectSession != null)
+        {
+            projectSession.AttachWorkspace(this);
+        }
+        else
+        {
+            _applicationScope.RegisterChildScope(this);
+        }
+    }
+
+    public string WorkspaceId => ScopeId;
+    public ProjectSessionScope? ProjectSession { get; }
+    public IDialogService DialogService { get; }
+    public IClipboardService? Clipboard { get; }
+    public IWindowInteractionHost? WindowHost { get; }
+    public WorkspaceLayoutViewModel Layout { get; }
+    public WorkspaceTabsViewModel Tabs { get; }
+    public SessionRecoveryViewModel SessionRecovery { get; }
+    public WindowOptionsViewModel Options { get; }
+    public EditHistoryViewModel EditHistory { get; }
+
+    public WorkspaceTabScope? ActiveTabScope
+    {
+        get
+        {
+            lock (_tabsLock)
+            {
+                return _activeTabScope;
+            }
+        }
+    }
+
+    public IReadOnlyCollection<WorkspaceTabScope> OpenTabScopes
+    {
+        get
+        {
+            lock (_tabsLock)
+            {
+                return _tabScopes.Values.ToArray();
+            }
+        }
+    }
+
+    public WorkspaceTabScope CreateTabScope(string tabId, WorkspaceTabContext? initialContext = null, bool activate = true)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tabId);
+        lock (_tabsLock)
+        {
+            ThrowIfScopeDisposed();
+            if (_tabScopes.TryGetValue(tabId, out var existing) && !existing.IsDisposed)
+            {
+                if (activate)
+                {
+                    _activeTabScope = existing;
+                }
+
+                return existing;
+            }
+
+            var gen = Interlocked.Increment(ref _tabGenerationCounter);
+            var tabScope = new WorkspaceTabScope(
+                tabId: tabId,
+                generationId: gen,
+                parentCancellationToken: CancellationToken,
+                initialContext: initialContext,
+                onDisposed: OnTabScopeDisposed);
+            _tabScopes[tabId] = tabScope;
+            if (activate || _activeTabScope == null)
+            {
+                _activeTabScope = tabScope;
+            }
+
+            return tabScope;
+        }
+    }
+
+    public WorkspaceTabScope? GetTabScope(string tabId)
+    {
+        if (string.IsNullOrWhiteSpace(tabId))
+        {
+            return null;
+        }
+
+        lock (_tabsLock)
+        {
+            return _tabScopes.TryGetValue(tabId, out var scope) ? scope : null;
+        }
+    }
+
+    public bool ActivateTabScope(string tabId)
+    {
+        if (string.IsNullOrWhiteSpace(tabId))
+        {
+            return false;
+        }
+
+        lock (_tabsLock)
+        {
+            if (!_tabScopes.TryGetValue(tabId, out var scope) || scope.IsDisposed)
+            {
+                return false;
+            }
+
+            _activeTabScope = scope;
+            return true;
+        }
+    }
+
+    public bool CloseTabScope(string tabId)
+    {
+        WorkspaceTabScope? scope;
+        lock (_tabsLock)
+        {
+            if (!_tabScopes.TryGetValue(tabId, out scope))
+            {
+                return false;
+            }
+
+            _tabScopes.Remove(tabId);
+            if (ReferenceEquals(_activeTabScope, scope))
+            {
+                _activeTabScope = _tabScopes.Values.FirstOrDefault();
+            }
+        }
+
+        DisposeSafely(scope);
+        return true;
+    }
+
+    protected override void OnBeforeDispose()
+    {
+        List<WorkspaceTabScope> scopes;
+        lock (_tabsLock)
+        {
+            scopes = _tabScopes.Values.ToList();
+            _tabScopes.Clear();
+            _activeTabScope = null;
+        }
+
+        for (var i = scopes.Count - 1; i >= 0; i--)
+        {
+            DisposeSafely(scopes[i]);
+        }
+    }
+
+    protected override async ValueTask OnBeforeDisposeAsync()
+    {
+        List<WorkspaceTabScope> scopes;
+        lock (_tabsLock)
+        {
+            scopes = _tabScopes.Values.ToList();
+            _tabScopes.Clear();
+            _activeTabScope = null;
+        }
+
+        for (var i = scopes.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                await scopes[i].DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                ReportDisposalError(ex);
+            }
+        }
+    }
+
+    protected override void OnAfterDispose()
+    {
+        if (ProjectSession != null)
+        {
+            ProjectSession.DetachWorkspace(this);
+        }
+        else
+        {
+            _applicationScope.UnregisterChildScope(this);
+        }
+    }
+
+    private void OnTabScopeDisposed(WorkspaceTabScope tabScope)
+    {
+        lock (_tabsLock)
+        {
+            if (_tabScopes.TryGetValue(tabScope.TabId, out var current) && ReferenceEquals(current, tabScope))
+            {
+                _tabScopes.Remove(tabScope.TabId);
+            }
+
+            if (ReferenceEquals(_activeTabScope, tabScope))
+            {
+                _activeTabScope = _tabScopes.Values.FirstOrDefault();
+            }
+        }
+    }
+}
+
+public sealed class PreviewScope : CompositionScopeBase
+{
+    private readonly Action<PreviewScope>? _onDisposed;
+    private long _estimatedManagedBytes;
+    private long _estimatedGpuBytes;
+
+    public PreviewScope(
+        string previewIdentity,
+        string assetKey,
+        long generationId,
+        PreviewSurfaceKind surfaceKind = PreviewSurfaceKind.None,
+        CancellationToken parentCancellationToken = default,
+        Action<PreviewScope>? onDisposed = null,
+        Action<Exception>? onDisposalError = null)
+        : base($"preview-{generationId}", generationId, parentCancellationToken, onDisposalError)
+    {
+        PreviewIdentity = previewIdentity ?? string.Empty;
+        AssetKey = assetKey ?? string.Empty;
+        SurfaceKind = surfaceKind;
+        _onDisposed = onDisposed;
+    }
+
+    public string PreviewIdentity { get; }
+    public string AssetKey { get; }
+    public PreviewSurfaceKind SurfaceKind { get; set; }
+    public long PreviewGeneration => GenerationId;
+    public long EstimatedManagedBytes => Interlocked.Read(ref _estimatedManagedBytes);
+    public long EstimatedGpuBytes => Interlocked.Read(ref _estimatedGpuBytes);
+    public int AcquiredResourceCount => Resources.ResourceCount;
+
+    public void Cancel() => CancelScopeToken();
+
+    public void RecordMemoryMetrics(long managedBytes, long gpuBytes)
+    {
+        Interlocked.Exchange(ref _estimatedManagedBytes, Math.Max(0L, managedBytes));
+        Interlocked.Exchange(ref _estimatedGpuBytes, Math.Max(0L, gpuBytes));
+    }
+
+    public T AcquireResource<T>(T resource, long estimatedManagedBytes = 0, long estimatedGpuBytes = 0)
+        where T : class, IDisposable
+    {
+        ArgumentNullException.ThrowIfNull(resource);
+        if (IsDisposed || CancellationToken.IsCancellationRequested)
+        {
+            DisposeSafely(resource);
+            throw new ObjectDisposedException(nameof(PreviewScope), "Preview scope has been cancelled or disposed.");
+        }
+
+        TrackResource(resource);
+        if (estimatedManagedBytes > 0)
+        {
+            Interlocked.Add(ref _estimatedManagedBytes, estimatedManagedBytes);
+        }
+
+        if (estimatedGpuBytes > 0)
+        {
+            Interlocked.Add(ref _estimatedGpuBytes, estimatedGpuBytes);
+        }
+
+        return resource;
+    }
+
+    public bool TryAcquireResource<T>(T? resource, long estimatedManagedBytes = 0, long estimatedGpuBytes = 0)
+        where T : class, IDisposable
+    {
+        if (resource == null)
+        {
+            return false;
+        }
+
+        if (IsDisposed || CancellationToken.IsCancellationRequested)
+        {
+            DisposeSafely(resource);
+            return false;
+        }
+
+        if (!TryTrackResource(resource))
+        {
+            return false;
+        }
+
+        if (estimatedManagedBytes > 0)
+        {
+            Interlocked.Add(ref _estimatedManagedBytes, estimatedManagedBytes);
+        }
+
+        if (estimatedGpuBytes > 0)
+        {
+            Interlocked.Add(ref _estimatedGpuBytes, estimatedGpuBytes);
+        }
+
+        return true;
+    }
+
+    protected override void OnAfterDispose()
+    {
+        Interlocked.Exchange(ref _estimatedManagedBytes, 0);
+        Interlocked.Exchange(ref _estimatedGpuBytes, 0);
+        _onDisposed?.Invoke(this);
+    }
+}
+
+public sealed class RenderDeviceScope : CompositionScopeBase
+{
+    private readonly ApplicationScope _applicationScope;
+    private readonly object _deviceLock = new();
+    private readonly Queue<Action> _deferredDestructions = new();
+    private IDisposable? _activeDevice;
+    private ShaderPreviewBackendKind? _activeBackend;
+    private string _backendName = string.Empty;
+    private long _deviceEpoch;
+
+    public RenderDeviceScope(
+        ApplicationScope applicationScope,
+        long generationId,
+        string? label = null,
+        Action<Exception>? onDisposalError = null)
+        : base(
+            scopeId: string.IsNullOrWhiteSpace(label) ? $"render-device-{generationId}" : $"render-device-{label.Trim()}-{generationId}",
+            generationId: generationId,
+            parentCancellationToken: applicationScope?.CancellationToken ?? CancellationToken.None,
+            onDisposalError: onDisposalError)
+    {
+        _applicationScope = applicationScope ?? throw new ArgumentNullException(nameof(applicationScope));
+        _applicationScope.RegisterChildScope(this);
+    }
+
+    public event Action<ShaderPreviewBackendKind?, ShaderPreviewBackendKind?, long>? BackendSwitched;
+
+    public ShaderPreviewBackendKind? ActiveBackend
+    {
+        get
+        {
+            lock (_deviceLock)
+            {
+                return _activeBackend;
+            }
+        }
+    }
+
+    public string BackendName
+    {
+        get
+        {
+            lock (_deviceLock)
+            {
+                return _backendName;
+            }
+        }
+    }
+
+    public long DeviceEpoch => Interlocked.Read(ref _deviceEpoch);
+
+    public bool HasDevice
+    {
+        get
+        {
+            lock (_deviceLock)
+            {
+                return _activeDevice != null;
+            }
+        }
+    }
+
+    public int DeferredDestructionQueueCount
+    {
+        get
+        {
+            lock (_deviceLock)
+            {
+                return _deferredDestructions.Count;
+            }
+        }
+    }
+
+    internal IShaderPreviewDevice? ShaderPreviewDevice
+    {
+        get
+        {
+            lock (_deviceLock)
+            {
+                return _activeDevice as IShaderPreviewDevice;
+            }
+        }
+    }
+
+    public bool IsCurrentEpoch(long epoch) => DeviceEpoch == epoch && !IsDisposed;
+
+    public void AttachDevice(IDisposable device, ShaderPreviewBackendKind backend, string? backendName = null)
+    {
+        ArgumentNullException.ThrowIfNull(device);
+        SwitchBackend(backend, backendName ?? backend.ToString(), device);
+    }
+
+    public void EnqueueDeferredDestruction(IDisposable? resource)
+    {
+        if (resource == null)
+        {
+            return;
+        }
+
+        EnqueueDeferredDestruction(resource.Dispose);
+    }
+
+    public void EnqueueDeferredDestruction(Action releaseAction)
+    {
+        ArgumentNullException.ThrowIfNull(releaseAction);
+        if (IsDisposed)
+        {
+            ExecuteDeferredActionSafely(releaseAction);
+            return;
+        }
+
+        lock (_deviceLock)
+        {
+            if (IsDisposed)
+            {
+                ExecuteDeferredActionSafely(releaseAction);
+                return;
+            }
+
+            _deferredDestructions.Enqueue(releaseAction);
+        }
+    }
+
+    public int FlushDeferredDestructions()
+    {
+        Action[] batch;
+        lock (_deviceLock)
+        {
+            if (_deferredDestructions.Count == 0)
+            {
+                return 0;
+            }
+
+            batch = _deferredDestructions.ToArray();
+            _deferredDestructions.Clear();
+        }
+
+        for (var i = 0; i < batch.Length; i++)
+        {
+            ExecuteDeferredActionSafely(batch[i]);
+        }
+
+        return batch.Length;
+    }
+
+    public void SwitchBackend(
+        ShaderPreviewBackendKind? nextBackend,
+        string? backendName = null,
+        IDisposable? nextDevice = null)
+    {
+        ThrowIfScopeDisposed();
+
+        ShaderPreviewBackendKind? previousBackend;
+        IDisposable? previousDevice;
+        Action[] pendingReleases;
+        long nextEpoch;
+
+        lock (_deviceLock)
+        {
+            previousBackend = _activeBackend;
+            previousDevice = _activeDevice;
+            pendingReleases = _deferredDestructions.ToArray();
+            _deferredDestructions.Clear();
+
+            _activeDevice = nextDevice;
+            _activeBackend = nextBackend;
+            _backendName = backendName ?? nextBackend?.ToString() ?? string.Empty;
+            nextEpoch = Interlocked.Increment(ref _deviceEpoch);
+        }
+
+        for (var i = 0; i < pendingReleases.Length; i++)
+        {
+            ExecuteDeferredActionSafely(pendingReleases[i]);
+        }
+
+        if (!ReferenceEquals(previousDevice, nextDevice))
+        {
+            DisposeSafely(previousDevice);
+        }
+
+        BackendSwitched?.Invoke(previousBackend, nextBackend, nextEpoch);
+    }
+
+    protected override void OnBeforeDispose()
+    {
+        IDisposable? deviceToDispose;
+        lock (_deviceLock)
+        {
+            deviceToDispose = _activeDevice;
+            _activeDevice = null;
+            _activeBackend = null;
+            _backendName = string.Empty;
+            Interlocked.Increment(ref _deviceEpoch);
+        }
+
+        FlushDeferredDestructions();
+        DisposeSafely(deviceToDispose);
+    }
+
+    protected override void OnAfterDispose()
+    {
+        _applicationScope.UnregisterChildScope(this);
+    }
+
+    private void ExecuteDeferredActionSafely(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception ex)
+        {
+            ReportDisposalError(ex);
+        }
+    }
+}
+
+public sealed class OperationScope : CompositionScopeBase
+{
+    private readonly IFileSystemService _fileSystem;
+    private readonly Action<OperationScope>? _onDisposed;
+    private readonly object _tempPathsLock = new();
+    private readonly List<(string Path, bool IsDirectory)> _tempPaths = new();
+    private readonly CancellationTokenSource _linkedOperationCts;
+    private readonly CancellationToken _linkedOperationToken;
+    private int _completedOrTerminated;
+
+    public OperationScope(
+        ITaskCenterService taskCenter,
+        IFileSystemService fileSystem,
+        TaskCenterCategory category,
+        string title,
+        long generationId,
+        string? projectSessionId = null,
+        string? detail = null,
+        bool canCancel = true,
+        CancellationToken parentCancellationToken = default,
+        CancellationToken externalCancellationToken = default,
+        Action<OperationScope>? onDisposed = null,
+        Action<Exception>? onDisposalError = null)
+        : base($"operation-{generationId}", generationId, parentCancellationToken, onDisposalError)
+    {
+        ArgumentNullException.ThrowIfNull(taskCenter);
+        _fileSystem = fileSystem ?? throw new ArgumentNullException(nameof(fileSystem));
+        _onDisposed = onDisposed;
+        Category = category;
+        Title = string.IsNullOrWhiteSpace(title) ? category.ToString() : title.Trim();
+        ProjectSessionId = projectSessionId;
+
+        TaskHandle = taskCenter.BeginTrackedTask(
+            category: category,
+            title: Title,
+            detail: detail,
+            canCancel: canCancel,
+            onCancelRequested: CancelScopeToken,
+            startImmediately: true);
+
+        OperationId = TaskHandle.TaskId;
+        _linkedOperationCts = externalCancellationToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(base.CancellationToken, TaskHandle.Token, externalCancellationToken)
+            : CancellationTokenSource.CreateLinkedTokenSource(base.CancellationToken, TaskHandle.Token);
+        _linkedOperationToken = _linkedOperationCts.Token;
+    }
+
+    public string OperationId { get; }
+    public string? ProjectSessionId { get; }
+    public TaskCenterCategory Category { get; }
+    public string Title { get; }
+    public TaskCenterTaskHandle TaskHandle { get; }
+
+    public override CancellationToken CancellationToken =>
+        IsDisposed ? new CancellationToken(canceled: true) : _linkedOperationToken;
+
+    public IReadOnlyList<string> OwnedTempPaths
+    {
+        get
+        {
+            lock (_tempPathsLock)
+            {
+                return _tempPaths.Select(static p => p.Path).ToArray();
+            }
+        }
+    }
+
+    public void Cancel()
+    {
+        TaskHandle.RequestCancel();
+        CancelScopeToken();
+        try
+        {
+            _linkedOperationCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public string RegisterTempFile(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        lock (_tempPathsLock)
+        {
+            ThrowIfScopeDisposed();
+            _tempPaths.Add((path, false));
+        }
+
+        return path;
+    }
+
+    public string RegisterTempDirectory(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        lock (_tempPathsLock)
+        {
+            ThrowIfScopeDisposed();
+            _tempPaths.Add((path, true));
+        }
+
+        return path;
+    }
+
+    public string CreateOwnedTempFile(string prefix, string extension)
+    {
+        var path = _fileSystem.CreateTempFilePath(prefix, extension);
+        return RegisterTempFile(path);
+    }
+
+    public void ReportProgress(double? progressPercent, string? detail = null, string? title = null)
+    {
+        if (!IsDisposed)
+        {
+            TaskHandle.ReportProgress(progressPercent, detail, title);
+        }
+    }
+
+    public void Complete(string? detail = null)
+    {
+        if (Interlocked.Exchange(ref _completedOrTerminated, 1) == 0)
+        {
+            TaskHandle.Complete(detail);
+        }
+    }
+
+    public void MarkCancelled(string? detail = null)
+    {
+        if (Interlocked.Exchange(ref _completedOrTerminated, 1) == 0)
+        {
+            TaskHandle.MarkCancelled(detail);
+        }
+    }
+
+    public void Fail(Exception exception, string? errorSummary = null)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        if (Interlocked.Exchange(ref _completedOrTerminated, 1) == 0)
+        {
+            TaskHandle.Fail(exception, errorSummary);
+        }
+    }
+
+    public void Fail(string errorSummary, string? diagnosticDetail = null)
+    {
+        if (Interlocked.Exchange(ref _completedOrTerminated, 1) == 0)
+        {
+            TaskHandle.Fail(errorSummary, diagnosticDetail);
+        }
+    }
+
+    protected override void OnBeforeDispose()
+    {
+        if (Interlocked.Exchange(ref _completedOrTerminated, 1) == 0)
+        {
+            TaskHandle.MarkCancelled("Operation scope disposed before completion.");
+        }
+
+        try
+        {
+            _linkedOperationCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        List<(string Path, bool IsDirectory)> tempPaths;
+        lock (_tempPathsLock)
+        {
+            tempPaths = new List<(string Path, bool IsDirectory)>(_tempPaths);
+            _tempPaths.Clear();
+        }
+
+        for (var i = tempPaths.Count - 1; i >= 0; i--)
+        {
+            var (path, isDirectory) = tempPaths[i];
+            try
+            {
+                if (isDirectory)
+                {
+                    _fileSystem.DeleteDirectoryIfExists(path, recursive: true);
+                }
+                else
+                {
+                    _fileSystem.DeleteFileIfExists(path);
+                }
+            }
+            catch (Exception ex)
+            {
+                ReportDisposalError(ex);
+            }
+        }
+    }
+
+    protected override void OnAfterDispose()
+    {
+        DisposeSafely(_linkedOperationCts);
+        _onDisposed?.Invoke(this);
+    }
+}

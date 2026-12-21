@@ -5,7 +5,6 @@ using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia.Controls;
 
@@ -15,10 +14,15 @@ public sealed partial class Texture2DEditorPanel : UserControl
 
     private Texture2DEditorViewModel? _boundViewModel;
 
+    public IDialogService? DialogService { get; set; }
+
     public Texture2DEditorPanel()
     {
         InitializeComponent();
     }
+
+    private IDialogService ResolveDialogService()
+        => DialogService ?? new AvaloniaDialogService(() => TopLevel.GetTopLevel(this) as Window);
 
     protected override void OnDataContextChanged(EventArgs e)
     {
@@ -67,24 +71,16 @@ public sealed partial class Texture2DEditorPanel : UserControl
 
     private async Task<string?> PickReplacementImageFileAsync(string title)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = title,
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await ResolveDialogService().PickOpenFilesAsync(new FilePickerRequest(
+            title: title,
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Image Files") { Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp" } },
-                FilePickerFileTypes.All
-            }
-        });
+                new FileTypeFilterSpec("Image Files", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
 
-        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+        return files.Count > 0 ? files[0] : null;
     }
 
     private static Task<(byte[]? ThumbnailPng, int Width, int Height)?> DecodeReplacementImageAsync(string filePath)

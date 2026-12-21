@@ -1,28 +1,49 @@
-using AssetStudio;
-using Avalonia.Controls;
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio;
+using AssetStudio.Avalonia.Composition;
+using Avalonia.Controls;
 
 namespace AssetStudio.Avalonia
 {
-    class GUILogger : ILogger
+    class GUILogger : ILogger, ISessionLogStore
     {
         public bool ShowErrorMessage;
         private readonly Action<string> action;
-        private readonly List<(LoggerEvent Event, string Message)> messages = new List<(LoggerEvent Event, string Message)>();
-        private readonly object messagesLock = new object();
-        private readonly Window? owner;
+        private readonly Action<string, string>? showErrorDialog;
+        private readonly TimeSpan errorBatchDelay;
+        private readonly List<(LoggerEvent Event, string Message)> messages = new();
+        private readonly object messagesLock = new();
 
         private int _pendingErrorCount;
         private int _errorStatusPending;
 
         public GUILogger(Action<string> action, Window? owner = null)
+            : this(action, (title, message) => MessageBox.Show(owner, message, title))
         {
-            this.action = action;
-            this.owner = owner;
+        }
+
+        internal GUILogger(Action<string> action, Action<string, string>? showErrorDialog, TimeSpan? errorBatchDelay = null)
+        {
+            this.action = action ?? throw new ArgumentNullException(nameof(action));
+            this.showErrorDialog = showErrorDialog;
+            this.errorBatchDelay = errorBatchDelay is { } delay && delay >= TimeSpan.Zero
+                ? delay
+                : TimeSpan.FromMilliseconds(200);
+        }
+
+        internal GUILogger(Action<string> action, INotificationService notificationService, TimeSpan? errorBatchDelay = null)
+            : this(
+                action,
+                notificationService == null
+                    ? throw new ArgumentNullException(nameof(notificationService))
+                    : (title, message) => notificationService.Show(title, message, NotificationSeverity.Error),
+                errorBatchDelay)
+        {
         }
 
         public void Log(LoggerEvent loggerEvent, string message)
@@ -33,7 +54,7 @@ namespace AssetStudio.Avalonia
                     AddMessage(loggerEvent, message);
                     if (ShowErrorMessage)
                     {
-                        MessageBox.Show(owner, message, "Error");
+                        showErrorDialog?.Invoke("Error", message);
                     }
                     ScheduleErrorStatusUpdate();
                     break;
@@ -52,13 +73,21 @@ namespace AssetStudio.Avalonia
             Interlocked.Increment(ref _pendingErrorCount);
             if (Interlocked.CompareExchange(ref _errorStatusPending, 1, 0) == 0)
             {
-                Task.Delay(200).ContinueWith(_ =>
+                if (errorBatchDelay == TimeSpan.Zero)
                 {
-                    var count = Interlocked.Exchange(ref _pendingErrorCount, 0);
-                    Interlocked.Exchange(ref _errorStatusPending, 0);
-                    action($"Error logged ({count} new). Export errors.txt to inspect details.");
-                }, TaskScheduler.Default);
+                    FlushErrorStatusUpdate();
+                    return;
+                }
+
+                Task.Delay(errorBatchDelay).ContinueWith(_ => FlushErrorStatusUpdate(), TaskScheduler.Default);
             }
+        }
+
+        private void FlushErrorStatusUpdate()
+        {
+            var count = Interlocked.Exchange(ref _pendingErrorCount, 0);
+            Interlocked.Exchange(ref _errorStatusPending, 0);
+            action($"Error logged ({count} new). Export errors.txt to inspect details.");
         }
 
         private void AddMessage(LoggerEvent loggerEvent, string message)

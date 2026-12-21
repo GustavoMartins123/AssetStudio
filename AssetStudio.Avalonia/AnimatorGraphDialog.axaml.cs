@@ -1,15 +1,13 @@
 using System;
 using System.Globalization;
-using System.IO;
 using System.Text;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Data.Converters;
-using Avalonia.Input.Platform;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia;
 
@@ -45,14 +43,60 @@ public sealed class AnimatorGraphEdgePointConverter : IValueConverter
 
 public sealed partial class AnimatorGraphDialog : Window
 {
+    private readonly IDialogService _dialogService;
+    private readonly IClipboardService _clipboardService;
+    private readonly IFileSystemService _fileSystem;
+
     public AnimatorGraphDialog()
-        : this(new AnimatorGraphViewModel())
+        : this(
+            new AnimatorGraphViewModel(),
+            dialogService: null,
+            clipboardService: null,
+            fileSystem: App.TryGetCompositionRoot()?.FileSystem,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal AnimatorGraphDialog(ApplicationCompositionRoot compositionRoot, AnimatorGraphViewModel? viewModel)
+        : this(
+            viewModel ?? new AnimatorGraphViewModel(),
+            dialogService: null,
+            clipboardService: null,
+            fileSystem: (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).FileSystem,
+            compositionRoot: compositionRoot)
     {
     }
 
     public AnimatorGraphDialog(AnimatorGraphViewModel viewModel)
+        : this(
+            viewModel,
+            dialogService: null,
+            clipboardService: null,
+            fileSystem: App.TryGetCompositionRoot()?.FileSystem,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal AnimatorGraphDialog(
+        AnimatorGraphViewModel viewModel,
+        IDialogService? dialogService,
+        IClipboardService? clipboardService = null,
+        IFileSystemService? fileSystem = null)
+        : this(viewModel, dialogService, clipboardService, fileSystem, compositionRoot: null)
+    {
+    }
+
+    private AnimatorGraphDialog(
+        AnimatorGraphViewModel viewModel,
+        IDialogService? dialogService,
+        IClipboardService? clipboardService,
+        IFileSystemService? fileSystem,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
+        _clipboardService = clipboardService ?? compositionRoot?.CreateClipboardService(this) ?? new AvaloniaClipboardService(() => this);
+        _fileSystem = fileSystem ?? SystemFileSystemService.Instance;
         InitializeComponent();
         DataContext = ViewModel;
 
@@ -111,49 +155,28 @@ public sealed partial class AnimatorGraphDialog : Window
         string pattern,
         string content)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return;
-        }
-
-        var options = new FilePickerSaveOptions
-        {
-            Title = title,
-            SuggestedFileName = suggestedFileName,
-            DefaultExtension = defaultExtension,
-            ShowOverwritePrompt = true,
-            FileTypeChoices = new[]
+        var localPath = await _dialogService.PickSaveFileAsync(new SaveFilePickerRequest(
+            title: title,
+            suggestedFileName: suggestedFileName,
+            defaultExtension: defaultExtension,
+            showOverwritePrompt: true,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType(fileTypeName) { Patterns = new[] { pattern } }
-            }
-        };
-
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(options);
-        var localPath = file?.Path.LocalPath;
+                new FileTypeFilterSpec(fileTypeName, pattern)
+            }));
         if (string.IsNullOrWhiteSpace(localPath))
         {
             return;
         }
 
-        await Task.Run(() =>
-        {
-            var dir = Path.GetDirectoryName(localPath);
-            if (!string.IsNullOrWhiteSpace(dir))
-            {
-                Directory.CreateDirectory(dir);
-            }
-
-            File.WriteAllText(localPath, content, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-        });
+        await _fileSystem.WriteAllTextAsync(
+            localPath,
+            content,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
     }
 
     private async Task CopyTextToClipboardAsync(string text)
     {
-        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
-        if (clipboard != null)
-        {
-            await clipboard.SetTextAsync(text);
-        }
+        await _clipboardService.SetTextAsync(text);
     }
 }

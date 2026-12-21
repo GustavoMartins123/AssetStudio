@@ -1,35 +1,78 @@
 using System;
-using System.Diagnostics;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
-using Avalonia.Input.Platform;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia;
 
 public partial class UnexpectedErrorWindow : Window
 {
+    private readonly IDialogService _dialogService;
+    private readonly IClipboardService _clipboardService;
+    private readonly IProcessLauncher _processLauncher;
     private readonly Func<string, Task> _copyToClipboard;
     private readonly Func<string, Task<string?>> _pickSaveReportPath;
+    private readonly Action<string> _openFile;
 
     public UnexpectedErrorWindow()
-        : this(new UnexpectedErrorViewModel(UnexpectedErrorEnvironment.Current(), Array.Empty<string>()))
+        : this(
+            App.TryGetCompositionRoot()?.UnexpectedErrors.Errors
+                ?? new UnexpectedErrorViewModel(UnexpectedErrorEnvironment.Current(), Array.Empty<string>()),
+            dialogService: null,
+            clipboardService: null,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal UnexpectedErrorWindow(ApplicationCompositionRoot compositionRoot, UnexpectedErrorViewModel? viewModel)
+        : this(
+            viewModel ?? (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).UnexpectedErrors.Errors,
+            dialogService: null,
+            clipboardService: null,
+            processLauncher: (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).ProcessLauncher,
+            compositionRoot: compositionRoot)
     {
     }
 
     public UnexpectedErrorWindow(UnexpectedErrorViewModel viewModel)
+        : this(
+            viewModel,
+            dialogService: null,
+            clipboardService: null,
+            processLauncher: App.TryGetCompositionRoot()?.ProcessLauncher,
+            compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal UnexpectedErrorWindow(
+        UnexpectedErrorViewModel viewModel,
+        IDialogService? dialogService,
+        IClipboardService? clipboardService = null,
+        IProcessLauncher? processLauncher = null)
+        : this(viewModel, dialogService, clipboardService, processLauncher, compositionRoot: null)
+    {
+    }
+
+    private UnexpectedErrorWindow(
+        UnexpectedErrorViewModel viewModel,
+        IDialogService? dialogService,
+        IClipboardService? clipboardService,
+        IProcessLauncher? processLauncher,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
+        _clipboardService = clipboardService ?? compositionRoot?.CreateClipboardService(this) ?? new AvaloniaClipboardService(() => this);
+        _processLauncher = processLauncher ?? SystemProcessLauncher.Instance;
         InitializeComponent();
 
         _copyToClipboard = CopyTextToClipboardAsync;
         _pickSaveReportPath = PickSaveReportFilePathAsync;
-        ViewModel.CopyToClipboardAsync ??= _copyToClipboard;
-        ViewModel.PickSaveReportPathAsync ??= _pickSaveReportPath;
-        ViewModel.OpenFile ??= OpenFileWithShell;
-        ViewModel.RequestClose += OnRequestClose;
+        _openFile = OpenFileWithShell;
+        AttachHandlers(ViewModel, _copyToClipboard, _pickSaveReportPath, _openFile, OnRequestClose);
 
         DataContext = ViewModel;
     }
@@ -38,18 +81,50 @@ public partial class UnexpectedErrorWindow : Window
 
     protected override void OnClosed(EventArgs e)
     {
-        ViewModel.RequestClose -= OnRequestClose;
-        if (ReferenceEquals(ViewModel.CopyToClipboardAsync, _copyToClipboard))
-        {
-            ViewModel.CopyToClipboardAsync = null;
-        }
-
-        if (ReferenceEquals(ViewModel.PickSaveReportPathAsync, _pickSaveReportPath))
-        {
-            ViewModel.PickSaveReportPathAsync = null;
-        }
-
+        DetachHandlers(ViewModel, _copyToClipboard, _pickSaveReportPath, _openFile, OnRequestClose);
         base.OnClosed(e);
+    }
+
+    internal static void AttachHandlers(
+        UnexpectedErrorViewModel viewModel,
+        Func<string, Task> copyToClipboard,
+        Func<string, Task<string?>> pickSaveReportPath,
+        Action<string> openFile,
+        Action onRequestClose)
+    {
+        viewModel.CopyToClipboardAsync ??= copyToClipboard;
+        viewModel.PickSaveReportPathAsync ??= pickSaveReportPath;
+        viewModel.OpenFile ??= openFile;
+        viewModel.RequestClose += onRequestClose;
+    }
+
+    internal static void DetachHandlers(
+        UnexpectedErrorViewModel viewModel,
+        Func<string, Task> copyToClipboard,
+        Func<string, Task<string?>> pickSaveReportPath,
+        Action<string> openFile,
+        Action onRequestClose)
+    {
+        viewModel.RequestClose -= onRequestClose;
+        if (ReferenceEquals(viewModel.CopyToClipboardAsync, copyToClipboard))
+        {
+            viewModel.CopyToClipboardAsync = null;
+        }
+
+        if (ReferenceEquals(viewModel.PickSaveReportPathAsync, pickSaveReportPath))
+        {
+            viewModel.PickSaveReportPathAsync = null;
+        }
+
+        if (ReferenceEquals(viewModel.OpenFile, openFile))
+        {
+            viewModel.OpenFile = null;
+        }
+    }
+
+    internal static void OpenLogWithLauncher(IProcessLauncher processLauncher, string path)
+    {
+        processLauncher.OpenFileWithDefaultApp(path);
     }
 
     private void OnRequestClose()
@@ -59,45 +134,25 @@ public partial class UnexpectedErrorWindow : Window
 
     private async Task CopyTextToClipboardAsync(string text)
     {
-        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
-        if (clipboard != null)
-        {
-            await clipboard.SetTextAsync(text);
-        }
+        await _clipboardService.SetTextAsync(text);
     }
 
-    private async Task<string?> PickSaveReportFilePathAsync(string suggestedFileName)
+    private Task<string?> PickSaveReportFilePathAsync(string suggestedFileName)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var file = await topLevel.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
-        {
-            Title = "Save Sanitized Diagnostic Report",
-            SuggestedFileName = suggestedFileName,
-            DefaultExtension = "json",
-            ShowOverwritePrompt = true,
-            FileTypeChoices = new[]
+        return _dialogService.PickSaveFileAsync(new SaveFilePickerRequest(
+            title: "Save Sanitized Diagnostic Report",
+            suggestedFileName: suggestedFileName,
+            defaultExtension: "json",
+            showOverwritePrompt: true,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("JSON diagnostic report (.json)") { Patterns = new[] { "*.json" } },
-                new FilePickerFileType("Plain text report (.txt)") { Patterns = new[] { "*.txt" } }
-            }
-        });
-
-        return file?.Path.LocalPath;
+                new FileTypeFilterSpec("JSON diagnostic report (.json)", "*.json"),
+                new FileTypeFilterSpec("Plain text report (.txt)", "*.txt")
+            }));
     }
 
-    private static void OpenFileWithShell(string path)
+    private void OpenFileWithShell(string path)
     {
-        try
-        {
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        }
-        catch
-        {
-        }
+        OpenLogWithLauncher(_processLauncher, path);
     }
 }

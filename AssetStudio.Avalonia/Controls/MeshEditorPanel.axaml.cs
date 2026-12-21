@@ -1,10 +1,10 @@
 #nullable enable
 using System;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia.Controls;
 
@@ -12,10 +12,15 @@ public sealed partial class MeshEditorPanel : UserControl
 {
     private MeshEditorViewModel? _boundViewModel;
 
+    public IDialogService? DialogService { get; set; }
+
     public MeshEditorPanel()
     {
         InitializeComponent();
     }
+
+    private IDialogService ResolveDialogService()
+        => DialogService ?? new AvaloniaDialogService(() => TopLevel.GetTopLevel(this) as Window);
 
     protected override void OnDataContextChanged(EventArgs e)
     {
@@ -57,23 +62,15 @@ public sealed partial class MeshEditorPanel : UserControl
 
     private async Task<string?> PickReplacementMeshFileAsync(string title)
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = title,
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await ResolveDialogService().PickOpenFilesAsync(new FilePickerRequest(
+            title: title,
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("glTF 2.0 Meshes") { Patterns = new[] { "*.glb", "*.gltf" } },
-                FilePickerFileTypes.All
-            }
-        });
+                new FileTypeFilterSpec("glTF 2.0 Meshes", "*.glb", "*.gltf"),
+                new FileTypeFilterSpec("All Files", "*")
+            }));
 
-        return files != null && files.Count > 0 ? files[0].Path.LocalPath : null;
+        return files.Count > 0 ? files[0] : null;
     }
 }

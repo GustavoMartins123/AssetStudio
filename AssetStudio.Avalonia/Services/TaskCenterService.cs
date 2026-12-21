@@ -464,6 +464,7 @@ public sealed class TaskCenterService : IDisposable
                 record.CanCancel = false;
                 ctsToCancel = record.Cts;
                 onCancelCallback = record.OnCancelRequested;
+                record.OnCancelRequested = null;
                 cancelQueuedCompletion = record.CancelQueuedCompletion;
                 record.CancelQueuedCompletion = null;
                 stateChanged = true;
@@ -474,6 +475,7 @@ public sealed class TaskCenterService : IDisposable
                 record.CanCancel = false;
                 ctsToCancel = record.Cts;
                 onCancelCallback = record.OnCancelRequested;
+                record.OnCancelRequested = null;
                 stateChanged = true;
             }
         }
@@ -555,6 +557,8 @@ public sealed class TaskCenterService : IDisposable
                 {
                     _orderedRecords.RemoveAt(i);
                     _recordsById.Remove(record.Id);
+                    record.OnCancelRequested = null;
+                    record.CancelQueuedCompletion = null;
                     if (record.Cts != null)
                     {
                         ctsToDispose.Add(record.Cts);
@@ -800,6 +804,7 @@ public sealed class TaskCenterService : IDisposable
 
             record.State = TaskCenterState.Cancelling;
             record.CanCancel = false;
+            record.OnCancelRequested = null;
             if (detail != null)
             {
                 record.Detail = detail.Trim();
@@ -841,6 +846,7 @@ public sealed class TaskCenterService : IDisposable
                 record.Detail = detail.Trim();
             }
 
+            record.OnCancelRequested = null;
             record.CancelQueuedCompletion = null;
             ctsToDispose = record.Cts;
             record.Cts = null;
@@ -880,6 +886,7 @@ public sealed class TaskCenterService : IDisposable
                 record.Detail = detail.Trim();
             }
 
+            record.OnCancelRequested = null;
             record.CancelQueuedCompletion = null;
             ctsToDispose = record.Cts;
             record.Cts = null;
@@ -922,6 +929,7 @@ public sealed class TaskCenterService : IDisposable
                 record.Detail = record.ErrorSummary;
             }
 
+            record.OnCancelRequested = null;
             record.CancelQueuedCompletion = null;
             ctsToDispose = record.Cts;
             record.Cts = null;
@@ -1007,6 +1015,7 @@ public sealed class TaskCenterService : IDisposable
             for (var i = 0; i < _orderedRecords.Count; i++)
             {
                 var record = _orderedRecords[i];
+                record.OnCancelRequested = null;
                 if (record.Cts != null)
                 {
                     ctsToDispose.Add(record.Cts);
@@ -1025,12 +1034,13 @@ public sealed class TaskCenterService : IDisposable
                     catch
                     {
                     }
-
-                    record.CancelQueuedCompletion = null;
                 }
+
+                record.CancelQueuedCompletion = null;
             }
         }
 
+        TaskChanged = null;
         _workChannel.Writer.TryComplete();
         try
         {
@@ -1155,6 +1165,19 @@ public sealed class TaskCenterService : IDisposable
         }
     }
 
+    internal bool HasCancelCallback(string taskId)
+    {
+        if (string.IsNullOrWhiteSpace(taskId))
+        {
+            return false;
+        }
+
+        lock (_syncRoot)
+        {
+            return _recordsById.TryGetValue(taskId, out var record) && record.OnCancelRequested != null;
+        }
+    }
+
     private sealed class TaskRecord
     {
         public string Id { get; init; } = string.Empty;
@@ -1171,7 +1194,7 @@ public sealed class TaskCenterService : IDisposable
         public string DiagnosticDetail { get; set; } = string.Empty;
         public bool CanCancel { get; set; }
         public CancellationTokenSource? Cts { get; set; }
-        public Action? OnCancelRequested { get; init; }
+        public Action? OnCancelRequested { get; set; }
         public Action? CancelQueuedCompletion { get; set; }
 
         public TaskCenterEntry ToSnapshot()

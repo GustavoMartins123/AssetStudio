@@ -1,8 +1,11 @@
+#nullable enable
+using System;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
-using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
@@ -10,10 +13,31 @@ public static class MessageBox
 {
     private static readonly object ActiveLock = new();
     private static MessageBoxWindow? _activeInstance;
+    private static volatile IUiDispatcher _uiDispatcher = AvaloniaUiDispatcher.Instance;
+
+    internal static void ConfigureDispatcher(IUiDispatcher? uiDispatcher)
+    {
+        _uiDispatcher = uiDispatcher ?? AvaloniaUiDispatcher.Instance;
+    }
+
+    public static void Show(INotificationService notificationService, string text, string title = "Message", NotificationSeverity severity = NotificationSeverity.Info)
+    {
+        ArgumentNullException.ThrowIfNull(notificationService);
+        notificationService.Show(title, text, severity);
+    }
+
+    public static Task ShowAsync(IDialogService dialogService, string text, string title = "Message", bool isError = false)
+    {
+        ArgumentNullException.ThrowIfNull(dialogService);
+        return isError
+            ? dialogService.ShowErrorAsync(title, text)
+            : dialogService.ShowMessageAsync(title, text);
+    }
 
     public static void Show(Window? owner, string text, string title = "Message")
     {
-        Dispatcher.UIThread.Post(() =>
+        var dispatcher = _uiDispatcher;
+        dispatcher.Post(() =>
         {
             lock (ActiveLock)
             {
@@ -28,7 +52,7 @@ public static class MessageBox
                     title: title,
                     showCopyButton: true,
                     useMonospaceLines: true,
-                    dispatchToUi: action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background));
+                    dispatchToUi: action => dispatcher.Post(action, UiDispatchPriority.Background));
 
                 var window = new MessageBoxWindow(viewModel)
                 {

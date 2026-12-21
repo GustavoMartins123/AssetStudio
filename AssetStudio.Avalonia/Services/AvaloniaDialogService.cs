@@ -5,9 +5,8 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using AssetStudio;
-using Avalonia;
+using AssetStudio.Avalonia.Composition;
 using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Input.Platform;
 using Avalonia.Platform.Storage;
 
@@ -16,16 +15,29 @@ namespace AssetStudio.Avalonia.Services
     public sealed class AvaloniaDialogService : IDialogService
     {
         private readonly Func<Window?> _ownerProvider;
+        private readonly ApplicationCompositionRoot? _compositionRoot;
 
         public AvaloniaDialogService(Window? owner = null)
+            : this(owner, compositionRoot: null)
         {
-            _ownerProvider = () => owner ?? ResolveActiveMainWindow();
+        }
+
+        internal AvaloniaDialogService(Window? owner, ApplicationCompositionRoot? compositionRoot)
+        {
+            _compositionRoot = compositionRoot;
+            _ownerProvider = () => owner ?? App.TryGetActiveMainWindow();
         }
 
         public AvaloniaDialogService(Func<Window?> ownerProvider)
+            : this(ownerProvider, compositionRoot: null)
+        {
+        }
+
+        internal AvaloniaDialogService(Func<Window?> ownerProvider, ApplicationCompositionRoot? compositionRoot)
         {
             ArgumentNullException.ThrowIfNull(ownerProvider);
-            _ownerProvider = () => ownerProvider() ?? ResolveActiveMainWindow();
+            _compositionRoot = compositionRoot;
+            _ownerProvider = () => ownerProvider() ?? App.TryGetActiveMainWindow();
         }
 
         public async Task<IReadOnlyList<string>> PickOpenFilesAsync(FilePickerRequest request)
@@ -189,7 +201,9 @@ namespace AssetStudio.Avalonia.Services
         public async Task<ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath)
         {
             var owner = GetOwner();
-            var dialog = new ProjectManagerWindow();
+            var dialog = _compositionRoot != null
+                ? _compositionRoot.CreateProjectManagerWindow()
+                : new ProjectManagerWindow();
             if (owner != null && owner.IsVisible)
             {
                 return await dialog.ShowDialog<ProjectManagerDialogResult?>(owner);
@@ -380,16 +394,6 @@ namespace AssetStudio.Avalonia.Services
         {
             var owner = GetOwner();
             return owner != null ? TopLevel.GetTopLevel(owner) : null;
-        }
-
-        private static Window? ResolveActiveMainWindow()
-        {
-            if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-            {
-                return desktop.MainWindow;
-            }
-
-            return null;
         }
 
         private static async Task<IStorageFolder?> TryGetFolderAsync(TopLevel topLevel, string? path)

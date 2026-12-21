@@ -2,30 +2,54 @@ using System;
 using System.ComponentModel;
 using System.IO;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
 using Avalonia.Media.Imaging;
-using Avalonia.Platform.Storage;
 
 namespace AssetStudio.Avalonia;
 
 public sealed partial class ProjectEditorWindow : Window
 {
+    private readonly IDialogService _dialogService;
     private Bitmap? _previewBitmap;
 
     public ProjectEditorWindow()
-        : this(ProjectManagerStore.Shared, null)
+        : this(App.TryGetCompositionRoot()?.ProjectManagerStore ?? new ProjectManagerStore(), null)
+    {
+    }
+
+    internal ProjectEditorWindow(ApplicationCompositionRoot compositionRoot, ManagedProject? project)
+        : this(
+            (compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot))).CreateProjectEditorViewModel(project),
+            dialogService: null,
+            compositionRoot: compositionRoot)
     {
     }
 
     public ProjectEditorWindow(ProjectManagerStore store, ManagedProject? project = null)
-        : this(new ProjectEditorViewModel(store, project))
+        : this(new ProjectEditorViewModel(store, project), dialogService: null, compositionRoot: App.TryGetCompositionRoot())
     {
     }
 
     public ProjectEditorWindow(ProjectEditorViewModel viewModel)
+        : this(viewModel, dialogService: null, compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal ProjectEditorWindow(ProjectEditorViewModel viewModel, IDialogService? dialogService)
+        : this(viewModel, dialogService, compositionRoot: null)
+    {
+    }
+
+    private ProjectEditorWindow(
+        ProjectEditorViewModel viewModel,
+        IDialogService? dialogService,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _dialogService = dialogService ?? compositionRoot?.CreateDialogService(this) ?? new AvaloniaDialogService(this);
         InitializeComponent();
 
         ViewModel.PickRootFolderAsync ??= PickRootFolderAsync;
@@ -61,49 +85,24 @@ public sealed partial class ProjectEditorWindow : Window
         Close(saved ? ViewModel.Result : null);
     }
 
-    private async Task<string?> PickRootFolderAsync()
+    private Task<string?> PickRootFolderAsync()
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var folders = await topLevel.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-        {
-            Title = "Select project root",
-            AllowMultiple = false
-        });
-
-        return folders == null || folders.Count == 0
-            ? null
-            : folders[0].Path.LocalPath;
+        return _dialogService.PickOpenFolderAsync(new FolderPickerRequest(
+            title: "Select project root",
+            allowMultiple: false));
     }
 
     private async Task<string?> PickIconFileAsync()
     {
-        var topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel == null)
-        {
-            return null;
-        }
-
-        var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-        {
-            Title = "Select project icon",
-            AllowMultiple = false,
-            FileTypeFilter = new[]
+        var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest(
+            title: "Select project icon",
+            allowMultiple: false,
+            fileTypeFilters: new[]
             {
-                new FilePickerFileType("Images")
-                {
-                    Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.ico", "*.bmp", "*.webp", "*.exe" }
-                }
-            }
-        });
+                new FileTypeFilterSpec("Images", "*.png", "*.jpg", "*.jpeg", "*.ico", "*.bmp", "*.webp", "*.exe")
+            }));
 
-        return files == null || files.Count == 0
-            ? null
-            : files[0].Path.LocalPath;
+        return files.Count == 0 ? null : files[0];
     }
 
     private void UpdateIconPreview(string? path)

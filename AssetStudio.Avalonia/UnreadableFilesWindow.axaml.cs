@@ -1,23 +1,46 @@
 using System;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia.Controls;
-using Avalonia.Input.Platform;
 
 namespace AssetStudio.Avalonia;
 
 public partial class UnreadableFilesWindow : Window
 {
+    private readonly IClipboardService _clipboardService;
     private readonly Func<string, Task> _copyToClipboard;
 
     public UnreadableFilesWindow()
-        : this(new UnreadableFilesViewModel())
+        : this(new UnreadableFilesViewModel(), clipboardService: null, compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal UnreadableFilesWindow(ApplicationCompositionRoot compositionRoot, UnreadableFilesViewModel? viewModel)
+        : this(
+            viewModel ?? new UnreadableFilesViewModel(),
+            clipboardService: null,
+            compositionRoot: compositionRoot ?? throw new ArgumentNullException(nameof(compositionRoot)))
     {
     }
 
     public UnreadableFilesWindow(UnreadableFilesViewModel viewModel)
+        : this(viewModel, clipboardService: null, compositionRoot: App.TryGetCompositionRoot())
+    {
+    }
+
+    internal UnreadableFilesWindow(UnreadableFilesViewModel viewModel, IClipboardService? clipboardService)
+        : this(viewModel, clipboardService, compositionRoot: null)
+    {
+    }
+
+    private UnreadableFilesWindow(
+        UnreadableFilesViewModel viewModel,
+        IClipboardService? clipboardService,
+        ApplicationCompositionRoot? compositionRoot)
     {
         ViewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+        _clipboardService = clipboardService ?? compositionRoot?.CreateClipboardService(this) ?? new AvaloniaClipboardService(() => this);
         InitializeComponent();
 
         _copyToClipboard = CopyTextToClipboardAsync;
@@ -47,10 +70,6 @@ public partial class UnreadableFilesWindow : Window
 
     private async Task CopyTextToClipboardAsync(string text)
     {
-        var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
-        if (clipboard != null)
-        {
-            await clipboard.SetTextAsync(text);
-        }
+        await _clipboardService.SetTextAsync(text);
     }
 }
