@@ -361,6 +361,13 @@ internal sealed class DxilStageIoEmitter
             {
                 if (_ctx.OutLayerVar == 0)
                 {
+                    if (!_ctx.Profile.SupportsShaderOutputLayer)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            _ctx.StageName,
+                            "shaderOutputLayer",
+                            "Vulkan device does not support vertex shader SV_RenderTargetArrayIndex (shaderOutputLayer / VK_EXT_shader_viewport_index_layer).");
+                    }
                     if (_ctx.Profile.MaxSpirVVersion >= SpirVConstants.Version15)
                     {
                         _ctx.RequireSpirVVersion(SpirVConstants.Version15);
@@ -381,6 +388,13 @@ internal sealed class DxilStageIoEmitter
             {
                 if (_ctx.OutViewportVar == 0)
                 {
+                    if (!_ctx.Profile.SupportsShaderOutputLayer)
+                    {
+                        throw SpirVTranslationDiagnostics.CapabilityRequired(
+                            _ctx.StageName,
+                            "shaderOutputViewportIndex",
+                            "Vulkan device does not support vertex shader SV_ViewportArrayIndex (shaderOutputViewportIndex / VK_EXT_shader_viewport_index_layer).");
+                    }
                     if (_ctx.Profile.MaxSpirVVersion >= SpirVConstants.Version15)
                     {
                         _ctx.RequireSpirVVersion(SpirVConstants.Version15);
@@ -446,14 +460,22 @@ internal sealed class DxilStageIoEmitter
             if (elem.SemanticKind == DxilSemanticKind.SampleIndex || elem.SemanticName.Equals("SV_SampleIndex", StringComparison.OrdinalIgnoreCase))
             {
                 _ctx.AddCapability(SpirVCapability.SampleRateShading);
-                if (_ctx.PsSampleIdVar == 0) _ctx.PsSampleIdVar = _ctx.DeclareBuiltInInput(_ctx.TInt, SpirVBuiltIn.SampleId);
+                if (_ctx.PsSampleIdVar == 0)
+                {
+                    _ctx.PsSampleIdVar = _ctx.DeclareBuiltInInput(_ctx.TInt, SpirVBuiltIn.SampleId);
+                    _ctx.Decorate(_ctx.PsSampleIdVar, SpirVDecoration.Flat);
+                }
                 _ctx.InputSigs[elem.Id] = new InputSigInfo(elem, [_ctx.PsSampleIdVar], _ctx.TInt, true, SpirVBuiltIn.SampleId);
                 continue;
             }
             if (elem.SemanticKind == DxilSemanticKind.PrimitiveID || elem.SemanticName.Equals("SV_PrimitiveID", StringComparison.OrdinalIgnoreCase))
             {
                 _ctx.AddCapability(SpirVCapability.Geometry);
-                if (_ctx.PsPrimIdVar == 0) _ctx.PsPrimIdVar = _ctx.DeclareBuiltInInput(_ctx.TInt, SpirVBuiltIn.PrimitiveId);
+                if (_ctx.PsPrimIdVar == 0)
+                {
+                    _ctx.PsPrimIdVar = _ctx.DeclareBuiltInInput(_ctx.TInt, SpirVBuiltIn.PrimitiveId);
+                    _ctx.Decorate(_ctx.PsPrimIdVar, SpirVDecoration.Flat);
+                }
                 _ctx.InputSigs[elem.Id] = new InputSigInfo(elem, [_ctx.PsPrimIdVar], _ctx.TInt, true, SpirVBuiltIn.PrimitiveId);
                 continue;
             }

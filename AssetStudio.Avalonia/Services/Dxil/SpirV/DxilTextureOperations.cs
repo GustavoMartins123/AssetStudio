@@ -11,9 +11,6 @@ namespace AssetStudio.Avalonia.Services.Dxil;
 /// </summary>
 internal sealed class DxilTextureOperations
 {
-    private const uint LegacyImageQueryLevelsOp = 105u;
-    private const uint LegacyImageQuerySamplesOp = 106u;
-
     private readonly DxilTranslationContext _ctx;
     private readonly DxilTypeResolver _types;
     private readonly DxilResourceBindingPlanner _resources;
@@ -149,7 +146,22 @@ internal sealed class DxilTextureOperations
             return _types.BuildResRetFromVec4(gatheredId, _ctx.TFloat, retTy);
         }
 
-        uint compId = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[9]), SpvScalarKind.Uint));
+        uint compId;
+        if (_ctx.TryGetConstantInt32(inst.OperandValueIds[9], out int constComp))
+        {
+            if ((uint)constComp > 3u)
+            {
+                throw SpirVTranslationDiagnostics.InvalidBytecode(
+                    _ctx.StageName,
+                    $"DXIL textureGather component index {constComp} is out of range [0, 3].");
+            }
+            compId = _ctx.ConstS32(constComp);
+        }
+        else
+        {
+            _ctx.AddCapability(SpirVCapability.ImageGatherExtended);
+            compId = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[9]), SpvScalarKind.Uint));
+        }
         ops[count++] = compId;
         if (hasOffset) { ops[count++] = SpirVImageOperands.ConstOffset; ops[count++] = offsetId; }
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageGather, ops[..count]);
@@ -171,7 +183,16 @@ internal sealed class DxilTextureOperations
             uint coord = BuildIntCoord(uavKind, inst.OperandValueIds[3], inst.OperandValueIds[4], inst.OperandValueIds[5]);
             uint vecType = _types.Vec4ForComp(uavCompType);
             uint readVec = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageRead, vecType, readVec, img, coord);
+            bool isUavMs = uavKind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
+            if (isUavMs)
+            {
+                uint sampleIdx = _ctx.BitcastToInt(_ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[2]), SpvScalarKind.Uint));
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageRead, vecType, readVec, img, coord, SpirVImageOperands.Sample, sampleIdx);
+            }
+            else
+            {
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageRead, vecType, readVec, img, coord);
+            }
             return _types.BuildResRetFromVec4(readVec, uavCompType, retTy);
         }
 
@@ -218,7 +239,15 @@ internal sealed class DxilTextureOperations
         uint vecType = _types.Vec4ForComp(uavCompType);
         uint texel = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.CompositeConstruct, vecType, texel, comps[0], comps[1], comps[2], comps[3]);
-        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageWrite, img, coord, texel);
+        bool isUavMs = uavKind is DxilResourceKind.Texture2DMS or DxilResourceKind.Texture2DMSArray;
+        if (isUavMs)
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageWrite, img, coord, texel, SpirVImageOperands.Sample, _ctx.CInt0);
+        }
+        else
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ImageWrite, img, coord, texel);
+        }
     }
 
     internal SpvVal EmitTextureGetDimensions(LlvmInstruction inst, ResolvedHandle h)
@@ -265,8 +294,7 @@ internal sealed class DxilTextureOperations
         else
         {
             levels = _ctx.AllocId();
-            // Preserves exact established DXIL query opcodes asserted by unit tests and binary baselines.
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, isMs ? LegacyImageQuerySamplesOp : LegacyImageQueryLevelsOp, _ctx.TUint, levels, img);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, isMs ? SpirVOp.ImageQuerySamples : SpirVOp.ImageQueryLevels, _ctx.TUint, levels, img);
         }
 
         uint w = comps == 1 ? texSizeVal : _ctx.ExtractComp(_ctx.TUint, texSizeVal, 0u);

@@ -134,6 +134,7 @@ internal sealed class DxilControlFlowEmitter
         int n = _ctx.Entry.BasicBlocks.Count;
         var bbLabels = new uint[n];
         for (int i = 0; i < n; i++) bbLabels[i] = _ctx.AllocId();
+        var usedMergeLabels = new HashSet<uint>();
 
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, bbLabels[0]);
         EmitStructuredRegion(
@@ -145,7 +146,8 @@ internal sealed class DxilControlFlowEmitter
             activeLoopExitBb: -1,
             activeLoopExitLabel: 0u,
             plan,
-            bbLabels);
+            bbLabels,
+            usedMergeLabels);
         return true;
     }
 
@@ -158,7 +160,8 @@ internal sealed class DxilControlFlowEmitter
         int activeLoopExitBb,
         uint activeLoopExitLabel,
         StructuredCfgPlan plan,
-        uint[] bbLabels)
+        uint[] bbLabels,
+        HashSet<uint> usedMergeLabels)
     {
         int curBb = startBb;
         while (curBb != stopBb && curBb != plan.VirtualExit)
@@ -168,72 +171,40 @@ internal sealed class DxilControlFlowEmitter
                 int h = curBb;
                 int exitBb = plan.LoopExit[h];
                 uint loopCont = _ctx.AllocId();
-                uint exitLabel = ResolveStructuredTargetLabel(exitBb, stopBb, stopLabel, activeLoopExitBb, activeLoopExitLabel, bbLabels);
+                uint targetExitLabel = ResolveStructuredTargetLabel(exitBb, stopBb, stopLabel, activeLoopExitBb, activeLoopExitLabel, bbLabels);
+                bool needsBounce = exitBb == stopBb
+                    || exitBb == activeLoopExitBb
+                    || usedMergeLabels.Contains(targetExitLabel);
+                uint exitLabel = needsBounce ? _ctx.AllocId() : targetExitLabel;
+                usedMergeLabels.Add(exitLabel);
 
-                if (DxilControlFlowAnalyzer.CanInlineLoopHeader(h, exitBb, plan))
+                uint lLoopBodyStart = _ctx.AllocId();
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, bbLabels[h]);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.LoopMerge, exitLabel, loopCont, SpirVLoopControl.None);
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, lLoopBodyStart);
+                int nextInside = EmitStructuredSingleBlock(h, lLoopBodyStart, exitBb, exitLabel, h, loopCont, exitBb, exitLabel, plan, bbLabels, usedMergeLabels);
+                if (nextInside != exitBb && nextInside != h && nextInside != plan.VirtualExit)
                 {
-                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, bbLabels[h]);
-                    _ctx.SsaValues.Clear();
-                    _ctx.GepPointers.Clear();
-                    EmitBasicBlockBodyWithoutTerminator(_ctx.Entry.BasicBlocks[h]);
-                    var term = plan.Terminators[h]!;
-                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.LoopMerge, exitLabel, loopCont, SpirVLoopControl.None);
-                    if (!term.IsConditional)
-                    {
-                        int target = term.TargetBlocks[0];
-                        EmitPhiEdgeCopies(h, target);
-                        if (target == h)
-                        {
-                            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, loopCont);
-                        }
-                        else if (target == exitBb)
-                        {
-                            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, exitLabel);
-                        }
-                        else
-                        {
-                            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, bbLabels[target]);
-                            EmitStructuredRegion(target, exitBb, exitLabel, h, loopCont, exitBb, exitLabel, plan, bbLabels);
-                        }
-                    }
-                    else
-                    {
-                        uint cond = _ctx.CoerceScalar(_ctx.EvalValue(term.OperandValueIds[0]), SpvScalarKind.Bool);
-                        int t = term.TargetBlocks[0];
-                        int f = term.TargetBlocks[1];
-                        uint lEdgeT = _ctx.AllocId();
-                        uint lEdgeF = _ctx.AllocId();
-                        var savedSsa = new Dictionary<int, SpvVal>(_ctx.SsaValues);
-                        SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, lEdgeT, lEdgeF);
-
-                        EmitStructuredEdgeArm(h, t, lEdgeT, exitBb, exitLabel, h, loopCont, exitBb, exitLabel, plan, bbLabels);
-
-                        _ctx.SsaValues.Clear();
-                        foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
-                        _ctx.GepPointers.Clear();
-                        EmitStructuredEdgeArm(h, f, lEdgeF, exitBb, exitLabel, h, loopCont, exitBb, exitLabel, plan, bbLabels);
-                    }
-                }
-                else
-                {
-                    uint lLoopBodyStart = _ctx.AllocId();
-                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, bbLabels[h]);
-                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.LoopMerge, exitLabel, loopCont, SpirVLoopControl.None);
-                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, lLoopBodyStart);
-                    int nextInside = EmitStructuredSingleBlock(h, lLoopBodyStart, exitBb, exitLabel, h, loopCont, exitBb, exitLabel, plan, bbLabels);
-                    if (nextInside != exitBb && nextInside != h && nextInside != plan.VirtualExit)
-                    {
-                        EmitStructuredRegion(nextInside, exitBb, exitLabel, h, loopCont, exitBb, exitLabel, plan, bbLabels);
-                    }
+                    EmitStructuredRegion(nextInside, exitBb, exitLabel, h, loopCont, exitBb, exitLabel, plan, bbLabels, usedMergeLabels);
                 }
 
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, loopCont);
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, bbLabels[h]);
+                if (needsBounce)
+                {
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, exitLabel);
+                    SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, targetExitLabel);
+                    if (exitBb == stopBb || exitBb == activeLoopExitBb)
+                    {
+                        curBb = stopBb;
+                        continue;
+                    }
+                }
                 curBb = exitBb;
                 continue;
             }
 
-            curBb = EmitStructuredSingleBlock(curBb, bbLabels[curBb], stopBb, stopLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+            curBb = EmitStructuredSingleBlock(curBb, bbLabels[curBb], stopBb, stopLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels, usedMergeLabels);
         }
     }
 
@@ -247,7 +218,8 @@ internal sealed class DxilControlFlowEmitter
         int activeLoopExitBb,
         uint activeLoopExitLabel,
         StructuredCfgPlan plan,
-        uint[] bbLabels)
+        uint[] bbLabels,
+        HashSet<uint> usedMergeLabels)
     {
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, blockLabel);
         _ctx.SsaValues.Clear();
@@ -276,14 +248,14 @@ internal sealed class DxilControlFlowEmitter
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, activeLoopContinueLabel);
                 return stopBb;
             }
+            if (target == stopBb && stopLabel != 0u)
+            {
+                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, stopLabel);
+                return stopBb;
+            }
             if (target == activeLoopExitBb)
             {
                 SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, activeLoopExitLabel);
-                return stopBb;
-            }
-            if (target == stopBb)
-            {
-                SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, stopLabel);
                 return stopBb;
             }
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, bbLabels[target]);
@@ -301,15 +273,16 @@ internal sealed class DxilControlFlowEmitter
         if (mergeBb == plan.VirtualExit)
         {
             uint lSynthMerge = _ctx.AllocId();
+            usedMergeLabels.Add(lSynthMerge);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, lSynthMerge, SpirVSelectionControl.None);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, lEdgeT, lEdgeF);
 
-            EmitStructuredEdgeArm(curBb, t, lEdgeT, plan.VirtualExit, lSynthMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+            EmitStructuredEdgeArm(curBb, t, lEdgeT, plan.VirtualExit, lSynthMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels, usedMergeLabels);
 
             _ctx.SsaValues.Clear();
             foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
             _ctx.GepPointers.Clear();
-            EmitStructuredEdgeArm(curBb, f, lEdgeF, plan.VirtualExit, lSynthMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+            EmitStructuredEdgeArm(curBb, f, lEdgeF, plan.VirtualExit, lSynthMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels, usedMergeLabels);
 
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lSynthMerge);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Return);
@@ -322,31 +295,50 @@ internal sealed class DxilControlFlowEmitter
         if (bothDirectLoopJumps)
         {
             uint lUnreachMerge = _ctx.AllocId();
+            usedMergeLabels.Add(lUnreachMerge);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, lUnreachMerge, SpirVSelectionControl.None);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, lEdgeT, lEdgeF);
 
-            EmitStructuredEdgeArm(curBb, t, lEdgeT, mergeBb, lUnreachMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+            EmitStructuredEdgeArm(curBb, t, lEdgeT, -1, lUnreachMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels, usedMergeLabels);
 
             _ctx.SsaValues.Clear();
             foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
             _ctx.GepPointers.Clear();
-            EmitStructuredEdgeArm(curBb, f, lEdgeF, mergeBb, lUnreachMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+            EmitStructuredEdgeArm(curBb, f, lEdgeF, -1, lUnreachMerge, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels, usedMergeLabels);
 
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lUnreachMerge);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Unreachable);
             return stopBb;
         }
 
-        uint mergeLabel = ResolveStructuredTargetLabel(mergeBb, stopBb, stopLabel, activeLoopExitBb, activeLoopExitLabel, bbLabels);
+        uint targetMergeLabel = ResolveStructuredTargetLabel(mergeBb, stopBb, stopLabel, activeLoopExitBb, activeLoopExitLabel, bbLabels);
+        bool needsBounce = mergeBb == stopBb
+            || mergeBb == activeLoopExitBb
+            || usedMergeLabels.Contains(targetMergeLabel);
+        uint mergeLabel = needsBounce ? _ctx.AllocId() : targetMergeLabel;
+        usedMergeLabels.Add(mergeLabel);
+
+        uint armLoopExitLabel = mergeBb == activeLoopExitBb ? mergeLabel : activeLoopExitLabel;
+
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, mergeLabel, SpirVSelectionControl.None);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, lEdgeT, lEdgeF);
 
-        EmitStructuredEdgeArm(curBb, t, lEdgeT, mergeBb, mergeLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+        EmitStructuredEdgeArm(curBb, t, lEdgeT, mergeBb, mergeLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, armLoopExitLabel, plan, bbLabels, usedMergeLabels);
 
         _ctx.SsaValues.Clear();
         foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
         _ctx.GepPointers.Clear();
-        EmitStructuredEdgeArm(curBb, f, lEdgeF, mergeBb, mergeLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+        EmitStructuredEdgeArm(curBb, f, lEdgeF, mergeBb, mergeLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, armLoopExitLabel, plan, bbLabels, usedMergeLabels);
+
+        if (needsBounce)
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, mergeLabel);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, targetMergeLabel);
+            if (mergeBb == stopBb || mergeBb == activeLoopExitBb)
+            {
+                return stopBb;
+            }
+        }
 
         return mergeBb;
     }
@@ -362,7 +354,8 @@ internal sealed class DxilControlFlowEmitter
         int activeLoopExitBb,
         uint activeLoopExitLabel,
         StructuredCfgPlan plan,
-        uint[] bbLabels)
+        uint[] bbLabels,
+        HashSet<uint> usedMergeLabels)
     {
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, edgeLabel);
         EmitPhiEdgeCopies(fromBb, targetBb);
@@ -371,18 +364,18 @@ internal sealed class DxilControlFlowEmitter
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, activeLoopContinueLabel);
             return;
         }
-        if (targetBb == activeLoopExitBb)
-        {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, activeLoopExitLabel);
-            return;
-        }
         if (targetBb == mergeBb)
         {
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, mergeLabel);
             return;
         }
+        if (targetBb == activeLoopExitBb)
+        {
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, activeLoopExitLabel);
+            return;
+        }
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, bbLabels[targetBb]);
-        EmitStructuredRegion(targetBb, mergeBb, mergeLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels);
+        EmitStructuredRegion(targetBb, mergeBb, mergeLabel, activeLoopHeader, activeLoopContinueLabel, activeLoopExitBb, activeLoopExitLabel, plan, bbLabels, usedMergeLabels);
     }
 
     private static uint ResolveStructuredTargetLabel(
@@ -577,6 +570,10 @@ internal sealed class DxilControlFlowEmitter
                     _instructionLowering.EmitSingleNonTerminatorInstruction(inst, _dxilCallDelegate);
                     break;
             }
+            if (emittedTerminator)
+            {
+                break;
+            }
         }
 
         if (!emittedTerminator)
@@ -602,13 +599,30 @@ internal sealed class DxilControlFlowEmitter
                 _ctx.StageName,
                 "Branch instruction encountered in single-block mode.");
         }
+        int blockCount = _ctx.Entry.BasicBlocks.Count;
         if (!inst.IsConditional)
         {
+            if (inst.TargetBlocks.Length < 1 || (uint)inst.TargetBlocks[0] >= (uint)blockCount)
+            {
+                throw SpirVTranslationDiagnostics.InvalidBytecode(
+                    _ctx.StageName,
+                    "DXIL unconditional branch target block is out of range.");
+            }
             int target = inst.TargetBlocks[0];
             EmitPhiEdgeCopies(fromBb, target);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, _ctx.NextBlockVar, _ctx.ConstS32(target));
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, _ctx.SwitchMergeLabel);
             return;
+        }
+
+        if (inst.OperandValueIds.Length < 1
+            || inst.TargetBlocks.Length < 2
+            || (uint)inst.TargetBlocks[0] >= (uint)blockCount
+            || (uint)inst.TargetBlocks[1] >= (uint)blockCount)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                "DXIL conditional branch operands or target blocks are out of range.");
         }
 
         uint cond = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[0]), SpvScalarKind.Bool);
@@ -629,6 +643,7 @@ internal sealed class DxilControlFlowEmitter
         uint lTrue = _ctx.AllocId();
         uint lFalse = _ctx.AllocId();
         uint lMerge = _ctx.AllocId();
+        var savedSsa = new Dictionary<int, SpvVal>(_ctx.SsaValues);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, lMerge, SpirVSelectionControl.None);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.BranchConditional, cond, lTrue, lFalse);
 
@@ -637,10 +652,18 @@ internal sealed class DxilControlFlowEmitter
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, _ctx.NextBlockVar, _ctx.ConstS32(trueBb));
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, lMerge);
 
+        _ctx.SsaValues.Clear();
+        foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
+        _ctx.GepPointers.Clear();
+
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lFalse);
         EmitPhiEdgeCopies(fromBb, falseBb);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, _ctx.NextBlockVar, _ctx.ConstS32(falseBb));
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, lMerge);
+
+        _ctx.SsaValues.Clear();
+        foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
+        _ctx.GepPointers.Clear();
 
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lMerge);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, _ctx.SwitchMergeLabel);
@@ -648,13 +671,47 @@ internal sealed class DxilControlFlowEmitter
 
     private void EmitSwitch(int fromBb, LlvmInstruction inst)
     {
+        if (!_ctx.MultiBlockMode)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                "Switch instruction encountered in single-block mode.");
+        }
+        int blockCount = _ctx.Entry.BasicBlocks.Count;
+        if (inst.OperandValueIds.Length < 1
+            || inst.TargetBlocks.Length < 1
+            || (uint)inst.TargetBlocks[0] >= (uint)blockCount)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                "DXIL switch selector or default target block is out of range.");
+        }
+
         uint cond = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[0]), SpvScalarKind.Uint);
         int defaultBb = inst.TargetBlocks[0];
         uint lMerge = _ctx.AllocId();
         uint lDefault = _ctx.AllocId();
         var caseLabels = new uint[inst.SwitchCases.Length];
-        for (int i = 0; i < caseLabels.Length; i++) caseLabels[i] = _ctx.AllocId();
+        var seenCases = new HashSet<uint>(inst.SwitchCases.Length);
+        for (int i = 0; i < caseLabels.Length; i++)
+        {
+            if ((uint)inst.SwitchCases[i].BlockIndex >= (uint)blockCount)
+            {
+                throw SpirVTranslationDiagnostics.InvalidBytecode(
+                    _ctx.StageName,
+                    $"DXIL switch case target block {inst.SwitchCases[i].BlockIndex} is out of range.");
+            }
+            uint caseVal = unchecked((uint)inst.SwitchCases[i].CaseValue);
+            if (!seenCases.Add(caseVal))
+            {
+                throw SpirVTranslationDiagnostics.InvalidBytecode(
+                    _ctx.StageName,
+                    $"DXIL switch contains duplicate case literal {caseVal}.");
+            }
+            caseLabels[i] = _ctx.AllocId();
+        }
 
+        var savedSsa = new Dictionary<int, SpvVal>(_ctx.SsaValues);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.SelectionMerge, lMerge, SpirVSelectionControl.None);
         int swLen = 2 + caseLabels.Length * 2;
         Span<uint> swOps = swLen <= 64 ? stackalloc uint[swLen] : new uint[swLen];
@@ -674,11 +731,19 @@ internal sealed class DxilControlFlowEmitter
 
         for (int i = 0; i < caseLabels.Length; i++)
         {
+            _ctx.SsaValues.Clear();
+            foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
+            _ctx.GepPointers.Clear();
+
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, caseLabels[i]);
             EmitPhiEdgeCopies(fromBb, inst.SwitchCases[i].BlockIndex);
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Store, _ctx.NextBlockVar, _ctx.ConstS32(inst.SwitchCases[i].BlockIndex));
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, lMerge);
         }
+
+        _ctx.SsaValues.Clear();
+        foreach (var kv in savedSsa) _ctx.SsaValues[kv.Key] = kv.Value;
+        _ctx.GepPointers.Clear();
 
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Label, lMerge);
         SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Branch, _ctx.SwitchMergeLabel);

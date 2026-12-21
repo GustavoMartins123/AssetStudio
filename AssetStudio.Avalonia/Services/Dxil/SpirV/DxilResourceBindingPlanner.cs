@@ -86,12 +86,13 @@ internal sealed class DxilResourceBindingPlanner
                                 "Dynamic or negative resource handle indexing in DXIL CreateHandle is not supported.");
                         }
                         uint index = (uint)idxVal;
-                        if (decl.RangeSize != uint.MaxValue && (index < decl.LowerBound || index >= decl.LowerBound + decl.RangeSize))
+                        ulong rangeEnd = (ulong)decl.LowerBound + decl.RangeSize;
+                        if (decl.RangeSize != uint.MaxValue && (index < decl.LowerBound || index >= rangeEnd))
                         {
                             throw SpirVTranslationDiagnostics.UnsupportedFeature(
                                 _ctx.StageName,
                                 "HandleRangeBounds",
-                                $"DXIL resource handle index {index} is outside declared range [{decl.LowerBound}..{decl.LowerBound + decl.RangeSize}) for '{decl.Name}'.");
+                                $"DXIL resource handle index {index} is outside declared range [{decl.LowerBound}..{rangeEnd}) for '{decl.Name}'.");
                         }
                         _ctx.Handles[inst.Id] = new ResolvedHandle(
                             cls, decl.Space, index, rangeId, decl.Kind, decl.ElementType,
@@ -882,14 +883,15 @@ internal sealed class DxilResourceBindingPlanner
     internal uint EmitSsboWordPointer(uint ssboVarId, bool isDynamicArray, uint descIdx, bool isNonUniform, uint wordIdx)
     {
         uint ptr = _ctx.AllocId();
+        uint ptrType = _ctx.GetSsboUintPointerType();
         if (isDynamicArray)
         {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, ssboVarId, descIdx, _ctx.CInt0, wordIdx);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, ptrType, ptr, ssboVarId, descIdx, _ctx.CInt0, wordIdx);
             if (isNonUniform) _ctx.Decorate(ptr, SpirVDecoration.NonUniform);
         }
         else
         {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, ssboVarId, _ctx.CInt0, wordIdx);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, ptrType, ptr, ssboVarId, _ctx.CInt0, wordIdx);
         }
         return ptr;
     }
@@ -976,12 +978,13 @@ internal sealed class DxilResourceBindingPlanner
                 "UnboundedDescriptorArray",
                 $"DXIL unbounded descriptor array '{decl.Name}' is not supported.");
         }
-        if (decl.LowerBound + decl.RangeSize > (uint)SpirVDescriptorBindings.SlotsPerBank)
+        ulong rangeEnd = (ulong)decl.LowerBound + decl.RangeSize;
+        if (rangeEnd > (ulong)SpirVDescriptorBindings.SlotsPerBank)
         {
             throw SpirVTranslationDiagnostics.UnsupportedFeature(
                 _ctx.StageName,
                 "RegisterSlotRange",
-                $"DXIL resource '{decl.Name}' register range [{decl.LowerBound}..{decl.LowerBound + decl.RangeSize}) exceeds supported Vulkan binding bank range [0, {SpirVDescriptorBindings.SlotsPerBank}).");
+                $"DXIL resource '{decl.Name}' register range [{decl.LowerBound}..{rangeEnd}) exceeds supported Vulkan binding bank range [0, {SpirVDescriptorBindings.SlotsPerBank}).");
         }
     }
 
@@ -992,12 +995,12 @@ internal sealed class DxilResourceBindingPlanner
         _ctx.Decorate(rtArr, SpirVDecoration.ArrayStride, 4u);
         uint ssboStruct = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.TypeStruct, ssboStruct, rtArr);
-        _ctx.Decorate(ssboStruct, SpirVDecoration.BufferBlock);
+        _ctx.Decorate(ssboStruct, _ctx.SsboBlockDecoration);
         _ctx.MemberDecorate(ssboStruct, 0u, SpirVDecoration.Offset, 0u);
         if (nonWritable) _ctx.MemberDecorate(ssboStruct, 0u, SpirVDecoration.NonWritable);
-        uint ptrSsbo = _ctx.GetPointerType(SpirVStorageClass.Uniform, ssboStruct);
+        uint ptrSsbo = _ctx.GetPointerType(_ctx.SsboStorageClass, ssboStruct);
         uint varId = _ctx.AllocId();
-        SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrSsbo, varId, SpirVStorageClass.Uniform);
+        SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrSsbo, varId, _ctx.SsboStorageClass);
         _ctx.EmitName(varId, name);
         _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
         _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
@@ -1169,14 +1172,14 @@ internal sealed class DxilResourceBindingPlanner
         _ctx.Decorate(innerRtArr, SpirVDecoration.ArrayStride, 4u);
         uint ssboStruct = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.TypeStruct, ssboStruct, innerRtArr);
-        _ctx.Decorate(ssboStruct, SpirVDecoration.BufferBlock);
+        _ctx.Decorate(ssboStruct, _ctx.SsboBlockDecoration);
         _ctx.MemberDecorate(ssboStruct, 0u, SpirVDecoration.Offset, 0u);
         if (nonWritable) _ctx.MemberDecorate(ssboStruct, 0u, SpirVDecoration.NonWritable);
 
         uint outerRtArr = _ctx.GetRuntimeArrayType(ssboStruct);
-        uint ptrOuter = _ctx.GetPointerType(SpirVStorageClass.Uniform, outerRtArr);
+        uint ptrOuter = _ctx.GetPointerType(_ctx.SsboStorageClass, outerRtArr);
         uint varId = _ctx.AllocId();
-        SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrOuter, varId, SpirVStorageClass.Uniform);
+        SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.Variable, ptrOuter, varId, _ctx.SsboStorageClass);
         _ctx.EmitName(varId, h.IsDynamicHeap ? (nonWritable ? "heap_srv_buf" : "heap_uav_buf") : $"dyn_{(nonWritable ? "t" : "u")}{h.BaseLowerBound}_buf");
         _ctx.Decorate(varId, SpirVDecoration.DescriptorSet, set);
         _ctx.Decorate(varId, SpirVDecoration.Binding, binding);
@@ -1191,7 +1194,14 @@ internal sealed class DxilResourceBindingPlanner
         var key = (set, binding);
         if (_ctx.DynamicUboArrays.TryGetValue(key, out var cached)) return cached;
 
-        uint vec4Count = h.SizeBytesHint > 0 ? Math.Max(1u, (h.SizeBytesHint + 15u) / 16u) : 4096u;
+        ulong vec4CountU = h.SizeBytesHint > 0 ? Math.Max(1UL, ((ulong)h.SizeBytesHint + 15UL) / 16UL) : 4096UL;
+        if (vec4CountU > 16_777_216UL)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                $"DXIL dynamic constant buffer vec4 count {vec4CountU} exceeds safety bound.");
+        }
+        uint vec4Count = (uint)vec4CountU;
         uint arrType = _ctx.GetArrayType(_ctx.TVec4, vec4Count, arrayStride: 16u);
         uint uboStruct = _ctx.AllocId();
         SpirVModuleBuilder.Emit(_ctx.Types, SpirVOp.TypeStruct, uboStruct, arrType);
@@ -1239,7 +1249,7 @@ internal sealed class DxilResourceBindingPlanner
         };
         foreach (var d in list)
         {
-            if (d.Space == space && slot >= d.LowerBound && slot < d.LowerBound + d.RangeSize) return d;
+            if (d.Space == space && slot >= d.LowerBound && (d.RangeSize == uint.MaxValue || slot < (ulong)d.LowerBound + d.RangeSize)) return d;
         }
         return null;
     }

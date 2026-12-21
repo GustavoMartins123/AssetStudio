@@ -11,7 +11,6 @@ internal sealed class StructuredCfgPlan
     public required Dictionary<int, int> LoopExit { get; init; }
     public required int[] ImmediatePostDom { get; init; }
     public required LlvmInstruction?[] Terminators { get; init; }
-    public required bool[] ContainsDiscard { get; init; }
 }
 
 /// <summary>
@@ -34,18 +33,12 @@ internal sealed class DxilControlFlowAnalyzer
         int vExit = n;
         var succs = new List<int>[n];
         var terminators = new LlvmInstruction?[n];
-        var containsDiscard = new bool[n];
 
         for (int b = 0; b < n; b++)
         {
             succs[b] = [];
             foreach (var inst in _ctx.Entry.BasicBlocks[b].Instructions)
             {
-                if (inst.InstKind == LlvmInstKind.Call && _ctx.GetCalleeName(inst).StartsWith("dx.op.", StringComparison.Ordinal)
-                    && inst.OperandValueIds.Length > 0 && _ctx.TryGetConstantInt32(inst.OperandValueIds[0], out int dxOp) && dxOp == 82)
-                {
-                    containsDiscard[b] = true;
-                }
                 if (inst.InstKind == LlvmInstKind.Switch)
                 {
                     return null; // Switch falls back to state-machine dispatcher.
@@ -270,8 +263,7 @@ internal sealed class DxilControlFlowAnalyzer
             LoopBodies = loopBodies,
             LoopExit = loopExit,
             ImmediatePostDom = ipdom,
-            Terminators = terminators,
-            ContainsDiscard = containsDiscard
+            Terminators = terminators
         };
 
         // Dry-run validation: guarantees every reachable block is emitted exactly once in valid nested regions.
@@ -281,18 +273,6 @@ internal sealed class DxilControlFlowAnalyzer
             return null;
         }
         return plan;
-    }
-
-    internal static bool CanInlineLoopHeader(int h, int exitBb, StructuredCfgPlan plan)
-    {
-        if (plan.ContainsDiscard[h]) return false;
-        var term = plan.Terminators[h];
-        if (term == null || term.InstKind != LlvmInstKind.Br) return false;
-        if (!term.IsConditional) return true;
-        int t = term.TargetBlocks[0];
-        int f = term.TargetBlocks[1];
-        // Inline header conditional branch needs NO OpSelectionMerge when ipdom[h] == exitBb and at least one branch directly continues or exits.
-        return plan.ImmediatePostDom[h] == exitBb && (t == h || t == exitBb || f == h || f == exitBb);
     }
 
     private static bool ValidateStructuredRegion(int startBb, int stopBb, int activeLoopHeader, int activeLoopExitBb, StructuredCfgPlan plan, HashSet<int> visited)

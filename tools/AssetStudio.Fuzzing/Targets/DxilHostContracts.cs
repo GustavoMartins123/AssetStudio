@@ -95,16 +95,4 @@ namespace AssetStudio.Avalonia.Services.Vulkan
             SupportsImageCubeArray: true,
             SupportsShaderOutputLayer: true);
     }
-
-    internal static class VulkanDxbcToSpirVTranslator
-    {
-        internal static int ComputeDxbcBinding(DxbcShaderStage stage, int bank, int slot)
-        {
-            if ((uint)slot >= 256u)
-            {
-                throw new NotSupportedException($"DXBC register slot {slot} in stage {stage} exceeds supported binding bank range [0, 255].");
-            }
-            return ((int)stage * 4 + bank) * 256 + slot;
-        }
-    }
 }

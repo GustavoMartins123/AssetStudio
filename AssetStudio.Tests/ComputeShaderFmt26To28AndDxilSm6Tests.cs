@@ -234,7 +234,7 @@ public sealed class ComputeShaderFmt26To28AndDxilSm6Tests
         Assert.Contains(psOps, i => i.Opcode == 89u);  // OpImageSampleDrefImplicitLod (SampleCmp)
         Assert.Contains(psOps, i => i.Opcode == 90u);  // OpImageSampleDrefExplicitLod (SampleCmpLevelZero)
         Assert.Contains(psOps, i => i.Opcode == 103u); // OpImageQuerySizeLod (GetDimensions)
-        Assert.Contains(psOps, i => i.Opcode == 105u); // OpImageQueryLevels
+        Assert.Contains(psOps, i => i.Opcode == 106u); // OpImageQueryLevels
         Assert.Contains(psOps, i => i.Opcode == 210u); // OpDPdxFine
         Assert.Contains(psOps, i => i.Opcode == 211u); // OpDPdyFine
         Assert.Contains(psOps, i => i.Opcode == 213u); // OpDPdxCoarse

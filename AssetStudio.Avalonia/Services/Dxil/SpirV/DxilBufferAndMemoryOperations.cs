@@ -292,7 +292,7 @@ internal sealed class DxilBufferAndMemoryOperations
         if (isDynArr)
         {
             structPtr = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.GetPointerType(SpirVStorageClass.Uniform, structTypeId), structPtr, ssboVarId, descIdx);
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.AccessChain, _ctx.GetPointerType(_ctx.SsboStorageClass, structTypeId), structPtr, ssboVarId, descIdx);
             if (isNonUniform) _ctx.Decorate(structPtr, SpirVDecoration.NonUniform);
         }
         uint len = _ctx.AllocId();
@@ -350,6 +350,12 @@ internal sealed class DxilBufferAndMemoryOperations
 
     internal uint EmitGepPointer(LlvmInstruction inst)
     {
+        if (inst.OperandValueIds.Length < 1)
+        {
+            throw SpirVTranslationDiagnostics.InvalidBytecode(
+                _ctx.StageName,
+                "DXIL GEP instruction is missing base pointer operand.");
+        }
         int baseId = inst.OperandValueIds[0];
         if (!_ctx.MemVars.TryGetValue(baseId, out var mem))
         {
@@ -367,6 +373,12 @@ internal sealed class DxilBufferAndMemoryOperations
             if (curTy.Kind == LlvmTypeKind.Struct)
             {
                 int fieldIdx = _ctx.GetConstantInt32(inst.OperandValueIds[i]);
+                if ((uint)fieldIdx >= (uint)curTy.MemberTypeIds.Length)
+                {
+                    throw SpirVTranslationDiagnostics.InvalidBytecode(
+                        _ctx.StageName,
+                        $"DXIL GEP struct field index {fieldIdx} is out of range [0, {curTy.MemberTypeIds.Length}).");
+                }
                 chainIndices.Add(_ctx.ConstS32(fieldIdx));
                 curLlvmTyId = curTy.MemberTypeIds[fieldIdx];
             }
@@ -375,6 +387,12 @@ internal sealed class DxilBufferAndMemoryOperations
                 uint idxVal = _ctx.CoerceScalar(_ctx.EvalValue(inst.OperandValueIds[i]), SpvScalarKind.Uint);
                 chainIndices.Add(idxVal);
                 curLlvmTyId = curTy.ElementTypeId;
+            }
+            else
+            {
+                throw SpirVTranslationDiagnostics.InvalidBytecode(
+                    _ctx.StageName,
+                    $"DXIL GEP attempted to index into non-composite LLVM type '{curTy.Kind}'.");
             }
         }
         if (chainIndices.Count == 0)

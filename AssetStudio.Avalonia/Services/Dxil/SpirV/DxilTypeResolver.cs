@@ -116,9 +116,11 @@ internal sealed class DxilTypeResolver
             case DxilResourceKind.Texture2DArray:
                 return (SpirVDim.Dim2D, 1u, 0u);
             case DxilResourceKind.Texture2DMS:
+                if (isStorage) _ctx.AddCapability(SpirVCapability.StorageImageMultisample);
                 return (SpirVDim.Dim2D, 0u, 1u);
             case DxilResourceKind.Texture2DMSArray:
                 _ctx.AddCapability(SpirVCapability.ImageMSArray);
+                if (isStorage) _ctx.AddCapability(SpirVCapability.StorageImageMultisample);
                 return (SpirVDim.Dim2D, 1u, 1u);
             case DxilResourceKind.Texture3D:
                 return (SpirVDim.Dim3D, 0u, 0u);

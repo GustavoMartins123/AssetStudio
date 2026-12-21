@@ -58,10 +58,15 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
             allBinaries.Add(($"Corpus/{file}", File.ReadAllBytes(Path.Combine(corpusDir, file))));
         }
 
-        // Also validate all real DXC SM 6.0-6.6 GZip+Base64 binaries embedded in DxilSm6AndUnity7000ShaderTests.
+        // Also validate all real DXC SM 6.0-6.6 GZip+Base64 binaries embedded in DxilSm6AndUnity7000ShaderTests
+        // and ComputeShaderFmt26To28AndDxilSm6Tests.
         foreach (var (name, bytes) in ExtractEmbeddedGzipBase64Constants(typeof(DxilSm6AndUnity7000ShaderTests)))
         {
             allBinaries.Add(($"DxilSm6Tests/{name}", bytes));
+        }
+        foreach (var (name, bytes) in ExtractEmbeddedGzipBase64Constants(typeof(ComputeShaderFmt26To28AndDxilSm6Tests)))
+        {
+            allBinaries.Add(($"ComputeFmtTests/{name}", bytes));
         }
 
         int succeededCount = 0;
@@ -96,20 +101,13 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
                 byte[] spv2 = DxilToSpirVTranslator.Translate(prog, profile);
                 Assert.True(spv1.AsSpan().SequenceEqual(spv2), $"Non-deterministic DXIL->SPIR-V output for {label} ({profName}).");
 
-                // Corpus entries exercising preserved pre-existing legacy DXIL quirks:
-                // - ps_6_0_samples_deriv_discard.bin & cs_6_0_buffers_atomics.bin emit LegacyImageQueryLevelsOp=105u for GetDimensions.
-                // - Cs62AdvancedGzipBase64 emits instructions between OpLoopMerge and branch terminator in structured loops.
-                bool expectExternalVal = label is not (
-                    "Corpus/ps_6_0_samples_deriv_discard.bin"
-                    or "Corpus/cs_6_0_buffers_atomics.bin"
-                    or "DxilSm6Tests/Cs62AdvancedGzipBase64");
-                ValidateDxilSpirVEndToEnd(spv1, prog.Reflection.Stage, profile.MaxSpirVVersion, reflector, $"{label}/{profName}", expectExternalSpirVVal: expectExternalVal);
+                ValidateDxilSpirVEndToEnd(spv1, prog.Reflection.Stage, profile.MaxSpirVVersion, reflector, $"{label}/{profName}");
                 succeededCount++;
             }
         }
 
-        Assert.True(succeededCount >= 22, $"Expected at least 22 successful DXIL translations across profiles, got {succeededCount}.");
-        Assert.True(failClosedCount >= 10, $"Expected fail-closed negative DXIL cases, got {failClosedCount}.");
+        Assert.True(succeededCount >= 29, $"Expected at least 29 successful DXIL translations across profiles, got {succeededCount}.");
+        Assert.True(failClosedCount >= 12, $"Expected fail-closed negative DXIL cases, got {failClosedCount}.");
     }
 
     [Fact]
@@ -338,31 +336,49 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         int hCb = ps.EmitDxOp(psBb, "dx.op.createHandle", tHandle, 57, c2, c0, c0, c0);
 
         int cbVal = ps.EmitDxOp(psBb, "dx.op.cbufferLoad.f32", tF32, 58, hCb, c16);
+        int gather = ps.EmitDxOp(psBb, "dx.op.textureGather.f32", tResRetF, 73, hTex2D, hSmp, cFHalf, cFHalf, cUndefF, cUndefF, c0, c0, c2);
+        int gt0 = ps.Emit(psBb, LlvmInstKind.ExtractValue, tF32, 0, operands: [gather], indices: [0]);
         int gatherCmp = ps.EmitDxOp(psBb, "dx.op.textureGatherCmp.f32", tResRetF, 74, hTex2D, hSmp, cFHalf, cFHalf, cUndefF, cUndefF, c0, c0, c0, cFHalf);
         int g0 = ps.Emit(psBb, LlvmInstKind.ExtractValue, tF32, 0, operands: [gatherCmp], indices: [0]);
         int msLoad = ps.EmitDxOp(psBb, "dx.op.textureLoad.f32", tResRetF, 66, hTexMs, c0, c0, c0, cUndefI, cUndefI, cUndefI, cUndefI);
         int ms0 = ps.Emit(psBb, LlvmInstKind.ExtractValue, tF32, 0, operands: [msLoad], indices: [0]);
+        ps.EmitDxOp(psBb, "dx.op.getDimensions", tDimRet, 72, hTex2D, c0);
         ps.EmitDxOp(psBb, "dx.op.getDimensions", tDimRet, 72, hTexMs, cUndefI);
 
         int sum = ps.Emit(psBb, LlvmInstKind.BinOp, tF32, 0, operands: [cbVal, g0]);
+        sum = ps.Emit(psBb, LlvmInstKind.BinOp, tF32, 0, operands: [sum, gt0]);
         sum = ps.Emit(psBb, LlvmInstKind.BinOp, tF32, 0, operands: [sum, ms0]);
         ps.EmitDxOp(psBb, "dx.op.storeOutput.f32", ps.VoidTypeId, 5, c0, c0, c0, sum);
         ps.EmitRet(psBb);
 
         byte[] psSpv = DxilToSpirVTranslator.Translate(ps.Build(), profileSm66);
-        // Exercises preserved legacy DXIL quirk: LegacyImageQuerySamplesOp=106u emitted for Texture2DMS (MS=1) GetDimensions.
-        var psSummary = ValidateDxilSpirVEndToEnd(psSpv, DxbcShaderStage.Pixel, profileSm66.MaxSpirVVersion, reflector, "SyntheticDxilGatherCmpMsCb", expectExternalSpirVVal: false);
+        var psSummary = ValidateDxilSpirVEndToEnd(psSpv, DxbcShaderStage.Pixel, profileSm66.MaxSpirVVersion, reflector, "SyntheticDxilGatherCmpMsCb");
         Assert.Contains(SpirVCapability.SampleRateShading, psSummary.Capabilities);
         Assert.Contains(SpirVCapability.ImageQuery, psSummary.Capabilities);
+        Assert.DoesNotContain(SpirVCapability.ImageGatherExtended, psSummary.Capabilities);
         var psOps = DecodeSpirVInstructions(psSpv);
+        Assert.Contains(psOps, static i => i.Opcode == SpirVOp.ImageGather);
         Assert.Contains(psOps, static i => i.Opcode == SpirVOp.ImageDrefGather);
         Assert.Contains(psOps, static i => i.Opcode == SpirVOp.ImageFetch);
-        Assert.Contains(psOps, static i => i.Opcode == 106u || i.Opcode == SpirVOp.ImageQuerySamples);
+        Assert.Contains(psOps, static i => i.Opcode == SpirVOp.ImageQueryLevels);
+        Assert.Contains(psOps, static i => i.Opcode == SpirVOp.ImageQuerySamples);
+        Assert.DoesNotContain(psOps, static i => i.Opcode == SpirVOp.ImageQueryLod);
 
-        // Vertex shader: SV_RenderTargetArrayIndex & SV_ViewportArrayIndex on SPIR-V 1.3 (EXT) vs SPIR-V 1.5 (core).
+        // Exact OpImageGather constant Component operand (direct OpConstant, not runtime OpBitcast).
+        var constantIds = new HashSet<uint>(psOps.Where(static i => i.Opcode == SpirVOp.Constant).Select(static i => i.Words[2]));
+        var gatherInst = Assert.Single(psOps, static i => i.Opcode == SpirVOp.ImageGather);
+        Assert.Contains(gatherInst.Words[5], constantIds);
+
+        // Vertex shader: SV_RenderTargetArrayIndex & SV_ViewportArrayIndex on SPIR-V 1.3 (EXT) vs SPIR-V 1.5 (core) + global resources for SPIR-V 1.4+ OpEntryPoint interface.
         var vs = new SyntheticDxilBuilder(DxilShaderKind.Vertex);
         int vsI32 = vs.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
         int vsF32 = vs.AddType(new LlvmType { Kind = LlvmTypeKind.Float });
+        int vsHandle = vs.AddType(new LlvmType { Kind = LlvmTypeKind.OpaqueStruct, Name = "dx.types.Handle" });
+        int vsResRet = vs.AddType(new LlvmType { Kind = LlvmTypeKind.Struct, MemberTypeIds = [vsF32, vsF32, vsF32, vsF32, vsI32] });
+        vs.Cbvs.Add(new DxilResourceDecl(DxilResourceClass.CBuffer, 0, "VsCb0", 0, 0, 1, DxilResourceKind.CBuffer, 0, DxilComponentType.Invalid, false, false, false, 0, 64, DxilSamplerKind.Invalid, []));
+        vs.Srvs.Add(new DxilResourceDecl(DxilResourceClass.Srv, 0, "VsTex", 0, 0, 1, DxilResourceKind.Texture2D, 0, DxilComponentType.F32, false, false, false, 0, 0, DxilSamplerKind.Invalid, []));
+        vs.Srvs.Add(new DxilResourceDecl(DxilResourceClass.Srv, 1, "VsBuf", 0, 1, 1, DxilResourceKind.StructuredBuffer, 0, DxilComponentType.Invalid, false, false, false, 16, 0, DxilSamplerKind.Invalid, []));
+        vs.Samplers.Add(new DxilResourceDecl(DxilResourceClass.Sampler, 0, "VsSmp", 0, 0, 1, DxilResourceKind.Sampler, 0, DxilComponentType.Invalid, false, false, false, 0, 0, DxilSamplerKind.Default, []));
         vs.InputSig.Add(new DxilSignatureElement(0, "SV_InstanceID", DxilComponentType.U32, DxilSemanticKind.InstanceID, [0], DxilInterpolationMode.Undefined, 1, 1, 0, 0));
         vs.OutputSig.Add(new DxilSignatureElement(0, "SV_Position", DxilComponentType.F32, DxilSemanticKind.Position, [0], DxilInterpolationMode.Undefined, 1, 4, 0, 0));
         vs.OutputSig.Add(new DxilSignatureElement(1, "SV_RenderTargetArrayIndex", DxilComponentType.U32, DxilSemanticKind.RenderTargetArrayIndex, [0], DxilInterpolationMode.Undefined, 1, 1, 1, 0));
@@ -372,9 +388,23 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         int vc0 = vs.AddConstInt(vsI32, 0);
         int vc1 = vs.AddConstInt(vsI32, 1);
         int vc2 = vs.AddConstInt(vsI32, 2);
-        int vf1 = vs.AddConstFloat(vsF32, 1.0f);
+        int vc3 = vs.AddConstInt(vsI32, 3);
+        int vUndefI = vs.AddUndef(vsI32);
+        int vUndefF = vs.AddUndef(vsF32);
+        int vf0 = vs.AddConstFloat(vsF32, 0.0f);
         int instId = vs.EmitDxOp(vsBb, "dx.op.loadInput.i32", vsI32, 4, vc0, vc0, vc0, vc0);
-        vs.EmitDxOp(vsBb, "dx.op.storeOutput.f32", vs.VoidTypeId, 5, vc0, vc0, vc0, vf1);
+        int vhCb = vs.EmitDxOp(vsBb, "dx.op.createHandle", vsHandle, 57, vc2, vc0, vc0, vc0);
+        int vhTex = vs.EmitDxOp(vsBb, "dx.op.createHandle", vsHandle, 57, vc0, vc0, vc0, vc0);
+        int vhBuf = vs.EmitDxOp(vsBb, "dx.op.createHandle", vsHandle, 57, vc0, vc1, vc1, vc0);
+        int vhSmp = vs.EmitDxOp(vsBb, "dx.op.createHandle", vsHandle, 57, vc3, vc0, vc0, vc0);
+        int vCbF = vs.EmitDxOp(vsBb, "dx.op.cbufferLoad.f32", vsF32, 58, vhCb, vc0);
+        int vTexSample = vs.EmitDxOp(vsBb, "dx.op.sampleLevel.f32", vsResRet, 62, vhTex, vhSmp, vf0, vf0, vUndefF, vUndefF, vUndefI, vUndefI, vUndefI, vf0);
+        int vTexX = vs.Emit(vsBb, LlvmInstKind.ExtractValue, vsF32, 0, operands: [vTexSample], indices: [0]);
+        int vBufLoad = vs.EmitDxOp(vsBb, "dx.op.bufferLoad.f32", vsResRet, 68, vhBuf, vc0, vc0);
+        int vBufX = vs.Emit(vsBb, LlvmInstKind.ExtractValue, vsF32, 0, operands: [vBufLoad], indices: [0]);
+        int vPosX = vs.Emit(vsBb, LlvmInstKind.BinOp, vsF32, 0, operands: [vCbF, vTexX]);
+        vPosX = vs.Emit(vsBb, LlvmInstKind.BinOp, vsF32, 0, operands: [vPosX, vBufX]);
+        vs.EmitDxOp(vsBb, "dx.op.storeOutput.f32", vs.VoidTypeId, 5, vc0, vc0, vc0, vPosX);
         vs.EmitDxOp(vsBb, "dx.op.storeOutput.i32", vs.VoidTypeId, 5, vc1, vc0, vc0, instId);
         vs.EmitDxOp(vsBb, "dx.op.storeOutput.i32", vs.VoidTypeId, 5, vc2, vc0, vc0, instId);
         vs.EmitRet(vsBb);
@@ -390,6 +420,16 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         Assert.Equal(SpirVConstants.Version15, vsSum15.Version);
         Assert.Contains(SpirVCapability.ShaderLayer, vsSum15.Capabilities);
         Assert.Contains(SpirVCapability.ShaderViewportIndex, vsSum15.Capabilities);
+
+        // Verify SPIR-V 1.5 OpEntryPoint includes all non-Function global variables (Input, Output, Uniform, UniformConstant).
+        var vs15Ops = DecodeSpirVInstructions(vsSpv15);
+        var ep15 = Assert.Single(vs15Ops, static i => i.Opcode == SpirVOp.EntryPoint);
+        var globalVarIds15 = vs15Ops
+            .Where(static i => i.Opcode == SpirVOp.Variable && i.Words.Length >= 4 && i.Words[3] != SpirVStorageClass.Function)
+            .Select(static i => i.Words[2])
+            .ToHashSet();
+        var epInterfaces15 = ep15.Words.Skip(5).ToHashSet();
+        Assert.True(globalVarIds15.IsSubsetOf(epInterfaces15), "SPIR-V 1.5 OpEntryPoint must include all non-Function global variables.");
 
         // SM 6.6 ResourceDescriptorHeap / SamplerDescriptorHeap + fail-closed toggles (EnableDynamicDescriptorIndexing=false, EnableTypedBuffers=false, pixel UAV when !SupportsFragmentStoresAndAtomics).
         var heapPs = new SyntheticDxilBuilder(DxilShaderKind.Pixel);
@@ -512,8 +552,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         cfg.EmitRet(bb3);
 
         byte[] structuredSpv = DxilToSpirVTranslator.Translate(cfg.Build(), profile);
-        // Exercises preserved legacy DXIL OpLoopMerge/branch emission (instructions emitted between OpLoopMerge and branch terminator).
-        ValidateDxilSpirVEndToEnd(structuredSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticDxilStructuredCyclicPhi", expectExternalSpirVVal: false);
+        ValidateDxilSpirVEndToEnd(structuredSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticDxilStructuredCyclicPhi");
         Assert.Contains(DecodeSpirVInstructions(structuredSpv), static i => i.Opcode == SpirVOp.LoopMerge);
 
         // State-machine Switch dispatcher.
@@ -565,6 +604,253 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         byte[] irrSpv = DxilToSpirVTranslator.Translate(irr.Build(), profile);
         ValidateDxilSpirVEndToEnd(irrSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticDxilIrreducibleLoop");
         Assert.Contains(DecodeSpirVInstructions(irrSpv), static i => i.Opcode == SpirVOp.Switch);
+    }
+
+    [Fact]
+    public void SyntheticDxil_CfgBounceLoopMergeDominanceStorageMsaaAndFailClosedRegressions_ValidateWithSpirVVal()
+    {
+        var reflector = CreatePermissiveReflector();
+        var profile = CreateSm66Profile();
+
+        // 1. Nested if/if sharing merge block + loop inside if sharing outer if merge block + if inside loop sharing loop exit.
+        var nestedIf = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        int ni1 = nestedIf.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 1 });
+        int ni32 = nestedIf.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        var n0 = nestedIf.AddBlock("entry");
+        var n1 = nestedIf.AddBlock("inner_if");
+        var n2 = nestedIf.AddBlock("inner_then");
+        var n3 = nestedIf.AddBlock("shared_merge");
+        int nc0 = nestedIf.AddConstInt(ni32, 0);
+        int nc1 = nestedIf.AddConstInt(ni32, 1);
+        int nc2 = nestedIf.AddConstInt(ni32, 2);
+        int nTid = nestedIf.EmitDxOp(n0, "dx.op.threadId", ni32, 93, nc0);
+        int nCondOuter = nestedIf.Emit(n0, LlvmInstKind.Cmp, ni1, 34, operands: [nTid, nc0]);
+        nestedIf.EmitCondBr(n0, nCondOuter, n1.Index, n3.Index);
+        int nCondInner = nestedIf.Emit(n1, LlvmInstKind.Cmp, ni1, 34, operands: [nTid, nc1]);
+        nestedIf.EmitCondBr(n1, nCondInner, n2.Index, n3.Index);
+        int nWork = nestedIf.Emit(n2, LlvmInstKind.BinOp, ni32, 0, operands: [nTid, nc2]);
+        nestedIf.EmitBr(n2, n3.Index);
+        int nPhi = nestedIf.ReservePhi(n3, ni32);
+        nestedIf.SetPhiIncoming(nPhi, (nc0, n0.Index), (nc1, n1.Index), (nWork, n2.Index));
+        nestedIf.EmitRet(n3);
+
+        byte[] nestedIfSpv = DxilToSpirVTranslator.Translate(nestedIf.Build(), profile);
+        ValidateDxilSpirVEndToEnd(nestedIfSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "RegressionNestedIfSharedMerge");
+        Assert.Equal(2, DecodeSpirVInstructions(nestedIfSpv).Count(static i => i.Opcode == SpirVOp.SelectionMerge));
+
+        // 2. Loop inside an if sharing the outer if's merge block, with an inner if inside the loop also sharing the loop exit.
+        var loopInIf = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        int li1 = loopInIf.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 1 });
+        int li32 = loopInIf.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        var l0 = loopInIf.AddBlock("entry");
+        var l1 = loopInIf.AddBlock("loop_hdr");
+        var l2 = loopInIf.AddBlock("loop_body");
+        var l3 = loopInIf.AddBlock("loop_break_arm");
+        var l4 = loopInIf.AddBlock("loop_cont_arm");
+        var l5 = loopInIf.AddBlock("shared_exit");
+        int lc0 = loopInIf.AddConstInt(li32, 0);
+        int lc1 = loopInIf.AddConstInt(li32, 1);
+        int lc8 = loopInIf.AddConstInt(li32, 8);
+        int lTid = loopInIf.EmitDxOp(l0, "dx.op.threadId", li32, 93, lc0);
+        int lOuterCond = loopInIf.Emit(l0, LlvmInstKind.Cmp, li1, 34, operands: [lTid, lc0]);
+        loopInIf.EmitCondBr(l0, lOuterCond, l1.Index, l5.Index);
+        int lPhiI = loopInIf.ReservePhi(l1, li32);
+        int lLoopCond = loopInIf.Emit(l1, LlvmInstKind.Cmp, li1, 36, operands: [lPhiI, lc8]);
+        loopInIf.EmitCondBr(l1, lLoopCond, l2.Index, l5.Index);
+        int lInnerCond = loopInIf.Emit(l2, LlvmInstKind.Cmp, li1, 32, operands: [lPhiI, lTid]);
+        loopInIf.EmitCondBr(l2, lInnerCond, l3.Index, l4.Index);
+        int lBreakVal = loopInIf.Emit(l3, LlvmInstKind.BinOp, li32, 0, operands: [lPhiI, lc1]);
+        loopInIf.EmitBr(l3, l5.Index);
+        int lNextI = loopInIf.Emit(l4, LlvmInstKind.BinOp, li32, 0, operands: [lPhiI, lc1]);
+        loopInIf.EmitBr(l4, l1.Index);
+        loopInIf.SetPhiIncoming(lPhiI, (lc0, l0.Index), (lNextI, l4.Index));
+        int lOutPhi = loopInIf.ReservePhi(l5, li32);
+        loopInIf.SetPhiIncoming(lOutPhi, (lc0, l0.Index), (lPhiI, l1.Index), (lBreakVal, l3.Index));
+        loopInIf.EmitRet(l5);
+
+        byte[] loopInIfSpv = DxilToSpirVTranslator.Translate(loopInIf.Build(), profile);
+        ValidateDxilSpirVEndToEnd(loopInIfSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "RegressionLoopInIfSharedExit");
+        var loopInIfOps = DecodeSpirVInstructions(loopInIfSpv);
+        Assert.Contains(loopInIfOps, static i => i.Opcode == SpirVOp.LoopMerge);
+        Assert.True(loopInIfOps.Count(static i => i.Opcode == SpirVOp.SelectionMerge) >= 3);
+
+        // 3. Unconditional loop header with PHI edge copies into loop body (verifies OpLoopMerge immediately precedes OpBranch).
+        var uncondLoop = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        int ui1 = uncondLoop.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 1 });
+        int ui32 = uncondLoop.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        var u0 = uncondLoop.AddBlock("entry");
+        var u1 = uncondLoop.AddBlock("hdr");
+        var u2 = uncondLoop.AddBlock("body");
+        var u3 = uncondLoop.AddBlock("exit");
+        int uc0 = uncondLoop.AddConstInt(ui32, 0);
+        int uc1 = uncondLoop.AddConstInt(ui32, 1);
+        int uc4 = uncondLoop.AddConstInt(ui32, 4);
+        int uTid = uncondLoop.EmitDxOp(u0, "dx.op.threadId", ui32, 93, uc0);
+        uncondLoop.EmitBr(u0, u1.Index);
+        int uHdrPhi = uncondLoop.ReservePhi(u1, ui32);
+        uncondLoop.EmitBr(u1, u2.Index);
+        int uBodyPhi = uncondLoop.ReservePhi(u2, ui32);
+        int uNext = uncondLoop.Emit(u2, LlvmInstKind.BinOp, ui32, 0, operands: [uBodyPhi, uc1]);
+        int uCond = uncondLoop.Emit(u2, LlvmInstKind.Cmp, ui1, 36, operands: [uNext, uc4]);
+        uncondLoop.EmitCondBr(u2, uCond, u1.Index, u3.Index);
+        uncondLoop.SetPhiIncoming(uHdrPhi, (uTid, u0.Index), (uNext, u2.Index));
+        uncondLoop.SetPhiIncoming(uBodyPhi, (uHdrPhi, u1.Index));
+        uncondLoop.EmitRet(u3);
+
+        byte[] uncondLoopSpv = DxilToSpirVTranslator.Translate(uncondLoop.Build(), profile);
+        ValidateDxilSpirVEndToEnd(uncondLoopSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "RegressionUncondLoopHeaderPhi");
+
+        // 4. State-machine sibling SSA dominance across Switch arms and Branch arms loading the same cross-block promoted variable.
+        var smDom = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        int smI1 = smDom.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 1 });
+        int smI32 = smDom.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        var sm0 = smDom.AddBlock("entry");
+        var sm1 = smDom.AddBlock("switch_blk");
+        var sm2 = smDom.AddBlock("branch_blk");
+        var sm3 = smDom.AddBlock("target_a");
+        var sm4 = smDom.AddBlock("target_b");
+        var sm5 = smDom.AddBlock("exit");
+        int smC0 = smDom.AddConstInt(smI32, 0);
+        int smC1 = smDom.AddConstInt(smI32, 1);
+        int smTid = smDom.EmitDxOp(sm0, "dx.op.threadId", smI32, 93, smC0);
+        int smSharedPromoted = smDom.Emit(sm0, LlvmInstKind.BinOp, smI32, 0, operands: [smTid, smC1]);
+        int smCond = smDom.Emit(sm0, LlvmInstKind.Cmp, smI1, 32, operands: [smTid, smC0]);
+        smDom.EmitBr(sm0, sm1.Index);
+        // sm1 never evaluates smSharedPromoted before switch; default + case 1 + case 2 all copy smSharedPromoted into target PHIs.
+        smDom.EmitSwitch(sm1, smTid, sm2.Index, (1L, sm3.Index), (2L, sm4.Index));
+        // sm2 never evaluates smSharedPromoted before conditional branch; both lTrue & lFalse copy smSharedPromoted into target PHIs.
+        smDom.EmitCondBr(sm2, smCond, sm3.Index, sm4.Index);
+        int smPhiA = smDom.ReservePhi(sm3, smI32);
+        smDom.SetPhiIncoming(smPhiA, (smSharedPromoted, sm1.Index), (smSharedPromoted, sm2.Index));
+        smDom.EmitBr(sm3, sm5.Index);
+        int smPhiB = smDom.ReservePhi(sm4, smI32);
+        smDom.SetPhiIncoming(smPhiB, (smSharedPromoted, sm1.Index), (smSharedPromoted, sm2.Index));
+        smDom.EmitBr(sm4, sm5.Index);
+        int smOut = smDom.ReservePhi(sm5, smI32);
+        smDom.SetPhiIncoming(smOut, (smPhiA, sm3.Index), (smPhiB, sm4.Index));
+        smDom.EmitRet(sm5);
+
+        byte[] smDomSpv = DxilToSpirVTranslator.Translate(smDom.Build(), profile);
+        ValidateDxilSpirVEndToEnd(smDomSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "RegressionStateMachineSiblingDominance");
+
+        // 5. Post-terminator instructions in a basic block are ignored cleanly (no post-terminator SPIR-V emission).
+        var postTerm = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        int ptI32 = postTerm.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        var ptBb = postTerm.AddBlock("entry");
+        int ptC1 = postTerm.AddConstInt(ptI32, 1);
+        postTerm.EmitRet(ptBb);
+        postTerm.Emit(ptBb, LlvmInstKind.BinOp, ptI32, 0, operands: [ptC1, ptC1]); // trailing dead instruction after Ret
+        byte[] postTermSpv = DxilToSpirVTranslator.Translate(postTerm.Build(), profile);
+        ValidateDxilSpirVEndToEnd(postTermSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "RegressionPostTerminatorBreak");
+
+        // 6. Single-block Switch fails closed with InvalidDataException (never produces invalid SPIR-V or crashes with InvalidOperationException).
+        var sbSwitch = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        int sbI32 = sbSwitch.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        var sbBb = sbSwitch.AddBlock("entry");
+        int sbC0 = sbSwitch.AddConstInt(sbI32, 0);
+        sbSwitch.EmitSwitch(sbBb, sbC0, sbBb.Index, (1L, sbBb.Index));
+        Assert.Throws<InvalidDataException>(() => DxilToSpirVTranslator.Translate(sbSwitch.Build(), profile));
+
+        // 7. Storage Texture2DMS and Texture2DMSArray emit StorageImageMultisample (27) and validate with real spirv-val.
+        var msUav = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        int mI32 = msUav.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        int mF32 = msUav.AddType(new LlvmType { Kind = LlvmTypeKind.Float });
+        int mHandle = msUav.AddType(new LlvmType { Kind = LlvmTypeKind.OpaqueStruct, Name = "dx.types.Handle" });
+        int mRet = msUav.AddType(new LlvmType { Kind = LlvmTypeKind.Struct, MemberTypeIds = [mF32, mF32, mF32, mF32, mI32] });
+        msUav.Uavs.Add(new DxilResourceDecl(DxilResourceClass.Uav, 0, "RwMs2D", 0, 0, 1, DxilResourceKind.Texture2DMS, 4, DxilComponentType.F32, false, false, false, 0, 0, DxilSamplerKind.Invalid, []));
+        msUav.Uavs.Add(new DxilResourceDecl(DxilResourceClass.Uav, 1, "RwMs2DArr", 0, 1, 1, DxilResourceKind.Texture2DMSArray, 4, DxilComponentType.F32, false, false, false, 0, 0, DxilSamplerKind.Invalid, []));
+        var mBb = msUav.AddBlock("entry");
+        int mc0 = msUav.AddConstInt(mI32, 0);
+        int mc1 = msUav.AddConstInt(mI32, 1);
+        int mUndefI = msUav.AddUndef(mI32);
+        int mh0 = msUav.EmitDxOp(mBb, "dx.op.createHandle", mHandle, 57, mc1, mc0, mc0, mc0);
+        int mh1 = msUav.EmitDxOp(mBb, "dx.op.createHandle", mHandle, 57, mc1, mc1, mc1, mc0);
+        int mRead = msUav.EmitDxOp(mBb, "dx.op.textureLoad.f32", mRet, 66, mh0, mc0, mc0, mc0, mUndefI, mUndefI, mUndefI, mUndefI);
+        int mVal = msUav.Emit(mBb, LlvmInstKind.ExtractValue, mF32, 0, operands: [mRead], indices: [0]);
+        msUav.EmitDxOp(mBb, "dx.op.textureStore.f32", msUav.VoidTypeId, 67, mh1, mc0, mc0, mc0, mVal, mVal, mVal, mVal, mc1);
+        msUav.EmitRet(mBb);
+
+        byte[] msUavSpv = DxilToSpirVTranslator.Translate(msUav.Build(), profile);
+        var msUavSum = ValidateDxilSpirVEndToEnd(msUavSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "RegressionStorageImageMultisample");
+        Assert.Contains(SpirVCapability.StorageImageMultisample, msUavSum.Capabilities);
+        Assert.Contains(SpirVCapability.ImageMSArray, msUavSum.Capabilities);
+
+        // 8. Resource range uint32 wraparound overflow (LowerBound + RangeSize wraps around 2^32) fails closed immediately.
+        var overflowRes = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+        overflowRes.Srvs.Add(new DxilResourceDecl(DxilResourceClass.Srv, 0, "WrapSrv", 0, 10u, uint.MaxValue - 9u, DxilResourceKind.Texture2D, 0, DxilComponentType.F32, false, false, false, 0, 0, DxilSamplerKind.Invalid, []));
+        var ovBb = overflowRes.AddBlock("entry");
+        overflowRes.EmitRet(ovBb);
+        Assert.Throws<NotSupportedException>(() => DxilToSpirVTranslator.Translate(overflowRes.Build(), profile));
+
+        // 9. Out-of-range GEP struct field index fails closed with InvalidDataException (both >= Count and negative).
+        foreach (int badFieldIdx in new[] { 2, -1 })
+        {
+            var badGep = new SyntheticDxilBuilder(DxilShaderKind.Compute);
+            int gI32 = badGep.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+            int gStruct = badGep.AddType(new LlvmType { Kind = LlvmTypeKind.Struct, MemberTypeIds = [gI32, gI32] });
+            int gPtrStruct = badGep.AddType(new LlvmType { Kind = LlvmTypeKind.Pointer, ElementTypeId = gStruct, AddressSpace = 3 });
+            int gPtrI32 = badGep.AddType(new LlvmType { Kind = LlvmTypeKind.Pointer, ElementTypeId = gI32, AddressSpace = 3 });
+            int gVar = badGep.AddWorkgroupGlobal("gsBadStruct", gPtrStruct, gStruct);
+            var gBb = badGep.AddBlock("entry");
+            int gc0 = badGep.AddConstInt(gI32, 0);
+            int gcBad = badGep.AddConstInt(gI32, badFieldIdx);
+            badGep.Emit(gBb, LlvmInstKind.Gep, gPtrI32, 0, operands: [gVar, gc0, gcBad]);
+            badGep.EmitRet(gBb);
+            Assert.Throws<InvalidDataException>(() => DxilToSpirVTranslator.Translate(badGep.Build(), profile));
+        }
+
+        // 10. SupportsShaderOutputLayer = false fails closed with NotSupportedException for SV_RenderTargetArrayIndex and SV_ViewportArrayIndex.
+        foreach (var (semName, semKind) in new[]
+        {
+            ("SV_RenderTargetArrayIndex", DxilSemanticKind.RenderTargetArrayIndex),
+            ("SV_ViewportArrayIndex", DxilSemanticKind.ViewportArrayIndex)
+        })
+        {
+            var vsLayer = new SyntheticDxilBuilder(DxilShaderKind.Vertex);
+            int vlI32 = vsLayer.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+            int vlF32 = vsLayer.AddType(new LlvmType { Kind = LlvmTypeKind.Float });
+            vsLayer.OutputSig.Add(new DxilSignatureElement(0, "SV_Position", DxilComponentType.F32, DxilSemanticKind.Position, [0], DxilInterpolationMode.Undefined, 1, 4, 0, 0));
+            vsLayer.OutputSig.Add(new DxilSignatureElement(1, semName, DxilComponentType.U32, semKind, [0], DxilInterpolationMode.Undefined, 1, 1, 1, 0));
+            var vlBb = vsLayer.AddBlock("entry");
+            int vlc0 = vsLayer.AddConstInt(vlI32, 0);
+            int vlc1 = vsLayer.AddConstInt(vlI32, 1);
+            int vlf1 = vsLayer.AddConstFloat(vlF32, 1.0f);
+            vsLayer.EmitDxOp(vlBb, "dx.op.storeOutput.f32", vsLayer.VoidTypeId, 5, vlc0, vlc0, vlc0, vlf1);
+            vsLayer.EmitDxOp(vlBb, "dx.op.storeOutput.i32", vsLayer.VoidTypeId, 5, vlc1, vlc0, vlc0, vlc0);
+            vsLayer.EmitRet(vlBb);
+
+            var noLayerProfile = profile with { SupportsShaderOutputLayer = false };
+            Assert.Throws<NotSupportedException>(() => DxilToSpirVTranslator.Translate(vsLayer.Build(), noLayerProfile));
+            var noLayerV11 = VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsShaderOutputLayer = false };
+            Assert.Throws<NotSupportedException>(() => DxilToSpirVTranslator.Translate(vsLayer.Build(), noLayerV11));
+        }
+
+        // 11. Fragment BuiltIn integer inputs (SV_SampleIndex, SV_PrimitiveID) include Flat decoration and validate with spirv-val.
+        var psBuiltIns = new SyntheticDxilBuilder(DxilShaderKind.Pixel);
+        int pbI1 = psBuiltIns.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 1 });
+        int pbI32 = psBuiltIns.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
+        int pbF32 = psBuiltIns.AddType(new LlvmType { Kind = LlvmTypeKind.Float });
+        psBuiltIns.InputSig.Add(new DxilSignatureElement(0, "SV_SampleIndex", DxilComponentType.U32, DxilSemanticKind.SampleIndex, [0], DxilInterpolationMode.Undefined, 1, 1, 0, 0));
+        psBuiltIns.InputSig.Add(new DxilSignatureElement(1, "SV_PrimitiveID", DxilComponentType.U32, DxilSemanticKind.PrimitiveID, [0], DxilInterpolationMode.Undefined, 1, 1, 1, 0));
+        psBuiltIns.InputSig.Add(new DxilSignatureElement(2, "SV_IsFrontFace", DxilComponentType.U32, DxilSemanticKind.IsFrontFace, [0], DxilInterpolationMode.Undefined, 1, 1, 2, 0));
+        psBuiltIns.OutputSig.Add(new DxilSignatureElement(0, "SV_Target", DxilComponentType.F32, DxilSemanticKind.Target, [0], DxilInterpolationMode.Undefined, 1, 4, 0, 0));
+        psBuiltIns.OutputSig.Add(new DxilSignatureElement(1, "SV_Depth", DxilComponentType.F32, DxilSemanticKind.Depth, [0], DxilInterpolationMode.Undefined, 1, 1, 1, 0));
+        var pbBb = psBuiltIns.AddBlock("entry");
+        int pbc0 = psBuiltIns.AddConstInt(pbI32, 0);
+        int pbc1 = psBuiltIns.AddConstInt(pbI32, 1);
+        int pbc2 = psBuiltIns.AddConstInt(pbI32, 2);
+        int sIdx = psBuiltIns.EmitDxOp(pbBb, "dx.op.loadInput.i32", pbI32, 4, pbc0, pbc0, pbc0, pbc0);
+        int primId = psBuiltIns.EmitDxOp(pbBb, "dx.op.loadInput.i32", pbI32, 4, pbc1, pbc0, pbc0, pbc0);
+        int frontFace = psBuiltIns.EmitDxOp(pbBb, "dx.op.loadInput.i1", pbI1, 4, pbc2, pbc0, pbc0, pbc0);
+        int combined = psBuiltIns.Emit(pbBb, LlvmInstKind.BinOp, pbI32, 0, operands: [sIdx, primId]);
+        int asFloat = psBuiltIns.Emit(pbBb, LlvmInstKind.Cast, pbF32, 5, operands: [combined]);
+        int ffFloat = psBuiltIns.Emit(pbBb, LlvmInstKind.Select, pbF32, 0, operands: [frontFace, asFloat, psBuiltIns.AddConstFloat(pbF32, 0.5f)]);
+        psBuiltIns.EmitDxOp(pbBb, "dx.op.storeOutput.f32", psBuiltIns.VoidTypeId, 5, pbc0, pbc0, pbc0, ffFloat);
+        psBuiltIns.EmitDxOp(pbBb, "dx.op.storeOutput.f32", psBuiltIns.VoidTypeId, 5, pbc1, pbc0, pbc0, ffFloat);
+        psBuiltIns.EmitRet(pbBb);
+
+        byte[] psBuiltInSpv = DxilToSpirVTranslator.Translate(psBuiltIns.Build(), profile);
+        ValidateDxilSpirVEndToEnd(psBuiltInSpv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "RegressionFragmentBuiltInFlat");
     }
 
     [Fact]
@@ -920,9 +1206,8 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
 
         var reflector = CreatePermissiveReflector();
         ValidateDxilSpirVEndToEnd(vsResolved.SpirV, DxbcShaderStage.Vertex, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/VS");
-        // ps_6_0_samples_deriv_discard.bin and cs_6_0_buffers_atomics.bin emit preserved LegacyImageQueryLevelsOp=105u for GetDimensions.
-        ValidateDxilSpirVEndToEnd(psResolved.SpirV, DxbcShaderStage.Pixel, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/PS", expectExternalSpirVVal: false);
-        ValidateDxilSpirVEndToEnd(csResolved.SpirV, DxbcShaderStage.Compute, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/CS", expectExternalSpirVVal: false);
+        ValidateDxilSpirVEndToEnd(psResolved.SpirV, DxbcShaderStage.Pixel, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/PS");
+        ValidateDxilSpirVEndToEnd(csResolved.SpirV, DxbcShaderStage.Compute, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/CS");
 
         // Second resolve hits translator cache cleanly.
         var vsCached = vkTranslator.ResolveStage(gfxPass.Vertex.Bytecode, PreviewShaderIrFormat.Dxil, ShaderPreviewProgramKind.Vertex, "main");
@@ -942,7 +1227,11 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
             {
                 var parsed = DxilProgramParser.Parse(data);
                 byte[] translated = DxilToSpirVTranslator.Translate(parsed, vkProfile);
-                SpirVBinaryValidator.Validate(translated);
+                var valRes = SpirVBinaryValidator.Validate(translated);
+                string env = valRes.Version >= SpirVConstants.Version14 ? "vulkan1.2" : "vulkan1.1";
+                bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(translated, env, out string? diag, out bool toolAvailable);
+                Assert.True(toolAvailable, "spirv-val must be installed and available on PATH.");
+                Assert.True(extOk, $"spirv-val failed for fuzz/regression seed {Path.GetFileName(file)}: {diag}");
             }
             catch (Exception ex) when (ex is InvalidDataException or NotSupportedException or EndOfStreamException)
             {
@@ -956,8 +1245,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         DxbcShaderStage stage,
         uint maxSpirVVersion,
         VulkanSpirVReflector reflector,
-        string label,
-        bool expectExternalSpirVVal = true)
+        string label)
     {
         uint execModel = stage switch
         {
@@ -1007,39 +1295,33 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
             Assert.Contains(reflected.EntryPoints, ep => ep.Name == "main" && ep.ExecutionModel == execModel);
         }
 
-        if (expectExternalSpirVVal)
+        // Verify structural invariants and validate EVERY translated DXIL shader against real Khronos spirv-val.
+        var emittedOps = DecodeSpirVInstructions(spirv);
+        var mergeTargets = new HashSet<uint>();
+        for (int i = 0; i < emittedOps.Count; i++)
         {
-            // Verify spec-clean shaders do not emit known preserved legacy DXIL SPIR-V quirks
-            // (LegacyImageQueryLevelsOp=105u, LegacyImageQuerySamplesOp=106u on MS=1, non-adjacent OpLoopMerge, shared merge blocks).
-            var emittedOps = DecodeSpirVInstructions(spirv);
-            var mergeTargets = new HashSet<uint>();
-            for (int i = 0; i < emittedOps.Count; i++)
+            var (op, words) = emittedOps[i];
+            Assert.True(
+                op != SpirVOp.ImageQueryLod,
+                $"{label}: DXIL shader unexpectedly emitted OpImageQueryLod (105).");
+            if (op == SpirVOp.LoopMerge)
             {
-                var (op, words) = emittedOps[i];
                 Assert.True(
-                    op != 105u && op != 106u,
-                    $"{label}: spec-clean DXIL shader unexpectedly emitted legacy image query opcode {op}.");
-                if (op == SpirVOp.LoopMerge)
-                {
-                    Assert.True(
-                        i + 1 < emittedOps.Count
-                        && emittedOps[i + 1].Opcode is SpirVOp.Branch or SpirVOp.BranchConditional,
-                        $"{label}: spec-clean DXIL shader emitted instruction {emittedOps[i + 1].Opcode} between OpLoopMerge and branch terminator.");
-                    Assert.True(mergeTargets.Add(words[1]), $"{label}: spec-clean DXIL shader reused merge block %{words[1]}.");
-                }
-                else if (op == SpirVOp.SelectionMerge)
-                {
-                    Assert.True(mergeTargets.Add(words[1]), $"{label}: spec-clean DXIL shader reused merge block %{words[1]}.");
-                }
+                    i + 1 < emittedOps.Count
+                    && emittedOps[i + 1].Opcode is SpirVOp.Branch or SpirVOp.BranchConditional,
+                    $"{label}: DXIL shader emitted instruction {emittedOps[i + 1].Opcode} between OpLoopMerge and branch terminator.");
+                Assert.True(mergeTargets.Add(words[1]), $"{label}: DXIL shader reused merge block %{words[1]}.");
             }
-
-            string targetEnv = maxSpirVVersion >= SpirVConstants.Version15 ? "vulkan1.2" : "vulkan1.1";
-            bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
-            if (toolAvailable)
+            else if (op == SpirVOp.SelectionMerge)
             {
-                Assert.True(extOk, $"spirv-val failed for {label}: {diag}");
+                Assert.True(mergeTargets.Add(words[1]), $"{label}: DXIL shader reused merge block %{words[1]}.");
             }
         }
+
+        string targetEnv = result.Version >= SpirVConstants.Version14 ? "vulkan1.2" : "vulkan1.1";
+        bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
+        Assert.True(toolAvailable, "spirv-val must be installed and available on PATH.");
+        Assert.True(extOk, $"spirv-val ({targetEnv}) failed for {label}: {diag}");
 
         return result;
     }

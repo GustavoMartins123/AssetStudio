@@ -109,9 +109,9 @@ internal sealed class DxilToSpirVTranslator
 
         ctx.InitModuleHeaderAndCoreTypes();
         resources.PreScanHandlesAndCapabilities();
+        stageIo.DeclareStageIo();
         resources.DeclareResources();
         computeOps.DeclareWorkgroupGlobals();
-        stageIo.DeclareStageIo();
 
         uint tFn = ctx.AllocId();
         SpirVModuleBuilder.Emit(ctx.Types, SpirVOp.TypeFunction, tFn, ctx.TVoid);
@@ -127,9 +127,53 @@ internal sealed class DxilToSpirVTranslator
             _ => throw SpirVTranslationDiagnostics.UnsupportedStage("DXIL", ctx.StageName)
         };
 
-        ctx.Builder.EmitEntryPoint(execModel, mainFn, "main", ctx.InterfaceVars);
+        var entryPointInterfaces = BuildEntryPointInterfaces(ctx);
+        ctx.Builder.EmitEntryPoint(execModel, mainFn, "main", entryPointInterfaces);
         stageIo.EmitExecutionModes(mainFn);
 
         return ctx.Builder.BuildBytes(ctx.TVoid, mainFn, tFn);
+    }
+
+    private static List<uint> BuildEntryPointInterfaces(DxilTranslationContext ctx)
+    {
+        var interfaces = new List<uint>(ctx.InterfaceVars.Count);
+        var seen = new HashSet<uint>();
+        foreach (uint varId in ctx.InterfaceVars)
+        {
+            if (seen.Add(varId))
+            {
+                interfaces.Add(varId);
+            }
+        }
+
+        if (ctx.Builder.Version < SpirVConstants.Version14)
+        {
+            return interfaces;
+        }
+
+        var types = ctx.Types;
+        int cursor = 0;
+        while (cursor < types.Count)
+        {
+            uint hdr = types[cursor];
+            int wordCount = (int)(hdr >> 16);
+            if (wordCount <= 0 || cursor + wordCount > types.Count)
+            {
+                break;
+            }
+            uint opcode = hdr & 0xFFFFu;
+            if (opcode == SpirVOp.Variable && wordCount >= 4)
+            {
+                uint varId = types[cursor + 2];
+                uint storageClass = types[cursor + 3];
+                if (storageClass != SpirVStorageClass.Function && seen.Add(varId))
+                {
+                    interfaces.Add(varId);
+                }
+            }
+            cursor += wordCount;
+        }
+
+        return interfaces;
     }
 }

@@ -144,7 +144,11 @@ internal sealed class DxilTranslationContext
     internal uint TPtrFuncIvec4 { get; private set; }
     internal uint TPtrFuncUvec4 { get; private set; }
     internal uint TPtrUnifVec4 { get; private set; }
-    internal uint TPtrUnifUint { get; private set; }
+
+    internal bool UseStorageBufferClass => Builder.Version >= SpirVConstants.Version14;
+    internal uint SsboStorageClass => UseStorageBufferClass ? SpirVStorageClass.StorageBuffer : SpirVStorageClass.Uniform;
+    internal uint SsboBlockDecoration => UseStorageBufferClass ? SpirVDecoration.Block : SpirVDecoration.BufferBlock;
+    internal uint GetSsboUintPointerType() => GetPointerType(SsboStorageClass, TUint);
 
     // Core cached constants
     internal uint CBoolFalse { get; private set; }
@@ -249,7 +253,6 @@ internal sealed class DxilTranslationContext
         TPtrFuncIvec4 = GetPointerType(SpirVStorageClass.Function, TIvec4);
         TPtrFuncUvec4 = GetPointerType(SpirVStorageClass.Function, TUvec4);
         TPtrUnifVec4 = GetPointerType(SpirVStorageClass.Uniform, TVec4);
-        TPtrUnifUint = GetPointerType(SpirVStorageClass.Uniform, TUint);
 
         CBoolFalse = AllocId();
         SpirVModuleBuilder.Emit(Types, SpirVOp.ConstantFalse, TBool, CBoolFalse);
