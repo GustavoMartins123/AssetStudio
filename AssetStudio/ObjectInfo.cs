@@ -326,40 +326,35 @@ namespace AssetStudio
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal ObjectInfo Materialize(int index)
+        internal ObjectInfo Materialize(int index, ObjectInfo? destination = null)
         {
             ref readonly var compact = ref _items[index];
+            var info = destination ?? new ObjectInfo();
+            info.m_PathID = compact.PathId;
+            info.byteStart = compact.ByteStart;
+            info.byteSize = compact.ByteSize;
             if (compact.IsInline)
             {
                 int typeIndex = compact.InlineTypeIndex;
                 SerializedType? st = _types != null && (uint)typeIndex < (uint)_types.Count
                     ? _types[typeIndex]
                     : null;
-                return new ObjectInfo
-                {
-                    m_PathID = compact.PathId,
-                    byteStart = compact.ByteStart,
-                    byteSize = compact.ByteSize,
-                    typeID = typeIndex,
-                    classID = st?.classID ?? 0,
-                    isDestroyed = 0,
-                    stripped = compact.InlineStripped,
-                    serializedType = st
-                };
+                info.typeID = typeIndex;
+                info.classID = st?.classID ?? 0;
+                info.isDestroyed = 0;
+                info.stripped = compact.InlineStripped;
+                info.serializedType = st;
             }
-
-            ref readonly var extra = ref _extraDescriptors![compact.ExtraIndex];
-            return new ObjectInfo
+            else
             {
-                m_PathID = compact.PathId,
-                byteStart = compact.ByteStart,
-                byteSize = compact.ByteSize,
-                typeID = extra.TypeId,
-                classID = extra.ClassId,
-                isDestroyed = extra.IsDestroyed,
-                stripped = extra.Stripped,
-                serializedType = extra.SerializedType
-            };
+                ref readonly var extra = ref _extraDescriptors![compact.ExtraIndex];
+                info.typeID = extra.TypeId;
+                info.classID = extra.ClassId;
+                info.isDestroyed = extra.IsDestroyed;
+                info.stripped = extra.Stripped;
+                info.serializedType = extra.SerializedType;
+            }
+            return info;
         }
 
         internal bool Matches(int index, ObjectInfo item)
@@ -432,13 +427,13 @@ namespace AssetStudio
 
         // ---- List operations ----
 
-        internal ObjectInfo GetListItem(int index)
+        internal ObjectInfo GetListItem(int index, ObjectInfo? destination = null)
         {
             if ((uint)index >= (uint)_listCount)
             {
                 throw new ArgumentOutOfRangeException(nameof(index));
             }
-            return Materialize(index);
+            return Materialize(index, destination);
         }
 
         internal void AddListItem(ObjectInfo item)
@@ -1104,6 +1099,11 @@ namespace AssetStudio
             list is null ? null : (list._externalList ?? list.ToList());
 
         public int Count => _externalList != null ? _externalList.Count : _store!.ListCount;
+
+        // The indexer remains a snapshot. The lazy scanner consumes each row immediately
+        // and can reuse one buffer per scan without retaining a second table of objects.
+        internal ObjectInfo ReadForIndex(int index, ObjectInfo scratch) =>
+            _externalList != null ? _externalList[index] : _store!.GetListItem(index, scratch);
 
         public int Capacity
         {

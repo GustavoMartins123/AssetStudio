@@ -1147,8 +1147,9 @@ namespace AssetStudio
                 return null;
             }
 
-            // Do not skip if offset 0 is already a valid Unity bundle or SerializedFile
-            if (UnityHeaderProbe.TryParseUnityBundleHeader(initialHeader, 0, stream.Length, out _, out _, out _, out _)
+            // Keep the WebData directory even when its final entry looks like a prefixed bundle.
+            if (initialHeader.StartsWith("UnityWebData1.0\0"u8)
+                || UnityHeaderProbe.TryParseUnityBundleHeader(initialHeader, 0, stream.Length, out _, out _, out _, out _)
                 || UnityHeaderProbe.IsSerializedFileHeader(initialHeader, stream.Length))
             {
                 return null;

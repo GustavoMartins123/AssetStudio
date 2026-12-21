@@ -70,6 +70,31 @@ namespace AssetStudio
         public int BestGameObjectScore { get; }
         public ulong BestGameObjectPathRank { get; }
 
+        internal static bool IsGeometryRenderer(ClassIDType type) =>
+            type is ClassIDType.MeshRenderer or ClassIDType.SkinnedMeshRenderer
+                or ClassIDType.SpriteRenderer or ClassIDType.ParticleSystemRenderer
+                or ClassIDType.Terrain;
+
+        internal static bool TryPromoteName(long pathId, int score, ref int bestScore, ref ulong bestPathRank)
+        {
+            if (score <= 0)
+            {
+                return false;
+            }
+
+            // Unity assigns small positive PathIDs to authored objects. Nested prefabs often use signed hashes.
+            ulong rank = pathId == 0 ? ulong.MaxValue : pathId > 0 ? (ulong)pathId : ulong.MaxValue - 1UL;
+            int candidate = rank < 1_000_000UL ? score + 20 : score;
+            if (candidate < bestScore || (candidate == bestScore && rank >= bestPathRank))
+            {
+                return false;
+            }
+
+            bestScore = candidate;
+            bestPathRank = rank;
+            return true;
+        }
+
         public ArenaOriginSceneStats(
             string serializedFileName,
             string originalPath,
@@ -662,6 +687,23 @@ namespace AssetStudio
             }
         }
 
+        internal bool TryGetTypeAndOrigin(int index, int generation, out ClassIDType type, out SourceOriginRecord origin)
+        {
+            lock (_syncRoot)
+            {
+                if (generation != _generation || (uint)index >= (uint)_count)
+                {
+                    type = default;
+                    origin = SourceOriginRecord.Empty;
+                    return false;
+                }
+
+                type = (ClassIDType)_classIds[index];
+                origin = _origins[_originIds[index]];
+                return true;
+            }
+        }
+
         internal bool TryMaterializeHandle(int index, out AssetHandle? handle)
         {
             lock (_syncRoot)
@@ -1197,6 +1239,13 @@ namespace AssetStudio
             }
         }
 
+        // Draining pending handles must not expose records whose container metadata is still being resolved.
+        internal void PublishBatch(Action publish)
+        {
+            lock (_syncRoot)
+                publish();
+        }
+
         internal int AddCanonicalRecord(
             AssetHandleOrigin handleOrigin,
             long pathId,
@@ -1229,7 +1278,8 @@ namespace AssetStudio
                     sourceFile,
                     realObject: null,
                     tag: null,
-                    customUniqueId: null);
+                    customUniqueId: null,
+                    preserveIndexedRow: true);
             }
         }
 
@@ -1351,7 +1401,7 @@ namespace AssetStudio
                     return false;
                 }
 
-                bool hasCachedHandles = false;
+                bool hasCompleteOrigin = false;
                 int originCount = originIds.Count;
                 for (int o = 0; o < originCount; o++)
                 {
@@ -1368,8 +1418,6 @@ namespace AssetStudio
                     {
                         continue;
                     }
-
-                    hasCachedHandles = true;
 
                     int effectiveOriginId = originId;
                     if (string.IsNullOrEmpty(current.OriginalPath) && !string.IsNullOrEmpty(assetsFile.originalPath))
@@ -1389,6 +1437,9 @@ namespace AssetStudio
                         }
                     }
 
+                    // Stop-and-keep can leave just a prefix. Bind it for existing handles, but
+                    // only skip decoding when this source covers the whole object table.
+                    hasCompleteOrigin |= indices.Count >= assetsFile.m_Objects.Count;
                     if (attachSourceFile)
                     {
                         (_sourceFileByOriginId ??= new Dictionary<int, SerializedFile>())[effectiveOriginId] = assetsFile;
@@ -1406,7 +1457,7 @@ namespace AssetStudio
                     }
                 }
 
-                return hasCachedHandles;
+                return hasCompleteOrigin;
             }
         }
 
@@ -1708,30 +1759,13 @@ namespace AssetStudio
                                             goScoreByNameId[nameId] = baseScore;
                                         }
 
-                                        if (baseScore > 0)
+                                        if (ArenaOriginSceneStats.TryPromoteName(
+                                            _pathIds[idx], baseScore, ref bestGoScore, ref bestGoPathRank))
                                         {
-                                            long pathId = _pathIds[idx];
-                                            ulong pathRank = pathId == 0
-                                                ? ulong.MaxValue
-                                                : (pathId > 0 ? (ulong)pathId : ulong.MaxValue - 1UL);
-                                            int candidateScore = pathRank < 1_000_000UL ? baseScore + 20 : baseScore;
-                                            if (candidateScore > bestGoScore
-                                                || (candidateScore == bestGoScore && pathRank < bestGoPathRank))
-                                            {
-                                                bestGoScore = candidateScore;
-                                                bestGoPathRank = pathRank;
-                                                bestGoNameId = nameId;
-                                            }
+                                            bestGoNameId = nameId;
                                         }
                                     }
                                 }
-                                break;
-                            case ClassIDType.MeshRenderer:
-                            case ClassIDType.SkinnedMeshRenderer:
-                            case ClassIDType.SpriteRenderer:
-                            case ClassIDType.ParticleSystemRenderer:
-                            case ClassIDType.Terrain:
-                                rendererCount++;
                                 break;
                             case ClassIDType.RenderSettings:
                                 hasRenderSettings = true;
@@ -1743,7 +1777,7 @@ namespace AssetStudio
                                 hasBuildSettings = true;
                                 break;
                             case ClassIDType.MonoBehaviour:
-                                if (seenMbNameIds != null && seenMbNameIds.Count < 128)
+                                if (seenMbNameIds != null)
                                 {
                                     int nameId = _nameIds[idx];
                                     if (nameId > 0
@@ -1753,6 +1787,12 @@ namespace AssetStudio
                                         (candidateMonoBehaviours ??= new List<(string, string)>())
                                             .Add((sfName, _stringPool.GetString(nameId)));
                                     }
+                                }
+                                break;
+                            default:
+                                if (ArenaOriginSceneStats.IsGeometryRenderer(classId))
+                                {
+                                    rendererCount++;
                                 }
                                 break;
                         }
@@ -1899,7 +1939,8 @@ namespace AssetStudio
             SerializedFile? sourceFile,
             Object? realObject,
             object? tag,
-            string? customUniqueId)
+            string? customUniqueId,
+            bool preserveIndexedRow = false)
         {
             int nameId = _stringPool.GetOrAdd(name);
             SplitAndInternContainerUnlocked(container, out int dirId, out int leafId);
@@ -1921,6 +1962,15 @@ namespace AssetStudio
             }
             else if (_indexByKey.TryGetValue(key, out index))
             {
+                // Re-scanning a partial source must still read bundle/container metadata.
+                // Leave already published rows and their pending notifications untouched.
+                if (preserveIndexedRow && _originIds[index] == origin.OriginId
+                    && _pathIds[index] == pathId && _classIds[index] == (int)type
+                    && _byteStarts[index] == byteStart && _byteSizes[index] == byteSize
+                    && (sourceFile == null || ReferenceEquals(GetEffectiveSourceFileUnlocked(index, origin.OriginId), sourceFile)))
+                {
+                    return index;
+                }
                 isExisting = true;
             }
 

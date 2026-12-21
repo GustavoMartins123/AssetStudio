@@ -1,0 +1,129 @@
+using System;
+using static AssetStudio.AssetsManager;
+
+namespace AssetStudio;
+
+internal sealed class AssetHandleMaterializer(AssetsManager manager)
+{
+    internal Object? ResolveHandle(AssetHandle? handle, FileReader? sharedLocalReader)
+    {
+        if (handle == null) return null;
+        if (handle.RealObject != null)
+        {
+            if (manager.LazyLoading)
+            {
+                manager.LruCache.RecordAccess(handle);
+            }
+            return handle.RealObject;
+        }
+
+        lock (handle)
+        {
+            if (handle.RealObject != null)
+            {
+                if (manager.LazyLoading)
+                {
+                    manager.LruCache.RecordAccess(handle);
+                }
+                return handle.RealObject;
+            }
+
+            try
+            {
+                var assetsFile = handle.SourceFile;
+                if (assetsFile == null)
+                {
+                    return null;
+                }
+
+                // Check already-materialized objects BEFORE cloning FileReader / opening OS streams.
+                if (assetsFile.TryGetObject(handle.PathID, out var alreadyInFile) && alreadyInFile != null)
+                {
+                    handle.RealObject = alreadyInFile;
+                    if (manager.LazyLoading)
+                    {
+                        manager.LruCache.RecordAccess(handle);
+                    }
+                    return alreadyInFile;
+                }
+
+                if (assetsFile.reader == null)
+                {
+                    return null;
+                }
+
+                // Guard against duplicate filenames across directories (e.g., base game vs DLC/mod folder)
+                // so a handle is never materialized against a different SerializedFile with mismatched offsets.
+                if (!string.IsNullOrEmpty(handle.OriginalPath)
+                    && !string.IsNullOrEmpty(assetsFile.originalPath)
+                    && !AssetInputDiscovery.IsSameAssetSource(handle.OriginalPath, assetsFile.originalPath))
+                {
+                    return null;
+                }
+
+                assetsFile.ObjectInfoDic.TryGetValue(handle.PathID, out var existingObjectInfo);
+                if (existingObjectInfo != null
+                    && (existingObjectInfo.classID != (int)handle.Type
+                        || (handle.ByteSize > 0 && (existingObjectInfo.byteStart != handle.ByteStart || existingObjectInfo.byteSize != (uint)handle.ByteSize))))
+                {
+                    return null;
+                }
+
+                if (!assetsFile.IsTypeTreeEnabled
+                    && existingObjectInfo?.serializedType is { m_Type: null, HasEmbeddedTypeTree: false, m_OldTypeHash.Length: 16 } missingType
+                    && !manager.TypeTreeStore.TryGetLearnedTypeTree(missingType.classID, missingType.m_OldTypeHash, out _)
+                    && !manager.TypeTreeStore.IsUnlearnedProbeAttempted(missingType.classID, missingType.m_OldTypeHash)
+                    && manager.ProjectIndex.Arena.Count > 0)
+                {
+                    manager.EnsureLearnedTypeTreesForStrippedFiles(new[] { assetsFile }, new[] { handle.Type });
+                }
+
+                FileReader? ownedLocalReader = null;
+                try
+                {
+                    var activeReader = sharedLocalReader ?? (ownedLocalReader = assetsFile.reader.Clone());
+                    var objectInfo = existingObjectInfo ?? new ObjectInfo
+                    {
+                        m_PathID = handle.PathID,
+                        byteStart = handle.ByteStart,
+                        byteSize = (uint)handle.ByteSize,
+                        classID = (int)handle.Type,
+                        serializedType = null
+                    };
+
+                    var objectReader = new ObjectReader(activeReader, assetsFile, objectInfo);
+                    var obj = CreateObjectFromReader(objectReader);
+                    obj.DetachTemporaryReader();
+
+                    if (assetsFile.TryGetObject(obj.m_PathID, out var existing))
+                    {
+                        handle.RealObject = existing;
+                        if (manager.LazyLoading)
+                        {
+                            manager.LruCache.RecordAccess(handle);
+                        }
+                        return existing;
+                    }
+
+                    handle.RealObject = obj;
+                    assetsFile.AddObject(obj);
+
+                    if (manager.LazyLoading)
+                    {
+                        manager.LruCache.RecordAccess(handle);
+                    }
+                    return obj;
+                }
+                finally
+                {
+                    ownedLocalReader?.Dispose();
+                }
+            }
+            catch (Exception ex)
+            {
+                manager.LogError($"Error materializing object {handle.TypeString} PathID={handle.PathID}", ex);
+                return null;
+            }
+        }
+    }
+}
