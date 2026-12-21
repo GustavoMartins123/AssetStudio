@@ -1,1128 +1,1163 @@
+#nullable enable
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Avalonia.Threading;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.MeshPreview;
 using AssetStudio.Avalonia.ViewModels;
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia;
 
-public partial class MainWindow
+public partial class MainWindow : IMeshPreviewHost
 {
+    internal const string EmptyMeshPlaceholderMessage = MeshPreviewCoordinator.EmptyMeshPlaceholderMessage;
+    internal const string MissingMeshStreamErrorMessage = MeshPreviewCoordinator.MissingMeshStreamErrorMessage;
+    internal const int MaxPreparedCompositePreviewEntries = MeshPreviewGeometryHelpers.MaxPreparedCompositePreviewEntries;
+    internal const long MaxPreparedCompositePreviewBytes = MeshPreviewGeometryHelpers.MaxPreparedCompositePreviewBytes;
+
+    private MeshPreviewCoordinator? _meshPreviewCoordinator;
+    private MeshPreviewCoordinator MeshPreviewCore => _meshPreviewCoordinator ??= new MeshPreviewCoordinator(this);
+
     internal MeshPreviewViewModel MeshPreview => ViewModel.MeshPreview;
-    private long _activeMeshBadgePreviewId;
-    private string? _activeMeshBadgeSourceKind;
-    private bool _activeMeshGeometryFromCache;
-    private bool _activeMeshMaterialsLoading;
-    private readonly HashSet<string> _activePreviewDependencyFileNames = new(StringComparer.OrdinalIgnoreCase);
-    private volatile bool _activePreviewNeedsConnectionRefresh;
 
-    private void SetActivePreviewDependencyFiles(params AssetStudio.Object?[] assets)
+    private AnimationPreviewLoadCoordinator _animationPreviewCoordinator => PreviewSession.AnimationCoordinator;
+    private AnimationRigPreviewCache _animationRigPreviewCache => MeshPreview.RigCache;
+
+    private bool _activeMeshMaterialsLoading
     {
-        lock (preloaderLock)
+        get => MeshPreviewCore.State.ActiveMeshMaterialsLoading;
+        set => MeshPreviewCore.State.ActiveMeshMaterialsLoading = value;
+    }
+
+    private HashSet<string> _activePreviewDependencyFileNames => MeshPreviewCore.State.ActivePreviewDependencyFileNames;
+
+    internal sealed class PreparedAnimationClipPreviewOutcome : PreparedAnimationClipPreviewOutcomeData
+    {
+        public MeshPreviewControl.PreparedAvatarPreviewGLData? GlData
         {
-            _activePreviewDependencyFileNames.Clear();
-            foreach (var asset in assets)
+            get => GlPayload as MeshPreviewControl.PreparedAvatarPreviewGLData;
+            init => GlPayload = value;
+        }
+
+        protected override PreparedAnimationClipPreviewOutcomeData CreateClone(
+            IReadOnlyList<PreviewCandidateItem>? candidates,
+            PreviewCandidateItem? selectedCandidate)
+        {
+            return new PreparedAnimationClipPreviewOutcome
             {
-                var fileName = asset?.assetsFile?.fileName;
-                if (!string.IsNullOrWhiteSpace(fileName))
-                {
-                    _activePreviewDependencyFileNames.Add(fileName);
-                }
-            }
+                ClipName = ClipName,
+                SampleRate = SampleRate,
+                Candidates = candidates,
+                SelectedCandidate = selectedCandidate,
+                Avatar = Avatar,
+                Mesh = Mesh,
+                GlPayload = GlPayload,
+                GlInfo = GlInfo,
+                MaterialParts = MaterialParts,
+                AvailableGroupPartCount = AvailableGroupPartCount,
+                HiddenInactivePartCount = HiddenInactivePartCount,
+                TotalInactivePartCount = TotalInactivePartCount,
+                IncludeInactiveParts = IncludeInactiveParts,
+                FrameCount = FrameCount,
+                StatusMessage = StatusMessage,
+                SummaryText = SummaryText
+            };
         }
     }
 
-    private void AddActivePreviewDependencyFiles(IEnumerable<string?> fileNames)
+    internal sealed class PreparedCompositePreviewCache : Services.MeshPreview.PreparedCompositePreviewCache
     {
-        lock (preloaderLock)
+        public PreparedCompositePreviewCache(
+            int maxEntries = MaxPreparedCompositePreviewEntries,
+            long maxEstimatedBytes = MaxPreparedCompositePreviewBytes,
+            Func<PreparedAnimationClipPreviewOutcomeData?, long>? sizeEstimator = null)
+            : base(maxEntries, maxEstimatedBytes, sizeEstimator ?? EstimatePreparedAnimationOutcomeBytes)
         {
-            foreach (var fileName in fileNames)
-            {
-                if (!string.IsNullOrWhiteSpace(fileName))
-                {
-                    _activePreviewDependencyFileNames.Add(fileName);
-                }
-            }
         }
     }
 
-    private void TriggerAutoRefreshActivePreviewIfNeeded()
+    private sealed class AvatarGlDataFactoryAdapter : IAvatarGlDataFactory
     {
-        if (!_activePreviewNeedsConnectionRefresh)
+        public static readonly AvatarGlDataFactoryAdapter Instance = new();
+
+        public object? PrepareStaticAvatarGlData(
+            Mesh mesh,
+            global::OpenTK.Mathematics.Vector3[] bonePositions,
+            int[] parentIndices,
+            string[]? boneNames,
+            float densityPercent,
+            float boneScale,
+            global::OpenTK.Mathematics.Vector3[]? precomputedSourceVertices = null,
+            global::OpenTK.Mathematics.Vector3? precomputedMin = null,
+            global::OpenTK.Mathematics.Vector3? precomputedMax = null,
+            PreviewMeshGeometry? precomputedReferenceMesh = null) =>
+            MeshPreviewControl.PrepareStaticAvatarGLData(
+                mesh,
+                bonePositions,
+                parentIndices,
+                boneNames,
+                densityPercent,
+                boneScale,
+                precomputedSourceVertices,
+                precomputedMin,
+                precomputedMax,
+                precomputedReferenceMesh);
+
+        public object? PrepareAnimatedAvatarGlData(
+            Mesh mesh,
+            global::OpenTK.Mathematics.Vector3[][] frames,
+            global::OpenTK.Mathematics.Matrix4[][] boneMatrices,
+            int[] parentIndices,
+            float fps,
+            string[]? boneNames,
+            float densityPercent,
+            float boneScale,
+            global::OpenTK.Mathematics.Vector3[]? precomputedSourceVertices = null,
+            global::OpenTK.Mathematics.Vector3? precomputedMin = null,
+            global::OpenTK.Mathematics.Vector3? precomputedMax = null,
+            PreviewMeshGeometry? precomputedReferenceMesh = null,
+            Scene3DBlendShapes? blendShapes = null) =>
+            MeshPreviewControl.PrepareAnimatedAvatarGLData(
+                mesh,
+                frames,
+                boneMatrices,
+                parentIndices,
+                fps,
+                boneNames,
+                densityPercent,
+                boneScale,
+                precomputedSourceVertices,
+                precomputedMin,
+                precomputedMax,
+                precomputedReferenceMesh,
+                blendShapes);
+
+        public object? PrepareSkeletonOnlyAvatarGlData(
+            global::OpenTK.Mathematics.Vector3[] bonePositions,
+            int[] parentIndices,
+            string[]? boneNames,
+            float boneScale) =>
+            MeshPreviewControl.PrepareSkeletonOnlyAvatarGLData(
+                bonePositions,
+                parentIndices,
+                boneNames,
+                boneScale);
+
+        public object? PrepareCompositeStaticAvatarGlData(
+            IReadOnlyList<AvatarPartSpec> partSpecs,
+            global::OpenTK.Mathematics.Vector3[] bonePositions,
+            global::OpenTK.Mathematics.Matrix4[]? restSkeletonWorldMatrices,
+            int[] parentIndices,
+            string[]? boneNames,
+            float densityPercent,
+            float boneScale) =>
+            MeshPreviewControl.PrepareCompositeStaticAvatarGLData(
+                ConvertPartSpecs(partSpecs),
+                bonePositions,
+                restSkeletonWorldMatrices,
+                parentIndices,
+                boneNames,
+                densityPercent,
+                boneScale);
+
+        public object? PrepareCompositeAnimatedAvatarGlData(
+            IReadOnlyList<AvatarPartSpec> partSpecs,
+            global::OpenTK.Mathematics.Vector3[][] frames,
+            global::OpenTK.Mathematics.Matrix4[][] skeletonWorldMatrices,
+            int[] parentIndices,
+            float fps,
+            string[]? boneNames,
+            float densityPercent,
+            float boneScale) =>
+            MeshPreviewControl.PrepareCompositeAnimatedAvatarGLData(
+                ConvertPartSpecs(partSpecs),
+                frames,
+                skeletonWorldMatrices,
+                parentIndices,
+                fps,
+                boneNames,
+                densityPercent,
+                boneScale);
+
+        public PreparedAvatarGlInfo InspectGlData(object? glPayload, Mesh? primaryMeshFallback = null)
         {
-            return;
+            if (glPayload is not MeshPreviewControl.PreparedAvatarPreviewGLData gl)
+            {
+                return new PreparedAvatarGlInfo(
+                    HasPayload: false,
+                    IsAnimated: false,
+                    IsComposite: false,
+                    IsSkeletonOnly: false,
+                    PartCount: 0,
+                    CompositePartMeshes: Array.Empty<Mesh>(),
+                    MaterialParts: Array.Empty<CompositePreviewMaterialPart>());
+            }
+
+            var compositeMeshes = gl.CompositeParts is { Count: > 0 }
+                ? gl.CompositeParts.Select(static p => p.Mesh).ToArray()
+                : Array.Empty<Mesh>();
+
+            var materialParts = new List<CompositePreviewMaterialPart>();
+            if (gl.CompositeParts is { Count: > 0 } parts)
+            {
+                for (var i = 0; i < parts.Count; i++)
+                {
+                    var part = parts[i];
+                    materialParts.Add(new CompositePreviewMaterialPart
+                    {
+                        Mesh = part.Mesh,
+                        RendererAssetId = part.RendererAssetId,
+                        ExpectedSubMeshCount = Math.Max(1, part.SubMeshCount)
+                    });
+                }
+            }
+            else
+            {
+                var singleMesh = gl.Mesh ?? primaryMeshFallback;
+                if (singleMesh != null)
+                {
+                    var expectedCount = gl.SubMeshIndexCounts is { Length: > 0 } counts
+                        ? counts.Length
+                        : Math.Max(1, singleMesh.m_SubMeshes?.Length ?? 0);
+                    materialParts.Add(new CompositePreviewMaterialPart
+                    {
+                        Mesh = singleMesh,
+                        RendererAssetId = null,
+                        ExpectedSubMeshCount = expectedCount
+                    });
+                }
+            }
+
+            return new PreparedAvatarGlInfo(
+                HasPayload: true,
+                IsAnimated: gl.IsAnimated,
+                IsComposite: gl.IsComposite,
+                IsSkeletonOnly: gl.IsSkeletonOnly,
+                PartCount: gl.PartCount,
+                CompositePartMeshes: compositeMeshes,
+                MaterialParts: materialParts);
         }
 
-        Dispatcher.UIThread.Post(() =>
+        public long EstimateGlPayloadBytes(
+            object? glPayload,
+            Mesh? fallbackMesh,
+            IReadOnlyList<CompositePreviewMaterialPart>? materialParts)
         {
-            if (!_activePreviewNeedsConnectionRefresh)
+            if (glPayload is not MeshPreviewControl.PreparedAvatarPreviewGLData gl)
+            {
+                return 0L;
+            }
+
+            long bytes = 1024L;
+            if (gl.AnimationFrames != null)
+            {
+                for (var i = 0; i < gl.AnimationFrames.Length; i++)
+                {
+                    bytes += (gl.AnimationFrames[i]?.LongLength ?? 0L) * 12L;
+                }
+            }
+
+            if (gl.BoneMatrices != null)
+            {
+                for (var i = 0; i < gl.BoneMatrices.Length; i++)
+                {
+                    bytes += (gl.BoneMatrices[i]?.LongLength ?? 0L) * 64L;
+                }
+            }
+
+            if (gl.AnimatedMeshVertices != null)
+            {
+                for (var i = 0; i < gl.AnimatedMeshVertices.Length; i++)
+                {
+                    bytes += (gl.AnimatedMeshVertices[i]?.LongLength ?? 0L) * 12L;
+                }
+            }
+
+            if (gl.AnimatedMeshNormals != null)
+            {
+                for (var i = 0; i < gl.AnimatedMeshNormals.Length; i++)
+                {
+                    bytes += (gl.AnimatedMeshNormals[i]?.LongLength ?? 0L) * 12L;
+                }
+            }
+
+            var firstAnimatedVerts = gl.AnimatedMeshVertices is { Length: > 0 } ? gl.AnimatedMeshVertices[0] : null;
+            var firstAnimatedNormals = gl.AnimatedMeshNormals is { Length: > 0 } ? gl.AnimatedMeshNormals[0] : null;
+
+            if (gl.SourceVertexData != null && !ReferenceEquals(gl.SourceVertexData, firstAnimatedVerts))
+            {
+                bytes += gl.SourceVertexData.LongLength * 12L;
+            }
+
+            if (gl.SourceNormals != null && !ReferenceEquals(gl.SourceNormals, firstAnimatedNormals))
+            {
+                bytes += gl.SourceNormals.LongLength * 12L;
+            }
+
+            if (gl.Normals != null
+                && !ReferenceEquals(gl.Normals, gl.SourceNormals)
+                && !ReferenceEquals(gl.Normals, firstAnimatedNormals))
+            {
+                bytes += gl.Normals.LongLength * 12L;
+            }
+
+            if (gl.CalculatedNormals != null)
+            {
+                bytes += gl.CalculatedNormals.LongLength * 12L;
+            }
+
+            if (gl.Uvs != null)
+            {
+                bytes += gl.Uvs.LongLength * 8L;
+            }
+
+            if (gl.Colors != null)
+            {
+                bytes += gl.Colors.LongLength * 16L;
+            }
+
+            if (gl.SkeletonVertices != null)
+            {
+                bytes += gl.SkeletonVertices.LongLength * 12L;
+            }
+
+            if (gl.StaticBonePositions != null)
+            {
+                bytes += gl.StaticBonePositions.LongLength * 12L;
+            }
+
+            if (gl.StaticSkeletonWorldMatrices != null)
+            {
+                bytes += gl.StaticSkeletonWorldMatrices.LongLength * 64L;
+            }
+
+            if (gl.SourceIndices != null)
+            {
+                bytes += gl.SourceIndices.Count * 4L;
+            }
+
+            if (gl.ReferenceMesh != null)
+            {
+                if (gl.ReferenceMesh.Vertices != null
+                    && !ReferenceEquals(gl.ReferenceMesh.Vertices, gl.SourceVertexData)
+                    && !ReferenceEquals(gl.ReferenceMesh.Vertices, firstAnimatedVerts))
+                {
+                    bytes += gl.ReferenceMesh.Vertices.LongLength * 12L;
+                }
+
+                bytes += (gl.ReferenceMesh.Indices?.LongLength ?? 0L) * 4L;
+                bytes += (gl.ReferenceMesh.SourceVertexIndices?.LongLength ?? 0L) * 4L;
+                bytes += (gl.ReferenceMesh.SubMeshIndexCounts?.LongLength ?? 0L) * 4L;
+            }
+
+            bytes += MeshPreviewGeometryHelpers.EstimateBlendShapesBytes(gl.BlendShapes, gl.Mesh ?? fallbackMesh);
+
+            var seenMeshes = new HashSet<Mesh>(ReferenceEqualityComparer.Instance);
+            if (gl.CompositeParts != null)
+            {
+                for (var i = 0; i < gl.CompositeParts.Count; i++)
+                {
+                    var part = gl.CompositeParts[i];
+                    if (part == null)
+                    {
+                        continue;
+                    }
+
+                    bytes += (part.SourceVertices?.LongLength ?? 0L) * 12L;
+                    bytes += (part.SourceNormals?.LongLength ?? 0L) * 12L;
+                    bytes += (part.BoneToSkeletonNodeMap?.LongLength ?? 0L) * 4L;
+                    if (part.ReferenceMesh != null)
+                    {
+                        if (part.ReferenceMesh.Vertices != null
+                            && !ReferenceEquals(part.ReferenceMesh.Vertices, part.SourceVertices))
+                        {
+                            bytes += part.ReferenceMesh.Vertices.LongLength * 12L;
+                        }
+
+                        bytes += (part.ReferenceMesh.Indices?.LongLength ?? 0L) * 4L;
+                        bytes += (part.ReferenceMesh.SourceVertexIndices?.LongLength ?? 0L) * 4L;
+                        bytes += (part.ReferenceMesh.SubMeshIndexCounts?.LongLength ?? 0L) * 4L;
+                    }
+
+                    if (part.Mesh != null && seenMeshes.Add(part.Mesh))
+                    {
+                        bytes += MeshPreviewGeometryHelpers.EstimateMeshRetainedBytes(part.Mesh);
+                    }
+
+                    bytes += MeshPreviewGeometryHelpers.EstimateBlendShapesBytes(part.BlendShapes, part.Mesh);
+                }
+            }
+            else if ((gl.Mesh ?? fallbackMesh) is { } singleMesh && seenMeshes.Add(singleMesh))
+            {
+                bytes += MeshPreviewGeometryHelpers.EstimateMeshRetainedBytes(singleMesh);
+            }
+
+            if (materialParts != null)
+            {
+                for (var i = 0; i < materialParts.Count; i++)
+                {
+                    var matPart = materialParts[i];
+                    if (matPart == null)
+                    {
+                        continue;
+                    }
+
+                    bytes += 64L;
+                    if (matPart.Mesh != null && seenMeshes.Add(matPart.Mesh))
+                    {
+                        bytes += MeshPreviewGeometryHelpers.EstimateMeshRetainedBytes(matPart.Mesh);
+                    }
+                }
+            }
+
+            return bytes;
+        }
+
+        private static List<MeshPreviewControl.AvatarPreviewPartSpec> ConvertPartSpecs(IReadOnlyList<AvatarPartSpec> partSpecs)
+        {
+            var result = new List<MeshPreviewControl.AvatarPreviewPartSpec>(partSpecs.Count);
+            for (var i = 0; i < partSpecs.Count; i++)
+            {
+                var p = partSpecs[i];
+                result.Add(new MeshPreviewControl.AvatarPreviewPartSpec
+                {
+                    Mesh = p.Mesh,
+                    MeshAssetId = p.MeshAssetId,
+                    RendererAssetId = p.RendererAssetId,
+                    RendererType = p.RendererType,
+                    GameObjectName = p.GameObjectName,
+                    IsSkinned = p.IsSkinned,
+                    BoneToSkeletonNodeMap = p.BoneToSkeletonNodeMap,
+                    RigidAttachNodeIndex = p.RigidAttachNodeIndex,
+                    RigidLocalOffset = p.RigidLocalOffset,
+                    BlendShapes = p.BlendShapes
+                });
+            }
+
+            return result;
+        }
+    }
+
+    bool IMeshPreviewHost.IsClosingOrClosed => IsWindowClosingOrClosed;
+    bool IMeshPreviewHost.IsRightTabPreviewSelected => RightTabControl?.SelectedIndex == 0;
+    bool IMeshPreviewHost.IsViewportAvailable => GLPreviewControl != null;
+    bool IMeshPreviewHost.IsScene3DMode => GLPreviewControl?.IsScene3DMode == true;
+    bool IMeshPreviewHost.DisplayInfoEnabled => ViewModel.Options.DisplayInfo;
+
+    AssetsManager IMeshPreviewHost.AssetsManager => assetsManager;
+    SQLiteProjectIndexCache IMeshPreviewHost.SqliteCache => _sqliteCache;
+    ProjectScanResult? IMeshPreviewHost.CurrentScanResult => currentScanResult;
+    AppSettings IMeshPreviewHost.AppSettings => appSettings;
+    PreviewSessionViewModel IMeshPreviewHost.PreviewSession => PreviewSession;
+    MeshPreviewViewModel IMeshPreviewHost.MeshPreview => MeshPreview;
+    IReadOnlyList<PreviewCandidateItem> IMeshPreviewHost.PreviewCandidateItems => previewCandidateItems;
+    PreviewCandidateItem? IMeshPreviewHost.SelectedPreviewCandidate => SelectedPreviewCandidate;
+    AssetItem? IMeshPreviewHost.SelectedAssetItem => AssetListDataGrid?.SelectedItem as AssetItem;
+    object? IMeshPreviewHost.SelectedAssetListItem => AssetListDataGrid?.SelectedItem;
+    object IMeshPreviewHost.PreloaderLock => preloaderLock;
+    object IMeshPreviewHost.PreviewCacheLock => previewCacheLock;
+    ConcurrentDictionary<string, string> IMeshPreviewHost.LazySourcePathBySerializedFile => lazySourcePathBySerializedFile;
+    long IMeshPreviewHost.TexturePreviewIdCounter => texturePreviewIdCounter;
+    int IMeshPreviewHost.MaxCachedPreviewTextureDimension => 512;
+    int IMeshPreviewHost.TexturePreviewThumbnailAlgorithmVersion => 2;
+    int IMeshPreviewHost.UserPreviewPriorityMilliseconds => 1800;
+
+    Mesh? IMeshPreviewHost.CurrentPreviewMesh
+    {
+        get => currentPreviewMesh;
+        set => currentPreviewMesh = value;
+    }
+
+    Avatar? IMeshPreviewHost.CurrentPreviewAvatar
+    {
+        get => currentPreviewAvatar;
+        set => currentPreviewAvatar = value;
+    }
+
+    AnimationClip? IMeshPreviewHost.CurrentPreviewAnimationClip
+    {
+        get => currentPreviewAnimationClip;
+        set => currentPreviewAnimationClip = value;
+    }
+
+    IReadOnlyList<Scene3DResolvedSurface>? IMeshPreviewHost.LastPreviewMeshUnifiedSurfaces
+    {
+        get => _lastPreviewMeshUnifiedSurfaces;
+        set => _lastPreviewMeshUnifiedSurfaces = value;
+    }
+
+    WeakPreviewNullableListCache<Mesh, Material>? IMeshPreviewHost.MeshToMaterialsCache
+    {
+        get => meshToMaterialsCache;
+        set => meshToMaterialsCache = value;
+    }
+
+    WeakPreviewValueCache<Mesh, List<string>>? IMeshPreviewHost.MeshAssociatedRenderersCache
+    {
+        get => meshAssociatedRenderersCache;
+        set => meshAssociatedRenderersCache = value;
+    }
+
+    WeakPreviewValueCache<Mesh, HashSet<string>>? IMeshPreviewHost.MeshSourceTypesCache
+    {
+        get => meshSourceTypesCache;
+        set => meshSourceTypesCache = value;
+    }
+
+    WeakPreviewObjectCache<Material, Texture2D>? IMeshPreviewHost.MaterialMainTextureCache
+    {
+        get => materialMainTextureCache;
+        set => materialMainTextureCache = value;
+    }
+
+    WeakPreviewObjectCache<Material, Material>? IMeshPreviewHost.MaterialPreviewMaterialCache
+    {
+        get => materialPreviewMaterialCache;
+        set => materialPreviewMaterialCache = value;
+    }
+
+    WeakPreviewTextureSlotsCache? IMeshPreviewHost.MaterialTextureSlotsCache
+    {
+        get => materialTextureSlotsCache;
+        set => materialTextureSlotsCache = value;
+    }
+
+    WeakPreviewValueCache<AssetStudio.Object, AssetItem>? IMeshPreviewHost.ObjectToAssetItemCache
+    {
+        get => objectToAssetItemCache;
+        set => objectToAssetItemCache = value;
+    }
+
+    WeakPreviewObjectCache<AnimationClip, Avatar>? IMeshPreviewHost.AnimationClipAvatarCache
+    {
+        get => animationClipAvatarCache;
+        set => animationClipAvatarCache = value;
+    }
+
+    WeakPreviewObjectCache<Avatar, Mesh>? IMeshPreviewHost.AvatarMeshCache
+    {
+        get => avatarMeshCache;
+        set => avatarMeshCache = value;
+    }
+
+    WeakPreviewObjectListCache<Avatar, Mesh>? IMeshPreviewHost.AvatarMeshesCache
+    {
+        get => avatarMeshesCache;
+        set => avatarMeshesCache = value;
+    }
+
+    WeakPreviewObjectCache<Mesh, Avatar>? IMeshPreviewHost.MeshAvatarCache
+    {
+        get => meshAvatarCache;
+        set => meshAvatarCache = value;
+    }
+
+    WeakPreviewObjectListCache<Mesh, SkinnedMeshRenderer>? IMeshPreviewHost.MeshSkinnedRenderersCache
+    {
+        get => meshSkinnedRenderersCache;
+        set => meshSkinnedRenderersCache = value;
+    }
+
+    WeakPreviewValueCache<AnimationClip, HashSet<uint>>? IMeshPreviewHost.AnimationClipTransformBindingsCache
+    {
+        get => animationClipTransformBindingsCache;
+        set => animationClipTransformBindingsCache = value;
+    }
+
+    IAvatarGlDataFactory IMeshPreviewHost.AvatarGlFactory => AvatarGlDataFactoryAdapter.Instance;
+
+    List<AssetItem> IMeshPreviewHost.GetExportableAssetsSnapshot() => exportableAssets;
+
+    void IMeshPreviewHost.PostToUi(Action action, MeshPreviewUiDispatchPriority priority)
+    {
+        var dispatcherPriority = priority == MeshPreviewUiDispatchPriority.Render
+            ? DispatcherPriority.Render
+            : DispatcherPriority.Normal;
+        Dispatcher.UIThread.Post(action, dispatcherPriority);
+    }
+
+    void IMeshPreviewHost.LogError(string message) => logger.Log(LoggerEvent.Error, message);
+    void IMeshPreviewHost.LogWarning(string message) => Logger.Warning(message);
+    void IMeshPreviewHost.StatusStripUpdate(string text) => StatusStripUpdate(text);
+    void IMeshPreviewHost.SetPreviewInfoOverlay(string? text) => SetPreviewInfoOverlay(text);
+
+    void IMeshPreviewHost.SetPreviewLabelVisible(bool visible)
+    {
+        if (PreviewLabel != null)
+        {
+            PreviewLabel.IsVisible = visible;
+        }
+    }
+
+    void IMeshPreviewHost.ShowTextPreviewFallback(string text)
+    {
+        if (TextPreviewBox != null)
+        {
+            SetTextWithTruncation(TextPreviewBox, text);
+            TextPreviewBox.IsVisible = true;
+        }
+    }
+
+    void IMeshPreviewHost.HideTextPreviewFallback()
+    {
+        if (TextPreviewBox != null)
+        {
+            TextPreviewBox.IsVisible = false;
+        }
+    }
+
+    void IMeshPreviewHost.UpdatePreviewCacheBadge(bool fromCache, string? sourceKind, bool materialsLoading) =>
+        UpdatePreviewCacheBadge(fromCache, sourceKind, materialsLoading);
+
+    void IMeshPreviewHost.ClearPreviewCacheBadge() => ClearPreviewCacheBadge();
+    void IMeshPreviewHost.QueuePreviewAsset(AssetItem assetItem, bool immediate) => QueuePreviewAsset(assetItem, immediate);
+
+    CancellationToken IMeshPreviewHost.BeginAsyncPreviewRequest(out long requestId, out long previewVersion) =>
+        BeginAsyncPreviewRequest(out requestId, out previewVersion);
+
+    bool IMeshPreviewHost.IsPreviewRequestCurrent(long requestId, long previewVersion, CancellationToken token) =>
+        IsPreviewRequestCurrent(requestId, previewVersion, token);
+
+    bool IMeshPreviewHost.IsAsyncPreviewRequestCurrent(long requestId) => _previewRequestCoordinator.IsCurrent(requestId);
+    void IMeshPreviewHost.IncrementForegroundLazyLoad() => Interlocked.Increment(ref foregroundLazyLoadCount);
+    void IMeshPreviewHost.DecrementForegroundLazyLoad() => Interlocked.Decrement(ref foregroundLazyLoadCount);
+    void IMeshPreviewHost.PrioritizeUserInteraction(int milliseconds) => PrioritizeUserInteraction(milliseconds);
+
+    float IMeshPreviewHost.GetPreviewMeshDensityPercent() =>
+        GLPreviewControl?.PreviewMeshDensityPercent ?? (float)Math.Clamp(appSettings.AvatarPreviewMeshDensityPercent, 1.0, 100.0);
+
+    float IMeshPreviewHost.GetAvatarBoneScale() =>
+        GLPreviewControl?.BoneScale ?? (float)Math.Clamp(appSettings.AvatarPreviewBoneScale, 0.1, 5.0);
+
+    async Task IMeshPreviewHost.RenderNativeMeshPresentationAsync()
+    {
+        try
+        {
+            if (IsWindowClosingOrClosed
+                || GLPreviewControl == null
+                || GLPreviewControl.IsScene3DMode
+                || RightTabControl?.SelectedIndex != 0)
             {
                 return;
             }
 
-            if (AssetListDataGrid?.SelectedItem is AssetItem selectedAsset
-                && selectedAsset.Type is ClassIDType.AnimationClip or ClassIDType.Avatar or ClassIDType.Mesh)
+            await GLPreviewControl.RenderNativeMeshAsync().ConfigureAwait(true);
+            if (!IsWindowClosingOrClosed
+                && !GLPreviewControl.IsScene3DMode
+                && GLPreviewControl.NativeMeshPresentationActive
+                && SceneGpuPreviewHost != null
+                && RightTabControl?.SelectedIndex == 0)
             {
-                _activePreviewNeedsConnectionRefresh = false;
-                QueuePreviewAsset(selectedAsset, immediate: true);
+                SceneGpuPreviewHost.IsVisible = true;
             }
-        });
-    }
-
-    private void OnMeshPreviewGeometryLoaded(bool fromCache)
-    {
-        if (ShaderPreviewRendererFactory.Default.PreferredBackend is ShaderPreviewBackendKind.Direct3D11 or ShaderPreviewBackendKind.Vulkan)
+        }
+        catch (Exception ex)
         {
-            Dispatcher.UIThread.Post(async () =>
+            Logger.Warning($"Native mesh preview failed: {ex.Message}");
+            GLPreviewControl?.ClearNativeMeshPresentation();
+            if (SceneGpuPreviewHost != null && GLPreviewControl?.NativeScenePresentationActive != true)
             {
-                try
-                {
-                    if (IsWindowClosingOrClosed
-                        || GLPreviewControl == null
-                        || GLPreviewControl.IsScene3DMode
-                        || RightTabControl?.SelectedIndex != 0)
-                    {
-                        return;
-                    }
-                    await GLPreviewControl.RenderNativeMeshAsync().ConfigureAwait(true);
-                    if (!IsWindowClosingOrClosed
-                        && !GLPreviewControl.IsScene3DMode
-                        && GLPreviewControl.NativeMeshPresentationActive
-                        && SceneGpuPreviewHost != null
-                        && RightTabControl?.SelectedIndex == 0)
-                    {
-                        SceneGpuPreviewHost.IsVisible = true;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"Native mesh preview failed: {ex.Message}");
-                    GLPreviewControl?.ClearNativeMeshPresentation();
-                    if (SceneGpuPreviewHost != null && GLPreviewControl?.NativeScenePresentationActive != true)
-                    {
-                        SceneGpuPreviewHost.IsVisible = false;
-                    }
-                }
-            }, DispatcherPriority.Render);
+                SceneGpuPreviewHost.IsVisible = false;
+            }
         }
-        if (texturePreviewIdCounter != _activeMeshBadgePreviewId)
-        {
-            return;
-        }
-
-        _activeMeshGeometryFromCache = fromCache;
-        PreviewSession.UpdateCacheBadge(
-            fromCache: fromCache,
-            sourceKind: _activeMeshBadgeSourceKind ?? "mesh-geometry",
-            materialsLoading: _activeMeshMaterialsLoading);
-        UpdatePreviewCacheBadge(
-            fromCache: fromCache,
-            sourceKind: _activeMeshBadgeSourceKind ?? "mesh-geometry",
-            materialsLoading: _activeMeshMaterialsLoading);
     }
 
-    internal sealed class CompositePreviewMaterialPart
+    void IMeshPreviewHost.LoadUnifiedAssetScene(Scene3DPreviewSnapshot snapshot, bool preserveCamera) =>
+        GLPreviewControl?.LoadUnifiedAssetScene(snapshot, preserveCamera: preserveCamera);
+
+    void IMeshPreviewHost.SetViewportVisible(bool visible)
     {
-        public required Mesh Mesh { get; init; }
-        public string? RendererAssetId { get; init; }
-        public int ExpectedSubMeshCount { get; init; }
+        if (GLPreviewControl != null)
+        {
+            GLPreviewControl.IsVisible = visible;
+        }
     }
 
-    internal const string EmptyMeshPlaceholderMessage = "Empty mesh asset (0 vertices, 0 indices; no external stream referenced)";
-    internal const string MissingMeshStreamErrorMessage = "Mesh contains no vertex data. Companion resource file might be missing or failed to decompress.";
+    void IMeshPreviewHost.FocusViewport() => GLPreviewControl?.Focus();
 
-    internal static bool TryGetEmptyMeshPreviewDiagnostic(Mesh mesh, out bool isMissingStreamError, out string message)
+    void IMeshPreviewHost.StopViewportAnimationAndClearBuffers()
     {
-        if (mesh.m_Vertices != null && mesh.m_Vertices.Length > 0)
+        if (GLPreviewControl != null)
         {
-            isMissingStreamError = false;
-            message = string.Empty;
-            return false;
+            GLPreviewControl.StopAnimation();
+            GLPreviewControl.ClearAvatarCompositeAndMediaBuffers();
         }
-
-        if (mesh.HasDeclaredVertexData)
-        {
-            isMissingStreamError = true;
-            message = MissingMeshStreamErrorMessage;
-            return true;
-        }
-
-        isMissingStreamError = false;
-        message = EmptyMeshPlaceholderMessage;
-        return true;
     }
+
+    void IMeshPreviewHost.ApplyPreparedAvatarPreview(object glPayload)
+    {
+        if (GLPreviewControl != null && glPayload is MeshPreviewControl.PreparedAvatarPreviewGLData typed)
+        {
+            GLPreviewControl.ApplyPreparedAvatarPreview(typed);
+        }
+    }
+
+    void IMeshPreviewHost.ApplyMeshTextures(
+        Mesh? expectedPrimaryMesh,
+        List<byte[]?> uniqueTextures,
+        List<int> uniqueWidths,
+        List<int> uniqueHeights,
+        int[] subMeshToTextureIndex) =>
+        GLPreviewControl?.ApplyMeshTextures(expectedPrimaryMesh, uniqueTextures, uniqueWidths, uniqueHeights, subMeshToTextureIndex);
+
+    void IMeshPreviewHost.ApplySkinnedMeshPbrMetadata(
+        Mesh? expectedPrimaryMesh,
+        IReadOnlyList<Scene3DResolvedSurface> surfaces,
+        List<(int SlotIndex, byte[]? NormalRgba, int NormalW, int NormalH, byte[]? MaskRgba, int MaskW, int MaskH, byte[]? EmissionRgba, int EmissionW, int EmissionH)>? secondaryMaps) =>
+        GLPreviewControl?.ApplySkinnedMeshPbrMetadata(expectedPrimaryMesh, surfaces, secondaryMaps);
+
+    void IMeshPreviewHost.AttachInteractiveBlendShapes(
+        Scene3DPreviewSnapshot snapshot,
+        IReadOnlyList<UnifiedMeshPartInput> parts,
+        bool preserveMatchingWeights) =>
+        AttachInteractiveBlendShapes(snapshot, parts, preserveMatchingWeights);
+
+    float[]? IMeshPreviewHost.TryFindInMemoryBlendShapeWeights(Mesh mesh) => TryFindInMemoryBlendShapeWeights(mesh);
+    void IMeshPreviewHost.ShowPreviewGeometryControls(bool showBoneControls) => ShowPreviewGeometryControls(showBoneControls);
+    void IMeshPreviewHost.HidePreviewGeometryControls() => HidePreviewGeometryControls();
+    void IMeshPreviewHost.ClearPreviewCandidateControls() => ClearPreviewCandidateControls();
+
+    void IMeshPreviewHost.BuildPreviewCandidateControls(
+        IReadOnlyList<PreviewCandidateItem> candidates,
+        PreviewCandidateItem? selectedCandidate,
+        string label) =>
+        BuildPreviewCandidateControls(candidates, selectedCandidate, label);
+
+    void IMeshPreviewHost.QueuePreviewCandidateSelection(PreviewCandidateItem candidate) =>
+        QueuePreviewCandidateSelection(candidate);
+
+    void IMeshPreviewHost.ClearMeshMaterialControls() => ClearMeshMaterialControls();
+
+    void IMeshPreviewHost.BuildMeshMaterialControlsFromSlotSpecs(
+        IReadOnlyList<(string MaterialName, global::OpenTK.Mathematics.Vector4 BaseColor)> slots) =>
+        BuildMeshMaterialControlsFromSlotSpecs(slots);
+
+    void IMeshPreviewHost.BuildMeshMaterialControlsFromUnifiedSurfaces(
+        IReadOnlyList<Scene3DResolvedSurface> surfaces) =>
+        BuildMeshMaterialControlsFromUnifiedSurfaces(surfaces);
+
+    void IMeshPreviewHost.ShowAnimationPlayback(int totalFrames) => ShowAnimationPlayback(totalFrames);
+    void IMeshPreviewHost.HideAnimationPlayback() => HideAnimationPlayback();
+    void IMeshPreviewHost.Stop2DAnimation() => Stop2DAnimation();
+
+    void IMeshPreviewHost.Preview2DAnimationClipAsync(AnimationClip clip, long requestId, long previewId, CancellationToken cancellationToken) =>
+        Preview2DAnimationClipAsync(clip, requestId, previewId, cancellationToken);
+
+    string IMeshPreviewHost.GetCurrentCacheFolderPath() => GetCurrentCacheFolderPath();
+    bool IMeshPreviewHost.CanUseLazySemanticRelationCache(string folderPath) => CanUseLazySemanticRelationCache(folderPath);
+    bool IMeshPreviewHost.TrySaveSemanticRelations(SemanticAssetRelations relations) => TrySaveSemanticRelations(relations);
+    AssetStudio.Object? IMeshPreviewHost.ResolveSemanticRelationHandleForPreview(AssetHandle handle) => ResolveSemanticRelationHandleForPreview(handle);
+    string? IMeshPreviewHost.ResolveLazyHandleSourcePath(AssetHandle handle) => ResolveLazyHandleSourcePath(handle);
+    string? IMeshPreviewHost.FindSourceFileByNameInProjectRoot(string? fileName) => FindSourceFileByNameInProjectRoot(fileName);
+    void IMeshPreviewHost.RemovePendingFileFromProgressiveQueue(string diskPath) => RemovePendingFileFromProgressiveQueue(diskPath);
+    void IMeshPreviewHost.UpdateLazyAssetItemHandle(AssetItem assetItem, AssetHandle handle) => UpdateLazyAssetItemHandle(assetItem, handle);
+
+    Scene3DResolvedSurface IMeshPreviewHost.BuildUnifiedPbrSurfaceFromResolvedSlot(
+        ResolvedMeshSubMeshMaterial slot,
+        string? cacheFolder,
+        string? cacheSignature,
+        string? meshOrObjectNameHint) =>
+        BuildUnifiedPbrSurfaceFromResolvedSlot(slot, cacheFolder, cacheSignature, meshOrObjectNameHint);
+
+    Scene3DResolvedSurface IMeshPreviewHost.ResolveUnifiedPbrSurfaceForMaterial(
+        Material rootMat,
+        string? cacheFolder,
+        string? cacheSignature,
+        string? meshOrObjectNameHint) =>
+        ResolveUnifiedPbrSurfaceForMaterial(rootMat, cacheFolder, cacheSignature, meshOrObjectNameHint);
+
+    int IMeshPreviewHost.StreamSnapshotTexturesToGpu(Scene3DPreviewSnapshot snapshot, Func<bool> shouldCancel) =>
+        StreamSnapshotTexturesToGpu(snapshot, shouldCancel);
+
+    private void SetActivePreviewDependencyFiles(params AssetStudio.Object?[] assets) =>
+        MeshPreviewCore.SetActivePreviewDependencyFiles(assets);
+
+    private void TriggerAutoRefreshActivePreviewIfNeeded() =>
+        MeshPreviewCore.TriggerAutoRefreshActivePreviewIfNeeded();
+
+    private void OnMeshPreviewGeometryLoaded(bool fromCache) =>
+        MeshPreviewCore.OnMeshPreviewGeometryLoaded(fromCache);
+
+    internal static bool TryGetEmptyMeshPreviewDiagnostic(Mesh mesh, out bool isMissingStreamError, out string message) =>
+        MeshPreviewCoordinator.TryGetEmptyMeshPreviewDiagnostic(mesh, out isMissingStreamError, out message);
 
     private void PreviewMesh(
         AssetItem assetItem,
         Mesh m_Mesh,
         bool rebuildCandidateControls = true,
         PreviewCandidateItem? selectedCandidate = null,
-        bool? preferModelGroup = null)
-    {
-        var effectivePreferModelGroup = preferModelGroup ?? MeshPreview.ShowFullModelGroup;
-        if (rebuildCandidateControls)
-        {
-            QueueMeshPreviewCandidateBuild(assetItem, m_Mesh, selectedCandidate, effectivePreferModelGroup);
-            return;
-        }
-
-        var token = BeginAsyncPreviewRequest(out var requestId, out var meshPreviewId);
-        PreviewSession.ActivateSurface(
-            PreviewSurfaceKind.Mesh3D,
-            assetItem,
-            isLoading: true,
-            loadingStatusText: "Preparing mesh preview...");
-        MeshPreview.ActiveMeshName = m_Mesh.m_Name ?? assetItem.Name;
-        PreviewLabel.IsVisible = false;
-        StatusStripUpdate("Preparing mesh preview...");
-        if (ViewModel.Options.DisplayInfo)
-        {
-            SetPreviewInfoOverlay("Loading details...");
-        }
-
-        var localAssetItem = assetItem;
-        var includeMeshInfo = ViewModel.Options.DisplayInfo;
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                m_Mesh.EnsureProcessed();
-                if (TryGetEmptyMeshPreviewDiagnostic(m_Mesh, out var isMissingStreamError, out var emptyDiagnosticMessage))
-                {
-                    if (isMissingStreamError)
-                    {
-                        throw new Exception(emptyDiagnosticMessage);
-                    }
-
-                    var emptySummary = FormatMeshPreviewSummary(m_Mesh, localAssetItem)
-                        + Environment.NewLine
-                        + emptyDiagnosticMessage;
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        if (meshPreviewId != texturePreviewIdCounter || !ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
-                        {
-                            return;
-                        }
-
-                        _activeMeshMaterialsLoading = false;
-                        PreviewSession.IsLoading = false;
-                        ClearPreviewCacheBadge();
-                        MeshPreview.SetMeshAndRigSummary(
-                            meshSummary: emptySummary,
-                            associatedMaterialsSummary: emptyDiagnosticMessage,
-                            meshName: m_Mesh.m_Name);
-                        PreviewSession.PreviewMetadataSummary = includeMeshInfo ? emptySummary : emptyDiagnosticMessage;
-                        StatusStripUpdate($"Mesh preview: {emptyDiagnosticMessage}");
-                        SetPreviewInfoOverlay(includeMeshInfo ? emptySummary : emptyDiagnosticMessage);
-                    });
-                    return;
-                }
-
-                var meshSummary = FormatMeshPreviewSummary(m_Mesh, localAssetItem);
-                var quickInfoText = includeMeshInfo
-                    ? meshSummary + Environment.NewLine + "Loading material details..."
-                    : string.Empty;
-
-                // Unified PBR renderer (exact same OpenGL PBR instanced pipeline as Full-Scene 3D)
-                var initialBlendWeights = TryFindInMemoryBlendShapeWeights(m_Mesh);
-                var initialPart = new Services.UnifiedMeshPartInput
-                {
-                    Mesh = m_Mesh,
-                    WorldMatrix = System.Numerics.Matrix4x4.Identity,
-                    Name = m_Mesh.m_Name ?? localAssetItem.Name,
-                    SourceFileName = m_Mesh.assetsFile?.fileName ?? string.Empty,
-                    SubMeshSurfaces = Array.Empty<AssetStudio.Models.Scene3DResolvedSurface>(),
-                    InitialBlendShapeWeights = initialBlendWeights
-                };
-                var initialParts = new[] { initialPart };
-                var initialSnapshot = Services.UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(
-                    initialParts,
-                    m_Mesh.m_Name ?? localAssetItem.Name);
-
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (meshPreviewId != texturePreviewIdCounter || !ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
-                    {
-                        return;
-                    }
-
-                    MeshPreview.SetMeshAndRigSummary(
-                        meshSummary: meshSummary,
-                        associatedMaterialsSummary: "Loading material details...",
-                        meshName: m_Mesh.m_Name);
-                    PreviewSession.PreviewMetadataSummary = quickInfoText;
-
-                    if (GLPreviewControl != null)
-                    {
-                        currentPreviewMesh = m_Mesh;
-                        _activeMeshBadgePreviewId = meshPreviewId;
-                        _activeMeshBadgeSourceKind = "mesh-geometry";
-                        _activeMeshGeometryFromCache = false;
-                        _activeMeshMaterialsLoading = true;
-                        PreviewSession.UpdateCacheBadge(fromCache: false, sourceKind: "mesh-geometry", materialsLoading: true);
-                        UpdatePreviewCacheBadge(fromCache: false, sourceKind: "mesh-geometry", materialsLoading: true);
-                        GLPreviewControl.LoadUnifiedAssetScene(initialSnapshot);
-                        AttachInteractiveBlendShapes(initialSnapshot, initialParts, preserveMatchingWeights: false);
-                        GLPreviewControl.IsVisible = true;
-                        ShowPreviewGeometryControls(showBoneControls: false);
-                        GLPreviewControl.Focus();
-                    }
-
-                    StatusStripUpdate("OpenGL PBR Preview | Mesh loaded | Loading materials...");
-                });
-
-                if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
-                {
-                    return;
-                }
-
-                SetActivePreviewDependencyFiles(m_Mesh);
-
-                var cacheFolder = GetCurrentCacheFolderPath();
-                string? cacheSignature = currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder)
-                    ? _sqliteCache.GetFolderSignature(currentScanResult)
-                    : null;
-
-                // Cache-first O(1) lookup via v15 MeshMaterialResolvedCache
-                var resolvedSlots = TryLoadResolvedMeshMaterialsForPreview(m_Mesh);
-                if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
-                {
-                    return;
-                }
-
-                var subMeshSurfaces = new List<AssetStudio.Models.Scene3DResolvedSurface>();
-                string infoText;
-                string materialsSummary;
-                bool hasAnyMaterial;
-
-                if (resolvedSlots.Count > 0)
-                {
-                    var bySubMesh = new Dictionary<int, ResolvedMeshSubMeshMaterial>(resolvedSlots.Count);
-                    foreach (var s in resolvedSlots)
-                    {
-                        if (s.SubMeshIndex >= 0 && !bySubMesh.ContainsKey(s.SubMeshIndex))
-                        {
-                            bySubMesh[s.SubMeshIndex] = s;
-                        }
-                    }
-
-                    int slotCount = Math.Max(m_Mesh.m_SubMeshes?.Length ?? 0, resolvedSlots.Max(s => s.SubMeshIndex) + 1);
-                    if (slotCount <= 0 && m_Mesh.m_Indices?.Count > 0)
-                    {
-                        slotCount = 1;
-                    }
-
-                    for (int s = 0; s < slotCount; s++)
-                    {
-                        if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token)) return;
-                        if (bySubMesh.TryGetValue(s, out var resolved))
-                        {
-                            subMeshSurfaces.Add(BuildUnifiedPbrSurfaceFromResolvedSlot(resolved, cacheFolder, cacheSignature, m_Mesh.m_Name));
-                        }
-                        else
-                        {
-                            subMeshSurfaces.Add(new AssetStudio.Models.Scene3DResolvedSurface(
-                                BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
-                                TextureAssetId: string.Empty,
-                                UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
-                                PreserveAlpha: false,
-                                MaterialName: string.Empty,
-                                ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback));
-                        }
-                    }
-
-                    var distinctNames = resolvedSlots
-                        .Where(s => !string.IsNullOrWhiteSpace(s.MaterialAssetId))
-                        .Select(s => !string.IsNullOrWhiteSpace(s.MaterialName)
-                            ? s.MaterialName
-                            : GetPreviewHandleName(s.MaterialAssetId, "Material"))
-                        .Distinct(StringComparer.Ordinal)
-                        .ToList();
-                    hasAnyMaterial = distinctNames.Count > 0;
-                    materialsSummary = $"Associated Materials ({distinctNames.Count}): {string.Join(", ", distinctNames.Take(20))}"
-                        + (distinctNames.Count > 20 ? $" (+{distinctNames.Count - 20} more)" : string.Empty);
-                    infoText = includeMeshInfo
-                        ? FormatLazyMeshPreviewFromResolved(m_Mesh, localAssetItem, resolvedSlots)
-                        : string.Empty;
-                    _activePreviewNeedsConnectionRefresh = false;
-                }
-                else
-                {
-                    var allMaterials = FindMaterialsForMeshPreview(m_Mesh, cancellationToken: token);
-                    if (!allMaterials.Any(m => m != null))
-                    {
-                        EnsureMeshPreviewDependenciesLoaded(m_Mesh, token);
-                        allMaterials = FindMaterialsForMeshPreview(m_Mesh, cancellationToken: token);
-                    }
-
-                    if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token))
-                    {
-                        return;
-                    }
-
-                    int slotCount = Math.Max(m_Mesh.m_SubMeshes?.Length ?? 0, allMaterials.Count);
-                    if (slotCount <= 0 && m_Mesh.m_Indices?.Count > 0)
-                    {
-                        slotCount = 1;
-                    }
-
-                    for (int s = 0; s < slotCount; s++)
-                    {
-                        if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token)) return;
-                        var mat = s < allMaterials.Count ? allMaterials[s] : null;
-                        if (mat != null)
-                        {
-                            subMeshSurfaces.Add(ResolveUnifiedPbrSurfaceForMaterial(mat, cacheFolder, cacheSignature, m_Mesh.m_Name));
-                        }
-                        else
-                        {
-                            subMeshSurfaces.Add(new AssetStudio.Models.Scene3DResolvedSurface(
-                                BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
-                                TextureAssetId: string.Empty,
-                                UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
-                                PreserveAlpha: false,
-                                MaterialName: string.Empty,
-                                ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback));
-                        }
-                    }
-
-                    hasAnyMaterial = allMaterials.Any(m => m != null);
-                    infoText = includeMeshInfo
-                        ? assetsManager.LazyLoading
-                            ? FormatLazyMeshPreview(m_Mesh, localAssetItem, allMaterials)
-                            : FormatMeshPreview(m_Mesh, localAssetItem)
-                        : string.Empty;
-                    var distinctMatNames = allMaterials
-                        .Where(m => m != null)
-                        .Select(m => m!.m_Name)
-                        .Distinct(StringComparer.Ordinal)
-                        .ToList();
-                    materialsSummary = $"Associated Materials ({distinctMatNames.Count}): {string.Join(", ", distinctMatNames.Take(20))}"
-                        + (distinctMatNames.Count > 20 ? $" (+{distinctMatNames.Count - 20} more)" : string.Empty);
-                    _activePreviewNeedsConnectionRefresh = !hasAnyMaterial && assetsManager.LazyLoading && !CanUseLazySemanticRelationCache(cacheFolder);
-                }
-
-                var pbrPart = new Services.UnifiedMeshPartInput
-                {
-                    Mesh = m_Mesh,
-                    WorldMatrix = System.Numerics.Matrix4x4.Identity,
-                    Name = m_Mesh.m_Name ?? localAssetItem.Name,
-                    SourceFileName = m_Mesh.assetsFile?.fileName ?? string.Empty,
-                    SubMeshSurfaces = subMeshSurfaces,
-                    InitialBlendShapeWeights = initialBlendWeights
-                };
-                var pbrParts = new[] { pbrPart };
-                var pbrSnapshot = Services.UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(
-                    pbrParts,
-                    m_Mesh.m_Name ?? localAssetItem.Name);
-
-                var hasTextures = pbrSnapshot.UniqueTextureCount > 0;
-                var loadedSnapshotReady = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-                Dispatcher.UIThread.Post(() =>
-                {
-                    try
-                    {
-                        if (!IsPreviewRequestCurrent(requestId, meshPreviewId, token) || !ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
-                        {
-                            return;
-                        }
-
-                        MeshPreview.SetMeshAndRigSummary(
-                            meshSummary: meshSummary,
-                            associatedMaterialsSummary: materialsSummary,
-                            meshName: m_Mesh.m_Name);
-                        PreviewSession.PreviewMetadataSummary = infoText;
-                        PreviewSession.IsLoading = false;
-
-                        if (GLPreviewControl != null)
-                        {
-                            currentPreviewMesh = m_Mesh;
-                            _lastPreviewMeshUnifiedSurfaces = subMeshSurfaces;
-                            GLPreviewControl.LoadUnifiedAssetScene(pbrSnapshot, preserveCamera: true);
-                            AttachInteractiveBlendShapes(pbrSnapshot, pbrParts, preserveMatchingWeights: true);
-                            GLPreviewControl.IsVisible = true;
-                            BuildMeshMaterialControlsFromUnifiedSurfaces(subMeshSurfaces);
-                            ShowPreviewGeometryControls(showBoneControls: false);
-                            GLPreviewControl.Focus();
-                        }
-
-                        _activeMeshMaterialsLoading = false;
-                        UpdatePreviewCacheBadge(
-                            fromCache: _activeMeshGeometryFromCache,
-                            sourceKind: _activeMeshBadgeSourceKind ?? "mesh-geometry",
-                            materialsLoading: false);
-
-                        StatusStripUpdate(hasTextures
-                            ? $"OpenGL PBR Preview | {pbrSnapshot.UniqueTextureCount} PBR texture(s) | 'Ctrl W'=Wireframe | 'Ctrl S'=Textured/Shaded"
-                            : "OpenGL PBR Preview | No texture found for this mesh | 'Ctrl W'=Wireframe");
-                    }
-                    finally
-                    {
-                        loadedSnapshotReady.TrySetResult(true);
-                    }
-                });
-
-                if (hasTextures)
-                {
-                    try
-                    {
-                        await loadedSnapshotReady.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
-                    }
-                    catch (TimeoutException)
-                    {
-                    }
-
-                    if (IsPreviewRequestCurrent(requestId, meshPreviewId, token))
-                    {
-                        StreamSnapshotTexturesToGpu(
-                            pbrSnapshot,
-                            shouldCancel: () => IsWindowClosingOrClosed || !IsPreviewRequestCurrent(requestId, meshPreviewId, token));
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                logger.Log(LoggerEvent.Error, $"Mesh preview failed for {localAssetItem.Name}: {ex.Message}");
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (IsPreviewRequestCurrent(requestId, meshPreviewId, token) && ReferenceEquals(AssetListDataGrid.SelectedItem, localAssetItem))
-                    {
-                        _activeMeshMaterialsLoading = false;
-                        PreviewSession.IsLoading = false;
-                        ClearPreviewCacheBadge();
-                        StatusStripUpdate($"Mesh preview error: {ex.Message}");
-                        SetPreviewInfoOverlay($"Failed to load mesh: {ex.Message}");
-                    }
-                });
-            }
-        }, token);
-    }
-
-    private void QueueLoadMaterialsForUnifiedMeshPreviewAsync(
-        Mesh m_Mesh,
-        long expectedPreviewId,
-        AssetItem? expectedSelectedAsset)
-    {
-        QueueLoadMaterialsForUnifiedMeshPreviewAsync(
-            new[]
-            {
-                new CompositePreviewMaterialPart
-                {
-                    Mesh = m_Mesh,
-                    RendererAssetId = null,
-                    ExpectedSubMeshCount = Math.Max(1, m_Mesh.m_SubMeshes?.Length ?? 0)
-                }
-            },
-            m_Mesh,
-            expectedPreviewId,
-            expectedSelectedAsset);
-    }
-
-    private void QueueLoadMaterialsForUnifiedMeshPreviewAsync(
-        IReadOnlyList<CompositePreviewMaterialPart> parts,
-        Mesh? expectedPrimaryMesh,
-        long expectedPreviewId,
-        AssetItem? expectedSelectedAsset)
-    {
-        if (parts == null || parts.Count == 0)
-        {
-            return;
-        }
-
-        var partsSnapshot = parts.ToArray();
-        var token = BeginAsyncPreviewRequest(out var requestId, out _);
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                if (token.IsCancellationRequested || !_previewRequestCoordinator.IsCurrent(requestId) || expectedPreviewId != texturePreviewIdCounter)
-                {
-                    return;
-                }
-
-                var allSlotSpecs = new List<(string MaterialName, global::OpenTK.Mathematics.Vector4 BaseColor)>();
-                var allResolvedSurfaces = new List<AssetStudio.Models.Scene3DResolvedSurface>();
-                var allSubMeshTextureIds = new List<string?>();
-                var allSubMeshPreserveAlpha = new List<bool>();
-                var allSubMeshEyeMaterialIds = new List<string?>();
-                var fallbackTexturesBySlot = new Dictionary<int, Texture2D>();
-
-                var cacheFolder = GetCurrentCacheFolderPath();
-                string? cacheSignature = currentScanResult != null && !string.IsNullOrWhiteSpace(cacheFolder) && Directory.Exists(cacheFolder)
-                    ? _sqliteCache.GetFolderSignature(currentScanResult)
-                    : null;
-                var defaultSkinnedSurface = new AssetStudio.Models.Scene3DResolvedSurface(
-                    BaseColor: new System.Numerics.Vector4(0.82f, 0.84f, 0.88f, 1.0f),
-                    TextureAssetId: string.Empty,
-                    UvScaleOffset: new System.Numerics.Vector4(1f, 1f, 0f, 0f),
-                    PreserveAlpha: false,
-                    MaterialName: string.Empty,
-                    ShadingMode: AssetStudio.Models.Scene3DShadingMode.BasicFallback);
-
-                for (var partIdx = 0; partIdx < partsSnapshot.Length; partIdx++)
-                {
-                    if (token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter)
-                    {
-                        return;
-                    }
-
-                    var part = partsSnapshot[partIdx];
-                    var mesh = part.Mesh;
-                    var resolvedPartSlots = TryLoadResolvedMeshMaterialsForPreview(mesh, part.RendererAssetId);
-                    if (token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter)
-                    {
-                        return;
-                    }
-
-                    if (resolvedPartSlots.Count > 0)
-                    {
-                        var bySubMesh = new Dictionary<int, ResolvedMeshSubMeshMaterial>(resolvedPartSlots.Count);
-                        foreach (var slot in resolvedPartSlots)
-                        {
-                            if (slot.SubMeshIndex >= 0 && !bySubMesh.ContainsKey(slot.SubMeshIndex))
-                            {
-                                bySubMesh[slot.SubMeshIndex] = slot;
-                            }
-                        }
-
-                        var slotCount = part.ExpectedSubMeshCount > 0
-                            ? part.ExpectedSubMeshCount
-                            : Math.Max(mesh.m_SubMeshes?.Length ?? 0, resolvedPartSlots.Max(s => s.SubMeshIndex) + 1);
-                        if (slotCount <= 0 && mesh.m_Indices?.Count > 0)
-                        {
-                            slotCount = 1;
-                        }
-
-                        for (var s = 0; s < slotCount; s++)
-                        {
-                            if (bySubMesh.TryGetValue(s, out var resolved))
-                            {
-                                var pbrSurf = BuildUnifiedPbrSurfaceFromResolvedSlot(resolved, cacheFolder, cacheSignature, mesh.m_Name);
-                                allResolvedSurfaces.Add(pbrSurf);
-                                var matName = !string.IsNullOrWhiteSpace(pbrSurf.MaterialName)
-                                    ? pbrSurf.MaterialName
-                                    : !string.IsNullOrWhiteSpace(resolved.MaterialName)
-                                        ? resolved.MaterialName
-                                        : !string.IsNullOrWhiteSpace(resolved.MaterialAssetId)
-                                            ? GetPreviewHandleName(resolved.MaterialAssetId, "Material")
-                                            : "No Material";
-                                allSlotSpecs.Add((matName, new global::OpenTK.Mathematics.Vector4(
-                                    ClampPreviewColor(pbrSurf.BaseColor.X),
-                                    ClampPreviewColor(pbrSurf.BaseColor.Y),
-                                    ClampPreviewColor(pbrSurf.BaseColor.Z),
-                                    ClampPreviewColor(pbrSurf.BaseColor.W))));
-                                allSubMeshTextureIds.Add(string.IsNullOrWhiteSpace(pbrSurf.TextureAssetId)
-                                    ? (string.IsNullOrWhiteSpace(resolved.MainTextureAssetId) ? null : resolved.MainTextureAssetId)
-                                    : pbrSurf.TextureAssetId);
-                                allSubMeshPreserveAlpha.Add(pbrSurf.PreserveAlpha || ShouldPreserveResolvedSlotTextureAlphaForPreview(resolved, mesh.m_Name));
-                                allSubMeshEyeMaterialIds.Add(IsEyeIrisSlotName(resolved.MainTextureSlotName) && !string.IsNullOrWhiteSpace(resolved.MaterialAssetId)
-                                    ? resolved.MaterialAssetId
-                                    : null);
-                            }
-                            else
-                            {
-                                allResolvedSurfaces.Add(defaultSkinnedSurface);
-                                allSlotSpecs.Add(("No Material", global::OpenTK.Mathematics.Vector4.One));
-                                allSubMeshTextureIds.Add(null);
-                                allSubMeshPreserveAlpha.Add(IsDecalMeshOrObjectName(mesh.m_Name));
-                                allSubMeshEyeMaterialIds.Add(null);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        var materials = FindMaterialsForMeshPreview(mesh, part.RendererAssetId, token);
-                        if (!materials.Any(m => m != null))
-                        {
-                            EnsureMeshPreviewDependenciesLoaded(mesh, token);
-                            materials = FindMaterialsForMeshPreview(mesh, part.RendererAssetId, token);
-                        }
-
-                        if (token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter)
-                        {
-                            return;
-                        }
-
-                        var slotCount = part.ExpectedSubMeshCount > 0
-                            ? part.ExpectedSubMeshCount
-                            : Math.Max(mesh.m_SubMeshes?.Length ?? 0, materials.Count);
-                        if (slotCount <= 0 && mesh.m_Indices?.Count > 0)
-                        {
-                            slotCount = 1;
-                        }
-
-                        for (var s = 0; s < slotCount; s++)
-                        {
-                            var mat = s < materials.Count ? materials[s] : null;
-                            var pbrSurf = mat != null
-                                ? ResolveUnifiedPbrSurfaceForMaterial(mat, cacheFolder, cacheSignature, mesh.m_Name)
-                                : defaultSkinnedSurface;
-                            allResolvedSurfaces.Add(pbrSurf);
-
-                            var matName = string.IsNullOrEmpty(mat?.m_Name) ? "No Material" : mat!.m_Name;
-                            allSlotSpecs.Add((matName, GetMeshMaterialBaseColor(mat)));
-                            var tex = pbrSurf.DirectTexture ?? (mat != null ? FindTextureForMaterial(mat) : null);
-                            var texKey = !string.IsNullOrWhiteSpace(pbrSurf.TextureAssetId)
-                                ? pbrSurf.TextureAssetId
-                                : (tex != null ? GetPreviewObjectKey(tex) : null);
-                            var preserveAlpha = pbrSurf.PreserveAlpha || IsDecalMeshOrObjectName(mesh.m_Name) || ShouldPreserveMaterialTextureAlpha(mat);
-                            if (tex != null && !string.IsNullOrWhiteSpace(texKey))
-                            {
-                                fallbackTexturesBySlot[allSubMeshTextureIds.Count] = tex;
-                                allSubMeshTextureIds.Add(texKey);
-                            }
-                            else if (!string.IsNullOrWhiteSpace(texKey))
-                            {
-                                allSubMeshTextureIds.Add(texKey);
-                            }
-                            else
-                            {
-                                allSubMeshTextureIds.Add(null);
-                            }
-                            allSubMeshPreserveAlpha.Add(preserveAlpha);
-                            var eyeMatId = mat != null && IsEyeIrisSlotName(MaterialPreviewBuilder.SelectMainTextureSlotName(ResolveMaterialForPreview(mat) ?? mat))
-                                ? GetPreviewObjectKey(mat)
-                                : null;
-                            allSubMeshEyeMaterialIds.Add(eyeMatId);
-                        }
-                    }
-                }
-
-                if (expectedPreviewId != texturePreviewIdCounter)
-                {
-                    return;
-                }
-
-                BuildDeduplicatedPreviewTexturesByAssetIds(
-                    allSubMeshTextureIds,
-                    () => token.IsCancellationRequested || expectedPreviewId != texturePreviewIdCounter,
-                    out var uniqueTextures,
-                    out var uniqueWidths,
-                    out var uniqueHeights,
-                    out var subMeshToTextureIndex,
-                    out var loadedTextureFiles,
-                    allSubMeshPreserveAlpha,
-                    allSubMeshEyeMaterialIds);
-
-                if (fallbackTexturesBySlot.Count > 0)
-                {
-                    foreach (var kvp in fallbackTexturesBySlot)
-                    {
-                        if (expectedPreviewId != texturePreviewIdCounter)
-                        {
-                            return;
-                        }
-
-                        var mappedIdx = kvp.Key < subMeshToTextureIndex.Length ? subMeshToTextureIndex[kvp.Key] : -1;
-                        if (mappedIdx >= 0 && mappedIdx < uniqueTextures.Count && uniqueTextures[mappedIdx] == null)
-                        {
-                            try
-                            {
-                                var preserveAlpha = kvp.Key < allSubMeshPreserveAlpha.Count && allSubMeshPreserveAlpha[kvp.Key];
-                                using var previewImg = LoadTexturePreviewThumbnail(kvp.Value, MaxCachedPreviewTextureDimension);
-                                var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, preserveAlpha);
-                                if (rgba != null)
-                                {
-                                    uniqueTextures[mappedIdx] = rgba;
-                                    uniqueWidths[mappedIdx] = tw;
-                                    uniqueHeights[mappedIdx] = th;
-                                }
-                            }
-                            catch
-                            {
-                            }
-                        }
-                    }
-                }
-
-                // Decode secondary PBR maps (Normal, Mask, Emission) per submesh for skinned Avatar / AnimationClip PBR shading
-                var secondaryMaps = new List<(int SlotIndex, byte[]? NormalRgba, int NormalW, int NormalH, byte[]? MaskRgba, int MaskW, int MaskH, byte[]? EmissionRgba, int EmissionW, int EmissionH)>();
-                var secondaryRgbaCache = new Dictionary<string, (byte[]? Rgba, int W, int H)>(StringComparer.Ordinal);
-
-                (byte[]? Rgba, int W, int H) DecodeSecondaryMap(string? assetId, Texture2D? directTex, bool preserveAlpha)
-                {
-                    if (string.IsNullOrWhiteSpace(assetId) && directTex == null)
-                    {
-                        return (null, 0, 0);
-                    }
-
-                    string key = !string.IsNullOrWhiteSpace(assetId)
-                        ? $"{assetId}:{(preserveAlpha ? 1 : 0)}"
-                        : $"direct:{GetPreviewObjectKey(directTex)}:{(preserveAlpha ? 1 : 0)}";
-                    if (secondaryRgbaCache.TryGetValue(key, out var cached))
-                    {
-                        return cached;
-                    }
-
-                    (byte[]? Rgba, int W, int H) decoded = (null, 0, 0);
-                    try
-                    {
-                        Texture2D? texObj = directTex;
-                        if (texObj == null && !string.IsNullOrWhiteSpace(assetId))
-                        {
-                            var h = assetsManager.ProjectIndex?.GetHandle(assetId);
-                            if (h != null)
-                            {
-                                texObj = (h.RealObject ?? ResolveSemanticRelationHandleForPreview(h)) as Texture2D;
-                            }
-                        }
-                        if (texObj != null)
-                        {
-                            using var previewImg = LoadTexturePreviewThumbnail(texObj, Math.Min(MaxCachedPreviewTextureDimension, 512));
-                            var rgba = ConvertPreviewImageToRgbaBytes(previewImg, out var tw, out var th, preserveAlpha);
-                            if (rgba != null && tw > 0 && th > 0)
-                            {
-                                decoded = (rgba, tw, th);
-                            }
-                        }
-                    }
-                    catch
-                    {
-                    }
-
-                    secondaryRgbaCache[key] = decoded;
-                    return decoded;
-                }
-
-                for (int slotIdx = 0; slotIdx < allResolvedSurfaces.Count; slotIdx++)
-                {
-                    if (expectedPreviewId != texturePreviewIdCounter)
-                    {
-                        return;
-                    }
-
-                    var surf = allResolvedSurfaces[slotIdx];
-                    var normal = DecodeSecondaryMap(surf.NormalTextureAssetId, surf.DirectNormalTexture, preserveAlpha: true);
-                    var mask = DecodeSecondaryMap(surf.MaskTextureAssetId, surf.DirectMaskTexture, preserveAlpha: true);
-                    var emission = DecodeSecondaryMap(surf.EmissionTextureAssetId, surf.DirectEmissionTexture, preserveAlpha: false);
-                    if (normal.Rgba != null || mask.Rgba != null || emission.Rgba != null)
-                    {
-                        secondaryMaps.Add((
-                            slotIdx,
-                            normal.Rgba, normal.W, normal.H,
-                            mask.Rgba, mask.W, mask.H,
-                            emission.Rgba, emission.W, emission.H));
-                    }
-                }
-
-                if (expectedPreviewId != texturePreviewIdCounter)
-                {
-                    return;
-                }
-
-                if (loadedTextureFiles.Count > 0)
-                {
-                    AddActivePreviewDependencyFiles(loadedTextureFiles);
-                }
-
-                var hasAnyTexture = uniqueTextures.Any(t => t != null);
-                var hasAnyNamedMaterial = allSlotSpecs.Any(s => !string.Equals(s.MaterialName, "No Material", StringComparison.Ordinal));
-
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (IsWindowClosingOrClosed
-                        || token.IsCancellationRequested
-                        || expectedPreviewId != texturePreviewIdCounter
-                        || (expectedPrimaryMesh != null && !ReferenceEquals(currentPreviewMesh, expectedPrimaryMesh))
-                        || (expectedSelectedAsset != null && !ReferenceEquals(AssetListDataGrid?.SelectedItem, expectedSelectedAsset)))
-                    {
-                        return;
-                    }
-
-                    if (GLPreviewControl == null)
-                    {
-                        return;
-                    }
-
-                    // Apply textures asynchronously without resetting animation playback frame/timer.
-                    if (hasAnyTexture)
-                    {
-                        GLPreviewControl.ApplyMeshTextures(expectedPrimaryMesh, uniqueTextures, uniqueWidths, uniqueHeights, subMeshToTextureIndex);
-                    }
-
-                    if (allResolvedSurfaces.Count > 0)
-                    {
-                        GLPreviewControl.ApplySkinnedMeshPbrMetadata(
-                            expectedPrimaryMesh,
-                            allResolvedSurfaces,
-                            secondaryMaps.Count > 0 ? secondaryMaps : null);
-                    }
-
-                    if (allResolvedSurfaces.Count > 0 && (hasAnyTexture || hasAnyNamedMaterial))
-                    {
-                        BuildMeshMaterialControlsFromUnifiedSurfaces(allResolvedSurfaces);
-                    }
-                    else if (allSlotSpecs.Count > 0 && (hasAnyTexture || hasAnyNamedMaterial))
-                    {
-                        BuildMeshMaterialControlsFromSlotSpecs(allSlotSpecs);
-                    }
-                });
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch
-            {
-                // Best-effort material/texture enrichment for Avatar and AnimationClip previews.
-            }
-        }, token);
-    }
-
-    private static string GetPreviewObjectKey(AssetStudio.Object? asset)
-    {
-        return asset?.assetsFile != null
-            ? AssetHandle.BuildUniqueID(asset.assetsFile, asset.m_PathID)
-            : asset != null
-                ? $"runtime:{asset.GetType().Name}:{asset.m_PathID}"
-                : string.Empty;
-    }
-
-    private static bool AreSamePreviewObject(AssetStudio.Object? left, AssetStudio.Object? right)
-    {
-        if (ReferenceEquals(left, right))
-        {
-            return true;
-        }
-
-        var leftKey = GetPreviewObjectKey(left);
-        var rightKey = GetPreviewObjectKey(right);
-        return !string.IsNullOrEmpty(leftKey)
-            && !string.IsNullOrEmpty(rightKey)
-            && string.Equals(leftKey, rightKey, StringComparison.Ordinal);
-    }
-
-    private AssetStudio.Object? ResolvePreviewCandidateAsset(string? assetId)
-    {
-        if (string.IsNullOrWhiteSpace(assetId))
-        {
-            return null;
-        }
-
-        var handle = assetsManager.ProjectIndex.GetHandle(assetId);
-        return handle == null ? null : ResolveSemanticRelationHandleForPreview(handle);
-    }
-
-    private Mesh? ResolveMeshPreviewCandidate(string? meshId)
-    {
-        return ResolvePreviewCandidateAsset(meshId) as Mesh;
-    }
-
-    private Avatar? ResolveAvatarPreviewCandidate(string? avatarId)
-    {
-        return ResolvePreviewCandidateAsset(avatarId) as Avatar;
-    }
-
-    private string GetPreviewHandleName(string assetId, string fallbackName)
-    {
-        var handle = string.IsNullOrWhiteSpace(assetId) ? null : assetsManager.ProjectIndex.GetHandle(assetId);
-        return !string.IsNullOrWhiteSpace(handle?.Name) ? handle!.Name : fallbackName;
-    }
-
-    private static HashSet<string> GetPathTokens(string path)
-    {
-        var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var parts = path.Split(new[] { '/', '\\', '_', '.', '-', ' ' }, StringSplitOptions.RemoveEmptyEntries);
-        foreach (var part in parts)
-        {
-            if (part.Length > 2 &&
-                !string.Equals(part, "fbx", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(part, "mat", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(part, "assets", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(part, "models", StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(part, "materials", StringComparison.OrdinalIgnoreCase))
-            {
-                tokens.Add(part);
-            }
-        }
-        return tokens;
-    }
-
-    private static global::OpenTK.Mathematics.Vector2[]? BuildMeshPreviewUvs(Mesh mesh)
-    {
-        var componentCount = GetMeshPreviewUvComponentCount(mesh.m_UV0, mesh.m_VertexCount);
-        if (componentCount < 2)
-        {
-            return null;
-        }
-
-        var uvs = new global::OpenTK.Mathematics.Vector2[mesh.m_VertexCount];
-        for (int i = 0; i < mesh.m_VertexCount; i++)
-        {
-            var offset = i * componentCount;
-            uvs[i] = new global::OpenTK.Mathematics.Vector2(mesh.m_UV0[offset], mesh.m_UV0[offset + 1]);
-        }
-
-        return uvs;
-    }
-
-    private static int GetMeshPreviewUvComponentCount(float[]? uv, int vertexCount)
-    {
-        if (uv == null || vertexCount <= 0 || uv.Length < vertexCount * 2 || uv.Length % vertexCount != 0)
-        {
-            return 0;
-        }
-
-        var componentCount = uv.Length / vertexCount;
-        return componentCount is >= 2 and <= 4 ? componentCount : 0;
-    }
-
-    private string FormatMeshPreviewSummary(Mesh mesh, AssetItem item)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine($"Mesh Asset: {mesh.m_Name} (PathID: {mesh.m_PathID})");
-        sb.AppendLine("==================================================");
-        sb.AppendLine($"Vertex Count: {mesh.m_VertexCount}");
-        sb.AppendLine($"Submesh Count: {mesh.m_SubMeshes?.Length ?? 0}");
-        sb.AppendLine($"Index Count: {mesh.m_Indices?.Count ?? 0}");
-
-        bool isFbx = item.Container.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries)
-            .Any(part => string.Equals(Path.GetExtension(part), ".fbx", StringComparison.OrdinalIgnoreCase));
-        sb.AppendLine($"From FBX Container: {(isFbx ? "Yes" : "No")}");
-        if (isFbx)
-        {
-            sb.AppendLine($"FBX Path: {item.Container}");
-        }
-
-        return sb.ToString();
-    }
-
-    private string FormatMeshPreview(Mesh mesh, AssetItem item)
-    {
-        var sb = new StringBuilder();
-        sb.AppendLine($"Mesh Asset: {mesh.m_Name} (PathID: {mesh.m_PathID})");
-        sb.AppendLine("==================================================");
-        sb.AppendLine($"Vertex Count: {mesh.m_VertexCount}");
-        sb.AppendLine($"Submesh Count: {mesh.m_SubMeshes?.Length ?? 0}");
-        sb.AppendLine($"Index Count: {mesh.m_Indices?.Count ?? 0}");
-
-        bool isFbx = item.Container.Split(new[] { '/', '\\' }, StringSplitOptions.RemoveEmptyEntries)
-            .Any(part => string.Equals(Path.GetExtension(part), ".fbx", StringComparison.OrdinalIgnoreCase));
-        sb.AppendLine($"From FBX Container: {(isFbx ? "Yes" : "No")}");
-        if (isFbx)
-        {
-            sb.AppendLine($"FBX Path: {item.Container}");
-        }
-
-        if (meshToMaterialsCache == null || meshAssociatedRenderersCache == null || meshSourceTypesCache == null)
-        {
-            BuildAssetReferenceIndexes();
-        }
-
-        meshSourceTypesCache!.TryGetValue(mesh, out var cachedSourceTypes);
-        var sourceTypes = cachedSourceTypes?.OrderBy(x => x, StringComparer.OrdinalIgnoreCase).ToList() ?? new List<string>();
-        sb.AppendLine($"Referenced By: {(sourceTypes.Count > 0 ? string.Join(", ", sourceTypes) : "None (Orphaned Mesh)")}");
-
-        var materials = FindMaterialsForMesh(mesh);
-        sb.AppendLine($"Associated Materials ({materials.Count}):");
-        foreach (var mat in materials)
-        {
-            if (mat != null)
-            {
-                sb.AppendLine($"  - {mat.m_Name} (PathID: {mat.m_PathID})");
-            }
-        }
-
-        meshAssociatedRenderersCache!.TryGetValue(mesh, out var associatedRenderers);
-        associatedRenderers ??= new List<string>();
-        if (associatedRenderers.Count > 0)
-        {
-            sb.AppendLine();
-            sb.AppendLine("Associated Renderers / Filters:");
-            foreach (var ar in associatedRenderers.Distinct())
-            {
-                sb.AppendLine($"  - {ar}");
-            }
-        }
-
-        sb.AppendLine();
-        var dump = mesh.Dump();
-        if (dump != null)
-        {
-            sb.AppendLine("Mesh Serialization Structure:");
-            if (dump.Length > 2000)
-            {
-                sb.AppendLine(dump.Substring(0, 2000));
-                sb.AppendLine("...");
-                sb.AppendLine("[Dump truncated: too large for side overlay. View full dump in the 'Dump' tab.]");
-            }
-            else
-            {
-                sb.AppendLine(dump);
-            }
-        }
-
-        return sb.ToString();
-    }
-
-    private string FormatLazyMeshPreviewFromResolved(
+        bool? preferModelGroup = null) =>
+        MeshPreviewCore.PreviewMesh(assetItem, m_Mesh, rebuildCandidateControls, selectedCandidate, preferModelGroup);
+
+    private static string GetPreviewObjectKey(AssetStudio.Object? asset) =>
+        MeshPreviewGeometryHelpers.GetPreviewObjectKey(asset);
+
+    private static bool AreSamePreviewObject(AssetStudio.Object? left, AssetStudio.Object? right) =>
+        MeshPreviewGeometryHelpers.AreSamePreviewObject(left, right);
+
+    private AssetStudio.Object? ResolvePreviewCandidateAsset(string? assetId) =>
+        MeshPreviewCore.ResolvePreviewCandidateAsset(assetId);
+
+    private Mesh? ResolveMeshPreviewCandidate(string? meshId) =>
+        MeshPreviewCore.ResolveMeshPreviewCandidate(meshId);
+
+    private Avatar? ResolveAvatarPreviewCandidate(string? avatarId) =>
+        MeshPreviewCore.ResolveAvatarPreviewCandidate(avatarId);
+
+    private string GetPreviewHandleName(string assetId, string fallbackName) =>
+        MeshPreviewCore.GetPreviewHandleName(assetId, fallbackName);
+
+    internal static long EstimatePreparedAnimationOutcomeBytes(PreparedAnimationClipPreviewOutcomeData? outcome) =>
+        MeshPreviewAnimationCoordinator.EstimatePreparedAnimationOutcomeBytes(
+            outcome,
+            AvatarGlDataFactoryAdapter.Instance.EstimateGlPayloadBytes);
+
+    private bool TryGetCachedAnimationTargetPreview(
+        AnimationClip clip,
+        PreviewCandidateItem candidate,
+        out PreparedAnimationClipPreviewOutcomeData? outcome) =>
+        MeshPreviewCore.Animation.TryGetCachedAnimationTargetPreview(clip, candidate, out outcome);
+
+    private void ClearPreparedCompositePreviewCache() =>
+        MeshPreviewCore.Animation.ClearPreparedCompositePreviewCache();
+
+    private void PreviewAnimationClip(
+        AnimationClip clip,
+        Avatar? preferredAvatar = null,
+        Mesh? preferredMesh = null,
+        string? preferredAvatarId = null,
+        string? preferredMeshId = null,
+        bool rebuildCandidateControls = true,
+        PreviewCandidateItem? selectedCandidate = null) =>
+        MeshPreviewCore.Animation.PreviewAnimationClip(
+            clip,
+            preferredAvatar,
+            preferredMesh,
+            preferredAvatarId,
+            preferredMeshId,
+            rebuildCandidateControls,
+            selectedCandidate);
+
+    private void ApplyPreparedAnimationClipPreviewOnUI(
+        AnimationClip clip,
+        PreparedAnimationClipPreviewOutcomeData outcome,
+        bool rebuildCandidateControls) =>
+        MeshPreviewCore.Animation.ApplyPreparedAnimationClipPreviewOnUI(clip, outcome, rebuildCandidateControls);
+
+    internal static string BuildAnimationClipCurveSummaryText(AnimationClip clip, string? statusNote = null) =>
+        MeshPreviewAnimationCoordinator.BuildAnimationClipCurveSummaryText(clip, statusNote);
+
+    private List<PreviewCandidateItem> BuildAnimationClipPreviewCandidates(
+        AnimationClip clip,
+        Avatar? preferredAvatar,
+        Mesh? preferredMesh,
+        string? preferredAvatarId = null,
+        string? preferredMeshId = null,
+        Avatar? currentAvatarSnapshot = null,
+        Mesh? currentMeshSnapshot = null,
+        CancellationToken cancellationToken = default) =>
+        MeshPreviewCore.Animation.BuildAnimationClipPreviewCandidates(
+            clip,
+            preferredAvatar,
+            preferredMesh,
+            preferredAvatarId,
+            preferredMeshId,
+            currentAvatarSnapshot,
+            currentMeshSnapshot,
+            cancellationToken);
+
+    internal static PreviewCandidateItem? SelectBestAnimationClipCandidate(
+        AnimationClip clip,
+        IReadOnlyList<PreviewCandidateItem> candidates,
+        Avatar? preferredAvatar,
+        Mesh? preferredMesh,
+        string? preferredAvatarId,
+        string? preferredMeshId,
+        Func<AnimationClip, Avatar, bool>? isCompatibleWithAvatar = null,
+        Func<AnimationClip, Mesh, bool>? isCompatibleWithMesh = null) =>
+        MeshPreviewAnimationCoordinator.SelectBestAnimationClipCandidate(
+            clip,
+            candidates,
+            preferredAvatar,
+            preferredMesh,
+            preferredAvatarId,
+            preferredMeshId,
+            isCompatibleWithAvatar,
+            isCompatibleWithMesh);
+
+    private PreviewCandidateItem? ResolveAnimationClipPreviewCandidate(PreviewCandidateItem? candidate, bool cacheRelation = true) =>
+        MeshPreviewCore.Animation.ResolveAnimationClipPreviewCandidate(candidate, cacheRelation);
+
+    private List<Avatar> FindCandidateAvatarsForAnimationClip(AnimationClip clip) =>
+        MeshPreviewCore.Animation.FindCandidateAvatarsForAnimationClip(clip);
+
+    private List<Mesh> TryLoadMeshesForAnimationClipFromSemanticCache(AnimationClip clip) =>
+        MeshPreviewCore.Animation.TryLoadMeshesForAnimationClipFromSemanticCache(clip);
+
+    internal static bool IsHumanoidMuscleClip(AnimationClip? clip) =>
+        MeshPreviewAnimationCoordinator.IsHumanoidMuscleClip(clip);
+
+    internal bool IsAnimationClipCompatibleWithMesh(AnimationClip clip, Mesh? mesh) =>
+        MeshPreviewCore.Animation.IsAnimationClipCompatibleWithMesh(clip, mesh);
+
+    private bool IsAnimationClipCompatibleWithAvatar(AnimationClip clip, Avatar avatar) =>
+        MeshPreviewCore.Animation.IsAnimationClipCompatibleWithAvatar(clip, avatar);
+
+    private void PreviewAvatar(
+        Avatar avatar,
+        Mesh? preferredMesh = null,
+        string? preferredMeshId = null,
+        PreviewCandidateItem? selectedCandidateOverride = null,
+        bool rebuildCandidateControls = true,
+        IReadOnlyList<PreviewCandidateItem>? preparedCandidates = null) =>
+        MeshPreviewCore.RigAndAvatar.PreviewAvatar(
+            avatar,
+            preferredMesh,
+            preferredMeshId,
+            selectedCandidateOverride,
+            rebuildCandidateControls,
+            preparedCandidates);
+
+    private SkinnedMeshRenderer? FindSkinnedRendererForAvatarMesh(Avatar? avatar, Mesh mesh) =>
+        MeshPreviewCore.RigAndAvatar.FindSkinnedRendererForAvatarMesh(avatar, mesh);
+
+    private Avatar? FindBestAvatarForMesh(Mesh mesh) =>
+        MeshPreviewCore.RigAndAvatar.FindBestAvatarForMesh(mesh);
+
+    private static WeakPreviewObjectListCache<Avatar, Mesh> BuildAvatarMeshListCache(Dictionary<Avatar, Mesh?>? singleMeshCache) =>
+        MeshPreviewRigAndAvatarService.BuildAvatarMeshListCache(singleMeshCache);
+
+    private List<Mesh> FindMeshesForAvatar(Avatar avatar) =>
+        MeshPreviewCore.RigAndAvatar.FindMeshesForAvatar(avatar);
+
+    private void EnsureMaterialPreviewDependenciesLoaded(Material material, CancellationToken cancellationToken = default) =>
+        MeshPreviewCore.Dependencies.EnsureMaterialPreviewDependenciesLoaded(material, cancellationToken);
+
+    private void EnsureSpritePreviewDependenciesLoaded(Sprite sprite, CancellationToken cancellationToken = default) =>
+        MeshPreviewCore.Dependencies.EnsureSpritePreviewDependenciesLoaded(sprite, cancellationToken);
+
+    private void EnsureAnimationClip2DPreviewDependenciesLoaded(AnimationClip clip, CancellationToken cancellationToken = default) =>
+        MeshPreviewCore.Dependencies.EnsureAnimationClip2DPreviewDependenciesLoaded(clip, cancellationToken);
+
+    private void EnsureIndexedExternalSourcesLoaded(SerializedFile sourceFile, CancellationToken cancellationToken = default) =>
+        MeshPreviewCore.Dependencies.EnsureIndexedExternalSourcesLoaded(sourceFile, cancellationToken);
+
+    private List<SerializedFile> GetLoadedFilesSnapshot() =>
+        MeshPreviewCore.Dependencies.GetLoadedFilesSnapshot();
+
+    private void MaterializeReferenceObjects(
+        SerializedFile sourceFile,
+        HashSet<ClassIDType> referenceTypes,
+        LazyConnectionBuildDiagnostics? diagnostics = null,
+        CancellationToken cancellationToken = default) =>
+        MeshPreviewCore.Dependencies.MaterializeReferenceObjects(sourceFile, referenceTypes, diagnostics, cancellationToken);
+
+    private void EnqueueLazySemanticRelationsBackfill(SemanticAssetRelations? relations) =>
+        MeshPreviewCore.Dependencies.EnqueueLazySemanticRelationsBackfill(relations);
+
+    private static bool IsSameLazySource(string? left, string? right) =>
+        MeshPreviewDependencyService.IsSameLazySource(left, right);
+
+    internal static bool IsTransparentOrDecalName(string? name) =>
+        MeshPreviewMaterialResolver.IsTransparentOrDecalName(name);
+
+    internal static bool IsDecalMeshOrObjectName(string? name) =>
+        MeshPreviewMaterialResolver.IsDecalMeshOrObjectName(name);
+
+    internal static bool ShouldPreserveMaterialTextureAlpha(Material? material, string? shaderName = null) =>
+        MeshPreviewMaterialResolver.ShouldPreserveMaterialTextureAlpha(material, shaderName);
+
+    internal static bool ShouldPreserveResolvedSlotTextureAlpha(
+        ResolvedMeshSubMeshMaterial? slot,
+        string? meshName = null,
+        string? gameObjectName = null,
+        string? shaderName = null,
+        Material? loadedMaterial = null) =>
+        MeshPreviewMaterialResolver.ShouldPreserveResolvedSlotTextureAlpha(slot, meshName, gameObjectName, shaderName, loadedMaterial);
+
+    private bool ShouldPreserveResolvedSlotTextureAlphaForPreview(
+        ResolvedMeshSubMeshMaterial? slot,
+        string? meshName = null,
+        string? gameObjectName = null) =>
+        MeshPreviewCore.Materials.ShouldPreserveResolvedSlotTextureAlphaForPreview(slot, meshName, gameObjectName);
+
+    internal static void BuildSubMeshTextureDeduplicationPlan(
+        int slotCount,
+        IReadOnlyList<string?> subMeshTextureKeys,
+        out List<string> uniqueKeys,
+        out int[] subMeshToUniqueIndex) =>
+        MeshPreviewMaterialResolver.BuildSubMeshTextureDeduplicationPlan(slotCount, subMeshTextureKeys, out uniqueKeys, out subMeshToUniqueIndex);
+
+    private List<ResolvedMeshSubMeshMaterial> TryLoadResolvedMeshMaterialsForPreview(Mesh mesh, string? rendererAssetId = null) =>
+        MeshPreviewCore.Materials.TryLoadResolvedMeshMaterialsForPreview(mesh, rendererAssetId);
+
+    private TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(
+        string textureAssetId,
+        int maxDimension,
+        bool forceNormalMapUnpack) =>
+        MeshPreviewCore.Materials.TryLoadCachedTexturePreviewThumbnailByAssetId(textureAssetId, maxDimension, forceNormalMapUnpack);
+
+    private TexturePreviewImageResult? LoadTexturePreviewThumbnail(
+        Texture2D texture,
+        int maxDimension,
+        bool forceNormalMapUnpack) =>
+        MeshPreviewCore.Materials.LoadTexturePreviewThumbnail(texture, maxDimension, forceNormalMapUnpack);
+
+    internal static byte[]? ConvertScene3DPreviewImageToRgbaBytes(
+        TexturePreviewImageResult? previewImage,
+        out int width,
+        out int height,
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = true) =>
+        MeshPreviewMaterialResolver.ConvertScene3DPreviewImageToRgbaBytes(previewImage, out width, out height, preserveAlpha, preserveRawAlpha);
+
+    internal static byte[]? ConvertScene3DPreviewBitmapToRgbaBytes(
+        SkiaSharp.SKBitmap? image,
+        out int width,
+        out int height,
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = true) =>
+        MeshPreviewMaterialResolver.ConvertScene3DPreviewBitmapToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha);
+
+    internal static byte[]? ConvertPreviewImageToRgbaBytes(
+        TexturePreviewImageResult? previewImage,
+        out int width,
+        out int height,
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = false) =>
+        MeshPreviewMaterialResolver.ConvertPreviewImageToRgbaBytes(previewImage, out width, out height, preserveAlpha, preserveRawAlpha);
+
+    internal static byte[]? ConvertPreviewBitmapToRgbaBytes(
+        SkiaSharp.SKBitmap? image,
+        out int width,
+        out int height,
+        bool preserveAlpha = false,
+        bool preserveRawAlpha = false) =>
+        MeshPreviewMaterialResolver.ConvertPreviewBitmapToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha);
+
+    internal static void ConvertBgraToPreviewRgbaInPlace(
+        byte[] rgba,
+        bool preserveAlpha,
+        bool unpremultiplyAlpha = false,
+        bool preserveRawAlpha = false) =>
+        MeshPreviewMaterialResolver.ConvertBgraToPreviewRgbaInPlace(rgba, preserveAlpha, unpremultiplyAlpha, preserveRawAlpha);
+
+    internal static void CompositeEyeIrisOverScleraInPlace(
+        byte[] irisRgba,
+        int irisWidth,
+        int irisHeight,
+        byte[]? scleraBgra = null,
+        int scleraWidth = 0,
+        int scleraHeight = 0) =>
+        MeshPreviewMaterialResolver.CompositeEyeIrisOverScleraInPlace(irisRgba, irisWidth, irisHeight, scleraBgra, scleraWidth, scleraHeight);
+
+    internal static void CompositeBgraOverlayOntoRgbaInPlace(
+        byte[] dstRgba,
+        int dstWidth,
+        int dstHeight,
+        byte[] overlayBgra,
+        int ovWidth,
+        int ovHeight,
+        bool overlayIsPremul = false) =>
+        MeshPreviewMaterialResolver.CompositeBgraOverlayOntoRgbaInPlace(dstRgba, dstWidth, dstHeight, overlayBgra, ovWidth, ovHeight, overlayIsPremul);
+
+    private Material? ResolveMaterialForPreview(Material material) =>
+        MeshPreviewCore.Materials.ResolveMaterialForPreview(material);
+
+    private List<Material?> FindMaterialsForMesh(Mesh mesh) =>
+        MeshPreviewCore.Materials.FindMaterialsForMesh(mesh);
+
+    private AssetHandle? ResolveMaterialHandleByAssetIdForPreview(string? materialAssetId) =>
+        MeshPreviewCore.Materials.ResolveMaterialHandleByAssetIdForPreview(materialAssetId);
+
+    private Texture2D? FindTextureForMaterial(Material material) =>
+        MeshPreviewCore.Materials.FindTextureForMaterial(material);
+
+    private Texture2D? GetMaterialTextureSlot(Material material, string slotName) =>
+        MeshPreviewCore.Materials.GetMaterialTextureSlot(material, slotName);
+
+    private Texture2D? TryLoadTextureForMaterialFromSemanticCache(Material material, string? slotName = null) =>
+        MeshPreviewCore.Materials.TryLoadTextureForMaterialFromSemanticCache(material, slotName);
+
+    private string GetMaterialParentAssetIdForSemanticCache(Material material) =>
+        MeshPreviewCore.Materials.GetMaterialParentAssetIdForSemanticCache(material);
+
+    private Texture2D? ResolveTexturePPtrForPreview(Material material, PPtr<Texture> textureRef) =>
+        MeshPreviewCore.Materials.ResolveTexturePPtrForPreview(material, textureRef);
+
+    private AssetHandle? FindTextureHandleForPPtr(Material material, PPtr<Texture> textureRef) =>
+        MeshPreviewCore.Materials.FindTextureHandleForPPtr(material, textureRef);
+
+    private AssetHandle? FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> materialRef) =>
+        MeshPreviewCore.Materials.FindMaterialHandleForPPtr(owner, materialRef);
+
+    private static void AddCandidateFileName(HashSet<string> candidates, string? fileNameOrPath) =>
+        MeshPreviewMaterialResolver.AddCandidateFileName(candidates, fileNameOrPath);
+
+    internal static List<ModelGroupMeshInfo> FilterActivePreviewModelGroupParts(
+        IReadOnlyList<ModelGroupMeshInfo> infos,
+        string? selectedMeshId = null) =>
+        MeshPreviewModelGroupService.FilterActivePreviewModelGroupParts(infos, selectedMeshId);
+
+    private void EnsureLocalHierarchyObjectsLoadedForFile(SerializedFile? sourceFile, CancellationToken cancellationToken = default) =>
+        MeshPreviewCore.ModelGroup.EnsureLocalHierarchyObjectsLoadedForFile(sourceFile, cancellationToken);
+
+    internal static PreviewCandidateItem? SelectBestMeshPreviewCandidate(
         Mesh mesh,
-        AssetItem item,
-        IReadOnlyList<ResolvedMeshSubMeshMaterial> resolvedSlots)
-    {
-        var sb = new StringBuilder();
-        sb.Append(FormatMeshPreviewSummary(mesh, item));
+        IReadOnlyList<PreviewCandidateItem> candidates,
+        PreviewCandidateItem? selectedCandidate,
+        bool preferModelGroup) =>
+        MeshPreviewModelGroupService.SelectBestMeshPreviewCandidate(mesh, candidates, selectedCandidate, preferModelGroup);
 
-        var folderPath = GetCurrentCacheFolderPath();
-        var connectionsReady = CanUseLazySemanticRelationCache(folderPath);
-        sb.AppendLine($"Connections: {(connectionsReady ? "Complete" : "Cached (lazy backfill)")}");
+    private List<ModelGroupCandidateInfo> LoadModelGroupCandidatesForMeshAssetIdForPreview(string meshId) =>
+        MeshPreviewCore.ModelGroup.LoadModelGroupCandidatesForMeshAssetIdForPreview(meshId);
 
-        var distinctMaterials = resolvedSlots
-            .Where(s => !string.IsNullOrWhiteSpace(s.MaterialAssetId))
-            .GroupBy(s => s.MaterialAssetId, StringComparer.Ordinal)
-            .Select(g => g.First())
-            .ToList();
-        sb.AppendLine($"Associated Materials ({distinctMaterials.Count} unique across {resolvedSlots.Count} submesh slots):");
-        foreach (var mat in distinctMaterials.Take(32))
-        {
-            var matName = !string.IsNullOrWhiteSpace(mat.MaterialName)
-                ? mat.MaterialName
-                : GetPreviewHandleName(mat.MaterialAssetId, "Material");
-            sb.AppendLine($"  - {matName}");
-        }
-        if (distinctMaterials.Count > 32)
-        {
-            sb.AppendLine($"  ... {distinctMaterials.Count - 32:N0} more");
-        }
+    private Dictionary<string, List<ModelGroupInfo>> LoadModelGroupsByAvatarIdsForPreview(IReadOnlyList<string> avatarIds) =>
+        MeshPreviewCore.ModelGroup.LoadModelGroupsByAvatarIdsForPreview(avatarIds);
 
-        return sb.ToString();
-    }
+    private List<ModelGroupMeshInfo> LoadModelGroupMeshesForPreview(string groupId) =>
+        MeshPreviewCore.ModelGroup.LoadModelGroupMeshesForPreview(groupId);
 
-    private string FormatLazyMeshPreview(Mesh mesh, AssetItem item, List<Material?> materials)
-    {
-        var sb = new StringBuilder();
-        sb.Append(FormatMeshPreviewSummary(mesh, item));
+    private ModelGroupInfo? LoadModelGroupByIdForPreview(string groupId) =>
+        MeshPreviewCore.ModelGroup.LoadModelGroupByIdForPreview(groupId);
 
-        var folderPath = GetCurrentCacheFolderPath();
-        var connectionsReady = CanUseLazySemanticRelationCache(folderPath);
-        sb.AppendLine($"Connections: {(connectionsReady ? "Complete" : "Not built yet")}");
+    internal static bool IsOverlayOrAuxiliaryModelGroupMesh(ModelGroupMeshInfo? mesh) =>
+        MeshPreviewModelGroupService.IsOverlayOrAuxiliaryModelGroupMesh(mesh);
 
-        if (connectionsReady)
-        {
-            sb.AppendLine($"Associated Materials ({materials.Count}):");
-            foreach (var mat in materials)
-            {
-                if (mat != null)
-                {
-                    sb.AppendLine($"  - {mat.m_Name} (PathID: {mat.m_PathID})");
-                }
-            }
-        }
-        else
-        {
-            sb.AppendLine("Associated Materials: waiting for final connections build.");
-        }
+    internal static bool IsOverlayOrAuxiliaryMeshName(string? name) =>
+        MeshPreviewModelGroupService.IsOverlayOrAuxiliaryMeshName(name);
 
-        return sb.ToString();
-    }
+    internal static ModelGroupMeshInfo? SelectRepresentativeModelGroupMesh(IReadOnlyList<ModelGroupMeshInfo> meshes) =>
+        MeshPreviewModelGroupService.SelectRepresentativeModelGroupMesh(meshes);
+
+    private List<Mesh> ResolveModelGroupMeshesForPreview(PreviewCandidateItem candidate, CancellationToken token) =>
+        MeshPreviewCore.ModelGroup.ResolveModelGroupMeshesForPreview(candidate, token);
+
+    private IReadOnlyList<float[]?> ResolveModelGroupTransformsForPreview(PreviewCandidateItem candidate, int expectedCount) =>
+        MeshPreviewCore.ModelGroup.ResolveModelGroupTransformsForPreview(candidate, expectedCount);
+
+    private void PreviewModelGroupCandidate(PreviewCandidateItem candidate) =>
+        MeshPreviewCore.ModelGroup.PreviewModelGroupCandidate(candidate);
+
+    internal static bool ShouldSkipCompositePartBeforeProcessing(
+        int includedPartCount,
+        int accumulatedVertices,
+        int declaredVertexCount,
+        bool enforceFullDensityBudget) =>
+        MeshPreviewModelGroupService.ShouldSkipCompositePartBeforeProcessing(
+            includedPartCount,
+            accumulatedVertices,
+            declaredVertexCount,
+            enforceFullDensityBudget);
+
+    internal static void CountCompactedFullDensityMeshMetrics(
+        Mesh mesh,
+        out int usedVertexCount,
+        out int validIndexCount) =>
+        MeshPreviewModelGroupService.CountCompactedFullDensityMeshMetrics(mesh, out usedVertexCount, out validIndexCount);
 }

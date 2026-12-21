@@ -353,18 +353,41 @@ namespace AssetStudio.Avalonia.Services
             return trimmed;
         }
 
+        public sealed record CandidateSelectionOptions(
+            int MaxClipsToSample = 8,
+            Func<AnimationClip, Avatar, bool>? IsCompatibleWithAvatar = null,
+            Func<AnimationClip, Mesh, bool>? IsCompatibleWithMesh = null,
+            Func<AnimationClip, IReadOnlyList<PreviewCandidateItem>, PreviewCandidateItem?>? FallbackCandidateSelector = null,
+            Action<string>? LogMessage = null);
+
         public static PreviewCandidateItem? SelectSharedPreviewCandidateForClips(
             IReadOnlyList<AnimationClip> clips,
             Func<AnimationClip, IReadOnlyList<PreviewCandidateItem>> candidateProvider,
             Func<AnimationClip, Avatar, bool>? isCompatibleWithAvatar = null,
             Func<AnimationClip, Mesh, bool>? isCompatibleWithMesh = null)
         {
+            return SelectSharedPreviewCandidateForClips(
+                clips,
+                candidateProvider,
+                new CandidateSelectionOptions(
+                    IsCompatibleWithAvatar: isCompatibleWithAvatar,
+                    IsCompatibleWithMesh: isCompatibleWithMesh));
+        }
+
+        public static PreviewCandidateItem? SelectSharedPreviewCandidateForClips(
+            IReadOnlyList<AnimationClip> clips,
+            Func<AnimationClip, IReadOnlyList<PreviewCandidateItem>> candidateProvider,
+            CandidateSelectionOptions? options)
+        {
             if (clips == null || clips.Count == 0 || candidateProvider == null)
             {
                 return null;
             }
 
-            var maxClipsToSample = Math.Min(clips.Count, 8);
+            var effectiveOptions = options ?? new CandidateSelectionOptions();
+            var isCompatibleWithAvatar = effectiveOptions.IsCompatibleWithAvatar;
+            var isCompatibleWithMesh = effectiveOptions.IsCompatibleWithMesh;
+            var maxClipsToSample = Math.Min(clips.Count, Math.Max(1, effectiveOptions.MaxClipsToSample));
             var candidateScores = new Dictionary<string, (PreviewCandidateItem BestCandidate, int ClipMatchCount, int TierScore, int Confidence)>(StringComparer.Ordinal);
             PreviewCandidateItem? firstBestFallback = null;
 
@@ -379,18 +402,21 @@ namespace AssetStudio.Avalonia.Services
                 var candidates = candidateProvider(clip);
                 if (candidates == null || candidates.Count == 0)
                 {
+                    effectiveOptions.LogMessage?.Invoke($"No preview candidates found for clip '{clip.m_Name}'.");
                     continue;
                 }
 
-                firstBestFallback ??= MainWindow.SelectBestAnimationClipCandidate(
-                    clip,
-                    candidates,
-                    preferredAvatar: null,
-                    preferredMesh: null,
-                    preferredAvatarId: null,
-                    preferredMeshId: null,
-                    isCompatibleWithAvatar,
-                    isCompatibleWithMesh);
+                firstBestFallback ??= effectiveOptions.FallbackCandidateSelector != null
+                    ? effectiveOptions.FallbackCandidateSelector(clip, candidates)
+                    : AnimationClipCandidateSelectionService.SelectBestCandidate(
+                        clip,
+                        candidates,
+                        preferredAvatar: null,
+                        preferredMesh: null,
+                        preferredAvatarId: null,
+                        preferredMeshId: null,
+                        isCompatibleWithAvatar,
+                        isCompatibleWithMesh);
 
                 var seenKeysForClip = new HashSet<string>(StringComparer.Ordinal);
                 for (var c = 0; c < candidates.Count; c++)

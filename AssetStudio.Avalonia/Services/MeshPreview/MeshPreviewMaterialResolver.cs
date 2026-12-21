@@ -1,20 +1,51 @@
-using AssetStudio;
-using AssetStudio.Avalonia.Services;
+#nullable enable
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using AssetStudio;
+using AssetStudio.Avalonia.Services;
 
-namespace AssetStudio.Avalonia;
+namespace AssetStudio.Avalonia.Services.MeshPreview;
 
-public partial class MainWindow
+internal sealed partial class MeshPreviewMaterialResolver
 {
-    private static readonly string[] PreferredMaterialTextureSlots = MaterialPreviewBuilder.PreferredTextureSlots;
+    private const string PreserveAlphaDedupSuffix = "\u001falpha";
 
-    private static readonly HashSet<string> NonDiffuseSlots = MaterialPreviewBuilder.NonDiffuseTextureSlots;
+    private static readonly HashSet<ClassIDType> MaterialOnlyReferenceType = new()
+    {
+        ClassIDType.Material
+    };
 
-    internal static bool IsTransparentOrDecalName(string? name)
+    private static readonly string[] EyeScleraSlotNames =
+    {
+        "_BaseEyeWhiteMap",
+        "_EyeWhiteMap",
+        "_EyeWhiteTex",
+        "_ScleraMap"
+    };
+
+    private static readonly string[] EyeOverlaySlotNames =
+    {
+        "_BaseEyePupilMap",
+        "_EyePupilMap",
+        "_PupilMap",
+        "_BaseEyeHighlightMap",
+        "_EyeHighlightMap"
+    };
+
+    private readonly IMeshPreviewServices _services;
+
+    public MeshPreviewMaterialResolver(IMeshPreviewServices services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        _services = services;
+    }
+
+    private IMeshPreviewHost Host => _services.Host;
+
+    public static bool IsTransparentOrDecalName(string? name)
     {
         if (string.IsNullOrWhiteSpace(name))
         {
@@ -30,13 +61,13 @@ public partial class MainWindow
             && !name.Contains("Cutout", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool IsDecalMeshOrObjectName(string? name)
+    public static bool IsDecalMeshOrObjectName(string? name)
     {
         return !string.IsNullOrWhiteSpace(name)
             && name.Contains("Decal", StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static bool ShouldPreserveMaterialTextureAlpha(Material? material, string? shaderName = null)
+    public static bool ShouldPreserveMaterialTextureAlpha(Material? material, string? shaderName = null)
     {
         if (material == null)
         {
@@ -113,7 +144,7 @@ public partial class MainWindow
         return false;
     }
 
-    internal static bool ShouldPreserveResolvedSlotTextureAlpha(
+    public static bool ShouldPreserveResolvedSlotTextureAlpha(
         ResolvedMeshSubMeshMaterial? slot,
         string? meshName = null,
         string? gameObjectName = null,
@@ -145,24 +176,25 @@ public partial class MainWindow
         return false;
     }
 
-    private bool ShouldPreserveResolvedSlotTextureAlphaForPreview(
+    public bool ShouldPreserveResolvedSlotTextureAlphaForPreview(
         ResolvedMeshSubMeshMaterial? slot,
         string? meshName = null,
         string? gameObjectName = null)
     {
         Material? loadedMat = null;
         string? shaderName = null;
-        if (!string.IsNullOrWhiteSpace(slot?.MaterialAssetId))
+        if (slot != null && !string.IsNullOrWhiteSpace(slot.MaterialAssetId))
         {
-            var handle = assetsManager.ProjectIndex?.GetHandle(slot!.MaterialAssetId);
+            var handle = Host.AssetsManager.ProjectIndex?.GetHandle(slot.MaterialAssetId);
             loadedMat = handle?.RealObject as Material;
-            if (loadedMat == null && currentScanResult != null)
+            var scanResult = Host.CurrentScanResult;
+            if (loadedMat == null && scanResult != null)
             {
-                var folderPath = GetCurrentCacheFolderPath();
+                var folderPath = Host.GetCurrentCacheFolderPath();
                 if (!string.IsNullOrWhiteSpace(folderPath))
                 {
-                    var signature = _sqliteCache.GetFolderSignature(currentScanResult);
-                    shaderName = _sqliteCache.LoadMaterialCacheEntry(folderPath, signature, slot.MaterialAssetId)?.ShaderName;
+                    var signature = Host.SqliteCache.GetFolderSignature(scanResult);
+                    shaderName = Host.SqliteCache.LoadMaterialCacheEntry(folderPath, signature, slot.MaterialAssetId)?.ShaderName;
                 }
             }
         }
@@ -200,7 +232,7 @@ public partial class MainWindow
         return false;
     }
 
-    internal static void BuildSubMeshTextureDeduplicationPlan(
+    public static void BuildSubMeshTextureDeduplicationPlan(
         int slotCount,
         IReadOnlyList<string?> subMeshTextureKeys,
         out List<string> uniqueKeys,
@@ -231,14 +263,15 @@ public partial class MainWindow
         }
     }
 
-    private List<ResolvedMeshSubMeshMaterial> TryLoadResolvedMeshMaterialsForPreview(Mesh mesh, string? rendererAssetId = null)
+    public List<ResolvedMeshSubMeshMaterial> TryLoadResolvedMeshMaterialsForPreview(Mesh mesh, string? rendererAssetId = null)
     {
-        if (!assetsManager.LazyLoading || mesh.assetsFile == null || currentScanResult == null)
+        var scanResult = Host.CurrentScanResult;
+        if (!Host.AssetsManager.LazyLoading || mesh.assetsFile == null || scanResult == null)
         {
             return new List<ResolvedMeshSubMeshMaterial>();
         }
 
-        var folderPath = GetCurrentCacheFolderPath();
+        var folderPath = Host.GetCurrentCacheFolderPath();
         if (string.IsNullOrWhiteSpace(folderPath))
         {
             return new List<ResolvedMeshSubMeshMaterial>();
@@ -251,7 +284,7 @@ public partial class MainWindow
         }
 
         // Read directly via WAL without blocking on full connections_completed so lazy_backfill and partial caches work immediately.
-        var signature = _sqliteCache.GetFolderSignature(currentScanResult);
+        var signature = Host.SqliteCache.GetFolderSignature(scanResult);
         if (!string.IsNullOrWhiteSpace(rendererAssetId)
             && !string.IsNullOrWhiteSpace(mesh.assetsFile.fileName)
             && !rendererAssetId.StartsWith(mesh.assetsFile.fileName + "#", StringComparison.OrdinalIgnoreCase))
@@ -267,7 +300,7 @@ public partial class MainWindow
             }
         }
 
-        var slots = _sqliteCache.LoadResolvedMeshMaterials(folderPath, signature, meshAssetId, rendererAssetId);
+        var slots = Host.SqliteCache.LoadResolvedMeshMaterials(folderPath, signature, meshAssetId, rendererAssetId);
         if (slots.Count == 0 && !string.IsNullOrWhiteSpace(rendererAssetId))
         {
             slots = TryBuildResolvedSlotsFromRendererHandleForPreview(
@@ -292,8 +325,8 @@ public partial class MainWindow
         string signature)
     {
         var result = new List<ResolvedMeshSubMeshMaterial>();
-        var rHandle = assetsManager.ProjectIndex?.GetHandle(rendererAssetId);
-        var renderer = (rHandle?.RealObject ?? (rHandle != null ? ResolveSemanticRelationHandleForPreview(rHandle) : null)) as Renderer;
+        var rHandle = Host.AssetsManager.ProjectIndex?.GetHandle(rendererAssetId);
+        var renderer = (rHandle?.RealObject ?? (rHandle != null ? Host.ResolveSemanticRelationHandleForPreview(rHandle) : null)) as Renderer;
         if (renderer?.m_Materials == null || renderer.m_Materials.Length == 0)
         {
             return result;
@@ -315,7 +348,7 @@ public partial class MainWindow
                 continue;
             }
 
-            var cachedMat = _sqliteCache.LoadMaterialCacheEntry(folderPath, signature, matAssetId);
+            var cachedMat = Host.SqliteCache.LoadMaterialCacheEntry(folderPath, signature, matAssetId);
             if (cachedMat != null)
             {
                 result.Add(new ResolvedMeshSubMeshMaterial(
@@ -385,7 +418,7 @@ public partial class MainWindow
 
             if (missingTexture && !hasNonDiffuseCachedSlot)
             {
-                var cachedMatEntry = _sqliteCache.LoadMaterialCacheEntry(folderPath, signature, slot.MaterialAssetId);
+                var cachedMatEntry = Host.SqliteCache.LoadMaterialCacheEntry(folderPath, signature, slot.MaterialAssetId);
                 if (cachedMatEntry != null
                     && cachedMatEntry.TextureSlotCount == 0
                     && !string.IsNullOrWhiteSpace(slot.MaterialName))
@@ -397,7 +430,7 @@ public partial class MainWindow
             if (!resolvedMaterialCache.TryGetValue(slot.MaterialAssetId, out var material))
             {
                 var matHandle = ResolveMaterialHandleByAssetIdForPreview(slot.MaterialAssetId);
-                material = matHandle != null ? ResolveSemanticRelationHandleForPreview(matHandle) as Material : null;
+                material = matHandle != null ? Host.ResolveSemanticRelationHandleForPreview(matHandle) as Material : null;
                 resolvedMaterialCache[slot.MaterialAssetId] = material;
             }
 
@@ -410,7 +443,7 @@ public partial class MainWindow
             IndexMaterialTextures(material);
             var mainTex = FindTextureForMaterial(material);
             enrichedFileNames.Add(mainTex?.assetsFile?.fileName);
-            var mainTexId = mainTex != null ? GetPreviewObjectKey(mainTex) : string.Empty;
+            var mainTexId = mainTex != null ? MeshPreviewGeometryHelpers.GetPreviewObjectKey(mainTex) : string.Empty;
             var displayMat = ResolveMaterialForPreview(material) ?? material;
             var chosenSlotName = MaterialPreviewBuilder.SelectMainTextureSlotName(displayMat) ?? slot.MainTextureSlotName;
             var matName = !string.IsNullOrWhiteSpace(material.m_Name) ? material.m_Name : slot.MaterialName;
@@ -434,7 +467,7 @@ public partial class MainWindow
 
         if (enrichedFileNames.Count > 0)
         {
-            AddActivePreviewDependencyFiles(enrichedFileNames);
+            _services.Coordinator.AddActivePreviewDependencyFiles(enrichedFileNames);
         }
 
         return slots.Any(s => !string.IsNullOrWhiteSpace(s.MaterialAssetId))
@@ -442,34 +475,57 @@ public partial class MainWindow
             : new List<ResolvedMeshSubMeshMaterial>();
     }
 
-    private TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(
+    public TexturePreviewImageResult? TryLoadCachedTexturePreviewThumbnailByAssetId(
         string textureAssetId,
         int maxDimension,
-        bool forceNormalMapUnpack) =>
+        bool forceNormalMapUnpack = false) =>
         ProjectLoadingService.TryLoadCachedTexturePreviewThumbnailByAssetId(
-            _sqliteCache,
-            GetCurrentCacheFolderPath(),
-            currentScanResult,
+            Host.SqliteCache,
+            Host.GetCurrentCacheFolderPath(),
+            Host.CurrentScanResult,
             textureAssetId,
             maxDimension,
-            TexturePreviewThumbnailAlgorithmVersion,
+            Host.TexturePreviewThumbnailAlgorithmVersion,
             forceNormalMapUnpack);
 
-    private TexturePreviewImageResult? LoadTexturePreviewThumbnail(
+    public TexturePreviewImageResult? LoadTexturePreviewThumbnail(
         Texture2D texture,
         int maxDimension,
-        bool forceNormalMapUnpack) =>
+        bool forceNormalMapUnpack = false) =>
         ProjectLoadingService.LoadTexturePreviewThumbnail(
-            _sqliteCache,
-            GetCurrentCacheFolderPath(),
-            currentScanResult,
+            Host.SqliteCache,
+            Host.GetCurrentCacheFolderPath(),
+            Host.CurrentScanResult,
             texture,
             maxDimension,
-            TexturePreviewThumbnailAlgorithmVersion,
+            Host.TexturePreviewThumbnailAlgorithmVersion,
             LimitPreviewImage,
             forceNormalMapUnpack);
 
-    internal static byte[]? ConvertScene3DPreviewImageToRgbaBytes(
+    private static bool LimitPreviewImage(ref SkiaSharp.SKBitmap image, int maxDimension)
+    {
+        var maxSide = Math.Max(image.Width, image.Height);
+        if (maxSide <= maxDimension)
+        {
+            return false;
+        }
+
+        var scale = maxDimension / (float)maxSide;
+        var width = Math.Max(1, (int)Math.Round(image.Width * scale));
+        var height = Math.Max(1, (int)Math.Round(image.Height * scale));
+        var resizedInfo = new SkiaSharp.SKImageInfo(width, height, SkiaSharp.SKColorType.Bgra8888, SkiaSharp.SKAlphaType.Unpremul);
+        var resized = image.Resize(resizedInfo, new SkiaSharp.SKSamplingOptions(SkiaSharp.SKFilterMode.Linear, SkiaSharp.SKMipmapMode.Linear));
+        if (resized == null)
+        {
+            return false;
+        }
+
+        image.Dispose();
+        image = resized;
+        return true;
+    }
+
+    public static byte[]? ConvertScene3DPreviewImageToRgbaBytes(
         TexturePreviewImageResult? previewImage,
         out int width,
         out int height,
@@ -479,7 +535,7 @@ public partial class MainWindow
         return ConvertPreviewBitmapToRgbaBytes(previewImage?.Image, out width, out height, preserveAlpha, preserveRawAlpha: preserveRawAlpha);
     }
 
-    internal static byte[]? ConvertScene3DPreviewBitmapToRgbaBytes(
+    public static byte[]? ConvertScene3DPreviewBitmapToRgbaBytes(
         SkiaSharp.SKBitmap? image,
         out int width,
         out int height,
@@ -489,7 +545,7 @@ public partial class MainWindow
         return ConvertPreviewBitmapToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha: preserveRawAlpha);
     }
 
-    internal static byte[]? ConvertPreviewImageToRgbaBytes(
+    public static byte[]? ConvertPreviewImageToRgbaBytes(
         TexturePreviewImageResult? previewImage,
         out int width,
         out int height,
@@ -499,7 +555,7 @@ public partial class MainWindow
         return ConvertPreviewBitmapToRgbaBytes(previewImage?.Image, out width, out height, preserveAlpha, preserveRawAlpha);
     }
 
-    internal static byte[]? ConvertPreviewBitmapToRgbaBytes(
+    public static byte[]? ConvertPreviewBitmapToRgbaBytes(
         SkiaSharp.SKBitmap? image,
         out int width,
         out int height,
@@ -525,7 +581,7 @@ public partial class MainWindow
         return rgba;
     }
 
-    internal static void ConvertBgraToPreviewRgbaInPlace(
+    public static void ConvertBgraToPreviewRgbaInPlace(
         byte[] rgba,
         bool preserveAlpha,
         bool unpremultiplyAlpha = false,
@@ -577,7 +633,7 @@ public partial class MainWindow
         }
     }
 
-    internal static void CompositeEyeIrisOverScleraInPlace(
+    public static void CompositeEyeIrisOverScleraInPlace(
         byte[] irisRgba,
         int irisWidth,
         int irisHeight,
@@ -650,7 +706,7 @@ public partial class MainWindow
         }
     }
 
-    internal static void CompositeBgraOverlayOntoRgbaInPlace(
+    public static void CompositeBgraOverlayOntoRgbaInPlace(
         byte[] dstRgba,
         int dstWidth,
         int dstHeight,
@@ -709,12 +765,11 @@ public partial class MainWindow
                     dstRgba[dp + 1] = (byte)((sg * sa + dstRgba[dp + 1] * invA + 127) / 255);
                     dstRgba[dp + 2] = (byte)((sb * sa + dstRgba[dp + 2] * invA + 127) / 255);
                 }
+
                 dstRgba[dp + 3] = byte.MaxValue;
             }
         }
     }
-
-    private const string PreserveAlphaDedupSuffix = "\u001falpha";
 
     private static string? BuildPreviewTextureDedupKey(string? texKey, bool preserveAlpha, string? eyeMaterialKey = null)
     {
@@ -731,7 +786,7 @@ public partial class MainWindow
         return preserveAlpha ? texKey + PreserveAlphaDedupSuffix : texKey;
     }
 
-    private static bool IsEyeIrisSlotName(string? slotName)
+    public static bool IsEyeIrisSlotName(string? slotName)
     {
         return !string.IsNullOrWhiteSpace(slotName)
             && (string.Equals(slotName, "_BaseEyeIrisMap", StringComparison.OrdinalIgnoreCase)
@@ -768,21 +823,6 @@ public partial class MainWindow
             return;
         }
 
-        static UnityTexEnv? FindTexEnv(KeyValuePair<string, UnityTexEnv>[] envs, string slotName)
-        {
-            for (int i = 0; i < envs.Length; i++)
-            {
-                if (string.Equals(envs[i].Key, slotName, StringComparison.OrdinalIgnoreCase)
-                    && envs[i].Value?.m_Texture != null
-                    && !envs[i].Value.m_Texture.IsNull)
-                {
-                    return envs[i].Value;
-                }
-            }
-
-            return null;
-        }
-
         var appliedTextureIds = new HashSet<string>(StringComparer.Ordinal);
         if (!string.IsNullOrWhiteSpace(baseTextureAssetId))
         {
@@ -791,13 +831,61 @@ public partial class MainWindow
 
         // First composite the iris texture over the eye-white (sclera) base layer so transparent regions
         // surrounding the iris disc never render as dark background or premultiplied black rectangles.
-        byte[]? scleraBgra = null;
-        int scleraWidth = 0;
-        int scleraHeight = 0;
-        var scleraSlots = new[] { "_BaseEyeWhiteMap", "_EyeWhiteMap", "_EyeWhiteTex", "_ScleraMap" };
-        foreach (var scleraSlot in scleraSlots)
+        TryLoadEyeScleraBgra(
+            displayMat,
+            texEnvs,
+            appliedTextureIds,
+            seenFileNames,
+            loadedTextureFileNames,
+            out var scleraBgra,
+            out var scleraWidth,
+            out var scleraHeight);
+        CompositeEyeIrisOverScleraInPlace(baseRgba, baseWidth, baseHeight, scleraBgra, scleraWidth, scleraHeight);
+
+        // Next composite pupil then specular highlight layers over the opaque sclera+iris base.
+        ApplyEyePupilAndHighlightOverlays(
+            displayMat,
+            texEnvs,
+            baseRgba,
+            baseWidth,
+            baseHeight,
+            appliedTextureIds,
+            seenFileNames,
+            loadedTextureFileNames);
+    }
+
+    private static UnityTexEnv? FindEyeTexEnv(KeyValuePair<string, UnityTexEnv>[] envs, string slotName)
+    {
+        for (int i = 0; i < envs.Length; i++)
         {
-            var scleraEnv = FindTexEnv(texEnvs, scleraSlot);
+            if (string.Equals(envs[i].Key, slotName, StringComparison.OrdinalIgnoreCase)
+                && envs[i].Value?.m_Texture != null
+                && !envs[i].Value.m_Texture.IsNull)
+            {
+                return envs[i].Value;
+            }
+        }
+
+        return null;
+    }
+
+    private void TryLoadEyeScleraBgra(
+        Material displayMat,
+        KeyValuePair<string, UnityTexEnv>[] texEnvs,
+        HashSet<string> appliedTextureIds,
+        HashSet<string> seenFileNames,
+        List<string> loadedTextureFileNames,
+        out byte[]? scleraBgra,
+        out int scleraWidth,
+        out int scleraHeight)
+    {
+        scleraBgra = null;
+        scleraWidth = 0;
+        scleraHeight = 0;
+
+        foreach (var scleraSlot in EyeScleraSlotNames)
+        {
+            var scleraEnv = FindEyeTexEnv(texEnvs, scleraSlot);
             if (scleraEnv == null)
             {
                 continue;
@@ -811,7 +899,7 @@ public partial class MainWindow
                     continue;
                 }
 
-                var scleraKey = GetPreviewObjectKey(scleraTex);
+                var scleraKey = MeshPreviewGeometryHelpers.GetPreviewObjectKey(scleraTex);
                 if (!string.IsNullOrWhiteSpace(scleraKey) && !appliedTextureIds.Add(scleraKey))
                 {
                     continue;
@@ -823,7 +911,7 @@ public partial class MainWindow
                     loadedTextureFileNames.Add(fileName);
                 }
 
-                using var scleraImg = LoadTexturePreviewThumbnail(scleraTex, MaxCachedPreviewTextureDimension);
+                using var scleraImg = LoadTexturePreviewThumbnail(scleraTex, Host.MaxCachedPreviewTextureDimension);
                 var scleraBmp = scleraImg?.Image;
                 if (scleraBmp != null && scleraBmp.Width > 0 && scleraBmp.Height > 0)
                 {
@@ -831,21 +919,28 @@ public partial class MainWindow
                     scleraHeight = scleraBmp.Height;
                     scleraBgra = new byte[scleraWidth * scleraHeight * 4];
                     scleraBmp.CopyBgraPixelsTo(scleraBgra);
-                    break;
+                    return;
                 }
             }
             catch
             {
             }
         }
+    }
 
-        CompositeEyeIrisOverScleraInPlace(baseRgba, baseWidth, baseHeight, scleraBgra, scleraWidth, scleraHeight);
-
-        // Next composite pupil then specular highlight layers over the opaque sclera+iris base.
-        var overlaySlots = new[] { "_BaseEyePupilMap", "_EyePupilMap", "_PupilMap", "_BaseEyeHighlightMap", "_EyeHighlightMap" };
-        foreach (var overlaySlot in overlaySlots)
+    private void ApplyEyePupilAndHighlightOverlays(
+        Material displayMat,
+        KeyValuePair<string, UnityTexEnv>[] texEnvs,
+        byte[] baseRgba,
+        int baseWidth,
+        int baseHeight,
+        HashSet<string> appliedTextureIds,
+        HashSet<string> seenFileNames,
+        List<string> loadedTextureFileNames)
+    {
+        foreach (var overlaySlot in EyeOverlaySlotNames)
         {
-            var texEnv = FindTexEnv(texEnvs, overlaySlot);
+            var texEnv = FindEyeTexEnv(texEnvs, overlaySlot);
             if (texEnv == null)
             {
                 continue;
@@ -859,7 +954,7 @@ public partial class MainWindow
                     continue;
                 }
 
-                var overlayKey = GetPreviewObjectKey(overlayTex);
+                var overlayKey = MeshPreviewGeometryHelpers.GetPreviewObjectKey(overlayTex);
                 if (!string.IsNullOrWhiteSpace(overlayKey) && !appliedTextureIds.Add(overlayKey))
                 {
                     continue;
@@ -871,7 +966,7 @@ public partial class MainWindow
                     loadedTextureFileNames.Add(fileName);
                 }
 
-                using var overlayImg = LoadTexturePreviewThumbnail(overlayTex, MaxCachedPreviewTextureDimension);
+                using var overlayImg = LoadTexturePreviewThumbnail(overlayTex, Host.MaxCachedPreviewTextureDimension);
                 var bmp = overlayImg?.Image;
                 if (bmp == null || bmp.Width <= 0 || bmp.Height <= 0)
                 {
@@ -895,7 +990,7 @@ public partial class MainWindow
         }
     }
 
-    private void BuildDeduplicatedPreviewTexturesFromResolved(
+    public void BuildDeduplicatedPreviewTexturesFromResolved(
         int slotCount,
         IReadOnlyList<ResolvedMeshSubMeshMaterial> resolvedSlots,
         Func<bool>? isCancelled,
@@ -946,7 +1041,7 @@ public partial class MainWindow
             subMeshEyeMaterialIds);
     }
 
-    private void BuildDeduplicatedPreviewTexturesByAssetIds(
+    public void BuildDeduplicatedPreviewTexturesByAssetIds(
         IReadOnlyList<string?> subMeshTextureIds,
         Func<bool>? isCancelled,
         out List<byte[]?> uniqueTextures,
@@ -1002,22 +1097,70 @@ public partial class MainWindow
             return;
         }
 
-        var coldMisses = new List<(int UniqueIndex, string TexId, AssetHandle Handle, string SourceKey, bool PreserveAlpha)>();
         var seenFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         // Pass 1: warm PNG thumbnail cache hits (0 .assets files loaded!)
+        if (!TryPopulateWarmPreviewTextures(
+            uniqueTexIds,
+            uniquePreserveAlpha,
+            uniqueEyeMatIds,
+            isCancelled,
+            uniqueTextures,
+            uniqueWidths,
+            uniqueHeights,
+            out var coldMisses))
+        {
+            return;
+        }
+
+        // Pass 2: group cold texture misses by source file so each .assets file loads at most once.
+        if (!PopulateColdPreviewTextures(
+            coldMisses,
+            isCancelled,
+            uniqueTextures,
+            uniqueWidths,
+            uniqueHeights,
+            seenFileNames,
+            loadedTextureFileNames))
+        {
+            return;
+        }
+
+        // Pass 3: composite sclera + pupil + highlight overlays onto multi-layer iris eye textures.
+        ApplyEyeOverlaysToUniquePreviewTextures(
+            uniqueTexIds,
+            uniqueEyeMatIds,
+            isCancelled,
+            uniqueTextures,
+            uniqueWidths,
+            uniqueHeights,
+            seenFileNames,
+            loadedTextureFileNames);
+    }
+
+    private bool TryPopulateWarmPreviewTextures(
+        List<string> uniqueTexIds,
+        bool[] uniquePreserveAlpha,
+        string?[] uniqueEyeMatIds,
+        Func<bool>? isCancelled,
+        List<byte[]?> uniqueTextures,
+        List<int> uniqueWidths,
+        List<int> uniqueHeights,
+        out List<(int UniqueIndex, string TexId, AssetHandle Handle, string SourceKey, bool PreserveAlpha)> coldMisses)
+    {
+        coldMisses = new List<(int UniqueIndex, string TexId, AssetHandle Handle, string SourceKey, bool PreserveAlpha)>();
         for (int i = 0; i < uniqueTexIds.Count; i++)
         {
             if (isCancelled?.Invoke() == true)
             {
-                return;
+                return false;
             }
 
             var texId = uniqueTexIds[i];
             var preserveAlpha = uniquePreserveAlpha[i] || !string.IsNullOrWhiteSpace(uniqueEyeMatIds[i]);
             try
             {
-                using var cachedThumb = TryLoadCachedTexturePreviewThumbnailByAssetId(texId, MaxCachedPreviewTextureDimension);
+                using var cachedThumb = TryLoadCachedTexturePreviewThumbnailByAssetId(texId, Host.MaxCachedPreviewTextureDimension);
                 var rgba = ConvertPreviewImageToRgbaBytes(cachedThumb, out var tw, out var th, preserveAlpha);
                 if (rgba != null)
                 {
@@ -1031,32 +1174,43 @@ public partial class MainWindow
             {
             }
 
-            var handle = assetsManager.ProjectIndex.GetHandle(texId);
+            var handle = Host.AssetsManager.ProjectIndex.GetHandle(texId);
             if (handle != null)
             {
-                var sourceKey = ResolveLazyHandleSourcePath(handle) ?? handle.SerializedFileName ?? string.Empty;
+                var sourceKey = Host.ResolveLazyHandleSourcePath(handle) ?? handle.SerializedFileName ?? string.Empty;
                 coldMisses.Add((i, texId, handle, sourceKey, preserveAlpha));
             }
         }
 
-        // Pass 2: group cold texture misses by source file so each .assets file loads at most once.
+        return true;
+    }
+
+    private bool PopulateColdPreviewTextures(
+        List<(int UniqueIndex, string TexId, AssetHandle Handle, string SourceKey, bool PreserveAlpha)> coldMisses,
+        Func<bool>? isCancelled,
+        List<byte[]?> uniqueTextures,
+        List<int> uniqueWidths,
+        List<int> uniqueHeights,
+        HashSet<string> seenFileNames,
+        List<string> loadedTextureFileNames)
+    {
         foreach (var group in coldMisses.GroupBy(item => item.SourceKey, StringComparer.OrdinalIgnoreCase))
         {
             if (isCancelled?.Invoke() == true)
             {
-                return;
+                return false;
             }
 
             foreach (var item in group)
             {
                 if (isCancelled?.Invoke() == true)
                 {
-                    return;
+                    return false;
                 }
 
                 try
                 {
-                    var obj = ResolveSemanticRelationHandleForPreview(item.Handle);
+                    var obj = Host.ResolveSemanticRelationHandleForPreview(item.Handle);
                     if (obj is Texture2D tex)
                     {
                         var fileName = tex.assetsFile?.fileName;
@@ -1065,7 +1219,7 @@ public partial class MainWindow
                             loadedTextureFileNames.Add(fileName);
                         }
 
-                        using var previewImage = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
+                        using var previewImage = LoadTexturePreviewThumbnail(tex, Host.MaxCachedPreviewTextureDimension);
                         var rgba = ConvertPreviewImageToRgbaBytes(previewImage, out var tw, out var th, item.PreserveAlpha);
                         if (rgba != null)
                         {
@@ -1081,7 +1235,19 @@ public partial class MainWindow
             }
         }
 
-        // Pass 3: composite sclera + pupil + highlight overlays onto multi-layer iris eye textures.
+        return true;
+    }
+
+    private void ApplyEyeOverlaysToUniquePreviewTextures(
+        List<string> uniqueTexIds,
+        string?[] uniqueEyeMatIds,
+        Func<bool>? isCancelled,
+        List<byte[]?> uniqueTextures,
+        List<int> uniqueWidths,
+        List<int> uniqueHeights,
+        HashSet<string> seenFileNames,
+        List<string> loadedTextureFileNames)
+    {
         for (int i = 0; i < uniqueEyeMatIds.Length; i++)
         {
             if (isCancelled?.Invoke() == true)
@@ -1100,7 +1266,7 @@ public partial class MainWindow
             try
             {
                 var matHandle = ResolveMaterialHandleByAssetIdForPreview(eyeMatId);
-                eyeMat = matHandle != null ? ResolveSemanticRelationHandleForPreview(matHandle) as Material : null;
+                eyeMat = matHandle != null ? Host.ResolveSemanticRelationHandleForPreview(matHandle) as Material : null;
                 if (eyeMat != null)
                 {
                     var matFile = eyeMat.assetsFile?.fileName;
@@ -1125,7 +1291,7 @@ public partial class MainWindow
         }
     }
 
-    private void BuildDeduplicatedPreviewTexturesForMaterials(
+    public void BuildDeduplicatedPreviewTexturesForMaterials(
         int slotCount,
         IReadOnlyList<Material?> materials,
         Func<bool>? isCancelled,
@@ -1138,20 +1304,54 @@ public partial class MainWindow
     {
         loadedTextureFileNames = new List<string>();
         var safeCount = Math.Max(0, slotCount);
+        if (!TryCollectMaterialPreviewTextureSpecs(
+            safeCount,
+            materials,
+            meshName,
+            isCancelled,
+            out var subMeshTexKeys,
+            out var specByDedupKey))
+        {
+            uniqueTextures = new List<byte[]?>();
+            uniqueWidths = new List<int>();
+            uniqueHeights = new List<int>();
+            subMeshToTextureIndex = Array.Empty<int>();
+            return;
+        }
+
+        BuildSubMeshTextureDeduplicationPlan(safeCount, subMeshTexKeys, out var uniqueKeys, out subMeshToTextureIndex);
+
+        uniqueTextures = new List<byte[]?>(uniqueKeys.Count);
+        uniqueWidths = new List<int>(uniqueKeys.Count);
+        uniqueHeights = new List<int>(uniqueKeys.Count);
+        DecodeUniqueMaterialPreviewTextures(
+            uniqueKeys,
+            specByDedupKey,
+            isCancelled,
+            uniqueTextures,
+            uniqueWidths,
+            uniqueHeights,
+            loadedTextureFileNames);
+    }
+
+    private bool TryCollectMaterialPreviewTextureSpecs(
+        int safeCount,
+        IReadOnlyList<Material?> materials,
+        string? meshName,
+        Func<bool>? isCancelled,
+        out string?[] subMeshTexKeys,
+        out Dictionary<string, (Texture2D Texture, bool PreserveAlpha, Material? EyeMaterial)> specByDedupKey)
+    {
         var resolvedTexByMaterial = new Dictionary<Material, Texture2D?>();
-        var subMeshTexKeys = new string?[safeCount];
-        var specByDedupKey = new Dictionary<string, (Texture2D Texture, bool PreserveAlpha, Material? EyeMaterial)>(StringComparer.Ordinal);
+        subMeshTexKeys = new string?[safeCount];
+        specByDedupKey = new Dictionary<string, (Texture2D Texture, bool PreserveAlpha, Material? EyeMaterial)>(StringComparer.Ordinal);
         bool isDecalMesh = IsDecalMeshOrObjectName(meshName);
 
         for (int i = 0; i < safeCount; i++)
         {
             if (isCancelled?.Invoke() == true)
             {
-                uniqueTextures = new List<byte[]?>();
-                uniqueWidths = new List<int>();
-                uniqueHeights = new List<int>();
-                subMeshToTextureIndex = Array.Empty<int>();
-                return;
+                return false;
             }
 
             var mat = i < materials.Count ? materials[i] : null;
@@ -1161,38 +1361,47 @@ public partial class MainWindow
             }
 
             bool preserveAlpha = isDecalMesh || ShouldPreserveMaterialTextureAlpha(mat);
-
             if (!resolvedTexByMaterial.TryGetValue(mat, out var tex))
             {
                 tex = FindTextureForMaterial(mat);
                 resolvedTexByMaterial[mat] = tex;
             }
 
-            if (tex != null)
+            if (tex == null)
             {
-                var key = GetPreviewObjectKey(tex);
-                if (!string.IsNullOrWhiteSpace(key))
-                {
-                    var displayMat = ResolveMaterialForPreview(mat) ?? mat;
-                    var chosenSlot = MaterialPreviewBuilder.SelectMainTextureSlotName(displayMat);
-                    var eyeMatKey = IsEyeIrisSlotName(chosenSlot) ? GetPreviewObjectKey(mat) : null;
-                    var dedupKey = BuildPreviewTextureDedupKey(key, preserveAlpha, eyeMatKey);
-                    subMeshTexKeys[i] = dedupKey;
-                    if (dedupKey != null)
-                    {
-                        specByDedupKey.TryAdd(dedupKey, (tex, preserveAlpha, eyeMatKey != null ? mat : null));
-                    }
-                }
+                continue;
+            }
+
+            var key = MeshPreviewGeometryHelpers.GetPreviewObjectKey(tex);
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                continue;
+            }
+
+            var displayMat = ResolveMaterialForPreview(mat) ?? mat;
+            var chosenSlot = MaterialPreviewBuilder.SelectMainTextureSlotName(displayMat);
+            var eyeMatKey = IsEyeIrisSlotName(chosenSlot) ? MeshPreviewGeometryHelpers.GetPreviewObjectKey(mat) : null;
+            var dedupKey = BuildPreviewTextureDedupKey(key, preserveAlpha, eyeMatKey);
+            subMeshTexKeys[i] = dedupKey;
+            if (dedupKey != null)
+            {
+                specByDedupKey.TryAdd(dedupKey, (tex, preserveAlpha, eyeMatKey != null ? mat : null));
             }
         }
 
-        BuildSubMeshTextureDeduplicationPlan(safeCount, subMeshTexKeys, out var uniqueKeys, out subMeshToTextureIndex);
+        return true;
+    }
 
-        uniqueTextures = new List<byte[]?>(uniqueKeys.Count);
-        uniqueWidths = new List<int>(uniqueKeys.Count);
-        uniqueHeights = new List<int>(uniqueKeys.Count);
+    private void DecodeUniqueMaterialPreviewTextures(
+        List<string> uniqueKeys,
+        Dictionary<string, (Texture2D Texture, bool PreserveAlpha, Material? EyeMaterial)> specByDedupKey,
+        Func<bool>? isCancelled,
+        List<byte[]?> uniqueTextures,
+        List<int> uniqueWidths,
+        List<int> uniqueHeights,
+        List<string> loadedTextureFileNames)
+    {
         var seenFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
         for (int i = 0; i < uniqueKeys.Count; i++)
         {
             if (isCancelled?.Invoke() == true)
@@ -1213,7 +1422,7 @@ public partial class MainWindow
 
                 try
                 {
-                    using var previewImage = LoadTexturePreviewThumbnail(tex, MaxCachedPreviewTextureDimension);
+                    using var previewImage = LoadTexturePreviewThumbnail(tex, Host.MaxCachedPreviewTextureDimension);
                     tb = ConvertPreviewImageToRgbaBytes(
                         previewImage,
                         out tw,
@@ -1223,7 +1432,7 @@ public partial class MainWindow
                     {
                         TryApplyMultiLayerEyeOverlaysForPreview(
                             spec.EyeMaterial,
-                            GetPreviewObjectKey(tex),
+                            MeshPreviewGeometryHelpers.GetPreviewObjectKey(tex),
                             tb,
                             tw,
                             th,
@@ -1242,7 +1451,7 @@ public partial class MainWindow
         }
     }
 
-    private void AddPreviewTextureSlotsForMesh(
+    public void AddPreviewTextureSlotsForMesh(
         Mesh mesh,
         IReadOnlyList<Material?> materials,
         List<byte[]?> subMeshTextures,
@@ -1284,41 +1493,37 @@ public partial class MainWindow
         }
     }
 
-    private static readonly HashSet<ClassIDType> MaterialOnlyReferenceType = new()
+    public Material? ResolveMaterialForPreview(Material material)
     {
-        ClassIDType.Material
-    };
-
-    private Material? ResolveMaterialForPreview(Material material)
-    {
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            materialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
-            if (materialPreviewMaterialCache.TryGetValue(material, out var cached) && cached != null)
+            var previewMaterialCache = Host.MaterialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
+            if (previewMaterialCache.TryGetValue(material, out var cached) && cached != null)
             {
                 return cached;
             }
         }
 
         var resolved = ResolveMaterialForPreviewUncached(material);
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            materialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
-            materialPreviewMaterialCache[material] = resolved;
+            var previewMaterialCache = Host.MaterialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
+            previewMaterialCache[material] = resolved;
         }
+
         return resolved;
     }
 
     private Material? ResolveMaterialForPreviewUncached(Material material)
     {
-        var direct = ResolveMaterialForPreviewUncachedBackground(material);
-        if (direct != null || !assetsManager.LazyLoading)
+        var direct = SemanticGraphService.ResolveMaterialForPreviewUncachedBackground(material);
+        if (direct != null || !Host.AssetsManager.LazyLoading)
         {
             return direct;
         }
 
         var visited = new HashSet<Material>();
-        var current = material;
+        Material? current = material;
         while (current != null && visited.Add(current))
         {
             var hasTex = (current.m_SavedProperties?.m_TexEnvs ?? Array.Empty<KeyValuePair<string, UnityTexEnv>>())
@@ -1340,7 +1545,7 @@ public partial class MainWindow
             }
 
             var parentHandle = FindMaterialHandleForPPtr(current, current.m_Parent);
-            var resolvedParent = parentHandle != null ? ResolveSemanticRelationHandleForPreview(parentHandle) as Material : null;
+            var resolvedParent = parentHandle != null ? Host.ResolveSemanticRelationHandleForPreview(parentHandle) as Material : null;
             if (resolvedParent != null)
             {
                 current = resolvedParent;
@@ -1353,22 +1558,23 @@ public partial class MainWindow
         return null;
     }
 
-    private Material? FindMaterialForMesh(Mesh mesh)
+    public Material? FindMaterialForMesh(Mesh mesh)
     {
         return FindMaterialsForMesh(mesh).FirstOrDefault(material => material != null);
     }
 
-    private List<Material?> FindMaterialsForMeshPreview(Mesh mesh, string? rendererAssetId = null, CancellationToken cancellationToken = default)
+    public List<Material?> FindMaterialsForMeshPreview(Mesh mesh, string? rendererAssetId = null, CancellationToken cancellationToken = default)
     {
-        if (!assetsManager.LazyLoading)
+        if (!Host.AssetsManager.LazyLoading)
         {
             return FindMaterialsForMesh(mesh);
         }
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
+            var meshToMaterialsCache = Host.MeshToMaterialsCache;
             if (meshToMaterialsCache != null
                 && meshToMaterialsCache.TryGetValue(mesh, out var cachedList)
                 && cachedList != null
@@ -1397,11 +1603,14 @@ public partial class MainWindow
         return new List<Material?>();
     }
 
-    private List<Material?> TryResolveMaterialsFromLocalRenderersForPreview(Mesh mesh, string? rendererAssetId = null, CancellationToken cancellationToken = default)
+    public List<Material?> TryResolveMaterialsFromLocalRenderersForPreview(
+        Mesh mesh,
+        string? rendererAssetId = null,
+        CancellationToken cancellationToken = default)
     {
         var result = new List<Material?>();
         var sourceFile = mesh.assetsFile;
-        if (sourceFile == null || !assetsManager.LazyLoading)
+        if (sourceFile == null || !Host.AssetsManager.LazyLoading)
         {
             return result;
         }
@@ -1411,111 +1620,16 @@ public partial class MainWindow
         Renderer? targetRenderer = null;
         if (!string.IsNullOrWhiteSpace(rendererAssetId))
         {
-            var rHandle = assetsManager.ProjectIndex?.GetHandle(rendererAssetId);
+            var rHandle = Host.AssetsManager.ProjectIndex?.GetHandle(rendererAssetId);
             if (rHandle != null)
             {
-                targetRenderer = (rHandle.RealObject ?? ResolveSemanticRelationHandleForPreview(rHandle)) as Renderer;
+                targetRenderer = (rHandle.RealObject ?? Host.ResolveSemanticRelationHandleForPreview(rHandle)) as Renderer;
             }
         }
 
         if (targetRenderer == null && sourceFile.reader != null)
         {
-            var meshAssetId = AssetHandle.BuildUniqueID(sourceFile, mesh.m_PathID);
-            var candidateInfos = CollectOffsetSortedObjectInfos(
-                sourceFile,
-                static type => type is ClassIDType.SkinnedMeshRenderer or ClassIDType.MeshFilter);
-
-            if (candidateInfos.Count > 0)
-            {
-                Renderer? fallbackRenderer = null;
-                using var localReader = sourceFile.reader.Clone();
-
-                // Stream sequentially over 100% of ALL SkinnedMeshRenderer and MeshFilter entries in sourceFile
-                // without inserting non-matching objects into SerializedFile.Objects or LruCache.
-                for (int i = 0; i < candidateInfos.Count; i++)
-                {
-                    if ((i & 0x3F) == 0)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                    }
-
-                    var info = candidateInfos[i];
-                    var obj = ReadEphemeralObject(sourceFile, localReader, info, useLightweight: true);
-                    if (obj is SkinnedMeshRenderer smr)
-                    {
-                        if (smr.m_Mesh != null
-                            && !smr.m_Mesh.IsNull
-                            && TryPPtrMatchTarget(sourceFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, mesh, meshAssetId))
-                        {
-                            if (smr.m_Materials is { Length: > 0 })
-                            {
-                                targetRenderer = smr;
-                                break;
-                            }
-
-                            fallbackRenderer ??= smr;
-                        }
-                    }
-                    else if (obj is MeshFilter mf)
-                    {
-                        if (mf.m_Mesh != null
-                            && !mf.m_Mesh.IsNull
-                            && TryPPtrMatchTarget(sourceFile, mf.m_Mesh.m_FileID, mf.m_Mesh.m_PathID, mesh, meshAssetId)
-                            && mf.m_GameObject != null
-                            && !mf.m_GameObject.IsNull
-                            && mf.m_GameObject.m_FileID == 0)
-                        {
-                            var go = ReadEphemeralLocalObject<GameObject>(
-                                sourceFile,
-                                localReader,
-                                mf.m_GameObject.m_PathID,
-                                ClassIDType.GameObject,
-                                useLightweight: false);
-
-                            if (go?.m_Components != null)
-                            {
-                                for (int c = 0; c < go.m_Components.Length; c++)
-                                {
-                                    var compPtr = go.m_Components[c];
-                                    if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
-                                    {
-                                        continue;
-                                    }
-
-                                    if (sourceFile.ObjectInfoDic == null
-                                        || !sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
-                                        || compInfo == null
-                                        || ClassIDTypeHelper.FromClassId(compInfo.classID) != ClassIDType.MeshRenderer)
-                                    {
-                                        continue;
-                                    }
-
-                                    if (ReadEphemeralObject(sourceFile, localReader, compInfo, useLightweight: false) is MeshRenderer linkedMr)
-                                    {
-                                        if (linkedMr.m_Materials is { Length: > 0 })
-                                        {
-                                            targetRenderer = linkedMr;
-                                        }
-                                        else
-                                        {
-                                            fallbackRenderer ??= linkedMr;
-                                        }
-
-                                        break;
-                                    }
-                                }
-                            }
-
-                            if (targetRenderer != null)
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                targetRenderer ??= fallbackRenderer;
-            }
+            targetRenderer = FindLocalRendererForMeshStreaming(sourceFile, mesh, cancellationToken);
         }
 
         if (targetRenderer?.m_Materials == null || targetRenderer.m_Materials.Length == 0)
@@ -1523,9 +1637,135 @@ public partial class MainWindow
             return result;
         }
 
+        return ResolveMaterialsFromTargetRenderer(mesh, sourceFile, targetRenderer, cancellationToken);
+    }
+
+    private static Renderer? FindLocalRendererForMeshStreaming(
+        SerializedFile sourceFile,
+        Mesh mesh,
+        CancellationToken cancellationToken)
+    {
+        var meshAssetId = AssetHandle.BuildUniqueID(sourceFile, mesh.m_PathID);
+        var candidateInfos = MeshPreviewDependencyService.CollectOffsetSortedObjectInfos(
+            sourceFile,
+            static type => type is ClassIDType.SkinnedMeshRenderer or ClassIDType.MeshFilter);
+
+        if (candidateInfos.Count == 0)
+        {
+            return null;
+        }
+
+        Renderer? fallbackRenderer = null;
+        using var localReader = sourceFile.reader.Clone();
+
+        // Stream sequentially over 100% of ALL SkinnedMeshRenderer and MeshFilter entries in sourceFile
+        // without inserting non-matching objects into SerializedFile.Objects or LruCache.
+        for (int i = 0; i < candidateInfos.Count; i++)
+        {
+            if ((i & 0x3F) == 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            var info = candidateInfos[i];
+            var obj = MeshPreviewDependencyService.ReadEphemeralObject(sourceFile, localReader, info, useLightweight: true);
+            if (obj is SkinnedMeshRenderer smr)
+            {
+                if (smr.m_Mesh != null
+                    && !smr.m_Mesh.IsNull
+                    && MeshPreviewDependencyService.TryPPtrMatchTarget(sourceFile, smr.m_Mesh.m_FileID, smr.m_Mesh.m_PathID, mesh, meshAssetId))
+                {
+                    if (smr.m_Materials is { Length: > 0 })
+                    {
+                        return smr;
+                    }
+
+                    fallbackRenderer ??= smr;
+                }
+            }
+            else if (obj is MeshFilter mf)
+            {
+                var linkedMr = TryFindMeshRendererForMeshFilter(sourceFile, localReader, mf, mesh, meshAssetId);
+                if (linkedMr != null)
+                {
+                    if (linkedMr.m_Materials is { Length: > 0 })
+                    {
+                        return linkedMr;
+                    }
+
+                    fallbackRenderer ??= linkedMr;
+                }
+            }
+        }
+
+        return fallbackRenderer;
+    }
+
+    private static MeshRenderer? TryFindMeshRendererForMeshFilter(
+        SerializedFile sourceFile,
+        FileReader localReader,
+        MeshFilter mf,
+        Mesh mesh,
+        string meshAssetId)
+    {
+        if (mf.m_Mesh == null
+            || mf.m_Mesh.IsNull
+            || !MeshPreviewDependencyService.TryPPtrMatchTarget(sourceFile, mf.m_Mesh.m_FileID, mf.m_Mesh.m_PathID, mesh, meshAssetId)
+            || mf.m_GameObject == null
+            || mf.m_GameObject.IsNull
+            || mf.m_GameObject.m_FileID != 0)
+        {
+            return null;
+        }
+
+        var go = MeshPreviewDependencyService.ReadEphemeralLocalObject<GameObject>(
+            sourceFile,
+            localReader,
+            mf.m_GameObject.m_PathID,
+            ClassIDType.GameObject,
+            useLightweight: false);
+
+        if (go?.m_Components == null)
+        {
+            return null;
+        }
+
+        for (int c = 0; c < go.m_Components.Length; c++)
+        {
+            var compPtr = go.m_Components[c];
+            if (compPtr == null || compPtr.IsNull || compPtr.m_FileID != 0)
+            {
+                continue;
+            }
+
+            if (sourceFile.ObjectInfoDic == null
+                || !sourceFile.ObjectInfoDic.TryGetValue(compPtr.m_PathID, out var compInfo)
+                || compInfo == null
+                || ClassIDTypeHelper.FromClassId(compInfo.classID) != ClassIDType.MeshRenderer)
+            {
+                continue;
+            }
+
+            if (MeshPreviewDependencyService.ReadEphemeralObject(sourceFile, localReader, compInfo, useLightweight: false) is MeshRenderer linkedMr)
+            {
+                return linkedMr;
+            }
+        }
+
+        return null;
+    }
+
+    private List<Material?> ResolveMaterialsFromTargetRenderer(
+        Mesh mesh,
+        SerializedFile sourceFile,
+        Renderer targetRenderer,
+        CancellationToken cancellationToken)
+    {
+        var result = new List<Material?>();
         var rendererFile = targetRenderer.assetsFile ?? sourceFile;
         var resolvedByKey = new Dictionary<string, Material?>(StringComparer.Ordinal);
         var loadedFiles = new List<string?>();
+
         foreach (var matPtr in targetRenderer.m_Materials)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1538,7 +1778,7 @@ public partial class MainWindow
             var ptrKey = $"{matPtr.m_FileID}:{matPtr.m_PathID}";
             if (!resolvedByKey.TryGetValue(ptrKey, out var resolvedMat))
             {
-                resolvedMat = ResolvePPtrOnDemandForPreview(
+                resolvedMat = _services.Dependencies.ResolvePPtrOnDemandForPreview(
                     rendererFile,
                     matPtr,
                     expectedType: ClassIDType.Material,
@@ -1547,7 +1787,7 @@ public partial class MainWindow
                 if (resolvedMat == null)
                 {
                     var matHandle = FindMaterialHandleForPPtr(targetRenderer, matPtr);
-                    resolvedMat = matHandle != null ? ResolveSemanticRelationHandleForPreview(matHandle) as Material : null;
+                    resolvedMat = matHandle != null ? Host.ResolveSemanticRelationHandleForPreview(matHandle) as Material : null;
                 }
 
                 resolvedByKey[ptrKey] = resolvedMat;
@@ -1565,14 +1805,14 @@ public partial class MainWindow
 
         if (loadedFiles.Count > 0)
         {
-            AddActivePreviewDependencyFiles(loadedFiles);
+            _services.Coordinator.AddActivePreviewDependencyFiles(loadedFiles);
         }
 
         if (result.Any(m => m != null))
         {
-            lock (previewCacheLock)
+            lock (Host.PreviewCacheLock)
             {
-                meshToMaterialsCache ??= new WeakPreviewNullableListCache<Mesh, Material>();
+                var meshToMaterialsCache = Host.MeshToMaterialsCache ??= new WeakPreviewNullableListCache<Mesh, Material>();
                 meshToMaterialsCache[mesh] = result;
             }
 
@@ -1582,14 +1822,14 @@ public partial class MainWindow
         return new List<Material?>();
     }
 
-    private List<Material?> FindMaterialsForMesh(Mesh mesh)
+    public List<Material?> FindMaterialsForMesh(Mesh mesh)
     {
-        if (assetsManager.LazyLoading)
+        if (Host.AssetsManager.LazyLoading)
         {
             return FindMaterialsForMeshPreview(mesh);
         }
 
-        if (meshToMaterialsCache == null)
+        if (Host.MeshToMaterialsCache == null)
         {
             var semanticMaterials = TryLoadMaterialsForMeshFromSemanticCache(mesh);
             if (semanticMaterials.Any(m => m != null))
@@ -1597,10 +1837,12 @@ public partial class MainWindow
                 return semanticMaterials;
             }
 
-            BuildAssetReferenceIndexes();
+            _services.Dependencies.BuildAssetReferenceIndexes();
         }
 
-        if (meshToMaterialsCache!.TryGetValue(mesh, out var cachedList)
+        var meshToMaterialsCache = Host.MeshToMaterialsCache;
+        if (meshToMaterialsCache != null
+            && meshToMaterialsCache.TryGetValue(mesh, out var cachedList)
             && cachedList != null
             && cachedList.Any(m => m != null))
         {
@@ -1613,20 +1855,21 @@ public partial class MainWindow
     private List<Material?> TryLoadMaterialsForMeshFromSemanticCache(Mesh mesh)
     {
         var materials = new List<Material?>();
-        if (!assetsManager.LazyLoading || mesh.assetsFile == null || currentScanResult == null)
+        var scanResult = Host.CurrentScanResult;
+        if (!Host.AssetsManager.LazyLoading || mesh.assetsFile == null || scanResult == null)
         {
             return materials;
         }
 
-        var folderPath = GetCurrentCacheFolderPath();
+        var folderPath = Host.GetCurrentCacheFolderPath();
         if (string.IsNullOrWhiteSpace(folderPath))
         {
             return materials;
         }
 
         var meshAssetId = AssetHandle.BuildUniqueID(mesh.assetsFile, mesh.m_PathID);
-        var signature = _sqliteCache.GetFolderSignature(currentScanResult);
-        var materialIds = _sqliteCache.LoadMeshMaterialAssetIds(folderPath, signature, meshAssetId);
+        var signature = Host.SqliteCache.GetFolderSignature(scanResult);
+        var materialIds = Host.SqliteCache.LoadMeshMaterialAssetIds(folderPath, signature, meshAssetId);
         if (materialIds.Count == 0)
         {
             return materials;
@@ -1645,7 +1888,7 @@ public partial class MainWindow
             if (!resolvedById.TryGetValue(materialId, out var resolvedMat))
             {
                 var handle = ResolveMaterialHandleByAssetIdForPreview(materialId);
-                resolvedMat = handle != null ? ResolveSemanticRelationHandleForPreview(handle) as Material : null;
+                resolvedMat = handle != null ? Host.ResolveSemanticRelationHandleForPreview(handle) as Material : null;
                 resolvedById[materialId] = resolvedMat;
                 if (resolvedMat != null)
                 {
@@ -1658,25 +1901,27 @@ public partial class MainWindow
 
         if (materials.Any(material => material != null))
         {
-            lock (previewCacheLock)
+            lock (Host.PreviewCacheLock)
             {
-                meshToMaterialsCache ??= new WeakPreviewNullableListCache<Mesh, Material>();
+                var meshToMaterialsCache = Host.MeshToMaterialsCache ??= new WeakPreviewNullableListCache<Mesh, Material>();
                 meshToMaterialsCache[mesh] = materials;
             }
+
             return materials;
         }
 
         return new List<Material?>();
     }
 
-    private AssetHandle? ResolveMaterialHandleByAssetIdForPreview(string? materialAssetId)
+    public AssetHandle? ResolveMaterialHandleByAssetIdForPreview(string? materialAssetId)
     {
-        if (string.IsNullOrWhiteSpace(materialAssetId) || assetsManager.ProjectIndex == null)
+        var projectIndex = Host.AssetsManager.ProjectIndex;
+        if (string.IsNullOrWhiteSpace(materialAssetId) || projectIndex == null)
         {
             return null;
         }
 
-        var direct = assetsManager.ProjectIndex.GetHandle(materialAssetId);
+        var direct = projectIndex.GetHandle(materialAssetId);
         if (direct != null)
         {
             return direct;
@@ -1690,12 +1935,12 @@ public partial class MainWindow
             var pathIdSpan = materialAssetId.AsSpan(lastHash + 1);
             if (long.TryParse(pathIdSpan, out var pathId))
             {
-                foreach (var loadedFile in GetLoadedFilesSnapshot())
+                foreach (var loadedFile in _services.Dependencies.GetLoadedFilesSnapshot())
                 {
                     if (loadedFile != null
                         && string.Equals(loadedFile.fileName, fileName, StringComparison.OrdinalIgnoreCase))
                     {
-                        var originHandle = assetsManager.ProjectIndex.GetHandle(loadedFile, pathId);
+                        var originHandle = projectIndex.GetHandle(loadedFile, pathId);
                         if (IsMaterialHandleForPath(originHandle, pathId))
                         {
                             return originHandle;
@@ -1703,7 +1948,7 @@ public partial class MainWindow
                     }
                 }
 
-                return assetsManager.ProjectIndex
+                return projectIndex
                     .GetHandlesForFile(fileName, MaterialOnlyReferenceType)
                     .FirstOrDefault(candidate => IsMaterialHandleForPath(candidate, pathId));
             }
@@ -1712,12 +1957,12 @@ public partial class MainWindow
         return null;
     }
 
-    private Texture2D? FindTextureForMaterial(Material material)
+    public Texture2D? FindTextureForMaterial(Material material)
     {
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
-            if (materialMainTextureCache.TryGetValue(material, out var directCachedTexture) && directCachedTexture != null)
+            var mainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+            if (mainTextureCache.TryGetValue(material, out var directCachedTexture) && directCachedTexture != null)
             {
                 return directCachedTexture;
             }
@@ -1730,26 +1975,30 @@ public partial class MainWindow
         }
 
         IndexMaterialTextures(material);
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            return materialMainTextureCache != null && materialMainTextureCache.TryGetValue(material, out var indexedTexture)
+            var mainTextureCache = Host.MaterialMainTextureCache;
+            return mainTextureCache != null && mainTextureCache.TryGetValue(material, out var indexedTexture)
                 ? indexedTexture
                 : null;
         }
     }
 
-    private Texture2D? SelectMainTextureForMaterial(Material displayMaterial, IReadOnlyDictionary<string, Texture2D?> textureSlots)
+    public static Texture2D? SelectMainTextureForMaterial(
+        Material displayMaterial,
+        IReadOnlyDictionary<string, Texture2D?> textureSlots)
     {
         return MaterialPreviewBuilder.SelectMainTexture(displayMaterial, textureSlots);
     }
 
-    private Texture2D? GetMaterialTextureSlot(Material material, string slotName)
+    public Texture2D? GetMaterialTextureSlot(Material material, string slotName)
     {
         Texture2D? cachedTexture = null;
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            if (materialTextureSlotsCache != null
-                && materialTextureSlotsCache.TryGetSlot(material, slotName, out var foundTex, out _))
+            var slotsCache = Host.MaterialTextureSlotsCache;
+            if (slotsCache != null
+                && slotsCache.TryGetSlot(material, slotName, out var foundTex, out _))
             {
                 cachedTexture = foundTex;
             }
@@ -1768,10 +2017,11 @@ public partial class MainWindow
 
         IndexMaterialTextures(material);
         bool slotAlreadyIndexed = false;
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            if (materialTextureSlotsCache != null
-                && materialTextureSlotsCache.TryGetSlot(material, slotName, out var indexedTex, out slotAlreadyIndexed))
+            var slotsCache = Host.MaterialTextureSlotsCache;
+            if (slotsCache != null
+                && slotsCache.TryGetSlot(material, slotName, out var indexedTex, out slotAlreadyIndexed))
             {
                 if (indexedTex != null)
                 {
@@ -1791,11 +2041,12 @@ public partial class MainWindow
                 var resolvedTex = textureRef != null && !textureRef.IsNull
                     ? ResolveTexturePPtrForPreview(displayMaterial, textureRef)
                     : null;
-                lock (previewCacheLock)
+                lock (Host.PreviewCacheLock)
                 {
-                    materialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
-                    materialTextureSlotsCache.SetSlot(material, texEnv.Key, resolvedTex);
+                    var slotsCache = Host.MaterialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
+                    slotsCache.SetSlot(material, texEnv.Key, resolvedTex);
                 }
+
                 return resolvedTex;
             }
         }
@@ -1803,26 +2054,27 @@ public partial class MainWindow
         return null;
     }
 
-    private Texture2D? TryLoadTextureForMaterialFromSemanticCache(Material material, string? slotName = null)
+    public Texture2D? TryLoadTextureForMaterialFromSemanticCache(Material material, string? slotName = null)
     {
-        if (!assetsManager.LazyLoading || material.assetsFile == null || currentScanResult == null)
+        var scanResult = Host.CurrentScanResult;
+        if (!Host.AssetsManager.LazyLoading || material.assetsFile == null || scanResult == null)
         {
             return null;
         }
 
-        var folderPath = GetCurrentCacheFolderPath();
+        var folderPath = Host.GetCurrentCacheFolderPath();
         if (string.IsNullOrWhiteSpace(folderPath))
         {
             return null;
         }
 
         var materialAssetId = AssetHandle.BuildUniqueID(material.assetsFile, material.m_PathID);
-        var signature = _sqliteCache.GetFolderSignature(currentScanResult);
+        var signature = Host.SqliteCache.GetFolderSignature(scanResult);
 
         // Fast v15 O(1) MaterialCache PK lookup when looking for main texture (works via WAL even during connections build).
         if (string.IsNullOrEmpty(slotName))
         {
-            var cachedEntry = _sqliteCache.LoadMaterialCacheEntry(folderPath, signature, materialAssetId);
+            var cachedEntry = Host.SqliteCache.LoadMaterialCacheEntry(folderPath, signature, materialAssetId);
             if (cachedEntry != null && !string.IsNullOrWhiteSpace(cachedEntry.MainTextureAssetId))
             {
                 // If an older cache stored a non-diffuse slot (e.g. _BaseEyeHighlightMap or _MaskTexture),
@@ -1832,14 +2084,15 @@ public partial class MainWindow
                     return null;
                 }
 
-                var mainHandle = assetsManager.ProjectIndex.GetHandle(cachedEntry.MainTextureAssetId);
-                if (mainHandle != null && ResolveSemanticRelationHandleForPreview(mainHandle) is Texture2D mainTex)
+                var mainHandle = Host.AssetsManager.ProjectIndex.GetHandle(cachedEntry.MainTextureAssetId);
+                if (mainHandle != null && Host.ResolveSemanticRelationHandleForPreview(mainHandle) is Texture2D mainTex)
                 {
-                    lock (previewCacheLock)
+                    lock (Host.PreviewCacheLock)
                     {
-                        materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
-                        materialMainTextureCache[material] = mainTex;
+                        var mainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+                        mainTextureCache[material] = mainTex;
                     }
+
                     return mainTex;
                 }
             }
@@ -1868,16 +2121,16 @@ public partial class MainWindow
         string materialAssetId,
         string? slotName)
     {
-        var textureIds = _sqliteCache.LoadMaterialTextureAssetIds(folderPath, signature, materialAssetId, slotName);
+        var textureIds = Host.SqliteCache.LoadMaterialTextureAssetIds(folderPath, signature, materialAssetId, slotName);
         foreach (var textureId in textureIds)
         {
-            var handle = assetsManager.ProjectIndex.GetHandle(textureId);
+            var handle = Host.AssetsManager.ProjectIndex.GetHandle(textureId);
             if (handle == null)
             {
                 continue;
             }
 
-            var asset = ResolveSemanticRelationHandleForPreview(handle);
+            var asset = Host.ResolveSemanticRelationHandleForPreview(handle);
             if (asset is not Texture2D texture)
             {
                 continue;
@@ -1885,18 +2138,18 @@ public partial class MainWindow
 
             if (string.IsNullOrEmpty(slotName))
             {
-                lock (previewCacheLock)
+                lock (Host.PreviewCacheLock)
                 {
-                    materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
-                    materialMainTextureCache[cacheMaterial] = texture;
+                    var mainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+                    mainTextureCache[cacheMaterial] = texture;
                 }
             }
             else
             {
-                lock (previewCacheLock)
+                lock (Host.PreviewCacheLock)
                 {
-                    materialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
-                    materialTextureSlotsCache.SetSlot(cacheMaterial, slotName, texture);
+                    var slotsCache = Host.MaterialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
+                    slotsCache.SetSlot(cacheMaterial, slotName, texture);
                 }
             }
 
@@ -1906,7 +2159,7 @@ public partial class MainWindow
         return null;
     }
 
-    private string GetMaterialParentAssetIdForSemanticCache(Material material)
+    public string GetMaterialParentAssetIdForSemanticCache(Material material)
     {
         if (material.assetsFile == null || material.m_Parent == null || material.m_Parent.IsNull)
         {
@@ -1924,14 +2177,14 @@ public partial class MainWindow
 
     private void IndexMaterialTextures(Material material)
     {
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            materialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
-            materialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
-            materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+            Host.MaterialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
+            var slotsCache = Host.MaterialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
+            var mainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
 
-            if (materialTextureSlotsCache.ContainsKey(material)
-                && materialMainTextureCache.TryGetValue(material, out var existingMain)
+            if (slotsCache.ContainsKey(material)
+                && mainTextureCache.TryGetValue(material, out var existingMain)
                 && existingMain != null)
             {
                 return;
@@ -1940,132 +2193,130 @@ public partial class MainWindow
 
         var displayMaterial = ResolveMaterialForPreview(material) ?? material;
         Dictionary<string, Texture2D?>? slots;
-        Texture2D? mainTexture;
+        Texture2D? mainTexture = null;
         bool hasDisplayMain = false;
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            materialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
-            materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
-            hasDisplayMain = materialTextureSlotsCache.TryGetLiveSlots(displayMaterial, out slots)
-                && materialMainTextureCache.TryGetValue(displayMaterial, out mainTexture)
+            var slotsCache = Host.MaterialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
+            var mainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+            hasDisplayMain = slotsCache.TryGetLiveSlots(displayMaterial, out slots)
+                && mainTextureCache.TryGetValue(displayMaterial, out mainTexture)
                 && mainTexture != null;
         }
 
         if (!hasDisplayMain)
         {
             slots ??= new Dictionary<string, Texture2D?>(StringComparer.OrdinalIgnoreCase);
-            var texEnvs = displayMaterial.m_SavedProperties?.m_TexEnvs ?? Array.Empty<KeyValuePair<string, UnityTexEnv>>();
-            mainTexture = null;
+            mainTexture = ResolveMainDiffuseTextureForMaterial(displayMaterial, slots);
 
-            // Resolve candidate diffuse slots in priority order and stop as soon as the main diffuse texture resolves,
-            // preventing unnecessary external bundle loads for non-diffuse normal/mask/highlight/matcap maps.
-            foreach (var preferredSlot in MaterialPreviewBuilder.PreferredTextureSlots)
+            lock (Host.PreviewCacheLock)
             {
-                for (int i = 0; i < texEnvs.Length; i++)
-                {
-                    var texEnv = texEnvs[i];
-                    if (!string.Equals(texEnv.Key, preferredSlot, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    var textureRef = texEnv.Value?.m_Texture;
-                    if (textureRef == null || textureRef.IsNull)
-                    {
-                        slots[texEnv.Key] = null;
-                        continue;
-                    }
-
-                    if (!slots.TryGetValue(texEnv.Key, out var resolvedTex) || resolvedTex == null)
-                    {
-                        resolvedTex = ResolveTexturePPtrForPreview(displayMaterial, textureRef);
-                        slots[texEnv.Key] = resolvedTex;
-                    }
-
-                    if (resolvedTex != null)
-                    {
-                        mainTexture = resolvedTex;
-                        break;
-                    }
-                }
-
-                if (mainTexture != null)
-                {
-                    break;
-                }
-            }
-
-            if (mainTexture == null)
-            {
-                for (int i = 0; i < texEnvs.Length; i++)
-                {
-                    var texEnv = texEnvs[i];
-                    if (string.IsNullOrWhiteSpace(texEnv.Key) || MaterialPreviewBuilder.IsNonDiffuseTextureSlot(texEnv.Key))
-                    {
-                        continue;
-                    }
-
-                    var textureRef = texEnv.Value?.m_Texture;
-                    if (textureRef == null || textureRef.IsNull)
-                    {
-                        slots[texEnv.Key] = null;
-                        continue;
-                    }
-
-                    if (!slots.TryGetValue(texEnv.Key, out var resolvedTex) || resolvedTex == null)
-                    {
-                        resolvedTex = ResolveTexturePPtrForPreview(displayMaterial, textureRef);
-                        slots[texEnv.Key] = resolvedTex;
-                    }
-
-                    if (resolvedTex != null)
-                    {
-                        mainTexture = resolvedTex;
-                        break;
-                    }
-                }
-            }
-
-            lock (previewCacheLock)
-            {
-                materialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
-                materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
-                materialTextureSlotsCache.SetSlots(displayMaterial, slots);
-                materialMainTextureCache[displayMaterial] = mainTexture;
+                var slotsCache = Host.MaterialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
+                var mainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+                slotsCache.SetSlots(displayMaterial, slots);
+                mainTextureCache[displayMaterial] = mainTexture;
             }
         }
 
         if (!ReferenceEquals(displayMaterial, material))
         {
-            lock (previewCacheLock)
+            lock (Host.PreviewCacheLock)
             {
-                materialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
-                materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
-                materialTextureSlotsCache.CopySlots(displayMaterial, material);
-                materialMainTextureCache[material] = materialMainTextureCache[displayMaterial];
+                var slotsCache = Host.MaterialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
+                var mainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+                slotsCache.CopySlots(displayMaterial, material);
+                mainTextureCache[material] = mainTextureCache[displayMaterial];
             }
         }
     }
 
-    private Texture2D? ResolveTexturePPtr(Material material, PPtr<Texture> textureRef)
+    private Texture2D? ResolveMainDiffuseTextureForMaterial(
+        Material displayMaterial,
+        Dictionary<string, Texture2D?> slots)
+    {
+        var texEnvs = displayMaterial.m_SavedProperties?.m_TexEnvs ?? Array.Empty<KeyValuePair<string, UnityTexEnv>>();
+
+        // Resolve candidate diffuse slots in priority order and stop as soon as the main diffuse texture resolves,
+        // preventing unnecessary external bundle loads for non-diffuse normal/mask/highlight/matcap maps.
+        foreach (var preferredSlot in MaterialPreviewBuilder.PreferredTextureSlots)
+        {
+            for (int i = 0; i < texEnvs.Length; i++)
+            {
+                var texEnv = texEnvs[i];
+                if (!string.Equals(texEnv.Key, preferredSlot, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var textureRef = texEnv.Value?.m_Texture;
+                if (textureRef == null || textureRef.IsNull)
+                {
+                    slots[texEnv.Key] = null;
+                    continue;
+                }
+
+                if (!slots.TryGetValue(texEnv.Key, out var resolvedTex) || resolvedTex == null)
+                {
+                    resolvedTex = ResolveTexturePPtrForPreview(displayMaterial, textureRef);
+                    slots[texEnv.Key] = resolvedTex;
+                }
+
+                if (resolvedTex != null)
+                {
+                    return resolvedTex;
+                }
+            }
+        }
+
+        for (int i = 0; i < texEnvs.Length; i++)
+        {
+            var texEnv = texEnvs[i];
+            if (string.IsNullOrWhiteSpace(texEnv.Key) || MaterialPreviewBuilder.IsNonDiffuseTextureSlot(texEnv.Key))
+            {
+                continue;
+            }
+
+            var textureRef = texEnv.Value?.m_Texture;
+            if (textureRef == null || textureRef.IsNull)
+            {
+                slots[texEnv.Key] = null;
+                continue;
+            }
+
+            if (!slots.TryGetValue(texEnv.Key, out var resolvedTex) || resolvedTex == null)
+            {
+                resolvedTex = ResolveTexturePPtrForPreview(displayMaterial, textureRef);
+                slots[texEnv.Key] = resolvedTex;
+            }
+
+            if (resolvedTex != null)
+            {
+                return resolvedTex;
+            }
+        }
+
+        return null;
+    }
+
+    public Texture2D? ResolveTexturePPtr(Material material, PPtr<Texture> textureRef)
     {
         return ResolveTexturePPtrForPreview(material, textureRef);
     }
 
-    private Texture2D? ResolveTexturePPtrForPreview(Material material, PPtr<Texture> textureRef)
+    public Texture2D? ResolveTexturePPtrForPreview(Material material, PPtr<Texture> textureRef)
     {
         if (textureRef == null || textureRef.IsNull)
         {
             return null;
         }
 
-        var directTexture = ResolveTexturePPtrBackground(material, textureRef);
+        var directTexture = SemanticGraphService.ResolveTexturePPtrBackground(material, textureRef);
         if (directTexture != null)
         {
             return directTexture;
         }
 
-        if (!assetsManager.LazyLoading || material.assetsFile == null)
+        if (!Host.AssetsManager.LazyLoading || material.assetsFile == null)
         {
             return null;
         }
@@ -2076,28 +2327,31 @@ public partial class MainWindow
             return null;
         }
 
-        return ResolveSemanticRelationHandleForPreview(handle) as Texture2D;
+        return Host.ResolveSemanticRelationHandleForPreview(handle) as Texture2D;
     }
 
-    private AssetHandle? FindTextureHandleForPPtr(Material material, PPtr<Texture> textureRef) =>
+    public AssetHandle? FindTextureHandleForPPtr(Material material, PPtr<Texture> textureRef) =>
         FindPreviewHandle(material.assetsFile, textureRef, ClassIDType.Texture2D);
 
-    private AssetHandle? FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> materialRef) =>
+    public AssetHandle? FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> materialRef) =>
         FindPreviewHandle(owner?.assetsFile, materialRef, ClassIDType.Material);
 
     private AssetHandle? FindPreviewHandle<T>(SerializedFile? owner, PPtr<T>? reference, ClassIDType expectedType)
         where T : AssetStudio.Object
     {
         if (owner == null || reference == null || reference.IsNull)
+        {
             return null;
+        }
+
         string id = reference.TryGetAssetsFile(out var target)
             ? AssetHandle.BuildUniqueID(target, reference.m_PathID)
             : Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(owner, reference.m_FileID, reference.m_PathID).AssetUniqueId;
-        var handle = assetsManager.ProjectIndex.GetHandle(id);
+        var handle = Host.AssetsManager.ProjectIndex.GetHandle(id);
         return handle?.Type == expectedType ? handle : null;
     }
 
-    private static void AddCandidateFileName(HashSet<string> candidates, string? fileNameOrPath)
+    public static void AddCandidateFileName(HashSet<string> candidates, string? fileNameOrPath)
     {
         if (string.IsNullOrWhiteSpace(fileNameOrPath))
         {
@@ -2112,13 +2366,43 @@ public partial class MainWindow
         }
     }
 
+    public global::OpenTK.Mathematics.Vector4 GetMeshMaterialBaseColor(Material? material)
+    {
+        var displayMaterial = material == null ? null : ResolveMaterialForPreview(material) ?? material;
+        var colors = displayMaterial?.m_SavedProperties?.m_Colors;
+        if (colors == null || colors.Length == 0)
+        {
+            return global::OpenTK.Mathematics.Vector4.One;
+        }
+
+        string[] preferredNames = { "_BaseColor", "_Color", "_TintColor", "_MainColor", "Color" };
+        foreach (var preferred in preferredNames)
+        {
+            var match = colors.FirstOrDefault(x => string.Equals(x.Key, preferred, StringComparison.OrdinalIgnoreCase));
+            if (!string.IsNullOrEmpty(match.Key))
+            {
+                return MeshPreviewGeometryHelpers.ToPreviewTint(match.Value);
+            }
+        }
+
+        var fallback = colors.FirstOrDefault(x =>
+            !string.IsNullOrEmpty(x.Key)
+            && x.Key.Contains("color", StringComparison.OrdinalIgnoreCase)
+            && !x.Key.Contains("emission", StringComparison.OrdinalIgnoreCase)
+            && !x.Key.Contains("spec", StringComparison.OrdinalIgnoreCase));
+
+        return string.IsNullOrEmpty(fallback.Key)
+            ? global::OpenTK.Mathematics.Vector4.One
+            : MeshPreviewGeometryHelpers.ToPreviewTint(fallback.Value);
+    }
+
     private static bool IsMaterialHandleForPath(AssetHandle? handle, long pathId)
     {
         return handle != null && handle.PathID == pathId && handle.Type == ClassIDType.Material;
     }
 
-    private static int ScoreMaterials(List<Material?> mats)
+    public static int ScoreMaterials(List<Material?> mats)
     {
-        return ScoreMaterialsStatic(mats);
+        return SemanticGraphService.ScoreMaterialsStatic(mats);
     }
 }

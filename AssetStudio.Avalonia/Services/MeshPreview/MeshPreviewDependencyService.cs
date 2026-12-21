@@ -1,529 +1,28 @@
-using AssetStudio;
-using AssetStudio.Avalonia.Services;
+#nullable enable
 using System;
-using System.Collections;
 using System.Collections.Generic;
-using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio;
+using AssetStudio.Avalonia.Services;
 
-namespace AssetStudio.Avalonia;
+namespace AssetStudio.Avalonia.Services.MeshPreview;
 
-internal sealed class WeakPreviewTargetBox<T> where T : class
+internal sealed partial class MeshPreviewDependencyService
 {
-    public static readonly WeakPreviewTargetBox<T> ExplicitNull = new(null, isExplicitNull: true);
+    private readonly IMeshPreviewServices _services;
 
-    private readonly WeakReference<T>? _weakRef;
-    public bool IsExplicitNull { get; }
-
-    private WeakPreviewTargetBox(T? target, bool isExplicitNull)
+    public MeshPreviewDependencyService(IMeshPreviewServices services)
     {
-        IsExplicitNull = isExplicitNull;
-        _weakRef = target != null ? new WeakReference<T>(target) : null;
+        ArgumentNullException.ThrowIfNull(services);
+        _services = services;
     }
 
-    public static WeakPreviewTargetBox<T> Create(T? target)
-    {
-        return target == null ? ExplicitNull : new WeakPreviewTargetBox<T>(target, isExplicitNull: false);
-    }
+    private IMeshPreviewHost Host => _services.Host;
 
-    public bool TryGetTarget(out T? target)
-    {
-        if (IsExplicitNull)
-        {
-            target = null;
-            return true;
-        }
-
-        if (_weakRef != null && _weakRef.TryGetTarget(out var live))
-        {
-            target = live;
-            return true;
-        }
-
-        target = null;
-        return false;
-    }
-}
-
-internal sealed class WeakPreviewValueCache<TKey, TValue>
-    where TKey : class
-    where TValue : class
-{
-    private readonly ConditionalWeakTable<TKey, TValue> _table = new();
-
-    public bool TryGetValue(TKey key, [NotNullWhen(true)] out TValue? value)
-    {
-        if (key == null)
-        {
-            value = null;
-            return false;
-        }
-
-        return _table.TryGetValue(key, out value);
-    }
-
-    public TValue this[TKey key]
-    {
-        set => _table.AddOrUpdate(key, value);
-    }
-
-    public bool Remove(TKey key) => key != null && _table.Remove(key);
-
-    [return: NotNullIfNotNull(nameof(source))]
-    public static implicit operator WeakPreviewValueCache<TKey, TValue>?(Dictionary<TKey, TValue>? source)
-    {
-        if (source == null)
-        {
-            return null;
-        }
-
-        var cache = new WeakPreviewValueCache<TKey, TValue>();
-        foreach (var entry in source)
-        {
-            if (entry.Key != null && entry.Value != null)
-            {
-                cache._table.AddOrUpdate(entry.Key, entry.Value);
-            }
-        }
-
-        return cache;
-    }
-}
-
-internal sealed class WeakPreviewObjectCache<TKey, TValue> : IEnumerable<KeyValuePair<TKey, TValue?>>
-    where TKey : class
-    where TValue : class
-{
-    private readonly ConditionalWeakTable<TKey, WeakPreviewTargetBox<TValue>> _table = new();
-
-    public bool TryGetValue(TKey key, out TValue? value)
-    {
-        if (key == null || !_table.TryGetValue(key, out var box))
-        {
-            value = null;
-            return false;
-        }
-
-        if (box.TryGetTarget(out value))
-        {
-            return true;
-        }
-
-        _table.Remove(key);
-        value = null;
-        return false;
-    }
-
-    public TValue? this[TKey key]
-    {
-        get => TryGetValue(key, out var value) ? value : null;
-        set
-        {
-            if (key != null)
-            {
-                _table.AddOrUpdate(key, WeakPreviewTargetBox<TValue>.Create(value));
-            }
-        }
-    }
-
-    public bool TryAdd(TKey key, TValue? value)
-    {
-        if (key == null || TryGetValue(key, out _))
-        {
-            return false;
-        }
-
-        _table.AddOrUpdate(key, WeakPreviewTargetBox<TValue>.Create(value));
-        return true;
-    }
-
-    public bool Remove(TKey key) => key != null && _table.Remove(key);
-
-    public int Count
-    {
-        get
-        {
-            int count = 0;
-            foreach (var entry in _table)
-            {
-                if (entry.Value.TryGetTarget(out _))
-                {
-                    count++;
-                }
-            }
-
-            return count;
-        }
-    }
-
-    public IEnumerator<KeyValuePair<TKey, TValue?>> GetEnumerator()
-    {
-        foreach (var entry in _table)
-        {
-            if (entry.Value.TryGetTarget(out var target))
-            {
-                yield return new KeyValuePair<TKey, TValue?>(entry.Key, target);
-            }
-        }
-    }
-
-    IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
-
-    [return: NotNullIfNotNull(nameof(source))]
-    public static implicit operator WeakPreviewObjectCache<TKey, TValue>?(Dictionary<TKey, TValue?>? source)
-    {
-        if (source == null)
-        {
-            return null;
-        }
-
-        var cache = new WeakPreviewObjectCache<TKey, TValue>();
-        foreach (var entry in source)
-        {
-            if (entry.Key != null)
-            {
-                cache._table.AddOrUpdate(entry.Key, WeakPreviewTargetBox<TValue>.Create(entry.Value));
-            }
-        }
-
-        return cache;
-    }
-}
-
-internal sealed class WeakPreviewNullableListCache<TKey, TItem>
-    where TKey : class
-    where TItem : class
-{
-    private readonly ConditionalWeakTable<TKey, WeakReference<TItem>?[]> _table = new();
-
-    public bool TryGetValue(TKey key, [NotNullWhen(true)] out List<TItem?>? value)
-    {
-        if (key == null || !_table.TryGetValue(key, out var weakItems))
-        {
-            value = null;
-            return false;
-        }
-
-        var list = new List<TItem?>(weakItems.Length);
-        for (int i = 0; i < weakItems.Length; i++)
-        {
-            var weakRef = weakItems[i];
-            if (weakRef == null)
-            {
-                list.Add(null);
-            }
-            else if (weakRef.TryGetTarget(out var target))
-            {
-                list.Add(target);
-            }
-            else
-            {
-                // An item in the cached list was evicted and collected; miss cleanly so caller re-resolves.
-                _table.Remove(key);
-                value = null;
-                return false;
-            }
-        }
-
-        value = list;
-        return true;
-    }
-
-    public List<TItem?> this[TKey key]
-    {
-        set
-        {
-            if (key == null)
-            {
-                return;
-            }
-
-            if (value == null || value.Count == 0)
-            {
-                _table.AddOrUpdate(key, Array.Empty<WeakReference<TItem>?>());
-                return;
-            }
-
-            var weakItems = new WeakReference<TItem>?[value.Count];
-            for (int i = 0; i < value.Count; i++)
-            {
-                var item = value[i];
-                weakItems[i] = item != null ? new WeakReference<TItem>(item) : null;
-            }
-
-            _table.AddOrUpdate(key, weakItems);
-        }
-    }
-
-    public bool Remove(TKey key) => key != null && _table.Remove(key);
-
-    [return: NotNullIfNotNull(nameof(source))]
-    public static implicit operator WeakPreviewNullableListCache<TKey, TItem>?(Dictionary<TKey, List<TItem?>>? source)
-    {
-        if (source == null)
-        {
-            return null;
-        }
-
-        var cache = new WeakPreviewNullableListCache<TKey, TItem>();
-        foreach (var entry in source)
-        {
-            if (entry.Key != null && entry.Value != null)
-            {
-                cache[entry.Key] = entry.Value;
-            }
-        }
-
-        return cache;
-    }
-}
-
-internal sealed class WeakPreviewObjectListCache<TKey, TItem>
-    where TKey : class
-    where TItem : class
-{
-    private readonly ConditionalWeakTable<TKey, List<WeakReference<TItem>>> _table = new();
-
-    public bool TryGetValue(TKey key, [NotNullWhen(true)] out List<TItem>? value)
-    {
-        if (key == null || !_table.TryGetValue(key, out var weakList))
-        {
-            value = null;
-            return false;
-        }
-
-        if (weakList.Count == 0)
-        {
-            value = new List<TItem>();
-            return true;
-        }
-
-        var result = new List<TItem>(weakList.Count);
-        for (int i = 0; i < weakList.Count; i++)
-        {
-            if (weakList[i].TryGetTarget(out var target))
-            {
-                result.Add(target);
-            }
-            else
-            {
-                _table.Remove(key);
-                value = null;
-                return false;
-            }
-        }
-
-        value = result;
-        return true;
-    }
-
-    public List<TItem> this[TKey key]
-    {
-        set
-        {
-            if (key == null)
-            {
-                return;
-            }
-
-            var weakList = new List<WeakReference<TItem>>(value?.Count ?? 0);
-            if (value != null)
-            {
-                for (int i = 0; i < value.Count; i++)
-                {
-                    if (value[i] != null)
-                    {
-                        weakList.Add(new WeakReference<TItem>(value[i]));
-                    }
-                }
-            }
-
-            _table.AddOrUpdate(key, weakList);
-        }
-    }
-
-    public void AddUnique(TKey key, TItem item, Func<TItem, TItem, bool> equals)
-    {
-        if (key == null || item == null)
-        {
-            return;
-        }
-
-        if (TryGetValue(key, out var existing))
-        {
-            for (int i = 0; i < existing.Count; i++)
-            {
-                if (equals(existing[i], item))
-                {
-                    return;
-                }
-            }
-
-            existing.Add(item);
-            this[key] = existing;
-            return;
-        }
-
-        this[key] = new List<TItem> { item };
-    }
-
-    public bool Remove(TKey key) => key != null && _table.Remove(key);
-}
-
-internal sealed class WeakPreviewTextureSlotsCache
-{
-    private readonly ConditionalWeakTable<Material, Dictionary<string, WeakPreviewTargetBox<Texture2D>>> _table = new();
-
-    public bool ContainsKey(Material material) => material != null && _table.TryGetValue(material, out _);
-
-    public bool TryGetSlot(Material material, string slotName, out Texture2D? texture, out bool slotExists)
-    {
-        texture = null;
-        slotExists = false;
-        if (material == null || string.IsNullOrEmpty(slotName) || !_table.TryGetValue(material, out var slots))
-        {
-            return false;
-        }
-
-        lock (slots)
-        {
-            if (!slots.TryGetValue(slotName, out var box))
-            {
-                return false;
-            }
-
-            if (box.TryGetTarget(out texture))
-            {
-                slotExists = true;
-                return true;
-            }
-
-            slots.Remove(slotName);
-            return false;
-        }
-    }
-
-    public void SetSlot(Material material, string slotName, Texture2D? texture)
-    {
-        if (material == null || string.IsNullOrEmpty(slotName))
-        {
-            return;
-        }
-
-        var slots = _table.GetValue(
-            material,
-            static _ => new Dictionary<string, WeakPreviewTargetBox<Texture2D>>(StringComparer.OrdinalIgnoreCase));
-        lock (slots)
-        {
-            slots[slotName] = WeakPreviewTargetBox<Texture2D>.Create(texture);
-        }
-    }
-
-    public bool TryGetLiveSlots(Material material, [NotNullWhen(true)] out Dictionary<string, Texture2D?>? result)
-    {
-        result = null;
-        if (material == null || !_table.TryGetValue(material, out var slots))
-        {
-            return false;
-        }
-
-        var snapshot = new Dictionary<string, Texture2D?>(StringComparer.OrdinalIgnoreCase);
-        lock (slots)
-        {
-            List<string>? deadKeys = null;
-            foreach (var entry in slots)
-            {
-                if (entry.Value.TryGetTarget(out var target))
-                {
-                    snapshot[entry.Key] = target;
-                }
-                else
-                {
-                    (deadKeys ??= new List<string>()).Add(entry.Key);
-                }
-            }
-
-            if (deadKeys != null)
-            {
-                for (int i = 0; i < deadKeys.Count; i++)
-                {
-                    slots.Remove(deadKeys[i]);
-                }
-            }
-        }
-
-        result = snapshot;
-        return true;
-    }
-
-    public void SetSlots(Material material, Dictionary<string, Texture2D?> slots)
-    {
-        if (material == null)
-        {
-            return;
-        }
-
-        var mapped = new Dictionary<string, WeakPreviewTargetBox<Texture2D>>(slots?.Count ?? 0, StringComparer.OrdinalIgnoreCase);
-        if (slots != null)
-        {
-            foreach (var entry in slots)
-            {
-                mapped[entry.Key] = WeakPreviewTargetBox<Texture2D>.Create(entry.Value);
-            }
-        }
-
-        _table.AddOrUpdate(material, mapped);
-    }
-
-    public void CopySlots(Material source, Material target)
-    {
-        if (source == null || target == null || ReferenceEquals(source, target))
-        {
-            return;
-        }
-
-        if (!_table.TryGetValue(source, out var sourceSlots))
-        {
-            return;
-        }
-
-        Dictionary<string, WeakPreviewTargetBox<Texture2D>> clone;
-        lock (sourceSlots)
-        {
-            clone = new Dictionary<string, WeakPreviewTargetBox<Texture2D>>(sourceSlots, StringComparer.OrdinalIgnoreCase);
-        }
-
-        _table.AddOrUpdate(target, clone);
-    }
-
-    [return: NotNullIfNotNull(nameof(source))]
-    public static implicit operator WeakPreviewTextureSlotsCache?(Dictionary<Material, Dictionary<string, Texture2D?>>? source)
-    {
-        if (source == null)
-        {
-            return null;
-        }
-
-        var cache = new WeakPreviewTextureSlotsCache();
-        foreach (var entry in source)
-        {
-            if (entry.Key != null && entry.Value != null)
-            {
-                cache.SetSlots(entry.Key, entry.Value);
-            }
-        }
-
-        return cache;
-    }
-}
-
-public partial class MainWindow
-{
-    internal static List<ObjectInfo> CollectOffsetSortedObjectInfos(
+    public static List<ObjectInfo> CollectOffsetSortedObjectInfos(
         SerializedFile sourceFile,
         Func<ClassIDType, bool> predicate)
     {
@@ -561,7 +60,7 @@ public partial class MainWindow
         return result;
     }
 
-    internal static AssetStudio.Object? ReadEphemeralObject(
+    public static AssetStudio.Object? ReadEphemeralObject(
         SerializedFile sourceFile,
         FileReader localReader,
         ObjectInfo info,
@@ -592,7 +91,7 @@ public partial class MainWindow
         }
     }
 
-    internal static T? ReadEphemeralLocalObject<T>(
+    public static T? ReadEphemeralLocalObject<T>(
         SerializedFile sourceFile,
         FileReader localReader,
         long pathId,
@@ -629,7 +128,7 @@ public partial class MainWindow
         return ReadEphemeralObject(sourceFile, localReader, info, useLightweight) as T;
     }
 
-    private static bool TryPPtrMatchTarget(
+    public static bool TryPPtrMatchTarget(
         SerializedFile ownerFile,
         int fileId,
         long pathId,
@@ -688,9 +187,9 @@ public partial class MainWindow
 
         try
         {
-            RemovePendingFileFromProgressiveQueue(sourcePath);
-            assetsManager.LoadFilesForPreview(sourcePath);
-            assetsManager.WaitForAssetsFileLoaded(sibling ?? external.fileName, 5000);
+            Host.RemovePendingFileFromProgressiveQueue(sourcePath);
+            Host.AssetsManager.LoadFilesForPreview(sourcePath);
+            Host.AssetsManager.WaitForAssetsFileLoaded(sibling ?? external.fileName, 5000);
             if (TryGetLoadedExternalFile(external, sibling, out loadedExternalFile))
             {
                 return loadedExternalFile;
@@ -698,13 +197,13 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Failed to load external preview source {Path.GetFileName(sourcePath)}: {ex.Message}");
+            Host.LogWarning($"Failed to load external preview source {Path.GetFileName(sourcePath)}: {ex.Message}");
         }
 
         return null;
     }
 
-    private T? ResolvePPtrOnDemandForPreview<T>(
+    public T? ResolvePPtrOnDemandForPreview<T>(
         SerializedFile? ownerFile,
         PPtr<T>? ptr,
         ClassIDType? expectedType = null,
@@ -721,77 +220,25 @@ public partial class MainWindow
 
         if (ptr.m_FileID == 0)
         {
-            if (ownerFile.TryGetObject(ptr.m_PathID, out var existingLocal))
-            {
-                return existingLocal as T;
-            }
-
-            if (assetsManager.ProjectIndex != null)
-            {
-                var localHandle = assetsManager.ProjectIndex.GetHandle(ownerFile, ptr.m_PathID)
-                    ?? assetsManager.ProjectIndex.GetHandle(AssetHandle.BuildUniqueID(ownerFile, ptr.m_PathID));
-                if (localHandle != null
-                    && (!expectedType.HasValue || localHandle.Type == expectedType.Value || localHandle.Type == ClassIDType.UnknownType))
-                {
-                    if (localHandle.SourceFile?.reader == null)
-                    {
-                        localHandle.SourceFile = ownerFile;
-                    }
-
-                    var activeReader = ReferenceEquals(localHandle.SourceFile, ownerFile) ? localReader : null;
-                    var resolved = assetsManager.ResolveHandle(localHandle, activeReader);
-                    if (resolved is T typedResolved)
-                    {
-                        ptr.ResetCache();
-                        return typedResolved;
-                    }
-                }
-            }
-
-            if (ptr.TryGet(out var fallbackLocal) && fallbackLocal != null)
-            {
-                return fallbackLocal;
-            }
-
-            return null;
+            return ResolveLocalPPtrOnDemandForPreview(ownerFile, ptr, expectedType, localReader);
         }
 
-        if (ptr.TryGetAssetsFile(out var alreadyLoadedTarget) && alreadyLoadedTarget != null)
+        if (TryResolveAlreadyLoadedExternalPPtr(ptr, expectedType, out var loadedTargetObj))
         {
-            if (alreadyLoadedTarget.TryGetObject(ptr.m_PathID, out var existingTarget))
-            {
-                return existingTarget as T;
-            }
-
-            var targetHandle = assetsManager.ProjectIndex?.GetHandle(alreadyLoadedTarget, ptr.m_PathID)
-                ?? assetsManager.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(alreadyLoadedTarget, ptr.m_PathID));
-            if (targetHandle != null
-                && (!expectedType.HasValue || targetHandle.Type == expectedType.Value || targetHandle.Type == ClassIDType.UnknownType))
-            {
-                if (targetHandle.SourceFile?.reader == null)
-                {
-                    targetHandle.SourceFile = alreadyLoadedTarget;
-                }
-
-                var resolved = assetsManager.ResolveHandle(targetHandle);
-                if (resolved is T typedResolved)
-                {
-                    ptr.ResetCache();
-                    return typedResolved;
-                }
-            }
+            return loadedTargetObj;
         }
 
-        if (assetsManager.ProjectIndex != null)
+        var projectIndex = Host.AssetsManager.ProjectIndex;
+        if (projectIndex != null)
         {
             var directRef = Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(ownerFile, ptr.m_FileID, ptr.m_PathID);
             if (!string.IsNullOrWhiteSpace(directRef.AssetUniqueId))
             {
-                var indexedHandle = assetsManager.ProjectIndex.GetHandle(directRef.AssetUniqueId);
+                var indexedHandle = projectIndex.GetHandle(directRef.AssetUniqueId);
                 if (indexedHandle != null
                     && (!expectedType.HasValue || indexedHandle.Type == expectedType.Value || indexedHandle.Type == ClassIDType.UnknownType))
                 {
-                    var resolved = ResolveSemanticRelationHandleForPreview(indexedHandle);
+                    var resolved = Host.ResolveSemanticRelationHandleForPreview(indexedHandle);
                     if (resolved is T typedResolved)
                     {
                         ptr.ResetCache();
@@ -803,42 +250,143 @@ public partial class MainWindow
 
         // Load ONLY the single external file referenced by ptr.m_FileID if it was not yet loaded.
         var loadedExternal = TryEnsureSingleExternalFileLoadedForPPtr(ownerFile, ptr.m_FileID, cancellationToken);
-        if (loadedExternal != null)
+        if (loadedExternal != null
+            && TryResolveFromLoadedExternalFile(loadedExternal, ptr, out var resolvedExternal))
         {
-            ptr.ResetCache();
-            if (loadedExternal.TryGetObject(ptr.m_PathID, out var extObj))
-            {
-                return extObj as T;
-            }
-
-            var extHandle = assetsManager.ProjectIndex?.GetHandle(loadedExternal, ptr.m_PathID)
-                ?? assetsManager.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(loadedExternal, ptr.m_PathID));
-            if (extHandle != null)
-            {
-                if (extHandle.SourceFile?.reader == null)
-                {
-                    extHandle.SourceFile = loadedExternal;
-                }
-
-                if (assetsManager.ResolveHandle(extHandle) is T resolvedExt)
-                {
-                    ptr.ResetCache();
-                    return resolvedExt;
-                }
-            }
-
-            if (ptr.TryGet(out var extFallback) && extFallback != null)
-            {
-                return extFallback;
-            }
+            return resolvedExternal;
         }
 
         return ptr.TryGet(out var finalTry) ? finalTry : null;
     }
 
-    private void EnsureMeshPreviewDependenciesLoaded(Mesh mesh, CancellationToken cancellationToken = default)
+    private T? ResolveLocalPPtrOnDemandForPreview<T>(
+        SerializedFile ownerFile,
+        PPtr<T> ptr,
+        ClassIDType? expectedType,
+        FileReader? localReader)
+        where T : AssetStudio.Object
     {
-        if (!assetsManager.LazyLoading || mesh.assetsFile == null)
+        if (ownerFile.TryGetObject(ptr.m_PathID, out var existingLocal))
+        {
+            return existingLocal as T;
+        }
+
+        var projectIndex = Host.AssetsManager.ProjectIndex;
+        if (projectIndex != null)
+        {
+            var localHandle = projectIndex.GetHandle(ownerFile, ptr.m_PathID)
+                ?? projectIndex.GetHandle(AssetHandle.BuildUniqueID(ownerFile, ptr.m_PathID));
+            if (localHandle != null
+                && (!expectedType.HasValue || localHandle.Type == expectedType.Value || localHandle.Type == ClassIDType.UnknownType))
+            {
+                if (localHandle.SourceFile?.reader == null)
+                {
+                    localHandle.SourceFile = ownerFile;
+                }
+
+                var activeReader = ReferenceEquals(localHandle.SourceFile, ownerFile) ? localReader : null;
+                var resolved = Host.AssetsManager.ResolveHandle(localHandle, activeReader);
+                if (resolved is T typedResolved)
+                {
+                    ptr.ResetCache();
+                    return typedResolved;
+                }
+            }
+        }
+
+        if (ptr.TryGet(out var fallbackLocal) && fallbackLocal != null)
+        {
+            return fallbackLocal;
+        }
+
+        return null;
+    }
+
+    private bool TryResolveAlreadyLoadedExternalPPtr<T>(
+        PPtr<T> ptr,
+        ClassIDType? expectedType,
+        out T? resolved)
+        where T : AssetStudio.Object
+    {
+        resolved = null;
+        if (!ptr.TryGetAssetsFile(out var alreadyLoadedTarget) || alreadyLoadedTarget == null)
+        {
+            return false;
+        }
+
+        if (alreadyLoadedTarget.TryGetObject(ptr.m_PathID, out var existingTarget))
+        {
+            resolved = existingTarget as T;
+            return true;
+        }
+
+        var projectIndex = Host.AssetsManager.ProjectIndex;
+        var targetHandle = projectIndex?.GetHandle(alreadyLoadedTarget, ptr.m_PathID)
+            ?? projectIndex?.GetHandle(AssetHandle.BuildUniqueID(alreadyLoadedTarget, ptr.m_PathID));
+        if (targetHandle != null
+            && (!expectedType.HasValue || targetHandle.Type == expectedType.Value || targetHandle.Type == ClassIDType.UnknownType))
+        {
+            if (targetHandle.SourceFile?.reader == null)
+            {
+                targetHandle.SourceFile = alreadyLoadedTarget;
+            }
+
+            var resolvedObj = Host.AssetsManager.ResolveHandle(targetHandle);
+            if (resolvedObj is T typedResolved)
+            {
+                ptr.ResetCache();
+                resolved = typedResolved;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private bool TryResolveFromLoadedExternalFile<T>(
+        SerializedFile loadedExternal,
+        PPtr<T> ptr,
+        out T? resolved)
+        where T : AssetStudio.Object
+    {
+        resolved = null;
+        ptr.ResetCache();
+        if (loadedExternal.TryGetObject(ptr.m_PathID, out var extObj))
+        {
+            resolved = extObj as T;
+            return true;
+        }
+
+        var projectIndex = Host.AssetsManager.ProjectIndex;
+        var extHandle = projectIndex?.GetHandle(loadedExternal, ptr.m_PathID)
+            ?? projectIndex?.GetHandle(AssetHandle.BuildUniqueID(loadedExternal, ptr.m_PathID));
+        if (extHandle != null)
+        {
+            if (extHandle.SourceFile?.reader == null)
+            {
+                extHandle.SourceFile = loadedExternal;
+            }
+
+            if (Host.AssetsManager.ResolveHandle(extHandle) is T resolvedExt)
+            {
+                ptr.ResetCache();
+                resolved = resolvedExt;
+                return true;
+            }
+        }
+
+        if (ptr.TryGet(out var extFallback) && extFallback != null)
+        {
+            resolved = extFallback;
+            return true;
+        }
+
+        return false;
+    }
+
+    public void EnsureMeshPreviewDependenciesLoaded(Mesh mesh, CancellationToken cancellationToken = default)
+    {
+        if (!Host.AssetsManager.LazyLoading || mesh.assetsFile == null)
         {
             return;
         }
@@ -846,8 +394,9 @@ public partial class MainWindow
         cancellationToken.ThrowIfCancellationRequested();
 
         bool hasCachedMaterials = false;
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
+            var meshToMaterialsCache = Host.MeshToMaterialsCache;
             hasCachedMaterials = meshToMaterialsCache != null
                 && meshToMaterialsCache.TryGetValue(mesh, out var cachedMats)
                 && cachedMats != null
@@ -858,13 +407,13 @@ public partial class MainWindow
         {
             // Zero-limit, zero-retention streaming scan over 100% of local renderers without dumping
             // unrelated GameObjects/Transforms into SerializedFile.Objects or LruCache.
-            TryResolveMaterialsFromLocalRenderersForPreview(mesh, cancellationToken: cancellationToken);
+            _services.Materials.TryResolveMaterialsFromLocalRenderersForPreview(mesh, cancellationToken: cancellationToken);
         }
     }
 
-    private void EnsureMaterialPreviewDependenciesLoaded(Material material, CancellationToken cancellationToken = default)
+    public void EnsureMaterialPreviewDependenciesLoaded(Material material, CancellationToken cancellationToken = default)
     {
-        if (!assetsManager.LazyLoading || material.assetsFile == null)
+        if (!Host.AssetsManager.LazyLoading || material.assetsFile == null)
         {
             return;
         }
@@ -877,23 +426,7 @@ public partial class MainWindow
         var localReaders = new Dictionary<SerializedFile, FileReader>(ReferenceEqualityComparer.Instance);
         try
         {
-            FileReader? GetOrCloneLocalReader(SerializedFile? sf)
-            {
-                if (sf?.reader == null)
-                {
-                    return null;
-                }
-
-                if (!localReaders.TryGetValue(sf, out var cloned))
-                {
-                    cloned = sf.reader.Clone();
-                    localReaders[sf] = cloned;
-                }
-
-                return cloned;
-            }
-
-            var current = material;
+            Material? current = material;
             while (current != null && current.assetsFile != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -903,69 +436,16 @@ public partial class MainWindow
                     break;
                 }
 
-                var texEnvs = current.m_SavedProperties?.m_TexEnvs;
-                if (texEnvs != null && texEnvs.Length > 0)
-                {
-                    var seenPtrs = new HashSet<(int FileId, long PathId)>();
-                    var localTexPtrs = new List<(PPtr<Texture> Ptr, long ByteStart)>();
-                    var externalTexPtrs = new List<PPtr<Texture>>();
-
-                    for (int i = 0; i < texEnvs.Length; i++)
-                    {
-                        var texPtr = texEnvs[i].Value?.m_Texture;
-                        if (texPtr == null || texPtr.IsNull || !seenPtrs.Add((texPtr.m_FileID, texPtr.m_PathID)))
-                        {
-                            continue;
-                        }
-
-                        if (texPtr.m_FileID == 0
-                            && current.assetsFile.ObjectInfoDic != null
-                            && current.assetsFile.ObjectInfoDic.TryGetValue(texPtr.m_PathID, out var texInfo)
-                            && texInfo != null)
-                        {
-                            localTexPtrs.Add((texPtr, texInfo.byteStart));
-                        }
-                        else
-                        {
-                            externalTexPtrs.Add(texPtr);
-                        }
-                    }
-
-                    if (localTexPtrs.Count > 1)
-                    {
-                        localTexPtrs.Sort(static (a, b) => a.ByteStart.CompareTo(b.ByteStart));
-                    }
-
-                    var localReader = localTexPtrs.Count > 0 ? GetOrCloneLocalReader(current.assetsFile) : null;
-                    for (int i = 0; i < localTexPtrs.Count; i++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        _ = ResolvePPtrOnDemandForPreview(
-                            current.assetsFile,
-                            localTexPtrs[i].Ptr,
-                            expectedType: null,
-                            localReader: localReader,
-                            cancellationToken: cancellationToken);
-                    }
-
-                    for (int i = 0; i < externalTexPtrs.Count; i++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        _ = ResolvePPtrOnDemandForPreview(
-                            current.assetsFile,
-                            externalTexPtrs[i],
-                            expectedType: null,
-                            localReader: null,
-                            cancellationToken: cancellationToken);
-                    }
-                }
+                ResolveMaterialTextureEnvsOnDemand(current, localReaders, cancellationToken);
 
                 if (current.m_Parent == null || current.m_Parent.IsNull)
                 {
                     break;
                 }
 
-                var parentReader = current.m_Parent.m_FileID == 0 ? GetOrCloneLocalReader(current.assetsFile) : null;
+                var parentReader = current.m_Parent.m_FileID == 0
+                    ? GetOrCloneLocalReader(current.assetsFile, localReaders)
+                    : null;
                 current = ResolvePPtrOnDemandForPreview(
                     current.assetsFile,
                     current.m_Parent,
@@ -983,9 +463,92 @@ public partial class MainWindow
         }
     }
 
-    private void EnsureSpritePreviewDependenciesLoaded(Sprite sprite, CancellationToken cancellationToken = default)
+    private void ResolveMaterialTextureEnvsOnDemand(
+        Material material,
+        Dictionary<SerializedFile, FileReader> localReaders,
+        CancellationToken cancellationToken)
     {
-        if (!assetsManager.LazyLoading || sprite.assetsFile == null)
+        var texEnvs = material.m_SavedProperties?.m_TexEnvs;
+        if (texEnvs == null || texEnvs.Length == 0 || material.assetsFile == null)
+        {
+            return;
+        }
+
+        var seenPtrs = new HashSet<(int FileId, long PathId)>();
+        var localTexPtrs = new List<(PPtr<Texture> Ptr, long ByteStart)>();
+        var externalTexPtrs = new List<PPtr<Texture>>();
+
+        for (int i = 0; i < texEnvs.Length; i++)
+        {
+            var texPtr = texEnvs[i].Value?.m_Texture;
+            if (texPtr == null || texPtr.IsNull || !seenPtrs.Add((texPtr.m_FileID, texPtr.m_PathID)))
+            {
+                continue;
+            }
+
+            if (texPtr.m_FileID == 0
+                && material.assetsFile.ObjectInfoDic != null
+                && material.assetsFile.ObjectInfoDic.TryGetValue(texPtr.m_PathID, out var texInfo)
+                && texInfo != null)
+            {
+                localTexPtrs.Add((texPtr, texInfo.byteStart));
+            }
+            else
+            {
+                externalTexPtrs.Add(texPtr);
+            }
+        }
+
+        if (localTexPtrs.Count > 1)
+        {
+            localTexPtrs.Sort(static (a, b) => a.ByteStart.CompareTo(b.ByteStart));
+        }
+
+        var localReader = localTexPtrs.Count > 0 ? GetOrCloneLocalReader(material.assetsFile, localReaders) : null;
+        for (int i = 0; i < localTexPtrs.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _ = ResolvePPtrOnDemandForPreview(
+                material.assetsFile,
+                localTexPtrs[i].Ptr,
+                expectedType: null,
+                localReader: localReader,
+                cancellationToken: cancellationToken);
+        }
+
+        for (int i = 0; i < externalTexPtrs.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _ = ResolvePPtrOnDemandForPreview(
+                material.assetsFile,
+                externalTexPtrs[i],
+                expectedType: null,
+                localReader: null,
+                cancellationToken: cancellationToken);
+        }
+    }
+
+    private static FileReader? GetOrCloneLocalReader(
+        SerializedFile? sf,
+        Dictionary<SerializedFile, FileReader> localReaders)
+    {
+        if (sf?.reader == null)
+        {
+            return null;
+        }
+
+        if (!localReaders.TryGetValue(sf, out var cloned))
+        {
+            cloned = sf.reader.Clone();
+            localReaders[sf] = cloned;
+        }
+
+        return cloned;
+    }
+
+    public void EnsureSpritePreviewDependenciesLoaded(Sprite sprite, CancellationToken cancellationToken = default)
+    {
+        if (!Host.AssetsManager.LazyLoading || sprite.assetsFile == null)
         {
             return;
         }
@@ -1194,8 +757,11 @@ public partial class MainWindow
             }
         }
 
-        var remainingNonVariant = new HashSet<Sprite>(sprites.Where(s => s?.assetsFile != null), ReferenceEqualityComparer.Instance);
-        var bestMatchInfo = new Dictionary<Sprite, (SerializedFile File, long PathId, bool IsVariant)>(ReferenceEqualityComparer.Instance);
+        var remainingNonVariant = new HashSet<Sprite>(
+            sprites.Where(s => s?.assetsFile != null),
+            ReferenceEqualityComparer.Instance);
+        var bestMatchInfo = new Dictionary<Sprite, (SerializedFile File, long PathId, bool IsVariant)>(
+            ReferenceEqualityComparer.Instance);
 
         foreach (var file in candidateFiles)
         {
@@ -1205,87 +771,124 @@ public partial class MainWindow
                 break;
             }
 
-            if (file?.reader == null)
+            ScanFileForMatchingSpriteAtlases(
+                file,
+                spriteByRenderKey,
+                spriteByUniqueId,
+                remainingNonVariant,
+                bestMatchInfo,
+                cancellationToken);
+        }
+
+        MaterializeMatchedSpriteAtlases(bestMatchInfo, matchedBySprite, cancellationToken);
+        return matchedBySprite;
+    }
+
+    private static void ScanFileForMatchingSpriteAtlases(
+        SerializedFile file,
+        Dictionary<KeyValuePair<Guid, long>, List<Sprite>> spriteByRenderKey,
+        Dictionary<string, Sprite> spriteByUniqueId,
+        HashSet<Sprite> remainingNonVariant,
+        Dictionary<Sprite, (SerializedFile File, long PathId, bool IsVariant)> bestMatchInfo,
+        CancellationToken cancellationToken)
+    {
+        if (file?.reader == null)
+        {
+            return;
+        }
+
+        var atlasInfos = CollectOffsetSortedObjectInfos(file, static t => t == ClassIDType.SpriteAtlas);
+        if (atlasInfos.Count == 0)
+        {
+            return;
+        }
+
+        using var localReader = file.reader.Clone();
+        for (int i = 0; i < atlasInfos.Count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (remainingNonVariant.Count == 0)
+            {
+                break;
+            }
+
+            var info = atlasInfos[i];
+            if (ReadEphemeralObject(file, localReader, info, useLightweight: false) is not SpriteAtlas atlas)
             {
                 continue;
             }
 
-            var atlasInfos = CollectOffsetSortedObjectInfos(file, static t => t == ClassIDType.SpriteAtlas);
-            if (atlasInfos.Count == 0)
+            var hits = CollectSpriteHitsForAtlas(file, atlas, spriteByRenderKey, spriteByUniqueId);
+            if (hits == null)
             {
                 continue;
             }
 
-            using var localReader = file.reader.Clone();
-            for (int i = 0; i < atlasInfos.Count; i++)
+            for (int h = 0; h < hits.Count; h++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (remainingNonVariant.Count == 0)
+                var sprite = hits[h];
+                if (!bestMatchInfo.TryGetValue(sprite, out var existing) || (existing.IsVariant && !atlas.m_IsVariant))
                 {
-                    break;
-                }
-
-                var info = atlasInfos[i];
-                if (ReadEphemeralObject(file, localReader, info, useLightweight: false) is not SpriteAtlas atlas)
-                {
-                    continue;
-                }
-
-                List<Sprite>? hits = null;
-                if (atlas.m_RenderDataMap != null && spriteByRenderKey.Count > 0)
-                {
-                    foreach (var keyEntry in spriteByRenderKey)
+                    bestMatchInfo[sprite] = (file, info.m_PathID, atlas.m_IsVariant);
+                    if (!atlas.m_IsVariant)
                     {
-                        if (atlas.m_RenderDataMap.ContainsKey(keyEntry.Key))
-                        {
-                            hits ??= new List<Sprite>();
-                            hits.AddRange(keyEntry.Value);
-                        }
-                    }
-                }
-
-                if (atlas.m_PackedSprites != null && atlas.m_PackedSprites.Length > 0 && spriteByUniqueId.Count > 0)
-                {
-                    for (int p = 0; p < atlas.m_PackedSprites.Length; p++)
-                    {
-                        var packedPtr = atlas.m_PackedSprites[p];
-                        if (packedPtr == null || packedPtr.IsNull)
-                        {
-                            continue;
-                        }
-
-                        var packedId = packedPtr.m_FileID == 0
-                            ? AssetHandle.BuildUniqueID(file, packedPtr.m_PathID)
-                            : Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(file, packedPtr.m_FileID, packedPtr.m_PathID).AssetUniqueId;
-                        if (!string.IsNullOrEmpty(packedId) && spriteByUniqueId.TryGetValue(packedId, out var matchedSprite))
-                        {
-                            hits ??= new List<Sprite>();
-                            hits.Add(matchedSprite);
-                        }
-                    }
-                }
-
-                if (hits == null)
-                {
-                    continue;
-                }
-
-                for (int h = 0; h < hits.Count; h++)
-                {
-                    var sprite = hits[h];
-                    if (!bestMatchInfo.TryGetValue(sprite, out var existing) || (existing.IsVariant && !atlas.m_IsVariant))
-                    {
-                        bestMatchInfo[sprite] = (file, info.m_PathID, atlas.m_IsVariant);
-                        if (!atlas.m_IsVariant)
-                        {
-                            remainingNonVariant.Remove(sprite);
-                        }
+                        remainingNonVariant.Remove(sprite);
                     }
                 }
             }
         }
+    }
 
+    private static List<Sprite>? CollectSpriteHitsForAtlas(
+        SerializedFile file,
+        SpriteAtlas atlas,
+        Dictionary<KeyValuePair<Guid, long>, List<Sprite>> spriteByRenderKey,
+        Dictionary<string, Sprite> spriteByUniqueId)
+    {
+        List<Sprite>? hits = null;
+        if (atlas.m_RenderDataMap != null && spriteByRenderKey.Count > 0)
+        {
+            foreach (var keyEntry in spriteByRenderKey)
+            {
+                if (atlas.m_RenderDataMap.ContainsKey(keyEntry.Key))
+                {
+                    hits ??= new List<Sprite>();
+                    hits.AddRange(keyEntry.Value);
+                }
+            }
+        }
+
+        if (atlas.m_PackedSprites != null && atlas.m_PackedSprites.Length > 0 && spriteByUniqueId.Count > 0)
+        {
+            for (int p = 0; p < atlas.m_PackedSprites.Length; p++)
+            {
+                var packedPtr = atlas.m_PackedSprites[p];
+                if (packedPtr == null || packedPtr.IsNull)
+                {
+                    continue;
+                }
+
+                var packedId = packedPtr.m_FileID == 0
+                    ? AssetHandle.BuildUniqueID(file, packedPtr.m_PathID)
+                    : Scene3DSceneBuilder.ResolveDirectPPtrAssetRef(file, packedPtr.m_FileID, packedPtr.m_PathID).AssetUniqueId;
+                if (!string.IsNullOrEmpty(packedId) && spriteByUniqueId.TryGetValue(packedId, out var matchedSprite))
+                {
+                    hits ??= new List<Sprite>();
+                    hits.Add(matchedSprite);
+                }
+            }
+        }
+
+        return hits;
+    }
+
+    private void MaterializeMatchedSpriteAtlases(
+        Dictionary<Sprite, (SerializedFile File, long PathId, bool IsVariant)> bestMatchInfo,
+        Dictionary<Sprite, SpriteAtlas> matchedBySprite,
+        CancellationToken cancellationToken)
+    {
         // Materialize ONLY the winning SpriteAtlas object(s) via ProjectIndex so PPtr<SpriteAtlas>.TryGet works seamlessly.
+        var projectIndex = Host.AssetsManager.ProjectIndex;
         var materializedAtlasCache = new Dictionary<(SerializedFile File, long PathId), SpriteAtlas?>();
         foreach (var entry in bestMatchInfo)
         {
@@ -1299,8 +902,8 @@ public partial class MainWindow
                 }
                 else
                 {
-                    var atlasHandle = assetsManager.ProjectIndex?.GetHandle(key.File, key.PathId)
-                        ?? assetsManager.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(key.File, key.PathId));
+                    var atlasHandle = projectIndex?.GetHandle(key.File, key.PathId)
+                        ?? projectIndex?.GetHandle(AssetHandle.BuildUniqueID(key.File, key.PathId));
                     if (atlasHandle != null)
                     {
                         if (atlasHandle.SourceFile?.reader == null)
@@ -1308,7 +911,7 @@ public partial class MainWindow
                             atlasHandle.SourceFile = key.File;
                         }
 
-                        materializedAtlas = assetsManager.ResolveHandle(atlasHandle) as SpriteAtlas;
+                        materializedAtlas = Host.AssetsManager.ResolveHandle(atlasHandle) as SpriteAtlas;
                     }
                 }
 
@@ -1320,13 +923,11 @@ public partial class MainWindow
                 matchedBySprite[entry.Key] = materializedAtlas;
             }
         }
-
-        return matchedBySprite;
     }
 
-    private void EnsureAnimationClip2DPreviewDependenciesLoaded(AnimationClip clip, CancellationToken cancellationToken = default)
+    public void EnsureAnimationClip2DPreviewDependenciesLoaded(AnimationClip clip, CancellationToken cancellationToken = default)
     {
-        if (!assetsManager.LazyLoading || clip.assetsFile == null)
+        if (!Host.AssetsManager.LazyLoading || clip.assetsFile == null)
         {
             return;
         }
@@ -1339,10 +940,32 @@ public partial class MainWindow
         }
 
         // Resolve ONLY the Sprite/Texture2D PPtrs referenced by clip.m_PPtrCurves (ZERO bulk file scan!).
+        CollectAnimationClip2DTexturePtrs(clip.assetsFile, curves, out var localPtrs, out var externalPtrs, out var allPtrs);
+        if (localPtrs.Count == 0 && externalPtrs.Count == 0)
+        {
+            return;
+        }
+
+        var resolvedSprites = ResolveAnimationClip2DSprites(clip.assetsFile, localPtrs, externalPtrs, allPtrs, cancellationToken);
+        if (resolvedSprites.Count == 0)
+        {
+            return;
+        }
+
+        ResolveAnimationClip2DSpriteAtlases(resolvedSprites, cancellationToken);
+    }
+
+    private static void CollectAnimationClip2DTexturePtrs(
+        SerializedFile clipFile,
+        PPtrCurve[] curves,
+        out List<(PPtr<AssetStudio.Object> Ptr, long ByteStart)> localPtrs,
+        out List<PPtr<AssetStudio.Object>> externalPtrs,
+        out List<PPtr<AssetStudio.Object>> allPtrs)
+    {
         var seenPtrs = new HashSet<(int FileId, long PathId)>();
-        var localPtrs = new List<(PPtr<AssetStudio.Object> Ptr, long ByteStart)>();
-        var externalPtrs = new List<PPtr<AssetStudio.Object>>();
-        var allPtrs = new List<PPtr<AssetStudio.Object>>();
+        localPtrs = new List<(PPtr<AssetStudio.Object> Ptr, long ByteStart)>();
+        externalPtrs = new List<PPtr<AssetStudio.Object>>();
+        allPtrs = new List<PPtr<AssetStudio.Object>>();
 
         for (int c = 0; c < curves.Length; c++)
         {
@@ -1367,8 +990,8 @@ public partial class MainWindow
                 }
 
                 if (ptr.m_FileID == 0
-                    && clip.assetsFile.ObjectInfoDic != null
-                    && clip.assetsFile.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info)
+                    && clipFile.ObjectInfoDic != null
+                    && clipFile.ObjectInfoDic.TryGetValue(ptr.m_PathID, out var info)
                     && info != null)
                 {
                     localPtrs.Add((ptr, info.byteStart));
@@ -1379,12 +1002,15 @@ public partial class MainWindow
                 }
             }
         }
+    }
 
-        if (localPtrs.Count == 0 && externalPtrs.Count == 0)
-        {
-            return;
-        }
-
+    private List<Sprite> ResolveAnimationClip2DSprites(
+        SerializedFile clipFile,
+        List<(PPtr<AssetStudio.Object> Ptr, long ByteStart)> localPtrs,
+        List<PPtr<AssetStudio.Object>> externalPtrs,
+        List<PPtr<AssetStudio.Object>> allPtrs,
+        CancellationToken cancellationToken)
+    {
         var resolvedSprites = new List<Sprite>();
         var seenSprites = new HashSet<Sprite>(ReferenceEqualityComparer.Instance);
 
@@ -1393,14 +1019,14 @@ public partial class MainWindow
             localPtrs.Sort(static (a, b) => a.ByteStart.CompareTo(b.ByteStart));
         }
 
-        if (localPtrs.Count > 0 && clip.assetsFile.reader != null)
+        if (localPtrs.Count > 0 && clipFile.reader != null)
         {
-            using var localReader = clip.assetsFile.reader.Clone();
+            using var localReader = clipFile.reader.Clone();
             for (int i = 0; i < localPtrs.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var obj = ResolvePPtrOnDemandForPreview(
-                    clip.assetsFile,
+                    clipFile,
                     localPtrs[i].Ptr,
                     expectedType: null,
                     localReader: localReader,
@@ -1416,7 +1042,7 @@ public partial class MainWindow
         {
             cancellationToken.ThrowIfCancellationRequested();
             var obj = ResolvePPtrOnDemandForPreview(
-                clip.assetsFile,
+                clipFile,
                 externalPtrs[i],
                 expectedType: null,
                 localReader: null,
@@ -1432,11 +1058,13 @@ public partial class MainWindow
             allPtrs[i].ResetCache();
         }
 
-        if (resolvedSprites.Count == 0)
-        {
-            return;
-        }
+        return resolvedSprites;
+    }
 
+    private void ResolveAnimationClip2DSpriteAtlases(
+        List<Sprite> resolvedSprites,
+        CancellationToken cancellationToken)
+    {
         var spritesNeedingAtlas = new List<Sprite>();
         for (int i = 0; i < resolvedSprites.Count; i++)
         {
@@ -1472,7 +1100,7 @@ public partial class MainWindow
         }
     }
 
-    private void EnsureIndexedExternalSourcesLoaded(SerializedFile sourceFile, CancellationToken cancellationToken = default)
+    public void EnsureIndexedExternalSourcesLoaded(SerializedFile sourceFile, CancellationToken cancellationToken = default)
     {
         if (sourceFile == null)
         {
@@ -1527,9 +1155,9 @@ public partial class MainWindow
 
                 try
                 {
-                    RemovePendingFileFromProgressiveQueue(sourcePath);
-                    assetsManager.LoadFilesForPreview(sourcePath);
-                    assetsManager.WaitForAssetsFileLoaded(sibling ?? external.fileName, 5000);
+                    Host.RemovePendingFileFromProgressiveQueue(sourcePath);
+                    Host.AssetsManager.LoadFilesForPreview(sourcePath);
+                    Host.AssetsManager.WaitForAssetsFileLoaded(sibling ?? external.fileName, 5000);
                     if (TryGetLoadedExternalFile(external, sibling, out loadedExternalFile))
                     {
                         pending.Enqueue(loadedExternalFile);
@@ -1537,17 +1165,17 @@ public partial class MainWindow
                 }
                 catch (Exception ex)
                 {
-                    Logger.Warning($"Failed to load external preview source {Path.GetFileName(sourcePath)}: {ex.Message}");
+                    Host.LogWarning($"Failed to load external preview source {Path.GetFileName(sourcePath)}: {ex.Message}");
                 }
             }
         }
     }
 
-    private List<SerializedFile> GetLoadedFilesSnapshot()
+    public List<SerializedFile> GetLoadedFilesSnapshot()
     {
-        lock (assetsManager.loadLock)
+        lock (Host.AssetsManager.loadLock)
         {
-            return assetsManager.assetsFileList.ToList();
+            return Host.AssetsManager.assetsFileList.ToList();
         }
     }
 
@@ -1560,17 +1188,19 @@ public partial class MainWindow
         }
 
         if (sibling != null)
-            return assetsManager.TryFindSerializedFile(external.fileName, sibling, out sourceFile);
+        {
+            return Host.AssetsManager.TryFindSerializedFile(external.fileName, sibling, out sourceFile);
+        }
 
         if (!string.IsNullOrWhiteSpace(external.fileName)
-            && ((assetsManager.TryFindSerializedFile(external.fileName, null, out sourceFile) && sourceFile != null)
-                || (assetsManager.TryFindSerializedFile(external.fileName, external.pathName, out sourceFile) && sourceFile != null)))
+            && ((Host.AssetsManager.TryFindSerializedFile(external.fileName, null, out sourceFile) && sourceFile != null)
+                || (Host.AssetsManager.TryFindSerializedFile(external.fileName, external.pathName, out sourceFile) && sourceFile != null)))
         {
             return true;
         }
 
         if (!string.IsNullOrWhiteSpace(external.pathName)
-            && assetsManager.TryFindSerializedFile(Path.GetFileName(external.pathName), external.pathName, out sourceFile)
+            && Host.AssetsManager.TryFindSerializedFile(Path.GetFileName(external.pathName), external.pathName, out sourceFile)
             && sourceFile != null)
         {
             return true;
@@ -1587,38 +1217,38 @@ public partial class MainWindow
         }
 
         var candidates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        AddCandidateFileName(candidates, external.fileName);
-        AddCandidateFileName(candidates, external.pathName);
+        MeshPreviewMaterialResolver.AddCandidateFileName(candidates, external.fileName);
+        MeshPreviewMaterialResolver.AddCandidateFileName(candidates, external.pathName);
 
         foreach (var candidate in candidates)
         {
-            var direct = TryResolveExistingPath(candidate);
+            var direct = LazyAssetResolutionService.TryResolveExistingPath(candidate);
             if (!string.IsNullOrEmpty(direct))
             {
                 return direct;
             }
 
-            if (!string.IsNullOrEmpty(assetsManager.ProjectRoot))
+            if (!string.IsNullOrEmpty(Host.AssetsManager.ProjectRoot))
             {
-                direct = TryResolveExistingPath(Path.Combine(assetsManager.ProjectRoot, candidate));
+                direct = LazyAssetResolutionService.TryResolveExistingPath(Path.Combine(Host.AssetsManager.ProjectRoot, candidate));
                 if (!string.IsNullOrEmpty(direct))
                 {
                     return direct;
                 }
             }
 
-            if (lazySourcePathBySerializedFile.TryGetValue(candidate, out var mappedSourcePath))
+            if (Host.LazySourcePathBySerializedFile.TryGetValue(candidate, out var mappedSourcePath))
             {
-                direct = TryResolveExistingPath(mappedSourcePath);
+                direct = LazyAssetResolutionService.TryResolveExistingPath(mappedSourcePath);
                 if (!string.IsNullOrEmpty(direct))
                 {
                     return direct;
                 }
             }
 
-            var indexedPath = assetsManager.ProjectIndex
+            var indexedPath = Host.AssetsManager.ProjectIndex
                 .GetHandlesForFile(candidate)
-                .Select(ResolveLazyHandleSourcePath)
+                .Select(Host.ResolveLazyHandleSourcePath)
                 .FirstOrDefault(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path));
             if (!string.IsNullOrEmpty(indexedPath))
             {
@@ -1628,7 +1258,7 @@ public partial class MainWindow
 
         foreach (var candidate in candidates)
         {
-            var found = FindSourceFileByNameInProjectRoot(candidate);
+            var found = Host.FindSourceFileByNameInProjectRoot(candidate);
             if (!string.IsNullOrEmpty(found))
             {
                 return found;
@@ -1653,7 +1283,9 @@ public partial class MainWindow
         return file.fileName ?? string.Empty;
     }
 
-    private static void PrepareLoadedSpriteAtlasReferencesForPreview(List<SerializedFile> filesSnapshot, CancellationToken cancellationToken = default)
+    public static void PrepareLoadedSpriteAtlasReferencesForPreview(
+        List<SerializedFile> filesSnapshot,
+        CancellationToken cancellationToken = default)
     {
         if (filesSnapshot.Count == 0)
         {
@@ -1771,7 +1403,7 @@ public partial class MainWindow
         }
     }
 
-    private void MaterializeReferenceObjects(
+    public void MaterializeReferenceObjects(
         SerializedFile sourceFile,
         HashSet<ClassIDType> referenceTypes,
         LazyConnectionBuildDiagnostics? diagnostics = null,
@@ -1791,13 +1423,14 @@ public partial class MainWindow
             return;
         }
 
+        var projectIndex = Host.AssetsManager.ProjectIndex;
         var handles = new List<AssetHandle>(matchingInfos.Count);
         for (int i = 0; i < matchingInfos.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var info = matchingInfos[i];
-            var handle = assetsManager.ProjectIndex?.GetHandle(sourceFile, info.m_PathID)
-                ?? assetsManager.ProjectIndex?.GetHandle(AssetHandle.BuildUniqueID(sourceFile, info.m_PathID));
+            var handle = projectIndex?.GetHandle(sourceFile, info.m_PathID)
+                ?? projectIndex?.GetHandle(AssetHandle.BuildUniqueID(sourceFile, info.m_PathID));
             if (handle == null)
             {
                 continue;
@@ -1844,7 +1477,7 @@ public partial class MainWindow
                 continue;
             }
 
-            var obj = assetsManager.ResolveHandle(handle, sharedReader);
+            var obj = Host.AssetsManager.ResolveHandle(handle, sharedReader);
             if (obj == null)
             {
                 diagnostics?.RecordFailedObject();
@@ -1854,14 +1487,14 @@ public partial class MainWindow
             diagnostics?.RecordResolvedObject(handle.Type);
             if (handle.Tag is AssetItem item)
             {
-                UpdateLazyAssetItemHandle(item, handle);
+                Host.UpdateLazyAssetItemHandle(item, handle);
             }
         }
     }
 
-    private void BuildLazyPreviewReferenceIndexes(List<SerializedFile> filesSnapshot)
+    public void BuildLazyPreviewReferenceIndexes(List<SerializedFile> filesSnapshot)
     {
-        BuildAssetReferenceIndexesBackground(
+        SemanticGraphService.BuildAssetReferenceIndexesBackground(
             filesSnapshot,
             new List<AssetItem>(),
             out _,
@@ -1875,9 +1508,9 @@ public partial class MainWindow
 
         // Merge into existing weak RAM caches rather than wiping previously resolved entries.
         // Never cache all-null material lists so unresolved external PPtrs do not block on-demand cross-bundle lookup.
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            meshToMaterialsCache ??= new WeakPreviewNullableListCache<Mesh, Material>();
+            var meshToMaterialsCache = Host.MeshToMaterialsCache ??= new WeakPreviewNullableListCache<Mesh, Material>();
             foreach (var entry in localMeshToMaterialsCache)
             {
                 if (entry.Value != null && entry.Value.Any(m => m != null))
@@ -1886,31 +1519,31 @@ public partial class MainWindow
                 }
             }
 
-            meshAssociatedRenderersCache ??= new WeakPreviewValueCache<Mesh, List<string>>();
+            var meshAssociatedRenderersCache = Host.MeshAssociatedRenderersCache ??= new WeakPreviewValueCache<Mesh, List<string>>();
             foreach (var entry in localMeshAssociatedRenderersCache)
             {
                 meshAssociatedRenderersCache[entry.Key] = entry.Value;
             }
 
-            meshSourceTypesCache ??= new WeakPreviewValueCache<Mesh, HashSet<string>>();
+            var meshSourceTypesCache = Host.MeshSourceTypesCache ??= new WeakPreviewValueCache<Mesh, HashSet<string>>();
             foreach (var entry in localMeshSourceTypesCache)
             {
                 meshSourceTypesCache[entry.Key] = entry.Value;
             }
 
-            materialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
+            var materialMainTextureCache = Host.MaterialMainTextureCache ??= new WeakPreviewObjectCache<Material, Texture2D>();
             foreach (var entry in localMaterialMainTextureCache)
             {
                 materialMainTextureCache[entry.Key] = entry.Value;
             }
 
-            materialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
+            var materialPreviewMaterialCache = Host.MaterialPreviewMaterialCache ??= new WeakPreviewObjectCache<Material, Material>();
             foreach (var entry in localMaterialPreviewMaterialCache)
             {
                 materialPreviewMaterialCache[entry.Key] = entry.Value;
             }
 
-            materialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
+            var materialTextureSlotsCache = Host.MaterialTextureSlotsCache ??= new WeakPreviewTextureSlotsCache();
             foreach (var entry in localMaterialTextureSlotsCache)
             {
                 materialTextureSlotsCache.SetSlots(entry.Key, entry.Value);
@@ -1920,14 +1553,15 @@ public partial class MainWindow
         EnqueueLazySemanticRelationsBackfill(localSemanticRelations);
     }
 
-    private void EnqueueLazySemanticRelationsBackfill(SemanticAssetRelations? relations)
+    public void EnqueueLazySemanticRelationsBackfill(SemanticAssetRelations? relations)
     {
-        if (relations == null || !relations.HasRelations || currentScanResult == null)
+        var scanResult = Host.CurrentScanResult;
+        if (relations == null || !relations.HasRelations || scanResult == null)
         {
             return;
         }
 
-        var folderPath = GetCurrentCacheFolderPath();
+        var folderPath = Host.GetCurrentCacheFolderPath();
         if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
         {
             return;
@@ -1935,7 +1569,7 @@ public partial class MainWindow
 
         try
         {
-            var signature = _sqliteCache.GetFolderSignature(currentScanResult);
+            var signature = Host.SqliteCache.GetFolderSignature(scanResult);
             var backfill = new SemanticAssetRelations();
             backfill.MeshRenderers.AddRange(relations.MeshRenderers);
             backfill.MeshMaterials.AddRange(relations.MeshMaterials);
@@ -1957,6 +1591,7 @@ public partial class MainWindow
                     mt.OffsetY,
                     "lazy_backfill"));
             }
+
             foreach (var mc in relations.MaterialCaches)
             {
                 backfill.MaterialCaches.Add(new SemanticMaterialCacheEntry(
@@ -1973,6 +1608,7 @@ public partial class MainWindow
                     mc.TextureSlotCount,
                     "lazy_backfill"));
             }
+
             foreach (var target in relations.AnimationClipTargets)
             {
                 if (!string.IsNullOrEmpty(target.AvatarAssetId)
@@ -1985,16 +1621,16 @@ public partial class MainWindow
 
             if (backfill.HasRelations)
             {
-                _sqliteCache.EnqueueLazySemanticUpsert(folderPath, signature, backfill);
+                Host.SqliteCache.EnqueueLazySemanticUpsert(folderPath, signature, backfill);
             }
         }
         catch (Exception ex)
         {
-            Logger.Warning($"Failed to enqueue lazy semantic backfill: {ex.Message}");
+            Host.LogWarning($"Failed to enqueue lazy semantic backfill: {ex.Message}");
         }
     }
 
-    private static bool IsSameLazySource(string? left, string? right)
+    public static bool IsSameLazySource(string? left, string? right)
     {
         if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
         {
@@ -2011,11 +1647,11 @@ public partial class MainWindow
         }
     }
 
-    private void BuildAssetReferenceIndexes()
+    public void BuildAssetReferenceIndexes()
     {
-        BuildAssetReferenceIndexesBackground(
-            assetsManager.assetsFileList,
-            exportableAssets,
+        SemanticGraphService.BuildAssetReferenceIndexesBackground(
+            Host.AssetsManager.assetsFileList,
+            Host.GetExportableAssetsSnapshot(),
             out var localObjectToAssetItemCache,
             out var localMeshToMaterialsCache,
             out var localMeshAssociatedRenderersCache,
@@ -2025,36 +1661,36 @@ public partial class MainWindow
             out var localMaterialTextureSlotsCache,
             out var semanticRelations);
 
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            objectToAssetItemCache = localObjectToAssetItemCache;
-            meshToMaterialsCache = localMeshToMaterialsCache;
-            meshAssociatedRenderersCache = localMeshAssociatedRenderersCache;
-            meshSourceTypesCache = localMeshSourceTypesCache;
-            materialMainTextureCache = localMaterialMainTextureCache;
-            materialPreviewMaterialCache = localMaterialPreviewMaterialCache;
-            materialTextureSlotsCache = localMaterialTextureSlotsCache;
+            Host.ObjectToAssetItemCache = localObjectToAssetItemCache;
+            Host.MeshToMaterialsCache = localMeshToMaterialsCache;
+            Host.MeshAssociatedRenderersCache = localMeshAssociatedRenderersCache;
+            Host.MeshSourceTypesCache = localMeshSourceTypesCache;
+            Host.MaterialMainTextureCache = localMaterialMainTextureCache;
+            Host.MaterialPreviewMaterialCache = localMaterialPreviewMaterialCache;
+            Host.MaterialTextureSlotsCache = localMaterialTextureSlotsCache;
         }
 
-        if (!assetsManager.LazyLoading)
+        if (!Host.AssetsManager.LazyLoading)
         {
-            _ = Task.Run(() => TrySaveSemanticRelations(semanticRelations));
+            _ = Task.Run(() => Host.TrySaveSemanticRelations(semanticRelations));
         }
 
-        BuildAnimationPreviewIndexesBackground(
-            assetsManager.assetsFileList,
+        SemanticGraphService.BuildAnimationPreviewIndexesBackground(
+            Host.AssetsManager.assetsFileList,
             out var localAnimationClipAvatarCache,
             out var localAvatarMeshCache,
             out var localMeshAvatarCache,
             out var localAnimationClipTransformBindingsCache);
 
-        lock (previewCacheLock)
+        lock (Host.PreviewCacheLock)
         {
-            animationClipAvatarCache = localAnimationClipAvatarCache;
-            avatarMeshCache = localAvatarMeshCache;
-            avatarMeshesCache = BuildAvatarMeshListCache(localAvatarMeshCache);
-            meshAvatarCache = localMeshAvatarCache;
-            animationClipTransformBindingsCache = localAnimationClipTransformBindingsCache;
+            Host.AnimationClipAvatarCache = localAnimationClipAvatarCache;
+            Host.AvatarMeshCache = localAvatarMeshCache;
+            Host.AvatarMeshesCache = MeshPreviewRigAndAvatarService.BuildAvatarMeshListCache(localAvatarMeshCache);
+            Host.MeshAvatarCache = localMeshAvatarCache;
+            Host.AnimationClipTransformBindingsCache = localAnimationClipTransformBindingsCache;
         }
     }
 }
