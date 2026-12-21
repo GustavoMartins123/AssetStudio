@@ -186,7 +186,7 @@ public partial class MainWindow : ISceneRenderingHost
             return;
         }
 
-        state.ActiveExecutionToken = CaptureCurrentExecutionToken();
+        state.ActiveExecutionToken = CaptureCurrentExecutionToken(includeActiveTab: false);
         state.RafActive = true;
         state.RafGeneration++;
         ScheduleNextScene3DShaderFrame();
@@ -261,8 +261,13 @@ public partial class MainWindow : ISceneRenderingHost
         var state = _sceneRenderingCoordinator.State;
         if (IsWindowClosingOrClosed
             || state.IsSuspendedForHiddenTab
-            || !IsExecutionTokenCurrentForActiveContext(state.ActiveExecutionToken)
-            || !SceneRenderingCoordinator.TryConsumeRafCallback(
+            || !IsExecutionTokenCurrentForActiveContext(state.ActiveExecutionToken))
+        {
+            StopScene3DShaderFrameLoop();
+            return;
+        }
+
+        if (!SceneRenderingCoordinator.TryConsumeRafCallback(
                 state.RafActive,
                 generation,
                 state.RafGeneration,

@@ -1327,6 +1327,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         {
             bool loading = ViewModel.Scene3DPreview.IsLoading || _deferScene3DShaderViewStartDuringSceneLoad;
             if (!loading) GLPreviewControl?.ResumeAfterHiddenTab();
+            else GLPreviewControl?.ClearHiddenTabSuspensionForIncomingLoad();
             return;
         }
 
@@ -1337,7 +1338,10 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             {
                 SceneGpuPreviewHost.IsVisible = true;
             }
+            return;
         }
+
+        GLPreviewControl?.ClearHiddenTabSuspensionForIncomingLoad();
     }
 
     void ITabSuspensionTarget.ResumeScene3DShaderAndRendering()

@@ -727,12 +727,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.EnvironmentLoading = false;
         _environmentLoadToken = ExecutionContextToken.Empty;
         _state.DeferShaderViewStartDuringSceneLoad = false;
-        if (_host.IsSceneModeActive
-            && _host.IsShaderViewEnabled
-            && _host.IsShaderViewAvailable
-            && !_host.IsClosingOrClosed)
+        if (!_host.IsClosingOrClosed && _host.IsSceneModeActive)
         {
-            Start();
+            _host.ResumeAfterHiddenTab();
+            if (_host.IsShaderViewEnabled && _host.IsShaderViewAvailable)
+            {
+                Start();
+            }
         }
     }
 

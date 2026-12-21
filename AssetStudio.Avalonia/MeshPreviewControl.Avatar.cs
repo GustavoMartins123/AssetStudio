@@ -1748,6 +1748,13 @@ namespace AssetStudio.Avalonia
             SuspendScene3DForHiddenTab();
         }
 
+        internal void ClearHiddenTabSuspensionForIncomingLoad()
+        {
+            _suspendedForHiddenTab = false;
+            scene3DSuspendedByHiddenTab = false;
+            colliderBuildCancelledByHiddenTab = false;
+        }
+
         public void ResumeAfterHiddenTab()
         {
             ResumeAfterHiddenTab(resumeAnimationOverride: null);
@@ -1788,9 +1795,14 @@ namespace AssetStudio.Avalonia
             {
                 ResumeScene3DAfterHiddenTab();
             }
-            else if (IsVisible)
+            else
             {
-                RequestNextFrameRendering();
+                scene3DSuspendedByHiddenTab = false;
+                colliderBuildCancelledByHiddenTab = false;
+                if (IsVisible)
+                {
+                    RequestNextFrameRendering();
+                }
             }
         }
 

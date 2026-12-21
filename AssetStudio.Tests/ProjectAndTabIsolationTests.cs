@@ -2324,6 +2324,146 @@ public sealed class ProjectAndTabIsolationTests
         Assert.Contains(tabB.TabId, host.ClearedTabSuspensionSnapshots);
     }
 
+    [Fact]
+    public void Scene3D_AfterHiddenTabSuspend_LoadAndResumeKeepFreeCameraAndWalkPhysicsActive()
+    {
+        var floorVerts = new float[]
+        {
+            -20f, 0f, -20f, 0f, 1f, 0f, 0f, 0f,
+             20f, 0f, -20f, 0f, 1f, 0f, 1f, 0f,
+             20f, 0f,  20f, 0f, 1f, 0f, 1f, 1f,
+            -20f, 0f,  20f, 0f, 1f, 0f, 0f, 1f
+        };
+        var floorIndices = new int[] { 0, 2, 1, 0, 3, 2 };
+        var floorMesh = new Scene3DUniqueMesh
+        {
+            MeshIndex = 0,
+            MeshSourceFileName = "scene_walk_test.assets",
+            MeshPathId = 1001,
+            LocalMin = new System.Numerics.Vector3(-20f, -0.1f, -20f),
+            LocalMax = new System.Numerics.Vector3(20f, 0.1f, 20f),
+            PreparedGeometry = new Scene3DMeshGeometryPayload
+            {
+                InterleavedPosNormUv = floorVerts,
+                Indices = floorIndices
+            }
+        };
+        var floorItem = new Scene3DRenderItem
+        {
+            Index = 0,
+            MeshIndex = 0,
+            Name = "WalkFloor",
+            SourceFileName = "scene_walk_test.assets",
+            GameObjectPathId = 2001,
+            IsActive = true,
+            IsCollider = true,
+            ColliderKind = ColliderKind.Box,
+            WorldMatrix = System.Numerics.Matrix4x4.Identity,
+            WorldMin = new System.Numerics.Vector3(-20f, -0.5f, -20f),
+            WorldMax = new System.Numerics.Vector3(20f, 0f, 20f)
+        };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "walk_e2e_scene",
+            BoundsMin = new System.Numerics.Vector3(-20f, -1f, -20f),
+            BoundsMax = new System.Numerics.Vector3(20f, 10f, 20f),
+            UniqueMeshes = new List<Scene3DUniqueMesh> { floorMesh },
+            Items = new List<Scene3DRenderItem> { floorItem }
+        };
+
+        var vm = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => false);
+        vm.LoadSnapshot(snapshot);
+        vm.IsFreeCameraEnabled = true;
+
+        var control = new MeshPreviewControl();
+        control.Arrange(new global::Avalonia.Rect(0, 0, 1280, 720));
+
+        // 1) Simulate leaving a previous tab (sets both _suspendedForHiddenTab and scene3DSuspendedByHiddenTab).
+        control.SuspendForHiddenTab();
+        Assert.True(control.IsSuspendedForHiddenTab);
+
+        // 2) Load Scene3D via streaming (real Preview 3D path). Incoming load MUST clear hidden-tab suspension.
+        control.LoadFullScene3DStreaming(snapshot, vm);
+        Assert.False(control.IsSuspendedForHiddenTab);
+        Assert.False(control.IsScene3DSuspendedByHiddenTab);
+
+        var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+        var pressedKeys = (HashSet<global::Avalonia.Input.Key>)typeof(MeshPreviewControl)
+            .GetField("pressedFlyKeys", flags)!
+            .GetValue(control)!;
+        var ensureFly = typeof(MeshPreviewControl).GetMethod("EnsureSceneFlyTimerRunning", flags)!;
+        var lastSteppedField = typeof(MeshPreviewControl).GetField("sceneFlyLastSteppedTimestamp", flags)!;
+        var lastTickField = typeof(MeshPreviewControl).GetField("sceneFlyLastTickTimestamp", flags)!;
+        var navCamProp = typeof(MeshPreviewControl).GetProperty("NavigationCamera", flags)!;
+        System.Numerics.Vector3 ReadCameraPos()
+        {
+            var cam = navCamProp.GetValue(control)!;
+            return (System.Numerics.Vector3)cam.GetType().GetProperty("Position")!.GetValue(cam)!;
+        }
+
+        // 3) Free camera WASD continuous movement MUST start loop and move camera without repeated clicks.
+        var posBefore = ReadCameraPos();
+        pressedKeys.Add(global::Avalonia.Input.Key.W);
+        ensureFly.Invoke(control, null);
+        Assert.True(control.IsSceneNavigationLoopActive, "Free camera navigation loop must start after LoadFullScene3DStreaming.");
+
+        long fakeStep = System.Diagnostics.Stopwatch.Frequency / 30;
+        lastSteppedField.SetValue(control, 0L);
+        lastTickField.SetValue(control, System.Diagnostics.Stopwatch.GetTimestamp() - fakeStep);
+        control.StepActiveNavigationFrameFromHost();
+        var posAfter = ReadCameraPos();
+        Assert.True(
+            System.Numerics.Vector3.Distance(posBefore, posAfter) > 0.01f,
+            $"Free camera W movement must advance position continuously (before={posBefore}, after={posAfter}).");
+        pressedKeys.Clear();
+        control.StepActiveNavigationFrameFromHost();
+        Assert.False(control.IsSceneNavigationLoopActive, "Free camera loop should stop cleanly when no movement keys are held.");
+
+        // 4) Walk Mode MUST build colliders, engage physics/navigation loop, and move avatar on W.
+        vm.IsWalkModeEnabled = true;
+        control.SyncScene3DSettingsFromViewModel();
+        Assert.True(control.IsSceneNavigationLoopActive, "Walk mode must activate the physics/navigation loop.");
+
+        var colliderField = typeof(MeshPreviewControl).GetField("sceneColliderIndex", flags)!;
+        var tryApplyCollider = typeof(MeshPreviewControl).GetMethod("TryApplyPendingColliderIndexOnUiThread", flags)!;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (colliderField.GetValue(control) == null && sw.Elapsed < TimeSpan.FromSeconds(5))
+        {
+            tryApplyCollider.Invoke(control, new object?[] { vm });
+            if (colliderField.GetValue(control) == null)
+            {
+                Thread.Sleep(15);
+            }
+        }
+        Assert.NotNull(colliderField.GetValue(control));
+
+        var walkPosBefore = control.WalkController.FeetPosition;
+        pressedKeys.Add(global::Avalonia.Input.Key.W);
+        ensureFly.Invoke(control, null);
+        for (int step = 0; step < 8; step++)
+        {
+            lastSteppedField.SetValue(control, 0L);
+            lastTickField.SetValue(control, System.Diagnostics.Stopwatch.GetTimestamp() - fakeStep);
+            control.StepActiveNavigationFrameFromHost();
+        }
+        var walkPosAfter = control.WalkController.FeetPosition;
+        Assert.True(
+            System.Numerics.Vector3.Distance(walkPosBefore, walkPosAfter) > 0.01f,
+            $"Walk avatar must react to W input with physics active (before={walkPosBefore}, after={walkPosAfter}).");
+        pressedKeys.Clear();
+
+        // 5) Suspend -> ResumeScene3DAfterHiddenTab MUST clear BOTH flags and restart walk loop.
+        control.SuspendForHiddenTab();
+        Assert.True(control.IsSuspendedForHiddenTab);
+        Assert.True(control.IsScene3DSuspendedByHiddenTab);
+        Assert.False(control.IsSceneNavigationLoopActive);
+
+        control.ResumeScene3DAfterHiddenTab();
+        Assert.False(control.IsSuspendedForHiddenTab);
+        Assert.False(control.IsScene3DSuspendedByHiddenTab);
+        Assert.True(control.IsSceneNavigationLoopActive, "Resuming Scene3D after hidden tab must restart walk physics loop.");
+    }
+
     private sealed class MinimalModdingWorkflowHostFake : IModdingWorkflowHost
     {
         public MinimalModdingWorkflowHostFake(AssetsManager assetsManager, string? projectFolderPath, ModBatchQueueService sessionBatchQueue)

@@ -423,6 +423,8 @@ public partial class MainWindow : Window
         if (RightTabControl == null || RightTabControl.SelectedIndex == 0)
         {
             PreviewSession.ShaderPreview.SetSuspended(false);
+            GLPreviewControl?.ClearHiddenTabSuspensionForIncomingLoad();
+            _scene3DCoordinator?.ResumeAfterHiddenTab();
         }
 
         _assetSelectionCoordinator?.ResumeGalleryDecodes();

@@ -217,6 +217,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             buildReq.SceneCacheKey, entireScene, loadedFilesSnapshot, restoreSceneState);
         _activeScene3DTabState = activeSceneState;
         if (!skipWorkspaceTabUpdate) OnWorkspaceTabsScene3DOpened(activeSceneState, buildReq.Title);
+        capturedToken = CaptureCurrentExecutionToken();
 
         try
         {
@@ -380,6 +381,10 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         bool skipWorkspaceTabUpdate)
     {
         ResetScene3DSessionEdits(stopShaderView: false);
+        if (RightTabControl == null || RightTabControl.SelectedIndex == 0)
+        {
+            EnsurePreviewTabUnsuspendedForFreshAsset();
+        }
         BeginScene3DShaderViewSceneTransition();
         try
         {
@@ -404,6 +409,10 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         }
         GLPreviewControl.Focus();
         SyncActiveScene3DTabStateAfterLoad(activeSceneState, req.Title, persist: !skipWorkspaceTabUpdate);
+        if (_sceneRenderingCoordinator != null)
+        {
+            _sceneRenderingCoordinator.State.ActiveExecutionToken = CaptureCurrentExecutionToken(includeActiveTab: false);
+        }
         TryApplyPendingWorkspaceTabPostLoadState();
         return useStreamingGpuUpload;
     }

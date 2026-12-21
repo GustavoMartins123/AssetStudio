@@ -1536,7 +1536,8 @@ void main()
 
         internal void ResumeScene3DAfterHiddenTab()
         {
-            bool wasSuspended = scene3DSuspendedByHiddenTab;
+            bool wasSuspended = scene3DSuspendedByHiddenTab || _suspendedForHiddenTab;
+            _suspendedForHiddenTab = false;
             scene3DSuspendedByHiddenTab = false;
             if (!isScene3DMode)
             {
@@ -2230,7 +2231,7 @@ void main()
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
             isScene3DStreamingLoad = false;
-            scene3DSuspendedByHiddenTab = false;
+            ClearHiddenTabSuspensionForIncomingLoad();
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
@@ -2326,7 +2327,7 @@ void main()
             isUnifiedAssetPreviewMode = false;
             isScene3DMode = true;
             isScene3DStreamingLoad = true;
-            scene3DSuspendedByHiddenTab = false;
+            ClearHiddenTabSuspensionForIncomingLoad();
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
@@ -2436,7 +2437,7 @@ void main()
             isScene3DMode = false;
             isScene3DStreamingLoad = false;
             isUnifiedAssetPreviewMode = true;
-            scene3DSuspendedByHiddenTab = false;
+            ClearHiddenTabSuspensionForIncomingLoad();
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
@@ -3065,7 +3066,7 @@ void main()
             isScene3DMode = false;
             isScene3DStreamingLoad = false;
             isUnifiedAssetPreviewMode = false;
-            scene3DSuspendedByHiddenTab = false;
+            ClearHiddenTabSuspensionForIncomingLoad();
             ResetDeferredGlFallbackSyncStateLocked(acquireLock: true);
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
