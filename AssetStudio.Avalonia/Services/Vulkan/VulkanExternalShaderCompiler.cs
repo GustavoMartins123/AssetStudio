@@ -129,22 +129,37 @@ internal static class VulkanExternalShaderCompiler
             using var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {compilerExecutable}.");
             var errors = process.StandardError.ReadToEndAsync();
             var messages = process.StandardOutput.ReadToEndAsync();
-            if (!process.WaitForExit(30000))
+            bool outputsAwaited = false;
+            try
             {
-                process.Kill(entireProcessTree: true);
-                process.WaitForExit();
-                throw new TimeoutException($"{Path.GetFileName(compilerExecutable)} exceeded 30 seconds.");
+                if (!process.WaitForExit(30000))
+                {
+                    process.Kill(entireProcessTree: true);
+                    process.WaitForExit();
+                    throw new TimeoutException($"{Path.GetFileName(compilerExecutable)} exceeded 30 seconds.");
+                }
+                if (process.ExitCode != 0 || !File.Exists(output))
+                {
+                    string stderr = errors.GetAwaiter().GetResult();
+                    string stdout = messages.GetAwaiter().GetResult();
+                    outputsAwaited = true;
+                    throw new InvalidDataException($"{Path.GetFileName(compilerExecutable)} failed for {stage}: {stderr} {stdout}");
+                }
+                byte[] bytes = File.ReadAllBytes(output);
+                if (bytes.Length < SpirVConstants.HeaderByteSize || bytes.Length % 4 != 0 || !bytes.AsSpan().StartsWith("\x03\x02#\x07"u8))
+                {
+                    throw new InvalidDataException("Shader compiler did not produce a SPIR-V module.");
+                }
+                return bytes;
             }
-            if (process.ExitCode != 0 || !File.Exists(output))
+            finally
             {
-                throw new InvalidDataException($"{Path.GetFileName(compilerExecutable)} failed for {stage}: {errors.GetAwaiter().GetResult()} {messages.GetAwaiter().GetResult()}");
+                if (!outputsAwaited)
+                {
+                    AsyncTaskObserver.Observe(errors, "CompileExternal.stderr");
+                    AsyncTaskObserver.Observe(messages, "CompileExternal.stdout");
+                }
             }
-            byte[] bytes = File.ReadAllBytes(output);
-            if (bytes.Length < SpirVConstants.HeaderByteSize || bytes.Length % 4 != 0 || !bytes.AsSpan().StartsWith("\x03\x02#\x07"u8))
-            {
-                throw new InvalidDataException("Shader compiler did not produce a SPIR-V module.");
-            }
-            return bytes;
         }
         catch (Win32Exception ex)
         {

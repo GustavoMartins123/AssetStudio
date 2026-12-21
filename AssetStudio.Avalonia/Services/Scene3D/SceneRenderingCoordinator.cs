@@ -282,7 +282,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             Task discard = worker.DiscardVulkanPresentFrameAsync(packet);
             if (!discard.IsCompletedSuccessfully)
             {
-                _ = discard.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                AsyncTaskObserver.Observe(discard, "DiscardVulkanFrame");
             }
         }
         catch (ObjectDisposedException)
@@ -300,7 +300,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             Task notifyTask = worker.NotifyVulkanPresentConsumerCompletedAsync(packet, consumerSignaledExternalSemaphore);
             if (!notifyTask.IsCompletedSuccessfully)
             {
-                _ = notifyTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                AsyncTaskObserver.Observe(notifyTask, "NotifyVulkanPresentConsumerCompleted");
             }
         }
         catch (OperationCanceledException)
@@ -322,7 +322,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             {
                 return flushTask.Result;
             }
-            _ = flushTask.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            AsyncTaskObserver.Observe(flushTask, "FlushVulkanPresentSlotForFenceConsumer");
         }
         catch (AggregateException ex) when (ex.InnerExceptions.All(static inner => inner is OperationCanceledException or ObjectDisposedException))
         {
@@ -1296,11 +1296,54 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             task =>
             {
                 if (task.IsCanceled) return;
-                _host.PostToUi(
-                    () => HandleRenderTaskCompletion(task, worker, generation, renderSequence, renderedViewProj, renderExecutionToken),
-                    Scene3DUiDispatchPriority.Render);
+                var fault = task.Exception;
+                if (_host.IsClosingOrClosed)
+                {
+                    if (fault != null)
+                    {
+                        LogUnexpectedRenderFault(fault);
+                    }
+                    return;
+                }
+
+                try
+                {
+                    _host.PostToUi(
+                        () => HandleRenderTaskCompletion(task, worker, generation, renderSequence, renderedViewProj, renderExecutionToken),
+                        Scene3DUiDispatchPriority.Render);
+                }
+                catch (Exception ex)
+                {
+                    if (fault != null)
+                    {
+                        LogUnexpectedRenderFault(fault);
+                    }
+                    if (ex is not OperationCanceledException and not ObjectDisposedException)
+                    {
+                        Logger.Warning($"Failed to post scene shader render completion to UI: {ex.Message}");
+                    }
+                }
             },
             TaskScheduler.Default);
+    }
+
+    private static void LogUnexpectedRenderFault(AggregateException aggregate)
+    {
+        var flattened = aggregate.Flatten();
+        for (int i = 0; i < flattened.InnerExceptions.Count; i++)
+        {
+            var inner = flattened.InnerExceptions[i];
+            if (inner is OperationCanceledException
+                or ObjectDisposedException
+                or OpenGlPreviewDevice.OpenGlPresentBusyException
+                or VulkanPresentBusyException
+                or D3D11SharedPresentBusyException)
+            {
+                continue;
+            }
+
+            Logger.Warning($"Scene shader render task failed: {inner.Message}");
+        }
     }
 
     private void HandleRenderTaskCompletion(
@@ -1397,15 +1440,17 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         {
             PrepareNativeHostVisibility(generation);
             long presentSeq = ++_state.LatestD3D11PresentSeq;
-            _ = _host.PresentD3D11FrameAsync(frame!, worker.DeviceAdapterLuid, generation, presentSeq)
-                .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            AsyncTaskObserver.Observe(
+                _host.PresentD3D11FrameAsync(frame!, worker.DeviceAdapterLuid, generation, presentSeq),
+                "PresentD3D11Frame");
         }
         else if (hasNativeVulkanFrame && preferred == ShaderPreviewBackendKind.Vulkan && frame?.VulkanPresentPacket is { } vulkanPacket)
         {
             PrepareNativeHostVisibility(generation);
             long presentSeq = ++_state.LatestVulkanPresentSeq;
-            _ = _host.PresentVulkanFrameAsync(vulkanPacket, worker, generation, presentSeq)
-                .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            AsyncTaskObserver.Observe(
+                _host.PresentVulkanFrameAsync(vulkanPacket, worker, generation, presentSeq),
+                "PresentVulkanFrame");
         }
         else
         {
@@ -1558,8 +1603,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _host.SetShaderViewStatusText("Switching scene...");
 
         var transitionExecutionToken = CaptureExecutionToken();
-        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request, generation, prepToken, transitionExecutionToken, recycleResetState)
-            .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        AsyncTaskObserver.Observe(
+            CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request, generation, prepToken, transitionExecutionToken, recycleResetState),
+            "CompleteSceneTransition");
     }
 
     private (Task TeardownTask, Scene3DShaderRecycleResetState? RecycleState)
@@ -1895,7 +1941,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var executionToken = CaptureExecutionToken();
         _state.Preparing = true;
         UpdateStatus(_state.LastRenderedCount, force: false);
-        _ = RunPrepWaveAsync(worker, session, waveInput, generation, prepToken, executionToken);
+        AsyncTaskObserver.Observe(
+            RunPrepWaveAsync(worker, session, waveInput, generation, prepToken, executionToken),
+            "RunPrepWave");
     }
 
     private SceneShaderWaveInput CaptureSceneShaderWaveInput(Scene3DShaderViewRequest request, bool showInactiveObjects)
@@ -1947,9 +1995,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var acc = new SceneShaderWaveResults(input.ExistingMaterialMeshIndex, input.StartIndex);
 
         await Scene3DShaderWavePlanner.RunPrepWaveWithGuaranteedCompletionAsync(
-            waveWork: () => Task.Run(
-                () => _waves.ExecuteAsync(worker, session, input, acc, prepToken),
-                prepToken),
+            waveWork: () => _waves.ExecuteAsync(worker, session, input, acc, prepToken),
             postCompletion: (wasCanceled, unhandledError) =>
             {
                 if (unhandledError != null)

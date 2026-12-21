@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace AssetStudio.Avalonia.Services.SpirV;
 
@@ -123,19 +125,31 @@ internal static class SpirVExternalValidator
 
             var stderrTask = process.StandardError.ReadToEndAsync();
             var stdoutTask = process.StandardOutput.ReadToEndAsync();
-
-            if (!process.WaitForExit(effectiveTimeoutMs))
+            bool outputsAwaited = false;
+            try
             {
-                try { process.Kill(entireProcessTree: true); } catch { }
-                try { process.WaitForExit(2000); } catch { }
-                diagnostics = $"spirv-val timed out after {effectiveTimeoutMs} ms.";
-                return false;
-            }
+                if (!process.WaitForExit(effectiveTimeoutMs))
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { }
+                    try { process.WaitForExit(2000); } catch { }
+                    diagnostics = $"spirv-val timed out after {effectiveTimeoutMs} ms.";
+                    return false;
+                }
 
-            string stderr = stderrTask.GetAwaiter().GetResult().Trim();
-            string stdout = stdoutTask.GetAwaiter().GetResult().Trim();
-            diagnostics = CombineDiagnostics(stderr, stdout);
-            return process.ExitCode == 0;
+                string stderr = stderrTask.GetAwaiter().GetResult().Trim();
+                string stdout = stdoutTask.GetAwaiter().GetResult().Trim();
+                outputsAwaited = true;
+                diagnostics = CombineDiagnostics(stderr, stdout);
+                return process.ExitCode == 0;
+            }
+            finally
+            {
+                if (!outputsAwaited)
+                {
+                    ObserveOutputTask(stderrTask);
+                    ObserveOutputTask(stdoutTask);
+                }
+            }
         }
         catch (Win32Exception ex)
         {
@@ -150,6 +164,26 @@ internal static class SpirVExternalValidator
                 try { tempDir.Delete(recursive: true); } catch { }
             }
         }
+    }
+
+    private static void ObserveOutputTask(Task<string> task)
+    {
+        if (task.IsCompletedSuccessfully || task.IsCanceled)
+        {
+            return;
+        }
+
+        if (task.IsFaulted)
+        {
+            _ = task.Exception;
+            return;
+        }
+
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted,
+            TaskScheduler.Default);
     }
 
     private static string? CombineDiagnostics(string stderr, string stdout)

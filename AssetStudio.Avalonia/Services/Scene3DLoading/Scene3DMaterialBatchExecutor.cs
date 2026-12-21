@@ -236,10 +236,15 @@ internal sealed class Scene3DMaterialBatchExecutor
         else
         {
             int nextItem = -1;
-            var workers = new Task[effectiveParallelism];
-            for (int w = 0; w < effectiveParallelism; w++)
+            var parallelOptions = new ParallelOptions
             {
-                workers[w] = Task.Run(() =>
+                MaxDegreeOfParallelism = effectiveParallelism,
+                CancellationToken = cancellationToken
+            };
+
+            try
+            {
+                Parallel.For(0, effectiveParallelism, parallelOptions, _ =>
                 {
                     while (true)
                     {
@@ -257,16 +262,33 @@ internal sealed class Scene3DMaterialBatchExecutor
 
                         ExecuteWorkItem(itemIdx);
                     }
-                }, cancellationToken);
+                });
             }
+            catch (AggregateException agg)
+            {
+                var flattened = agg.Flatten();
+                if (flattened.InnerExceptions.Count == 1)
+                {
+                    ExceptionDispatchInfo.Capture(flattened.InnerExceptions[0]).Throw();
+                }
 
-            try
-            {
-                Task.WaitAll(workers);
-            }
-            catch (AggregateException agg) when (agg.InnerExceptions.Count == 1)
-            {
-                ExceptionDispatchInfo.Capture(agg.InnerExceptions[0]).Throw();
+                bool allCanceled = flattened.InnerExceptions.Count > 0;
+                for (int i = 0; i < flattened.InnerExceptions.Count; i++)
+                {
+                    if (flattened.InnerExceptions[i] is not OperationCanceledException)
+                    {
+                        allCanceled = false;
+                        break;
+                    }
+                }
+
+                if (allCanceled)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ExceptionDispatchInfo.Capture(flattened.InnerExceptions[0]).Throw();
+                }
+
+                throw;
             }
         }
     }

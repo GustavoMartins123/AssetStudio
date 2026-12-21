@@ -32,18 +32,31 @@ internal sealed class SceneShaderWaveExecution(
     {
         if (!_state.AcceptsWave(input.Generation, input.Snapshot, prepToken)) throw new OperationCanceledException(prepToken);
 
-        var selection = SelectWaveForExecution(input, acc, prepToken);
-        if (selection.WaveMaterials.Count == 0 && selection.WaveMeshes.Count == 0)
+        var (orderedMaterials, meshWorkByIndex, meshBatchRequests) = await Task.Run(() =>
+        {
+            var selection = SelectWaveForExecution(input, acc, prepToken);
+            if (selection.WaveMaterials.Count == 0 && selection.WaveMeshes.Count == 0)
+            {
+                return (
+                    Array.Empty<Scene3DShaderMaterialPrepWork>(),
+                    new Dictionary<int, Scene3DShaderMeshPrepWork>(),
+                    new List<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)>());
+            }
+
+            var mats = OrderWaveMaterialsByBundle(session, selection.WaveMaterials);
+            var meshes = OrderWaveMeshesByBundle(session, selection.WaveMeshes);
+            var (workByIndex, batchRequests) = FilterWaveMeshRequests(meshes);
+            return (mats, workByIndex, batchRequests);
+        }, prepToken).ConfigureAwait(false);
+
+        if (orderedMaterials.Length == 0 && meshBatchRequests.Count == 0)
         {
             return;
         }
 
         int prepConcurrency = Scene3DShaderWavePlanner.ResolvePrepConcurrency(input.AssetStreamingActive, Environment.ProcessorCount);
         var cache = (shaderSceneCacheProvider?.Invoke() ?? ShaderPreviewSceneCache.Shared).CreateScopedView(worker.TryGetUploadedTextureStub);
-        var orderedMaterials = OrderWaveMaterialsByBundle(session, selection.WaveMaterials);
-        var orderedMeshes = OrderWaveMeshesByBundle(session, selection.WaveMeshes);
 
-        var (meshWorkByIndex, meshBatchRequests) = FilterWaveMeshRequests(orderedMeshes);
         bool hasMaterials = orderedMaterials.Length > 0;
         bool hasMeshes = meshBatchRequests.Count > 0;
         int matConcurrency = hasMaterials ? (hasMeshes ? Math.Max(1, prepConcurrency / 2) : prepConcurrency) : 0;

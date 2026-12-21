@@ -509,7 +509,11 @@ internal sealed class Scene3DShaderTransitionGate
     {
         if (clearPending != null)
         {
-            try { clearPending(); } catch { }
+            try { clearPending(); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger.Warning($"Scene shader teardown clearPending failed: {ex.Message}");
+            }
         }
 
         if (disposeResources == null && awaitCompletion == null && !requestLohCompaction)
@@ -540,6 +544,10 @@ internal sealed class Scene3DShaderTransitionGate
         var waitTask = teardownTask ?? CurrentTeardownTask;
         if (waitTask.IsCompleted)
         {
+            if (waitTask.IsFaulted && waitTask.Exception != null)
+            {
+                LogTeardownFault(waitTask.Exception, "Scene shader teardown wait failed");
+            }
             if (!cancellationToken.IsCancellationRequested)
             {
                 onReady();
@@ -547,17 +555,31 @@ internal sealed class Scene3DShaderTransitionGate
             return Task.CompletedTask;
         }
 
-        return waitTask.ContinueWith(
-            _ =>
-            {
-                if (!cancellationToken.IsCancellationRequested)
-                {
-                    onReady();
-                }
-            },
-            CancellationToken.None,
-            TaskContinuationOptions.RunContinuationsAsynchronously,
-            TaskScheduler.Default);
+        return AwaitAfterTeardownAsync(waitTask, cancellationToken, onReady);
+    }
+
+    private static async Task AwaitAfterTeardownAsync(
+        Task waitTask,
+        CancellationToken cancellationToken,
+        Action onReady)
+    {
+        try
+        {
+            await waitTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger.Warning($"Scene shader teardown wait failed: {ex.Message}");
+        }
+
+        if (!cancellationToken.IsCancellationRequested)
+        {
+            onReady();
+        }
     }
 
     public void DrainSynchronous(TimeSpan timeout)
@@ -565,7 +587,15 @@ internal sealed class Scene3DShaderTransitionGate
         var current = CurrentTeardownTask;
         if (!current.IsCompleted)
         {
-            try { current.Wait(timeout); } catch { }
+            try { current.Wait(timeout); }
+            catch (AggregateException ex)
+            {
+                LogTeardownFault(ex, "Scene shader synchronous teardown drain failed");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger.Warning($"Scene shader synchronous teardown drain failed: {ex.Message}");
+            }
         }
     }
 
@@ -577,24 +607,50 @@ internal sealed class Scene3DShaderTransitionGate
     {
         if (!previous.IsCompleted)
         {
-            try { await previous.ConfigureAwait(false); } catch { }
+            try { await previous.ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger.Warning($"Previous scene shader teardown failed: {ex.Message}");
+            }
         }
 
-        await Task.Run(async () =>
+        if (disposeResources != null)
         {
-            if (disposeResources != null)
+            try { disposeResources(); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                try { disposeResources(); } catch { }
+                Logger.Warning($"Scene shader teardown resource disposal failed: {ex.Message}");
             }
-            if (awaitCompletion != null)
+        }
+        if (awaitCompletion != null)
+        {
+            try { await awaitCompletion().ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                try { await awaitCompletion().ConfigureAwait(false); } catch { }
+                Logger.Warning($"Scene shader teardown completion await failed: {ex.Message}");
             }
-            if (requestLohCompaction)
+        }
+        if (requestLohCompaction)
+        {
+            try { _requestLohCompaction(); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                try { _requestLohCompaction(); } catch { }
+                Logger.Warning($"Scene shader teardown LOH compaction failed: {ex.Message}");
             }
-        }).ConfigureAwait(false);
+        }
+    }
+
+    private static void LogTeardownFault(AggregateException aggregate, string context)
+    {
+        var flattened = aggregate.Flatten();
+        for (int i = 0; i < flattened.InnerExceptions.Count; i++)
+        {
+            var inner = flattened.InnerExceptions[i];
+            if (inner is not OperationCanceledException)
+            {
+                Logger.Warning($"{context}: {inner.Message}");
+            }
+        }
     }
 
     internal static void RequestNonBlockingLohCompaction()

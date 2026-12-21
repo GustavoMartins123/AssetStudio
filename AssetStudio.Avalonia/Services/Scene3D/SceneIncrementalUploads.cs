@@ -46,16 +46,17 @@ internal sealed class SceneIncrementalUploads(
         }
 
         int snapshotHash = RuntimeHelpers.GetHashCode(snapshot);
-        _ = Task.Run(async () =>
+        var uploadTask = Task.Run(async () =>
         {
-            var prepared = PrepareFallbackTextureUploads(batch, usageMap, snapshotHash, prepToken);
-            if (prepared.Count == 0)
-            {
-                return;
-            }
-
+            List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)> prepared;
             try
             {
+                prepared = PrepareFallbackTextureUploads(batch, usageMap, snapshotHash, prepToken);
+                if (prepared.Count == 0)
+                {
+                    return;
+                }
+
                 await worker.EnqueueUploadAsync(renderer =>
                 {
                     for (int i = 0; i < prepared.Count; i++)
@@ -98,6 +99,7 @@ internal sealed class SceneIncrementalUploads(
                 tick();
             }, Scene3DUiDispatchPriority.Normal);
         }, prepToken);
+        AsyncTaskObserver.Observe(uploadTask, "DispatchFallbackTextureGpuUploads");
     }
 
     private List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)>
@@ -182,7 +184,7 @@ internal sealed class SceneIncrementalUploads(
         }
 
         var executionToken = CaptureToken();
-        _ = Task.Run(async () =>
+        var fastUploadTask = Task.Run(async () =>
         {
             List<int>? uploadedIndices = null;
             try
@@ -210,8 +212,9 @@ internal sealed class SceneIncrementalUploads(
             catch (OperationCanceledException)
             {
             }
-            catch
+            catch (Exception ex) when (ex is not ObjectDisposedException)
             {
+                logWarning("fast-mesh-upload", ex.Message, $"Fast fallback mesh upload skipped: {ex.Message}");
             }
             finally
             {
@@ -222,6 +225,7 @@ internal sealed class SceneIncrementalUploads(
                     Scene3DUiDispatchPriority.Render);
             }
         });
+        AsyncTaskObserver.Observe(fastUploadTask, "DispatchFastFallbackMeshUploads");
     }
 
     private async Task<List<(int MeshIndex, PreparedScene3DShaderMesh Built)>> BuildFastMeshBatchAsync(
@@ -250,8 +254,9 @@ internal sealed class SceneIncrementalUploads(
                     builtBatch.Clear();
                     return builtBatch;
                 }
-                catch
+                catch (Exception ex) when (ex is not ObjectDisposedException)
                 {
+                    logWarning($"fast-mesh-build:{meshIndex}", ex.Message, $"Fast fallback mesh build skipped for mesh {meshIndex}: {ex.Message}");
                 }
             }
         }
@@ -544,8 +549,9 @@ internal sealed class SceneIncrementalUploads(
             {
                 return;
             }
-            catch
+            catch (Exception ex) when (ex is not ObjectDisposedException)
             {
+                logWarning("live-override-mat-upload", ex.Message, $"Live override fallback material upload skipped: {ex.Message}");
                 return;
             }
 

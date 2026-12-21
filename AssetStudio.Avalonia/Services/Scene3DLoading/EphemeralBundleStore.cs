@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio;
 
 namespace AssetStudio.Avalonia.Services.Scene3DLoading;
@@ -83,7 +84,7 @@ internal sealed class EphemeralBundleStore : IDisposable
     private readonly ConcurrentDictionary<string, CachedBundleEntry> _bundlesByDiskPathFast = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CachedBundleEntry[]> _bundlesByFileNameFast = new(StringComparer.OrdinalIgnoreCase);
     private readonly LinkedList<CachedBundleEntry> _lruList = new();
-    private readonly Dictionary<string, ManualResetEventSlim> _inFlightOpens = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TaskCompletionSource<object?>> _inFlightOpens = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _failedDiskPaths = new(StringComparer.OrdinalIgnoreCase);
 
     private long _lruClock;
@@ -217,6 +218,10 @@ internal sealed class EphemeralBundleStore : IDisposable
             return 0;
         }
 
+        List<CachedBundleEntry>? evictedEntries = null;
+        List<Stream>? oldManagerStreams = null;
+        int releasedStandaloneCount = 0;
+
         _evictionLock.EnterWriteLock();
         try
         {
@@ -232,24 +237,24 @@ internal sealed class EphemeralBundleStore : IDisposable
                     return 0;
                 }
 
-                List<CachedBundleEntry>? victims = null;
                 for (var node = _lruList.First; node != null; node = node.Next)
                 {
                     if (node.Value.IsStandaloneFileStreamAssets)
                     {
-                        victims ??= new List<CachedBundleEntry>(4);
-                        victims.Add(node.Value);
+                        evictedEntries ??= new List<CachedBundleEntry>(4);
+                        evictedEntries.Add(node.Value);
                     }
                 }
 
-                if (victims == null || victims.Count == 0)
+                if (evictedEntries == null || evictedEntries.Count == 0)
                 {
                     return 0;
                 }
 
-                for (int i = 0; i < victims.Count; i++)
+                releasedStandaloneCount = evictedEntries.Count;
+                for (int i = 0; i < releasedStandaloneCount; i++)
                 {
-                    var victim = victims[i];
+                    var victim = evictedEntries[i];
                     if (victim.LruNode != null)
                     {
                         _lruList.Remove(victim.LruNode);
@@ -258,18 +263,19 @@ internal sealed class EphemeralBundleStore : IDisposable
                     _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                     UnregisterFileNameMappingsLocked(victim);
                     Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
-                    victim.Dispose();
                     Interlocked.Increment(ref _totalEvictedBundleCount);
                 }
 
-                RebuildActiveManagerAfterEvictionLocked();
-                return victims.Count;
+                RebuildActiveManagerAfterEvictionLocked(evictedEntries, out oldManagerStreams);
             }
         }
         finally
         {
             _evictionLock.ExitWriteLock();
         }
+
+        DisposeEvictedResources(evictedEntries, oldManagerStreams);
+        return releasedStandaloneCount;
     }
 
     public CachedBundleEntry? EnsureDiskFileLoaded(string diskPath, CancellationToken cancellationToken)
@@ -287,8 +293,8 @@ internal sealed class EphemeralBundleStore : IDisposable
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            ManualResetEventSlim? waitGate = null;
-            ManualResetEventSlim? ownedGate = null;
+            TaskCompletionSource<object?>? waitGate = null;
+            TaskCompletionSource<object?>? ownedGate = null;
             AssetsManager activeManager;
 
             lock (_bundleTableLock)
@@ -306,7 +312,7 @@ internal sealed class EphemeralBundleStore : IDisposable
 
                 if (!_inFlightOpens.TryGetValue(fullPath, out waitGate))
                 {
-                    ownedGate = new ManualResetEventSlim(false);
+                    ownedGate = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
                     _inFlightOpens[fullPath] = ownedGate;
                 }
 
@@ -315,7 +321,7 @@ internal sealed class EphemeralBundleStore : IDisposable
 
             if (waitGate != null)
             {
-                waitGate.Wait(cancellationToken);
+                waitGate.Task.Wait(cancellationToken);
                 continue;
             }
 
@@ -335,30 +341,45 @@ internal sealed class EphemeralBundleStore : IDisposable
             }
             finally
             {
+                CachedBundleEntry? entryToDispose = null;
                 lock (_bundleTableLock)
                 {
-                    if (_disposed)
+                    try
                     {
-                        openedEntry?.Dispose();
-                        openedEntry = null;
-                    }
-                    else if (openedEntry != null && openedEntry.SerializedFiles.Count > 0)
-                    {
-                        AttachOpenedEntryLocked(activeManager, openedEntry);
-                    }
-                    else
-                    {
-                        openedEntry?.Dispose();
-                        openedEntry = null;
-                        if (failed)
+                        if (_disposed)
                         {
-                            _failedDiskPaths.Add(fullPath);
+                            entryToDispose = openedEntry;
+                            openedEntry = null;
+                        }
+                        else if (openedEntry != null && openedEntry.SerializedFiles.Count > 0)
+                        {
+                            AttachOpenedEntryLocked(activeManager, openedEntry);
+                        }
+                        else
+                        {
+                            entryToDispose = openedEntry;
+                            openedEntry = null;
+                            if (failed)
+                            {
+                                _failedDiskPaths.Add(fullPath);
+                            }
                         }
                     }
-
-                    _inFlightOpens.Remove(fullPath);
-                    ownedGate!.Set();
+                    catch
+                    {
+                        entryToDispose = openedEntry;
+                        openedEntry = null;
+                        _failedDiskPaths.Add(fullPath);
+                        throw;
+                    }
+                    finally
+                    {
+                        _inFlightOpens.Remove(fullPath);
+                    }
                 }
+
+                ownedGate!.TrySetResult(null);
+                entryToDispose?.Dispose();
             }
 
             return openedEntry;
@@ -618,6 +639,8 @@ internal sealed class EphemeralBundleStore : IDisposable
             return;
         }
 
+        List<CachedBundleEntry>? entriesToDispose = null;
+        List<TaskCompletionSource<object?>>? gatesToComplete = null;
         _evictionLock.EnterWriteLock();
         try
         {
@@ -629,9 +652,9 @@ internal sealed class EphemeralBundleStore : IDisposable
             _disposed = true;
             lock (_bundleTableLock)
             {
-                foreach (var entry in _bundlesByDiskPath.Values)
+                if (_bundlesByDiskPath.Count > 0)
                 {
-                    entry.Dispose();
+                    entriesToDispose = new List<CachedBundleEntry>(_bundlesByDiskPath.Values);
                 }
 
                 _bundlesByDiskPath.Clear();
@@ -640,9 +663,9 @@ internal sealed class EphemeralBundleStore : IDisposable
                 _bundlesByFileNameFast.Clear();
                 _lruList.Clear();
                 _failedDiskPaths.Clear();
-                foreach (var gate in _inFlightOpens.Values)
+                if (_inFlightOpens.Count > 0)
                 {
-                    gate.Set();
+                    gatesToComplete = new List<TaskCompletionSource<object?>>(_inFlightOpens.Values);
                 }
                 _inFlightOpens.Clear();
                 Volatile.Write(ref _openBundleCount, 0);
@@ -677,6 +700,15 @@ internal sealed class EphemeralBundleStore : IDisposable
         finally
         {
             _evictionLock.ExitWriteLock();
+            if (gatesToComplete != null)
+            {
+                for (int i = 0; i < gatesToComplete.Count; i++)
+                {
+                    gatesToComplete[i].TrySetResult(null);
+                }
+            }
+
+            DisposeEvictedResources(entriesToDispose, oldManagerStreams: null);
         }
     }
 
@@ -1134,6 +1166,8 @@ internal sealed class EphemeralBundleStore : IDisposable
             return;
         }
 
+        List<CachedBundleEntry>? evictedEntries = null;
+        List<Stream>? oldManagerStreams = null;
         try
         {
             lock (_bundleTableLock)
@@ -1150,7 +1184,6 @@ internal sealed class EphemeralBundleStore : IDisposable
                     return;
                 }
 
-                bool evictedAny = false;
                 while (_lruList.Last != null && _bundlesByDiskPath.Count > _maxOpenBundles)
                 {
                     var victim = _lruList.Last.Value;
@@ -1159,9 +1192,9 @@ internal sealed class EphemeralBundleStore : IDisposable
                     _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                     UnregisterFileNameMappingsLocked(victim);
                     Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
-                    victim.Dispose();
                     Interlocked.Increment(ref _totalEvictedBundleCount);
-                    evictedAny = true;
+                    evictedEntries ??= new List<CachedBundleEntry>(4);
+                    evictedEntries.Add(victim);
                 }
 
                 while (_maxOpenBundleBytes > 0
@@ -1179,52 +1212,62 @@ internal sealed class EphemeralBundleStore : IDisposable
                     _bundlesByDiskPathFast.TryRemove(victim.FullDiskPath, out _);
                     UnregisterFileNameMappingsLocked(victim);
                     Interlocked.Add(ref _openBundleEstimatedBytes, -victim.EstimatedMemoryBytes);
-                    victim.Dispose();
                     Interlocked.Increment(ref _totalEvictedBundleCount);
-                    evictedAny = true;
+                    evictedEntries ??= new List<CachedBundleEntry>(4);
+                    evictedEntries.Add(victim);
                 }
 
-                if (!evictedAny)
+                if (evictedEntries == null || evictedEntries.Count == 0)
                 {
                     Volatile.Write(ref _openByteCapUsedBytes, ComputeByteCapUsedLocked());
                     return;
                 }
 
-                RebuildActiveManagerAfterEvictionLocked();
+                RebuildActiveManagerAfterEvictionLocked(evictedEntries, out oldManagerStreams);
             }
         }
         finally
         {
             _evictionLock.ExitWriteLock();
         }
+
+        DisposeEvictedResources(evictedEntries, oldManagerStreams);
     }
 
-    private void RebuildActiveManagerAfterEvictionLocked()
+    private void RebuildActiveManagerAfterEvictionLocked(
+        List<CachedBundleEntry> evictedEntries,
+        out List<Stream>? oldManagerStreams)
     {
+        oldManagerStreams = null;
+
         // Also evict any wrapper-manager entries whose internal resource streams live on the old manager
         // so the compacted manager has 100% consistent resource bindings and zero stale PPtr indices.
-        var wrapperEntries = new List<CachedBundleEntry>();
+        List<CachedBundleEntry>? wrapperEntries = null;
         for (var node = _lruList.First; node != null; node = node.Next)
         {
             if (node.Value.UsesWrapperManagerResources)
             {
+                wrapperEntries ??= new List<CachedBundleEntry>();
                 wrapperEntries.Add(node.Value);
             }
         }
 
-        for (int i = 0; i < wrapperEntries.Count; i++)
+        if (wrapperEntries != null)
         {
-            var wrapper = wrapperEntries[i];
-            if (wrapper.LruNode != null)
+            for (int i = 0; i < wrapperEntries.Count; i++)
             {
-                _lruList.Remove(wrapper.LruNode);
+                var wrapper = wrapperEntries[i];
+                if (wrapper.LruNode != null)
+                {
+                    _lruList.Remove(wrapper.LruNode);
+                }
+                _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
+                _bundlesByDiskPathFast.TryRemove(wrapper.FullDiskPath, out _);
+                UnregisterFileNameMappingsLocked(wrapper);
+                Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
+                Interlocked.Increment(ref _totalEvictedBundleCount);
+                evictedEntries.Add(wrapper);
             }
-            _bundlesByDiskPath.Remove(wrapper.FullDiskPath);
-            _bundlesByDiskPathFast.TryRemove(wrapper.FullDiskPath, out _);
-            UnregisterFileNameMappingsLocked(wrapper);
-            Interlocked.Add(ref _openBundleEstimatedBytes, -wrapper.EstimatedMemoryBytes);
-            wrapper.Dispose();
-            Interlocked.Increment(ref _totalEvictedBundleCount);
         }
 
         var oldManager = _activeManager;
@@ -1280,7 +1323,27 @@ internal sealed class EphemeralBundleStore : IDisposable
             oldManager.LruCache.Clear();
             while (oldManager.bundleStreams.TryTake(out var wrapperStream))
             {
-                try { wrapperStream.Dispose(); } catch { }
+                oldManagerStreams ??= new List<Stream>();
+                oldManagerStreams.Add(wrapperStream);
+            }
+        }
+    }
+
+    private static void DisposeEvictedResources(List<CachedBundleEntry>? evictedEntries, List<Stream>? oldManagerStreams)
+    {
+        if (evictedEntries != null)
+        {
+            for (int i = 0; i < evictedEntries.Count; i++)
+            {
+                evictedEntries[i].Dispose();
+            }
+        }
+
+        if (oldManagerStreams != null)
+        {
+            for (int i = 0; i < oldManagerStreams.Count; i++)
+            {
+                try { oldManagerStreams[i].Dispose(); } catch { }
             }
         }
     }

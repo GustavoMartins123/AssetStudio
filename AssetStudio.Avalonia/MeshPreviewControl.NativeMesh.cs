@@ -87,7 +87,14 @@ public partial class MeshPreviewControl
 
     internal void RequestNativeMeshRender()
     {
-        if (_suspendedForHiddenTab || IsScene3DMode || IsMaterialShaderPreview || !showMesh || !NativeMeshPresentationActive)
+        if (Volatile.Read(ref _nativeMeshDisposed) != 0
+            || nativeMeshRenderGate == null
+            || nativeMeshRenderGate.IsClosed
+            || _suspendedForHiddenTab
+            || IsScene3DMode
+            || IsMaterialShaderPreview
+            || !showMesh
+            || !NativeMeshPresentationActive)
         {
             return;
         }
@@ -114,7 +121,14 @@ public partial class MeshPreviewControl
         {
             while (Interlocked.Exchange(ref nativeMeshRenderPending, 0) != 0)
             {
-                if (_suspendedForHiddenTab || IsScene3DMode || IsMaterialShaderPreview || !showMesh || !NativeMeshPresentationActive)
+                if (Volatile.Read(ref _nativeMeshDisposed) != 0
+                    || nativeMeshRenderGate == null
+                    || nativeMeshRenderGate.IsClosed
+                    || _suspendedForHiddenTab
+                    || IsScene3DMode
+                    || IsMaterialShaderPreview
+                    || !showMesh
+                    || !NativeMeshPresentationActive)
                 {
                     Interlocked.Exchange(ref nativeMeshRenderPending, 0);
                     break;
@@ -130,7 +144,11 @@ public partial class MeshPreviewControl
         finally
         {
             Interlocked.Exchange(ref nativeMeshRenderInFlight, 0);
-            if (!_suspendedForHiddenTab
+            if (Volatile.Read(ref _nativeMeshDisposed) == 0
+                && nativeMeshRenderGate != null
+                && !nativeMeshRenderGate.IsClosed
+                && global::Avalonia.Controls.TopLevel.GetTopLevel(this) != null
+                && !_suspendedForHiddenTab
                 && Volatile.Read(ref nativeMeshRenderPending) != 0
                 && !IsScene3DMode
                 && !IsMaterialShaderPreview
@@ -357,7 +375,7 @@ public partial class MeshPreviewControl
         var task = DisposeNativeMeshRendererAsync(finalTeardown);
         if (!task.IsCompletedSuccessfully)
         {
-            _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+            AsyncTaskObserver.Observe(task, "DisposeNativeMeshRenderer");
         }
     }
 

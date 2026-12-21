@@ -57,8 +57,8 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
                 return;
             }
 
-            WaitForTextureBackpressure(shouldCancel);
-            if (shouldCancel()) return;
+            WaitForTextureBackpressure(shouldCancel, cancellationToken);
+            if (shouldCancel() || cancellationToken.IsCancellationRequested) return;
 
             var batchCopy = pendingBatch.ToArray();
             pendingBatch.Clear();
@@ -78,8 +78,8 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         FlushBatch(force: true);
 
         StreamColdBundleTexturesPass(
-            coldMissDiskOrder, coldMissesByDiskPath, shouldCancel, pendingBatch, FlushBatch, ref loadedTexCount);
-        if (shouldCancel()) return loadedTexCount;
+            coldMissDiskOrder, coldMissesByDiskPath, shouldCancel, cancellationToken, pendingBatch, FlushBatch, ref loadedTexCount);
+        if (shouldCancel() || cancellationToken.IsCancellationRequested) return loadedTexCount;
 
         ProcessNonDiskTexturesPass(
             coldMissesNoDisk, shouldCancel, pendingBatch, FlushBatch, ref loadedTexCount);
@@ -93,15 +93,13 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         return loadedTexCount;
     }
 
-    private void WaitForTextureBackpressure(Func<bool> shouldCancel)
+    private void WaitForTextureBackpressure(Func<bool> shouldCancel, CancellationToken cancellationToken)
     {
-        int waits = 0;
-        while (!shouldCancel()
-            && _host.GetPendingScene3DTextureUploadCount() >= 24
-            && waits++ < 250)
-        {
-            Thread.Sleep(10);
-        }
+        Scene3DStreamingSceneAssembler.WaitForUploadCapacity(
+            shouldWait: () => _host.GetPendingScene3DTextureUploadCount() >= 24,
+            shouldCancel: shouldCancel,
+            cancellationToken: cancellationToken,
+            maxWaitMs: 2500);
     }
 
     private static (HashSet<int> BaseMaps, HashSet<int> MaskMaps, List<Scene3DTextureRef> Prioritized) BuildPrioritizedTextureList(
@@ -297,39 +295,55 @@ internal sealed class SceneTextureStreamer(ISceneStreamHost _host)
         List<string> coldMissDiskOrder,
         Dictionary<string, List<ColdTextureRequest>> coldMissesByDiskPath,
         Func<bool> shouldCancel,
+        CancellationToken cancellationToken,
         List<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> pendingBatch,
         Action<bool> flushBatch,
         ref int loadedTexCount)
     {
         for (int g = 0; g < coldMissDiskOrder.Count; g++)
         {
-            if (shouldCancel()) return;
+            if (shouldCancel() || cancellationToken.IsCancellationRequested) return;
             string diskPath = coldMissDiskOrder[g];
             var items = coldMissesByDiskPath[diskPath];
-            using var scope = Scene3DEphemeralBundleReader.Open(
+            IDisposable fileReadLock;
+            try
+            {
+                fileReadLock = ResourceAccessCoordinator.Shared.AcquireRead(
+                    ResourceAccessCoordinator.FileKey(diskPath),
+                    cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            using (fileReadLock)
+            using (var scope = Scene3DEphemeralBundleReader.Open(
                 diskPath,
                 projectRoot: _host.AssetsManager.ProjectRoot,
                 specifyUnityVersion: _host.AssetsManager.SpecifyUnityVersion,
                 externalTypeTreeStore: _host.AssetsManager.TypeTreeStore,
                 serializedFilesOnly: false,
-                lazyBlockDecompression: true);
-            if (scope == null) continue;
-
-            for (int i = 0; i < items.Count; i++)
+                lazyBlockDecompression: true))
             {
-                if (shouldCancel()) return;
-                var item = items[i];
-                try
+                if (scope == null) continue;
+
+                for (int i = 0; i < items.Count; i++)
                 {
-                    var tex = scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false);
-                    if (tex != null && TryConvertDecodedTexture(tex, item, pendingBatch))
+                    if (shouldCancel() || cancellationToken.IsCancellationRequested) return;
+                    var item = items[i];
+                    try
                     {
-                        loadedTexCount++;
-                        flushBatch(false);
+                        var tex = scope.MaterializeObject<Texture2D>(item.SfName, item.PathId, cacheInSerializedFile: false);
+                        if (tex != null && TryConvertDecodedTexture(tex, item, pendingBatch))
+                        {
+                            loadedTexCount++;
+                            flushBatch(false);
+                        }
                     }
-                }
-                catch
-                {
+                    catch
+                    {
+                    }
                 }
             }
         }

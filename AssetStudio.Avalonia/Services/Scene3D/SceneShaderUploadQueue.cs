@@ -117,7 +117,7 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
             }
             if (finalMatBatch != null)
             {
-                FlushMaterialBatchWithBackpressure(finalMatBatch);
+                await FlushMaterialBatchWithBackpressureAsync(finalMatBatch).ConfigureAwait(false);
             }
 
             List<(Scene3DShaderMeshPrepWork Work, PreparedScene3DShaderMesh Prepared)>? finalMeshBatch = null;
@@ -148,7 +148,16 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
         if (uploadsToAwait.Length > 0)
         {
             try { await Task.WhenAll(uploadsToAwait).ConfigureAwait(false); }
-            finally { _uploadTasks.Clear(); }
+            finally
+            {
+                lock (_uploadTasksLock)
+                {
+                    for (int i = 0; i < uploadsToAwait.Length; i++)
+                    {
+                        _uploadTasks.Remove(uploadsToAwait[i]);
+                    }
+                }
+            }
         }
     }
 
@@ -172,6 +181,35 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
         try
         {
             _materialUploadBackpressure.Wait(_prepToken);
+        }
+        catch
+        {
+            batch.Clear();
+            throw;
+        }
+
+        if (Volatile.Read(ref _acc.FatalDeviceError) != null)
+        {
+            batch.Clear();
+            try { _materialUploadBackpressure.Release(); } catch (ObjectDisposedException) { }
+            return;
+        }
+
+        RegisterUploadTask(EnqueueMaterialBatchAsync(batch));
+    }
+
+    private async Task FlushMaterialBatchWithBackpressureAsync(
+        List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
+    {
+        if (Volatile.Read(ref _acc.FatalDeviceError) != null)
+        {
+            batch.Clear();
+            return;
+        }
+
+        try
+        {
+            await _materialUploadBackpressure.WaitAsync(_prepToken).ConfigureAwait(false);
         }
         catch
         {
@@ -391,8 +429,19 @@ internal sealed class SceneShaderUploadQueue : IAsyncDisposable
         // before the last batch, so completion callbacks cannot race semaphore disposal.
         try
         {
-            if (_uploadTasks.Count > 0)
-                await Task.WhenAll(_uploadTasks).ConfigureAwait(false);
+            while (true)
+            {
+                Task[] pending;
+                lock (_uploadTasksLock)
+                {
+                    if (_uploadTasks.Count == 0)
+                        break;
+                    pending = _uploadTasks.ToArray();
+                    _uploadTasks.Clear();
+                }
+
+                await Task.WhenAll(pending).ConfigureAwait(false);
+            }
         }
         finally
         {

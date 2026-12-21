@@ -229,6 +229,7 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         private readonly object _sync = new();
         private long _generation;
         private bool _published;
+        private bool _acquiring;
         private nint _ready, _consumed;
         private uint _texture;
         private bool _disposed;
@@ -236,33 +237,70 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
 
         internal bool TryAcquire(int width, int height)
         {
+            nint consumed;
+            nint ready;
+            GpuTextureHandle currentTarget;
+            uint currentTexture;
+
             lock (_sync)
             {
                 ObjectDisposedException.ThrowIf(_disposed || !viewport.IsActive, this);
-                if (_published) return false;
+                if (_published || _acquiring) return false;
+                _acquiring = true;
+                consumed = _consumed;
+                ready = _ready;
+                _consumed = 0;
+                _ready = 0;
+                currentTarget = Target;
+                currentTexture = _texture;
+            }
+
+            try
+            {
                 var gl = device._gl;
-                if (_consumed != 0)
+                if (consumed != 0)
                 {
-                    gl.WaitSync(_consumed, 0, ulong.MaxValue);
-                    gl.DeleteSync(_consumed);
-                    _consumed = 0;
+                    gl.WaitSync(consumed, 0, ulong.MaxValue);
+                    gl.DeleteSync(consumed);
                 }
-                if (_ready != 0)
+                if (ready != 0)
                 {
-                    gl.DeleteSync(_ready); // The frame was dropped before the first draw.
-                    _ready = 0;
+                    gl.DeleteSync(ready); // The frame was dropped before the first draw.
                 }
-                if (Target.IsValid)
+
+                bool reused = false;
+                if (currentTarget.IsValid)
                 {
-                    var desc = device._resources.GetTexture(Target).Desc;
-                    if (desc.Width == width && desc.Height == height) return true;
-                    device.DestroyTexture(Target);
-                    Target = default;
+                    var desc = device._resources.GetTexture(currentTarget).Desc;
+                    if (desc.Width == width && desc.Height == height)
+                    {
+                        reused = true;
+                    }
+                    else
+                    {
+                        device.DestroyTexture(currentTarget);
+                        currentTarget = default;
+                        currentTexture = 0;
+                    }
                 }
-                Target = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba8Unorm,
-                    PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
-                _texture = device._resources.GetTexture(Target).GlTexture;
+
+                if (!reused)
+                {
+                    currentTarget = device.CreateTexture(new PreviewTextureDesc(width, height, PreviewTextureFormat.Rgba8Unorm,
+                        PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+                    currentTexture = device._resources.GetTexture(currentTarget).GlTexture;
+                }
+
                 return true;
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    Target = currentTarget;
+                    _texture = currentTexture;
+                    _acquiring = false;
+                }
             }
         }
 

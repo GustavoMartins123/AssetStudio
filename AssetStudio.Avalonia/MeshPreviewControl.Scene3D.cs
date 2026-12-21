@@ -1122,76 +1122,106 @@ namespace AssetStudio.Avalonia
 
             _ = gpuPick(pickRequest, token).ContinueWith(task =>
             {
-                if (token.IsCancellationRequested) return;
-                Scene3DGpuPickOutcome? outcome = null;
-                if (task.IsCompletedSuccessfully)
+                if (task.IsFaulted && task.Exception != null)
                 {
-                    outcome = task.Result;
+                    var flattened = task.Exception.Flatten();
+                    for (int i = 0; i < flattened.InnerExceptions.Count; i++)
+                    {
+                        var inner = flattened.InnerExceptions[i];
+                        if (inner is not OperationCanceledException and not ObjectDisposedException)
+                        {
+                            Logger.Warning($"Scene 3D GPU pick task failed: {inner.Message}");
+                        }
+                    }
+                }
+
+                if (token.IsCancellationRequested)
+                {
+                    PickSession.Complete(lease);
+                    return;
                 }
 
                 Scene3DPickHit? finalHit = null;
-                if (outcome is { UsedGpuPick: true })
+                try
                 {
-                    finalHit = outcome.Hit;
-
-                    // Test any non-GPU candidates (e.g. wireframe colliders or still-streaming meshes) on CPU
-                    // and keep whichever surface is closer along the camera-to-mouse ray.
-                    var unresolved = outcome.UnresolvedCandidateIndices;
-                    if (unresolved != null && unresolved.Count > 0)
+                    Scene3DGpuPickOutcome? outcome = null;
+                    if (task.IsCompletedSuccessfully)
                     {
-                        var cpuFallbackHit = Scene3DRayPicker.PickClosestItem(
-                            rayOrigin,
-                            rayDir,
-                            snapshot,
-                            visibilityFilter: item =>
-                                unresolved.Contains(item.Index)
-                                && (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null)),
-                            occluderMeshesByMeshIndex: occluders,
-                            worldMatrixOverride: worldOverride);
-                        if (cpuFallbackHit != null)
+                        outcome = task.Result;
+                    }
+
+                    if (outcome is { UsedGpuPick: true })
+                    {
+                        finalHit = outcome.Hit;
+
+                        // Test any non-GPU candidates (e.g. wireframe colliders or still-streaming meshes) on CPU
+                        // and keep whichever surface is closer along the camera-to-mouse ray.
+                        var unresolved = outcome.UnresolvedCandidateIndices;
+                        if (unresolved != null && unresolved.Count > 0)
                         {
-                            if (finalHit == null)
+                            var cpuFallbackHit = Scene3DRayPicker.PickClosestItem(
+                                rayOrigin,
+                                rayDir,
+                                snapshot,
+                                visibilityFilter: item =>
+                                    unresolved.Contains(item.Index)
+                                    && (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null)),
+                                occluderMeshesByMeshIndex: occluders,
+                                worldMatrixOverride: worldOverride);
+                            if (cpuFallbackHit != null)
                             {
-                                // Only allow an AABB-only fallback to replace an authoritative GPU miss if
-                                // the unresolved candidate is non-enclosing (or used real triangles).
-                                if (cpuFallbackHit.UsedTriangleTest || cpuFallbackHit.Distance > 0f)
+                                if (finalHit == null)
+                                {
+                                    // Only allow an AABB-only fallback to replace an authoritative GPU miss if
+                                    // the unresolved candidate is non-enclosing (or used real triangles).
+                                    if (cpuFallbackHit.UsedTriangleTest || cpuFallbackHit.Distance > 0f)
+                                    {
+                                        finalHit = cpuFallbackHit;
+                                    }
+                                }
+                                else if (cpuFallbackHit.UsedTriangleTest && cpuFallbackHit.Distance < finalHit.Distance)
                                 {
                                     finalHit = cpuFallbackHit;
                                 }
                             }
-                            else if (cpuFallbackHit.UsedTriangleTest && cpuFallbackHit.Distance < finalHit.Distance)
-                            {
-                                finalHit = cpuFallbackHit;
-                            }
                         }
                     }
-                }
-                else if (!token.IsCancellationRequested)
-                {
-                    finalHit = Scene3DRayPicker.PickClosestItem(
-                        rayOrigin,
-                        rayDir,
-                        snapshot,
-                        visibilityFilter: item =>
-                            (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
-                            && visibilityFilter(item),
-                        occluderMeshesByMeshIndex: occluders,
-                        worldMatrixOverride: worldOverride);
-                }
-
-                Dispatcher.UIThread.Post(() =>
-                {
-                    if (!PickSession.Complete(lease)
-                        || token.IsCancellationRequested
-                        || scene3DSuspendedByHiddenTab
-                        || !IsUnifiedSceneRendererActive
-                        || !ReferenceEquals(activeSceneSnapshot, snapshot))
+                    else if (!token.IsCancellationRequested)
                     {
-                        return;
+                        finalHit = Scene3DRayPicker.PickClosestItem(
+                            rayOrigin,
+                            rayDir,
+                            snapshot,
+                            visibilityFilter: item =>
+                                (gpuMeshes == null || scene3DGlMeshesDeferred || ((uint)item.MeshIndex < (uint)meshCount && gpuMeshes[item.MeshIndex] != null))
+                                && visibilityFilter(item),
+                            occluderMeshesByMeshIndex: occluders,
+                            worldMatrixOverride: worldOverride);
                     }
 
-                    ApplyScene3DPickResult(finalHit, clickCount);
-                }, DispatcherPriority.Input);
+                    Dispatcher.UIThread.Post(() =>
+                    {
+                        if (!PickSession.Complete(lease)
+                            || token.IsCancellationRequested
+                            || scene3DSuspendedByHiddenTab
+                            || !IsUnifiedSceneRendererActive
+                            || !ReferenceEquals(activeSceneSnapshot, snapshot))
+                        {
+                            return;
+                        }
+
+                        ApplyScene3DPickResult(finalHit, clickCount);
+                    }, DispatcherPriority.Input);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    PickSession.Complete(lease);
+                }
+                catch (Exception ex)
+                {
+                    PickSession.Complete(lease);
+                    Logger.Warning($"Scene 3D GPU pick continuation failed: {ex.Message}");
+                }
             }, System.Threading.Tasks.TaskScheduler.Default);
 
             return true;
@@ -1389,6 +1419,7 @@ namespace AssetStudio.Avalonia
                     pendingSessionMaterialGpuSync = true;
                 }
             }
+            Scene3DStreamingSceneAssembler.NotifyUploadQueueDrained();
             ++meshLoadCounter;
             scene3DSelectedItemIndex = -1;
             scene3DPointerDownLeft = false;
@@ -1935,6 +1966,7 @@ namespace AssetStudio.Avalonia
                 pendingLiveOverrideGpuSync = false;
                 pendingCleanupScene3DGpuResources = true;
             }
+            Scene3DStreamingSceneAssembler.NotifyUploadQueueDrained();
 
             MarkSceneShaderDirty();
             lock (scene3DUploadLock)
@@ -2094,6 +2126,7 @@ namespace AssetStudio.Avalonia
                 expectedMeshSlots = activeSceneSnapshot?.UniqueMeshCount ?? 0;
                 expectedTextureSlots = activeSceneSnapshot?.UniqueTextureCount ?? 0;
             }
+            Scene3DStreamingSceneAssembler.NotifyUploadQueueDrained();
 
             try
             {

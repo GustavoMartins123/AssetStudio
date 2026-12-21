@@ -43,6 +43,70 @@ public static class Scene3DStreamingSceneAssembler
     public const long DefaultMaxPendingMeshUploadBytes = 24L * 1024 * 1024; // 24 MiB staging cap
     public const double MaxMeshStreamBatchDelayMs = 45.0;
 
+    private static readonly object UploadBackpressureLock = new();
+    private static long _uploadDrainVersion;
+
+    internal static void NotifyUploadQueueDrained()
+    {
+        Interlocked.Increment(ref _uploadDrainVersion);
+        lock (UploadBackpressureLock)
+        {
+            Monitor.PulseAll(UploadBackpressureLock);
+        }
+    }
+
+    internal static void WaitForUploadCapacity(
+        Func<bool> shouldWait,
+        Func<bool>? shouldCancel,
+        CancellationToken cancellationToken,
+        int maxWaitMs = 2500)
+    {
+        if (cancellationToken.IsCancellationRequested || (shouldCancel != null && shouldCancel()))
+        {
+            return;
+        }
+
+        using var cancelRegistration = cancellationToken.CanBeCanceled
+            ? cancellationToken.Register(static () =>
+            {
+                lock (UploadBackpressureLock)
+                {
+                    Monitor.PulseAll(UploadBackpressureLock);
+                }
+            })
+            : default;
+
+        long deadlineTicks = Stopwatch.GetTimestamp() + (long)(maxWaitMs * (Stopwatch.Frequency / 1000.0));
+        while (!cancellationToken.IsCancellationRequested
+            && (shouldCancel == null || !shouldCancel()))
+        {
+            long seenVersion = Volatile.Read(ref _uploadDrainVersion);
+            if (!shouldWait())
+            {
+                break;
+            }
+
+            long remainingTicks = deadlineTicks - Stopwatch.GetTimestamp();
+            if (remainingTicks <= 0)
+            {
+                break;
+            }
+
+            int remainingMs = (int)Math.Ceiling(remainingTicks * 1000.0 / Stopwatch.Frequency);
+            int waitMs = shouldCancel != null ? Math.Min(remainingMs, 50) : remainingMs;
+            lock (UploadBackpressureLock)
+            {
+                if (cancellationToken.IsCancellationRequested
+                    || Volatile.Read(ref _uploadDrainVersion) != seenVersion)
+                {
+                    continue;
+                }
+
+                Monitor.Wait(UploadBackpressureLock, Math.Max(1, waitMs));
+            }
+        }
+    }
+
     internal static int ResolveAdaptiveMeshStreamBatchSize(int streamedSoFar) =>
         streamedSoFar < 16
             ? InitialMeshStreamBatchSize
@@ -678,13 +742,11 @@ public static class Scene3DStreamingSceneAssembler
                 return;
             }
 
-            int waits = 0;
-            while (!cancellationToken.IsCancellationRequested
-                && getPendingUploadBytes() >= maxPendingUploadBytes
-                && waits++ < 250)
-            {
-                Thread.Sleep(10);
-            }
+            WaitForUploadCapacity(
+                shouldWait: () => getPendingUploadBytes() >= maxPendingUploadBytes,
+                shouldCancel: null,
+                cancellationToken: cancellationToken,
+                maxWaitMs: 2500);
         }
 
         void FlushBatch(bool force)
@@ -721,96 +783,101 @@ public static class Scene3DStreamingSceneAssembler
             var diskPath = bundleGroup.Key;
             var entries = bundleGroup.Value;
 
-            using var scope = Scene3DEphemeralBundleReader.Open(
+            using (var fileReadLock = ResourceAccessCoordinator.Shared.AcquireRead(
+                ResourceAccessCoordinator.FileKey(diskPath),
+                cancellationToken))
+            using (var scope = Scene3DEphemeralBundleReader.Open(
                 diskPath,
                 projectRoot: mainAssetsManager.ProjectRoot,
                 specifyUnityVersion: mainAssetsManager.SpecifyUnityVersion,
                 externalTypeTreeStore: mainAssetsManager.TypeTreeStore,
                 serializedFilesOnly: false,
-                lazyBlockDecompression: true);
-            if (scope == null)
+                lazyBlockDecompression: true))
             {
-                continue;
-            }
-
-            openedBundleCount++;
-            if (scope.UsedLazyBlockDecompression)
-            {
-                lazyBlockBundleCount++;
-            }
-
-            // Group slices by (SourceFileName, PathId) so static-batched multi-submesh Meshes are processed ONCE,
-            // and sort by (FileOrder, ByteStart) ascending so UnityFsBlockStream reads strictly forward (zero LRU thrashing).
-            var byMeshKey = new Dictionary<AssetRefKey, List<Scene3DUniqueMesh>>(AssetRefKeyComparer.Instance);
-            for (int i = 0; i < entries.Count; i++)
-            {
-                var entry = entries[i];
-                var key = new AssetRefKey(entry.MeshSourceFileName, entry.MeshPathId);
-                if (!byMeshKey.TryGetValue(key, out var sliceList))
+                if (scope == null)
                 {
-                    sliceList = new List<Scene3DUniqueMesh>(2);
-                    byMeshKey[key] = sliceList;
+                    continue;
                 }
-                sliceList.Add(entry);
-            }
 
-            var orderedMeshEntries = new List<(AssetRefKey Key, List<Scene3DUniqueMesh> Slices, int FileOrder, long ByteStart)>(byMeshKey.Count);
-            foreach (var meshKvp in byMeshKey)
-            {
-                scope.TryGetObjectSortKey(meshKvp.Key.FileName, meshKvp.Key.PathId, out int fileOrder, out long byteStart);
-                orderedMeshEntries.Add((meshKvp.Key, meshKvp.Value, fileOrder, byteStart));
-            }
-            if (orderedMeshEntries.Count > 1)
-            {
-                orderedMeshEntries.Sort(static (a, b) =>
+                openedBundleCount++;
+                if (scope.UsedLazyBlockDecompression)
                 {
-                    int cmp = a.FileOrder.CompareTo(b.FileOrder);
-                    return cmp != 0 ? cmp : a.ByteStart.CompareTo(b.ByteStart);
-                });
-            }
+                    lazyBlockBundleCount++;
+                }
 
-            using var sharedDirectReadCtx = new MeshDirectSceneReadContext();
-            for (int mIdx = 0; mIdx < orderedMeshEntries.Count; mIdx++)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var (meshKey, slices, _, _) = orderedMeshEntries[mIdx];
-                if (slices[0].TerrainPatch.HasValue)
+                // Group slices by (SourceFileName, PathId) so static-batched multi-submesh Meshes are processed ONCE,
+                // and sort by (FileOrder, ByteStart) ascending so UnityFsBlockStream reads strictly forward (zero LRU thrashing).
+                var byMeshKey = new Dictionary<AssetRefKey, List<Scene3DUniqueMesh>>(AssetRefKeyComparer.Instance);
+                for (int i = 0; i < entries.Count; i++)
                 {
-                    var data = scope.MaterializeObject<TerrainData>(meshKey.FileName, meshKey.PathId)
-                        ?? throw new InvalidDataException($"Cannot read TerrainData '{meshKey.FileName}#{meshKey.PathId}'.");
-                    foreach (var entry in slices)
+                    var entry = entries[i];
+                    var key = new AssetRefKey(entry.MeshSourceFileName, entry.MeshPathId);
+                    if (!byMeshKey.TryGetValue(key, out var sliceList))
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        Queue(entry, Scene3DTerrainGeometry.Build(data, entry.TerrainPatch!.Value));
+                        sliceList = new List<Scene3DUniqueMesh>(2);
+                        byMeshKey[key] = sliceList;
                     }
-                    continue;
-                }
-                // cacheInSerializedFile: false -> Mesh becomes GC-eligible immediately after packing its slices!
-                var mesh = scope.MaterializeObject<Mesh>(meshKey.FileName, meshKey.PathId, cacheInSerializedFile: false);
-                if (mesh == null)
-                {
-                    continue;
+                    sliceList.Add(entry);
                 }
 
-                // Reuse cloned FileReaders across ALL meshes in this bundle via sharedDirectReadCtx,
-                // and cache raw vertex/index buffers across slices when slices.Count > 1.
-                bool multiSlice = slices.Count > 1;
-                for (int s = 0; s < slices.Count; s++)
+                var orderedMeshEntries = new List<(AssetRefKey Key, List<Scene3DUniqueMesh> Slices, int FileOrder, long ByteStart)>(byMeshKey.Count);
+                foreach (var meshKvp in byMeshKey)
                 {
-                    var um = slices[s];
-                    var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount, sharedDirectReadCtx, cacheBuffersForMultiSlice: multiSlice);
-                    Queue(um, payload);
+                    scope.TryGetObjectSortKey(meshKvp.Key.FileName, meshKvp.Key.PathId, out int fileOrder, out long byteStart);
+                    orderedMeshEntries.Add((meshKvp.Key, meshKvp.Value, fileOrder, byteStart));
                 }
-                if (multiSlice)
+                if (orderedMeshEntries.Count > 1)
                 {
-                    sharedDirectReadCtx.ResetMeshBuffers();
+                    orderedMeshEntries.Sort(static (a, b) =>
+                    {
+                        int cmp = a.FileOrder.CompareTo(b.FileOrder);
+                        return cmp != 0 ? cmp : a.ByteStart.CompareTo(b.ByteStart);
+                    });
                 }
+
+                using var sharedDirectReadCtx = new MeshDirectSceneReadContext();
+                for (int mIdx = 0; mIdx < orderedMeshEntries.Count; mIdx++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var (meshKey, slices, _, _) = orderedMeshEntries[mIdx];
+                    if (slices[0].TerrainPatch.HasValue)
+                    {
+                        var data = scope.MaterializeObject<TerrainData>(meshKey.FileName, meshKey.PathId)
+                            ?? throw new InvalidDataException($"Cannot read TerrainData '{meshKey.FileName}#{meshKey.PathId}'.");
+                        foreach (var entry in slices)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            Queue(entry, Scene3DTerrainGeometry.Build(data, entry.TerrainPatch!.Value));
+                        }
+                        continue;
+                    }
+                    // cacheInSerializedFile: false -> Mesh becomes GC-eligible immediately after packing its slices!
+                    var mesh = scope.MaterializeObject<Mesh>(meshKey.FileName, meshKey.PathId, cacheInSerializedFile: false);
+                    if (mesh == null)
+                    {
+                        continue;
+                    }
+
+                    // Reuse cloned FileReaders across ALL meshes in this bundle via sharedDirectReadCtx,
+                    // and cache raw vertex/index buffers across slices when slices.Count > 1.
+                    bool multiSlice = slices.Count > 1;
+                    for (int s = 0; s < slices.Count; s++)
+                    {
+                        var um = slices[s];
+                        var payload = Scene3DMeshGeometryBuilder.BuildFromMesh(mesh, um.FirstSubMesh, um.SubMeshCount, sharedDirectReadCtx, cacheBuffersForMultiSlice: multiSlice);
+                        Queue(um, payload);
+                    }
+                    if (multiSlice)
+                    {
+                        sharedDirectReadCtx.ResetMeshBuffers();
+                    }
+                }
+
+                lazyBlockReads += scope.LazyDecompressedBlockReadCount;
+                lazyDecompressedBytes += scope.TotalLazyDecompressedBytes;
             }
 
-            lazyBlockReads += scope.LazyDecompressedBlockReadCount;
-            lazyDecompressedBytes += scope.TotalLazyDecompressedBytes;
             FlushBatch(force: false);
-            // scope.Dispose() releases UnityFsBlockStream + pooled buffers + file handles right here!
         }
 
         // In-memory fallback (for already-loaded non-disk serialized files, e.g., unit tests or memory streams)
