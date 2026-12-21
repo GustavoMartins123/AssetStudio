@@ -38,7 +38,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="../../AssetStudio.Avalonia/Services/Dxil/*.cs" Link="Dxil/%(Filename)%(Extension)" />
+    <Compile Include="../../AssetStudio.Avalonia/Services/SpirV/*.cs" Link="SpirV/%(Filename)%(Extension)" />
+    <Compile Include="../../AssetStudio.Avalonia/Services/Dxil/**/*.cs" Link="Dxil/%(RecursiveDir)%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>
