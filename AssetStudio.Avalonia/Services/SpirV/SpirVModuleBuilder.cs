@@ -86,12 +86,12 @@ internal sealed class SpirVModuleBuilder
     internal void AddExtension(string extension)
     {
         ArgumentNullException.ThrowIfNull(extension);
-        if (_extensionSet.Add(extension))
-        {
-            int wordCount = GetEncodedStringWordCount(extension);
-            Extensions.Add(((uint)(1 + wordCount) << 16) | SpirVOp.Extension);
-            EncodeStringInto(Extensions, extension);
-        }
+        if (_extensionSet.Contains(extension)) return;
+        int wordCount = GetEncodedStringWordCount(extension);
+        uint header = EncodeInstructionHeader(1L + wordCount, SpirVOp.Extension);
+        _extensionSet.Add(extension);
+        Extensions.Add(header);
+        EncodeStringInto(Extensions, extension);
     }
 
     internal void EmitMemoryModel(
@@ -112,7 +112,8 @@ internal sealed class SpirVModuleBuilder
     {
         ArgumentNullException.ThrowIfNull(name);
         int nameWords = GetEncodedStringWordCount(name);
-        ExtImports.Add(((uint)(2 + nameWords) << 16) | SpirVOp.ExtInstImport);
+        uint header = EncodeInstructionHeader(2L + nameWords, SpirVOp.ExtInstImport);
+        ExtImports.Add(header);
         ExtImports.Add(resultId);
         EncodeStringInto(ExtImports, name);
     }
@@ -127,7 +128,8 @@ internal sealed class SpirVModuleBuilder
     {
         ArgumentNullException.ThrowIfNull(name);
         int nameWords = GetEncodedStringWordCount(name);
-        EntryPoints.Add(((uint)(3 + nameWords + interfaces.Length) << 16) | SpirVOp.EntryPoint);
+        uint header = EncodeInstructionHeader(3L + nameWords + interfaces.Length, SpirVOp.EntryPoint);
+        EntryPoints.Add(header);
         EntryPoints.Add(executionModel);
         EntryPoints.Add(functionId);
         EncodeStringInto(EntryPoints, name);
@@ -148,7 +150,8 @@ internal sealed class SpirVModuleBuilder
 
     internal void EmitExecutionMode(uint entryPointId, uint mode, ReadOnlySpan<uint> literals)
     {
-        ExecutionModes.Add(((uint)(3 + literals.Length) << 16) | SpirVOp.ExecutionMode);
+        uint header = EncodeInstructionHeader(3L + literals.Length, SpirVOp.ExecutionMode);
+        ExecutionModes.Add(header);
         ExecutionModes.Add(entryPointId);
         ExecutionModes.Add(mode);
         for (int i = 0; i < literals.Length; i++)
@@ -161,7 +164,8 @@ internal sealed class SpirVModuleBuilder
     {
         ArgumentNullException.ThrowIfNull(name);
         int nameWords = GetEncodedStringWordCount(name);
-        Debug.Add(((uint)(2 + nameWords) << 16) | SpirVOp.Name);
+        uint header = EncodeInstructionHeader(2L + nameWords, SpirVOp.Name);
+        Debug.Add(header);
         Debug.Add(targetId);
         EncodeStringInto(Debug, name);
     }
@@ -170,7 +174,8 @@ internal sealed class SpirVModuleBuilder
     {
         ArgumentNullException.ThrowIfNull(name);
         int nameWords = GetEncodedStringWordCount(name);
-        Debug.Add(((uint)(3 + nameWords) << 16) | SpirVOp.MemberName);
+        uint header = EncodeInstructionHeader(3L + nameWords, SpirVOp.MemberName);
+        Debug.Add(header);
         Debug.Add(structTypeId);
         Debug.Add(memberIndex);
         EncodeStringInto(Debug, name);
@@ -187,7 +192,8 @@ internal sealed class SpirVModuleBuilder
 
     internal void Decorate(uint targetId, uint decoration, ReadOnlySpan<uint> literals)
     {
-        Annotations.Add(((uint)(3 + literals.Length) << 16) | SpirVOp.Decorate);
+        uint header = EncodeInstructionHeader(3L + literals.Length, SpirVOp.Decorate);
+        Annotations.Add(header);
         Annotations.Add(targetId);
         Annotations.Add(decoration);
         for (int i = 0; i < literals.Length; i++)
@@ -204,7 +210,8 @@ internal sealed class SpirVModuleBuilder
 
     internal void MemberDecorate(uint structTypeId, uint memberIndex, uint decoration, ReadOnlySpan<uint> literals)
     {
-        Annotations.Add(((uint)(4 + literals.Length) << 16) | SpirVOp.MemberDecorate);
+        uint header = EncodeInstructionHeader(4L + literals.Length, SpirVOp.MemberDecorate);
+        Annotations.Add(header);
         Annotations.Add(structTypeId);
         Annotations.Add(memberIndex);
         Annotations.Add(decoration);
@@ -297,7 +304,7 @@ internal sealed class SpirVModuleBuilder
 
     internal static void Emit(List<uint> target, uint opcode, ReadOnlySpan<uint> operands)
     {
-        target.Add(((uint)(1 + operands.Length) << 16) | opcode);
+        target.Add(EncodeInstructionHeader(1L + operands.Length, opcode));
         for (int i = 0; i < operands.Length; i++)
         {
             target.Add(operands[i]);
@@ -306,7 +313,7 @@ internal sealed class SpirVModuleBuilder
 
     internal static void EmitPrefixed(List<uint> target, uint opcode, uint op0, ReadOnlySpan<uint> tail)
     {
-        target.Add(((uint)(2 + tail.Length) << 16) | opcode);
+        target.Add(EncodeInstructionHeader(2L + tail.Length, opcode));
         target.Add(op0);
         for (int i = 0; i < tail.Length; i++)
         {
@@ -316,7 +323,7 @@ internal sealed class SpirVModuleBuilder
 
     internal static void EmitPrefixed(List<uint> target, uint opcode, uint op0, uint op1, ReadOnlySpan<uint> tail)
     {
-        target.Add(((uint)(3 + tail.Length) << 16) | opcode);
+        target.Add(EncodeInstructionHeader(3L + tail.Length, opcode));
         target.Add(op0);
         target.Add(op1);
         for (int i = 0; i < tail.Length; i++)
@@ -327,7 +334,7 @@ internal sealed class SpirVModuleBuilder
 
     internal static void EmitPrefixed(List<uint> target, uint opcode, uint op0, uint op1, uint op2, ReadOnlySpan<uint> tail)
     {
-        target.Add(((uint)(4 + tail.Length) << 16) | opcode);
+        target.Add(EncodeInstructionHeader(4L + tail.Length, opcode));
         target.Add(op0);
         target.Add(op1);
         target.Add(op2);
@@ -335,6 +342,21 @@ internal sealed class SpirVModuleBuilder
         {
             target.Add(tail[i]);
         }
+    }
+
+    private static uint EncodeInstructionHeader(long wordCount, uint opcode)
+    {
+        if (wordCount <= 0 || wordCount > 0xFFFFL)
+        {
+            throw new InvalidOperationException(
+                $"SPIR-V instruction opcode {opcode} requires {wordCount} words, exceeding the 16-bit SPIR-V instruction word-count limit (65535).");
+        }
+        if (opcode > 0xFFFFu)
+        {
+            throw new InvalidOperationException(
+                $"SPIR-V instruction opcode {opcode} exceeds the 16-bit SPIR-V opcode range (0..65535).");
+        }
+        return ((uint)wordCount << 16) | opcode;
     }
 
     internal static uint[] Prepend(uint first, ReadOnlySpan<uint> tail)
@@ -616,7 +638,8 @@ internal sealed class SpirVModuleBuilder
     /// </summary>
     internal byte[] BuildBytes(uint mainReturnTypeId, uint mainFunctionId, uint mainFunctionTypeId, uint? entryLabelId = null)
     {
-        uint labelId = entryLabelId ?? AllocId();
+        uint labelId = entryLabelId ?? _nextId;
+        uint bound = entryLabelId.HasValue ? Math.Max(_nextId, checked(labelId + 1u)) : checked(_nextId + 1u);
 
         // OpFunction (5 words) + OpLabel (2 words) + OpFunctionEnd (1 word) = 8 framing words
         const int mainEnvelopeWords = 8;
@@ -642,7 +665,7 @@ internal sealed class SpirVModuleBuilder
         WriteWord(bytes, ref wordCursor, SpirVConstants.MagicNumber);
         WriteWord(bytes, ref wordCursor, _spirvVersion);
         WriteWord(bytes, ref wordCursor, _generatorMagic);
-        WriteWord(bytes, ref wordCursor, _nextId);
+        WriteWord(bytes, ref wordCursor, bound);
         WriteWord(bytes, ref wordCursor, 0u);
 
         CopySection(bytes, ref wordCursor, Capabilities);

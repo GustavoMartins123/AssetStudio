@@ -125,36 +125,37 @@ internal static class SpirVBinaryValidator
 
         int wordCount = spirvBytes.Length >> 2;
         uint[]? bigEndianWords = null;
-        ReadOnlySpan<uint> words;
-        if (BitConverter.IsLittleEndian)
-        {
-            words = MemoryMarshal.Cast<byte, uint>(spirvBytes);
-        }
-        else
-        {
-            bigEndianWords = ArrayPool<uint>.Shared.Rent(wordCount);
-            for (int i = 0; i < wordCount; i++)
-            {
-                bigEndianWords[i] = BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(i * 4, 4));
-            }
-            words = bigEndianWords.AsSpan(0, wordCount);
-        }
-
         ulong[]? rentedBitset = null;
-        HashSet<uint>? fallbackDefinedIds = null;
-        if (bound <= BitsetBoundThreshold)
-        {
-            int bitsetLength = (int)((bound + 63u) >> 6);
-            rentedBitset = ArrayPool<ulong>.Shared.Rent(bitsetLength);
-            rentedBitset.AsSpan(0, bitsetLength).Clear();
-        }
-        else
-        {
-            fallbackDefinedIds = new HashSet<uint>();
-        }
 
         try
         {
+            ReadOnlySpan<uint> words;
+            if (BitConverter.IsLittleEndian)
+            {
+                words = MemoryMarshal.Cast<byte, uint>(spirvBytes);
+            }
+            else
+            {
+                bigEndianWords = ArrayPool<uint>.Shared.Rent(wordCount);
+                for (int i = 0; i < wordCount; i++)
+                {
+                    bigEndianWords[i] = BinaryPrimitives.ReadUInt32LittleEndian(spirvBytes.Slice(i * 4, 4));
+                }
+                words = bigEndianWords.AsSpan(0, wordCount);
+            }
+
+            HashSet<uint>? fallbackDefinedIds = null;
+            if (bound <= BitsetBoundThreshold)
+            {
+                int bitsetLength = (int)((bound + 63u) >> 6);
+                rentedBitset = ArrayPool<ulong>.Shared.Rent(bitsetLength);
+                rentedBitset.AsSpan(0, bitsetLength).Clear();
+            }
+            else
+            {
+                fallbackDefinedIds = new HashSet<uint>();
+            }
+
             int cursor = SpirVConstants.HeaderWordCount;
             int instCount = 0;
             var capabilities = new List<uint>();
@@ -162,6 +163,8 @@ internal static class SpirVBinaryValidator
             var execModels = new List<uint>();
             var execModes = new List<uint>();
             var entryPoints = new List<SpirVEntryPointInfo>();
+            var definedFunctionIds = new HashSet<uint>();
+            List<uint>? entryPointInterfaceIds = null;
             bool hasMemoryModel = false;
             bool inFunction = false;
             bool inBlock = false;
@@ -183,7 +186,106 @@ internal static class SpirVBinaryValidator
 
                 switch (opcode)
                 {
+                    case SpirVOp.Nop:
+                        if (len != 1)
+                        {
+                            error = $"Malformed OpNop word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (inFunction && (!inBlock || blockTerminated))
+                        {
+                            error = $"Instruction opcode {opcode} at word {cursor} appeared outside an active SPIR-V basic block.";
+                            return false;
+                        }
+                        break;
+
+                    case SpirVOp.Undef:
+                        if (len != 3)
+                        {
+                            error = $"Malformed OpUndef word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (inFunction && (!inBlock || blockTerminated))
+                        {
+                            error = $"Instruction opcode {opcode} at word {cursor} appeared outside an active SPIR-V basic block.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpUndef result type ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        if (!ValidateDefinedResultId(words[cursor + 2], bound, rentedBitset, fallbackDefinedIds, opcode, cursor, out error))
+                        {
+                            return false;
+                        }
+                        break;
+
+                    case SpirVOp.SourceContinued:
+                    case SpirVOp.SourceExtension:
+                    case SpirVOp.ModuleProcessed:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction opcode {opcode} at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
+                        if (len < 2)
+                        {
+                            error = $"Malformed debug/source instruction opcode {opcode} word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (!TryDecodeSpirVString(words.Slice(cursor + 1, len - 1), options.RequireStrictStringTermination, out _, out _))
+                        {
+                            error = $"Unterminated SPIR-V debug/source string at word {cursor}.";
+                            return false;
+                        }
+                        break;
+
+                    case SpirVOp.Source:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpSource at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
+                        if (len < 3)
+                        {
+                            error = $"Malformed OpSource word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (len >= 4 && (words[cursor + 3] == 0u || words[cursor + 3] >= bound))
+                        {
+                            error = $"OpSource file ID {words[cursor + 3]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        break;
+
+                    case SpirVOp.Line:
+                        if (len != 4)
+                        {
+                            error = $"Malformed OpLine word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpLine file ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        break;
+
+                    case SpirVOp.NoLine:
+                        if (len != 1)
+                        {
+                            error = $"Malformed OpNoLine word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        break;
+
                     case SpirVOp.Name:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpName at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 3)
                         {
                             error = $"Malformed OpName word count {len} at word {cursor}.";
@@ -202,6 +304,11 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.MemberName:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpMemberName at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 4)
                         {
                             error = $"Malformed OpMemberName word count {len} at word {cursor}.";
@@ -220,6 +327,11 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.String:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpString at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 3)
                         {
                             error = $"Malformed OpString word count {len} at word {cursor}.";
@@ -237,6 +349,11 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.Extension:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpExtension at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 2)
                         {
                             error = $"Malformed OpExtension word count {len} at word {cursor}.";
@@ -251,6 +368,11 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.ExtInstImport:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpExtInstImport at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 3)
                         {
                             error = $"Malformed OpExtInstImport word count {len} at word {cursor}.";
@@ -268,6 +390,16 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.MemoryModel:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpMemoryModel at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
+                        if (hasMemoryModel)
+                        {
+                            error = $"Duplicate SPIR-V OpMemoryModel at word {cursor}.";
+                            return false;
+                        }
                         if (len != 3)
                         {
                             error = $"Malformed OpMemoryModel word count {len} at word {cursor}.";
@@ -277,6 +409,11 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.EntryPoint:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpEntryPoint at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 4)
                         {
                             error = $"Malformed OpEntryPoint word count {len} at word {cursor}.";
@@ -304,6 +441,7 @@ internal static class SpirVBinaryValidator
                                     error = $"OpEntryPoint interface ID {ifaceId} out of bound {bound} at word {cursor}.";
                                     return false;
                                 }
+                                (entryPointInterfaceIds ??= new List<uint>()).Add(ifaceId);
                             }
                             execModels.Add(execModel);
                             entryPoints.Add(new SpirVEntryPointInfo(execModel, entryFnId, entryName));
@@ -312,6 +450,11 @@ internal static class SpirVBinaryValidator
 
                     case SpirVOp.ExecutionMode:
                     case SpirVOp.ExecutionModeId:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction opcode {opcode} at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 3)
                         {
                             error = $"Malformed OpExecutionMode word count {len} at word {cursor}.";
@@ -326,6 +469,11 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.Capability:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpCapability at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len != 2)
                         {
                             error = $"Malformed OpCapability word count {len} at word {cursor}.";
@@ -338,6 +486,11 @@ internal static class SpirVBinaryValidator
                     case SpirVOp.DecorationGroup:
                     case 322u: // OpTypePipeStorage
                     case 327u: // OpTypeNamedBarrier
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V declaration opcode {opcode} at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 2)
                         {
                             error = $"Malformed type/group declaration opcode {opcode} word count {len} at word {cursor}.";
@@ -349,8 +502,31 @@ internal static class SpirVBinaryValidator
                         }
                         break;
 
+                    case SpirVOp.TypeForwardPointer:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V instruction OpTypeForwardPointer at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
+                        if (len != 3)
+                        {
+                            error = $"Malformed OpTypeForwardPointer word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpTypeForwardPointer target ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        break;
+
                     case >= SpirVOp.ConstantTrue and <= SpirVOp.ConstantNull:
                     case >= SpirVOp.SpecConstantTrue and <= SpirVOp.SpecConstantOp:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V constant declaration opcode {opcode} at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 3)
                         {
                             error = $"Malformed constant declaration opcode {opcode} word count {len} at word {cursor}.";
@@ -372,6 +548,7 @@ internal static class SpirVBinaryValidator
                         {
                             return false;
                         }
+                        definedFunctionIds.Add(words[cursor + 2]);
                         inFunction = true;
                         inBlock = false;
                         blockTerminated = false;
@@ -419,16 +596,113 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.Branch:
+                        if (!inFunction || !inBlock || blockTerminated)
+                        {
+                            error = $"Invalid SPIR-V block terminator opcode {opcode} at word {cursor}.";
+                            return false;
+                        }
+                        if (len != 2)
+                        {
+                            error = $"Malformed OpBranch word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpBranch target label ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        blockTerminated = true;
+                        break;
+
                     case SpirVOp.BranchConditional:
+                        if (!inFunction || !inBlock || blockTerminated)
+                        {
+                            error = $"Invalid SPIR-V block terminator opcode {opcode} at word {cursor}.";
+                            return false;
+                        }
+                        if (len < 4)
+                        {
+                            error = $"Malformed OpBranchConditional word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpBranchConditional condition ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 2] == 0u || words[cursor + 2] >= bound ||
+                            words[cursor + 3] == 0u || words[cursor + 3] >= bound)
+                        {
+                            error = $"OpBranchConditional target label ID out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        blockTerminated = true;
+                        break;
+
                     case SpirVOp.Switch:
+                        if (!inFunction || !inBlock || blockTerminated)
+                        {
+                            error = $"Invalid SPIR-V block terminator opcode {opcode} at word {cursor}.";
+                            return false;
+                        }
+                        if (len < 3 || (len & 1) == 0)
+                        {
+                            error = $"Malformed OpSwitch word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpSwitch selector ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 2] == 0u || words[cursor + 2] >= bound)
+                        {
+                            error = $"OpSwitch default target label ID {words[cursor + 2]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        for (int caseIdx = cursor + 4; caseIdx < cursor + len; caseIdx += 2)
+                        {
+                            uint targetLabel = words[caseIdx];
+                            if (targetLabel == 0u || targetLabel >= bound)
+                            {
+                                error = $"OpSwitch target label ID {targetLabel} out of bound {bound} at word {cursor}.";
+                                return false;
+                            }
+                        }
+                        blockTerminated = true;
+                        break;
+
                     case SpirVOp.Kill:
                     case SpirVOp.Return:
-                    case SpirVOp.ReturnValue:
                     case SpirVOp.Unreachable:
                     case SpirVOp.TerminateInvocation:
                         if (!inFunction || !inBlock || blockTerminated)
                         {
                             error = $"Invalid SPIR-V block terminator opcode {opcode} at word {cursor}.";
+                            return false;
+                        }
+                        if (len != 1)
+                        {
+                            error = $"Malformed SPIR-V terminator opcode {opcode} word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        blockTerminated = true;
+                        break;
+
+                    case SpirVOp.ReturnValue:
+                        if (!inFunction || !inBlock || blockTerminated)
+                        {
+                            error = $"Invalid SPIR-V block terminator opcode {opcode} at word {cursor}.";
+                            return false;
+                        }
+                        if (len != 2)
+                        {
+                            error = $"Malformed OpReturnValue word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpReturnValue operand ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
                             return false;
                         }
                         blockTerminated = true;
@@ -461,6 +735,12 @@ internal static class SpirVBinaryValidator
 
                     case SpirVOp.Decorate:
                     case SpirVOp.DecorateId:
+                    case 5632u: // OpDecorateString
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V annotation opcode {opcode} at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 3)
                         {
                             error = $"Malformed OpDecorate word count {len} at word {cursor}.";
@@ -474,6 +754,12 @@ internal static class SpirVBinaryValidator
                         break;
 
                     case SpirVOp.MemberDecorate:
+                    case 5633u: // OpMemberDecorateString
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V annotation opcode {opcode} at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
                         if (len < 4)
                         {
                             error = $"Malformed OpMemberDecorate word count {len} at word {cursor}.";
@@ -486,8 +772,60 @@ internal static class SpirVBinaryValidator
                         }
                         break;
 
+                    case SpirVOp.GroupDecorate:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V annotation OpGroupDecorate at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
+                        if (len < 2)
+                        {
+                            error = $"Malformed OpGroupDecorate word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        for (int idx = cursor + 1; idx < cursor + len; idx++)
+                        {
+                            if (words[idx] == 0u || words[idx] >= bound)
+                            {
+                                error = $"OpGroupDecorate ID {words[idx]} out of bound {bound} at word {cursor}.";
+                                return false;
+                            }
+                        }
+                        break;
+
+                    case SpirVOp.GroupMemberDecorate:
+                        if (inFunction)
+                        {
+                            error = $"Module-scope SPIR-V annotation OpGroupMemberDecorate at word {cursor} cannot appear inside a function.";
+                            return false;
+                        }
+                        if (len < 2 || (len & 1) != 0)
+                        {
+                            error = $"Malformed OpGroupMemberDecorate word count {len} at word {cursor}.";
+                            return false;
+                        }
+                        if (words[cursor + 1] == 0u || words[cursor + 1] >= bound)
+                        {
+                            error = $"OpGroupMemberDecorate group ID {words[cursor + 1]} out of bound {bound} at word {cursor}.";
+                            return false;
+                        }
+                        for (int idx = cursor + 2; idx < cursor + len; idx += 2)
+                        {
+                            if (words[idx] == 0u || words[idx] >= bound)
+                            {
+                                error = $"OpGroupMemberDecorate target ID {words[idx]} out of bound {bound} at word {cursor}.";
+                                return false;
+                            }
+                        }
+                        break;
+
                     default:
-                        if (inFunction && (!inBlock || blockTerminated))
+                        if (!inFunction)
+                        {
+                            error = $"Executable SPIR-V instruction opcode {opcode} at word {cursor} cannot appear outside a function.";
+                            return false;
+                        }
+                        if (!inBlock || blockTerminated)
                         {
                             error = $"Instruction opcode {opcode} at word {cursor} appeared outside an active SPIR-V basic block.";
                             return false;
@@ -520,6 +858,29 @@ internal static class SpirVBinaryValidator
             {
                 error = "SPIR-V module is missing OpEntryPoint.";
                 return false;
+            }
+
+            for (int i = 0; i < entryPoints.Count; i++)
+            {
+                var ep = entryPoints[i];
+                if (!definedFunctionIds.Contains(ep.FunctionId))
+                {
+                    error = $"SPIR-V OpEntryPoint '{ep.Name}' references undefined OpFunction ID %{ep.FunctionId}.";
+                    return false;
+                }
+            }
+
+            if (entryPointInterfaceIds != null)
+            {
+                for (int i = 0; i < entryPointInterfaceIds.Count; i++)
+                {
+                    uint ifaceId = entryPointInterfaceIds[i];
+                    if (!IsIdDefined(ifaceId, rentedBitset, fallbackDefinedIds))
+                    {
+                        error = $"SPIR-V OpEntryPoint references undefined interface ID %{ifaceId}.";
+                        return false;
+                    }
+                }
             }
 
             if (!ValidateExpectedEntryPoint(entryPoints, options, out error))
@@ -712,6 +1073,18 @@ internal static class SpirVBinaryValidator
             return false;
         }
         return true;
+    }
+
+    private static bool IsIdDefined(uint id, ulong[]? bitset, HashSet<uint>? fallbackSet)
+    {
+        if (bitset != null)
+        {
+            int wordIdx = (int)(id >> 6);
+            ulong mask = 1UL << (int)(id & 63u);
+            return (bitset[wordIdx] & mask) != 0UL;
+        }
+
+        return fallbackSet!.Contains(id);
     }
 
     private static bool TryGetStandardResultIdWord(uint opcode, int len, out int wordIndex)

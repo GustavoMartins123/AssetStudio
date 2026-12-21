@@ -515,7 +515,9 @@ internal sealed class Scene3DMaterialPreparer
         cancellationToken.ThrowIfCancellationRequested();
         if (!ShaderPreviewService.UsesShaderPreview(shader.version))
         {
-            string versionText = string.Join(".", shader.version);
+            string versionText = shader.version is { Length: > 0 }
+                ? string.Join(".", shader.version)
+                : "<unknown>";
             _outcomes.RecordDiagnostic(
                 Scene3DShaderOutcomeTracker.BuildMaterialWarningKey(material),
                 spec.UnsupportedReason,
@@ -959,10 +961,12 @@ internal sealed class Scene3DMaterialPreparer
             $"Real shader view: shader of material '{material.m_Name}' could not be loaded.");
     }
 
-    private void RecordUnsupportedUnityVersion(string? materialName, string? shaderLabel, int[] unityVersion)
+    private void RecordUnsupportedUnityVersion(string? materialName, string? shaderLabel, int[]? unityVersion)
     {
         _outcomes.IncrementUnsupportedShader();
-        string versionText = string.Join(".", unityVersion);
+        string versionText = unityVersion is { Length: > 0 }
+            ? string.Join(".", unityVersion)
+            : "<unknown>";
         _outcomes.RecordShaderOutcome(
             materialName,
             shaderLabel,

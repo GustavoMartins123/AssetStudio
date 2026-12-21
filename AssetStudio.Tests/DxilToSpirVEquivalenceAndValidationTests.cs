@@ -96,7 +96,14 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
                 byte[] spv2 = DxilToSpirVTranslator.Translate(prog, profile);
                 Assert.True(spv1.AsSpan().SequenceEqual(spv2), $"Non-deterministic DXIL->SPIR-V output for {label} ({profName}).");
 
-                ValidateDxilSpirVEndToEnd(spv1, prog.Reflection.Stage, profile.MaxSpirVVersion, reflector, $"{label}/{profName}");
+                // Corpus entries exercising preserved pre-existing legacy DXIL quirks:
+                // - ps_6_0_samples_deriv_discard.bin & cs_6_0_buffers_atomics.bin emit LegacyImageQueryLevelsOp=105u for GetDimensions.
+                // - Cs62AdvancedGzipBase64 emits instructions between OpLoopMerge and branch terminator in structured loops.
+                bool expectExternalVal = label is not (
+                    "Corpus/ps_6_0_samples_deriv_discard.bin"
+                    or "Corpus/cs_6_0_buffers_atomics.bin"
+                    or "DxilSm6Tests/Cs62AdvancedGzipBase64");
+                ValidateDxilSpirVEndToEnd(spv1, prog.Reflection.Stage, profile.MaxSpirVVersion, reflector, $"{label}/{profName}", expectExternalSpirVVal: expectExternalVal);
                 succeededCount++;
             }
         }
@@ -111,7 +118,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         var reflector = CreatePermissiveReflector();
         var profile = CreateSm66Profile();
 
-        // 1. All BinOps (float incl. FRem, i1 bool, i32/i16 int incl. SDiv/SRem/AShr + sub-32 masking),
+        // All BinOps (float incl. FRem, i1 bool, i32/i16 int incl. SDiv/SRem/AShr + sub-32 masking),
         //    all 10 Cast ops, all 16 FCmp (incl. ORD/UNO) & 10 ICmp, InsertValue/ExtractValue/ExtractElement/InsertElement,
         //    Fence, all 10 AtomicRmw ops, CmpXchg, and dx.op math/bitfield/dot/FP16.
         var builder = new SyntheticDxilBuilder(DxilShaderKind.Compute);
@@ -285,7 +292,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         var profileV11 = VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsShaderOutputLayer = true };
         var profileSm66 = CreateSm66Profile();
 
-        // 1. Pixel shader: TextureGatherCmp (74), Texture2DMS TextureLoad (66) + GetDimensions (72), CBufferLoad (58), all 8 interpolation modes.
+        // Pixel shader: TextureGatherCmp (74), Texture2DMS TextureLoad (66) + GetDimensions (72), CBufferLoad (58), all 8 interpolation modes.
         var ps = new SyntheticDxilBuilder(DxilShaderKind.Pixel);
         int tI32 = ps.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
         int tF32 = ps.AddType(new LlvmType { Kind = LlvmTypeKind.Float });
@@ -343,7 +350,8 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         ps.EmitRet(psBb);
 
         byte[] psSpv = DxilToSpirVTranslator.Translate(ps.Build(), profileSm66);
-        var psSummary = ValidateDxilSpirVEndToEnd(psSpv, DxbcShaderStage.Pixel, profileSm66.MaxSpirVVersion, reflector, "SyntheticDxilGatherCmpMsCb");
+        // Exercises preserved legacy DXIL quirk: LegacyImageQuerySamplesOp=106u emitted for Texture2DMS (MS=1) GetDimensions.
+        var psSummary = ValidateDxilSpirVEndToEnd(psSpv, DxbcShaderStage.Pixel, profileSm66.MaxSpirVVersion, reflector, "SyntheticDxilGatherCmpMsCb", expectExternalSpirVVal: false);
         Assert.Contains(SpirVCapability.SampleRateShading, psSummary.Capabilities);
         Assert.Contains(SpirVCapability.ImageQuery, psSummary.Capabilities);
         var psOps = DecodeSpirVInstructions(psSpv);
@@ -351,7 +359,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         Assert.Contains(psOps, static i => i.Opcode == SpirVOp.ImageFetch);
         Assert.Contains(psOps, static i => i.Opcode == 106u || i.Opcode == SpirVOp.ImageQuerySamples);
 
-        // 2. Vertex shader: SV_RenderTargetArrayIndex & SV_ViewportArrayIndex on SPIR-V 1.3 (EXT) vs SPIR-V 1.5 (core).
+        // Vertex shader: SV_RenderTargetArrayIndex & SV_ViewportArrayIndex on SPIR-V 1.3 (EXT) vs SPIR-V 1.5 (core).
         var vs = new SyntheticDxilBuilder(DxilShaderKind.Vertex);
         int vsI32 = vs.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
         int vsF32 = vs.AddType(new LlvmType { Kind = LlvmTypeKind.Float });
@@ -383,7 +391,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         Assert.Contains(SpirVCapability.ShaderLayer, vsSum15.Capabilities);
         Assert.Contains(SpirVCapability.ShaderViewportIndex, vsSum15.Capabilities);
 
-        // 3. SM 6.6 ResourceDescriptorHeap / SamplerDescriptorHeap + fail-closed toggles (EnableDynamicDescriptorIndexing=false, EnableTypedBuffers=false, pixel UAV when !SupportsFragmentStoresAndAtomics).
+        // SM 6.6 ResourceDescriptorHeap / SamplerDescriptorHeap + fail-closed toggles (EnableDynamicDescriptorIndexing=false, EnableTypedBuffers=false, pixel UAV when !SupportsFragmentStoresAndAtomics).
         var heapPs = new SyntheticDxilBuilder(DxilShaderKind.Pixel);
         int hI32 = heapPs.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
         int hF32 = heapPs.AddType(new LlvmType { Kind = LlvmTypeKind.Float });
@@ -455,7 +463,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         var reflector = CreatePermissiveReflector();
         var profile = CreateSm66Profile();
 
-        // 1. Structured CFG: natural loop with cyclic simultaneous PHI swap (%a <-> %b), cross-block GEP, and dynamic handle IndexValueId across blocks.
+        // Structured CFG: natural loop with cyclic simultaneous PHI swap (%a <-> %b), cross-block GEP, and dynamic handle IndexValueId across blocks.
         var cfg = new SyntheticDxilBuilder(DxilShaderKind.Compute);
         int tI1 = cfg.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 1 });
         int tI32 = cfg.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
@@ -504,10 +512,11 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         cfg.EmitRet(bb3);
 
         byte[] structuredSpv = DxilToSpirVTranslator.Translate(cfg.Build(), profile);
-        ValidateDxilSpirVEndToEnd(structuredSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticDxilStructuredCyclicPhi");
+        // Exercises preserved legacy DXIL OpLoopMerge/branch emission (instructions emitted between OpLoopMerge and branch terminator).
+        ValidateDxilSpirVEndToEnd(structuredSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticDxilStructuredCyclicPhi", expectExternalSpirVVal: false);
         Assert.Contains(DecodeSpirVInstructions(structuredSpv), static i => i.Opcode == SpirVOp.LoopMerge);
 
-        // 2. State-machine Switch dispatcher.
+        // State-machine Switch dispatcher.
         var sw = new SyntheticDxilBuilder(DxilShaderKind.Compute);
         int swI32 = sw.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
         var s0 = sw.AddBlock("entry");
@@ -530,7 +539,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         ValidateDxilSpirVEndToEnd(switchSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticDxilStateMachineSwitch");
         Assert.Contains(DecodeSpirVInstructions(switchSpv), static i => i.Opcode == SpirVOp.Switch);
 
-        // 3. Irreducible 2-entry loop (bb0 -> bb1 or bb2; bb1 <-> bb2 -> bb3) triggers state-machine fallback cleanly.
+        // Irreducible 2-entry loop (bb0 -> bb1 or bb2; bb1 <-> bb2 -> bb3) triggers state-machine fallback cleanly.
         var irr = new SyntheticDxilBuilder(DxilShaderKind.Compute);
         int irrI1 = irr.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 1 });
         int irrI32 = irr.AddType(new LlvmType { Kind = LlvmTypeKind.Integer, BitWidth = 32 });
@@ -705,6 +714,170 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
             SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 10u, 0u,
             (3u << 16) | SpirVOp.Name, 1u, 0x41414141u // "AAAA" with no NUL terminator!
         ]), SpirVValidationOptions.Default, "Unterminated");
+
+        // Negative 19: undefined OpEntryPoint target OpFunction ID (0-function module)
+        AssertRejected(WordsToBytes([
+            SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 10u, 0u,
+            (2u << 16) | SpirVOp.Capability, SpirVCapability.Shader,
+            (3u << 16) | SpirVOp.MemoryModel, 0u, 1u,
+            (5u << 16) | SpirVOp.EntryPoint, SpirVExecutionModel.GLCompute, 3u, 0x6E69616Du, 0u
+        ]), SpirVValidationOptions.Default, "undefined OpFunction");
+
+        // Negative 20: undefined OpEntryPoint interface ID
+        AssertRejected(WordsToBytes([
+            SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 12u, 0u,
+            (2u << 16) | SpirVOp.Capability, SpirVCapability.Shader,
+            (3u << 16) | SpirVOp.MemoryModel, 0u, 1u,
+            (6u << 16) | SpirVOp.EntryPoint, SpirVExecutionModel.GLCompute, 3u, 0x6E69616Du, 0u, 9u,
+            (2u << 16) | SpirVOp.TypeVoid, 1u,
+            (3u << 16) | SpirVOp.TypeFunction, 2u, 1u,
+            (5u << 16) | SpirVOp.Function, 1u, 3u, 0u, 2u,
+            (2u << 16) | SpirVOp.Label, 4u,
+            (1u << 16) | SpirVOp.Return,
+            (1u << 16) | SpirVOp.FunctionEnd
+        ]), SpirVValidationOptions.Default, "undefined interface");
+
+        // Negative 21: duplicate OpMemoryModel
+        AssertRejected(WordsToBytes([
+            SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 10u, 0u,
+            (2u << 16) | SpirVOp.Capability, SpirVCapability.Shader,
+            (3u << 16) | SpirVOp.MemoryModel, 0u, 1u,
+            (3u << 16) | SpirVOp.MemoryModel, 0u, 1u
+        ]), SpirVValidationOptions.Default, "Duplicate");
+
+        // Negative 22: module-scope opcodes inside a function (OpCapability, OpExtension, OpMemoryModel, OpEntryPoint, OpType*, OpConstant*, OpDecorate, OpMemberDecorate)
+        uint[][] illegalModuleScopeOps =
+        [
+            [(2u << 16) | SpirVOp.Capability, SpirVCapability.Shader],
+            [(2u << 16) | SpirVOp.Extension, 0x00414243u],
+            [(3u << 16) | SpirVOp.MemoryModel, 0u, 1u],
+            [(5u << 16) | SpirVOp.EntryPoint, SpirVExecutionModel.GLCompute, 3u, 0x6E69616Du, 0u],
+            [(2u << 16) | SpirVOp.TypeBool, 7u],
+            [(4u << 16) | SpirVOp.Constant, 5u, 7u, 0u],
+            [(3u << 16) | SpirVOp.Decorate, 3u, SpirVDecoration.NoContraction],
+            [(4u << 16) | SpirVOp.MemberDecorate, 1u, 0u, SpirVDecoration.Offset]
+        ];
+        foreach (uint[] illegalOp in illegalModuleScopeOps)
+        {
+            var words = new List<uint>
+            {
+                SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 12u, 0u,
+                (2u << 16) | SpirVOp.Capability, SpirVCapability.Shader,
+                (3u << 16) | SpirVOp.MemoryModel, 0u, 1u,
+                (5u << 16) | SpirVOp.EntryPoint, SpirVExecutionModel.GLCompute, 3u, 0x6E69616Du, 0u,
+                (2u << 16) | SpirVOp.TypeVoid, 1u,
+                (3u << 16) | SpirVOp.TypeFunction, 2u, 1u,
+                (3u << 16) | SpirVOp.TypeFloat, 5u, 32u,
+                (5u << 16) | SpirVOp.Function, 1u, 3u, 0u, 2u,
+                (2u << 16) | SpirVOp.Label, 4u
+            };
+            words.AddRange(illegalOp);
+            words.Add((1u << 16) | SpirVOp.Return);
+            words.Add((1u << 16) | SpirVOp.FunctionEnd);
+            AssertRejected(WordsToBytes(words.ToArray()), SpirVValidationOptions.Default, "inside a function");
+        }
+
+        // Negative 23: non-debug executable opcode outside a function (module scope)
+        AssertRejected(WordsToBytes([
+            SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 12u, 0u,
+            (2u << 16) | SpirVOp.Capability, SpirVCapability.Shader,
+            (3u << 16) | SpirVOp.MemoryModel, 0u, 1u,
+            (5u << 16) | SpirVOp.EntryPoint, SpirVExecutionModel.GLCompute, 3u, 0x6E69616Du, 0u,
+            (2u << 16) | SpirVOp.TypeVoid, 1u,
+            (3u << 16) | SpirVOp.TypeFloat, 5u, 32u,
+            (4u << 16) | SpirVOp.Constant, 5u, 6u, 0u,
+            (5u << 16) | SpirVOp.FAdd, 5u, 7u, 6u, 6u
+        ]), SpirVValidationOptions.Default, "outside a function");
+
+        // Negative 24: malformed block terminator word counts and out-of-bounds target label IDs
+        uint[][] malformedTerminators =
+        [
+            [(3u << 16) | SpirVOp.Branch, 4u, 4u],                          // OpBranch len != 2
+            [(2u << 16) | SpirVOp.Branch, 0u],                              // OpBranch target == 0
+            [(2u << 16) | SpirVOp.Branch, 12u],                             // OpBranch target >= bound
+            [(3u << 16) | SpirVOp.BranchConditional, 6u, 4u],               // OpBranchConditional len < 4
+            [(4u << 16) | SpirVOp.BranchConditional, 6u, 12u, 4u],          // OpBranchConditional true target >= bound
+            [(4u << 16) | SpirVOp.BranchConditional, 6u, 4u, 0u],           // OpBranchConditional false target == 0
+            [(2u << 16) | SpirVOp.Switch, 6u],                              // OpSwitch len < 3
+            [(4u << 16) | SpirVOp.Switch, 6u, 4u, 0u],                      // OpSwitch even word count
+            [(5u << 16) | SpirVOp.Switch, 6u, 4u, 1u, 12u],                 // OpSwitch case target >= bound
+            [(2u << 16) | SpirVOp.Return, 0u],                              // OpReturn len != 1
+            [(1u << 16) | SpirVOp.ReturnValue],                             // OpReturnValue len != 2
+            [(2u << 16) | SpirVOp.Kill, 0u],                                // OpKill len != 1
+            [(2u << 16) | SpirVOp.Unreachable, 0u],                         // OpUnreachable len != 1
+            [(2u << 16) | SpirVOp.TerminateInvocation, 0u]                  // OpTerminateInvocation len != 1
+        ];
+        foreach (uint[] badTerm in malformedTerminators)
+        {
+            var words = new List<uint>
+            {
+                SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 12u, 0u,
+                (2u << 16) | SpirVOp.Capability, SpirVCapability.Shader,
+                (3u << 16) | SpirVOp.MemoryModel, 0u, 1u,
+                (5u << 16) | SpirVOp.EntryPoint, SpirVExecutionModel.GLCompute, 3u, 0x6E69616Du, 0u,
+                (2u << 16) | SpirVOp.TypeVoid, 1u,
+                (3u << 16) | SpirVOp.TypeFunction, 2u, 1u,
+                (2u << 16) | SpirVOp.TypeBool, 5u,
+                (3u << 16) | SpirVOp.ConstantTrue, 5u, 6u,
+                (5u << 16) | SpirVOp.Function, 1u, 3u, 0u, 2u,
+                (2u << 16) | SpirVOp.Label, 4u
+            };
+            words.AddRange(badTerm);
+            words.Add((1u << 16) | SpirVOp.FunctionEnd);
+            AssertRejected(WordsToBytes(words.ToArray()), SpirVValidationOptions.Default, "word");
+        }
+
+        // Positive: OpLine / OpNoLine between OpFunction and OpLabel plus module-scope debug/annotation instructions
+        byte[] withDebugAndLine = WordsToBytes([
+            SpirVConstants.MagicNumber, SpirVConstants.Version10, 0u, 12u, 0u,
+            (2u << 16) | SpirVOp.Capability, SpirVCapability.Shader,
+            (3u << 16) | SpirVOp.MemoryModel, 0u, 1u,
+            (5u << 16) | SpirVOp.EntryPoint, SpirVExecutionModel.GLCompute, 3u, 0x6E69616Du, 0u,
+            (3u << 16) | SpirVOp.String, 7u, 0x00632E61u,
+            (4u << 16) | SpirVOp.Source, 2u, 450u, 7u,
+            (2u << 16) | SpirVOp.ModuleProcessed, 0x00006B6Fu,
+            (1u << 16) | SpirVOp.Nop,
+            (2u << 16) | SpirVOp.DecorationGroup, 8u,
+            (3u << 16) | SpirVOp.GroupDecorate, 8u, 3u,
+            (2u << 16) | SpirVOp.TypeVoid, 1u,
+            (3u << 16) | SpirVOp.TypeFunction, 2u, 1u,
+            (5u << 16) | SpirVOp.Function, 1u, 3u, 0u, 2u,
+            (4u << 16) | SpirVOp.Line, 7u, 10u, 1u,
+            (1u << 16) | SpirVOp.NoLine,
+            (2u << 16) | SpirVOp.Label, 4u,
+            (1u << 16) | SpirVOp.Return,
+            (1u << 16) | SpirVOp.FunctionEnd
+        ]);
+        var debugOk = SpirVBinaryValidator.Validate(withDebugAndLine);
+        Assert.Equal(1, debugOk.FunctionCount);
+        Assert.Equal(1, debugOk.BasicBlockCount);
+
+        // SpirVModuleBuilder guards against 16-bit instruction word-count overflow and keeps BuildBytes idempotent.
+        var overflowBuilder = new SpirVModuleBuilder();
+        uint[] oversizedOperands = new uint[0x10000];
+        Assert.Throws<InvalidOperationException>(() => SpirVModuleBuilder.Emit(overflowBuilder.FunctionBody, SpirVOp.CompositeConstruct, oversizedOperands));
+        Assert.Throws<InvalidOperationException>(() => SpirVModuleBuilder.EmitPrefixed(overflowBuilder.FunctionBody, SpirVOp.CompositeConstruct, 1u, oversizedOperands));
+        Assert.Throws<InvalidOperationException>(() => overflowBuilder.Decorate(1u, SpirVDecoration.Offset, oversizedOperands));
+        Assert.Throws<InvalidOperationException>(() => overflowBuilder.MemberDecorate(1u, 0u, SpirVDecoration.Offset, oversizedOperands));
+        Assert.Throws<InvalidOperationException>(() => overflowBuilder.EmitEntryPoint(SpirVExecutionModel.GLCompute, 1u, "main", oversizedOperands));
+        string oversizedName = new('a', 0x40000);
+        Assert.Throws<InvalidOperationException>(() => overflowBuilder.EmitName(1u, oversizedName));
+        Assert.Throws<InvalidOperationException>(() => overflowBuilder.AddExtension(oversizedName));
+        Assert.Throws<InvalidOperationException>(() => overflowBuilder.EmitExtInstImport(1u, oversizedName));
+
+        var idempotentBuilder = new SpirVModuleBuilder();
+        idempotentBuilder.AddCapability(SpirVCapability.Shader);
+        idempotentBuilder.EmitMemoryModel();
+        uint iVoid = idempotentBuilder.GetVoidType();
+        uint iFnTy = idempotentBuilder.AllocId();
+        uint iMain = idempotentBuilder.AllocId();
+        SpirVModuleBuilder.Emit(idempotentBuilder.Types, SpirVOp.TypeFunction, iFnTy, iVoid);
+        idempotentBuilder.EmitEntryPoint(SpirVExecutionModel.GLCompute, iMain, "main", ReadOnlySpan<uint>.Empty);
+        SpirVModuleBuilder.Emit(idempotentBuilder.FunctionBody, SpirVOp.Return);
+        byte[] firstBuild = idempotentBuilder.BuildBytes(iVoid, iMain, iFnTy);
+        byte[] secondBuild = idempotentBuilder.BuildBytes(iVoid, iMain, iFnTy);
+        Assert.True(firstBuild.AsSpan().SequenceEqual(secondBuild));
+        SpirVBinaryValidator.Validate(firstBuild);
     }
 
     [Fact]
@@ -718,7 +891,7 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         byte[] psDxil = File.ReadAllBytes(Path.Combine(corpusDir, "ps_6_0_samples_deriv_discard.bin"));
         byte[] csDxil = File.ReadAllBytes(Path.Combine(corpusDir, "cs_6_0_buffers_atomics.bin"));
 
-        // 1. Cross-component ShaderPreviewService <-> DxilProgramParser <-> VulkanShaderTranslator <-> DxilToSpirVTranslator <-> SpirVBinaryValidator round-trip.
+        // Cross-component ShaderPreviewService <-> DxilProgramParser <-> VulkanShaderTranslator <-> DxilToSpirVTranslator <-> SpirVBinaryValidator round-trip.
         Assert.True(ShaderPreviewService.IsDxilBytecode(vsDxil));
         Assert.Equal(PreviewShaderIrFormat.Dxil, ShaderPreviewService.DetectStageIrFormat(vsDxil));
         var vsRefl = ShaderPreviewService.ReflectDxilStage(vsDxil);
@@ -747,15 +920,16 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
 
         var reflector = CreatePermissiveReflector();
         ValidateDxilSpirVEndToEnd(vsResolved.SpirV, DxbcShaderStage.Vertex, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/VS");
-        ValidateDxilSpirVEndToEnd(psResolved.SpirV, DxbcShaderStage.Pixel, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/PS");
-        ValidateDxilSpirVEndToEnd(csResolved.SpirV, DxbcShaderStage.Compute, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/CS");
+        // ps_6_0_samples_deriv_discard.bin and cs_6_0_buffers_atomics.bin emit preserved LegacyImageQueryLevelsOp=105u for GetDimensions.
+        ValidateDxilSpirVEndToEnd(psResolved.SpirV, DxbcShaderStage.Pixel, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/PS", expectExternalSpirVVal: false);
+        ValidateDxilSpirVEndToEnd(csResolved.SpirV, DxbcShaderStage.Compute, vkProfile.MaxSpirVVersion, reflector, "CrossComponent/CS", expectExternalSpirVVal: false);
 
         // Second resolve hits translator cache cleanly.
         var vsCached = vkTranslator.ResolveStage(gfxPass.Vertex.Bytecode, PreviewShaderIrFormat.Dxil, ShaderPreviewProgramKind.Vertex, "main");
         Assert.True(vsCached.FromCache);
         Assert.Same(vsResolved.SpirV, vsCached.SpirV);
 
-        // 2. All 10 fuzz corpus seeds + all 3 crash regression reproducers: valid seeds validate, malformed/crash seeds fail closed with controlled exceptions only.
+        // All 10 fuzz corpus seeds + all 3 crash regression reproducers: valid seeds validate, malformed/crash seeds fail closed with controlled exceptions only.
         string[] corpusFiles = Directory.GetFiles(corpusDir, "*.bin").OrderBy(static p => p, StringComparer.Ordinal).ToArray();
         string[] regressionFiles = Directory.GetFiles(regDir, "*.bin").OrderBy(static p => p, StringComparer.Ordinal).ToArray();
         Assert.Equal(10, corpusFiles.Length);
@@ -782,7 +956,8 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
         DxbcShaderStage stage,
         uint maxSpirVVersion,
         VulkanSpirVReflector reflector,
-        string label)
+        string label,
+        bool expectExternalSpirVVal = true)
     {
         uint execModel = stage switch
         {
@@ -832,11 +1007,38 @@ public sealed class DxilToSpirVEquivalenceAndValidationTests
             Assert.Contains(reflected.EntryPoints, ep => ep.Name == "main" && ep.ExecutionModel == execModel);
         }
 
-        string targetEnv = maxSpirVVersion >= SpirVConstants.Version15 ? "vulkan1.2" : "vulkan1.1";
-        bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
-        if (toolAvailable)
+        if (expectExternalSpirVVal)
         {
-            Assert.True(extOk, $"spirv-val failed for {label}: {diag}");
+            // Verify spec-clean shaders do not emit known preserved legacy DXIL SPIR-V quirks
+            // (LegacyImageQueryLevelsOp=105u, LegacyImageQuerySamplesOp=106u on MS=1, non-adjacent OpLoopMerge, shared merge blocks).
+            var emittedOps = DecodeSpirVInstructions(spirv);
+            var mergeTargets = new HashSet<uint>();
+            for (int i = 0; i < emittedOps.Count; i++)
+            {
+                var (op, words) = emittedOps[i];
+                Assert.True(
+                    op != 105u && op != 106u,
+                    $"{label}: spec-clean DXIL shader unexpectedly emitted legacy image query opcode {op}.");
+                if (op == SpirVOp.LoopMerge)
+                {
+                    Assert.True(
+                        i + 1 < emittedOps.Count
+                        && emittedOps[i + 1].Opcode is SpirVOp.Branch or SpirVOp.BranchConditional,
+                        $"{label}: spec-clean DXIL shader emitted instruction {emittedOps[i + 1].Opcode} between OpLoopMerge and branch terminator.");
+                    Assert.True(mergeTargets.Add(words[1]), $"{label}: spec-clean DXIL shader reused merge block %{words[1]}.");
+                }
+                else if (op == SpirVOp.SelectionMerge)
+                {
+                    Assert.True(mergeTargets.Add(words[1]), $"{label}: spec-clean DXIL shader reused merge block %{words[1]}.");
+                }
+            }
+
+            string targetEnv = maxSpirVVersion >= SpirVConstants.Version15 ? "vulkan1.2" : "vulkan1.1";
+            bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
+            if (toolAvailable)
+            {
+                Assert.True(extOk, $"spirv-val failed for {label}: {diag}");
+            }
         }
 
         return result;

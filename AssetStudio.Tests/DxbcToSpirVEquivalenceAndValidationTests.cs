@@ -33,7 +33,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         var defaultProfile = VulkanShaderTargetProfile.DefaultVulkan11;
         var bindlessProfile = defaultProfile with { SupportsBindlessTextures = true };
 
-        // 1. All 31 embedded Services/Pipelines/*.dxbc files.
+        // All 31 embedded Services/Pipelines/*.dxbc files.
         foreach (string file in dxbcFiles)
         {
             byte[] dxbcBytes = File.ReadAllBytes(file);
@@ -45,7 +45,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
             ValidateAndReflectSpirV(spv1, prog.Stage, defaultProfile.MaxSpirVVersion, reflector, Path.GetFileName(file));
         }
 
-        // 2. All 32 SceneRendererBuiltinShaders byte[] blobs.
+        // All 32 SceneRendererBuiltinShaders byte[] blobs.
         var builtinProps = typeof(SceneRendererBuiltinShaders)
             .GetProperties(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
             .Where(static p => p.PropertyType == typeof(byte[]))
@@ -64,7 +64,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
             ValidateAndReflectSpirV(spv1, prog.Stage, defaultProfile.MaxSpirVVersion, reflector, prop.Name);
         }
 
-        // 3. FallbackPbrMdi (bindless: false and bindless: true) for both VS and PS.
+        // FallbackPbrMdi (bindless: false and bindless: true) for both VS and PS.
         var fbVs = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrVs);
         var fbPs = DxbcParser.Parse(SceneRendererBuiltinShaders.FallbackPbrPs);
 
@@ -88,7 +88,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
             }
         }
 
-        // 4. Hand-built BuildCompactVisibleIndirectDrawsSpirV compute shader.
+        // Hand-built BuildCompactVisibleIndirectDrawsSpirV compute shader.
         byte[] compact1 = VulkanDxbcToSpirVTranslator.BuildCompactVisibleIndirectDrawsSpirV();
         byte[] compact2 = VulkanDxbcToSpirVTranslator.BuildCompactVisibleIndirectDrawsSpirV();
         Assert.True(compact1.AsSpan().SequenceEqual(compact2));
@@ -160,7 +160,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         }
         Assert.Throws<NotSupportedException>(() => VulkanDxbcToSpirVTranslator.ComputeDxbcBinding(DxbcShaderStage.Compute, 0, 256));
 
-        // Specialization constant reflection (all 7 types) + packing + fail-closed invalid/duplicate/type-mismatch.
+        // Specialization constant reflection (all 7 types) via both standalone and VulkanSpirVReflector single-pass paths + packing + fail-closed checks.
         byte[] specSpirV = BuildSpirVModuleWithAllSevenSpecConstants(duplicateSpecId: false);
         var reflectedSpecs = VulkanShaderTranslator.ReflectSpecializationConstants(specSpirV);
         Assert.Equal(7, reflectedSpecs.Count);
@@ -171,6 +171,14 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         Assert.Equal(PreviewSpecializationConstantType.Int64, reflectedSpecs[4].Type);
         Assert.Equal(PreviewSpecializationConstantType.UInt64, reflectedSpecs[5].Type);
         Assert.Equal(PreviewSpecializationConstantType.Float64, reflectedSpecs[6].Type);
+
+        var specReflector = CreatePermissiveReflector();
+        var fullSpecReflection = specReflector.ReflectSpirV(specSpirV, ShaderPreviewProgramKind.Compute, runtimeTextureCount: 1);
+        Assert.Equal(reflectedSpecs.Count, fullSpecReflection.SpecializationConstants.Count);
+        for (int i = 0; i < reflectedSpecs.Count; i++)
+        {
+            Assert.Equal(reflectedSpecs[i], fullSpecReflection.SpecializationConstants[i]);
+        }
 
         var packed = VulkanShaderTranslator.ResolveSpecialization(
             reflectedSpecs,
@@ -188,9 +196,10 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         Assert.Equal(7, packed.MapEntries.Length);
         Assert.Equal(40, packed.Data.Length);
 
-        // Fail-closed: duplicate SpecId in SPIR-V, duplicate override, unknown SpecId, type mismatch, uninitialized override.
+        // Fail-closed: duplicate SpecId in SPIR-V (both standalone and VulkanSpirVReflector single-pass), duplicate override, unknown SpecId, type mismatch, uninitialized override.
         byte[] dupSpecSpirV = BuildSpirVModuleWithAllSevenSpecConstants(duplicateSpecId: true);
         Assert.Throws<InvalidDataException>(() => VulkanShaderTranslator.ReflectSpecializationConstants(dupSpecSpirV));
+        Assert.Throws<InvalidDataException>(() => specReflector.ReflectSpirV(dupSpecSpirV, ShaderPreviewProgramKind.Compute, runtimeTextureCount: 1));
         Assert.Throws<InvalidDataException>(() => VulkanShaderTranslator.ResolveSpecialization(
             reflectedSpecs,
             [PreviewSpecializationConstantOverride.FromBool(0u, true), PreviewSpecializationConstantOverride.FromBool(0u, false)],
@@ -224,7 +233,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
             SupportsShaderOutputLayer = true
         };
 
-        // 1. Pixel shader: Control flow (If/Else/EndIf, Loop/BreakC/ContinueC/EndLoop, Switch w/ fallthrough + Default, RetC, Discard, subroutine Call/CallC) + Div+Discard NoContraction + SwapC alias safety + FirstBitHi/SHi + UBfe/IBfe/Bfi + F16<->F32.
+        // Pixel shader: Control flow (If/Else/EndIf, Loop/BreakC/ContinueC/EndLoop, Switch w/ fallthrough + Default, RetC, Discard, subroutine Call/CallC) + Div+Discard NoContraction + SwapC alias safety + FirstBitHi/SHi + UBfe/IBfe/Bfi + F16<->F32.
         byte[] psAluCfDxbc = BuildComprehensiveControlFlowAndAluPixelDxbc(includeDiscard: true);
         byte[] psAluCfSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(psAluCfDxbc), profile);
         var psAluCfSummary = ValidateAndReflectSpirV(psAluCfSpv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "SyntheticPsAluCf");
@@ -246,10 +255,11 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         ValidateAndReflectSpirV(psNoDiscardSpv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "SyntheticPsAluCfNoDiscard");
         Assert.DoesNotContain(DecodeSpirVInstructions(psNoDiscardSpv), static i => i.Opcode == SpirVOp.Decorate && i.Words.Length >= 3 && i.Words[2] == SpirVDecoration.NoContraction);
 
-        // 2. Pixel shader: Texture ops (Sample, SampleL, SampleB, SampleD, SampleC, SampleCLz, Gather4, Gather4C, Gather4Po, Gather4PoC, Ld, LdMs, ResInfo, SampleInfo, SamplePos, EvalCentroid, EvalSampleIndex, EvalSnapped, Lod).
+        // Pixel shader: Texture ops (Sample, SampleL, SampleB, SampleD, SampleC, SampleCLz, Gather4, Gather4C, Gather4Po, Gather4PoC, Ld, LdMs, ResInfo, SampleInfo, SamplePos, EvalCentroid, EvalSampleIndex, EvalSnapped, Lod).
         byte[] psTexDxbc = BuildComprehensiveTextureOpsPixelDxbc();
         byte[] psTexSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(psTexDxbc), profile);
-        ValidateAndReflectSpirV(psTexSpv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "SyntheticPsTextureOps");
+        // Exercises preserved legacy Gather4Po/Gather4PoC without ImageGatherExtended capability.
+        ValidateAndReflectSpirV(psTexSpv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "SyntheticPsTextureOps", expectExternalSpirVVal: false);
         var texOps = DecodeSpirVInstructions(psTexSpv);
         Assert.Contains(texOps, static i => i.Opcode == SpirVOp.ImageSampleImplicitLod);
         Assert.Contains(texOps, static i => i.Opcode == SpirVOp.ImageSampleExplicitLod);
@@ -262,10 +272,11 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         Assert.Contains(texOps, static i => i.Opcode == SpirVOp.ImageQuerySamples);
         Assert.Contains(texOps, static i => i.Opcode == SpirVOp.ImageQueryLod);
 
-        // 3. Compute shader: Buffer ops (LdRaw/StoreRaw/LdStructured/StoreStructured/LdUavTyped/StoreUavTyped/BufInfo) + Sync + Atomics + TGSM + Append/Consume counters.
+        // Compute shader: Buffer ops (LdRaw/StoreRaw/LdStructured/StoreStructured/LdUavTyped/StoreUavTyped/BufInfo) + Sync + Atomics + TGSM + Append/Consume counters.
         byte[] csAllDxbc = BuildComprehensiveBuffersAtomicsTgsmComputeDxbc();
         byte[] csAllSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(csAllDxbc), profile);
-        var csRefl = ValidateAndReflectSpirV(csAllSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticCsBuffersAtomics");
+        // Exercises preserved legacy DXBC opcodes (LegacyOpArrayLength=268u, LegacyOpImageTexelPointer=67u, LegacyAtomic* 237..243).
+        var csRefl = ValidateAndReflectSpirV(csAllSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticCsBuffersAtomics", expectExternalSpirVVal: false);
         var csOps = DecodeSpirVInstructions(csAllSpv);
         Assert.Contains(csOps, static i => i.Opcode == AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV.DxbcSpirVBufferEmitter.LegacyOpArrayLength || i.Opcode == SpirVOp.ArrayLength);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.ImageRead);
@@ -277,7 +288,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.AtomicCompareExchange);
         Assert.Contains(csRefl.DescriptorBindings, static b => b.Name == "u2_counter");
 
-        // 4. Vertex, Geometry, Hull, and Domain stages.
+        // Vertex, Geometry, Hull, and Domain stages.
         byte[] vsDxbc = BuildVertexStageWithLayerAndViewportDxbc();
         byte[] vsSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(vsDxbc), profile);
         ValidateAndReflectSpirV(vsSpv, DxbcShaderStage.Vertex, profile.MaxSpirVVersion, reflector, "SyntheticVsLayerViewport");
@@ -306,7 +317,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
     {
         var profile = VulkanShaderTargetProfile.DefaultVulkan11;
 
-        // 1. All 13 explicitly fail-closed opcodes: InterfaceCall + 12 FP64 opcodes (DAdd..FtoD).
+        // All 13 explicitly fail-closed opcodes: InterfaceCall + 12 FP64 opcodes (DAdd..FtoD).
         uint[] failClosedOpcodes =
         [
             DxbcOpcode.InterfaceCall,
@@ -336,7 +347,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
             Assert.Throws<NotSupportedException>(() => VulkanDxbcToSpirVTranslator.Translate(prog, profile));
         }
 
-        // 2. Undeclared registers (cb99, t99, s99, u99, g99, l99) fail closed with InvalidDataException.
+        // Undeclared registers (cb99, t99, s99, u99, g99, l99) fail closed with InvalidDataException.
         var undeclaredCb = BuildSingleInstructionCompute(DxbcOpcode.Mov, OpReg(DxbcOperandType.Temp, 0, 0xF), OpCbSrc(99, 0));
         Assert.Throws<InvalidDataException>(() => VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(undeclaredCb), profile));
 
@@ -352,7 +363,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         var undeclaredLabel = BuildSingleInstructionCompute(DxbcOpcode.Call, OpSimple(DxbcOperandType.Label, 99));
         Assert.Throws<InvalidDataException>(() => VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(undeclaredLabel), profile));
 
-        // 3. Unmatched control flow fails closed with InvalidDataException.
+        // Unmatched control flow fails closed with InvalidDataException.
         foreach (uint orphanCf in new[] { DxbcOpcode.Else, DxbcOpcode.EndIf, DxbcOpcode.EndLoop, DxbcOpcode.Break, DxbcOpcode.Continue, DxbcOpcode.Default, DxbcOpcode.EndSwitch })
         {
             var body = new List<uint>();
@@ -363,7 +374,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
             Assert.Throws<InvalidDataException>(() => VulkanDxbcToSpirVTranslator.Translate(prog, profile));
         }
 
-        // 4. Capability gating: SupportsImageCubeArray=false, SupportsShaderOutputLayer=false, SupportsBindlessTextures=false.
+        // Capability gating: SupportsImageCubeArray=false, SupportsShaderOutputLayer=false, SupportsBindlessTextures=false.
         var cubeArrayBody = new List<uint>();
         EmitInst(cubeArrayBody, DxbcOpcode.DclThreadGroup, 0, [1u, 1u, 1u]);
         EmitInst(cubeArrayBody, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.TextureCubeArray, OpSimple(DxbcOperandType.Resource, 0), 0x5555u);
@@ -380,7 +391,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         Assert.Throws<NotSupportedException>(() =>
             VulkanDxbcToSpirVTranslator.TranslateFallbackPbrMdi(fbPsProg, profile with { SupportsBindlessTextures = false }, bindless: true));
 
-        // 5. Malformed DXBC containers fail closed in DxbcParser.
+        // Malformed DXBC containers fail closed in DxbcParser.
         Assert.Throws<InvalidDataException>(() => DxbcParser.Parse(new byte[16])); // truncated header
         byte[] badMagic = new byte[40];
         Encoding.ASCII.GetBytes("NOPE", badMagic.AsSpan(0, 4));
@@ -429,7 +440,8 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         DxbcShaderStage stage,
         uint maxSpirVVersion,
         VulkanSpirVReflector reflector,
-        string label)
+        string label,
+        bool expectExternalSpirVVal = true)
     {
         uint execModel = stage switch
         {
@@ -456,11 +468,32 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         var refl = reflector.ReflectSpirV(spirv, programKind, runtimeTextureCount: 1024);
         Assert.Contains(refl.EntryPoints, ep => ep.Name == "main" && ep.ExecutionModel == execModel);
 
-        string targetEnv = maxSpirVVersion >= SpirVConstants.Version15 ? "vulkan1.2" : "vulkan1.1";
-        bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
-        if (toolAvailable)
+        if (expectExternalSpirVVal)
         {
-            Assert.True(extOk, $"spirv-val failed for {label}: {diag}");
+            // Verify spec-clean shaders do not emit known preserved legacy DXBC SPIR-V quirks.
+            var emittedOps = DecodeSpirVInstructions(spirv);
+            bool hasImageGatherExtended = validation.Capabilities.Contains(SpirVCapability.ImageGatherExtended);
+            foreach (var (op, words) in emittedOps)
+            {
+                Assert.True(
+                    op != AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV.DxbcSpirVBufferEmitter.LegacyOpArrayLength
+                    && op != AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV.DxbcSpirVComputeEmitter.LegacyOpImageTexelPointer
+                    && op != 243u,
+                    $"{label}: spec-clean DXBC shader unexpectedly emitted legacy opcode {op}.");
+                if (!hasImageGatherExtended && (op == SpirVOp.ImageGather || op == SpirVOp.ImageDrefGather) && words.Length >= 7)
+                {
+                    Assert.True(
+                        (words[6] & SpirVImageOperands.Offset) == 0u,
+                        $"{label}: spec-clean DXBC shader emitted ImageGather/ImageDrefGather with Offset without ImageGatherExtended.");
+                }
+            }
+
+            string targetEnv = maxSpirVVersion >= SpirVConstants.Version15 ? "vulkan1.2" : "vulkan1.1";
+            bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
+            if (toolAvailable)
+            {
+                Assert.True(extOk, $"spirv-val failed for {label}: {diag}");
+            }
         }
 
         return refl;

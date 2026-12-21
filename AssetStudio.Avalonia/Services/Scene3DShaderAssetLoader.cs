@@ -164,7 +164,6 @@ internal sealed partial class Scene3DShaderAssetSession : IDisposable
             _terrainLoader);
     }
 
-    internal AssetsManager? ActiveEphemeralManager => Volatile.Read(ref _activeManager);
     internal bool IsDisposed => _bundleStore.IsDisposed;
     internal int OpenBundleCount => _bundleStore.OpenBundleCount;
     internal long OpenBundleEstimatedBytes => _bundleStore.OpenBundleEstimatedBytes;
