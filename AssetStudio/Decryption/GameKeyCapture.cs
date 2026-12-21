@@ -669,7 +669,7 @@ namespace AssetStudio
                         }
 
                         Report(hasSeenMainProcess ? "Waiting for the game to restart…" : "Waiting for the game to start…", hasSeenMainProcess ? 6 : 5);
-                        await Task.Delay(runtime.EmptyProcessPollDelay, cancellationToken);
+                        await Task.Delay(runtime.EmptyProcessPollDelay, cancellationToken).ConfigureAwait(false);
                         continue;
                     }
 
@@ -687,7 +687,7 @@ namespace AssetStudio
                     GameMemoryScanResult scan;
                     try
                     {
-                        scan = await Task.Run(() => runtime.ScanProcess(activePrimary.Id, validation, GameMemoryCapture.DefaultDumpBytes, cancellationToken), cancellationToken);
+                        scan = await Task.Run(() => runtime.ScanProcess(activePrimary.Id, validation, GameMemoryCapture.DefaultDumpBytes, cancellationToken), cancellationToken).ConfigureAwait(false);
                         consecutiveAccessDeniedPid = 0;
                         consecutiveAccessDeniedCount = 0;
                     }
@@ -707,7 +707,7 @@ namespace AssetStudio
                             }
 
                             Report("Waiting for the game to restart…", 6);
-                            await Task.Delay(runtime.EmptyProcessPollDelay, cancellationToken);
+                            await Task.Delay(runtime.EmptyProcessPollDelay, cancellationToken).ConfigureAwait(false);
                             continue;
                         }
 
@@ -729,7 +729,7 @@ namespace AssetStudio
                         }
 
                         Report($"Verifying game memory access (OS error {ex.NativeErrorCode})…", elapsedPercent);
-                        await Task.Delay(runtime.AccessDeniedRetryDelay, cancellationToken);
+                        await Task.Delay(runtime.AccessDeniedRetryDelay, cancellationToken).ConfigureAwait(false);
                         continue;
                     }
 
@@ -820,7 +820,7 @@ namespace AssetStudio
                         Report("Key candidate(s) found, but direct decryption is not confirmed yet. Scanning again…", 85);
                     }
 
-                    await Task.Delay(runtime.PollDelay, cancellationToken);
+                    await Task.Delay(runtime.PollDelay, cancellationToken).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException)
@@ -831,7 +831,7 @@ namespace AssetStudio
             finally
             {
                 Report("Closing the game…", 95);
-                await runtime.CloseAllAsync();
+                await runtime.CloseAllAsync().ConfigureAwait(false);
             }
 
             if (status == GameCaptureStatus.TimedOut && foundKeys.Count > 0)
@@ -1162,7 +1162,7 @@ namespace AssetStudio
                         return;
                     }
 
-                    await Task.Delay(500);
+                    await Task.Delay(500).ConfigureAwait(false);
                 }
 
                 foreach (Process process in RefreshOwned())

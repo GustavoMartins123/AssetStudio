@@ -37,17 +37,50 @@ namespace AssetStudio.AnimationPreview
 
         private sealed class InFlightEntry
         {
+            private int _ctsRefCount = 1;
             public AnimationTargetCacheKey Key { get; }
             public long Generation { get; }
             public CancellationTokenSource SharedCts { get; } = new();
             public TaskCompletionSource<TEntry> Tcs { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
             public int ActiveWaiters;
             public bool IsCancelling;
+            public bool CtsReleased;
 
             public InFlightEntry(AnimationTargetCacheKey key, long generation)
             {
                 Key = key;
                 Generation = generation;
+            }
+
+            public bool TryAddCtsRef()
+            {
+                while (true)
+                {
+                    var current = Volatile.Read(ref _ctsRefCount);
+                    if (current <= 0)
+                    {
+                        return false;
+                    }
+
+                    if (Interlocked.CompareExchange(ref _ctsRefCount, current + 1, current) == current)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            public void ReleaseCtsRef()
+            {
+                if (Interlocked.Decrement(ref _ctsRefCount) == 0)
+                {
+                    try
+                    {
+                        SharedCts.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
             }
         }
 
@@ -297,7 +330,7 @@ namespace AssetStudio.AnimationPreview
         public void Clear()
         {
             List<TEntry>? evicted = null;
-            List<CancellationTokenSource>? ctsToCancel = null;
+            List<InFlightEntry>? entriesToCancel = null;
 
             lock (_gate)
             {
@@ -318,21 +351,33 @@ namespace AssetStudio.AnimationPreview
 
                 if (_inFlight.Count > 0)
                 {
-                    ctsToCancel = new List<CancellationTokenSource>(_inFlight.Count);
+                    entriesToCancel = new List<InFlightEntry>(_inFlight.Count);
                     foreach (var entry in _inFlight.Values)
                     {
-                        ctsToCancel.Add(entry.SharedCts);
+                        entry.IsCancelling = true;
+                        if (entry.TryAddCtsRef())
+                        {
+                            entriesToCancel.Add(entry);
+                        }
                     }
 
                     _inFlight.Clear();
                 }
             }
 
-            if (ctsToCancel != null)
+            if (entriesToCancel != null)
             {
-                for (int i = 0; i < ctsToCancel.Count; i++)
+                for (int i = 0; i < entriesToCancel.Count; i++)
                 {
-                    SafeCancel(ctsToCancel[i]);
+                    var entry = entriesToCancel[i];
+                    try
+                    {
+                        SafeCancel(entry.SharedCts);
+                    }
+                    finally
+                    {
+                        entry.ReleaseCtsRef();
+                    }
                 }
             }
 
@@ -378,6 +423,8 @@ namespace AssetStudio.AnimationPreview
             {
                 var created = await valueFactory(key, inFlight.SharedCts.Token).ConfigureAwait(false);
                 var bytes = ResolveEstimatedBytes(created, estimatedBytes);
+                bool inserted = false;
+                bool hasWaiters;
 
                 lock (_gate)
                 {
@@ -389,10 +436,18 @@ namespace AssetStudio.AnimationPreview
                     if (inFlight.Generation == _generation && !inFlight.IsCancelling && !inFlight.SharedCts.IsCancellationRequested)
                     {
                         InsertOrUpdateLocked(key, created, bytes, ref evicted);
+                        inserted = true;
                     }
+
+                    hasWaiters = inFlight.ActiveWaiters > 0;
                 }
 
                 NotifyEvicted(evicted);
+                if (!inserted && !hasWaiters && _onEvict != null)
+                {
+                    _onEvict(created);
+                }
+
                 inFlight.Tcs.TrySetResult(created);
             }
             catch (OperationCanceledException oce)
@@ -409,15 +464,31 @@ namespace AssetStudio.AnimationPreview
             }
             catch (Exception ex)
             {
+                bool hasWaiters;
                 lock (_gate)
                 {
                     if (_inFlight.TryGetValue(key, out var current) && ReferenceEquals(current, inFlight))
                     {
                         _inFlight.Remove(key);
                     }
+
+                    hasWaiters = inFlight.ActiveWaiters > 0;
                 }
 
                 inFlight.Tcs.TrySetException(ex);
+                if (!hasWaiters)
+                {
+                    AsyncTaskObserver.Observe(inFlight.Tcs.Task, "AnimationTargetPreviewCache.ExecuteInFlightAsync");
+                }
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    inFlight.CtsReleased = true;
+                }
+
+                inFlight.ReleaseCtsRef();
             }
         }
 
@@ -461,6 +532,7 @@ namespace AssetStudio.AnimationPreview
         private void ReleaseWaiter(InFlightEntry inFlight)
         {
             bool shouldCancelShared = false;
+            bool observeAbandonedFault = false;
             lock (_gate)
             {
                 if (inFlight.ActiveWaiters > 0)
@@ -468,21 +540,43 @@ namespace AssetStudio.AnimationPreview
                     inFlight.ActiveWaiters--;
                 }
 
-                if (inFlight.ActiveWaiters == 0 && !inFlight.Tcs.Task.IsCompleted)
+                if (inFlight.ActiveWaiters == 0)
                 {
-                    inFlight.IsCancelling = true;
-                    if (_inFlight.TryGetValue(inFlight.Key, out var current) && ReferenceEquals(current, inFlight))
+                    if (!inFlight.Tcs.Task.IsCompleted)
                     {
-                        _inFlight.Remove(inFlight.Key);
-                    }
+                        inFlight.IsCancelling = true;
+                        if (_inFlight.TryGetValue(inFlight.Key, out var current) && ReferenceEquals(current, inFlight))
+                        {
+                            _inFlight.Remove(inFlight.Key);
+                        }
 
-                    shouldCancelShared = true;
+                        if (!inFlight.CtsReleased && inFlight.TryAddCtsRef())
+                        {
+                            shouldCancelShared = true;
+                        }
+                    }
+                    else if (inFlight.Tcs.Task.IsFaulted)
+                    {
+                        observeAbandonedFault = true;
+                    }
                 }
+            }
+
+            if (observeAbandonedFault)
+            {
+                AsyncTaskObserver.Observe(inFlight.Tcs.Task, "AnimationTargetPreviewCache.AbandonedWaiter");
             }
 
             if (shouldCancelShared)
             {
-                SafeCancel(inFlight.SharedCts);
+                try
+                {
+                    SafeCancel(inFlight.SharedCts);
+                }
+                finally
+                {
+                    inFlight.ReleaseCtsRef();
+                }
             }
         }
 

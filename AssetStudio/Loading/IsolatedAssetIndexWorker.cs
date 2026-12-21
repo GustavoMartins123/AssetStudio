@@ -12,7 +12,7 @@ internal sealed class IsolatedAssetIndexWorker(AssetsManager manager)
     private readonly LazyAssetIndexer index = new(manager);
     private readonly AssetObjectReader reader = new(manager);
 
-    internal async System.Threading.Tasks.Task IndexSingleFileInWorkerAsync(string filePath, bool highPriority = false)
+    internal async System.Threading.Tasks.Task IndexSingleFileInWorkerAsync(string filePath, bool highPriority = false, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(filePath))
         {
@@ -21,7 +21,7 @@ internal sealed class IsolatedAssetIndexWorker(AssetsManager manager)
 
         if (!manager.LazyLoading)
         {
-            await manager.LoadFilesAsync(highPriority, new[] { filePath }, CancellationToken.None);
+            await manager.LoadFilesAsync(highPriority, new[] { filePath }, cancellationToken).ConfigureAwait(false);
             return;
         }
 
@@ -39,6 +39,7 @@ internal sealed class IsolatedAssetIndexWorker(AssetsManager manager)
             toReadFiles.Length,
             isolateStreams: true,
             limits: manager.ReaderLimits,
+            cancellationToken: cancellationToken,
             sessionGeneration: generation,
             onDiagnostic: d => manager.RecordDiagnosticIfCurrent(generation, d),
             loggerOverride: manager.InstanceLogger,
@@ -51,8 +52,8 @@ internal sealed class IsolatedAssetIndexWorker(AssetsManager manager)
         {
             while (context.Queue.TryDequeue(out var nextFile))
             {
-                await manager.YieldForUserInteractionIfNeededAsync(highPriority);
-                if (manager.EffectiveShouldStopLoading)
+                await manager.YieldForUserInteractionIfNeededAsync(highPriority, cancellationToken).ConfigureAwait(false);
+                if (cancellationToken.IsCancellationRequested || manager.EffectiveShouldStopLoading)
                 {
                     break;
                 }
@@ -86,7 +87,7 @@ internal sealed class IsolatedAssetIndexWorker(AssetsManager manager)
             for (int i = 0; i < files.Count; i++)
             {
                 batches[i] = await index.ScanAsync(files[i], context, highPriority, progress: null,
-                    collectMetadata: notify != null);
+                    collectMetadata: notify != null).ConfigureAwait(false);
             }
             index.Publish(batches, context);
             if (notify != null)
@@ -98,7 +99,10 @@ internal sealed class IsolatedAssetIndexWorker(AssetsManager manager)
                     if (batch == null)
                         continue;
                     try { notify(batch.File, batch.Bundle, batch.Settings, batch.HasGameObjects); }
-                    catch { /* Optional metadata consumers cannot interrupt indexing. */ }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        Logger.Warning($"Optional lazy index metadata callback failed for '{batch.File.fileName}': {ex.Message}");
+                    }
                 }
             }
         }

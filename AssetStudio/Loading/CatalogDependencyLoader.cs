@@ -99,7 +99,7 @@ internal sealed class CatalogDependencyLoader(AssetsManager manager, AssetLoadQu
             }
 
             totalAutoLoaded += enqueuedWave.Count;
-            await queue.DrainLoadQueueAsync(context, highPriority, configuredThreadCount, incrementCompletedCount);
+            await queue.DrainLoadQueueAsync(context, highPriority, configuredThreadCount, incrementCompletedCount).ConfigureAwait(false);
             currentSeedFiles = enqueuedWave.ToArray();
         }
 

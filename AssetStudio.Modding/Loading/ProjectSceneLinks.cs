@@ -16,7 +16,7 @@ namespace AssetStudio.Modding
         {
             foreach (var assetsFile in assetsFileList)
             {
-                foreach (var asset in assetsFile.Objects)
+                foreach (var asset in assetsFile.SnapshotObjects())
                 {
                     if (asset is not GameObject gameObject || !treeNodeDictionary.TryGetValue(gameObject, out var node))
                     {

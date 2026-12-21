@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -10,6 +11,131 @@ namespace AssetStudio.Modding
 {
     internal static class ProjectPreviewCache
     {
+        private sealed class PendingTextureEncode
+        {
+            public PendingTextureEncode(
+                SQLiteProjectIndexCache sqliteCache,
+                string folderPath,
+                string signature,
+                string assetId,
+                string cacheKind,
+                int algorithmVersion,
+                string parameters,
+                SkiaSharp.SKBitmap snapshot)
+            {
+                SqliteCache = sqliteCache;
+                FolderPath = folderPath;
+                Signature = signature;
+                AssetId = assetId;
+                CacheKind = cacheKind;
+                AlgorithmVersion = algorithmVersion;
+                Parameters = parameters;
+                Snapshot = snapshot;
+            }
+
+            public SQLiteProjectIndexCache SqliteCache { get; }
+            public string FolderPath { get; }
+            public string Signature { get; }
+            public string AssetId { get; }
+            public string CacheKind { get; }
+            public int AlgorithmVersion { get; }
+            public string Parameters { get; }
+            public SkiaSharp.SKBitmap Snapshot { get; }
+        }
+
+        private static readonly object EncodeQueueLock = new();
+        private static readonly Queue<string> EncodeOrder = new();
+        private static readonly Dictionary<string, PendingTextureEncode> EncodeByKey = new(StringComparer.Ordinal);
+        private static readonly int MaxEncodeWorkers = Math.Clamp(Environment.ProcessorCount / 2, 1, 2);
+        private static int ActiveEncodeWorkers;
+
+        private static void EnqueueTextureEncode(PendingTextureEncode work)
+        {
+            var dedupeKey = string.Concat(work.FolderPath, "\u001f", work.AssetId, "\u001f", work.CacheKind, "\u001f", work.AlgorithmVersion.ToString(CultureInfo.InvariantCulture), "\u001f", work.Parameters);
+            PendingTextureEncode? replaced = null;
+            bool startWorker = false;
+
+            lock (EncodeQueueLock)
+            {
+                if (EncodeByKey.TryGetValue(dedupeKey, out replaced))
+                {
+                    EncodeByKey[dedupeKey] = work;
+                }
+                else
+                {
+                    EncodeByKey[dedupeKey] = work;
+                    EncodeOrder.Enqueue(dedupeKey);
+                }
+
+                if (ActiveEncodeWorkers < MaxEncodeWorkers)
+                {
+                    ActiveEncodeWorkers++;
+                    startWorker = true;
+                }
+            }
+
+            replaced?.Snapshot.Dispose();
+
+            if (startWorker)
+            {
+                var workerTask = Task.Run(RunTextureEncodeWorker);
+                AsyncTaskObserver.Observe(workerTask, "ProjectPreviewCache.TextureEncodeWorker");
+            }
+        }
+
+        private static void RunTextureEncodeWorker()
+        {
+            while (true)
+            {
+                PendingTextureEncode? next = null;
+                lock (EncodeQueueLock)
+                {
+                    while (EncodeOrder.Count > 0)
+                    {
+                        var key = EncodeOrder.Dequeue();
+                        if (EncodeByKey.Remove(key, out next))
+                        {
+                            break;
+                        }
+                    }
+
+                    if (next == null)
+                    {
+                        ActiveEncodeWorkers--;
+                        return;
+                    }
+                }
+
+                try
+                {
+                    using (next.Snapshot)
+                    {
+                        using var stream = new MemoryStream();
+                        next.Snapshot.WriteToStream(stream, ImageFormat.Png);
+                        var bytes = stream.ToArray();
+                        var hash = ComputeSha256Hex(bytes);
+                        var payloadPath = GetPreviewCachePayloadPath(next.FolderPath, hash, ".texturepreview.png");
+                        next.SqliteCache.EnqueuePreviewCachePayload(
+                            next.FolderPath,
+                            next.Signature,
+                            next.AssetId,
+                            next.CacheKind,
+                            next.AlgorithmVersion,
+                            next.Parameters,
+                            hash,
+                            bytes,
+                            payloadPath);
+                    }
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to save texture thumbnail cache: {ex.Message}");
+                }
+            }
+        }
         internal static byte[]? LoadMeshPreviewGeometryBytes(
             SQLiteProjectIndexCache sqliteCache,
             string folderPath,
@@ -248,41 +374,22 @@ namespace AssetStudio.Modding
             var downscaled = limitPreviewImage != null && limitPreviewImage(ref image, maxDimension);
             if (canUsePersistentCache)
             {
-                // Persist PNG thumbnail asynchronously so rendering never blocks on PNG encoding or SQLite WriteGate.
+                // Persist PNG thumbnail through a bounded encoder queue so rendering never blocks or floods the ThreadPool.
                 var snapshotForCache = image.Copy();
                 if (snapshotForCache != null)
                 {
                     var assetId = AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID);
                     var signature = sqliteCache!.GetFolderSignature(currentScanResult!);
                     var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
-                    _ = Task.Run(() =>
-                    {
-                        try
-                        {
-                            using (snapshotForCache)
-                            {
-                                using var stream = new MemoryStream();
-                                snapshotForCache.WriteToStream(stream, ImageFormat.Png);
-                                var bytes = stream.ToArray();
-                                var hash = ComputeSha256Hex(bytes);
-                                var payloadPath = GetPreviewCachePayloadPath(folderPath, hash, ".texturepreview.png");
-                                sqliteCache.EnqueuePreviewCachePayload(
-                                    folderPath,
-                                    signature,
-                                    assetId,
-                                    cacheKind,
-                                    algorithmVersion,
-                                    parameters,
-                                    hash,
-                                    bytes,
-                                    payloadPath);
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Warning($"Failed to save texture thumbnail cache: {ex.Message}");
-                        }
-                    });
+                    EnqueueTextureEncode(new PendingTextureEncode(
+                        sqliteCache,
+                        folderPath,
+                        signature,
+                        assetId,
+                        cacheKind,
+                        algorithmVersion,
+                        parameters,
+                        snapshotForCache));
                 }
             }
 

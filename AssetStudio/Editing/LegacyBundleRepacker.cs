@@ -64,6 +64,7 @@ public static class LegacyBundleRepacker
 
         string? verifiedTempContainer = null;
         UnityFsRepackResult? stagedResult = null;
+        using (ResourceAccessCoordinator.Shared.AcquireRead(ResourceAccessCoordinator.FileKey(sourcePath), cancellationToken))
         using (var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, DefaultBufferSize, FileOptions.SequentialScan))
         {
             long sourceLength = source.Length;

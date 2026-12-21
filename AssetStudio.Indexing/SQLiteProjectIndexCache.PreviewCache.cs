@@ -161,11 +161,11 @@ namespace AssetStudio.Indexing
                 return;
             }
 
-            var lockTaken = false;
+            IDisposable? writeLease = null;
             try
             {
-                Monitor.TryEnter(WriteGate, TimeSpan.Zero, ref lockTaken);
-                if (!lockTaken)
+                writeLease = TryAcquireDbWriteLock(dbPath, TimeSpan.Zero);
+                if (writeLease == null)
                 {
                     return;
                 }
@@ -179,10 +179,7 @@ namespace AssetStudio.Indexing
             }
             finally
             {
-                if (lockTaken)
-                {
-                    Monitor.Exit(WriteGate);
-                }
+                writeLease?.Dispose();
             }
         }
 
@@ -1111,21 +1108,14 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             var nowUtc = NextMonotonicUtcTimestamp();
             List<string>? filesToDelete = null;
-            var lockTaken = false;
+            IDisposable? writeLease = null;
 
             try
             {
-                if (lockTimeout == Timeout.InfiniteTimeSpan)
+                writeLease = TryAcquireDbWriteLock(dbPath, lockTimeout);
+                if (writeLease == null)
                 {
-                    Monitor.Enter(WriteGate, ref lockTaken);
-                }
-                else
-                {
-                    Monitor.TryEnter(WriteGate, lockTimeout, ref lockTaken);
-                    if (!lockTaken)
-                    {
-                        return false;
-                    }
+                    return false;
                 }
 
                 try
@@ -1222,10 +1212,8 @@ namespace AssetStudio.Indexing
                 }
                 finally
                 {
-                    if (lockTaken)
-                    {
-                        Monitor.Exit(WriteGate);
-                    }
+                    writeLease?.Dispose();
+                    writeLease = null;
                 }
 
                 if (filesToDelete != null && filesToDelete.Count > 0)
@@ -1391,7 +1379,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     using var transaction = conn.BeginTransaction();
@@ -1610,11 +1598,12 @@ namespace AssetStudio.Indexing
 
         private void TryTouchPreviewCacheEntryLastAccessed(string folderPath, long entryId)
         {
-            var lockTaken = false;
+            var dbPath = GetDbPath(folderPath);
+            IDisposable? writeLease = null;
             try
             {
-                Monitor.TryEnter(WriteGate, TimeSpan.Zero, ref lockTaken);
-                if (!lockTaken)
+                writeLease = TryAcquireDbWriteLock(dbPath, TimeSpan.Zero);
+                if (writeLease == null)
                 {
                     return;
                 }
@@ -1637,10 +1626,7 @@ namespace AssetStudio.Indexing
             }
             finally
             {
-                if (lockTaken)
-                {
-                    Monitor.Exit(WriteGate);
-                }
+                writeLease?.Dispose();
             }
         }
 

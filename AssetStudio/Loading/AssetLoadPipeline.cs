@@ -142,11 +142,11 @@ internal sealed class AssetLoadPipeline
         var stage = AssetOperationStage.Read;
         try
         {
-            await queue.DrainLoadQueueAsync(context, highPriority, threads, IncrementCompleted);
+            await queue.DrainLoadQueueAsync(context, highPriority, threads, IncrementCompleted).ConfigureAwait(false);
             manager.ThrowIfCanceledOrSuperseded(context);
             if (allowCatalog && manager.AutoLoadCatalogDependencies && !manager.EffectiveShouldStopLoading)
             {
-                await catalog.ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, threads, IncrementCompleted);
+                await catalog.ResolveAndLoadAutoDependenciesAsync(files, context, highPriority, threads, IncrementCompleted).ConfigureAwait(false);
                 manager.ThrowIfCanceledOrSuperseded(context);
             }
 
@@ -158,7 +158,7 @@ internal sealed class AssetLoadPipeline
                 manager.LogInfo($"Skipped {skipped} external .assets dependency file(s) due to cascade settings.");
 
             stage = AssetOperationStage.Decoding;
-            await objects.ReadAssetsAsync(highPriority, context);
+            await objects.ReadAssetsAsync(highPriority, context).ConfigureAwait(false);
             if (!manager.LazyLoading)
             {
                 manager.ThrowIfCanceledOrSuperseded(context);

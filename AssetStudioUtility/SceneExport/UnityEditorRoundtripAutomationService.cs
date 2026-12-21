@@ -1971,7 +1971,19 @@ public sealed class UnityEditorRoundtripAutomationService
         if (!exited)
         {
             try { proc.Kill(entireProcessTree: true); } catch { }
+            AsyncTaskObserver.Observe(stdoutTask, "UnityEditorRoundtrip.StdoutTimeout");
+            AsyncTaskObserver.Observe(stderrTask, "UnityEditorRoundtrip.StderrTimeout");
             return new UnityEditorProcessResult(-1, string.Empty, "Unity Editor execution timed out.", TimedOut: true);
+        }
+
+        var drainTask = System.Threading.Tasks.Task.WhenAll(stdoutTask, stderrTask);
+        if (!drainTask.Wait(TimeSpan.FromSeconds(5)))
+        {
+            AsyncTaskObserver.Observe(stdoutTask, "UnityEditorRoundtrip.StdoutDrainTimeout");
+            AsyncTaskObserver.Observe(stderrTask, "UnityEditorRoundtrip.StderrDrainTimeout");
+            var stdoutPartial = stdoutTask.IsCompletedSuccessfully ? stdoutTask.Result : string.Empty;
+            var stderrPartial = stderrTask.IsCompletedSuccessfully ? stderrTask.Result : string.Empty;
+            return new UnityEditorProcessResult(proc.ExitCode, stdoutPartial, stderrPartial, TimedOut: false);
         }
 
         return new UnityEditorProcessResult(proc.ExitCode, stdoutTask.GetAwaiter().GetResult(), stderrTask.GetAwaiter().GetResult(), TimedOut: false);

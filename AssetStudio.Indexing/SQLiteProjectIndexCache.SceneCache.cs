@@ -215,7 +215,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
@@ -367,7 +367,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);

@@ -677,13 +677,7 @@ internal static class SceneDependencyReferenceChaser
             return list;
         }
 
-        lock (sf)
-        {
-            if (sf.Objects != null)
-            {
-                list.AddRange(sf.Objects);
-            }
-        }
+        list.AddRange(sf.SnapshotObjects());
         return list;
     }
 

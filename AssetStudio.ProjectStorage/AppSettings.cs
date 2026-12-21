@@ -62,8 +62,9 @@ public sealed class AppSettings
                 return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(SettingsPath)) ?? new AppSettings();
             }
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to load legacy app settings from '{SettingsPath}': {ex.Message}");
         }
 
         return new AppSettings();
@@ -101,14 +102,16 @@ public sealed class AppSettings
                     {
                         File.Delete(tempPath);
                     }
-                    catch
+                    catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
                     {
+                        Logger.Warning($"Failed to delete temporary app settings file '{tempPath}': {cleanupEx.Message}");
                     }
                 }
             }
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Failed to save app settings to '{SettingsPath}': {ex.Message}");
         }
     }
 }

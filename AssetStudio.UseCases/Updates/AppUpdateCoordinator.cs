@@ -52,6 +52,8 @@ public sealed class AppUpdateCoordinator : IDisposable
     private string? _errorMessage;
     private CancellationTokenSource? _downloadCts;
     private int _startupCheckStarted;
+    private int _activeOperations;
+    private int _gateDisposed;
     private int _disposed;
 
     public AppUpdateCoordinator(
@@ -161,9 +163,16 @@ public sealed class AppUpdateCoordinator : IDisposable
 
     public async Task<StagedUpdateManifest?> DownloadAndStageCurrentUpdateAsync(CancellationToken cancellationToken = default)
     {
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!TryEnterOperation())
+        {
+            throw new ObjectDisposedException(nameof(AppUpdateCoordinator));
+        }
+
+        bool gateAcquired = false;
         try
         {
+            await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            gateAcquired = true;
             GitHubReleaseInfo? release;
             lock (_stateLock)
             {
@@ -270,7 +279,7 @@ public sealed class AppUpdateCoordinator : IDisposable
                 _downloadCts = null;
             }
 
-            _operationGate.Release();
+            ReleaseOperationGate(gateAcquired);
         }
     }
 
@@ -338,9 +347,16 @@ public sealed class AppUpdateCoordinator : IDisposable
         bool relaunchAfterApply = true,
         CancellationToken cancellationToken = default)
     {
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!TryEnterOperation())
+        {
+            throw new ObjectDisposedException(nameof(AppUpdateCoordinator));
+        }
+
+        bool gateAcquired = false;
         try
         {
+            await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            gateAcquired = true;
             StagedUpdateManifest? manifest;
             lock (_stateLock)
             {
@@ -386,7 +402,7 @@ public sealed class AppUpdateCoordinator : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGate(gateAcquired);
         }
     }
 
@@ -396,9 +412,16 @@ public sealed class AppUpdateCoordinator : IDisposable
         string? skippedVersion,
         CancellationToken cancellationToken)
     {
-        await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!TryEnterOperation())
+        {
+            throw new ObjectDisposedException(nameof(AppUpdateCoordinator));
+        }
+
+        bool gateAcquired = false;
         try
         {
+            await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            gateAcquired = true;
             lock (_stateLock)
             {
                 _stage = AppUpdateSessionStage.Checking;
@@ -422,21 +445,23 @@ public sealed class AppUpdateCoordinator : IDisposable
             if (latest == null || latest.Version <= _environment.CurrentVersion)
             {
                 AppUpdateSnapshot upToDateSnap;
+                StagedUpdateManifest? stagedSnapshot;
                 lock (_stateLock)
                 {
                     _latestRelease = latest;
                     _assetSelection = null;
-                    _stage = _stagedManifest != null ? AppUpdateSessionStage.StagedPendingRestart : AppUpdateSessionStage.UpToDate;
+                    stagedSnapshot = _stagedManifest;
+                    _stage = stagedSnapshot != null ? AppUpdateSessionStage.StagedPendingRestart : AppUpdateSessionStage.UpToDate;
                     upToDateSnap = BuildSnapshotLocked();
                 }
 
                 RaiseStateChanged(upToDateSnap);
                 return new AppUpdateCheckResult(
-                    Status: _stagedManifest != null ? AppUpdateCheckStatus.UpdateStagedPendingRestart : AppUpdateCheckStatus.UpToDate,
+                    Status: stagedSnapshot != null ? AppUpdateCheckStatus.UpdateStagedPendingRestart : AppUpdateCheckStatus.UpToDate,
                     CurrentVersion: _environment.CurrentVersion,
                     LatestRelease: latest,
                     AssetSelection: null,
-                    StagedManifest: _stagedManifest);
+                    StagedManifest: stagedSnapshot);
             }
 
             var selection = AppUpdatePackageManager.SelectAssetForEnvironment(latest, _environment);
@@ -507,7 +532,62 @@ public sealed class AppUpdateCoordinator : IDisposable
         }
         finally
         {
-            _operationGate.Release();
+            ReleaseOperationGate(gateAcquired);
+        }
+    }
+
+    private bool TryEnterOperation()
+    {
+        while (true)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return false;
+            }
+
+            var current = Volatile.Read(ref _activeOperations);
+            if (Interlocked.CompareExchange(ref _activeOperations, current + 1, current) == current)
+            {
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    ExitOperation();
+                    return false;
+                }
+
+                return true;
+            }
+        }
+    }
+
+    private void ReleaseOperationGate(bool gateAcquired)
+    {
+        if (gateAcquired)
+        {
+            try
+            {
+                _operationGate.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        ExitOperation();
+    }
+
+    private void ExitOperation()
+    {
+        if (Interlocked.Decrement(ref _activeOperations) == 0 && Volatile.Read(ref _disposed) != 0)
+        {
+            TryDisposeGate();
+        }
+    }
+
+    private void TryDisposeGate()
+    {
+        if (Interlocked.Exchange(ref _gateDisposed, 1) == 0)
+        {
+            _operationGate.Dispose();
         }
     }
 
@@ -560,6 +640,9 @@ public sealed class AppUpdateCoordinator : IDisposable
         }
 
         CancelDownload();
-        _operationGate.Dispose();
+        if (Volatile.Read(ref _activeOperations) == 0)
+        {
+            TryDisposeGate();
+        }
     }
 }

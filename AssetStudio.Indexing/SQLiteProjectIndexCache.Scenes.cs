@@ -85,7 +85,7 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
@@ -119,7 +119,7 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     return SaveSourceFileExternalsOnConnection(conn, dbPath, projectId, externals, replaceExisting);
@@ -349,7 +349,7 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     var projectId = FindProjectId(conn, null, folderPath, signature, _caseSensitivePaths);
@@ -383,7 +383,7 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     return SaveScenesOnConnection(conn, dbPath, projectId, scenes, replaceExisting);

@@ -182,6 +182,8 @@ namespace AssetStudio
         // cached result can never depend on the process current directory.
         private static readonly ConcurrentDictionary<(string, string), string> RawSourceHashCache = new ConcurrentDictionary<(string, string), string>();
 
+        internal readonly object SyncRoot = new object();
+
         private AssetIndexArena? _arena;
         private int _arenaIndex = -1;
         private int _arenaGeneration;

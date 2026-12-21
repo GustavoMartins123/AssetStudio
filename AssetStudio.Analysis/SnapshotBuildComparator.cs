@@ -220,7 +220,8 @@ namespace AssetStudio.Analysis
             {
                 try
                 {
-                    var json = File.ReadAllTextAsync(path, cancellationToken).GetAwaiter().GetResult();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var json = File.ReadAllText(path);
                     return PortableBuildSnapshotBuilder.FromJson(json, cancellationToken);
                 }
                 catch (InvalidDataException ex)

@@ -1167,6 +1167,16 @@ public static class AssetEditTransaction
 
         bool journalCreated = false;
 
+        var transactionFileKeys = new (string Key, bool Exclusive)[entries.Length];
+        for (int i = 0; i < entries.Length; i++)
+        {
+            transactionFileKeys[i] = (ResourceAccessCoordinator.FileKey(entries[i].OriginalPath), true);
+        }
+
+        using var transactionFileLeases = await ResourceAccessCoordinator.Shared
+            .AcquireManyAsync(transactionFileKeys, cancellationToken)
+            .ConfigureAwait(false);
+
         try
         {
             // Ensure JournalDirectory exists and persist initial WAL record BEFORE creating any sibling temp file
@@ -1939,7 +1949,7 @@ public static class AssetEditTransaction
     /// restores partially applied targets from verified backups, and transitions journals to
     /// <see cref="TransactionJournalState.RolledBack"/> or <see cref="TransactionJournalState.RecoveryRequired"/>.
     /// </summary>
-    public static Task<TransactionRecoveryReport> RecoverIncompleteTransactionsAsync(
+    public static async Task<TransactionRecoveryReport> RecoverIncompleteTransactionsAsync(
         string journalDirectory,
         TransactionRecoveryOptions? options = null,
         CancellationToken cancellationToken = default)
@@ -1954,14 +1964,14 @@ public static class AssetEditTransaction
 
         if (!Directory.Exists(fullJournalDir))
         {
-            return Task.FromResult(new TransactionRecoveryReport(
+            return new TransactionRecoveryReport(
                 JournalDirectory: fullJournalDir,
                 ScannedJournalCount: 0,
                 SkippedTerminalCount: 0,
                 RecoveredCount: 0,
                 RecoveryRequiredCount: 0,
                 CleanedOrphanJournalTempFileCount: 0,
-                Entries: Array.Empty<TransactionRecoveryEntry>()));
+                Entries: Array.Empty<TransactionRecoveryEntry>());
         }
 
         DateTimeOffset NowUtc() => options?.Clock?.Invoke() ?? DateTimeOffset.UtcNow;
@@ -2068,16 +2078,26 @@ public static class AssetEditTransaction
                     ? $"Recovered incomplete transaction left in state '{boundJournal.State}'."
                     : boundJournal.FailureReason;
 
-                RollbackOutcome outcome = ExecuteRollbackCore(
-                    boundJournal,
-                    entriesCopy,
-                    fullJournalDir,
-                    effectiveBackupRoot,
-                    txBackupDir,
-                    reason,
-                    options?.FaultInjector,
-                    options?.SymlinkProbe,
-                    NowUtc);
+                var recoveryFileKeys = new (string Key, bool Exclusive)[entriesCopy.Length];
+                for (int k = 0; k < entriesCopy.Length; k++)
+                {
+                    recoveryFileKeys[k] = (ResourceAccessCoordinator.FileKey(entriesCopy[k].OriginalPath), true);
+                }
+
+                RollbackOutcome outcome;
+                using (await ResourceAccessCoordinator.Shared.AcquireManyAsync(recoveryFileKeys, cancellationToken).ConfigureAwait(false))
+                {
+                    outcome = ExecuteRollbackCore(
+                        boundJournal,
+                        entriesCopy,
+                        fullJournalDir,
+                        effectiveBackupRoot,
+                        txBackupDir,
+                        reason,
+                        options?.FaultInjector,
+                        options?.SymlinkProbe,
+                        NowUtc);
+                }
 
                 if (outcome.Success)
                 {
@@ -2134,14 +2154,14 @@ public static class AssetEditTransaction
             }
         }
 
-        return Task.FromResult(new TransactionRecoveryReport(
+        return new TransactionRecoveryReport(
             JournalDirectory: fullJournalDir,
             ScannedJournalCount: journalFiles.Length,
             SkippedTerminalCount: skippedTerminal,
             RecoveredCount: recoveredCount,
             RecoveryRequiredCount: recoveryRequiredCount,
             CleanedOrphanJournalTempFileCount: cleanedOrphanJournalTemps,
-            Entries: reportEntries.AsReadOnly()));
+            Entries: reportEntries.AsReadOnly());
     }
 
     /// <summary>
@@ -2670,8 +2690,8 @@ public static class AssetEditTransaction
         }
         finally
         {
-            // Release all file handles cleanly without resetting global static reader flags.
-            manager.Clear(resetSharedState: false);
+            // Release all file handles and concurrency gates cleanly without resetting global static reader flags.
+            manager.Dispose(resetSharedState: false);
         }
     }
 

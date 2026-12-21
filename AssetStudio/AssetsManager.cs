@@ -443,12 +443,12 @@ namespace AssetStudio
 
         public async System.Threading.Tasks.Task LoadFilesAsync(params string?[] files)
         {
-            await LoadFilesAsync(false, files, CancellationToken.None);
+            await LoadFilesAsync(false, files, CancellationToken.None).ConfigureAwait(false);
         }
 
         public async System.Threading.Tasks.Task LoadFilesAsync(string?[] files, CancellationToken cancellationToken)
         {
-            await LoadFilesAsync(false, files, cancellationToken);
+            await LoadFilesAsync(false, files, cancellationToken).ConfigureAwait(false);
         }
 
         public AssetOperationResult<int> LoadFilesWithResult(string[] files, CancellationToken cancellationToken = default)
@@ -457,10 +457,13 @@ namespace AssetStudio
         }
 
         public async System.Threading.Tasks.Task<AssetOperationResult<int>> LoadFilesWithResultAsync(string[] files, CancellationToken cancellationToken = default) =>
-            await loading.FilesAsync(files, cancellationToken, structured: true);
+            await loading.FilesAsync(files, cancellationToken, structured: true).ConfigureAwait(false);
 
         public async System.Threading.Tasks.Task LoadFilesForConnectionsAsync(params string?[] files) =>
-            await loading.FilesAsync(files, CancellationToken.None, connections: true);
+            await LoadFilesForConnectionsAsync(files, CancellationToken.None).ConfigureAwait(false);
+
+        public async System.Threading.Tasks.Task LoadFilesForConnectionsAsync(string?[] files, CancellationToken cancellationToken) =>
+            await loading.FilesAsync(files, cancellationToken, connections: true).ConfigureAwait(false);
 
         public void LoadFilesForPreview(params string?[] files)
         {
@@ -484,7 +487,7 @@ namespace AssetStudio
             bool includeCatalogDependenciesWhenLazy = false,
             bool? lazyBlockDecompression = null) =>
             await loading.FilesAsync(files, cancellationToken, highPriority: highPriority,
-                includeCatalogDependenciesWhenLazy: includeCatalogDependenciesWhenLazy, lazyBlockDecompression: lazyBlockDecompression);
+                includeCatalogDependenciesWhenLazy: includeCatalogDependenciesWhenLazy, lazyBlockDecompression: lazyBlockDecompression).ConfigureAwait(false);
 
         public void LoadFolder(string path)
         {
@@ -498,11 +501,11 @@ namespace AssetStudio
 
         public async System.Threading.Tasks.Task LoadFolderAsync(string path)
         {
-            await LoadFolderAsync(path, CancellationToken.None);
+            await LoadFolderAsync(path, CancellationToken.None).ConfigureAwait(false);
         }
 
         public async System.Threading.Tasks.Task LoadFolderAsync(string path, CancellationToken cancellationToken) =>
-            await loading.FolderAsync(path, cancellationToken, structured: false);
+            await loading.FolderAsync(path, cancellationToken, structured: false).ConfigureAwait(false);
 
         public AssetOperationResult<int> LoadFolderWithResult(string path, CancellationToken cancellationToken = default)
         {
@@ -510,7 +513,7 @@ namespace AssetStudio
         }
 
         public async System.Threading.Tasks.Task<AssetOperationResult<int>> LoadFolderWithResultAsync(string path, CancellationToken cancellationToken = default) =>
-            await loading.FolderAsync(path, cancellationToken, structured: true);
+            await loading.FolderAsync(path, cancellationToken, structured: true).ConfigureAwait(false);
 
         internal async System.Threading.Tasks.Task YieldForUserInteractionIfNeededAsync(bool highPriority = false, CancellationToken cancellationToken = default)
         {
@@ -527,7 +530,7 @@ namespace AssetStudio
 
             while (!EffectiveShouldStopLoading && !cancellationToken.IsCancellationRequested && shouldYield())
             {
-                await System.Threading.Tasks.Task.Delay(40, cancellationToken);
+                await System.Threading.Tasks.Task.Delay(40, cancellationToken).ConfigureAwait(false);
             }
         }
 
@@ -675,6 +678,7 @@ namespace AssetStudio
 
             List<SerializedFile> filesToDispose;
             List<ManualResetEventSlim> eventsToDispose;
+            List<BinaryReader> resourceReadersToDispose;
             List<Stream> streamsToDispose;
 
             lock (loadLock)
@@ -694,7 +698,7 @@ namespace AssetStudio
                 assetsFileList.Clear();
                 assetsFileList.TrimExcess();
                 eventsToDispose = Files.Reset();
-                Resources.DisposeResourceReaders();
+                resourceReadersToDispose = Resources.DetachResourceReaders();
 
                 streamsToDispose = new List<Stream>();
                 while (bundleStreams.TryTake(out var stream))
@@ -719,6 +723,17 @@ namespace AssetStudio
                 try
                 {
                     assetsFile.reader?.Close();
+                }
+                catch
+                {
+                }
+            }
+
+            foreach (var resourceReader in resourceReadersToDispose)
+            {
+                try
+                {
+                    resourceReader.Close();
                 }
                 catch
                 {
@@ -791,7 +806,7 @@ namespace AssetStudio
             Files.UnloadSerializedFiles(filesToUnload, shouldKeepFile);
 
         public async System.Threading.Tasks.Task IndexSingleFileInWorkerAsync(string filePath, bool highPriority = false) =>
-            await indexWorker.IndexSingleFileInWorkerAsync(filePath, highPriority);
+            await indexWorker.IndexSingleFileInWorkerAsync(filePath, highPriority).ConfigureAwait(false);
 
         /// <summary>
         /// Optional zero-I/O callback invoked inside <see cref="IndexSingleFileInWorkerAsync"/>
@@ -1327,7 +1342,7 @@ namespace AssetStudio
 
             private void EvictHandle(AssetHandle handle)
             {
-                lock (handle)
+                lock (handle.SyncRoot)
                 {
                     var obj = handle.RealObject;
                     handle.RealObject = null;

@@ -907,6 +907,7 @@ namespace AssetStudio
             }
 
             AtlasCacheEntry? decodedEntry = null;
+            Exception? decodeException = null;
             try
             {
                 var decoded = DecodeAtlasImage(m_Texture2D, targetWidth, targetHeight);
@@ -915,6 +916,11 @@ namespace AssetStudio
                     long estimatedBytes = (long)decoded.Width * decoded.Height * 4L;
                     decodedEntry = new AtlasCacheEntry(key, m_Texture2D, decoded, estimatedBytes);
                 }
+            }
+            catch (Exception ex)
+            {
+                decodeException = ex;
+                throw;
             }
             finally
             {
@@ -926,7 +932,7 @@ namespace AssetStudio
                         _inFlight.Remove(key);
                     }
 
-                    if (decodedEntry != null)
+                    if (decodedEntry != null && decodeException == null)
                     {
                         // Reserve 1 lease for the leader plus 1 lease for every waiter that joined while in-flight.
                         decodedEntry.InitializeRefCount(flightToLead.WaiterCount);
@@ -949,7 +955,16 @@ namespace AssetStudio
                     }
                 }
 
-                flightToLead.Completion.TrySetResult(decodedEntry);
+                if (decodeException != null)
+                {
+                    flightToLead.Completion.TrySetException(decodeException);
+                    AsyncTaskObserver.Observe(flightToLead.Completion.Task, "SpriteHelper.DecodeAtlasImage");
+                }
+                else
+                {
+                    flightToLead.Completion.TrySetResult(decodedEntry);
+                }
+
                 DisposeEntries(evictedToDispose);
             }
 

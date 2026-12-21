@@ -168,7 +168,7 @@ namespace AssetStudio.CLI
 
             if (string.Equals(command, "capture-keys", StringComparison.OrdinalIgnoreCase))
             {
-                return CliKeyCapture.Run(subArgs, stdout, stderr);
+                return CliKeyCapture.Run(subArgs, stdout, stderr, cancellationToken);
             }
 
             if (CliUpdateCommand.TryDispatch(command, subArgs, stdout, stderr, cancellationToken, out int updateExitCode))

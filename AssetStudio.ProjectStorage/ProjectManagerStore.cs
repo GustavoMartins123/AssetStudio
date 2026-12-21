@@ -3,6 +3,7 @@ using Microsoft.Data.Sqlite;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
 using System.IO;
 using System.Linq;
@@ -160,7 +161,8 @@ public sealed class ProjectManagerStore
     private readonly string _migrationBackupsDirectory;
     private readonly SQLiteProjectIndexCache _indexCache;
     private readonly ProjectAnalysisService _analysisService;
-    private readonly Task _initTask;
+    private readonly object _initLock = new();
+    private bool _initialized;
     private SqliteAtomicMigrationResult? _lastMigrationResult;
 
     public ProjectManagerStore()
@@ -192,8 +194,6 @@ public sealed class ProjectManagerStore
         _dbPath = Path.Combine(_baseDirectory, "projects.db");
         _indexCache = indexCache ?? new SQLiteProjectIndexCache(Path.Combine(_baseDirectory, "IndexCache"));
         _analysisService = analysisService ?? new ProjectAnalysisService(Path.Combine(_baseDirectory, "ProjectAnalysis"));
-
-        _initTask = Task.Run(InitializeDatabase);
     }
 
     internal ProjectAnalysisService AnalysisService => _analysisService;
@@ -209,9 +209,37 @@ public sealed class ProjectManagerStore
 
     public string MigrationBackupsDirectory => _migrationBackupsDirectory;
 
+    public Task InitializeAsync(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _initialized))
+        {
+            return Task.CompletedTask;
+        }
+
+        return Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureInitialized();
+        }, cancellationToken);
+    }
+
     private void EnsureInitialized()
     {
-        _initTask.GetAwaiter().GetResult();
+        if (Volatile.Read(ref _initialized))
+        {
+            return;
+        }
+
+        lock (_initLock)
+        {
+            if (_initialized)
+            {
+                return;
+            }
+
+            InitializeDatabase();
+            Volatile.Write(ref _initialized, true);
+        }
     }
 
     public void PrepareForApplicationShutdown()

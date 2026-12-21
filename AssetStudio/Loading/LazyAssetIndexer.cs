@@ -25,7 +25,7 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
     internal async Task<Batch?> ScanAsync(SerializedFile assetsFile, LoadContext context, bool highPriority,
         Action? progress, bool collectMetadata = false)
     {
-        await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
+        await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken).ConfigureAwait(false);
         manager.ThrowIfCanceledOrSuperseded(context);
         bool keepFile = !context.IsolateStreams || manager.ShouldKeepFileCallback?.Invoke(assetsFile.fileName) == true;
         lock (manager.loadLock)
@@ -38,7 +38,7 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
         FileReader? reader = assetsFile.reader.Clone();
         try
         {
-            var batch = await ScanObjectsAsync(assetsFile, reader, context, highPriority, progress, collectMetadata, keepFile);
+            var batch = await ScanObjectsAsync(assetsFile, reader, context, highPriority, progress, collectMetadata, keepFile).ConfigureAwait(false);
             if (batch.Bundle != null || batch.Settings != null)
             {
                 batch.MetadataReader = reader;
@@ -66,7 +66,7 @@ internal sealed class LazyAssetIndexer(AssetsManager manager)
         {
             if ((objectIndex & 0x3f) == 0)
             {
-                await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
+                await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken).ConfigureAwait(false);
                 manager.ThrowIfCanceledOrSuperseded(context);
             }
 

@@ -153,15 +153,13 @@ public sealed partial class UnityProjectExporterService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (sf.Objects != null)
+            var objs = sf.SnapshotObjects();
+            for (int i = 0; i < objs.Length; i++)
             {
-                for (int i = 0; i < sf.Objects.Count; i++)
+                var obj = objs[i];
+                if (obj != null && obj.type == ClassIDType.ComputeShader)
                 {
-                    var obj = sf.Objects[i];
-                    if (obj != null && obj.type == ClassIDType.ComputeShader)
-                    {
-                        RegisterComputeShaderAsset(obj, state);
-                    }
+                    RegisterComputeShaderAsset(obj, state);
                 }
             }
 

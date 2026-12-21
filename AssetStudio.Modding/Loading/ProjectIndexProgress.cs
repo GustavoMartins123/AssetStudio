@@ -1,12 +1,142 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 namespace AssetStudio.Modding
 {
     internal static class ProjectIndexProgress
     {
+        private sealed record PendingProgressWrite(
+            string FolderPath,
+            ProjectScanResult ScanResult,
+            IndexingProgressUpdate Update);
+
+        private sealed class ProgressPersistState
+        {
+            public readonly object Sync = new();
+            public PendingProgressWrite? LatestPending;
+            public Task? ActiveWorker;
+            public bool WorkerRunning;
+        }
+
+        private static readonly ConditionalWeakTable<SQLiteProjectIndexCache, ProgressPersistState> PersistStates = new();
+
+        internal static void DrainPendingStructureProgress(SQLiteProjectIndexCache? sqliteCache)
+        {
+            if (sqliteCache == null || !PersistStates.TryGetValue(sqliteCache, out var state))
+            {
+                return;
+            }
+
+            Task? active;
+            lock (state.Sync)
+            {
+                active = state.ActiveWorker;
+            }
+
+            if (active != null && !active.IsCompleted)
+            {
+                try
+                {
+                    active.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed while draining pending structure build progress: {ex.Message}");
+                }
+            }
+        }
+
+        private static bool IsTerminalProgressStatus(string? status)
+        {
+            return string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "connections_completed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "connections_failed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "structure_completed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "structure_failed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "cancelled", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void EnqueueStructureProgressWrite(
+            SQLiteProjectIndexCache sqliteCache,
+            string folderPath,
+            ProjectScanResult scanResult,
+            IndexingProgressUpdate update)
+        {
+            var state = PersistStates.GetValue(sqliteCache, static _ => new ProgressPersistState());
+            var isTerminal = IsTerminalProgressStatus(update.Status);
+            Task? workerToWait = null;
+
+            lock (state.Sync)
+            {
+                state.LatestPending = new PendingProgressWrite(folderPath, scanResult, update);
+                if (!state.WorkerRunning)
+                {
+                    state.WorkerRunning = true;
+                    state.ActiveWorker = Task.Run(() => RunProgressPersistLoop(sqliteCache, state));
+                    AsyncTaskObserver.Observe(state.ActiveWorker, "ProjectIndexProgress.PersistStructureProgress");
+                }
+
+                if (isTerminal)
+                {
+                    workerToWait = state.ActiveWorker;
+                }
+            }
+
+            if (workerToWait != null && !workerToWait.IsCompleted)
+            {
+                try
+                {
+                    workerToWait.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed while awaiting terminal structure build progress write: {ex.Message}");
+                }
+            }
+        }
+
+        private static void RunProgressPersistLoop(SQLiteProjectIndexCache sqliteCache, ProgressPersistState state)
+        {
+            while (true)
+            {
+                PendingProgressWrite? next;
+                lock (state.Sync)
+                {
+                    next = state.LatestPending;
+                    state.LatestPending = null;
+                    if (next == null)
+                    {
+                        state.WorkerRunning = false;
+                        state.ActiveWorker = null;
+                        return;
+                    }
+                }
+
+                try
+                {
+                    var signature = sqliteCache.GetFolderSignature(next.ScanResult);
+                    sqliteCache.SaveIndexingProgress(next.FolderPath, signature, next.ScanResult, next.Update);
+                }
+                catch (ObjectDisposedException)
+                {
+                    lock (state.Sync)
+                    {
+                        state.LatestPending = null;
+                        state.WorkerRunning = false;
+                        state.ActiveWorker = null;
+                    }
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to persist structure build progress: {ex.Message}");
+                }
+            }
+        }
         internal static IndexingProgressUpdate CreateStepProgressUpdate(
             string status,
             int processed,
@@ -303,19 +433,7 @@ namespace AssetStudio.Modding
             {
                 if (!string.IsNullOrWhiteSpace(folderPath) && Directory.Exists(folderPath))
                 {
-                    var scanResult = currentScanResult;
-                    _ = Task.Run(() =>
-                    {
-                        try
-                        {
-                            var signature = sqliteCache.GetFolderSignature(scanResult);
-                            sqliteCache.SaveIndexingProgress(folderPath, signature, scanResult, update);
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Warning($"Failed to persist structure build progress: {ex.Message}");
-                        }
-                    });
+                    EnqueueStructureProgressWrite(sqliteCache, folderPath, currentScanResult, update);
                 }
             }
 

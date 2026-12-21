@@ -335,7 +335,7 @@ namespace AssetStudio.Modding
             var workItems = new List<EagerAssetWorkItem>();
             foreach (var assetsFile in OrderSerializedFiles(assetsFileList))
             {
-                foreach (var asset in assetsFile.Objects)
+                foreach (var asset in assetsFile.SnapshotObjects())
                 {
                     workItems.Add(new EagerAssetWorkItem(assetsFile, asset, workItems.Count));
                 }

@@ -226,18 +226,37 @@ namespace AssetStudio.Modding
                 Interlocked.Exchange(ref _lastFileWriteTicks, nowTicks);
             }
 
-            lock (_fileWriteLock)
+            bool lockTaken = false;
+            try
             {
-                try
+                if (forceFlush)
                 {
-                    File.WriteAllText(
-                        _currentExportPath,
-                        AssetExportService.FormatCurrentExportContent(typeString, name, pathId, source, completedCount, _totalCount),
-                        Encoding.UTF8);
-                    Interlocked.Increment(ref _fileWriteCount);
+                    Monitor.Enter(_fileWriteLock, ref lockTaken);
                 }
-                catch
+                else
                 {
+                    Monitor.TryEnter(_fileWriteLock, ref lockTaken);
+                    if (!lockTaken)
+                    {
+                        return;
+                    }
+                }
+
+                File.WriteAllText(
+                    _currentExportPath,
+                    AssetExportService.FormatCurrentExportContent(typeString, name, pathId, source, completedCount, _totalCount),
+                    Encoding.UTF8);
+                Interlocked.Increment(ref _fileWriteCount);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.Warning($"Failed to write current export progress file '{_currentExportPath}': {ex.Message}");
+            }
+            finally
+            {
+                if (lockTaken)
+                {
+                    Monitor.Exit(_fileWriteLock);
                 }
             }
         }
@@ -308,6 +327,9 @@ namespace AssetStudio.Modding
         private readonly ConcurrentDictionary<string, byte> _exportedModelGroupIds = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<(string Directory, string GroupId), byte> _claimedModelGroups = new();
         private readonly ConcurrentDictionary<AssetItem, Lazy<ModelExportGroupReference?>> _indexedModelGroups = new();
+        internal const int HeavyDecodeConcurrency = 2;
+        internal const int ImageDecodeConcurrency = 4;
+
         private readonly SemaphoreSlim _heavyDecodeGate;
         private readonly SemaphoreSlim _imageDecodeGate;
         private int _heavyAssetsExportedCount;
@@ -321,8 +343,8 @@ namespace AssetStudio.Modding
         {
             _assetsFiles = assetsFiles ?? new List<SerializedFile>();
             _filesLock = filesLock;
-            _heavyDecodeGate = new SemaphoreSlim(2, 2);
-            _imageDecodeGate = new SemaphoreSlim(4, 4);
+            _heavyDecodeGate = new SemaphoreSlim(HeavyDecodeConcurrency, HeavyDecodeConcurrency);
+            _imageDecodeGate = new SemaphoreSlim(ImageDecodeConcurrency, ImageDecodeConcurrency);
         }
 
         public ExportConversionContext(AssetsManager assetsManager)
@@ -1711,6 +1733,35 @@ namespace AssetStudio.Modding
             return writtenCount;
         }
 
+        private static bool IsPhysicalFilePath(string? path)
+        {
+            return !string.IsNullOrWhiteSpace(path)
+                && !path.Contains('!')
+                && !path.StartsWith("archive:/", StringComparison.OrdinalIgnoreCase)
+                && Path.IsPathRooted(path);
+        }
+
+        private static int ClassifyGroupDecodeGate(IEnumerable<AssetItem> group, ExportOptionsState exportOptions)
+        {
+            var result = 0;
+            foreach (var item in group)
+            {
+                var type = item.Type;
+                if (type is ClassIDType.Mesh or ClassIDType.Animator or ClassIDType.Avatar)
+                {
+                    return 1;
+                }
+
+                if ((type == ClassIDType.AudioClip && exportOptions.ConvertAudio)
+                    || (type is ClassIDType.Texture2D or ClassIDType.Sprite or ClassIDType.Texture2DArray or ClassIDType.Cubemap && exportOptions.ConvertTexture))
+                {
+                    result = 2;
+                }
+            }
+
+            return result;
+        }
+
         public BulkExportSummary ExportAssetsBatch(
             IReadOnlyList<AssetItem> toExport,
             ExportMode mode,
@@ -1827,6 +1878,10 @@ namespace AssetStudio.Modding
                             try
                             {
                                 using var decodeGate = conversionContext.AcquireDecodeGate(asset.Type, mode, options.ExportOptions);
+                                var exportSourcePath = GetAssetSourcePath(asset);
+                                using var sourceReadLease = IsPhysicalFilePath(exportSourcePath)
+                                    ? ResourceAccessCoordinator.Shared.AcquireRead(ResourceAccessCoordinator.FileKey(exportSourcePath), cancellationToken)
+                                    : null;
                                 var exportPath = GetExportDirectory(savePath, asset, options.ExportOptions.AssetGrouping);
                                 if (options.CustomItemExporter != null || options.ConvertAssetExporter != null || mode != ExportMode.Convert)
                                 {
@@ -1942,15 +1997,53 @@ namespace AssetStudio.Modding
                         if (mode == ExportMode.Convert && options.CustomItemExporter == null)
                         {
                             var ordered = OrderConvertedAssetsForExport(phaseItems);
-                            Parallel.ForEach(GroupConvertedAssetsForParallelExport(
-                                    ordered, savePath, options.ExportOptions.AssetGrouping, conversionContext, useEagerModelGroups: !options.IsLazyLoading),
-                                parallelOptions, group =>
+                            var groups = GroupConvertedAssetsForParallelExport(
+                                ordered, savePath, options.ExportOptions.AssetGrouping, conversionContext, useEagerModelGroups: !options.IsLazyLoading);
+
+                            var heavyGroups = new List<IEnumerable<AssetItem>>();
+                            var imageGroups = new List<IEnumerable<AssetItem>>();
+                            var lightGroups = new List<IEnumerable<AssetItem>>();
+                            foreach (var group in groups)
+                            {
+                                var gateKind = ClassifyGroupDecodeGate(group, options.ExportOptions);
+                                if (gateKind == 1)
+                                {
+                                    heavyGroups.Add(group);
+                                }
+                                else if (gateKind == 2)
+                                {
+                                    imageGroups.Add(group);
+                                }
+                                else
+                                {
+                                    lightGroups.Add(group);
+                                }
+                            }
+
+                            void RunBucket(List<IEnumerable<AssetItem>> bucket, int maxGateConcurrency)
+                            {
+                                if (bucket.Count == 0)
+                                {
+                                    return;
+                                }
+
+                                var bucketOptions = new ParallelOptions
+                                {
+                                    MaxDegreeOfParallelism = Math.Max(1, Math.Min(Math.Min(workerCount, maxGateConcurrency), bucket.Count)),
+                                    CancellationToken = cancellationToken
+                                };
+                                Parallel.ForEach(bucket, bucketOptions, group =>
                                 {
                                     foreach (var asset in group)
                                     {
                                         ExportItem(asset);
                                     }
                                 });
+                            }
+
+                            RunBucket(lightGroups, workerCount);
+                            RunBucket(imageGroups, ExportConversionContext.ImageDecodeConcurrency);
+                            RunBucket(heavyGroups, ExportConversionContext.HeavyDecodeConcurrency);
                         }
                         else
                         {

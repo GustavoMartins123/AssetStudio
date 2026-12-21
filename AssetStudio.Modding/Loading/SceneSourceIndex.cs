@@ -74,7 +74,7 @@ namespace AssetStudio.Modding
                     var statsKey = BuildSceneFileStatsKey(sf.fileName, orig);
                     loadedFileStats[statsKey] = (sf.fileName, goCount, rendererCount, hasRs, orig);
 
-                    if (!hasRs && rendererCount > 0 && sf.Objects != null)
+                    if (!hasRs && rendererCount > 0)
                     {
                         var objs = sf.SnapshotObjects();
 

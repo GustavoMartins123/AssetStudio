@@ -121,8 +121,11 @@ public sealed class WorkspaceProductivityStore
         new(() => new WorkspaceProductivityStore());
 
     private readonly object _syncRoot = new();
+    private readonly object _ioLock = new();
     private readonly string _storePath;
     private WorkspaceProductivityDocument _document = new();
+    private long _saveVersion;
+    private long _persistedSaveVersion;
 
     public WorkspaceProductivityStore(string? storePath = null)
     {
@@ -168,34 +171,41 @@ public sealed class WorkspaceProductivityStore
             return false;
         }
 
+        (string Json, long Version) snapshot;
+        bool added;
         lock (_syncRoot)
         {
             var existingIndex = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
             if (existingIndex >= 0)
             {
                 _document.Bookmarks.RemoveAt(existingIndex);
-                SaveUnsafe();
-                return false;
+                snapshot = CaptureSaveSnapshotUnsafe();
+                added = false;
             }
-
-            var entry = new AssetBookmarkEntry
+            else
             {
-                ProjectKey = normalizedProject,
-                UniqueId = normalizedUniqueId,
-                Name = (name ?? string.Empty).Trim(),
-                TypeName = (typeName ?? string.Empty).Trim(),
-                SourceFile = (sourceFile ?? string.Empty).Trim(),
-                PathId = pathId,
-                Container = (container ?? string.Empty).Trim(),
-                Note = (note ?? string.Empty).Trim(),
-                Tags = NormalizeTags(tags),
-                CreatedUtc = DateTime.UtcNow
-            };
+                var entry = new AssetBookmarkEntry
+                {
+                    ProjectKey = normalizedProject,
+                    UniqueId = normalizedUniqueId,
+                    Name = (name ?? string.Empty).Trim(),
+                    TypeName = (typeName ?? string.Empty).Trim(),
+                    SourceFile = (sourceFile ?? string.Empty).Trim(),
+                    PathId = pathId,
+                    Container = (container ?? string.Empty).Trim(),
+                    Note = (note ?? string.Empty).Trim(),
+                    Tags = NormalizeTags(tags),
+                    CreatedUtc = DateTime.UtcNow
+                };
 
-            _document.Bookmarks.Add(entry);
-            SaveUnsafe();
-            return true;
+                _document.Bookmarks.Add(entry);
+                snapshot = CaptureSaveSnapshotUnsafe();
+                added = true;
+            }
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return added;
     }
 
     public bool ToggleBookmark(AssetBookmarkEntry entry)
@@ -261,6 +271,7 @@ public sealed class WorkspaceProductivityStore
             return false;
         }
 
+        (string Json, long Version) snapshot;
         lock (_syncRoot)
         {
             var index = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
@@ -272,9 +283,11 @@ public sealed class WorkspaceProductivityStore
             var bookmark = _document.Bookmarks[index];
             bookmark.Note = (note ?? string.Empty).Trim();
             bookmark.Tags = NormalizeTags(tags);
-            SaveUnsafe();
-            return true;
+            snapshot = CaptureSaveSnapshotUnsafe();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return true;
     }
 
     public bool RemoveBookmark(string projectKey, string uniqueId)
@@ -286,6 +299,7 @@ public sealed class WorkspaceProductivityStore
             return false;
         }
 
+        (string Json, long Version) snapshot;
         lock (_syncRoot)
         {
             var index = FindBookmarkIndexUnsafe(normalizedProject, normalizedUniqueId);
@@ -295,9 +309,11 @@ public sealed class WorkspaceProductivityStore
             }
 
             _document.Bookmarks.RemoveAt(index);
-            SaveUnsafe();
-            return true;
+            snapshot = CaptureSaveSnapshotUnsafe();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return true;
     }
 
     public HashSet<string> GetBookmarkedUniqueIds(string projectKey)
@@ -343,6 +359,8 @@ public sealed class WorkspaceProductivityStore
                 : visitedUtc.Value.ToUniversalTime())
             : DateTime.UtcNow;
 
+        (string Json, long Version) snapshot;
+        RecentAssetEntry result;
         lock (_syncRoot)
         {
             for (var i = _document.RecentAssets.Count - 1; i >= 0; i--)
@@ -369,9 +387,12 @@ public sealed class WorkspaceProductivityStore
 
             _document.RecentAssets.Insert(0, entry);
             EnforceRecentLruForProjectUnsafe(normalizedProject, reorderByTimestamp: visitedUtc.HasValue);
-            SaveUnsafe();
-            return entry.Clone();
+            snapshot = CaptureSaveSnapshotUnsafe();
+            result = entry.Clone();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return result;
     }
 
     public IReadOnlyList<RecentAssetEntry> GetRecentAssets(string projectKey, int maxCount = 25)
@@ -400,16 +421,23 @@ public sealed class WorkspaceProductivityStore
     {
         var normalizedProject = NormalizeProjectKey(projectKey);
 
+        (string Json, long Version)? snapshot = null;
+        int removed;
         lock (_syncRoot)
         {
-            var removed = _document.RecentAssets.RemoveAll(r => ProjectKeysEqual(r.ProjectKey, normalizedProject));
+            removed = _document.RecentAssets.RemoveAll(r => ProjectKeysEqual(r.ProjectKey, normalizedProject));
             if (removed > 0)
             {
-                SaveUnsafe();
+                snapshot = CaptureSaveSnapshotUnsafe();
             }
-
-            return removed;
         }
+
+        if (snapshot.HasValue)
+        {
+            PersistSnapshot(snapshot.Value.Json, snapshot.Value.Version);
+        }
+
+        return removed;
     }
 
     public SavedFilterQueryEntry SaveFilterQuery(SavedFilterQueryEntry query)
@@ -419,6 +447,8 @@ public sealed class WorkspaceProductivityStore
             throw new ArgumentNullException(nameof(query));
         }
 
+        (string Json, long Version) snapshot;
+        SavedFilterQueryEntry result;
         lock (_syncRoot)
         {
             var id = string.IsNullOrWhiteSpace(query.Id)
@@ -464,9 +494,12 @@ public sealed class WorkspaceProductivityStore
                 _document.SavedFilterQueries.Add(normalized);
             }
 
-            SaveUnsafe();
-            return normalized.Clone();
+            snapshot = CaptureSaveSnapshotUnsafe();
+            result = normalized.Clone();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return result;
     }
 
     public bool DeleteFilterQuery(string id)
@@ -478,18 +511,25 @@ public sealed class WorkspaceProductivityStore
 
         var trimmedId = id.Trim();
 
+        (string Json, long Version)? snapshot = null;
+        int removed;
         lock (_syncRoot)
         {
-            var removed = _document.SavedFilterQueries.RemoveAll(
+            removed = _document.SavedFilterQueries.RemoveAll(
                 q => string.Equals(q.Id, trimmedId, StringComparison.OrdinalIgnoreCase));
             if (removed > 0)
             {
-                SaveUnsafe();
-                return true;
+                snapshot = CaptureSaveSnapshotUnsafe();
             }
-
-            return false;
         }
+
+        if (snapshot.HasValue)
+        {
+            PersistSnapshot(snapshot.Value.Json, snapshot.Value.Version);
+            return true;
+        }
+
+        return false;
     }
 
     public IReadOnlyList<SavedFilterQueryEntry> GetSavedFilterQueries(string? projectKey = null)
@@ -569,14 +609,17 @@ public sealed class WorkspaceProductivityStore
         var normalizedProject = NormalizeProjectKey(projectKey);
         var normalizedActivity = Enum.IsDefined(activity) ? activity : WorkspaceActivityKind.Inspection;
 
+        (string Json, long Version) snapshot;
         lock (_syncRoot)
         {
             var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
             state.ActiveActivity = normalizedActivity;
             state.UpdatedUtc = DateTime.UtcNow;
-            SaveUnsafe();
-            return normalizedActivity;
+            snapshot = CaptureSaveSnapshotUnsafe();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return normalizedActivity;
     }
 
     public WorkspaceLayoutPreset SaveWorkspaceLayoutPreset(
@@ -593,6 +636,8 @@ public sealed class WorkspaceProductivityStore
         var normalizedPreset = preset.Normalize();
         normalizedPreset.UpdatedUtc = DateTime.UtcNow;
 
+        (string Json, long Version) snapshot;
+        WorkspaceLayoutPreset result;
         lock (_syncRoot)
         {
             var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
@@ -603,9 +648,12 @@ public sealed class WorkspaceProductivityStore
             }
 
             state.UpdatedUtc = DateTime.UtcNow;
-            SaveUnsafe();
-            return normalizedPreset.Clone();
+            snapshot = CaptureSaveSnapshotUnsafe();
+            result = normalizedPreset.Clone();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return result;
     }
 
     public WorkspaceLayoutPreset ResetWorkspaceLayoutPreset(string projectKey, WorkspaceActivityKind activity)
@@ -614,31 +662,42 @@ public sealed class WorkspaceProductivityStore
         var normalizedActivity = Enum.IsDefined(activity) ? activity : WorkspaceActivityKind.Inspection;
         var defaultPreset = WorkspaceLayoutPreset.CreateDefault(normalizedActivity);
 
+        (string Json, long Version) snapshot;
+        WorkspaceLayoutPreset result;
         lock (_syncRoot)
         {
             var state = GetOrCreateProjectLayoutUnsafe(normalizedProject);
             state.SetPreset(defaultPreset);
             state.UpdatedUtc = DateTime.UtcNow;
-            SaveUnsafe();
-            return defaultPreset.Clone();
+            snapshot = CaptureSaveSnapshotUnsafe();
+            result = defaultPreset.Clone();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return result;
     }
 
     public bool ResetProjectWorkspaceLayouts(string projectKey)
     {
         var normalizedProject = NormalizeProjectKey(projectKey);
 
+        (string Json, long Version)? snapshot = null;
         lock (_syncRoot)
         {
             var removed = _document.ProjectLayouts.RemoveAll(l => ProjectKeysEqual(l.ProjectKey, normalizedProject));
             if (removed > 0)
             {
-                SaveUnsafe();
-                return true;
+                snapshot = CaptureSaveSnapshotUnsafe();
             }
-
-            return false;
         }
+
+        if (snapshot.HasValue)
+        {
+            PersistSnapshot(snapshot.Value.Json, snapshot.Value.Version);
+            return true;
+        }
+
+        return false;
     }
 
     public ProjectWorkspaceTabsState GetProjectWorkspaceTabsState(string projectKey)
@@ -693,6 +752,8 @@ public sealed class WorkspaceProductivityStore
         var normalized = state.Normalize();
         normalized.UpdatedUtc = DateTime.UtcNow;
 
+        (string Json, long Version) snapshot;
+        ProjectWorkspaceTabsState result;
         lock (_syncRoot)
         {
             var existingIndex = FindProjectTabsIndexUnsafe(normalized.ProjectKey);
@@ -705,26 +766,35 @@ public sealed class WorkspaceProductivityStore
                 _document.ProjectTabs.Add(normalized);
             }
 
-            SaveUnsafe();
-            return normalized.Clone();
+            snapshot = CaptureSaveSnapshotUnsafe();
+            result = normalized.Clone();
         }
+
+        PersistSnapshot(snapshot.Json, snapshot.Version);
+        return result;
     }
 
     public bool ClearProjectWorkspaceTabs(string projectKey)
     {
         var normalizedProject = NormalizeProjectKey(projectKey);
 
+        (string Json, long Version)? snapshot = null;
         lock (_syncRoot)
         {
             var removed = _document.ProjectTabs.RemoveAll(t => ProjectKeysEqual(t.ProjectKey, normalizedProject));
             if (removed > 0)
             {
-                SaveUnsafe();
-                return true;
+                snapshot = CaptureSaveSnapshotUnsafe();
             }
-
-            return false;
         }
+
+        if (snapshot.HasValue)
+        {
+            PersistSnapshot(snapshot.Value.Json, snapshot.Value.Version);
+            return true;
+        }
+
+        return false;
     }
 
     internal static string NormalizeProjectKey(string? projectKey)
@@ -1130,47 +1200,64 @@ public sealed class WorkspaceProductivityStore
         return sanitized;
     }
 
-    private void SaveUnsafe()
+    private (string Json, long Version) CaptureSaveSnapshotUnsafe()
     {
-        try
-        {
-            var directory = Path.GetDirectoryName(_storePath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
+        var json = JsonSerializer.Serialize(_document, SerializerOptions);
+        var version = ++_saveVersion;
+        return (json, version);
+    }
 
-            var json = JsonSerializer.Serialize(_document, SerializerOptions);
-            var tempPath = _storePath + $".{Guid.NewGuid():N}.tmp";
+    private void PersistSnapshot(string json, long version)
+    {
+        lock (_ioLock)
+        {
+            if (version <= _persistedSaveVersion)
+            {
+                return;
+            }
 
             try
             {
-                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                using (var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+                var directory = Path.GetDirectoryName(_storePath);
+                if (!string.IsNullOrEmpty(directory))
                 {
-                    writer.Write(json);
-                    writer.Flush();
-                    fs.Flush(flushToDisk: true);
+                    Directory.CreateDirectory(directory);
                 }
 
-                File.Move(tempPath, _storePath, overwrite: true);
-            }
-            finally
-            {
-                if (File.Exists(tempPath))
+                var tempPath = _storePath + $".{Guid.NewGuid():N}.tmp";
+
+                try
                 {
-                    try
+                    using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                    using (var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
                     {
-                        File.Delete(tempPath);
+                        writer.Write(json);
+                        writer.Flush();
+                        fs.Flush(flushToDisk: true);
                     }
-                    catch
+
+                    File.Move(tempPath, _storePath, overwrite: true);
+                    _persistedSaveVersion = version;
+                }
+                finally
+                {
+                    if (File.Exists(tempPath))
                     {
+                        try
+                        {
+                            File.Delete(tempPath);
+                        }
+                        catch (Exception cleanupEx) when (cleanupEx is IOException or UnauthorizedAccessException)
+                        {
+                            Logger.Warning($"Failed to delete temporary workspace productivity file '{tempPath}': {cleanupEx.Message}");
+                        }
                     }
                 }
             }
-        }
-        catch
-        {
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to save workspace productivity store '{_storePath}': {ex.Message}");
+            }
         }
     }
 

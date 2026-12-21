@@ -215,6 +215,11 @@ internal sealed class AssetFileRegistry(AssetsManager manager)
     public void ClearLoadedFilesKeepIndex()
     {
         var keptAnyFile = false;
+        var readersToClose = new List<FileReader>();
+        var eventsToDispose = new List<ManualResetEventSlim>();
+        List<BinaryReader>? resourceReadersToClose = null;
+        List<Stream>? streamsToDispose = null;
+
         lock (manager.loadLock)
         {
             var filesToRemove = new List<SerializedFile>();
@@ -231,7 +236,7 @@ internal sealed class AssetFileRegistry(AssetsManager manager)
                 assetsFile.ClearMaterializedObjects();
                 if (assetsFile.reader != null)
                 {
-                    assetsFile.reader.Close();
+                    readersToClose.Add(assetsFile.reader);
                 }
                 filesToRemove.Add(assetsFile);
             }
@@ -239,23 +244,64 @@ internal sealed class AssetFileRegistry(AssetsManager manager)
             foreach (var file in filesToRemove)
             {
                 manager.assetsFileList.Remove(file);
-                assetsFileListHash.TryRemove(GetFileLoadKey(file), out _);
             }
 
-            foreach (var eventHandle in assetsFileLoadEvents.Values)
+            if (keptAnyFile)
             {
-                eventHandle.Dispose();
+                if (filesToRemove.Count > 0)
+                {
+                    var remainingNames = manager.assetsFileList.Select(f => f.fileName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    foreach (var file in filesToRemove)
+                    {
+                        RemoveRegistration(file, remainingNames, eventsToDispose);
+                    }
+                }
             }
-            assetsFileLoadEvents.Clear();
-
-            manager.Resources.DisposeResourceReaders();
-
-            while (manager.bundleStreams.TryTake(out var stream))
+            else
             {
-                stream.Dispose();
+                foreach (var file in filesToRemove)
+                {
+                    assetsFileListHash.TryRemove(GetFileLoadKey(file), out _);
+                }
+                eventsToDispose = Reset();
+                resourceReadersToClose = manager.Resources.DetachResourceReaders();
+                streamsToDispose = new List<Stream>();
+                while (manager.bundleStreams.TryTake(out var stream))
+                {
+                    if (stream != null)
+                    {
+                        streamsToDispose.Add(stream);
+                    }
+                }
             }
 
             manager.InvalidateFileIndices();
+        }
+
+        foreach (var reader in readersToClose)
+        {
+            try { reader.Close(); } catch { }
+        }
+
+        foreach (var eventHandle in eventsToDispose)
+        {
+            try { eventHandle.Dispose(); } catch { }
+        }
+
+        if (resourceReadersToClose != null)
+        {
+            foreach (var resourceReader in resourceReadersToClose)
+            {
+                try { resourceReader.Close(); } catch { }
+            }
+        }
+
+        if (streamsToDispose != null)
+        {
+            foreach (var stream in streamsToDispose)
+            {
+                try { stream.Dispose(); } catch { }
+            }
         }
 
         if (!keptAnyFile)

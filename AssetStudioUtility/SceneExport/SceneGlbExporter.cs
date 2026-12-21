@@ -2820,28 +2820,11 @@ public class SceneGlbExporter
             }
         }
 
-        for (var attempt = 0; attempt < 3; attempt++)
+        foreach (var obj in serializedFile.SnapshotObjects())
         {
-            try
+            if (obj is GameObject go && seen.Add(go))
             {
-                result.Clear();
-                seen.Clear();
-                foreach (var obj in serializedFile.Objects.ToArray())
-                {
-                    if (obj is GameObject go && seen.Add(go))
-                    {
-                        result.Add(go);
-                    }
-                }
-                break;
-            }
-            catch (InvalidOperationException)
-            {
-                // Collection mutated during snapshot; retry.
-            }
-            catch (ArgumentException)
-            {
-                // Collection mutated during ToArray copy; retry.
+                result.Add(go);
             }
         }
 
@@ -3399,11 +3382,7 @@ public class SceneGlbExporter
                     EnsureGameObjectComponentsLinked(go);
                 }
 
-                AssetStudio.Object[] objsSnapshot;
-                lock (companionSf)
-                {
-                    objsSnapshot = companionSf.Objects != null ? companionSf.Objects.ToArray() : Array.Empty<AssetStudio.Object>();
-                }
+                AssetStudio.Object[] objsSnapshot = companionSf.SnapshotObjects();
 
                 var candidatePresets = new List<(MonoBehaviour Preset, int Score)>();
                 for (var o = 0; o < objsSnapshot.Length; o++)

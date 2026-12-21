@@ -30,7 +30,7 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             long projectId = 0;
 
-            lock (WriteGate)
+            using (AcquireDbWriteLock(dbPath))
             {
                 using var conn = CreateConnectionByDbPath(dbPath);
                 using var transaction = conn.BeginTransaction();
@@ -228,7 +228,7 @@ namespace AssetStudio.Indexing
                     return;
                 }
 
-                lock (WriteGate)
+                using (AcquireDbWriteLock(_dbPath))
                 {
                     var conn = GetOrOpenStagedConnectionLocked();
                     using var transaction = conn.BeginTransaction();
@@ -323,12 +323,17 @@ namespace AssetStudio.Indexing
             public Task<bool> CommitAsync(Action<int, int, string>? progress = null, CancellationToken cancellationToken = default, bool replaceExisting = true)
             {
                 EnsureActive();
-                return Task.Run(() => Commit(progress, replaceExisting), cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.Run(() => CommitCore(progress, replaceExisting, cancellationToken), cancellationToken);
             }
 
-            public bool Commit(Action<int, int, string>? progress = null, bool replaceExisting = true)
+            public bool Commit(Action<int, int, string>? progress = null, bool replaceExisting = true) =>
+                CommitCore(progress, replaceExisting, CancellationToken.None);
+
+            private bool CommitCore(Action<int, int, string>? progress, bool replaceExisting, CancellationToken cancellationToken)
             {
                 EnsureActive();
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (!HasStagedRelations && StagedSourceFilesCount == 0)
                 {
@@ -345,8 +350,9 @@ namespace AssetStudio.Indexing
                     var reporter = new ThrottledProgressReporter(totalWork, progress);
                     reporter.Report("Waiting for SQLite writer", force: true);
 
-                    lock (WriteGate)
+                    using (AcquireDbWriteLock(_dbPath, cancellationToken))
                     {
+                        cancellationToken.ThrowIfCancellationRequested();
                         reporter.Report("Opening SQLite connection", force: true);
                         var conn = GetOrOpenStagedConnectionLocked();
                         try
@@ -384,24 +390,30 @@ namespace AssetStudio.Indexing
                                 "Preparing staged semantic relation commit",
                                 completed: false);
 
+                            cancellationToken.ThrowIfCancellationRequested();
                             if (replaceExisting)
                             {
                                 DropSemanticBulkSecondaryIndexes(conn, transaction);
+                                cancellationToken.ThrowIfCancellationRequested();
                                 ClearSemanticRelationTablesForProject(conn, transaction, projectId, reporter.Advance, createSecondaryIndexes: false);
                             }
 
+                            cancellationToken.ThrowIfCancellationRequested();
                             PromoteStagedSemanticRelationsToLive(conn, transaction, projectId, reporter.Advance);
 
                             if (replaceExisting)
                             {
+                                cancellationToken.ThrowIfCancellationRequested();
                                 reporter.Report("Rebuilding remaining semantic relation indexes", force: true);
                                 CreateSemanticBulkSecondaryIndexes(conn, transaction);
                                 reporter.Advance("Rebuilt semantic relation indexes");
                             }
 
+                            cancellationToken.ThrowIfCancellationRequested();
                             DropSemanticStagingTables(conn, transaction);
                             reporter.Advance("Cleaned semantic staging tables");
 
+                            cancellationToken.ThrowIfCancellationRequested();
                             reporter.Report("Committing semantic relations", force: true);
                             reporter.MarkCompleted("Semantic relations saved");
                             SaveProjectIndexingState(
@@ -444,6 +456,10 @@ namespace AssetStudio.Indexing
                         }
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     Logger.Warning($"Failed to commit staged semantic asset relations: {ex.Message}");
@@ -461,7 +477,7 @@ namespace AssetStudio.Indexing
                 _isAborted = true;
                 try
                 {
-                    lock (WriteGate)
+                    using (AcquireDbWriteLock(_dbPath))
                     {
                         try
                         {
@@ -501,7 +517,7 @@ namespace AssetStudio.Indexing
                 }
                 else
                 {
-                    lock (WriteGate)
+                    using (AcquireDbWriteLock(_dbPath))
                     {
                         CloseStagedConnectionLocked();
                     }
@@ -582,7 +598,7 @@ namespace AssetStudio.Indexing
                 var reporter = new ThrottledProgressReporter(totalWork, progress);
 
                 reporter.Report("Waiting for SQLite writer", force: true);
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     reporter.Report("Opening SQLite connection", force: true);
                     using var conn = CreateConnectionByDbPath(dbPath);
@@ -841,7 +857,7 @@ namespace AssetStudio.Indexing
             var dbPath = GetDbPath(folderPath);
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     using var transaction = conn.BeginTransaction();
@@ -3687,20 +3703,13 @@ namespace AssetStudio.Indexing
 
             EnsureInitialized(folderPath);
             var dbPath = GetDbPath(folderPath);
-            var lockTaken = false;
+            IDisposable? writeLease = null;
             try
             {
-                if (waitForLock)
+                writeLease = TryAcquireDbWriteLock(dbPath, waitForLock ? Timeout.InfiniteTimeSpan : TimeSpan.Zero);
+                if (writeLease == null)
                 {
-                    Monitor.Enter(WriteGate, ref lockTaken);
-                }
-                else
-                {
-                    Monitor.TryEnter(WriteGate, TimeSpan.Zero, ref lockTaken);
-                    if (!lockTaken)
-                    {
-                        return false;
-                    }
+                    return false;
                 }
 
                 using var conn = CreateConnectionByDbPath(dbPath);
@@ -3809,10 +3818,7 @@ namespace AssetStudio.Indexing
             }
             finally
             {
-                if (lockTaken)
-                {
-                    Monitor.Exit(WriteGate);
-                }
+                writeLease?.Dispose();
             }
         }
 
@@ -4139,8 +4145,12 @@ namespace AssetStudio.Indexing
             }
 
             _bgWriterActive = true;
-            _bgWriterIdleEvent.Reset();
-            _ = Task.Run(DrainBackgroundWritesLoopAsync);
+            if (!_bgWriterIdleEventDisposed)
+            {
+                _bgWriterIdleEvent.Reset();
+            }
+            _bgWriterTask = Task.Run(DrainBackgroundWritesLoopAsync);
+            AsyncTaskObserver.Observe(_bgWriterTask, "SQLiteProjectIndexCache.DrainBackgroundWritesLoopAsync");
         }
 
         private async Task DrainBackgroundWritesLoopAsync()
@@ -4175,7 +4185,10 @@ namespace AssetStudio.Indexing
                         else
                         {
                             _bgWriterActive = false;
-                            _bgWriterIdleEvent.Set();
+                            if (!_bgWriterIdleEventDisposed)
+                            {
+                                _bgWriterIdleEvent.Set();
+                            }
                             return;
                         }
                     }
@@ -4253,10 +4266,24 @@ namespace AssetStudio.Indexing
             }
             finally
             {
+                bool disposeEventNow = false;
                 lock (_bgWriteLock)
                 {
                     _bgWriterActive = false;
-                    _bgWriterIdleEvent.Set();
+                    if (!_bgWriterIdleEventDisposed)
+                    {
+                        _bgWriterIdleEvent.Set();
+                        if (Volatile.Read(ref _disposed) != 0)
+                        {
+                            _bgWriterIdleEventDisposed = true;
+                            disposeEventNow = true;
+                        }
+                    }
+                }
+
+                if (disposeEventNow)
+                {
+                    _bgWriterIdleEvent.Dispose();
                 }
             }
         }

@@ -23,7 +23,8 @@ internal sealed class AssetLoadQueue(AssetsManager manager)
             : configuredThreadCount;
         int threadCount = Math.Min(highPriority && manager.LazyLoading ? 1 : effectiveThreads, Math.Max(1, context.Queue.Count));
         if (threadCount < 1) threadCount = 1;
-        var lazyLoadGateForOperation = manager.LazyLoading && !highPriority ? manager.Concurrency.GetLazyLoadGate(configuredThreadCount) : null;
+        using var lazyLoadGateLease = manager.LazyLoading && !highPriority ? manager.Concurrency.GetLazyLoadGate(configuredThreadCount) : null;
+        var lazyLoadGateForOperation = lazyLoadGateLease?.Semaphore;
 
         int activeWorkers = threadCount;
         var tasks = new System.Threading.Tasks.Task[threadCount];
@@ -36,7 +37,7 @@ internal sealed class AssetLoadQueue(AssetsManager manager)
                 {
                     while (true)
                     {
-                        await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken);
+                        await manager.YieldForUserInteractionIfNeededAsync(highPriority, context.CancellationToken).ConfigureAwait(false);
 
                         if (manager.EffectiveShouldStopLoading || manager.IsCanceledOrSuperseded(context))
                         {
@@ -63,7 +64,7 @@ internal sealed class AssetLoadQueue(AssetsManager manager)
                                 bool gateEntered = false;
                                 if (lazyLoadGateForOperation != null)
                                 {
-                                    await lazyLoadGateForOperation.WaitAsync(context.CancellationToken);
+                                    await lazyLoadGateForOperation.WaitAsync(context.CancellationToken).ConfigureAwait(false);
                                     gateEntered = true;
                                 }
 
@@ -71,7 +72,7 @@ internal sealed class AssetLoadQueue(AssetsManager manager)
                                 {
                                     manager.ThrowIfCanceledOrSuperseded(context);
                                     using var ioSlot = budget != null
-                                        ? await budget.AcquireIoSlotAsync(workPriority, context.CancellationToken)
+                                        ? await budget.AcquireIoSlotAsync(workPriority, context.CancellationToken).ConfigureAwait(false)
                                         : null;
                                     AssetContainerLoader.LoadFile(manager, file, context);
                                 }
@@ -123,7 +124,7 @@ internal sealed class AssetLoadQueue(AssetsManager manager)
 
                             try
                             {
-                                await waitTask.WaitAsync(context.CancellationToken);
+                                await waitTask.WaitAsync(context.CancellationToken).ConfigureAwait(false);
                             }
                             catch (OperationCanceledException)
                             {
@@ -145,6 +146,6 @@ internal sealed class AssetLoadQueue(AssetsManager manager)
                 }
             });
         }
-        await System.Threading.Tasks.Task.WhenAll(tasks);
+        await System.Threading.Tasks.Task.WhenAll(tasks).ConfigureAwait(false);
     }
 }

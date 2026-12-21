@@ -515,7 +515,7 @@ namespace AssetStudio.Indexing
                     var orderedHandles = MmapProjectIndexSidecar.NormalizeAndDeduplicateHandles(handleCollection);
 
                     reporter.Report("Waiting for SQLite writer", force: true);
-                    lock (WriteGate)
+                    using (AcquireDbWriteLock(dbPath))
                     {
                         reporter.Report("Opening SQLite connection", force: true);
                         using (var conn = CreateConnectionByDbPath(dbPath))
@@ -1064,7 +1064,7 @@ namespace AssetStudio.Indexing
                     && deltaHandlesList.Count >= 100_000
                     && deltaHandlesList.Count >= allMergedHandles.Count * 0.40;
 
-                // Pre-normalize merged handles once outside WriteGate when using fast O(1) recreate + ordered bulk insert.
+                // Pre-normalize merged handles once outside the per-DB write lock when using fast O(1) recreate + ordered bulk insert.
                 List<AssetHandle>? preOrderedMergedHandles = null;
                 if (hasLargeAssetDelta)
                 {
@@ -1080,7 +1080,7 @@ namespace AssetStudio.Indexing
                 var reporter = new ThrottledProgressReporter(totalWork, progress);
 
                 reporter.Report("Waiting for SQLite writer", force: true);
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
@@ -2512,7 +2512,7 @@ namespace AssetStudio.Indexing
         {
             cancellationToken.ThrowIfCancellationRequested();
             return Task.Run(
-                () => InvalidateSourceFiles(folderPath, signature, sourcePathsToInvalidate, newSignature, updatedScanResult),
+                () => InvalidateSourceFilesCore(folderPath, signature, sourcePathsToInvalidate, newSignature, updatedScanResult, cancellationToken),
                 cancellationToken);
         }
 
@@ -2521,13 +2521,23 @@ namespace AssetStudio.Indexing
             string signature,
             IReadOnlyCollection<string> sourcePathsToInvalidate,
             string? newSignature = null,
-            ProjectScanResult? updatedScanResult = null)
+            ProjectScanResult? updatedScanResult = null) =>
+            InvalidateSourceFilesCore(folderPath, signature, sourcePathsToInvalidate, newSignature, updatedScanResult, CancellationToken.None);
+
+        private GranularInvalidationResult InvalidateSourceFilesCore(
+            string folderPath,
+            string signature,
+            IReadOnlyCollection<string> sourcePathsToInvalidate,
+            string? newSignature,
+            ProjectScanResult? updatedScanResult,
+            CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(folderPath) || sourcePathsToInvalidate == null)
             {
                 return new GranularInvalidationResult { Success = false };
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             EnsureInitialized(folderPath);
             var dbPath = GetDbPath(folderPath);
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
@@ -2535,7 +2545,8 @@ namespace AssetStudio.Indexing
 
             try
             {
-                lock (WriteGate)
+                cancellationToken.ThrowIfCancellationRequested();
+                using (AcquireDbWriteLock(dbPath, cancellationToken))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
@@ -2624,6 +2635,7 @@ namespace AssetStudio.Indexing
                             preservedAssetCount = Convert.ToInt32(countsCmd.ExecuteScalar() ?? 0, CultureInfo.InvariantCulture);
                         }
 
+                        cancellationToken.ThrowIfCancellationRequested();
                         MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
                         tx.Commit();
                     }
@@ -2678,6 +2690,10 @@ namespace AssetStudio.Indexing
                         ActiveSignature = effectiveTargetSignature ?? string.Empty
                     };
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (SqliteException ex) when (IsSqliteCorruptionException(ex))
             {
@@ -2740,7 +2756,7 @@ namespace AssetStudio.Indexing
         {
             cancellationToken.ThrowIfCancellationRequested();
             return Task.Run(
-                () => ApplyIncrementalBundleUpdate(
+                () => ApplyIncrementalBundleUpdateCore(
                     folderPath,
                     updatedScanResult,
                     unityVersion,
@@ -2749,7 +2765,8 @@ namespace AssetStudio.Indexing
                     replacementRelations,
                     replacementScenes,
                     replacementExternals,
-                    markIndexingCompleted),
+                    markIndexingCompleted,
+                    cancellationToken),
                 cancellationToken);
         }
 
@@ -2763,7 +2780,7 @@ namespace AssetStudio.Indexing
             IReadOnlyList<SourceFileExternalRecord>? replacementExternals = null,
             bool markIndexingCompleted = true)
         {
-            return ApplyIncrementalBundleUpdate(
+            return ApplyIncrementalBundleUpdateCore(
                 folderPath,
                 updatedScanResult,
                 unityVersion,
@@ -2772,7 +2789,8 @@ namespace AssetStudio.Indexing
                 replacementRelations: null,
                 replacementScenes,
                 replacementExternals,
-                markIndexingCompleted);
+                markIndexingCompleted,
+                CancellationToken.None);
         }
 
         internal IncrementalBundleUpdateResult ApplyIncrementalBundleUpdate(
@@ -2784,13 +2802,37 @@ namespace AssetStudio.Indexing
             SemanticAssetRelations? replacementRelations,
             IReadOnlyList<IndexedSceneRecord>? replacementScenes = null,
             IReadOnlyList<SourceFileExternalRecord>? replacementExternals = null,
-            bool markIndexingCompleted = true)
+            bool markIndexingCompleted = true) =>
+            ApplyIncrementalBundleUpdateCore(
+                folderPath,
+                updatedScanResult,
+                unityVersion,
+                invalidatedSourcePaths,
+                replacementHandles,
+                replacementRelations,
+                replacementScenes,
+                replacementExternals,
+                markIndexingCompleted,
+                CancellationToken.None);
+
+        private IncrementalBundleUpdateResult ApplyIncrementalBundleUpdateCore(
+            string folderPath,
+            ProjectScanResult updatedScanResult,
+            string unityVersion,
+            IReadOnlyCollection<string> invalidatedSourcePaths,
+            IReadOnlyCollection<AssetHandle> replacementHandles,
+            SemanticAssetRelations? replacementRelations,
+            IReadOnlyList<IndexedSceneRecord>? replacementScenes,
+            IReadOnlyList<SourceFileExternalRecord>? replacementExternals,
+            bool markIndexingCompleted,
+            CancellationToken cancellationToken)
         {
             if (string.IsNullOrWhiteSpace(folderPath) || updatedScanResult == null)
             {
                 return new IncrementalBundleUpdateResult { Success = false };
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             var newSignature = GetFolderSignature(updatedScanResult);
             EnsureInitialized(folderPath);
             var dbPath = GetDbPath(folderPath);
@@ -2825,7 +2867,8 @@ namespace AssetStudio.Indexing
                 int totalAssetCount;
                 bool sidecarPublished = false;
 
-                lock (WriteGate)
+                cancellationToken.ThrowIfCancellationRequested();
+                using (AcquireDbWriteLock(dbPath, cancellationToken))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
@@ -2897,6 +2940,7 @@ namespace AssetStudio.Indexing
                             totalAssetCount = Convert.ToInt32(countCmd.ExecuteScalar() ?? 0, CultureInfo.InvariantCulture);
                         }
 
+                        cancellationToken.ThrowIfCancellationRequested();
                         MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
                         tx.Commit();
                         committedProjectId = projectId;
@@ -2964,6 +3008,10 @@ namespace AssetStudio.Indexing
                     SidecarPublished = sidecarPublished
                 };
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (SqliteException ex) when (IsSqliteCorruptionException(ex))
             {
                 MmapProjectIndexSidecar.TryDeleteFileQuietly(idxPath);
@@ -3019,7 +3067,7 @@ namespace AssetStudio.Indexing
             var tempSnapshotPath = $"{fullDest}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var sourceConn = CreateConnectionByDbPath(dbPath);
                     TryCheckpointWal(sourceConn, "atomic snapshot");

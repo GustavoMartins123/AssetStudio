@@ -32,7 +32,14 @@ public sealed class ProjectAnalysisService
     private readonly ProjectRuntimeDetector _runtimeDetector;
     private readonly Il2CppDumperArtifactImporter _dumperImporter;
     private readonly AddressablesCatalogAnalyzer _addressablesAnalyzer;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _projectLocks = new(StringComparer.OrdinalIgnoreCase);
+    private sealed class ProjectLockEntry
+    {
+        public SemaphoreSlim Semaphore { get; } = new(1, 1);
+        public int RefCount;
+    }
+
+    private readonly object _projectLocksGate = new();
+    private readonly Dictionary<string, ProjectLockEntry> _projectLocks = new(StringComparer.OrdinalIgnoreCase);
 
     public event Action<string, ProjectAnalysisReport>? AnalysisUpdated;
 
@@ -172,16 +179,47 @@ public sealed class ProjectAnalysisService
 
         var fullRoot = Path.GetFullPath(projectRoot);
         var projectHash = ProjectRuntimeDetector.ComputeProjectHash(fullRoot);
-        var gate = _projectLocks.GetOrAdd(projectHash, static _ => new SemaphoreSlim(1, 1));
+        ProjectLockEntry lockEntry;
+        lock (_projectLocksGate)
+        {
+            if (!_projectLocks.TryGetValue(projectHash, out lockEntry!))
+            {
+                lockEntry = new ProjectLockEntry();
+                _projectLocks[projectHash] = lockEntry;
+            }
 
-        await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            lockEntry.RefCount++;
+        }
+
+        bool gateAcquired = false;
         try
         {
+            await lockEntry.Semaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
+            gateAcquired = true;
             return await AnalyzeProjectCoreAsync(fullRoot, projectHash, options, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            gate.Release();
+            if (gateAcquired)
+            {
+                lockEntry.Semaphore.Release();
+            }
+
+            bool disposeEntry = false;
+            lock (_projectLocksGate)
+            {
+                lockEntry.RefCount--;
+                if (lockEntry.RefCount == 0 && _projectLocks.TryGetValue(projectHash, out var current) && ReferenceEquals(current, lockEntry))
+                {
+                    _projectLocks.Remove(projectHash);
+                    disposeEntry = true;
+                }
+            }
+
+            if (disposeEntry)
+            {
+                lockEntry.Semaphore.Dispose();
+            }
         }
     }
 
@@ -445,8 +483,9 @@ public sealed class ProjectAnalysisService
                 await process.StandardInput.WriteLineAsync().ConfigureAwait(false);
                 process.StandardInput.Close();
             }
-            catch
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
             {
+                warnings.Add($"Could not send newline to external Il2CppDumper stdin: {ex.Message}");
             }
 
             var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
@@ -463,6 +502,8 @@ public sealed class ProjectAnalysisService
             catch (OperationCanceledException)
             {
                 TryKillProcessTree(process);
+                AsyncTaskObserver.Observe(stdoutTask, "ProjectAnalysisService.Il2CppDumper.Stdout");
+                AsyncTaskObserver.Observe(stderrTask, "ProjectAnalysisService.Il2CppDumper.Stderr");
                 if (cancellationToken.IsCancellationRequested)
                 {
                     throw;
@@ -475,11 +516,23 @@ public sealed class ProjectAnalysisService
             var stderr = string.Empty;
             try
             {
-                _ = await stdoutTask.ConfigureAwait(false);
+                var drainTask = Task.WhenAll(stdoutTask, stderrTask);
+                using var drainCts = CancellationTokenSource.CreateLinkedTokenSource(timeoutCts.Token);
+                drainCts.CancelAfter(TimeSpan.FromSeconds(5));
+                await drainTask.WaitAsync(drainCts.Token).ConfigureAwait(false);
                 stderr = await stderrTask.ConfigureAwait(false);
             }
-            catch
+            catch (OperationCanceledException)
             {
+                AsyncTaskObserver.Observe(stdoutTask, "ProjectAnalysisService.Il2CppDumper.StdoutDrain");
+                AsyncTaskObserver.Observe(stderrTask, "ProjectAnalysisService.Il2CppDumper.StderrDrain");
+                warnings.Add("External Il2CppDumper output drain timed out after process exit.");
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException)
+            {
+                AsyncTaskObserver.Observe(stdoutTask, "ProjectAnalysisService.Il2CppDumper.StdoutDrain");
+                AsyncTaskObserver.Observe(stderrTask, "ProjectAnalysisService.Il2CppDumper.StderrDrain");
+                warnings.Add($"Failed reading external Il2CppDumper output: {ex.Message}");
             }
 
             if (process.ExitCode != 0)

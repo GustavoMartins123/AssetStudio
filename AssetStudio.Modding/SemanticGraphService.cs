@@ -2384,14 +2384,33 @@ namespace AssetStudio.Modding
                 : fullDetailed;
         }
 
-        internal static async Task<LazyConnectionBuildResult> BuildLazySemanticRelationsForSourcesAsync(
+        internal static Task<LazyConnectionBuildResult> BuildLazySemanticRelationsForSourcesAsync(
             AssetsManager assetsManager,
             IReadOnlyList<string> sourcePaths,
             Action<int, string> reportProgress,
             SQLiteProjectIndexCache.SemanticStagingSession? stagingSession = null,
             int stagingFlushRowThreshold = LazyConnectionStagingFlushRowThreshold,
             Func<CancellationToken, Task>? waitForInteractionPriorityAsync = null,
-            Func<AssetHandle, bool>? isHandlePinnedForPreview = null)
+            Func<AssetHandle, bool>? isHandlePinnedForPreview = null) =>
+            BuildLazySemanticRelationsForSourcesAsync(
+                assetsManager,
+                sourcePaths,
+                reportProgress,
+                stagingSession,
+                stagingFlushRowThreshold,
+                waitForInteractionPriorityAsync,
+                isHandlePinnedForPreview,
+                CancellationToken.None);
+
+        internal static async Task<LazyConnectionBuildResult> BuildLazySemanticRelationsForSourcesAsync(
+            AssetsManager assetsManager,
+            IReadOnlyList<string> sourcePaths,
+            Action<int, string> reportProgress,
+            SQLiteProjectIndexCache.SemanticStagingSession? stagingSession,
+            int stagingFlushRowThreshold,
+            Func<CancellationToken, Task>? waitForInteractionPriorityAsync,
+            Func<AssetHandle, bool>? isHandlePinnedForPreview,
+            CancellationToken cancellationToken)
         {
             var mergedRelations = new SemanticAssetRelations();
             var diagnostics = new LazyConnectionBuildDiagnostics
@@ -2402,19 +2421,22 @@ namespace AssetStudio.Modding
             var effectiveFlushThreshold = Math.Max(1, stagingFlushRowThreshold);
             const int batchSize = 24;
             var parallelOptions = CreateSemanticGraphParallelOptions();
+            parallelOptions.CancellationToken = cancellationToken;
 
             for (var i = 0; i < sourcePaths.Count; i += batchSize)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 var batch = sourcePaths.Skip(i).Take(batchSize).ToList();
                 diagnostics.BatchCount++;
                 try
                 {
                     if (waitForInteractionPriorityAsync != null)
                     {
-                        await waitForInteractionPriorityAsync(CancellationToken.None);
+                        await waitForInteractionPriorityAsync(cancellationToken).ConfigureAwait(false);
                     }
+                    cancellationToken.ThrowIfCancellationRequested();
                     AssetsManager.ThrowIfMemoryPressureTooHigh("building lazy connections");
-                    await assetsManager.LoadFilesForConnectionsAsync(batch.ToArray());
+                    await assetsManager.LoadFilesForConnectionsAsync(batch.ToArray(), cancellationToken).ConfigureAwait(false);
 
                     var filesBySource = ResolveLoadedFilesForConnectionBatch(assetsManager, batch);
                     var materializationResults = new SourceConnectionMaterializationResult?[batch.Count];
@@ -2435,7 +2457,7 @@ namespace AssetStudio.Modding
                         }
                         catch (Exception ex)
                         {
-                            sourceExceptions[j] = ex;
+                            Interlocked.CompareExchange(ref sourceExceptions[j], ex, null);
                         }
                     });
 
@@ -2468,7 +2490,7 @@ namespace AssetStudio.Modding
                         }
                         catch (Exception ex)
                         {
-                            sourceExceptions[entry.SourceIndex] ??= ex;
+                            Interlocked.CompareExchange(ref sourceExceptions[entry.SourceIndex], ex, null);
                         }
                     });
 
@@ -2524,9 +2546,9 @@ namespace AssetStudio.Modding
                                 {
                                     UnloadConnectionBuildObjects(assetsManager, keptFiles, isHandlePinnedForPreview);
                                 }
-                                catch
+                                catch (Exception ex) when (ex is not OperationCanceledException)
                                 {
-                                    // Ignore best-effort unload errors.
+                                    Logger.Warning($"Failed best-effort connection build object unload: {ex.Message}");
                                 }
                             }
                         }
@@ -2596,6 +2618,10 @@ namespace AssetStudio.Modding
                 {
                     throw;
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     foreach (var sourcePath in batch)
@@ -2615,7 +2641,7 @@ namespace AssetStudio.Modding
                 {
                     if (waitForInteractionPriorityAsync != null)
                     {
-                        await waitForInteractionPriorityAsync(CancellationToken.None);
+                        await waitForInteractionPriorityAsync(cancellationToken).ConfigureAwait(false);
                     }
                     assetsManager.ClearLoadedFilesKeepIndex();
                 }

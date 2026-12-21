@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -8,6 +9,77 @@ namespace AssetStudio.Modding
 {
     internal static class ProjectPreloadWindow
     {
+        private sealed class CtsLease
+        {
+            private int _refCount = 1;
+            public CancellationTokenSource Cts { get; }
+
+            public CtsLease(CancellationTokenSource cts)
+            {
+                Cts = cts;
+            }
+
+            public void AddRef() => Interlocked.Increment(ref _refCount);
+
+            public void Release()
+            {
+                if (Interlocked.Decrement(ref _refCount) == 0)
+                {
+                    try
+                    {
+                        Cts.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
+        }
+
+        private sealed class PreloaderState
+        {
+            public CtsLease? ActiveCts;
+            public readonly HashSet<string> InFlightUniqueIds = new(StringComparer.Ordinal);
+            public readonly List<Task> ActiveWorkers = new();
+        }
+
+        private static readonly ConditionalWeakTable<object, PreloaderState> States = new();
+
+        internal static Task WaitForIdleAsync(object preloaderLock)
+        {
+            if (preloaderLock == null || !States.TryGetValue(preloaderLock, out var state))
+            {
+                return Task.CompletedTask;
+            }
+
+            Task[] snapshot;
+            lock (preloaderLock)
+            {
+                if (state.ActiveWorkers.Count == 0)
+                {
+                    return Task.CompletedTask;
+                }
+
+                snapshot = state.ActiveWorkers.ToArray();
+            }
+
+            return Task.WhenAll(snapshot);
+        }
+
+        private static void SafeCancel(CancellationTokenSource cts)
+        {
+            try
+            {
+                if (!cts.IsCancellationRequested)
+                {
+                    cts.Cancel();
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
         internal static void PreprocessPreloadedAssetForPreview(AssetItem? item, CancellationToken token)
         {
             if (token.IsCancellationRequested || item?.Handle?.RealObject is not Mesh mesh)
@@ -152,43 +224,119 @@ namespace AssetStudio.Modding
                 return;
             }
 
-            lock (preloaderLock)
+            var state = States.GetValue(preloaderLock, static _ => new PreloaderState());
+            CtsLease? priorLeaseToCancel = null;
+            CancellationTokenSource? unmanagedPriorCts = null;
+
+            bool paused = false;
+            try
             {
-                preloaderCts?.Cancel();
-                preloaderCts?.Dispose();
-                if (shouldPausePreload?.Invoke() == true)
+                paused = shouldPausePreload?.Invoke() == true;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Preload pause callback failed: {ex.Message}");
+                paused = true;
+            }
+
+            if (paused)
+            {
+                lock (preloaderLock)
                 {
-                    preloaderCts = null;
-                    return;
+                    CapturePriorCtsLocked(state, ref preloaderCts, out priorLeaseToCancel, out unmanagedPriorCts);
                 }
 
-                preloaderCts = new CancellationTokenSource();
-                var token = preloaderCts.Token;
+                CancelPrior(priorLeaseToCancel, unmanagedPriorCts);
+                return;
+            }
 
-                var (sortedItemsToLoad, toUnload) = ComputePreloadWindowPlan(
-                    visibleAssetItems,
-                    currentItem,
-                    preloadedUniqueIds,
-                    maxWindowSize,
-                    maxTotalPreloadBytes,
-                    maxSingleItemPreloadBytes);
+            HashSet<string> preloadedSnapshot;
+            lock (preloaderLock)
+            {
+                preloadedSnapshot = new HashSet<string>(preloadedUniqueIds, StringComparer.Ordinal);
+            }
+
+            var (sortedItemsToLoad, toUnload) = ComputePreloadWindowPlan(
+                visibleAssetItems,
+                currentItem,
+                preloadedSnapshot,
+                maxWindowSize,
+                maxTotalPreloadBytes,
+                maxSingleItemPreloadBytes);
+
+            List<string>? idsToUnload = null;
+            CtsLease? newLease = null;
+            CancellationToken token = default;
+
+            lock (preloaderLock)
+            {
+                CapturePriorCtsLocked(state, ref preloaderCts, out priorLeaseToCancel, out unmanagedPriorCts);
 
                 if (sortedItemsToLoad.Count == 0 && toUnload.Count == 0)
                 {
-                    return;
+                    // No new work and nothing to unload; do not allocate a CTS.
                 }
-
-                foreach (var uid in toUnload)
+                else
                 {
-                    preloadedUniqueIds.Remove(uid);
+                    if (toUnload.Count > 0)
+                    {
+                        idsToUnload = new List<string>(toUnload.Count);
+                        foreach (var uid in toUnload)
+                        {
+                            if (!state.InFlightUniqueIds.Contains(uid))
+                            {
+                                preloadedUniqueIds.Remove(uid);
+                                idsToUnload.Add(uid);
+                            }
+                        }
+                    }
+
+                    if (sortedItemsToLoad.Count > 0)
+                    {
+                        var newCts = new CancellationTokenSource();
+                        newLease = new CtsLease(newCts);
+                        token = newCts.Token;
+                        preloaderCts = newCts;
+                        state.ActiveCts = newLease;
+                    }
+                }
+            }
+
+            CancelPrior(priorLeaseToCancel, unmanagedPriorCts);
+
+            if (idsToUnload != null)
+            {
+                foreach (var uid in idsToUnload)
+                {
+                    bool canUnload;
+                    lock (preloaderLock)
+                    {
+                        canUnload = !preloadedUniqueIds.Contains(uid) && !state.InFlightUniqueIds.Contains(uid);
+                    }
+
+                    if (!canUnload)
+                    {
+                        continue;
+                    }
+
                     var handle = assetsManager.ProjectIndex.GetHandle(uid);
                     if (handle != null)
                     {
                         LazyAssetResolutionService.UnloadAsset(handle);
                     }
                 }
+            }
 
-                _ = Task.Run(async () =>
+            if (newLease == null)
+            {
+                return;
+            }
+
+            var capturedLease = newLease;
+            Task? workerTask = null;
+            workerTask = Task.Run(async () =>
+            {
+                try
                 {
                     foreach (var item in sortedItemsToLoad)
                     {
@@ -196,61 +344,151 @@ namespace AssetStudio.Modding
 
                         while (!token.IsCancellationRequested && shouldPausePreload?.Invoke() == true)
                         {
-                            await Task.Delay(Math.Max(50, delayMilliseconds), token);
+                            await Task.Delay(Math.Max(50, delayMilliseconds), token).ConfigureAwait(false);
                         }
 
                         if (token.IsCancellationRequested) break;
 
+                        var uid = item.Handle?.UniqueID;
+                        if (string.IsNullOrEmpty(uid))
+                        {
+                            continue;
+                        }
+
+                        bool acquiredInFlight = false;
+                        lock (preloaderLock)
+                        {
+                            if (token.IsCancellationRequested || preloadedUniqueIds.Contains(uid))
+                            {
+                                continue;
+                            }
+
+                            acquiredInFlight = state.InFlightUniqueIds.Add(uid);
+                        }
+
+                        if (!acquiredInFlight)
+                        {
+                            continue;
+                        }
+
                         try
                         {
-                            if (token.IsCancellationRequested) break;
+                            if (item.Handle!.RealObject == null)
+                            {
+                                ensureLazyAssetReadyForPreview(item);
+                                assetsManager.ResolveHandle(item.Handle);
+                            }
 
-                            if (item.Handle?.UniqueID == null) continue;
-
-                            bool alreadyLoaded;
+                            if (!token.IsCancellationRequested && item.Handle?.RealObject != null)
+                            {
+                                PreprocessPreloadedAssetForPreview(item, token);
+                                lock (preloaderLock)
+                                {
+                                    if (!token.IsCancellationRequested)
+                                    {
+                                        preloadedUniqueIds.Add(uid);
+                                    }
+                                }
+                            }
+                        }
+                        catch (OperationCanceledException) when (token.IsCancellationRequested)
+                        {
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger.Warning($"Failed to preload preview asset '{item.Name}': {ex.Message}");
+                        }
+                        finally
+                        {
                             lock (preloaderLock)
                             {
-                                alreadyLoaded = preloadedUniqueIds.Contains(item.Handle.UniqueID);
-                            }
-
-                            if (alreadyLoaded)
-                            {
-                                continue;
-                            }
-
-                            if (item.Handle.RealObject != null)
-                            {
-                                PreprocessPreloadedAssetForPreview(item, token);
-                                lock (preloaderLock)
-                                {
-                                    preloadedUniqueIds.Add(item.Handle.UniqueID);
-                                }
-                                continue;
-                            }
-
-                            ensureLazyAssetReadyForPreview(item);
-                            assetsManager.ResolveHandle(item.Handle);
-
-                            if (item.Handle?.UniqueID != null && item.Handle.RealObject != null)
-                            {
-                                PreprocessPreloadedAssetForPreview(item, token);
-                                lock (preloaderLock)
-                                {
-                                    preloadedUniqueIds.Add(item.Handle.UniqueID);
-                                }
+                                state.InFlightUniqueIds.Remove(uid);
                             }
                         }
-                        catch
-                        {
-                            // Ignore individual load errors
-                        }
 
-                        if (delayMilliseconds > 0)
+                        if (delayMilliseconds > 0 && !token.IsCancellationRequested)
                         {
-                            await Task.Delay(delayMilliseconds, token);
+                            await Task.Delay(delayMilliseconds, token).ConfigureAwait(false);
                         }
                     }
-                }, token);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Preview preload worker terminated unexpectedly: {ex.Message}");
+                }
+                finally
+                {
+                    lock (preloaderLock)
+                    {
+                        if (ReferenceEquals(state.ActiveCts, capturedLease))
+                        {
+                            state.ActiveCts = null;
+                        }
+
+                        if (workerTask != null)
+                        {
+                            state.ActiveWorkers.Remove(workerTask);
+                        }
+                    }
+
+                    capturedLease.Release();
+                }
+            }, CancellationToken.None);
+
+            lock (preloaderLock)
+            {
+                if (!workerTask.IsCompleted)
+                {
+                    state.ActiveWorkers.Add(workerTask);
+                }
+            }
+
+            AsyncTaskObserver.Observe(workerTask, "ProjectPreloadWindow.UpdatePreloadWindow");
+        }
+
+        private static void CapturePriorCtsLocked(
+            PreloaderState state,
+            ref CancellationTokenSource? preloaderCts,
+            out CtsLease? priorLeaseToCancel,
+            out CancellationTokenSource? unmanagedPriorCts)
+        {
+            priorLeaseToCancel = null;
+            unmanagedPriorCts = null;
+
+            if (state.ActiveCts != null && (preloaderCts == null || ReferenceEquals(state.ActiveCts.Cts, preloaderCts)))
+            {
+                priorLeaseToCancel = state.ActiveCts;
+                priorLeaseToCancel.AddRef();
+                state.ActiveCts = null;
+            }
+            else if (preloaderCts != null)
+            {
+                unmanagedPriorCts = preloaderCts;
+            }
+
+            preloaderCts = null;
+        }
+
+        private static void CancelPrior(CtsLease? priorLease, CancellationTokenSource? unmanagedPriorCts)
+        {
+            if (priorLease != null)
+            {
+                try
+                {
+                    SafeCancel(priorLease.Cts);
+                }
+                finally
+                {
+                    priorLease.Release();
+                }
+            }
+            else if (unmanagedPriorCts != null)
+            {
+                SafeCancel(unmanagedPriorCts);
             }
         }
     }

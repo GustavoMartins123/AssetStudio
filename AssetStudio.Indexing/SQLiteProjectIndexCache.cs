@@ -10,6 +10,7 @@ using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using AssetStudio;
 using Microsoft.Data.Sqlite;
 
@@ -48,7 +49,139 @@ namespace AssetStudio.Indexing
         private const int SqliteErrorCantOpen = 14;
         private const int SqliteErrorNotADb = 26;
         internal static readonly int MaxIdleReadConnectionsPerDatabase = 4;
+        // Retained for reflection-based contention tests; production writes coordinate per normalized dbPath via ResourceAccessCoordinator.
         private static readonly object WriteGate = new object();
+
+        [ThreadStatic]
+        private static Dictionary<string, int>? t_heldWriteKeys;
+
+        private static IDisposable AcquireDbWriteLock(string dbPath, CancellationToken cancellationToken = default)
+        {
+            var key = ResourceAccessCoordinator.ProjectIndexKey(dbPath);
+            var held = t_heldWriteKeys ??= new Dictionary<string, int>(ResourceAccessCoordinator.KeyComparer);
+            if (held.TryGetValue(key, out var depth))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                held[key] = depth + 1;
+                return new DbWriteLease(key, innerLease: null);
+            }
+
+            var lease = ResourceAccessCoordinator.Shared.AcquireWrite(key, cancellationToken);
+            held[key] = 1;
+            return new DbWriteLease(key, lease);
+        }
+
+        private static IDisposable? TryAcquireDbWriteLock(string dbPath, TimeSpan timeout)
+        {
+            var key = ResourceAccessCoordinator.ProjectIndexKey(dbPath);
+            var held = t_heldWriteKeys ??= new Dictionary<string, int>(ResourceAccessCoordinator.KeyComparer);
+            if (held.TryGetValue(key, out var depth))
+            {
+                held[key] = depth + 1;
+                return new DbWriteLease(key, innerLease: null);
+            }
+
+            if (timeout == Timeout.InfiniteTimeSpan)
+            {
+                var infiniteLease = ResourceAccessCoordinator.Shared.AcquireWrite(key);
+                held[key] = 1;
+                return new DbWriteLease(key, infiniteLease);
+            }
+
+            if (timeout <= TimeSpan.Zero)
+            {
+                var probeTaken = false;
+                try
+                {
+                    Monitor.TryEnter(WriteGate, TimeSpan.Zero, ref probeTaken);
+                    if (!probeTaken)
+                    {
+                        return null;
+                    }
+                }
+                finally
+                {
+                    if (probeTaken)
+                    {
+                        Monitor.Exit(WriteGate);
+                    }
+                }
+
+                using var immediateCts = new CancellationTokenSource();
+                var vt = ResourceAccessCoordinator.Shared.AcquireWriteAsync(key, immediateCts.Token);
+                if (vt.IsCompletedSuccessfully)
+                {
+                    held[key] = 1;
+                    return new DbWriteLease(key, vt.Result);
+                }
+
+                immediateCts.Cancel();
+                _ = vt.AsTask().ContinueWith(
+                    static t =>
+                    {
+                        if (t.IsCompletedSuccessfully)
+                        {
+                            t.Result.Dispose();
+                        }
+                        else if (t.IsFaulted)
+                        {
+                            _ = t.Exception;
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                return null;
+            }
+
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            try
+            {
+                var timedLease = ResourceAccessCoordinator.Shared.AcquireWrite(key, timeoutCts.Token);
+                held[key] = 1;
+                return new DbWriteLease(key, timedLease);
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+        }
+
+        private sealed class DbWriteLease : IDisposable
+        {
+            private readonly string _key;
+            private IDisposable? _innerLease;
+            private int _disposed;
+
+            public DbWriteLease(string key, IDisposable? innerLease)
+            {
+                _key = key;
+                _innerLease = innerLease;
+            }
+
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    return;
+                }
+
+                var held = t_heldWriteKeys;
+                if (held != null && held.TryGetValue(_key, out var depth))
+                {
+                    if (depth <= 1)
+                    {
+                        held.Remove(_key);
+                    }
+                    else
+                    {
+                        held[_key] = depth - 1;
+                    }
+                }
+
+                Interlocked.Exchange(ref _innerLease, null)?.Dispose();
+            }
+        }
         private static readonly ConcurrentDictionary<string, long> s_dbWriteGenerations =
             new(OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
         private readonly string _cacheDir;
@@ -66,6 +199,8 @@ namespace AssetStudio.Indexing
         private readonly Queue<PendingPreviewCacheWrite> _pendingPreviewCacheWrites = new();
         private readonly Dictionary<string, PendingPreviewCacheWrite> _pendingPreviewCacheWritesByKey = new(StringComparer.Ordinal);
         private bool _bgWriterActive;
+        private bool _bgWriterIdleEventDisposed;
+        private Task? _bgWriterTask;
         private readonly ManualResetEventSlim _bgWriterIdleEvent = new(initialState: true);
         private const int MaxPendingLazySemanticWrites = 256;
         private const int MaxPendingPreviewCacheWrites = 128;
@@ -329,7 +464,7 @@ namespace AssetStudio.Indexing
             }
 
             bool recovered;
-            lock (WriteGate)
+            using (AcquireDbWriteLock(dbPath))
             {
                 recovered = RecoverCorruptDatabaseLocked(dbPath, reason, cause);
             }
@@ -1027,7 +1162,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     _initializedDbs.TryRemove(dbPath, out _);
                     InvalidateReadConnectionPool(dbPath);
@@ -1662,23 +1797,55 @@ namespace AssetStudio.Indexing
                 return;
             }
 
+            Task? bgTask;
             lock (_bgWriteLock)
             {
                 _pendingLazySemanticWrites.Clear();
                 _pendingLazySemanticWritesByKey.Clear();
                 _pendingPreviewCacheWrites.Clear();
                 _pendingPreviewCacheWritesByKey.Clear();
+                bgTask = _bgWriterTask;
             }
 
-            try
+            if (bgTask != null)
             {
-                _bgWriterIdleEvent.Wait(TimeSpan.FromSeconds(3));
+                try
+                {
+                    bgTask.Wait(TimeSpan.FromSeconds(3));
+                }
+                catch (AggregateException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
-            catch
+            else
             {
+                try
+                {
+                    _bgWriterIdleEvent.Wait(TimeSpan.FromSeconds(3));
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
 
-            _bgWriterIdleEvent.Dispose();
+            bool disposeEventNow = false;
+            lock (_bgWriteLock)
+            {
+                if (!_bgWriterActive && !_bgWriterIdleEventDisposed)
+                {
+                    _bgWriterIdleEventDisposed = true;
+                    disposeEventNow = true;
+                }
+            }
+
+            if (disposeEventNow)
+            {
+                _bgWriterIdleEvent.Dispose();
+            }
+
             InvalidateReadConnectionPool(dbPath: null);
             GC.SuppressFinalize(this);
         }
@@ -1694,7 +1861,7 @@ namespace AssetStudio.Indexing
             {
                 return _bgWriterIdleEvent.Wait(timeout);
             }
-            catch
+            catch (ObjectDisposedException) when (Volatile.Read(ref _disposed) != 0)
             {
                 return true;
             }
@@ -1774,7 +1941,7 @@ namespace AssetStudio.Indexing
         {
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     for (var attempt = 0; attempt < 2; attempt++)
                     {

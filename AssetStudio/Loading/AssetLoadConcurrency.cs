@@ -13,11 +13,49 @@ internal sealed class AssetLoadConcurrency : IDisposable
     internal static readonly int DefaultLazyReadThreadCount = GetConfiguredThreadCount("ASSETSTUDIO_LAZY_READ_THREADS", DefaultLazyReadThreadRatio);
     private bool disposed;
     private readonly object concurrencyGateLock = new object();
-    private System.Threading.SemaphoreSlim? lazyLoadGate = new System.Threading.SemaphoreSlim(DefaultLazyLoadThreadCount);
-    private System.Threading.SemaphoreSlim? lazyReadGate = new System.Threading.SemaphoreSlim(DefaultLazyReadThreadCount);
-    private readonly List<System.Threading.SemaphoreSlim> retiredLazyGates = new List<System.Threading.SemaphoreSlim>();
-    private int lazyLoadGateLimit = DefaultLazyLoadThreadCount;
-    private int lazyReadGateLimit = DefaultLazyReadThreadCount;
+    internal sealed class GateLease : IDisposable
+    {
+        private readonly AssetLoadConcurrency owner;
+        private readonly GateEntry entry;
+        private int released;
+
+        internal GateLease(AssetLoadConcurrency owner, GateEntry entry)
+        {
+            this.owner = owner;
+            this.entry = entry;
+        }
+
+        internal System.Threading.SemaphoreSlim Semaphore => entry.Semaphore;
+
+        public void Dispose()
+        {
+            if (System.Threading.Interlocked.Exchange(ref released, 1) != 0)
+            {
+                return;
+            }
+
+            owner.ReleaseGateLease(entry);
+        }
+    }
+
+    internal sealed class GateEntry
+    {
+        internal GateEntry(System.Threading.SemaphoreSlim semaphore, int limit)
+        {
+            Semaphore = semaphore;
+            Limit = limit;
+        }
+
+        internal System.Threading.SemaphoreSlim Semaphore { get; }
+        internal int Limit { get; }
+        internal int ActiveLeases { get; set; }
+        internal bool Retired { get; set; }
+        internal bool Disposed { get; set; }
+    }
+
+    private GateEntry? lazyLoadGate = new GateEntry(new System.Threading.SemaphoreSlim(DefaultLazyLoadThreadCount), DefaultLazyLoadThreadCount);
+    private GateEntry? lazyReadGate = new GateEntry(new System.Threading.SemaphoreSlim(DefaultLazyReadThreadCount), DefaultLazyReadThreadCount);
+    private readonly List<GateEntry> retiredLazyGates = new List<GateEntry>();
     public static int GetConfiguredThreadCount(string environmentVariable, double defaultRatio)
     {
         var envValue = string.IsNullOrEmpty(environmentVariable)
@@ -59,19 +97,21 @@ internal sealed class AssetLoadConcurrency : IDisposable
         return Math.Min(MaxDefaultThreadCount, Math.Max(minThreads, scaled));
     }
 
-    internal System.Threading.SemaphoreSlim? GetLazyLoadGate(int limit)
+    internal GateLease? GetLazyLoadGate(int limit)
     {
-        return GetLazyGate(ref lazyLoadGate, ref lazyLoadGateLimit, limit);
+        return GetLazyGate(ref lazyLoadGate, limit);
     }
 
-    internal System.Threading.SemaphoreSlim? GetLazyReadGate(int limit)
+    internal GateLease? GetLazyReadGate(int limit)
     {
-        return GetLazyGate(ref lazyReadGate, ref lazyReadGateLimit, limit);
+        return GetLazyGate(ref lazyReadGate, limit);
     }
 
-    private System.Threading.SemaphoreSlim? GetLazyGate(ref System.Threading.SemaphoreSlim? gate, ref int currentLimit, int requestedLimit)
+    private GateLease? GetLazyGate(ref GateEntry? gate, int requestedLimit)
     {
         requestedLimit = Math.Max(1, requestedLimit);
+        GateEntry? toDispose = null;
+        GateLease lease;
         lock (concurrencyGateLock)
         {
             if (disposed)
@@ -79,18 +119,70 @@ internal sealed class AssetLoadConcurrency : IDisposable
                 return null;
             }
 
-            if (gate == null || currentLimit != requestedLimit)
+            if (gate == null || gate.Limit != requestedLimit)
             {
                 if (gate != null)
                 {
-                    retiredLazyGates.Add(gate);
+                    gate.Retired = true;
+                    if (gate.ActiveLeases == 0)
+                    {
+                        gate.Disposed = true;
+                        toDispose = gate;
+                    }
+                    else
+                    {
+                        retiredLazyGates.Add(gate);
+                    }
                 }
 
-                gate = new System.Threading.SemaphoreSlim(requestedLimit);
-                currentLimit = requestedLimit;
+                gate = new GateEntry(new System.Threading.SemaphoreSlim(requestedLimit), requestedLimit);
             }
 
-            return gate;
+            gate.ActiveLeases++;
+            lease = new GateLease(this, gate);
+        }
+
+        if (toDispose != null)
+        {
+            try
+            {
+                toDispose.Semaphore.Dispose();
+            }
+            catch
+            {
+            }
+        }
+
+        return lease;
+    }
+
+    private void ReleaseGateLease(GateEntry entry)
+    {
+        var shouldDispose = false;
+        lock (concurrencyGateLock)
+        {
+            if (entry.ActiveLeases > 0)
+            {
+                entry.ActiveLeases--;
+            }
+
+            if (entry.ActiveLeases == 0 && (entry.Retired || disposed) && !entry.Disposed)
+            {
+                entry.Disposed = true;
+                retiredLazyGates.Remove(entry);
+                shouldDispose = true;
+            }
+        }
+
+        if (shouldDispose)
+        {
+            try
+            {
+                entry.Semaphore.Dispose();
+            }
+            catch
+            {
+            }
         }
     }
 
@@ -131,22 +223,47 @@ internal sealed class AssetLoadConcurrency : IDisposable
         {
             disposed = true;
             gatesToDispose = new List<System.Threading.SemaphoreSlim>(retiredLazyGates.Count + 2);
+            void RetireOrDispose(GateEntry? entry)
+            {
+                if (entry == null)
+                {
+                    return;
+                }
+
+                entry.Retired = true;
+                if (entry.ActiveLeases == 0 && !entry.Disposed)
+                {
+                    entry.Disposed = true;
+                    gatesToDispose.Add(entry.Semaphore);
+                }
+                else if (!retiredLazyGates.Contains(entry))
+                {
+                    retiredLazyGates.Add(entry);
+                }
+            }
+
             if (lazyLoadGate != null)
             {
-                gatesToDispose.Add(lazyLoadGate);
+                RetireOrDispose(lazyLoadGate);
                 lazyLoadGate = null;
             }
 
             if (lazyReadGate != null)
             {
-                gatesToDispose.Add(lazyReadGate);
+                RetireOrDispose(lazyReadGate);
                 lazyReadGate = null;
             }
 
-            if (retiredLazyGates.Count > 0)
+            for (int i = retiredLazyGates.Count - 1; i >= 0; i--)
             {
-                gatesToDispose.AddRange(retiredLazyGates);
-                retiredLazyGates.Clear();
+                var retired = retiredLazyGates[i];
+                retired.Retired = true;
+                if (retired.ActiveLeases == 0 && !retired.Disposed)
+                {
+                    retired.Disposed = true;
+                    gatesToDispose.Add(retired.Semaphore);
+                    retiredLazyGates.RemoveAt(i);
+                }
             }
         }
 

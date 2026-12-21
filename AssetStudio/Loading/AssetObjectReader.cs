@@ -49,7 +49,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
 
         if (manager.LazyLoading)
         {
-            await ReadLazyAsync(ClaimUnprocessedFiles(filesForRead), highPriority, context, progressCount);
+            await ReadLazyAsync(ClaimUnprocessedFiles(filesForRead), highPriority, context, progressCount).ConfigureAwait(false);
             return;
         }
 
@@ -193,7 +193,8 @@ internal sealed class AssetObjectReader(AssetsManager manager)
             : budget == null
                 ? Math.Max(1, threads)
                 : Math.Max(1, Math.Min(threads, budget.Policy.MaxCpuConcurrency));
-        var gate = highPriority ? null : manager.Concurrency.GetLazyReadGate(threads);
+        using var gateLease = highPriority ? null : manager.Concurrency.GetLazyReadGate(threads);
+        var gate = gateLease?.Semaphore;
         int progressValue = 0;
         void OnRecord() => manager.ReportProgress(Interlocked.Increment(ref progressValue), progressCount);
 
@@ -203,7 +204,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
         using var semaphore = new SemaphoreSlim(parallelism);
         async Task ReadFile(int index)
         {
-            await semaphore.WaitAsync(context.CancellationToken);
+            await semaphore.WaitAsync(context.CancellationToken).ConfigureAwait(false);
             bool entered = false;
             try
             {
@@ -211,7 +212,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
                 {
                     try
                     {
-                        await gate.WaitAsync(context.CancellationToken);
+                        await gate.WaitAsync(context.CancellationToken).ConfigureAwait(false);
                         entered = true;
                     }
                     catch (ObjectDisposedException) when (manager.IsDisposed)
@@ -219,8 +220,8 @@ internal sealed class AssetObjectReader(AssetsManager manager)
                         return;
                     }
                 }
-                using var cpuSlot = budget == null ? null : await budget.AcquireCpuSlotAsync(workPriority, context.CancellationToken);
-                pending[index] = await lazy.ScanAsync(files[index], context, highPriority, OnRecord);
+                using var cpuSlot = budget == null ? null : await budget.AcquireCpuSlotAsync(workPriority, context.CancellationToken).ConfigureAwait(false);
+                pending[index] = await lazy.ScanAsync(files[index], context, highPriority, OnRecord).ConfigureAwait(false);
             }
             finally
             {
@@ -232,7 +233,7 @@ internal sealed class AssetObjectReader(AssetsManager manager)
             }
         }
 
-        await Task.WhenAll(Enumerable.Range(0, files.Count).Select(ReadFile));
+        await Task.WhenAll(Enumerable.Range(0, files.Count).Select(ReadFile)).ConfigureAwait(false);
         lazy.Publish(pending, context);
     }
 }

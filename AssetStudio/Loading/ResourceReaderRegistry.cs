@@ -185,14 +185,15 @@ internal sealed class ResourceReaderRegistry(AssetsManager manager)
         }
     }
 
-    internal void DisposeResourceReaders()
+    internal List<BinaryReader> DetachResourceReaders()
     {
         var disposed = new HashSet<BinaryReader>(ReferenceEqualityComparer.Instance);
+        var toClose = new List<BinaryReader>();
         while (ownedResourceReaders.TryTake(out var ownedReader))
         {
             if (ownedReader != null && disposed.Add(ownedReader))
             {
-                ownedReader.Close();
+                toClose.Add(ownedReader);
             }
         }
 
@@ -200,7 +201,7 @@ internal sealed class ResourceReaderRegistry(AssetsManager manager)
         {
             if (resourceFileReader.Value != null && disposed.Add(resourceFileReader.Value))
             {
-                resourceFileReader.Value.Close();
+                toClose.Add(resourceFileReader.Value);
             }
         }
 
@@ -210,7 +211,7 @@ internal sealed class ResourceReaderRegistry(AssetsManager manager)
             {
                 if (entry.Value != null && disposed.Add(entry.Value))
                 {
-                    entry.Value.Close();
+                    toClose.Add(entry.Value);
                 }
             }
         }
@@ -219,6 +220,15 @@ internal sealed class ResourceReaderRegistry(AssetsManager manager)
         manager.bundleResourceFileReaders.Clear();
         ownedResourceReaders.Clear();
         pendingReplacements.Clear();
+        return toClose;
+    }
+
+    internal void DisposeResourceReaders()
+    {
+        foreach (var reader in DetachResourceReaders())
+        {
+            reader.Close();
+        }
     }
 
 

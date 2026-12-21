@@ -47,7 +47,9 @@ public sealed class RegisteredExtensionEntry
     public IAssetStudioExtension? Instance { get; }
     public bool IsEnabled { get; internal set; }
     public bool IsInitialized { get; internal set; }
+    internal int _isInitializedFlag;
     public ExtensionDiagnostic? LastFault { get; internal set; }
+    internal SemaphoreSlim InitializationGate { get; } = new(1, 1);
 }
 
 /// <summary>
@@ -379,6 +381,8 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
 
             using var timeoutCts = new CancellationTokenSource(timeout);
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+            Task<string>? stdoutTask = null;
+            Task<string>? stderrTask = null;
 
             try
             {
@@ -408,8 +412,8 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
                     }
                 });
 
-                Task<string> stdoutTask = ReadStreamAsync(process.StandardOutput, maxOutputBytes, linkedCts.Token);
-                Task<string> stderrTask = ReadStreamAsync(process.StandardError, maxBytes: 0, linkedCts.Token);
+                stdoutTask = ReadStreamAsync(process.StandardOutput, maxOutputBytes, linkedCts.Token);
+                stderrTask = ReadStreamAsync(process.StandardError, maxBytes: 0, linkedCts.Token);
 
                 try
                 {
@@ -480,6 +484,8 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
             catch (OperationCanceledException)
             {
                 TryKillProcessTree(process);
+                if (stdoutTask != null) AsyncTaskObserver.Observe(stdoutTask, "ExtensionHost.StdoutCancel");
+                if (stderrTask != null) AsyncTaskObserver.Observe(stderrTask, "ExtensionHost.StderrCancel");
                 sw.Stop();
 
                 bool timedOut = timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested;
@@ -519,6 +525,8 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
             catch (InvalidOperationException budgetEx)
             {
                 TryKillProcessTree(process);
+                if (stdoutTask != null) AsyncTaskObserver.Observe(stdoutTask, "ExtensionHost.StdoutBudget");
+                if (stderrTask != null) AsyncTaskObserver.Observe(stderrTask, "ExtensionHost.StderrBudget");
                 sw.Stop();
                 diagnostics.Add(new ExtensionDiagnostic(
                     "EXT_OOP_BUDGET_EXCEEDED",
@@ -538,6 +546,8 @@ public sealed class ProcessJsonRpcExtensionRunner : IOutOfProcessExtensionRunner
             catch (Exception ex)
             {
                 TryKillProcessTree(process);
+                if (stdoutTask != null) AsyncTaskObserver.Observe(stdoutTask, "ExtensionHost.StdoutError");
+                if (stderrTask != null) AsyncTaskObserver.Observe(stderrTask, "ExtensionHost.StderrError");
                 sw.Stop();
                 diagnostics.Add(new ExtensionDiagnostic(
                     "EXT_OOP_UNHANDLED",
@@ -1621,10 +1631,11 @@ public sealed class ExtensionRegistry : IDisposable
 
         TimeSpan timeout = context.Budget.Timeout;
         bool enforceTimeout = timeout > TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan;
-        using CancellationTokenSource? timeoutCts = enforceTimeout ? new CancellationTokenSource(timeout) : null;
-        using CancellationTokenSource? linkedCts = timeoutCts is not null
+        CancellationTokenSource? timeoutCts = enforceTimeout ? new CancellationTokenSource(timeout) : null;
+        CancellationTokenSource? linkedCts = timeoutCts is not null
             ? CancellationTokenSource.CreateLinkedTokenSource(context.CancellationToken, timeoutCts.Token)
             : null;
+        bool transferCtsOwnership = false;
 
         ExtensionOperationContext executionContext = linkedCts is not null
             ? new ExtensionOperationContext(
@@ -1642,12 +1653,7 @@ public sealed class ExtensionRegistry : IDisposable
             Task<ExtensionResult<TResult>> invocationTask = enforceTimeout
                 ? Task.Run(async () =>
                 {
-                    if (!entry.IsInitialized)
-                    {
-                        await typedExtension.InitializeAsync(executionContext).ConfigureAwait(false);
-                        entry.IsInitialized = true;
-                    }
-
+                    await EnsureInitializedAsync(entry, typedExtension, executionContext).ConfigureAwait(false);
                     return await action(typedExtension, executionContext).ConfigureAwait(false);
                 })
                 : ExecuteDirectAsync(entry, typedExtension, action, executionContext);
@@ -1676,7 +1682,8 @@ public sealed class ExtensionRegistry : IDisposable
                 {
                     if (context.CancellationToken.IsCancellationRequested)
                     {
-                        ObserveAbandonedTask(invocationTask);
+                        transferCtsOwnership = true;
+                        ObserveAbandonedTask(invocationTask, linkedCts, timeoutCts);
                         return ExtensionResult<TResult>.Cancelled(context.Diagnostics.Snapshot());
                     }
 
@@ -1688,7 +1695,8 @@ public sealed class ExtensionRegistry : IDisposable
                     {
                     }
 
-                    ObserveAbandonedTask(invocationTask);
+                    transferCtsOwnership = true;
+                    ObserveAbandonedTask(invocationTask, linkedCts, timeoutCts);
                     var timeoutDiag = new ExtensionDiagnostic(
                         "EXT_INPROCESS_TIMEOUT",
                         ExtensionDiagnosticSeverity.Error,
@@ -1733,6 +1741,43 @@ public sealed class ExtensionRegistry : IDisposable
             Diagnostics.Add(fault);
             return ExtensionResult<TResult>.Faulted(fault.Message, context.Diagnostics.Snapshot());
         }
+        finally
+        {
+            if (!transferCtsOwnership)
+            {
+                linkedCts?.Dispose();
+                timeoutCts?.Dispose();
+            }
+        }
+    }
+
+    private static async Task EnsureInitializedAsync(
+        RegisteredExtensionEntry entry,
+        IAssetStudioExtension extension,
+        ExtensionOperationContext executionContext)
+    {
+        if (Volatile.Read(ref entry._isInitializedFlag) != 0)
+        {
+            return;
+        }
+
+        await entry.InitializationGate.WaitAsync(executionContext.CancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (entry.IsInitialized)
+            {
+                Volatile.Write(ref entry._isInitializedFlag, 1);
+                return;
+            }
+
+            await extension.InitializeAsync(executionContext).ConfigureAwait(false);
+            entry.IsInitialized = true;
+            Volatile.Write(ref entry._isInitializedFlag, 1);
+        }
+        finally
+        {
+            entry.InitializationGate.Release();
+        }
     }
 
     private static async Task<ExtensionResult<TResult>> ExecuteDirectAsync<TExtension, TResult>(
@@ -1742,21 +1787,30 @@ public sealed class ExtensionRegistry : IDisposable
         ExtensionOperationContext executionContext)
         where TExtension : class, IAssetStudioExtension
     {
-        if (!entry.IsInitialized)
-        {
-            await typedExtension.InitializeAsync(executionContext).ConfigureAwait(false);
-            entry.IsInitialized = true;
-        }
-
+        await EnsureInitializedAsync(entry, typedExtension, executionContext).ConfigureAwait(false);
         return await action(typedExtension, executionContext).ConfigureAwait(false);
     }
 
-    private static void ObserveAbandonedTask(Task task)
+    private static void ObserveAbandonedTask(
+        Task task,
+        CancellationTokenSource? linkedCts = null,
+        CancellationTokenSource? timeoutCts = null)
     {
         _ = task.ContinueWith(
-            static t => { _ = t.Exception; },
+            static (t, state) =>
+            {
+                if (t.IsFaulted)
+                {
+                    _ = t.Exception;
+                }
+
+                var (linked, timeout) = ((CancellationTokenSource?, CancellationTokenSource?))state!;
+                linked?.Dispose();
+                timeout?.Dispose();
+            },
+            (linkedCts, timeoutCts),
             CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
     }
 

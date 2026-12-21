@@ -24,6 +24,9 @@ namespace AssetStudio.CLI
             int CheckedFiles);
 
         public static int Run(string[] args, TextWriter stdout, TextWriter stderr)
+            => Run(args, stdout, stderr, CancellationToken.None);
+
+        public static int Run(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken cancellationToken)
         {
             string? targetPath = null;
             string? executable = null;
@@ -112,7 +115,7 @@ namespace AssetStudio.CLI
                 lastMessage = value.Message;
                 stdout.WriteLine(value.Message);
             });
-            GameCaptureResult result = GameKeyCapture.RunAsync(target, progress, timeout, CancellationToken.None).GetAwaiter().GetResult();
+            GameCaptureResult result = GameKeyCapture.RunAsync(target, progress, timeout, cancellationToken).GetAwaiter().GetResult();
             if (result.Status != GameCaptureStatus.Succeeded || result.Profile == null)
             {
                 return Fail(stderr, json, result.Message, CreateReport(result, target, null));

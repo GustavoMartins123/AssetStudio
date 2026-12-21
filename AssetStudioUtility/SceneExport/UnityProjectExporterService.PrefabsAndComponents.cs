@@ -436,9 +436,10 @@ public sealed partial class UnityProjectExporterService
             foreach (var sf in touchedFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                for (int i = 0; i < sf.Objects.Count; i++)
+                var objs = sf.SnapshotObjects();
+                for (int i = 0; i < objs.Length; i++)
                 {
-                    var obj = sf.Objects[i];
+                    var obj = objs[i];
                     if (obj != null && obj.type == ClassIDType.NavMeshData)
                     {
                         var registered = RegisterNavMeshDataAsset(obj, state);
@@ -454,9 +455,10 @@ public sealed partial class UnityProjectExporterService
             foreach (var sf in touchedFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                for (int i = 0; i < sf.Objects.Count; i++)
+                var objs = sf.SnapshotObjects();
+                for (int i = 0; i < objs.Length; i++)
                 {
-                    var obj = sf.Objects[i];
+                    var obj = objs[i];
                     if (obj != null && obj.type == ClassIDType.PrefabInstance)
                     {
                         RegisterSerializedPrefabInstance(obj, state);
@@ -485,9 +487,10 @@ public sealed partial class UnityProjectExporterService
             foreach (var sf in touchedFiles)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                for (int i = 0; i < sf.Objects.Count; i++)
+                var objs = sf.SnapshotObjects();
+                for (int i = 0; i < objs.Length; i++)
                 {
-                    if (sf.Objects[i] is MonoBehaviour mb && (mb.m_GameObject == null || mb.m_GameObject.IsNull))
+                    if (objs[i] is MonoBehaviour mb && (mb.m_GameObject == null || mb.m_GameObject.IsNull))
                     {
                         TryRegisterDiscoveredUiToolkitMonoBehaviourAsset(mb, state);
                     }

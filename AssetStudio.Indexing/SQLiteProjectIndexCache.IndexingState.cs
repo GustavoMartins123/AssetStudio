@@ -27,7 +27,7 @@ namespace AssetStudio.Indexing
                 EnsureInitialized(folderPath);
                 try
                 {
-                    lock (WriteGate)
+                    using (AcquireDbWriteLock(dbPath))
                     {
                         using var conn = CreateConnectionByDbPath(dbPath);
                         using var transaction = conn.BeginTransaction();
@@ -214,7 +214,7 @@ namespace AssetStudio.Indexing
             }
 
             var dbPath = GetDbPath(folderPath);
-            // Fast, read-only lookup for project list cards: never create empty DBs, take WriteGate,
+            // Fast, read-only lookup for project list cards: never create empty DBs, take a DB write lock,
             // run schema DDL, or scan full B-trees when displaying saved project metadata.
             if (!File.Exists(dbPath))
             {
@@ -709,7 +709,7 @@ namespace AssetStudio.Indexing
             var idxPath = MmapProjectIndexSidecar.GetSidecarPath(dbPath);
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     InvalidateReadConnectionPool(dbPath);
                     InvalidateProjectIdCacheForDb(dbPath);
@@ -812,7 +812,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     EnsureIndexingCheckpointTables(conn, transaction: null);
@@ -1215,7 +1215,7 @@ namespace AssetStudio.Indexing
 
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     EnsureIndexingCheckpointTables(conn, transaction: null);
@@ -1358,7 +1358,7 @@ namespace AssetStudio.Indexing
             EnsureInitialized(folderPath);
             try
             {
-                lock (WriteGate)
+                using (AcquireDbWriteLock(dbPath))
                 {
                     using var conn = CreateConnectionByDbPath(dbPath);
                     EnsureIndexingCheckpointTables(conn, transaction: null);

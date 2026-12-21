@@ -38,7 +38,7 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
 
             var assetsFile = snapshot[fileIndex];
             List<KeyValuePair<KeyValuePair<Guid, long>, SpriteAtlas>>? entries = null;
-            foreach (var obj in assetsFile.Objects)
+            foreach (var obj in assetsFile.SnapshotObjects())
             {
                 if (obj is SpriteAtlas m_SpriteAtlas && m_SpriteAtlas.m_RenderDataMap != null)
                 {
@@ -73,7 +73,7 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
         }
 
         var gameObjects = snapshot
-            .SelectMany(assetsFile => assetsFile.Objects)
+            .SelectMany(assetsFile => assetsFile.SnapshotObjects())
             .OfType<GameObject>()
             .ToArray();
 
@@ -123,7 +123,7 @@ internal sealed class AssetReferenceLinker(AssetsManager manager)
                 return;
             }
 
-            foreach (var obj in assetsFile.Objects)
+            foreach (var obj in assetsFile.SnapshotObjects())
             {
                 if (obj is SpriteAtlas m_SpriteAtlas)
                 {
