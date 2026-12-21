@@ -586,21 +586,10 @@ namespace AssetStudio
                             int end = Math.Min(srcSub.IndexOffset + faceCount * 3, flatIdx.Length);
                             for (int idx = srcSub.IndexOffset; idx + 2 < end; idx += 3)
                             {
-                                int r0 = flatIdx[idx];
-                                int r1 = flatIdx[idx + 1];
-                                int r2 = flatIdx[idx + 2];
-                                int i0 = r0 + srcSub.BaseVertex;
-                                int i1 = r1 + srcSub.BaseVertex;
-                                int i2 = r2 + srcSub.BaseVertex;
-                                if ((uint)i0 >= (uint)srcVertCount || (uint)i1 >= (uint)srcVertCount || (uint)i2 >= (uint)srcVertCount)
+                                if (!ImportedMeshTriangles.TryResolve(flatIdx[idx], flatIdx[idx + 1], flatIdx[idx + 2],
+                                    srcSub.BaseVertex, srcVertCount, out int i0, out int i1, out int i2))
                                 {
-                                    i0 = r0;
-                                    i1 = r1;
-                                    i2 = r2;
-                                    if ((uint)i0 >= (uint)srcVertCount || (uint)i1 >= (uint)srcVertCount || (uint)i2 >= (uint)srcVertCount)
-                                    {
-                                        continue;
-                                    }
+                                    continue;
                                 }
 
                                 dstSub.FaceList.Add(new ImportedFace
@@ -735,7 +724,7 @@ namespace AssetStudio
                         for (int f = 0; f < srcSub.FaceList.Count; f++)
                         {
                             var face = srcSub.FaceList[f];
-                            if (!TryResolveCombinedFaceIndices(face, srcSub.BaseVertex, srcVertCount, out int i0, out int i1, out int i2))
+                            if (!ImportedMeshTriangles.TryResolve(face, srcSub.BaseVertex, srcVertCount, out int i0, out int i1, out int i2))
                             {
                                 continue;
                             }
@@ -1052,24 +1041,6 @@ namespace AssetStudio
             }
 
             return result;
-        }
-
-        private static bool TryResolveCombinedFaceIndices(ImportedFace face, int baseVertex, int vertexCount, out int index0, out int index1, out int index2)
-        {
-            index0 = index1 = index2 = 0;
-            if (face?.VertexIndices == null || face.VertexIndices.Length < 3)
-                return false;
-
-            index0 = face.VertexIndices[0] + baseVertex;
-            index1 = face.VertexIndices[1] + baseVertex;
-            index2 = face.VertexIndices[2] + baseVertex;
-            if ((uint)index0 < (uint)vertexCount && (uint)index1 < (uint)vertexCount && (uint)index2 < (uint)vertexCount)
-                return true;
-
-            index0 = face.VertexIndices[0];
-            index1 = face.VertexIndices[1];
-            index2 = face.VertexIndices[2];
-            return (uint)index0 < (uint)vertexCount && (uint)index1 < (uint)vertexCount && (uint)index2 < (uint)vertexCount;
         }
 
         private static ImportedFrame? FindFrameForMesh(ImportedFrame? rootFrame, string? meshPath)

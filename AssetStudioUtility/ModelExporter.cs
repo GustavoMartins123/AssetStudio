@@ -21,19 +21,25 @@ namespace AssetStudio
                 ModelExportFormat.Gltf => ".gltf",
                 ModelExportFormat.Usda => ".usda",
                 ModelExportFormat.Usdz => ".usdz",
-                _ => ".fbx"
+                ModelExportFormat.Fbx => ".fbx",
+                _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported model format.")
             };
+        }
+
+        internal static IImported PrepareMeshView(IImported imported, bool combineMeshes)
+        {
+            ArgumentNullException.ThrowIfNull(imported);
+            if (!combineMeshes || imported.MeshList is not { Count: > 1 })
+                return imported;
+            return ModelConverter.CreateCombinedView(imported)
+                ?? throw new InvalidOperationException("Mesh combination did not produce a model.");
         }
 
         public static void ExportFbx(string path, IImported imported,
             bool skins, bool animation, bool blendShape, bool castToBone, float boneSize, float scaleFactor, int versionIndex, bool isAscii,
             bool combineMeshes = false, bool writeExportReport = true, Func<string, string>? stageOutputPath = null)
         {
-            var exportSource = imported;
-            if (combineMeshes && imported != null && imported.MeshList != null && imported.MeshList.Count > 1)
-            {
-                exportSource = ModelConverter.CreateCombinedView(imported);
-            }
+            var exportSource = PrepareMeshView(imported, combineMeshes);
 
             var exporter = new FbxSharpieExporter(path, scaleFactor, versionIndex, isAscii, is60Fps: false,
                 skins, animation, blendShape, castToBone, boneSize, exportMeshes: true, writeExportReport: writeExportReport,
@@ -42,7 +48,7 @@ namespace AssetStudio
             {
                 StageOutputPath = stageOutputPath
             };
-            exporter.Export(exportSource!, path);
+            exporter.Export(exportSource, path);
         }
 
         public static void ExportGltf(string path, IImported imported,
@@ -56,16 +62,7 @@ namespace AssetStudio
             bool binary = true, bool skins = true, bool animation = true, bool blendShape = true, float scaleFactor = 1f,
             bool combineMeshes = false, bool enableInstancing = true, Func<string, string>? stageOutputPath = null)
         {
-            if (imported == null)
-            {
-                throw new ArgumentNullException(nameof(imported));
-            }
-
-            var exportSource = imported;
-            if (combineMeshes && imported.MeshList != null && imported.MeshList.Count > 1)
-            {
-                exportSource = ModelConverter.CreateCombinedView(imported) ?? imported;
-            }
+            var exportSource = PrepareMeshView(imported, combineMeshes);
 
             var exporter = new GltfExporter(binary, scaleFactor, skins, animation, blendShape, enableInstancing: enableInstancing)
             {
@@ -100,10 +97,12 @@ namespace AssetStudio
                         ScaleFactor = scaleFactor
                     });
                     break;
-                default:
+                case ModelExportFormat.Fbx:
                     ExportFbx(path, imported, skins, animation, blendShape, castToBone, boneSize, scaleFactor,
                         versionIndex, isAscii, combineMeshes, stageOutputPath: stageOutputPath);
                     break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported model format.");
             }
         }
     }

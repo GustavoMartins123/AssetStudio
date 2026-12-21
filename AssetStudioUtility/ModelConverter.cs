@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -87,7 +86,11 @@ namespace AssetStudio
         public ImportedFrame RootFrame { get; protected set; } = new ImportedFrame();
         public List<ImportedMesh> MeshList { get; protected set; } = new List<ImportedMesh>();
         public List<ImportedMaterial> MaterialList { get; protected set; } = new List<ImportedMaterial>();
-        public List<ImportedTexture> TextureList { get; protected set; } = new List<ImportedTexture>();
+        public List<ImportedTexture> TextureList
+        {
+            get => textureQueue.Textures;
+            protected set => textureQueue.Textures = value;
+        }
         public List<ImportedKeyframedAnimation> AnimationList { get; protected set; } = new List<ImportedKeyframedAnimation>();
         public List<ImportedMorph> MorphList { get; protected set; } = new List<ImportedMorph>();
         public List<ImportedCamera> CameraList { get; protected set; } = new List<ImportedCamera>();
@@ -188,8 +191,9 @@ namespace AssetStudio
             public List<string>? PreResolvedSubmeshMaterials { get; init; }
         }
 
-        private ImageFormat imageFormat;
-        private Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver;
+        private readonly ImageFormat imageFormat;
+        private readonly Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver;
+        private readonly ModelTextureQueue textureQueue;
         // Optional project-aware resolvers used by full scene export so lazy cross-bundle Mesh / Material PPtrs
         // resolve through the exact same ProjectIndex + SQLite semantic pipeline used by Export Model.
         private Func<Renderer, Mesh?>? meshResolver;
@@ -201,18 +205,13 @@ namespace AssetStudio
         private HashSet<AnimationClip> animationClipHashSet = new HashSet<AnimationClip>();
         private Dictionary<AnimationClip, string> boundAnimationPathDic = new Dictionary<AnimationClip, string>();
         private Dictionary<uint, string> bonePathHash = new Dictionary<uint, string>();
-        private Dictionary<Texture2D, string> textureNameDictionary = new Dictionary<Texture2D, string>();
         private Dictionary<Transform, ImportedFrame> transformDictionary = new Dictionary<Transform, ImportedFrame>();
         private readonly Dictionary<Mesh, CachedConvertedStaticMesh> _staticMeshGeometryCache = new Dictionary<Mesh, CachedConvertedStaticMesh>();
         Dictionary<uint, string> morphChannelNames = new Dictionary<uint, string>();
-        private readonly List<(Texture2D Texture, string Name, string MaterialName, string PropertyName, bool ForceNormalMapUnpack)> pendingTextures = new();
-        private readonly HashSet<string> pendingTextureNames = new HashSet<string>(StringComparer.Ordinal);
-        private readonly HashSet<string> _allocatedTextureNames = new HashSet<string>(StringComparer.Ordinal);
         private ExportBinaryBlobStore? _tempBlobStore;
         private long _flatMeshSpillBudgetBytes = 16L * 1024 * 1024;
         private long _unspilledFlatMeshBytes;
-        private int[]? _compactRemapBuffer;
-        private readonly List<int> _compactUsedVertices = new List<int>();
+        private readonly StaticMeshBuilder staticMeshBuilder = new();
         private bool _disposed;
         internal string? TempBlobStorePathForTests => _tempBlobStore?.TempFilePath;
         private bool _populateFrameExtras;
@@ -232,8 +231,7 @@ namespace AssetStudio
             }
             _disposed = true;
             _staticMeshGeometryCache.Clear();
-            _compactRemapBuffer = null;
-            _compactUsedVertices.Clear();
+            staticMeshBuilder.Clear();
             var store = Interlocked.Exchange(ref _tempBlobStore, null);
             store?.Dispose();
             GC.SuppressFinalize(this);
@@ -248,6 +246,7 @@ namespace AssetStudio
         protected ModelConverter(ImageFormat imageFormat, Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null)
         {
             this.imageFormat = imageFormat;
+            textureQueue = new ModelTextureQueue(imageFormat);
             this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
         }
 
@@ -258,9 +257,8 @@ namespace AssetStudio
             Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null,
             Func<Renderer, Mesh?>? meshResolver = null,
             Func<Renderer, Mesh, int, Material?>? materialResolver = null)
+            : this(imageFormat, textureResolver)
         {
-            this.imageFormat = imageFormat;
-            this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
             this.meshResolver = meshResolver;
             this.materialResolver = materialResolver;
             HydrateGameObjectHierarchy(m_GameObject);
@@ -288,7 +286,7 @@ namespace AssetStudio
                 }
             }
             ConvertAnimations();
-            FlushPendingTextures();
+            textureQueue.Flush(_tempBlobStore);
         }
 
         public ModelConverter(
@@ -299,9 +297,8 @@ namespace AssetStudio
             Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null,
             Func<Renderer, Mesh?>? meshResolver = null,
             Func<Renderer, Mesh, int, Material?>? materialResolver = null)
+            : this(imageFormat, textureResolver)
         {
-            this.imageFormat = imageFormat;
-            this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
             this.meshResolver = meshResolver;
             this.materialResolver = materialResolver;
             SetRootFrame(CreateFrame(rootName, Vector3.Zero, new Quaternion(0, 0, 0, 1), Vector3.One));
@@ -338,7 +335,7 @@ namespace AssetStudio
                 }
             }
             ConvertAnimations();
-            FlushPendingTextures();
+            textureQueue.Flush(_tempBlobStore);
         }
 
         /// <summary>
@@ -395,151 +392,14 @@ namespace AssetStudio
                 var safeSceneName = string.IsNullOrWhiteSpace(sceneName) ? "Scene" : sceneName.Trim();
                 converter.SetRootFrame(CreateFrame(safeSceneName, Vector3.Zero, new Quaternion(0, 0, 0, 1), Vector3.One));
 
-                var totalRoots = rootGameObjects.Count;
-                for (int i = 0; i < totalRoots; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var go = rootGameObjects[i];
-                    if (go == null || (!includeInactive && !go.m_IsActive))
-                    {
-                        continue;
-                    }
-
-                    // Lazily materialized GameObjects (Lazy Mode) are not linked to their components by the
-                    // eager ProcessAssets pass, so link Transform / MeshFilter / Renderer components for the whole subtree.
-                    HydrateGameObjectHierarchy(go);
-
-                    if (discoverClips && go.m_Animator != null)
-                    {
-                        converter.CollectAnimationClip(go.m_Animator);
-                    }
-
-                    var tr = go.m_Transform;
-                    if (tr != null)
-                    {
-                        converter.ConvertTransformsForScene(tr, converter.RootFrame, includeInactive, cancellationToken);
-                        converter.CreateBonePathHash(tr);
-                    }
-
-                    if ((i & 31) == 0 || i == totalRoots - 1)
-                    {
-                        progressCallback?.Invoke(i + 1, Math.Max(1, totalRoots * 2), $"Building Transform tree ({i + 1}/{totalRoots})...");
-                    }
-                }
-
+                converter.BuildSceneHierarchy(rootGameObjects, includeInactive, discoverClips, progressCallback, cancellationToken);
                 if (effectiveOptions.LodExportMode == SceneLodExportMode.Lod0Only)
-                {
                     converter.CollectLodGroupExclusions(rootGameObjects, includeInactive, cancellationToken);
-                }
 
-                // Pass 1 (DFS order): resolve renderer -> Mesh + Material bindings and Terrain/Camera/Light components
-                // WITHOUT calling Mesh.EnsureProcessed(), preserving deterministic DFS material/node/mesh order.
-                var visitedRenderers = new HashSet<Transform>();
-                var sceneMeshSlots = new List<ImportedMesh?>();
-                var meshGroupOrder = new List<Mesh>();
-                var meshGroups = new Dictionary<Mesh, List<PendingSceneRendererTask>>(ReferenceEqualityComparer.Instance);
-                for (int i = 0; i < totalRoots; i++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var go = rootGameObjects[i];
-                    if (go == null || (!includeInactive && !go.m_IsActive))
-                    {
-                        continue;
-                    }
-
-                    var tr = go.m_Transform;
-                    if (tr != null)
-                    {
-                        converter.CollectSceneRenderersAndComponents(
-                            tr,
-                            visitedRenderers,
-                            includeInactive,
-                            includeAnimations,
-                            discoverClips,
-                            selectedClips,
-                            skipDisabledRenderers,
-                            effectiveOptions,
-                            sceneMeshSlots,
-                            meshGroupOrder,
-                            meshGroups,
-                            cancellationToken);
-                    }
-                }
-
-                // Pass 2 (grouped by unique source Mesh): process ONE source Unity Mesh at a time, convert all
-                // renderers referencing it, then immediately release processed vertex/index arrays if this export
-                // was the one that decoded it — keeping processed Unity Mesh RAM bounded to ~1 mesh!
-                var morphSlots = new Dictionary<int, ImportedMorph>();
-                int totalGroups = meshGroupOrder.Count;
-                long releasedMeshBytesSinceGc = 0;
-                for (int g = 0; g < totalGroups; g++)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var mesh = meshGroupOrder[g];
-                    var tasks = meshGroups[mesh];
-                    bool wasProcessed = mesh.IsDataProcessed;
-                    mesh.EnsureProcessed();
-                    try
-                    {
-                        for (int t = 0; t < tasks.Count; t++)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            var task = tasks[t];
-                            var convertedMesh = converter.ConvertPreparedSceneRendererTask(task, out var convertedMorph);
-                            sceneMeshSlots[task.SlotIndex] = convertedMesh;
-                            if (convertedMorph != null)
-                            {
-                                morphSlots[task.SlotIndex] = convertedMorph;
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        if (!wasProcessed)
-                        {
-                            long releasedEst = mesh.EstimateProcessedByteSize();
-                            if (mesh.ReleaseProcessedData())
-                            {
-                                releasedMeshBytesSinceGc += releasedEst;
-                            }
-                        }
-                    }
-
-                    if (converter._tempBlobStore != null && releasedMeshBytesSinceGc >= 128L * 1024 * 1024)
-                    {
-                        releasedMeshBytesSinceGc = 0;
-                        System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                        GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                    }
-
-                    if (totalRoots > 0 && ((g & 7) == 0 || g == totalGroups - 1))
-                    {
-                        int scaledDone = totalRoots + (int)Math.Ceiling((double)(g + 1) / Math.Max(1, totalGroups) * totalRoots);
-                        progressCallback?.Invoke(
-                            Math.Min(scaledDone, totalRoots * 2),
-                            Math.Max(1, totalRoots * 2),
-                            $"Converting scene meshes ({Math.Min(scaledDone - totalRoots, totalRoots)}/{totalRoots})...");
-                    }
-                }
-
-                if (totalGroups == 0 && totalRoots > 0)
-                {
-                    progressCallback?.Invoke(totalRoots * 2, Math.Max(1, totalRoots * 2), $"Converting scene meshes ({totalRoots}/{totalRoots})...");
-                }
-
-                // Pass 3: materialize MeshList & MorphList in exact original DFS order.
-                for (int s = 0; s < sceneMeshSlots.Count; s++)
-                {
-                    var m = sceneMeshSlots[s];
-                    if (m != null)
-                    {
-                        converter.MeshList.Add(m);
-                    }
-                    if (morphSlots.TryGetValue(s, out var morph))
-                    {
-                        converter.MorphList.Add(morph);
-                    }
-                }
+                var plan = converter.PlanSceneMeshes(rootGameObjects, includeInactive, includeAnimations, discoverClips,
+                    selectedClips, skipDisabledRenderers, effectiveOptions, cancellationToken);
+                plan.ConvertMeshes(converter, rootGameObjects.Count, progressCallback, cancellationToken);
+                plan.AppendInSceneOrder(converter.MeshList, converter.MorphList);
 
                 if (effectiveOptions.ScriptSpawnAttachments is { Count: > 0 })
                 {
@@ -552,29 +412,12 @@ namespace AssetStudio
                 }
 
                 if (includeAnimations)
-                {
-                    foreach (var clip in effectiveOptions.SelectedClips)
-                        converter.animationClipHashSet.Add(clip);
-                    if (converter.avatar == null)
-                    {
-                        for (int i = 0; i < totalRoots; i++)
-                        {
-                            var go = rootGameObjects[i];
-                            if (go != null)
-                            {
-                                converter.avatar = converter.FindAvatar(go);
-                                if (converter.avatar != null) break;
-                            }
-                        }
-                    }
-                    converter.ConvertAnimations();
-                }
+                    converter.ConvertSceneAnimations(rootGameObjects, effectiveOptions);
 
                 converter._staticMeshGeometryCache.Clear();
-                converter._compactRemapBuffer = null;
-                converter._compactUsedVertices.Clear();
+                converter.staticMeshBuilder.Clear();
 
-                converter.FlushPendingTextures();
+                converter.textureQueue.Flush(converter._tempBlobStore);
                 return converter;
             }
             catch
@@ -645,9 +488,7 @@ namespace AssetStudio
             HashSet<AnimationClip>? selectedClips,
             bool skipDisabledRenderers,
             SceneConversionOptions sceneOptions,
-            List<ImportedMesh?> sceneMeshSlots,
-            List<Mesh> meshGroupOrder,
-            Dictionary<Mesh, List<PendingSceneRendererTask>> meshGroups,
+            SceneMeshPlan plan,
             CancellationToken cancellationToken)
         {
             if (m_Transform == null || !visited.Add(m_Transform))
@@ -678,7 +519,7 @@ namespace AssetStudio
                     }
                     else
                     {
-                        EnqueueSceneRendererTask(m_GameObject.m_MeshRenderer, sceneMeshSlots, meshGroupOrder, meshGroups);
+                        EnqueueSceneRendererTask(m_GameObject.m_MeshRenderer, plan);
                     }
                 }
 
@@ -691,12 +532,12 @@ namespace AssetStudio
                     }
                     else
                     {
-                        EnqueueSceneRendererTask(m_GameObject.m_SkinnedMeshRenderer, sceneMeshSlots, meshGroupOrder, meshGroups);
+                        EnqueueSceneRendererTask(m_GameObject.m_SkinnedMeshRenderer, plan);
                     }
                 }
 
                 var targetFrame = transformDictionary.TryGetValue(m_Transform, out var foundFrame) ? foundFrame : null;
-                ConvertTerrainFromGameObject(m_GameObject, targetFrame, skipDisabledRenderers, sceneOptions, sceneMeshSlots);
+                ConvertTerrainFromGameObject(m_GameObject, targetFrame, skipDisabledRenderers, sceneOptions, plan);
 
                 if (sceneOptions.IncludeCamerasAndLights)
                 {
@@ -775,19 +616,13 @@ namespace AssetStudio
                         selectedClips,
                         skipDisabledRenderers,
                         sceneOptions,
-                        sceneMeshSlots,
-                        meshGroupOrder,
-                        meshGroups,
+                        plan,
                         cancellationToken);
                 }
             }
         }
 
-        private void EnqueueSceneRendererTask(
-            Renderer meshR,
-            List<ImportedMesh?> sceneMeshSlots,
-            List<Mesh> meshGroupOrder,
-            Dictionary<Mesh, List<PendingSceneRendererTask>> meshGroups)
+        private void EnqueueSceneRendererTask(Renderer meshR, SceneMeshPlan plan)
         {
             var mesh = GetMesh(meshR) ?? TryResolveMeshWithResolver(meshR);
             if (mesh == null)
@@ -848,12 +683,9 @@ namespace AssetStudio
                 }
             }
 
-            int slotIndex = sceneMeshSlots.Count;
-            sceneMeshSlots.Add(null);
-
-            var task = new PendingSceneRendererTask
+            plan.AddRenderer(new PendingSceneRendererTask
             {
-                SlotIndex = slotIndex,
+                SlotIndex = plan.NextSlot,
                 Renderer = meshR,
                 Mesh = mesh,
                 GameObject = m_GameObject2,
@@ -862,15 +694,7 @@ namespace AssetStudio
                 FirstSubMesh = firstSubMesh,
                 SubHashSet = subHashSet,
                 PreResolvedSubmeshMaterials = preResolvedSubmeshMaterials
-            };
-
-            if (!meshGroups.TryGetValue(mesh, out var list))
-            {
-                list = new List<PendingSceneRendererTask>(4);
-                meshGroups[mesh] = list;
-                meshGroupOrder.Add(mesh);
-            }
-            list.Add(task);
+            });
         }
 
         private void CollectLodGroupExclusions(
@@ -1438,7 +1262,7 @@ namespace AssetStudio
             ImportedFrame? targetFrame,
             bool skipDisabledRenderers,
             SceneConversionOptions sceneOptions,
-            List<ImportedMesh?>? slotSink = null)
+            SceneMeshPlan? slotSink = null)
         {
             if (gameObject.m_Components == null)
             {
@@ -1517,7 +1341,7 @@ namespace AssetStudio
                 if (converted.Texture != null)
                 {
                     var texName = converted.Texture.Name;
-                    if (IsTextureNameAllocated(texName))
+                    if (textureQueue.IsTextureNameAllocated(texName))
                     {
                         var ext = Path.GetExtension(texName);
                         var stem = Path.GetFileNameWithoutExtension(texName);
@@ -1528,14 +1352,13 @@ namespace AssetStudio
                             converted.Material.Textures[t].Name = texName;
                         }
                     }
-                    _allocatedTextureNames.Add(converted.Texture.Name);
-                    TextureList.Add(converted.Texture);
+                    textureQueue.AddPrepared(converted.Texture);
                 }
 
                 MaterialList.Add(converted.Material);
                 if (slotSink != null)
                 {
-                    slotSink.Add(converted.Mesh);
+                    slotSink.AddTerrain(converted.Mesh);
                 }
                 else
                 {
@@ -2133,9 +1956,8 @@ namespace AssetStudio
         }
 
         public ModelConverter(Animator m_Animator, ImageFormat imageFormat, AnimationClip[]? animationList = null, Func<Material, string, PPtr<Texture>?, Texture2D?>? textureResolver = null)
+            : this(imageFormat, textureResolver)
         {
-            this.imageFormat = imageFormat;
-            this.textureResolver = textureResolver ?? AmbientTextureResolver.Value;
             InitWithAnimator(m_Animator);
             if (avatar == null && m_Animator.m_GameObject.TryGet(out var go))
             {
@@ -2153,7 +1975,7 @@ namespace AssetStudio
                 }
             }
             ConvertAnimations();
-            FlushPendingTextures();
+            textureQueue.Flush(_tempBlobStore);
         }
 
         private void InitWithAnimator(Animator m_Animator)
@@ -2796,14 +2618,7 @@ namespace AssetStudio
             }
 
             iMesh.SubmeshList = new List<ImportedSubmesh>();
-            iMesh.hasNormal = mesh.m_Normals?.Length > 0;
-            iMesh.hasUV = new bool[8];
-            for (int uv = 0; uv < 8; uv++)
-            {
-                iMesh.hasUV[uv] = mesh.GetUV(uv)?.Length > 0;
-            }
-            iMesh.hasTangent = mesh.m_Tangents != null && mesh.m_Tangents.Length == mesh.m_VertexCount * 4;
-            iMesh.hasColor = mesh.m_Colors?.Length > 0;
+            ModelMeshGeometry.DescribeChannels(mesh, iMesh);
 
             var resolvedUnityMaterials = preResolvedSubmeshMaterials == null && _hideAuxiliaryAndShadowOnlyRenderers
                 ? new List<Material?>(mesh.m_SubMeshes.Length)
@@ -2838,23 +2653,8 @@ namespace AssetStudio
                 }
                 iSubmesh.BaseVertex = checked((int)(mesh.m_SubMeshes[i].firstVertex + mesh.m_SubMeshes[i].baseVertex));
 
-                //Face
-                iSubmesh.FaceList = new List<ImportedFace>(numFaces);
-                var end = firstFace + numFaces;
-                for (int f = firstFace; f < end; f++)
-                {
-                    if (f * 3 + 2 >= mesh.m_Indices.Count)
-                    {
-                        break;
-                    }
-                    var face = new ImportedFace();
-                    face.VertexIndices = new int[3];
-                    face.VertexIndices[0] = (int)(mesh.m_Indices[f * 3 + 2] - submesh.firstVertex);
-                    face.VertexIndices[1] = (int)(mesh.m_Indices[f * 3 + 1] - submesh.firstVertex);
-                    face.VertexIndices[2] = (int)(mesh.m_Indices[f * 3] - submesh.firstVertex);
-                    iSubmesh.FaceList.Add(face);
-                }
-                firstFace = end;
+                iSubmesh.FaceList = ModelMeshGeometry.BuildFaces(mesh, firstFace, numFaces, submesh.firstVertex);
+                firstFace += numFaces;
 
                 iMesh.SubmeshList.Add(iSubmesh);
             }
@@ -2864,92 +2664,7 @@ namespace AssetStudio
                 EvaluateAndApplySceneRendererVisibility(meshR, m_GameObject2, resolvedTargetFrame, resolvedUnityMaterials!, convertedMaterials!);
             }
 
-            // Shared vertex list
-            int vertexCount = (int)mesh.m_VertexCount;
-            var uvArrays = new float[8][];
-            var uvStrides = new int[8];
-            for (int uv = 0; uv < 8; uv++)
-            {
-                if (iMesh.hasUV[uv])
-                {
-                    var uvData = mesh.GetUV(uv);
-                    if (uvData != null && vertexCount > 0 && uvData.Length >= vertexCount)
-                    {
-                        uvArrays[uv] = uvData;
-                        uvStrides[uv] = uvData.Length / vertexCount;
-                    }
-                }
-            }
-
-            iMesh.VertexList = new List<ImportedVertex>(vertexCount);
-            for (var j = 0; j < vertexCount; j++)
-            {
-                if (mesh.m_Vertices == null)
-                {
-                    break;
-                }
-                var iVertex = new ImportedVertex();
-                //Vertices
-                int posStride = mesh.m_Vertices.Length == vertexCount * 4 ? 4 : 3;
-                iVertex.Vertex = new Vector3(-mesh.m_Vertices[j * posStride], mesh.m_Vertices[j * posStride + 1], mesh.m_Vertices[j * posStride + 2]);
-                //Normals
-                if (iMesh.hasNormal && mesh.m_Normals != null)
-                {
-                    int normStride = mesh.m_Normals.Length == vertexCount * 4 ? 4 : 3;
-                    iVertex.Normal = new Vector3(-mesh.m_Normals[j * normStride], mesh.m_Normals[j * normStride + 1], mesh.m_Normals[j * normStride + 2]);
-                }
-                //UV
-                iVertex.UV = new float[8][];
-                for (int uv = 0; uv < 8; uv++)
-                {
-                    int uvStride = uvStrides[uv];
-                    if (uvStride > 0)
-                    {
-                        var m_UV = uvArrays[uv];
-                        int uvOffset = j * uvStride;
-                        if (uvStride == 1)
-                        {
-                            iVertex.UV[uv] = new[] { m_UV[uvOffset], 0f };
-                        }
-                        else if (uvOffset + 1 < m_UV.Length)
-                        {
-                            iVertex.UV[uv] = new[] { m_UV[uvOffset], m_UV[uvOffset + 1] };
-                        }
-                    }
-                }
-                //Tangent
-                if (iMesh.hasTangent && mesh.m_Tangents != null)
-                {
-                    iVertex.Tangent = new Vector4(-mesh.m_Tangents[j * 4], mesh.m_Tangents[j * 4 + 1], mesh.m_Tangents[j * 4 + 2], -mesh.m_Tangents[j * 4 + 3]);
-                }
-                //Colors
-                if (iMesh.hasColor && mesh.m_Colors != null)
-                {
-                    if (mesh.m_Colors.Length == vertexCount * 3)
-                    {
-                        iVertex.Color = new Color(mesh.m_Colors[j * 3], mesh.m_Colors[j * 3 + 1], mesh.m_Colors[j * 3 + 2], 1.0f);
-                    }
-                    else
-                    {
-                        iVertex.Color = new Color(mesh.m_Colors[j * 4], mesh.m_Colors[j * 4 + 1], mesh.m_Colors[j * 4 + 2], mesh.m_Colors[j * 4 + 3]);
-                    }
-                }
-                //BoneInfluence
-                if (mesh.m_Skin != null && j < mesh.m_Skin.Length && mesh.m_Skin[j]?.boneIndex != null && mesh.m_Skin[j]?.weight != null)
-                {
-                    var inf = mesh.m_Skin[j];
-                    int rawSlots = Math.Min(inf.boneIndex.Length, inf.weight.Length);
-                    int slotCount = Math.Max(4, rawSlots);
-                    iVertex.BoneIndices = new int[slotCount];
-                    iVertex.Weights = new float[slotCount];
-                    for (var k = 0; k < rawSlots; k++)
-                    {
-                        iVertex.BoneIndices[k] = inf.boneIndex[k];
-                        iVertex.Weights[k] = inf.weight[k];
-                    }
-                }
-                iMesh.VertexList.Add(iVertex);
-            }
+            ModelMeshGeometry.ConvertVertices(mesh, iMesh, allowPartialChannels: false);
 
             if (meshR is SkinnedMeshRenderer sMesh)
             {
@@ -2958,141 +2673,8 @@ namespace AssetStudio
                 {
                     iMesh.Path = resolvedTargetFrame.Path;
                 }
-                //Bone
-                /*
-                 * 0 - None
-                 * 1 - m_Bones
-                 * 2 - m_BoneNameHashes
-                 */
-                var boneType = 0;
-                if (sMesh.m_Bones.Length > 0 && mesh.m_BindPose != null)
-                {
-                    if (sMesh.m_Bones.Length == mesh.m_BindPose.Length)
-                    {
-                        var verifiedBoneCount = sMesh.m_Bones.Count(x => TryGetBoneTransform(x, meshR, out _));
-                        if (verifiedBoneCount > 0)
-                        {
-                            boneType = 1;
-                        }
-                        if (verifiedBoneCount != sMesh.m_Bones.Length)
-                        {
-                            //尝试使用m_BoneNameHashes 4.3 and up
-                            if (mesh.m_BindPose.Length > 0 && (mesh.m_BindPose.Length == mesh.m_BoneNameHashes?.Length))
-                            {
-                                //有效bone数量是否大于SkinnedMeshRenderer
-                                var verifiedBoneCount2 = mesh.m_BoneNameHashes.Count(x => TryResolveBonePathFromHash(x, out _));
-                                if (verifiedBoneCount2 > verifiedBoneCount)
-                                {
-                                    boneType = 2;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (boneType == 0 && mesh.m_BindPose != null)
-                {
-                    //尝试使用m_BoneNameHashes 4.3 and up
-                    if (mesh.m_BindPose.Length > 0 && (mesh.m_BindPose.Length == mesh.m_BoneNameHashes?.Length))
-                    {
-                        var verifiedBoneCount = mesh.m_BoneNameHashes.Count(x => TryResolveBonePathFromHash(x, out _));
-                        if (verifiedBoneCount > 0)
-                        {
-                            boneType = 2;
-                        }
-                    }
-                }
-
-                if (boneType == 1 && mesh.m_BindPose != null)
-                {
-                    var boneCount = sMesh.m_Bones.Length;
-                    iMesh.BoneList = new List<ImportedBone>(boneCount);
-                    for (int i = 0; i < boneCount; i++)
-                    {
-                        var bone = new ImportedBone();
-                        if (TryGetBoneTransform(sMesh.m_Bones[i], meshR, out var m_Transform))
-                        {
-                            bone.Path = GetTransformPath(m_Transform);
-                        }
-                        bone.Matrix = ImportedBindPose(mesh.m_BindPose[i]);
-                        iMesh.BoneList.Add(bone);
-                    }
-                }
-                else if (boneType == 2 && mesh.m_BoneNameHashes != null && mesh.m_BindPose != null)
-                {
-                    var boneCount = mesh.m_BindPose.Length;
-                    iMesh.BoneList = new List<ImportedBone>(boneCount);
-                    for (int i = 0; i < boneCount; i++)
-                    {
-                        var bone = new ImportedBone();
-                        var boneHash = mesh.m_BoneNameHashes[i];
-                        if (TryResolveBonePathFromHash(boneHash, out var resolvedBonePath))
-                        {
-                            bone.Path = resolvedBonePath;
-                        }
-                        bone.Matrix = ImportedBindPose(mesh.m_BindPose[i]);
-                        iMesh.BoneList.Add(bone);
-                    }
-                }
-
-                //Morphs
-                if (mesh.m_Shapes?.channels?.Length > 0)
-                {
-                    var morph = new ImportedMorph();
-                    convertedMorph = morph;
-                    morph.Path = iMesh.Path;
-                    morph.Channels = new List<ImportedMorphChannel>(mesh.m_Shapes.channels.Length);
-                    for (int i = 0; i < mesh.m_Shapes.channels.Length; i++)
-                    {
-                        var channel = new ImportedMorphChannel();
-                        morph.Channels.Add(channel);
-                        var shapeChannel = mesh.m_Shapes.channels[i];
-
-                        var cleanChannelName = NormalizeBlendShapeChannelName(shapeChannel.name);
-                        RegisterMorphChannelHashes(shapeChannel, cleanChannelName);
-
-                        channel.Name = cleanChannelName;
-                        channel.KeyframeList = new List<ImportedMorphKeyframe>(shapeChannel.frameCount);
-                        var frameEnd = shapeChannel.frameIndex + shapeChannel.frameCount;
-                        for (int frameIdx = shapeChannel.frameIndex; frameIdx < frameEnd; frameIdx++)
-                        {
-                            if (frameIdx < 0 || frameIdx >= mesh.m_Shapes.fullWeights.Length || frameIdx >= mesh.m_Shapes.shapes.Length)
-                                break;
-                            var keyframe = new ImportedMorphKeyframe();
-                            channel.KeyframeList.Add(keyframe);
-                            keyframe.Weight = mesh.m_Shapes.fullWeights[frameIdx];
-                            var shape = mesh.m_Shapes.shapes[frameIdx];
-                            keyframe.hasNormals = shape.hasNormals;
-                            keyframe.hasTangents = shape.hasTangents;
-                            keyframe.VertexList = new List<ImportedMorphVertex>((int)shape.vertexCount);
-                            var vertexEnd = shape.firstVertex + shape.vertexCount;
-                            for (uint j = shape.firstVertex; j < vertexEnd; j++)
-                            {
-                                if (j >= (uint)mesh.m_Shapes.vertices.Length)
-                                    break;
-                                var morphVertex = mesh.m_Shapes.vertices[j];
-                                if (morphVertex.index >= (uint)iMesh.VertexList.Count)
-                                    continue;
-                                var destVertex = new ImportedMorphVertex();
-                                destVertex.Index = morphVertex.index;
-                                var sourceVertex = iMesh.VertexList[(int)morphVertex.index];
-                                destVertex.Vertex = new ImportedVertex();
-                                var morphPos = morphVertex.vertex;
-                                destVertex.Vertex.Vertex = sourceVertex.Vertex + new Vector3(-morphPos.X, morphPos.Y, morphPos.Z);
-                                if (shape.hasNormals)
-                                {
-                                    var morphNormal = morphVertex.normal;
-                                    destVertex.Vertex.Normal = new Vector3(-morphNormal.X, morphNormal.Y, morphNormal.Z);
-                                }
-                                if (shape.hasTangents)
-                                {
-                                    var morphTangent = morphVertex.tangent;
-                                    destVertex.Vertex.Tangent = new Vector4(-morphTangent.X, morphTangent.Y, morphTangent.Z, 0);
-                                }
-                                keyframe.VertexList.Add(destVertex);
-                            }
-                        }
-                    }
-                }
+                BuildSkeleton(mesh, sMesh, iMesh, synthesizeBindPoseSkeletonIfUnbound: false);
+                convertedMorph = BuildMorphs(mesh, iMesh);
             }
 
             if (combine)
@@ -3114,532 +2696,16 @@ namespace AssetStudio
             HashSet<int>? subHashSet,
             List<string>? preResolvedSubmeshMaterials)
         {
-            // Fast instancing path for repeated non-batched static MeshRenderers:
-            // share already-converted flat primitive arrays (or disk-spilled blob reference) with ZERO vertex copy.
-            if (!combine && _staticMeshGeometryCache.TryGetValue(mesh, out var cachedStatic))
-            {
-                iMesh.GeometryKey = cachedStatic.GeometryKey;
-                iMesh.hasNormal = cachedStatic.HasNormal;
-                iMesh.hasUV = cachedStatic.HasUV;
-                iMesh.hasTangent = cachedStatic.HasTangent;
-                iMesh.hasColor = cachedStatic.HasColor;
+            // Instances reuse the same immutable buffers and keep their own material bindings.
+            if (!combine && _staticMeshGeometryCache.TryGetValue(mesh, out var cached))
+                return BindStaticMeshInstance(meshR, mesh, iMesh, m_GameObject2, resolvedTargetFrame,
+                    firstSubMesh, preResolvedSubmeshMaterials, cached);
 
-                int cachedSubCount = cachedStatic.SubmeshRanges.Length;
-                var cachedResolvedUnityMats = preResolvedSubmeshMaterials == null && _hideAuxiliaryAndShadowOnlyRenderers
-                    ? new List<Material?>(cachedSubCount)
-                    : null;
-                var cachedConvertedMats = preResolvedSubmeshMaterials == null && _hideAuxiliaryAndShadowOnlyRenderers
-                    ? new List<ImportedMaterial>(cachedSubCount)
-                    : null;
-
-                var instanceSubmeshes = new ImportedFlatSubmesh[cachedSubCount];
-                for (int i = 0; i < cachedSubCount; i++)
-                {
-                    string matName;
-                    if (preResolvedSubmeshMaterials != null && i < preResolvedSubmeshMaterials.Count)
-                    {
-                        matName = preResolvedSubmeshMaterials[i];
-                    }
-                    else
-                    {
-                        Material? mat = ResolveRendererSubmeshMaterial(meshR, mesh, i, firstSubMesh);
-                        ImportedMaterial iMat = ConvertMaterial(mat);
-                        cachedResolvedUnityMats?.Add(mat);
-                        cachedConvertedMats?.Add(iMat);
-                        matName = iMat.Name;
-                    }
-
-                    var range = cachedStatic.SubmeshRanges[i];
-                    instanceSubmeshes[i] = new ImportedFlatSubmesh
-                    {
-                        Material = matName,
-                        BaseVertex = range.BaseVertex,
-                        IndexOffset = range.IndexOffset,
-                        IndexCount = range.IndexCount
-                    };
-                }
-
-                if (preResolvedSubmeshMaterials == null && _hideAuxiliaryAndShadowOnlyRenderers && resolvedTargetFrame != null)
-                {
-                    EvaluateAndApplySceneRendererVisibility(meshR, m_GameObject2, resolvedTargetFrame, cachedResolvedUnityMats!, cachedConvertedMats!);
-                }
-
-                if (cachedStatic.TemplateFlatData != null)
-                {
-                    var template = cachedStatic.TemplateFlatData;
-                    iMesh.SetFlatData(new ImportedFlatMeshData
-                    {
-                        VertexCount = template.VertexCount,
-                        Positions = template.Positions,
-                        Normals = template.Normals,
-                        Tangents = template.Tangents,
-                        Colors = template.Colors,
-                        Uvs = template.Uvs,
-                        Indices = template.Indices,
-                        Submeshes = instanceSubmeshes
-                    });
-                }
-                else if (cachedStatic.TemplateSpilledData != null)
-                {
-                    iMesh.SetSpilledFlatData(cachedStatic.TemplateSpilledData.WithSubmeshes(instanceSubmeshes));
-                }
-
-                return iMesh;
-            }
-
-            iMesh.hasNormal = mesh.m_Normals?.Length > 0;
-            iMesh.hasUV = new bool[8];
-            for (int uv = 0; uv < 8; uv++)
-            {
-                iMesh.hasUV[uv] = mesh.GetUV(uv)?.Length > 0;
-            }
-            iMesh.hasTangent = mesh.m_Tangents != null && mesh.m_Tangents.Length == mesh.m_VertexCount * 4;
-            iMesh.hasColor = mesh.m_Colors?.Length > 0;
-
-            int subMeshTotal = mesh.m_SubMeshes?.Length ?? 0;
-            var resolvedUnityMaterials = preResolvedSubmeshMaterials == null && _hideAuxiliaryAndShadowOnlyRenderers
-                ? new List<Material?>(subMeshTotal)
-                : null;
-            var convertedMaterials = preResolvedSubmeshMaterials == null && _hideAuxiliaryAndShadowOnlyRenderers
-                ? new List<ImportedMaterial>(subMeshTotal)
-                : null;
-
-            var includedSubmeshes = new List<(int FirstFace, int ActualFaces, uint FirstVertex, int BaseVertex, string MaterialName)>(
-                subHashSet != null && subHashSet.Count > 0 ? subHashSet.Count : subMeshTotal);
-
-            int firstFace = 0;
-            int totalIndexCount = 0;
-            int preMatIdx = 0;
-            int rawIndicesCount = mesh.m_Indices?.Count ?? 0;
-            for (int i = 0; i < subMeshTotal; i++)
-            {
-                var submesh = mesh.m_SubMeshes![i];
-                int numFaces = (int)submesh.indexCount / 3;
-                if (subHashSet != null && subHashSet.Count > 0 && !subHashSet.Contains(i))
-                {
-                    firstFace += numFaces;
-                    continue;
-                }
-
-                string matName;
-                if (preResolvedSubmeshMaterials != null && preMatIdx < preResolvedSubmeshMaterials.Count)
-                {
-                    matName = preResolvedSubmeshMaterials[preMatIdx++];
-                }
-                else
-                {
-                    Material? mat = ResolveRendererSubmeshMaterial(meshR, mesh, i, firstSubMesh);
-                    ImportedMaterial iMat = ConvertMaterial(mat);
-                    resolvedUnityMaterials?.Add(mat);
-                    convertedMaterials?.Add(iMat);
-                    matName = iMat.Name;
-                }
-
-                int baseVertex = checked((int)(submesh.firstVertex + submesh.baseVertex));
-                int actualFaces = 0;
-                if (numFaces > 0 && firstFace * 3 + 2 < rawIndicesCount)
-                {
-                    int availableFaces = (rawIndicesCount - firstFace * 3) / 3;
-                    actualFaces = Math.Min(numFaces, availableFaces);
-                }
-
-                includedSubmeshes.Add((firstFace, actualFaces, submesh.firstVertex, baseVertex, matName));
-                totalIndexCount += actualFaces * 3;
-                firstFace += numFaces;
-            }
-
-            if (preResolvedSubmeshMaterials == null && _hideAuxiliaryAndShadowOnlyRenderers && resolvedTargetFrame != null)
-            {
-                EvaluateAndApplySceneRendererVisibility(meshR, m_GameObject2, resolvedTargetFrame, resolvedUnityMaterials!, convertedMaterials!);
-            }
-
-            int rawVertexCount = mesh.m_Vertices != null ? mesh.m_VertexCount : 0;
-            bool canCompactBeforeAlloc = combine && rawVertexCount > 0 && includedSubmeshes.Count > 0;
-            if (canCompactBeforeAlloc)
-            {
-                var rawIndices = mesh.m_Indices!;
-                for (int s = 0; s < includedSubmeshes.Count && canCompactBeforeAlloc; s++)
-                {
-                    var sub = includedSubmeshes[s];
-                    int endFace = sub.FirstFace + sub.ActualFaces;
-                    for (int f = sub.FirstFace; f < endFace; f++)
-                    {
-                        int i0 = (int)(rawIndices[f * 3 + 2] - sub.FirstVertex) + sub.BaseVertex;
-                        int i1 = (int)(rawIndices[f * 3 + 1] - sub.FirstVertex) + sub.BaseVertex;
-                        int i2 = (int)(rawIndices[f * 3] - sub.FirstVertex) + sub.BaseVertex;
-                        if ((uint)i0 >= (uint)rawVertexCount || (uint)i1 >= (uint)rawVertexCount || (uint)i2 >= (uint)rawVertexCount)
-                        {
-                            canCompactBeforeAlloc = false;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            var flatIndices = totalIndexCount > 0 ? new int[totalIndexCount] : Array.Empty<int>();
-            var flatSubmeshes = includedSubmeshes.Count > 0
-                ? new ImportedFlatSubmesh[includedSubmeshes.Count]
-                : Array.Empty<ImportedFlatSubmesh>();
-
-            int outVertexCount;
-            if (canCompactBeforeAlloc)
-            {
-                if (_compactRemapBuffer == null || _compactRemapBuffer.Length < rawVertexCount)
-                {
-                    int newLen = Math.Max(rawVertexCount, _compactRemapBuffer != null ? _compactRemapBuffer.Length * 2 : 4096);
-                    _compactRemapBuffer = new int[newLen];
-                    Array.Fill(_compactRemapBuffer, -1);
-                }
-
-                var remap = _compactRemapBuffer;
-                var usedVerts = _compactUsedVertices;
-                usedVerts.Clear();
-                var rawIndices = mesh.m_Indices!;
-                int outIdx = 0;
-
-                for (int s = 0; s < includedSubmeshes.Count; s++)
-                {
-                    var sub = includedSubmeshes[s];
-                    int indexOffset = outIdx;
-                    int endFace = sub.FirstFace + sub.ActualFaces;
-                    for (int f = sub.FirstFace; f < endFace; f++)
-                    {
-                        int abs0 = (int)(rawIndices[f * 3 + 2] - sub.FirstVertex) + sub.BaseVertex;
-                        int m0 = remap[abs0];
-                        if (m0 < 0)
-                        {
-                            m0 = usedVerts.Count;
-                            remap[abs0] = m0;
-                            usedVerts.Add(abs0);
-                        }
-                        flatIndices[outIdx++] = m0;
-
-                        int abs1 = (int)(rawIndices[f * 3 + 1] - sub.FirstVertex) + sub.BaseVertex;
-                        int m1 = remap[abs1];
-                        if (m1 < 0)
-                        {
-                            m1 = usedVerts.Count;
-                            remap[abs1] = m1;
-                            usedVerts.Add(abs1);
-                        }
-                        flatIndices[outIdx++] = m1;
-
-                        int abs2 = (int)(rawIndices[f * 3] - sub.FirstVertex) + sub.BaseVertex;
-                        int m2 = remap[abs2];
-                        if (m2 < 0)
-                        {
-                            m2 = usedVerts.Count;
-                            remap[abs2] = m2;
-                            usedVerts.Add(abs2);
-                        }
-                        flatIndices[outIdx++] = m2;
-                    }
-
-                    flatSubmeshes[s] = new ImportedFlatSubmesh
-                    {
-                        Material = sub.MaterialName,
-                        BaseVertex = 0,
-                        IndexOffset = indexOffset,
-                        IndexCount = sub.ActualFaces * 3
-                    };
-                }
-
-                for (int k = 0; k < usedVerts.Count; k++)
-                {
-                    remap[usedVerts[k]] = -1;
-                }
-
-                outVertexCount = usedVerts.Count;
-            }
-            else
-            {
-                var rawIndices = mesh.m_Indices;
-                int outIdx = 0;
-                for (int s = 0; s < includedSubmeshes.Count; s++)
-                {
-                    var sub = includedSubmeshes[s];
-                    int indexOffset = outIdx;
-                    int endFace = sub.FirstFace + sub.ActualFaces;
-                    if (rawIndices != null)
-                    {
-                        for (int f = sub.FirstFace; f < endFace; f++)
-                        {
-                            flatIndices[outIdx++] = (int)(rawIndices[f * 3 + 2] - sub.FirstVertex);
-                            flatIndices[outIdx++] = (int)(rawIndices[f * 3 + 1] - sub.FirstVertex);
-                            flatIndices[outIdx++] = (int)(rawIndices[f * 3] - sub.FirstVertex);
-                        }
-                    }
-
-                    flatSubmeshes[s] = new ImportedFlatSubmesh
-                    {
-                        Material = sub.MaterialName,
-                        BaseVertex = sub.BaseVertex,
-                        IndexOffset = indexOffset,
-                        IndexCount = sub.ActualFaces * 3
-                    };
-                }
-
-                outVertexCount = rawVertexCount;
-            }
-
-            // Compute unbake transform once for static-batched meshes before converting only the compacted vertices.
-            bool applyUnbake = false;
-            var invGlobal = System.Numerics.Matrix4x4.Identity;
-            var normalMatrix = System.Numerics.Matrix4x4.Identity;
-            bool flipWinding = false;
-            if (combine && RootFrame != null && outVertexCount > 0)
-            {
-                var meshFrame = iMesh.TargetFrame ?? FindFrameForMesh(RootFrame, iMesh.Path);
-                if (meshFrame != null)
-                {
-                    var globalMatrix = ComputeFrameGlobalMatrix(meshFrame);
-                    if (!globalMatrix.IsIdentity && System.Numerics.Matrix4x4.Invert(globalMatrix, out invGlobal))
-                    {
-                        applyUnbake = true;
-                        normalMatrix = BuildNormalMatrix(invGlobal, out flipWinding);
-                    }
-                }
-            }
-
-            if (applyUnbake && flipWinding && flatIndices.Length >= 3)
-            {
-                for (int s = 0; s < flatSubmeshes.Length; s++)
-                {
-                    var fs = flatSubmeshes[s];
-                    int end = fs.IndexOffset + fs.IndexCount;
-                    for (int t = fs.IndexOffset; t + 2 < end; t += 3)
-                    {
-                        (flatIndices[t + 1], flatIndices[t + 2]) = (flatIndices[t + 2], flatIndices[t + 1]);
-                    }
-                }
-            }
-
-            var positions = outVertexCount > 0 ? new float[checked(outVertexCount * 3)] : Array.Empty<float>();
-            bool writeNormals = iMesh.hasNormal && mesh.m_Normals != null && outVertexCount > 0;
-            bool writeTangents = iMesh.hasTangent && mesh.m_Tangents != null && outVertexCount > 0;
-            bool writeColors = iMesh.hasColor && mesh.m_Colors != null && outVertexCount > 0;
-            float[]? normals = writeNormals ? new float[checked(outVertexCount * 3)] : null;
-            float[]? tangents = writeTangents ? new float[checked(outVertexCount * 4)] : null;
-            float[]? colors = writeColors ? new float[checked(outVertexCount * 4)] : null;
-
-            float[]?[]? srcUvArrays = null;
-            int[]? srcUvStrides = null;
-            float[]?[]? dstUvArrays = null;
-            int activeUvCount = 0;
-            if (outVertexCount > 0 && rawVertexCount > 0)
-            {
-                for (int uv = 0; uv < 8; uv++)
-                {
-                    if (!iMesh.hasUV[uv]) continue;
-                    var uvData = mesh.GetUV(uv);
-                    if (uvData != null && uvData.Length >= rawVertexCount)
-                    {
-                        srcUvArrays ??= new float[8][];
-                        srcUvStrides ??= new int[8];
-                        dstUvArrays ??= new float[8][];
-                        srcUvArrays[uv] = uvData;
-                        srcUvStrides[uv] = uvData.Length / rawVertexCount;
-                        dstUvArrays[uv] = new float[checked(outVertexCount * 2)];
-                        activeUvCount++;
-                    }
-                }
-            }
-
-            if (outVertexCount > 0 && mesh.m_Vertices != null)
-            {
-                var rawVerts = mesh.m_Vertices;
-                int posStride = rawVerts.Length == rawVertexCount * 4 ? 4 : 3;
-                var rawNormals = mesh.m_Normals;
-                int normStride = writeNormals && rawNormals!.Length == rawVertexCount * 4 ? 4 : 3;
-                var rawTangents = mesh.m_Tangents;
-                var rawColors = mesh.m_Colors;
-                bool colorIsRgb3 = writeColors && rawColors!.Length == rawVertexCount * 3;
-                var usedVerts = _compactUsedVertices;
-
-                for (int d = 0; d < outVertexCount; d++)
-                {
-                    int srcIdx = canCompactBeforeAlloc ? usedVerts[d] : d;
-                    int d3 = d * 3;
-                    int pOff = srcIdx * posStride;
-                    float px = -rawVerts[pOff];
-                    float py = rawVerts[pOff + 1];
-                    float pz = rawVerts[pOff + 2];
-
-                    if (applyUnbake)
-                    {
-                        var localPos = System.Numerics.Vector3.Transform(new System.Numerics.Vector3(px, py, pz), invGlobal);
-                        positions[d3] = SanitizeFloat(localPos.X, 0f);
-                        positions[d3 + 1] = SanitizeFloat(localPos.Y, 0f);
-                        positions[d3 + 2] = SanitizeFloat(localPos.Z, 0f);
-                    }
-                    else
-                    {
-                        positions[d3] = px;
-                        positions[d3 + 1] = py;
-                        positions[d3 + 2] = pz;
-                    }
-
-                    if (normals != null && rawNormals != null)
-                    {
-                        int nOff = srcIdx * normStride;
-                        float nx = -rawNormals[nOff];
-                        float ny = rawNormals[nOff + 1];
-                        float nz = rawNormals[nOff + 2];
-                        if (applyUnbake)
-                        {
-                            var localNorm = TransformDirectionNormalized(new Vector3(nx, ny, nz), normalMatrix);
-                            normals[d3] = localNorm.X;
-                            normals[d3 + 1] = localNorm.Y;
-                            normals[d3 + 2] = localNorm.Z;
-                        }
-                        else
-                        {
-                            normals[d3] = nx;
-                            normals[d3 + 1] = ny;
-                            normals[d3 + 2] = nz;
-                        }
-                    }
-
-                    if (tangents != null && rawTangents != null)
-                    {
-                        int d4 = d * 4;
-                        int tOff = srcIdx * 4;
-                        float tx = -rawTangents[tOff];
-                        float ty = rawTangents[tOff + 1];
-                        float tz = rawTangents[tOff + 2];
-                        float tw = -rawTangents[tOff + 3];
-                        if (applyUnbake)
-                        {
-                            var localTan = TransformDirectionNormalized(new Vector3(tx, ty, tz), invGlobal);
-                            float w = SanitizeFloat(tw, 1f);
-                            tangents[d4] = localTan.X;
-                            tangents[d4 + 1] = localTan.Y;
-                            tangents[d4 + 2] = localTan.Z;
-                            tangents[d4 + 3] = flipWinding ? -w : w;
-                        }
-                        else
-                        {
-                            tangents[d4] = tx;
-                            tangents[d4 + 1] = ty;
-                            tangents[d4 + 2] = tz;
-                            tangents[d4 + 3] = tw;
-                        }
-                    }
-
-                    if (colors != null && rawColors != null)
-                    {
-                        int d4 = d * 4;
-                        if (colorIsRgb3)
-                        {
-                            int cOff = srcIdx * 3;
-                            colors[d4] = rawColors[cOff];
-                            colors[d4 + 1] = rawColors[cOff + 1];
-                            colors[d4 + 2] = rawColors[cOff + 2];
-                            colors[d4 + 3] = 1.0f;
-                        }
-                        else
-                        {
-                            int cOff = srcIdx * 4;
-                            colors[d4] = rawColors[cOff];
-                            colors[d4 + 1] = rawColors[cOff + 1];
-                            colors[d4 + 2] = rawColors[cOff + 2];
-                            colors[d4 + 3] = rawColors[cOff + 3];
-                        }
-                    }
-
-                    if (activeUvCount > 0 && srcUvArrays != null && srcUvStrides != null && dstUvArrays != null)
-                    {
-                        int d2 = d * 2;
-                        for (int uv = 0; uv < 8; uv++)
-                        {
-                            int uvStride = srcUvStrides[uv];
-                            if (uvStride <= 0) continue;
-                            var m_UV = srcUvArrays[uv]!;
-                            var dstUv = dstUvArrays[uv]!;
-                            int uvOffset = srcIdx * uvStride;
-                            if (uvStride == 1)
-                            {
-                                dstUv[d2] = m_UV[uvOffset];
-                                dstUv[d2 + 1] = 0f;
-                            }
-                            else if (uvOffset + 1 < m_UV.Length)
-                            {
-                                dstUv[d2] = m_UV[uvOffset];
-                                dstUv[d2 + 1] = m_UV[uvOffset + 1];
-                            }
-                        }
-                    }
-                }
-            }
-
-            var flatData = new ImportedFlatMeshData
-            {
-                VertexCount = outVertexCount,
-                Positions = positions,
-                Normals = normals,
-                Tangents = tangents,
-                Colors = colors,
-                Uvs = dstUvArrays,
-                Indices = flatIndices,
-                Submeshes = flatSubmeshes
-            };
-
-            long flatBytes = flatData.EstimateByteSize();
-            bool shouldSpill = _tempBlobStore != null
-                && outVertexCount > 0
-                && (_unspilledFlatMeshBytes + flatBytes > _flatMeshSpillBudgetBytes);
-
-            if (!combine)
-            {
-                var geomKey = BuildStaticMeshGeometryKey(mesh);
-                iMesh.GeometryKey = geomKey;
-                var cachedRanges = new (int BaseVertex, int IndexOffset, int IndexCount)[flatSubmeshes.Length];
-                for (int s = 0; s < flatSubmeshes.Length; s++)
-                {
-                    cachedRanges[s] = (flatSubmeshes[s].BaseVertex, flatSubmeshes[s].IndexOffset, flatSubmeshes[s].IndexCount);
-                }
-
-                if (shouldSpill)
-                {
-                    var spilled = ImportedSpilledFlatMesh.Spill(_tempBlobStore!, flatData);
-                    iMesh.SetSpilledFlatData(spilled);
-                    _staticMeshGeometryCache[mesh] = new CachedConvertedStaticMesh
-                    {
-                        GeometryKey = geomKey,
-                        HasNormal = iMesh.hasNormal,
-                        HasUV = iMesh.hasUV,
-                        HasTangent = iMesh.hasTangent,
-                        HasColor = iMesh.hasColor,
-                        TemplateSpilledData = spilled,
-                        SubmeshRanges = cachedRanges
-                    };
-                }
-                else
-                {
-                    iMesh.SetFlatData(flatData);
-                    _unspilledFlatMeshBytes += flatBytes;
-                    _staticMeshGeometryCache[mesh] = new CachedConvertedStaticMesh
-                    {
-                        GeometryKey = geomKey,
-                        HasNormal = iMesh.hasNormal,
-                        HasUV = iMesh.hasUV,
-                        HasTangent = iMesh.hasTangent,
-                        HasColor = iMesh.hasColor,
-                        TemplateFlatData = flatData,
-                        SubmeshRanges = cachedRanges
-                    };
-                }
-            }
-            else if (shouldSpill)
-            {
-                iMesh.SetSpilledFlatData(ImportedSpilledFlatMesh.Spill(_tempBlobStore!, flatData));
-            }
-            else
-            {
-                iMesh.SetFlatData(flatData);
-                _unspilledFlatMeshBytes += flatBytes;
-            }
-
+            ModelMeshGeometry.DescribeChannels(mesh, iMesh);
+            var parts = PrepareStaticSubmeshes(meshR, mesh, m_GameObject2, resolvedTargetFrame,
+                firstSubMesh, subHashSet, preResolvedSubmeshMaterials, out int indexCount);
+            var data = staticMeshBuilder.Build(mesh, iMesh, parts, indexCount, combine, RootFrame);
+            StoreStaticGeometry(mesh, iMesh, data, combine);
             return iMesh;
         }
 
@@ -3907,13 +2973,7 @@ namespace AssetStudio
             }
         }
 
-        private static uint ComputeCrc32(string value)
-        {
-            var crc = new SevenZip.CRC();
-            var bytes = Encoding.UTF8.GetBytes(value);
-            crc.Update(bytes, 0, (uint)bytes.Length);
-            return crc.GetDigest();
-        }
+        private static uint ComputeCrc32(string value) => AnimationExport.UnityBindingHash.Compute(value);
 
         private static bool TryGetBoneTransform(PPtr<Transform> bonePtr, Renderer meshR, [NotNullWhen(true)] out Transform? transform)
         {
@@ -4441,7 +3501,7 @@ namespace AssetStudio
             }
 
             ConvertAnimations();
-            FlushPendingTextures();
+            textureQueue.Flush(_tempBlobStore);
 
             if (combineMeshes)
             {
@@ -5003,38 +4063,10 @@ namespace AssetStudio
             int firstSubMesh = 0;
             if (renderer != null)
             {
-                if (renderer.m_StaticBatchInfo?.subMeshCount > 0)
-                {
-                    firstSubMesh = renderer.m_StaticBatchInfo.firstSubMesh;
-                    var finalSubMesh = firstSubMesh + renderer.m_StaticBatchInfo.subMeshCount;
-                    subHashSet = new HashSet<int>();
-                    for (int i = firstSubMesh; i < finalSubMesh; i++)
-                    {
-                        subHashSet.Add(i);
-                    }
-                }
-                else if (renderer.m_SubsetIndices?.Length > 0)
-                {
-                    subHashSet = new HashSet<int>();
-                    uint minIdx = uint.MaxValue;
-                    for (int i = 0; i < renderer.m_SubsetIndices.Length; i++)
-                    {
-                        var idx = renderer.m_SubsetIndices[i];
-                        if (idx < minIdx) minIdx = idx;
-                        subHashSet.Add((int)idx);
-                    }
-                    firstSubMesh = (int)minIdx;
-                }
+                ResolveStaticBatchSubmeshFilter(renderer, out subHashSet, out _, out firstSubMesh);
             }
 
-            iMesh.hasNormal = mesh.m_Normals?.Length > 0;
-            iMesh.hasUV = new bool[8];
-            for (int uv = 0; uv < 8; uv++)
-            {
-                iMesh.hasUV[uv] = mesh.GetUV(uv)?.Length > 0;
-            }
-            iMesh.hasTangent = mesh.m_Tangents != null && mesh.m_Tangents.Length == mesh.m_VertexCount * 4;
-            iMesh.hasColor = mesh.m_Colors?.Length > 0;
+            ModelMeshGeometry.DescribeChannels(mesh, iMesh);
 
             var subMeshes = mesh.m_SubMeshes;
             if (subMeshes != null && subMeshes.Length > 0)
@@ -5058,30 +4090,9 @@ namespace AssetStudio
                     {
                         Material = iMat.Name,
                         BaseVertex = checked((int)(submesh.firstVertex + submesh.baseVertex)),
-                        FaceList = new List<ImportedFace>(numFaces)
+                        FaceList = ModelMeshGeometry.BuildFaces(mesh, firstFace, numFaces, submesh.firstVertex)
                     };
-
-                    var end = firstFace + numFaces;
-                    for (int f = firstFace; f < end; f++)
-                    {
-                        if (f * 3 + 2 >= mesh.m_Indices.Count)
-                        {
-                            break;
-                        }
-
-                        var face = new ImportedFace
-                        {
-                            VertexIndices = new[]
-                            {
-                                (int)(mesh.m_Indices[f * 3 + 2] - submesh.firstVertex),
-                                (int)(mesh.m_Indices[f * 3 + 1] - submesh.firstVertex),
-                                (int)(mesh.m_Indices[f * 3] - submesh.firstVertex)
-                            }
-                        };
-                        iSubmesh.FaceList.Add(face);
-                    }
-
-                    firstFace = end;
+                    firstFace += numFaces;
                     iMesh.SubmeshList.Add(iSubmesh);
                 }
             }
@@ -5094,284 +4105,16 @@ namespace AssetStudio
                 {
                     Material = iMat.Name,
                     BaseVertex = 0,
-                    FaceList = new List<ImportedFace>(numFaces)
+                    FaceList = ModelMeshGeometry.BuildFaces(mesh, 0, numFaces, 0)
                 };
-                for (int f = 0; f < numFaces; f++)
-                {
-                    iSubmesh.FaceList.Add(new ImportedFace
-                    {
-                        VertexIndices = new[]
-                        {
-                            (int)mesh.m_Indices[f * 3 + 2],
-                            (int)mesh.m_Indices[f * 3 + 1],
-                            (int)mesh.m_Indices[f * 3]
-                        }
-                    });
-                }
                 iMesh.SubmeshList.Add(iSubmesh);
             }
 
-            int vertexCount = mesh.m_VertexCount;
-            int posStride = mesh.m_Vertices.Length == vertexCount * 4 ? 4 : 3;
-            int normalStride = iMesh.hasNormal && mesh.m_Normals != null && mesh.m_Normals.Length == vertexCount * 4 ? 4 : 3;
-            int colorStride = iMesh.hasColor && mesh.m_Colors != null && mesh.m_Colors.Length == vertexCount * 3 ? 3 : 4;
-            var uvArrays = new float[8][];
-            var uvStrides = new int[8];
-            for (int uv = 0; uv < 8; uv++)
-            {
-                if (iMesh.hasUV[uv])
-                {
-                    var uvData = mesh.GetUV(uv);
-                    if (uvData != null && vertexCount > 0 && uvData.Length >= vertexCount)
-                    {
-                        uvArrays[uv] = uvData;
-                        uvStrides[uv] = uvData.Length / vertexCount;
-                    }
-                }
-            }
+            ModelMeshGeometry.ConvertVertices(mesh, iMesh, allowPartialChannels: true);
 
-            iMesh.VertexList = new List<ImportedVertex>(vertexCount);
-            for (int j = 0; j < vertexCount; j++)
-            {
-                var iVertex = new ImportedVertex
-                {
-                    Vertex = new Vector3(-mesh.m_Vertices[j * posStride], mesh.m_Vertices[j * posStride + 1], mesh.m_Vertices[j * posStride + 2]),
-                    UV = new float[8][]
-                };
-
-                if (iMesh.hasNormal && mesh.m_Normals != null && j * normalStride + 2 < mesh.m_Normals.Length)
-                {
-                    iVertex.Normal = new Vector3(-mesh.m_Normals[j * normalStride], mesh.m_Normals[j * normalStride + 1], mesh.m_Normals[j * normalStride + 2]);
-                }
-
-                for (int uv = 0; uv < 8; uv++)
-                {
-                    int uvStride = uvStrides[uv];
-                    if (uvStride > 0)
-                    {
-                        var m_UV = uvArrays[uv];
-                        int uvOffset = j * uvStride;
-                        if (uvStride == 1)
-                        {
-                            iVertex.UV[uv] = new[] { m_UV[uvOffset], 0f };
-                        }
-                        else if (uvOffset + 1 < m_UV.Length)
-                        {
-                            iVertex.UV[uv] = new[] { m_UV[uvOffset], m_UV[uvOffset + 1] };
-                        }
-                    }
-                }
-
-                if (iMesh.hasTangent && mesh.m_Tangents != null)
-                {
-                    iVertex.Tangent = new Vector4(-mesh.m_Tangents[j * 4], mesh.m_Tangents[j * 4 + 1], mesh.m_Tangents[j * 4 + 2], -mesh.m_Tangents[j * 4 + 3]);
-                }
-
-                if (iMesh.hasColor && mesh.m_Colors != null && j * colorStride + 2 < mesh.m_Colors.Length)
-                {
-                    iVertex.Color = colorStride == 3
-                        ? new Color(mesh.m_Colors[j * 3], mesh.m_Colors[j * 3 + 1], mesh.m_Colors[j * 3 + 2], 1.0f)
-                        : new Color(mesh.m_Colors[j * 4], mesh.m_Colors[j * 4 + 1], mesh.m_Colors[j * 4 + 2], mesh.m_Colors[j * 4 + 3]);
-                }
-
-                if (mesh.m_Skin != null && j < mesh.m_Skin.Length && mesh.m_Skin[j]?.boneIndex != null && mesh.m_Skin[j]?.weight != null)
-                {
-                    var inf = mesh.m_Skin[j];
-                    int rawSlots = Math.Min(inf.boneIndex.Length, inf.weight.Length);
-                    int slotCount = Math.Max(4, rawSlots);
-                    iVertex.BoneIndices = new int[slotCount];
-                    iVertex.Weights = new float[slotCount];
-                    for (int k = 0; k < rawSlots; k++)
-                    {
-                        iVertex.BoneIndices[k] = inf.boneIndex[k];
-                        iVertex.Weights[k] = inf.weight[k];
-                    }
-                }
-
-                iMesh.VertexList.Add(iVertex);
-            }
-
-            // Bones (from SkinnedMeshRenderer.m_Bones or Mesh.m_BoneNameHashes)
-            if (mesh.m_BindPose != null && mesh.m_BindPose.Length > 0)
-            {
-                var boneType = 0;
-                var sMesh = renderer as SkinnedMeshRenderer;
-                if (sMesh != null && sMesh.m_Bones != null && sMesh.m_Bones.Length == mesh.m_BindPose.Length)
-                {
-                    int verified = 0;
-                    for (int b = 0; b < sMesh.m_Bones.Length; b++)
-                    {
-                        if (TryGetBoneTransform(sMesh.m_Bones[b], sMesh, out _)) verified++;
-                    }
-
-                    if (verified > 0)
-                    {
-                        boneType = 1;
-                    }
-                    if (verified != sMesh.m_Bones.Length && mesh.m_BoneNameHashes != null && mesh.m_BoneNameHashes.Length == mesh.m_BindPose.Length)
-                    {
-                        int verifiedByHash = 0;
-                        for (int b = 0; b < mesh.m_BoneNameHashes.Length; b++)
-                        {
-                            if (TryResolveBonePathFromHash(mesh.m_BoneNameHashes[b], out _)) verifiedByHash++;
-                        }
-                        if (verifiedByHash > verified)
-                        {
-                            boneType = 2;
-                        }
-                    }
-                }
-
-                if (boneType == 0 && mesh.m_BoneNameHashes != null && mesh.m_BoneNameHashes.Length == mesh.m_BindPose.Length)
-                {
-                    int verifiedByHash = 0;
-                    for (int b = 0; b < mesh.m_BoneNameHashes.Length; b++)
-                    {
-                        if (TryResolveBonePathFromHash(mesh.m_BoneNameHashes[b], out _)) verifiedByHash++;
-                    }
-                    if (verifiedByHash > 0)
-                    {
-                        boneType = 2;
-                    }
-                }
-
-                if (boneType == 1 && sMesh?.m_Bones != null)
-                {
-                    var boneCount = sMesh.m_Bones.Length;
-                    iMesh.BoneList = new List<ImportedBone>(boneCount);
-                    for (int b = 0; b < boneCount; b++)
-                    {
-                        var bone = new ImportedBone();
-                        if (TryGetBoneTransform(sMesh.m_Bones[b], sMesh, out var boneTransform))
-                        {
-                            bone.Path = GetTransformPath(boneTransform);
-                        }
-                        bone.Matrix = ImportedBindPose(mesh.m_BindPose[b]);
-                        iMesh.BoneList.Add(bone);
-                    }
-                }
-                else if (boneType == 2 && mesh.m_BoneNameHashes != null)
-                {
-                    var boneCount = mesh.m_BindPose.Length;
-                    iMesh.BoneList = new List<ImportedBone>(boneCount);
-                    for (int b = 0; b < boneCount; b++)
-                    {
-                        var bone = new ImportedBone
-                        {
-                            Path = TryResolveBonePathFromHash(mesh.m_BoneNameHashes[b], out var resolvedBonePath) ? resolvedBonePath : null,
-                            Matrix = ImportedBindPose(mesh.m_BindPose[b])
-                        };
-                        iMesh.BoneList.Add(bone);
-                    }
-                }
-                else if (boneType == 0 && synthesizeBindPoseSkeletonIfUnbound && HasAnyNonZeroSkinWeights(mesh))
-                {
-                    // Standalone skinned mesh exported without a companion SkinnedMeshRenderer or Avatar
-                    // (e.g. modular clothing/outfit mesh in a stripped bundle): synthesize bind-pose bone frames
-                    // directly from invert(m_BindPose[b]) so all bones and vertex skin weights survive FBX/GLB export!
-                    var boneCount = mesh.m_BindPose.Length;
-                    var skeletonContainer = RootFrame?.FindChild("BindPoseSkeleton", recursive: false);
-                    if (skeletonContainer == null)
-                    {
-                        skeletonContainer = CreateFrame("BindPoseSkeleton", Vector3.Zero, new Quaternion(0, 0, 0, 1), Vector3.One);
-                        RootFrame?.AddChild(skeletonContainer);
-                    }
-
-                    iMesh.BoneList = new List<ImportedBone>(boneCount);
-                    for (int b = 0; b < boneCount; b++)
-                    {
-                        var bp = mesh.m_BindPose[b];
-                        uint boneHash = (mesh.m_BoneNameHashes != null && b < mesh.m_BoneNameHashes.Length)
-                            ? mesh.m_BoneNameHashes[b]
-                            : 0u;
-                        string boneName = boneHash != 0u
-                            ? $"Bone_{b:D3}_{boneHash:X8}"
-                            : $"Bone_{b:D3}";
-
-                        var existingBone = skeletonContainer.FindChild(boneName, recursive: false);
-                        if (existingBone == null)
-                        {
-                            var (t, q, s) = ExtractUnityRestTrsFromBindPose(bp);
-                            existingBone = CreateFrame(boneName, t, q, s);
-                            skeletonContainer.AddChild(existingBone);
-                        }
-
-                        iMesh.BoneList.Add(new ImportedBone
-                        {
-                            Path = existingBone.Path,
-                            Matrix = ImportedBindPose(bp)
-                        });
-                    }
-                }
-            }
-
-            // BlendShapes / Morphs
-            if (mesh.m_Shapes?.channels?.Length > 0)
-            {
-                var morph = new ImportedMorph
-                {
-                    Path = iMesh.Path,
-                    Channels = new List<ImportedMorphChannel>(mesh.m_Shapes.channels.Length)
-                };
+            BuildSkeleton(mesh, renderer as SkinnedMeshRenderer, iMesh, synthesizeBindPoseSkeletonIfUnbound);
+            if (BuildMorphs(mesh, iMesh) is { } morph)
                 MorphList.Add(morph);
-                for (int i = 0; i < mesh.m_Shapes.channels.Length; i++)
-                {
-                    var shapeChannel = mesh.m_Shapes.channels[i];
-                    var cleanChannelName = NormalizeBlendShapeChannelName(shapeChannel.name);
-                    RegisterMorphChannelHashes(shapeChannel, cleanChannelName);
-
-                    var channel = new ImportedMorphChannel
-                    {
-                        Name = cleanChannelName,
-                        KeyframeList = new List<ImportedMorphKeyframe>(shapeChannel.frameCount)
-                    };
-                    morph.Channels.Add(channel);
-
-                    var frameEnd = shapeChannel.frameIndex + shapeChannel.frameCount;
-                    for (int frameIdx = shapeChannel.frameIndex; frameIdx < frameEnd; frameIdx++)
-                    {
-                        if (frameIdx < 0 || frameIdx >= mesh.m_Shapes.fullWeights.Length || frameIdx >= mesh.m_Shapes.shapes.Length)
-                            break;
-                        var shape = mesh.m_Shapes.shapes[frameIdx];
-                        var keyframe = new ImportedMorphKeyframe
-                        {
-                            Weight = mesh.m_Shapes.fullWeights[frameIdx],
-                            hasNormals = shape.hasNormals,
-                            hasTangents = shape.hasTangents,
-                            VertexList = new List<ImportedMorphVertex>((int)shape.vertexCount)
-                        };
-                        channel.KeyframeList.Add(keyframe);
-
-                        var vertexEnd = shape.firstVertex + shape.vertexCount;
-                        for (uint j = shape.firstVertex; j < vertexEnd; j++)
-                        {
-                            if (j >= (uint)mesh.m_Shapes.vertices.Length)
-                                break;
-                            var morphVertex = mesh.m_Shapes.vertices[j];
-                            if (morphVertex.index >= (uint)iMesh.VertexList.Count)
-                                continue;
-                            var sourceVertex = iMesh.VertexList[(int)morphVertex.index];
-                            var destVertex = new ImportedMorphVertex
-                            {
-                                Index = morphVertex.index,
-                                Vertex = new ImportedVertex
-                                {
-                                    Vertex = sourceVertex.Vertex + new Vector3(-morphVertex.vertex.X, morphVertex.vertex.Y, morphVertex.vertex.Z)
-                                }
-                            };
-                            if (shape.hasNormals)
-                            {
-                                destVertex.Vertex.Normal = new Vector3(-morphVertex.normal.X, morphVertex.normal.Y, morphVertex.normal.Z);
-                            }
-                            if (shape.hasTangents)
-                            {
-                                destVertex.Vertex.Tangent = new Vector4(-morphVertex.tangent.X, morphVertex.tangent.Y, morphVertex.tangent.Z, 0);
-                            }
-                            keyframe.VertexList.Add(destVertex);
-                        }
-                    }
-                }
-            }
 
             if (subHashSet != null && subHashSet.Count > 0)
             {

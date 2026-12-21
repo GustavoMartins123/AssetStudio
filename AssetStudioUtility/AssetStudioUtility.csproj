@@ -29,6 +29,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="AssetStudio.Avalonia" />
+    <InternalsVisibleTo Include="AssetStudio.CLI" />
     <InternalsVisibleTo Include="AssetStudio.Modding" />
     <InternalsVisibleTo Include="AssetStudio.Tests" />
   </ItemGroup>
