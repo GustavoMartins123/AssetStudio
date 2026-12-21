@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Preview;
+using AssetStudio.Avalonia.Services.Preview.Pipeline;
 using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -38,6 +39,13 @@ namespace AssetStudio.Avalonia.ViewModels
         UiCanvas = 16,
         ParticleSystem = 17,
         ComputeShader = 18,
+        SpriteAtlas = 19,
+        Terrain = 20,
+        UiToolkit = 21,
+        Live2D = 22,
+        Scene3D = 23,
+        ExternalMiddleware = 24,
+        ExtensionPlugin = 25,
     }
 
     public enum TextAssetDisplayMode
@@ -159,6 +167,8 @@ namespace AssetStudio.Avalonia.ViewModels
         public const string DefaultPlaceholderTitle = "[Preview Panel]";
         public const string DefaultCandidateLabel = "Candidate";
 
+        private static readonly CancellationToken CancelledToken = new(canceled: true);
+
         private readonly Action<Action> _dispatchToUi;
         private readonly Func<IReadOnlyList<TextAssetDialogueCard>, bool, IReadOnlyList<TextAssetDialogueCardViewModel>>? _dialogueCardBuilder;
         private readonly object _stateLock = new();
@@ -170,7 +180,16 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly AsyncPreviewRequestCoordinator _assemblyExplorerCoordinator = new();
         private readonly AsyncPreviewRequestCoordinator _scriptUsageCoordinator = new();
         private readonly AnimationPreviewLoadCoordinator _animationCoordinator = new();
-        private readonly AssetNavigationHistory _navigationHistory = new();
+        private readonly AssetNavigationHistory _navigationHistory;
+        private PreviewCandidateItem[] _candidatesSnapshot = Array.Empty<PreviewCandidateItem>();
+        private int _disposed;
+
+        private PreviewSessionState _sessionState = PreviewSessionState.Idle;
+        private double _sessionProgressPercent;
+        private string _sessionStage = string.Empty;
+        private string _sessionProviderId = string.Empty;
+        private long _sessionEstimatedMemoryBytes;
+        private int _sessionDiagnosticCount;
 
         private long _previewVersion;
         private PreviewSurfaceKind _activeKind = PreviewSurfaceKind.None;
@@ -311,7 +330,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public const string DefaultScriptUsageHeader = "Used By (0)";
 
         public PreviewSessionViewModel(Action<Action>? dispatchToUi = null)
-            : this(dispatchToUi, dialogueCardBuilder: null, textureMipmap: null, textureArraySlice: null)
+            : this(dispatchToUi, dialogueCardBuilder: null, textureMipmap: null, textureArraySlice: null, navigationHistory: null)
         {
         }
 
@@ -319,10 +338,12 @@ namespace AssetStudio.Avalonia.ViewModels
             Action<Action>? dispatchToUi,
             Func<IReadOnlyList<TextAssetDialogueCard>, bool, IReadOnlyList<TextAssetDialogueCardViewModel>>? dialogueCardBuilder,
             TextureMipmapViewModel? textureMipmap,
-            TextureArraySliceViewModel? textureArraySlice)
+            TextureArraySliceViewModel? textureArraySlice,
+            AssetNavigationHistory? navigationHistory = null)
         {
             _dispatchToUi = dispatchToUi ?? (static action => action());
             _dialogueCardBuilder = dialogueCardBuilder;
+            _navigationHistory = navigationHistory ?? new AssetNavigationHistory();
             ShaderPreview = new ShaderPreviewViewModel(_dispatchToUi);
             ComputeShaderPreview = new ComputeShaderPreviewViewModel(_dispatchToUi);
             TextureMipmap = textureMipmap ?? new TextureMipmapViewModel();
@@ -357,6 +378,89 @@ namespace AssetStudio.Avalonia.ViewModels
         internal AnimationPreviewLoadCoordinator AnimationCoordinator => _animationCoordinator;
 
         public AssetNavigationHistory NavigationHistory => _navigationHistory;
+
+        public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        public PreviewSessionState SessionState
+        {
+            get => _sessionState;
+            private set => SetProperty(ref _sessionState, value);
+        }
+
+        public double SessionProgressPercent
+        {
+            get => _sessionProgressPercent;
+            private set => SetProperty(ref _sessionProgressPercent, value);
+        }
+
+        public string SessionStage
+        {
+            get => _sessionStage;
+            private set => SetProperty(ref _sessionStage, value ?? string.Empty);
+        }
+
+        public string SessionProviderId
+        {
+            get => _sessionProviderId;
+            private set => SetProperty(ref _sessionProviderId, value ?? string.Empty);
+        }
+
+        public long SessionEstimatedMemoryBytes
+        {
+            get => _sessionEstimatedMemoryBytes;
+            private set => SetProperty(ref _sessionEstimatedMemoryBytes, value);
+        }
+
+        public int SessionDiagnosticCount
+        {
+            get => _sessionDiagnosticCount;
+            private set => SetProperty(ref _sessionDiagnosticCount, value);
+        }
+
+        public void UpdateFromPreviewSession(PreviewSession? session)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            PreviewSessionState state;
+            double progressPercent;
+            string stage;
+            string providerId;
+            long estimatedMemoryBytes;
+            int diagnosticCount;
+
+            if (session == null)
+            {
+                state = PreviewSessionState.Idle;
+                progressPercent = 0.0;
+                stage = string.Empty;
+                providerId = string.Empty;
+                estimatedMemoryBytes = 0L;
+                diagnosticCount = 0;
+            }
+            else
+            {
+                state = session.State;
+                var progress = session.Progress;
+                progressPercent = progress.Percent;
+                stage = progress.Stage;
+                providerId = session.ActiveProviderId ?? string.Empty;
+                estimatedMemoryBytes = session.MemoryMetrics.TotalEstimatedBytes;
+                diagnosticCount = session.DiagnosticCount;
+            }
+
+            DispatchIfAlive(() =>
+            {
+                SessionState = state;
+                SessionProgressPercent = progressPercent;
+                SessionStage = stage;
+                SessionProviderId = providerId;
+                SessionEstimatedMemoryBytes = estimatedMemoryBytes;
+                SessionDiagnosticCount = diagnosticCount;
+            });
+        }
 
         public long CurrentPreviewRequestId => _previewCoordinator.CurrentRequestId;
 
@@ -502,12 +606,9 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _isPreviewEnabled, value) && !value)
                 {
-                    lock (_stateLock)
-                    {
-                        ClearMonoBehaviourTreeCore();
-                        ClearGameObjectInspectorCore();
-                        ClearComputeShaderPreviewCore();
-                    }
+                    ClearMonoBehaviourTreeCore();
+                    ClearGameObjectInspectorCore();
+                    ClearComputeShaderPreviewCore();
                 }
             }
         }
@@ -1362,10 +1463,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 var normalized = value ?? string.Empty;
                 if (SetProperty(ref _assemblyExplorerSearchText, normalized))
                 {
-                    lock (_stateLock)
-                    {
-                        ApplyAssemblyExplorerFilterCore();
-                    }
+                    ApplyAssemblyExplorerFilterCore();
                 }
             }
         }
@@ -1377,10 +1475,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _showGameAssembliesOnly, value))
                 {
-                    lock (_stateLock)
-                    {
-                        RebuildAssemblyFilterOptionsAndFilterCore();
-                    }
+                    RebuildAssemblyFilterOptionsAndFilterCore();
                 }
             }
         }
@@ -1392,10 +1487,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 if (SetProperty(ref _selectedAssemblyFilterOption, value))
                 {
-                    lock (_stateLock)
-                    {
-                        ApplyAssemblyExplorerFilterCore();
-                    }
+                    ApplyAssemblyExplorerFilterCore();
                 }
             }
         }
@@ -1513,6 +1605,79 @@ namespace AssetStudio.Avalonia.ViewModels
             Interlocked.Exchange(ref _previewVersion, externalVersion);
         }
 
+        private CancellationToken TryBeginRequest(AsyncPreviewRequestCoordinator coordinator, out long requestId)
+        {
+            if (IsDisposed)
+            {
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            try
+            {
+                return coordinator.BeginNewRequest(out requestId);
+            }
+            catch (ObjectDisposedException)
+            {
+                requestId = 0;
+                return CancelledToken;
+            }
+        }
+
+        private bool IsCoordinatorCurrent(
+            AsyncPreviewRequestCoordinator coordinator,
+            long requestId,
+            CancellationToken cancellationToken = default)
+        {
+            if (IsDisposed || cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            try
+            {
+                return coordinator.IsCurrent(requestId);
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        private void CancelCoordinatorSafely(AsyncPreviewRequestCoordinator coordinator)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            try
+            {
+                coordinator.CancelCurrent();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private void DispatchIfAlive(Action action)
+        {
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            _dispatchToUi(() =>
+            {
+                if (IsDisposed)
+                {
+                    return;
+                }
+
+                action();
+            });
+        }
+
         public CancellationToken BeginPreviewRequest(out long requestId)
         {
             return BeginPreviewRequest(out requestId, out _, loadingStatus: null);
@@ -1521,8 +1686,14 @@ namespace AssetStudio.Avalonia.ViewModels
         public CancellationToken BeginPreviewRequest(out long requestId, out long previewVersion, string? loadingStatus = null)
         {
             previewVersion = Interlocked.Read(ref _previewVersion);
-            var token = _previewCoordinator.BeginNewRequest(out requestId);
-            _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            var token = TryBeginRequest(_previewCoordinator, out requestId);
+            DispatchIfAlive(() =>
             {
                 IsLoading = true;
                 if (loadingStatus != null)
@@ -1535,13 +1706,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool IsPreviewRequestCurrent(long requestId, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested && _previewCoordinator.IsCurrent(requestId);
+            return IsCoordinatorCurrent(_previewCoordinator, requestId, cancellationToken);
         }
 
         public bool IsPreviewRequestCurrent(long requestId, long previewVersion, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested
-                && _previewCoordinator.IsCurrent(requestId)
+            return IsCoordinatorCurrent(_previewCoordinator, requestId, cancellationToken)
                 && Interlocked.Read(ref _previewVersion) == previewVersion;
         }
 
@@ -1550,25 +1720,43 @@ namespace AssetStudio.Avalonia.ViewModels
             Action<long, T>? onCompleted = null)
         {
             ArgumentNullException.ThrowIfNull(backgroundWork);
-            return await _previewCoordinator.RunLatestAsync(
-                backgroundWork,
-                (requestId, result) =>
-                {
-                    _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                return (false, 0, default);
+            }
+
+            try
+            {
+                return await _previewCoordinator.RunLatestAsync(
+                    backgroundWork,
+                    (requestId, result) =>
                     {
-                        if (_previewCoordinator.IsCurrent(requestId))
+                        DispatchIfAlive(() =>
                         {
-                            IsLoading = false;
-                            onCompleted?.Invoke(requestId, result);
-                        }
-                    });
-                }).ConfigureAwait(false);
+                            if (IsCoordinatorCurrent(_previewCoordinator, requestId))
+                            {
+                                IsLoading = false;
+                                onCompleted?.Invoke(requestId, result);
+                            }
+                        });
+                    }).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                return (false, 0, default);
+            }
         }
 
         public CancellationToken BeginDumpRequest(out long requestId, string? loadingText = "Loading dump...")
         {
-            var token = _dumpCoordinator.BeginNewRequest(out requestId);
-            _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            var token = TryBeginRequest(_dumpCoordinator, out requestId);
+            DispatchIfAlive(() =>
             {
                 IsDumpLoading = true;
                 if (loadingText != null)
@@ -1581,12 +1769,12 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool IsDumpRequestCurrent(long requestId, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested && _dumpCoordinator.IsCurrent(requestId);
+            return IsCoordinatorCurrent(_dumpCoordinator, requestId, cancellationToken);
         }
 
         public bool CompleteDumpRequest(long requestId, string? dumpText, string fallbackText = "No Dump Available", bool truncate = true)
         {
-            if (!_dumpCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_dumpCoordinator, requestId))
             {
                 return false;
             }
@@ -1595,9 +1783,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 ? TruncatePreviewText(dumpText, fallbackText)
                 : (dumpText ?? fallbackText);
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (_dumpCoordinator.IsCurrent(requestId))
+                if (IsCoordinatorCurrent(_dumpCoordinator, requestId))
                 {
                     DumpTextContent = finalText;
                     IsDumpLoading = false;
@@ -1608,15 +1796,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool FailDumpRequest(long requestId, string errorMessage)
         {
-            if (!_dumpCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_dumpCoordinator, requestId))
             {
                 return false;
             }
 
             var finalText = TruncatePreviewText(errorMessage, "Dump error");
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (_dumpCoordinator.IsCurrent(requestId))
+                if (IsCoordinatorCurrent(_dumpCoordinator, requestId))
                 {
                     DumpTextContent = finalText;
                     IsDumpLoading = false;
@@ -1630,27 +1818,51 @@ namespace AssetStudio.Avalonia.ViewModels
             Action<long, T>? onCompleted = null)
         {
             ArgumentNullException.ThrowIfNull(backgroundWork);
-            return await _dumpCoordinator.RunLatestAsync(
-                backgroundWork,
-                (requestId, result) =>
-                {
-                    _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                return (false, 0, default);
+            }
+
+            try
+            {
+                return await _dumpCoordinator.RunLatestAsync(
+                    backgroundWork,
+                    (requestId, result) =>
                     {
-                        if (_dumpCoordinator.IsCurrent(requestId))
+                        DispatchIfAlive(() =>
                         {
-                            IsDumpLoading = false;
-                            onCompleted?.Invoke(requestId, result);
-                        }
-                    });
-                }).ConfigureAwait(false);
+                            if (IsCoordinatorCurrent(_dumpCoordinator, requestId))
+                            {
+                                IsDumpLoading = false;
+                                onCompleted?.Invoke(requestId, result);
+                            }
+                        });
+                    }).ConfigureAwait(false);
+            }
+            catch (ObjectDisposedException)
+            {
+                return (false, 0, default);
+            }
         }
 
         public void CancelPendingPreview()
         {
-            _previewCoordinator.CancelCurrent();
-            _animationCoordinator.CancelCurrent();
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            CancelCoordinatorSafely(_previewCoordinator);
+            try
+            {
+                _animationCoordinator.CancelCurrent();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
             Interlocked.Increment(ref _previewVersion);
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
                 IsLoading = false;
             });
@@ -1658,8 +1870,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void CancelPendingDump()
         {
-            _dumpCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            CancelCoordinatorSafely(_dumpCoordinator);
+            DispatchIfAlive(() =>
             {
                 IsDumpLoading = false;
             });
@@ -1667,64 +1884,64 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public CancellationToken BeginReferencesRequest(out long requestId, AssetItem? targetAsset = null)
         {
-            var token = _referencesCoordinator.BeginNewRequest(out requestId);
+            if (IsDisposed)
+            {
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            var token = TryBeginRequest(_referencesCoordinator, out requestId);
             var generation = requestId;
             var title = targetAsset != null
                 ? $"{targetAsset.DisplayType}: {targetAsset.Name}"
                 : DefaultReferencesTargetTitle;
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    if (!_referencesCoordinator.IsCurrent(generation)) return;
-                    CloseReferenceBrowser();
-                    _allReferencedBy = Array.Empty<AssetReferenceItem>();
-                    _allReferences = Array.Empty<AssetReferenceItem>();
-                    FilteredReferencedByItems.Clear();
-                    FilteredReferencesItems.Clear();
-                    SelectedReferenceItem = null;
-                    HasReferencedByItems = false;
-                    HasReferencesItems = false;
-                    IsReferencesLoading = true;
-                    ReferencesTargetTitle = title;
-                    ReferencesHeaderSummary = "Scanning references...";
-                    HasNoReferences = false;
-                }
+                if (!IsCoordinatorCurrent(_referencesCoordinator, generation)) return;
+                CloseReferenceBrowser();
+                _allReferencedBy = Array.Empty<AssetReferenceItem>();
+                _allReferences = Array.Empty<AssetReferenceItem>();
+                FilteredReferencedByItems.Clear();
+                FilteredReferencesItems.Clear();
+                SelectedReferenceItem = null;
+                HasReferencedByItems = false;
+                HasReferencesItems = false;
+                IsReferencesLoading = true;
+                ReferencesTargetTitle = title;
+                ReferencesHeaderSummary = "Scanning references...";
+                HasNoReferences = false;
             });
             return token;
         }
 
         public bool IsReferencesRequestCurrent(long requestId, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested && _referencesCoordinator.IsCurrent(requestId);
+            return IsCoordinatorCurrent(_referencesCoordinator, requestId, cancellationToken);
         }
 
         public bool CompleteReferencesRequest(long requestId, AssetReferencesSnapshot snapshot)
         {
             ArgumentNullException.ThrowIfNull(snapshot);
-            if (!_referencesCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_referencesCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    _allReferencedBy = snapshot.ReferencedBy ?? Array.Empty<AssetReferenceItem>();
-                    _allReferences = snapshot.References ?? Array.Empty<AssetReferenceItem>();
-                    SelectedReferenceItem = null;
-                    IsReferencesLoading = false;
-                    ReferencesTargetTitle = !string.IsNullOrWhiteSpace(snapshot.TargetName)
-                        ? $"{AssetItem.GetCachedTypeString(snapshot.TargetType)}: {snapshot.TargetName}"
-                        : DefaultReferencesTargetTitle;
-                    ApplyReferencesFilterCore();
-                }
+                _allReferencedBy = snapshot.ReferencedBy ?? Array.Empty<AssetReferenceItem>();
+                _allReferences = snapshot.References ?? Array.Empty<AssetReferenceItem>();
+                SelectedReferenceItem = null;
+                IsReferencesLoading = false;
+                ReferencesTargetTitle = !string.IsNullOrWhiteSpace(snapshot.TargetName)
+                    ? $"{AssetItem.GetCachedTypeString(snapshot.TargetType)}: {snapshot.TargetName}"
+                    : DefaultReferencesTargetTitle;
+                ApplyReferencesFilterCore();
             });
             return true;
         }
@@ -1732,62 +1949,56 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool SetVisualReferencesSnapshot(long requestId, AssetVisualReferencesSnapshot visualSnapshot)
         {
             ArgumentNullException.ThrowIfNull(visualSnapshot);
-            if (!_referencesCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_referencesCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
+                DisposeVisualTextureCardsCore();
+                var cards = new List<VisualLinkedTextureCardViewModel>(visualSnapshot.LinkedTextures.Count);
+                for (int i = 0; i < visualSnapshot.LinkedTextures.Count; i++)
                 {
-                    DisposeVisualTextureCardsCore();
-                    var cards = new List<VisualLinkedTextureCardViewModel>(visualSnapshot.LinkedTextures.Count);
-                    for (int i = 0; i < visualSnapshot.LinkedTextures.Count; i++)
-                    {
-                        cards.Add(new VisualLinkedTextureCardViewModel(visualSnapshot.LinkedTextures[i]));
-                    }
-
-                    VisualLinkedTextures.ReplaceAll(cards);
-                    VisualOutfitTargets.ReplaceAll(visualSnapshot.LinkedOutfitTargets);
-                    _visualTexturesSectionTitle = string.IsNullOrWhiteSpace(visualSnapshot.LinkedTexturesSectionTitle)
-                        ? "Linked Textures"
-                        : visualSnapshot.LinkedTexturesSectionTitle;
-                    _visualOutfitsSectionTitle = string.IsNullOrWhiteSpace(visualSnapshot.LinkedOutfitsSectionTitle)
-                        ? "Used On Models / Outfits"
-                        : visualSnapshot.LinkedOutfitsSectionTitle;
-                    _exportableLinkedUniqueIds = visualSnapshot.ExportableLinkedUniqueIds ?? Array.Empty<string>();
-                    NotifyVisualReferencesChangedCore();
+                    cards.Add(new VisualLinkedTextureCardViewModel(visualSnapshot.LinkedTextures[i]));
                 }
+
+                VisualLinkedTextures.ReplaceAll(cards);
+                VisualOutfitTargets.ReplaceAll(visualSnapshot.LinkedOutfitTargets);
+                _visualTexturesSectionTitle = string.IsNullOrWhiteSpace(visualSnapshot.LinkedTexturesSectionTitle)
+                    ? "Linked Textures"
+                    : visualSnapshot.LinkedTexturesSectionTitle;
+                _visualOutfitsSectionTitle = string.IsNullOrWhiteSpace(visualSnapshot.LinkedOutfitsSectionTitle)
+                    ? "Used On Models / Outfits"
+                    : visualSnapshot.LinkedOutfitsSectionTitle;
+                _exportableLinkedUniqueIds = visualSnapshot.ExportableLinkedUniqueIds ?? Array.Empty<string>();
+                NotifyVisualReferencesChangedCore();
             });
             return true;
         }
 
         public void UpdateVisualTextureThumbnail(long requestId, int cardIndex, byte[]? pngBytes, string? resolutionText)
         {
-            if (!_referencesCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
             {
                 return;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_referencesCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
+                if ((uint)cardIndex < (uint)VisualLinkedTextures.Count)
                 {
-                    if ((uint)cardIndex < (uint)VisualLinkedTextures.Count)
-                    {
-                        VisualLinkedTextures[cardIndex].SetThumbnail(pngBytes, resolutionText);
-                    }
+                    VisualLinkedTextures[cardIndex].SetThumbnail(pngBytes, resolutionText);
                 }
             });
         }
@@ -1821,43 +2032,45 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool FailReferencesRequest(long requestId, string errorMessage)
         {
-            if (!_referencesCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_referencesCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_referencesCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    CloseReferenceBrowser();
-                    _allReferencedBy = Array.Empty<AssetReferenceItem>();
-                    _allReferences = Array.Empty<AssetReferenceItem>();
-                    SelectedReferenceItem = null;
-                    if (FilteredReferencedByItems.Count > 0) FilteredReferencedByItems.Clear();
-                    if (FilteredReferencesItems.Count > 0) FilteredReferencesItems.Clear();
-                    HasReferencedByItems = false;
-                    HasReferencesItems = false;
-                    HasNoReferences = false;
-                    IsReferencesLoading = false;
-                    ReferencedBySectionHeader = DefaultReferencedByHeader;
-                    ReferencesSectionHeader = DefaultReferencesHeader;
-                    ReferencesHeaderSummary = $"Error loading references: {errorMessage}";
-                }
+                CloseReferenceBrowser();
+                _allReferencedBy = Array.Empty<AssetReferenceItem>();
+                _allReferences = Array.Empty<AssetReferenceItem>();
+                SelectedReferenceItem = null;
+                if (FilteredReferencedByItems.Count > 0) FilteredReferencedByItems.Clear();
+                if (FilteredReferencesItems.Count > 0) FilteredReferencesItems.Clear();
+                HasReferencedByItems = false;
+                HasReferencesItems = false;
+                HasNoReferences = false;
+                IsReferencesLoading = false;
+                ReferencedBySectionHeader = DefaultReferencedByHeader;
+                ReferencesSectionHeader = DefaultReferencesHeader;
+                ReferencesHeaderSummary = $"Error loading references: {errorMessage}";
             });
             return true;
         }
 
         public void CancelPendingReferences()
         {
-            _referencePageCoordinator.CancelCurrent();
-            _referencesCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            CancelCoordinatorSafely(_referencePageCoordinator);
+            CancelCoordinatorSafely(_referencesCoordinator);
+            DispatchIfAlive(() =>
             {
                 IsReferencesLoading = false;
             });
@@ -1865,13 +2078,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ClearReferences()
         {
-            _referencesCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ClearReferencesCore();
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_referencesCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ClearReferencesCore();
             });
         }
 
@@ -1966,17 +2181,29 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void CancelPending()
         {
-            _previewCoordinator.CancelCurrent();
-            _dumpCoordinator.CancelCurrent();
-            _referencePageCoordinator.CancelCurrent();
-            _referencesCoordinator.CancelCurrent();
-            _inspectorCoordinator.CancelCurrent();
-            _scriptCoordinator.CancelCurrent();
-            _assemblyExplorerCoordinator.CancelCurrent();
-            _scriptUsageCoordinator.CancelCurrent();
-            _animationCoordinator.CancelCurrent();
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            CancelCoordinatorSafely(_previewCoordinator);
+            CancelCoordinatorSafely(_dumpCoordinator);
+            CancelCoordinatorSafely(_referencePageCoordinator);
+            CancelCoordinatorSafely(_referencesCoordinator);
+            CancelCoordinatorSafely(_inspectorCoordinator);
+            CancelCoordinatorSafely(_scriptCoordinator);
+            CancelCoordinatorSafely(_assemblyExplorerCoordinator);
+            CancelCoordinatorSafely(_scriptUsageCoordinator);
+            try
+            {
+                _animationCoordinator.CancelCurrent();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
             Interlocked.Increment(ref _previewVersion);
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
                 IsLoading = false;
                 IsDumpLoading = false;
@@ -1992,75 +2219,72 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public CancellationToken BeginScriptRequest(out long requestId, string? title = null)
         {
-            var token = _scriptCoordinator.BeginNewRequest(out requestId);
-            var effectiveTitle = !string.IsNullOrWhiteSpace(title) ? title! : "Loading script...";
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    IsScriptLoading = true;
-                    ScriptTitle = effectiveTitle;
-                    ScriptSummaryText = "Decompiling / resolving C# source...";
-                    ScriptDiagnosticText = string.Empty;
-                }
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            var token = TryBeginRequest(_scriptCoordinator, out requestId);
+            var effectiveTitle = !string.IsNullOrWhiteSpace(title) ? title! : "Loading script...";
+            DispatchIfAlive(() =>
+            {
+                IsScriptLoading = true;
+                ScriptTitle = effectiveTitle;
+                ScriptSummaryText = "Decompiling / resolving C# source...";
+                ScriptDiagnosticText = string.Empty;
             });
             return token;
         }
 
         public bool IsScriptRequestCurrent(long requestId, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested && _scriptCoordinator.IsCurrent(requestId);
+            return IsCoordinatorCurrent(_scriptCoordinator, requestId, cancellationToken);
         }
 
         public bool CompleteScriptRequest(long requestId, ScriptDecompilationResult result)
         {
             ArgumentNullException.ThrowIfNull(result);
-            if (!_scriptCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_scriptCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_scriptCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_scriptCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    ApplyScriptResultCore(result);
-                }
+                ApplyScriptResultCore(result);
             });
             return true;
         }
 
         public bool FailScriptRequest(long requestId, string errorMessage)
         {
-            if (!_scriptCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_scriptCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_scriptCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_scriptCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    IsScriptLoading = false;
-                    HasScriptSource = false;
-                    ScriptBackendBadge = "Error";
-                    ScriptSummaryText = "Failed to load script source.";
-                    ScriptDiagnosticText = errorMessage ?? "Unknown script decompilation error.";
-                    ScriptFullSourceCode = string.Empty;
-                    ScriptSourceCode = string.Empty;
-                    ScriptSearchMatchSummary = string.Empty;
-                    _scriptMethodSymbols = Array.Empty<ScriptMethodSymbol>();
-                }
+                IsScriptLoading = false;
+                HasScriptSource = false;
+                ScriptBackendBadge = "Error";
+                ScriptSummaryText = "Failed to load script source.";
+                ScriptDiagnosticText = errorMessage ?? "Unknown script decompilation error.";
+                ScriptFullSourceCode = string.Empty;
+                ScriptSourceCode = string.Empty;
+                ScriptSearchMatchSummary = string.Empty;
+                _scriptMethodSymbols = Array.Empty<ScriptMethodSymbol>();
             });
             return true;
         }
@@ -2068,50 +2292,59 @@ namespace AssetStudio.Avalonia.ViewModels
         public void ShowScriptResult(ScriptDecompilationResult result)
         {
             ArgumentNullException.ThrowIfNull(result);
-            _scriptCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ApplyScriptResultCore(result);
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_scriptCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ApplyScriptResultCore(result);
             });
         }
 
         public void ShowScriptAuditReport(Il2CppMetadataAuditReport report)
         {
             ArgumentNullException.ThrowIfNull(report);
-            _scriptCoordinator.CancelCurrent();
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            CancelCoordinatorSafely(_scriptCoordinator);
             var presentation = PreviewSessionFormattingService.FormatIl2CppAuditPresentation(report);
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    LastIl2CppAuditReport = report;
-                    Il2CppAuditSummaryBanner = report.ShortStatusBadge;
-                    IsScriptLoading = false;
-                    HasScriptSource = true;
-                    ScriptTitle = "IL2CPP Metadata Audit";
-                    ScriptSummaryText = presentation.SummaryLine;
-                    ScriptBackendBadge = report.ShortStatusBadge;
-                    ScriptDiagnosticText = presentation.DiagnosticText;
-                    ScriptAssemblyName = string.Empty;
-                    ScriptNamespace = string.Empty;
-                    ScriptClassName = "Il2CppMetadataAudit";
-                    _scriptMethodSymbols = Array.Empty<ScriptMethodSymbol>();
-                    ScriptFullSourceCode = presentation.FormattedSource;
-                    ApplyScriptSearchCore();
-                    ClearScriptUsagesCore();
-                    ActiveRightTab = RightPanelTab.Script;
-                }
+                LastIl2CppAuditReport = report;
+                Il2CppAuditSummaryBanner = report.ShortStatusBadge;
+                IsScriptLoading = false;
+                HasScriptSource = true;
+                ScriptTitle = "IL2CPP Metadata Audit";
+                ScriptSummaryText = presentation.SummaryLine;
+                ScriptBackendBadge = report.ShortStatusBadge;
+                ScriptDiagnosticText = presentation.DiagnosticText;
+                ScriptAssemblyName = string.Empty;
+                ScriptNamespace = string.Empty;
+                ScriptClassName = "Il2CppMetadataAudit";
+                _scriptMethodSymbols = Array.Empty<ScriptMethodSymbol>();
+                ScriptFullSourceCode = presentation.FormattedSource;
+                ApplyScriptSearchCore();
+                ClearScriptUsagesCore();
+                ActiveRightTab = RightPanelTab.Script;
             });
         }
 
         public void CancelPendingScript()
         {
-            _scriptCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                return;
+            }
+
+            CancelCoordinatorSafely(_scriptCoordinator);
+            DispatchIfAlive(() =>
             {
                 IsScriptLoading = false;
             });
@@ -2119,13 +2352,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ClearScript()
         {
-            _scriptCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ClearScriptCore();
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_scriptCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ClearScriptCore();
             });
         }
 
@@ -2179,65 +2414,62 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public CancellationToken BeginAssemblyExplorerLoad(out long requestId)
         {
-            var token = _assemblyExplorerCoordinator.BeginNewRequest(out requestId);
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    IsAssemblyExplorerLoading = true;
-                    AssemblyExplorerStatusText = "Scanning managed assemblies...";
-                }
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            var token = TryBeginRequest(_assemblyExplorerCoordinator, out requestId);
+            DispatchIfAlive(() =>
+            {
+                IsAssemblyExplorerLoading = true;
+                AssemblyExplorerStatusText = "Scanning managed assemblies...";
             });
             return token;
         }
 
         public bool IsAssemblyExplorerRequestCurrent(long requestId, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested && _assemblyExplorerCoordinator.IsCurrent(requestId);
+            return IsCoordinatorCurrent(_assemblyExplorerCoordinator, requestId, cancellationToken);
         }
 
         public bool CompleteAssemblyExplorerLoad(long requestId, AssemblyCatalogSnapshot catalog)
         {
             ArgumentNullException.ThrowIfNull(catalog);
-            if (!_assemblyExplorerCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_assemblyExplorerCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_assemblyExplorerCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_assemblyExplorerCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    ApplyAssemblyCatalogCore(catalog);
-                }
+                ApplyAssemblyCatalogCore(catalog);
             });
             return true;
         }
 
         public bool FailAssemblyExplorerLoad(long requestId, string errorMessage)
         {
-            if (!_assemblyExplorerCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_assemblyExplorerCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_assemblyExplorerCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_assemblyExplorerCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    IsAssemblyExplorerLoading = false;
-                    AssemblyExplorerStatusText = $"Assembly scan error: {errorMessage}";
-                }
+                IsAssemblyExplorerLoading = false;
+                AssemblyExplorerStatusText = $"Assembly scan error: {errorMessage}";
             });
             return true;
         }
@@ -2245,25 +2477,29 @@ namespace AssetStudio.Avalonia.ViewModels
         public void SetAssemblyCatalog(AssemblyCatalogSnapshot catalog)
         {
             ArgumentNullException.ThrowIfNull(catalog);
-            _assemblyExplorerCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ApplyAssemblyCatalogCore(catalog);
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_assemblyExplorerCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ApplyAssemblyCatalogCore(catalog);
             });
         }
 
         public void ClearAssemblyExplorer()
         {
-            _assemblyExplorerCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ClearAssemblyExplorerCore();
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_assemblyExplorerCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ClearAssemblyExplorerCore();
             });
         }
 
@@ -2348,42 +2584,42 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public CancellationToken BeginScriptUsageRequest(out long requestId)
         {
-            var token = _scriptUsageCoordinator.BeginNewRequest(out requestId);
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    IsScriptUsageLoading = true;
-                    ScriptUsageHeaderText = "Used By (scanning...)";
-                }
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            var token = TryBeginRequest(_scriptUsageCoordinator, out requestId);
+            DispatchIfAlive(() =>
+            {
+                IsScriptUsageLoading = true;
+                ScriptUsageHeaderText = "Used By (scanning...)";
             });
             return token;
         }
 
         public bool IsScriptUsageRequestCurrent(long requestId, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested && _scriptUsageCoordinator.IsCurrent(requestId);
+            return IsCoordinatorCurrent(_scriptUsageCoordinator, requestId, cancellationToken);
         }
 
         public bool CompleteScriptUsageRequest(long requestId, ScriptUsageLookupResult result)
         {
             ArgumentNullException.ThrowIfNull(result);
-            if (!_scriptUsageCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_scriptUsageCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_scriptUsageCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_scriptUsageCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    ApplyScriptUsagesCore(result);
-                }
+                ApplyScriptUsagesCore(result);
             });
             return true;
         }
@@ -2391,25 +2627,29 @@ namespace AssetStudio.Avalonia.ViewModels
         public void ShowScriptUsages(ScriptUsageLookupResult result)
         {
             ArgumentNullException.ThrowIfNull(result);
-            _scriptUsageCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ApplyScriptUsagesCore(result);
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_scriptUsageCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ApplyScriptUsagesCore(result);
             });
         }
 
         public void ClearScriptUsages()
         {
-            _scriptUsageCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ClearScriptUsagesCore();
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_scriptUsageCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ClearScriptUsagesCore();
             });
         }
 
@@ -2454,47 +2694,49 @@ namespace AssetStudio.Avalonia.ViewModels
             string? displayJsonText = null)
         {
             ArgumentNullException.ThrowIfNull(treeResult);
+            if (IsDisposed)
+            {
+                return;
+            }
+
             var fullJson = fullJsonText ?? string.Empty;
             var displayJson = displayJsonText ?? TruncatePreviewText(fullJson);
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
+                ClearGameObjectInspectorCore();
+                ClearComputeShaderPreviewCore();
+                ActiveKind = PreviewSurfaceKind.MonoBehaviour;
+                if (asset != null)
                 {
-                    ClearGameObjectInspectorCore();
-                    ClearComputeShaderPreviewCore();
-                    ActiveKind = PreviewSurfaceKind.MonoBehaviour;
-                    if (asset != null)
-                    {
-                        ActiveAsset = asset;
-                    }
-
-                    var title = !string.IsNullOrWhiteSpace(treeResult.ScriptTitle)
-                        ? treeResult.ScriptTitle
-                        : (asset?.Name ?? "MonoBehaviour");
-                    PreviewTitle = title;
-                    MonoBehaviourScriptTitle = title;
-                    MonoBehaviourSummaryText = treeResult.SummaryText ?? string.Empty;
-                    MonoBehaviourPPtrCount = treeResult.PPtrCount;
-                    MonoBehaviourFullJsonText = fullJson;
-                    MonoBehaviourJsonText = displayJson;
-                    HasDialoguePreview = false;
-                    IsDialogueCardsVisible = false;
-                    TextContent = displayJson;
-
-                    _allMonoBehaviourTreeRoots = treeResult.Roots ?? Array.Empty<AssetPropertyNode>();
-                    SetProperty(ref _monoBehaviourFilterText, string.Empty, nameof(MonoBehaviourFilterText));
-                    IsMonoBehaviourJsonMode = false;
-                    HasMonoBehaviourTree = true;
-                    MonoBehaviourTreeRoots.ReplaceAll(_allMonoBehaviourTreeRoots);
-                    IsLoading = false;
+                    ActiveAsset = asset;
                 }
+
+                var title = !string.IsNullOrWhiteSpace(treeResult.ScriptTitle)
+                    ? treeResult.ScriptTitle
+                    : (asset?.Name ?? "MonoBehaviour");
+                PreviewTitle = title;
+                MonoBehaviourScriptTitle = title;
+                MonoBehaviourSummaryText = treeResult.SummaryText ?? string.Empty;
+                MonoBehaviourPPtrCount = treeResult.PPtrCount;
+                MonoBehaviourFullJsonText = fullJson;
+                MonoBehaviourJsonText = displayJson;
+                HasDialoguePreview = false;
+                IsDialogueCardsVisible = false;
+                TextContent = displayJson;
+
+                _allMonoBehaviourTreeRoots = treeResult.Roots ?? Array.Empty<AssetPropertyNode>();
+                SetProperty(ref _monoBehaviourFilterText, string.Empty, nameof(MonoBehaviourFilterText));
+                IsMonoBehaviourJsonMode = false;
+                HasMonoBehaviourTree = true;
+                MonoBehaviourTreeRoots.ReplaceAll(_allMonoBehaviourTreeRoots);
+                IsLoading = false;
             });
         }
 
         public void SetMonoBehaviourViewMode(bool jsonMode)
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
                 IsMonoBehaviourJsonMode = jsonMode;
             });
@@ -2509,7 +2751,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ExpandAllMonoBehaviourNodes()
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
                 MonoBehaviourTreeBuilder.SetExpandedRecursive(MonoBehaviourTreeRoots, isExpanded: true);
             });
@@ -2517,7 +2759,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void CollapseAllMonoBehaviourNodes()
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
                 MonoBehaviourTreeBuilder.SetExpandedRecursive(MonoBehaviourTreeRoots, isExpanded: false);
             });
@@ -2525,12 +2767,9 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ClearMonoBehaviourTree()
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    ClearMonoBehaviourTreeCore();
-                }
+                ClearMonoBehaviourTreeCore();
             });
         }
 
@@ -2571,8 +2810,14 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public CancellationToken BeginGameObjectInspectorRequest(out long requestId)
         {
-            var token = _inspectorCoordinator.BeginNewRequest(out requestId);
-            _dispatchToUi(() =>
+            if (IsDisposed)
+            {
+                requestId = 0;
+                return CancelledToken;
+            }
+
+            var token = TryBeginRequest(_inspectorCoordinator, out requestId);
+            DispatchIfAlive(() =>
             {
                 IsGameObjectInspectorLoading = true;
             });
@@ -2581,28 +2826,25 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public bool IsGameObjectInspectorRequestCurrent(long requestId, CancellationToken cancellationToken = default)
         {
-            return !cancellationToken.IsCancellationRequested && _inspectorCoordinator.IsCurrent(requestId);
+            return IsCoordinatorCurrent(_inspectorCoordinator, requestId, cancellationToken);
         }
 
         public bool CompleteGameObjectInspectorRequest(long requestId, GameObjectInspectorSnapshot snapshot)
         {
             ArgumentNullException.ThrowIfNull(snapshot);
-            if (!_inspectorCoordinator.IsCurrent(requestId))
+            if (!IsCoordinatorCurrent(_inspectorCoordinator, requestId))
             {
                 return false;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                if (!_inspectorCoordinator.IsCurrent(requestId))
+                if (!IsCoordinatorCurrent(_inspectorCoordinator, requestId))
                 {
                     return;
                 }
 
-                lock (_stateLock)
-                {
-                    ApplyGameObjectInspectorCore(snapshot);
-                }
+                ApplyGameObjectInspectorCore(snapshot);
             });
             return true;
         }
@@ -2610,25 +2852,29 @@ namespace AssetStudio.Avalonia.ViewModels
         public void ShowGameObjectInspector(GameObjectInspectorSnapshot snapshot)
         {
             ArgumentNullException.ThrowIfNull(snapshot);
-            _inspectorCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ApplyGameObjectInspectorCore(snapshot);
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_inspectorCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ApplyGameObjectInspectorCore(snapshot);
             });
         }
 
         public void ClearGameObjectInspector()
         {
-            _inspectorCoordinator.CancelCurrent();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ClearGameObjectInspectorCore();
-                }
+                return;
+            }
+
+            CancelCoordinatorSafely(_inspectorCoordinator);
+            DispatchIfAlive(() =>
+            {
+                ClearGameObjectInspectorCore();
             });
         }
 
@@ -2719,20 +2965,20 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ClearNavigationHistory()
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    ClearNavigationHistoryCore();
-                }
+                ClearNavigationHistoryCore();
             });
         }
 
         private void ClearNavigationHistoryCore()
         {
-            if (_navigationHistory.Count > 0)
+            lock (_stateLock)
             {
-                _navigationHistory.Clear();
+                if (_navigationHistory.Count > 0)
+                {
+                    _navigationHistory.Clear();
+                }
             }
 
             SyncNavigationHistoryStateCore();
@@ -2740,23 +2986,32 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void SyncNavigationHistoryState()
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    SyncNavigationHistoryStateCore();
-                }
+                SyncNavigationHistoryStateCore();
             });
         }
 
         private void SyncNavigationHistoryStateCore()
         {
-            CanNavigateBack = _navigationHistory.CanGoBack;
-            CanNavigateForward = _navigationHistory.CanGoForward;
+            bool canGoBack;
+            bool canGoForward;
+            AssetNavigationEntry? prevEntry;
+            AssetNavigationEntry? nextEntry;
+            lock (_stateLock)
+            {
+                canGoBack = _navigationHistory.CanGoBack;
+                canGoForward = _navigationHistory.CanGoForward;
+                prevEntry = _navigationHistory.PreviousEntry;
+                nextEntry = _navigationHistory.NextEntry;
+            }
+
+            CanNavigateBack = canGoBack;
+            CanNavigateForward = canGoForward;
 
             var (backTooltip, forwardTooltip) = PreviewSessionFormattingService.FormatNavigationTooltips(
-                _navigationHistory.PreviousEntry,
-                _navigationHistory.NextEntry,
+                prevEntry,
+                nextEntry,
                 DefaultNavigateBackTooltip,
                 DefaultNavigateForwardTooltip);
             NavigateBackTooltip = backTooltip;
@@ -2772,38 +3027,32 @@ namespace AssetStudio.Avalonia.ViewModels
             Func<string, string, Task>? exportFileAction = null)
         {
             ArgumentNullException.ThrowIfNull(report);
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
+                ClearGameObjectInspectorCore();
+                ClearMonoBehaviourTreeCore();
+                HasDialoguePreview = false;
+                IsDialogueCardsVisible = false;
+                ActiveKind = PreviewSurfaceKind.ComputeShader;
+                if (asset != null)
                 {
-                    ClearGameObjectInspectorCore();
-                    ClearMonoBehaviourTreeCore();
-                    HasDialoguePreview = false;
-                    IsDialogueCardsVisible = false;
-                    ActiveKind = PreviewSurfaceKind.ComputeShader;
-                    if (asset != null)
-                    {
-                        ActiveAsset = asset;
-                    }
-
-                    PreviewTitle = asset != null
-                        ? $"{asset.DisplayType}: {asset.Name}"
-                        : $"ComputeShader: {report.Name}";
-                    ComputeShaderPreview.Load(report, copyTextAction, exportFileAction);
-                    IsComputeShaderPreviewVisible = true;
-                    IsLoading = false;
+                    ActiveAsset = asset;
                 }
+
+                PreviewTitle = asset != null
+                    ? $"{asset.DisplayType}: {asset.Name}"
+                    : $"ComputeShader: {report.Name}";
+                ComputeShaderPreview.Load(report, copyTextAction, exportFileAction);
+                IsComputeShaderPreviewVisible = true;
+                IsLoading = false;
             });
         }
 
         public void ClearComputeShaderPreview()
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    ClearComputeShaderPreviewCore();
-                }
+                ClearComputeShaderPreviewCore();
             });
         }
 
@@ -2821,19 +3070,16 @@ namespace AssetStudio.Avalonia.ViewModels
             bool isLoading = false,
             string? loadingStatusText = null)
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
+                ClearGameObjectInspectorCore();
+                if (kind != PreviewSurfaceKind.MonoBehaviour)
                 {
-                    ClearGameObjectInspectorCore();
-                    if (kind != PreviewSurfaceKind.MonoBehaviour)
-                    {
-                        ClearMonoBehaviourTreeCore();
-                    }
-                    if (kind != PreviewSurfaceKind.ComputeShader)
-                    {
-                        ClearComputeShaderPreviewCore();
-                    }
+                    ClearMonoBehaviourTreeCore();
+                }
+                if (kind != PreviewSurfaceKind.ComputeShader)
+                {
+                    ClearComputeShaderPreviewCore();
                 }
 
                 ActiveKind = kind;
@@ -2882,14 +3128,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 ? TruncatePreviewText(text, fallbackText)
                 : (text ?? fallbackText);
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    ClearGameObjectInspectorCore();
-                    ClearMonoBehaviourTreeCore();
-                    ClearComputeShaderPreviewCore();
-                }
+                ClearGameObjectInspectorCore();
+                ClearMonoBehaviourTreeCore();
+                ClearComputeShaderPreviewCore();
 
                 ActiveKind = kind;
                 if (asset != null)
@@ -2922,14 +3165,11 @@ namespace AssetStudio.Avalonia.ViewModels
             string? detailsText = null)
         {
             var cardList = cards ?? Array.Empty<TextAssetDialogueCardViewModel>();
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    ClearGameObjectInspectorCore();
-                    ClearMonoBehaviourTreeCore();
-                    ClearComputeShaderPreviewCore();
-                }
+                ClearGameObjectInspectorCore();
+                ClearMonoBehaviourTreeCore();
+                ClearComputeShaderPreviewCore();
 
                 ActiveKind = PreviewSurfaceKind.Text;
                 ActiveAsset = asset;
@@ -3140,25 +3380,23 @@ namespace AssetStudio.Avalonia.ViewModels
             PreviewCandidateItem? selectedCandidate = null,
             string label = DefaultCandidateLabel)
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
+                var items = candidates ?? Array.Empty<PreviewCandidateItem>();
+                if (items.Count == 0)
                 {
-                    var items = candidates ?? Array.Empty<PreviewCandidateItem>();
-                    if (items.Count == 0)
-                    {
-                        ClearCandidatesCore();
-                        return;
-                    }
-
-                    CandidateSelectorLabel = string.IsNullOrWhiteSpace(label) ? DefaultCandidateLabel : label;
-                    PreviewCandidates.ReplaceAll(items);
-                    HasCandidates = PreviewCandidates.Count > 0;
-
-                    SelectedPreviewCandidate = PreviewSessionFormattingService.ResolveSelectedCandidate(
-                        PreviewCandidates,
-                        selectedCandidate);
+                    ClearCandidatesCore();
+                    return;
                 }
+
+                CandidateSelectorLabel = string.IsNullOrWhiteSpace(label) ? DefaultCandidateLabel : label;
+                PreviewCandidates.ReplaceAll(items);
+                UpdateCandidatesSnapshotCore();
+                HasCandidates = PreviewCandidates.Count > 0;
+
+                SelectedPreviewCandidate = PreviewSessionFormattingService.ResolveSelectedCandidate(
+                    PreviewCandidates,
+                    selectedCandidate);
             });
         }
 
@@ -3169,42 +3407,46 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
+                PreviewCandidates.AddRange(candidates);
+                UpdateCandidatesSnapshotCore();
+                HasCandidates = PreviewCandidates.Count > 0;
+                if (_selectedPreviewCandidate == null && PreviewCandidates.Count > 0)
                 {
-                    PreviewCandidates.AddRange(candidates);
-                    HasCandidates = PreviewCandidates.Count > 0;
-                    if (_selectedPreviewCandidate == null && PreviewCandidates.Count > 0)
-                    {
-                        SelectedPreviewCandidate = PreviewCandidates[0];
-                    }
+                    SelectedPreviewCandidate = PreviewCandidates[0];
                 }
             });
         }
 
         public bool SelectCandidateAt(int index)
         {
+            if (IsDisposed)
+            {
+                return false;
+            }
+
+            PreviewCandidateItem candidate;
             lock (_stateLock)
             {
-                if ((uint)index >= (uint)PreviewCandidates.Count)
+                var snapshot = _candidatesSnapshot;
+                if ((uint)index >= (uint)snapshot.Length)
                 {
                     return false;
                 }
 
-                SelectedPreviewCandidate = PreviewCandidates[index];
-                return true;
+                candidate = snapshot[index];
             }
+
+            SelectedPreviewCandidate = candidate;
+            return true;
         }
 
         public void ClearCandidates()
         {
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
-                lock (_stateLock)
-                {
-                    ClearCandidatesCore();
-                }
+                ClearCandidatesCore();
             });
         }
 
@@ -3216,8 +3458,28 @@ namespace AssetStudio.Avalonia.ViewModels
                 PreviewCandidates.Clear();
             }
 
+            lock (_stateLock)
+            {
+                _candidatesSnapshot = Array.Empty<PreviewCandidateItem>();
+            }
+
             HasCandidates = false;
             CandidateSelectorLabel = DefaultCandidateLabel;
+        }
+
+        private void UpdateCandidatesSnapshotCore()
+        {
+            var count = PreviewCandidates.Count;
+            var snapshot = count == 0 ? Array.Empty<PreviewCandidateItem>() : new PreviewCandidateItem[count];
+            for (int i = 0; i < count; i++)
+            {
+                snapshot[i] = PreviewCandidates[i];
+            }
+
+            lock (_stateLock)
+            {
+                _candidatesSnapshot = snapshot;
+            }
         }
 
         public void UpdateCacheBadge(bool fromCache, string? sourceKind = null, bool materialsLoading = false)
@@ -3225,7 +3487,7 @@ namespace AssetStudio.Avalonia.ViewModels
             var badgeText = PreviewCacheBadgeFormatter.Format(fromCache, sourceKind, materialsLoading);
             var isVisible = PreviewCacheBadgeFormatter.ShouldShow(fromCache, materialsLoading);
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
                 LastPreviewWasFromCache = fromCache;
                 LastPreviewSourceKind = sourceKind;
@@ -3246,7 +3508,7 @@ namespace AssetStudio.Avalonia.ViewModels
             var tooltipText = diagnostic?.BuildTooltip() ?? string.Empty;
             var isVisible = !string.IsNullOrWhiteSpace(badgeText);
 
-            _dispatchToUi(() =>
+            DispatchIfAlive(() =>
             {
                 ShaderPreviewDiagnostic = diagnostic;
                 ShaderPreviewModeBadgeText = badgeText;
@@ -3262,34 +3524,38 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void ClearPreview(string placeholderTitle = DefaultPlaceholderTitle)
         {
-            CancelPendingPreview();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    ResetPreviewPayloadCore(placeholderTitle ?? DefaultPlaceholderTitle);
-                }
+                return;
+            }
+
+            CancelPendingPreview();
+            DispatchIfAlive(() =>
+            {
+                ResetPreviewPayloadCore(placeholderTitle ?? DefaultPlaceholderTitle);
             });
         }
 
         public void Reset()
         {
-            CancelPending();
-            _dispatchToUi(() =>
+            if (IsDisposed)
             {
-                lock (_stateLock)
-                {
-                    IsPreviewEnabled = true;
-                    IsDisplayInfoEnabled = true;
-                    DumpTextContent = string.Empty;
-                    IsDumpLoading = false;
-                    ActiveRightTab = RightPanelTab.Preview;
-                    ClearReferencesCore();
-                    ClearNavigationHistoryCore();
-                    ClearScriptCore();
-                    ClearAssemblyExplorerCore();
-                    ResetPreviewPayloadCore(DefaultPlaceholderTitle);
-                }
+                return;
+            }
+
+            CancelPending();
+            DispatchIfAlive(() =>
+            {
+                IsPreviewEnabled = true;
+                IsDisplayInfoEnabled = true;
+                DumpTextContent = string.Empty;
+                IsDumpLoading = false;
+                ActiveRightTab = RightPanelTab.Preview;
+                ClearReferencesCore();
+                ClearNavigationHistoryCore();
+                ClearScriptCore();
+                ClearAssemblyExplorerCore();
+                ResetPreviewPayloadCore(DefaultPlaceholderTitle);
             });
         }
 
@@ -3337,10 +3603,21 @@ namespace AssetStudio.Avalonia.ViewModels
             ShaderPreviewModeBadgeText = string.Empty;
             ShaderPreviewModeTooltip = string.Empty;
             IsShaderPreviewModeBadgeVisible = false;
+            SessionState = PreviewSessionState.Idle;
+            SessionProgressPercent = 0.0;
+            SessionStage = string.Empty;
+            SessionProviderId = string.Empty;
+            SessionEstimatedMemoryBytes = 0L;
+            SessionDiagnosticCount = 0;
         }
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            {
+                return;
+            }
+
             DisposeVisualTextureCardsCore();
             TextureMipmap.ExportAllMipsHandler = null;
             TextureMipmap.ExportHdrExrHandler = null;

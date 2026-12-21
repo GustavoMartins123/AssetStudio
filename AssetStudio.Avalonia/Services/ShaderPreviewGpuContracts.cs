@@ -770,6 +770,7 @@ internal interface IShaderPreviewDevice : IDisposable
     GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride);
     void DestroyComputeBuffer(GpuComputeBufferHandle buffer) { }
     GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride);
+    void DestroyAppendBuffer(GpuAppendBufferHandle buffer) { }
     GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount) =>
         throw new NotSupportedException($"{BackendName} does not support indirect draw argument buffers.");
     void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data) =>
@@ -789,6 +790,7 @@ internal interface IShaderPreviewDevice : IDisposable
     GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc);
     void DestroyGraphicsPipeline(GpuGraphicsPipelineHandle pipeline) { }
     GpuComputePipelineHandle CreateComputePipeline(PreviewComputePipelineDesc desc);
+    void DestroyComputePipeline(GpuComputePipelineHandle pipeline) { }
 
     void ClearBindings();
     void ClearFrame(GpuTextureHandle colorTarget, GpuTextureHandle depthTarget, int size, bool showBackgroundPattern,

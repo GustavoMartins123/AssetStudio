@@ -2571,6 +2571,65 @@ internal sealed unsafe partial class OpenGlPreviewDevice : IShaderPreviewDevice
         }
     }
 
+    public void DestroyComputeBuffer(GpuComputeBufferHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_computeBuffers.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        if (resource.TboTexture != 0)
+        {
+            _gl.DeleteTexture(resource.TboTexture);
+        }
+        if (resource.GlBuffer != 0)
+        {
+            _gl.DeleteBuffer(resource.GlBuffer);
+        }
+    }
+
+    public void DestroyAppendBuffer(GpuAppendBufferHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_appendBuffers.Remove(handle.Id, out var resource))
+        {
+            return;
+        }
+
+        if (_activeAppendTarget.Equals(handle))
+        {
+            _activeAppendTarget = default;
+        }
+        if (resource.CounterBuffer != 0)
+        {
+            _gl.DeleteBuffer(resource.CounterBuffer);
+        }
+        if (resource.DataBuffer != 0)
+        {
+            _gl.DeleteBuffer(resource.DataBuffer);
+        }
+    }
+
+    public void DestroyComputePipeline(GpuComputePipelineHandle handle)
+    {
+        if (_disposed || !handle.IsValid || !_computePipelines.Remove(handle.Id, out var pipeline))
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_activeComputePipeline, pipeline))
+        {
+            _activeComputePipeline = null;
+        }
+        foreach (var variant in pipeline.CompiledVariants.Values)
+        {
+            if (variant.Program != 0)
+            {
+                _gl.DeleteProgram(variant.Program);
+            }
+        }
+        pipeline.CompiledVariants.Clear();
+    }
+
     public void DestroyTexture(GpuTextureHandle handle)
     {
         if (_disposed || !handle.IsValid || !_textures.Remove(handle.Id, out var resource))

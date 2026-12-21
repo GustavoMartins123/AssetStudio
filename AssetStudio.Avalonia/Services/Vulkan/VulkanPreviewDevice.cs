@@ -160,6 +160,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         Texture,
         Sampler,
         GraphicsPipeline,
+        ComputePipeline,
         Framebuffer
     }
 
@@ -171,11 +172,12 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         public VulkanMemoryAllocation Allocation { get; init; }
         public VkTextureResource? Texture { get; init; }
         public VkGraphicsPipelineResource? GraphicsPipeline { get; init; }
+        public VkComputePipelineResource? ComputePipeline { get; init; }
     }
 
     private readonly List<DeferredDestroyEntry> _deferredDestroys = new();
     private readonly List<VkTextureResource> _texturesWithPendingClear = new();
-    private readonly uint[] _shadowDynamicOffsets = new uint[32];
+    private uint[] _shadowDynamicOffsets = new uint[32];
     private int _shadowDynamicOffsetCount;
     private uint[] _scratchDynamicOffsets = new uint[32];
     private VkImageMemoryBarrier[] _scratchImageBarriers = new VkImageMemoryBarrier[32];
@@ -218,7 +220,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
     private readonly ulong[] _shadowVertexBuffers = new ulong[8];
     private readonly ulong[] _shadowVertexOffsets = new ulong[8];
     private int _shadowVertexCount;
-    private readonly ulong[] _shadowDescriptorSets = new ulong[32];
+    private ulong[] _shadowDescriptorSets = new ulong[32];
     private ulong _shadowDescriptorPipelineLayout;
     private int _shadowDescriptorSetCount;
     private ulong _shadowDescriptorPipeline;
@@ -710,6 +712,9 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
             case DeferredDestroyKind.GraphicsPipeline:
                 if (entry.GraphicsPipeline != null) DestroyGraphicsPipelineResources(entry.GraphicsPipeline);
                 break;
+            case DeferredDestroyKind.ComputePipeline:
+                if (entry.ComputePipeline != null) DestroyComputePipelineResources(entry.ComputePipeline);
+                break;
             case DeferredDestroyKind.Framebuffer:
                 if (entry.Handle != 0) _dev.DestroyFramebuffer(_context.Device, entry.Handle, null);
                 break;
@@ -735,6 +740,21 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         {
             if (st.Module != 0) _dev.DestroyShaderModule(_context.Device, st.Module, null);
         }
+    }
+
+    private void DestroyComputePipelineResources(VkComputePipelineResource cp)
+    {
+        foreach (var pbs in cp.PersistentBindlessSets)
+        {
+            if (pbs != null) _context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+        }
+        if (cp.Pipeline != 0) _dev.DestroyPipeline(_context.Device, cp.Pipeline, null);
+        if (cp.PipelineLayout != 0) _dev.DestroyPipelineLayout(_context.Device, cp.PipelineLayout, null);
+        foreach (ulong dsl in cp.SetLayouts)
+        {
+            if (dsl != 0) _dev.DestroyDescriptorSetLayout(_context.Device, dsl, null);
+        }
+        if (cp.Stage.Module != 0) _dev.DestroyShaderModule(_context.Device, cp.Stage.Module, null);
     }
 
     private void MaterializeAllPendingClears()
@@ -1556,6 +1576,32 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         };
         _appendBuffers.Add(id, res);
         return new GpuAppendBufferHandle(id);
+    }
+
+    public void DestroyAppendBuffer(GpuAppendBufferHandle handle)
+    {
+        WaitForCompute();
+        if (_disposed || !handle.IsValid || !_appendBuffers.Remove(handle.Id, out var res))
+        {
+            return;
+        }
+        InvalidatePersistentBindlessBuffer(res.DataBuffer);
+        InvalidatePersistentBindlessBuffer(res.CounterBuffer);
+        EnqueueDeferredDestroy(new DeferredDestroyEntry
+        {
+            Kind = DeferredDestroyKind.Buffer,
+            LastUsedBatchSeq = res.LastUsedInBatchSeq,
+            Handle = res.DataBuffer,
+            Allocation = res.DataAllocation
+        });
+        EnqueueDeferredDestroy(new DeferredDestroyEntry
+        {
+            Kind = DeferredDestroyKind.Buffer,
+            LastUsedBatchSeq = res.LastUsedInBatchSeq,
+            Handle = res.CounterBuffer,
+            Allocation = res.CounterAllocation
+        });
+        _bindingGeneration++;
     }
 
     internal byte[] ReadComputeBuffer(GpuComputeBufferHandle handle)
@@ -4292,23 +4338,37 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 _shadowDynamicOffsetCount != dynamicOffsetCount;
             if (!bindDescriptors)
             {
-                for (int i = 0; i < descriptorSetCount; i++)
+                if (_shadowDescriptorSets.Length < descriptorSetCount)
                 {
-                    if (_shadowDescriptorSets[i] != descriptorSets[i])
+                    bindDescriptors = true;
+                }
+                else
+                {
+                    for (int i = 0; i < descriptorSetCount; i++)
                     {
-                        bindDescriptors = true;
-                        break;
+                        if (_shadowDescriptorSets[i] != descriptorSets[i])
+                        {
+                            bindDescriptors = true;
+                            break;
+                        }
                     }
                 }
             }
             if (!bindDescriptors)
             {
-                for (int i = 0; i < dynamicOffsetCount; i++)
+                if (_shadowDynamicOffsets.Length < dynamicOffsetCount)
                 {
-                    if (_shadowDynamicOffsets[i] != dynamicOffsets[i])
+                    bindDescriptors = true;
+                }
+                else
+                {
+                    for (int i = 0; i < dynamicOffsetCount; i++)
                     {
-                        bindDescriptors = true;
-                        break;
+                        if (_shadowDynamicOffsets[i] != dynamicOffsets[i])
+                        {
+                            bindDescriptors = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -4324,9 +4384,17 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
                 {
                     _shadowDescriptorPipelineLayout = pipeline.PipelineLayout;
                     _shadowDescriptorSetCount = descriptorSetCount;
+                    if (_shadowDescriptorSets.Length < descriptorSetCount)
+                    {
+                        _shadowDescriptorSets = new ulong[Math.Max(descriptorSetCount, _shadowDescriptorSets.Length * 2)];
+                    }
                     for (int i = 0; i < descriptorSetCount; i++) _shadowDescriptorSets[i] = descriptorSets[i];
                     _shadowDynamicOffsetCount = dynamicOffsetCount;
-                    for (int i = 0; i < dynamicOffsetCount && i < _shadowDynamicOffsets.Length; i++)
+                    if (_shadowDynamicOffsets.Length < dynamicOffsetCount)
+                    {
+                        _shadowDynamicOffsets = new uint[Math.Max(dynamicOffsetCount, _shadowDynamicOffsets.Length * 2)];
+                    }
+                    for (int i = 0; i < dynamicOffsetCount; i++)
                     {
                         _shadowDynamicOffsets[i] = dynamicOffsets[i];
                     }
@@ -7698,6 +7766,26 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
         });
     }
 
+    public void DestroyComputePipeline(GpuComputePipelineHandle handle)
+    {
+        WaitForCompute();
+        if (_disposed || !handle.IsValid || !_computePipelines.Remove(handle.Id, out var cp))
+        {
+            return;
+        }
+
+        if (ReferenceEquals(_activeComputePipeline, cp))
+        {
+            _activeComputePipeline = null;
+        }
+        EnqueueDeferredDestroy(new DeferredDestroyEntry
+        {
+            Kind = DeferredDestroyKind.ComputePipeline,
+            LastUsedBatchSeq = _batchOpen ? _batchSeq : (_batchSeq > 0 ? _batchSeq - 1 : 0),
+            ComputePipeline = cp
+        });
+    }
+
     private void DetachTextureFromActiveState(VkTextureResource resource)
     {
         if (resource.HasPendingColorClear || resource.HasPendingDepthClear)
@@ -7996,17 +8084,7 @@ internal sealed unsafe partial class VulkanPreviewDevice : IShaderPreviewDevice
 
                 foreach (var cp in _computePipelines.Values)
                 {
-                    foreach (var pbs in cp.PersistentBindlessSets)
-                    {
-                        if (pbs != null) _context.FreeDescriptorSet(pbs.Pool, pbs.Set);
-                    }
-                    if (cp.Pipeline != 0) _dev.DestroyPipeline(_context.Device, cp.Pipeline, null);
-                    if (cp.PipelineLayout != 0) _dev.DestroyPipelineLayout(_context.Device, cp.PipelineLayout, null);
-                    foreach (ulong dsl in cp.SetLayouts)
-                    {
-                        if (dsl != 0) _dev.DestroyDescriptorSetLayout(_context.Device, dsl, null);
-                    }
-                    if (cp.Stage.Module != 0) _dev.DestroyShaderModule(_context.Device, cp.Stage.Module, null);
+                    DestroyComputePipelineResources(cp);
                 }
 
                 foreach (ulong rp in _renderPasses.Values)

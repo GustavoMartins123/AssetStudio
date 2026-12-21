@@ -610,6 +610,33 @@ internal sealed unsafe partial class D3D11PreviewDevice : IShaderPreviewDevice
         return new GpuAppendBufferHandle(id);
     }
 
+    public void DestroyAppendBuffer(GpuAppendBufferHandle handle)
+    {
+        if (handle.IsValid && _appendBuffers.Remove(handle.Id, out var resource))
+        {
+            if (resource.ShaderView != 0)
+            {
+                ClearBoundSrvByView(resource.ShaderView);
+            }
+            if (resource.AppendView != 0)
+            {
+                ClearBoundCsUavByView(resource.AppendView);
+            }
+            if (_hasBoundOmAppendUav && _boundOmAppendResource == resource.Buffer)
+            {
+                ((delegate* unmanaged[Stdcall]<nint, uint, nint*, nint, uint, uint, nint*, uint*, void>)Slot(_context, 34))(
+                    _context, 0, null, 0, 0, 0, null, null);
+                _shadowStats.OmSetRenderTargetsCalls++;
+                ClearBoundOmTargetShadow();
+            }
+            ReleaseTracked(resource.AppendView);
+            ReleaseTracked(resource.ShaderView);
+            ReleaseTracked(resource.DrawArguments);
+            ReleaseTracked(resource.Buffer);
+            UntrackGpuMemory(resource.ByteWidth);
+        }
+    }
+
     public GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount)
     {
         if (drawCount <= 0)
