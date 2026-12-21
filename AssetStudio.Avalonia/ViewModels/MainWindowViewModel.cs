@@ -4,7 +4,7 @@ using System.ComponentModel;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
-using AssetStudio.Analysis;
+using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -347,10 +347,71 @@ namespace AssetStudio.Avalonia.ViewModels
             SessionRecoveryService? sessionRecoveryService = null,
             KeyboardShortcutRegistry? keyboardShortcuts = null,
             WorkspaceTabsViewModel? workspaceTabs = null)
+            : this(
+                loadingService: loadingService,
+                assetList: assetList,
+                indexingProgress: indexingProgress,
+                previewSession: previewSession,
+                meshPreview: meshPreview,
+                export: export,
+                sceneHierarchy: sceneHierarchy,
+                projectSession: projectSession,
+                mediaPlayback: mediaPlayback,
+                options: options,
+                dialogService: dialogService,
+                dispatchToUi: dispatchToUi,
+                updateState: updateState,
+                unexpectedErrors: unexpectedErrors,
+                localizationService: localizationService,
+                productivityStore: productivityStore,
+                taskCenterService: taskCenterService,
+                sessionRecoveryService: sessionRecoveryService,
+                keyboardShortcuts: keyboardShortcuts,
+                workspaceTabs: workspaceTabs,
+                workspaceLayout: null,
+                sessionRecovery: null,
+                editHistory: null,
+                scene3DPreview: null,
+                live2DPreview: null,
+                uiCanvasPreview: null,
+                particleSystemPreview: null,
+                unreadableFiles: null)
+        {
+        }
+
+        internal MainWindowViewModel(
+            AssetLoadingService? loadingService,
+            AssetListViewModel? assetList,
+            IndexingProgressViewModel? indexingProgress,
+            PreviewSessionViewModel? previewSession,
+            MeshPreviewViewModel? meshPreview,
+            ExportViewModel? export,
+            SceneHierarchyViewModel? sceneHierarchy,
+            ProjectSessionViewModel? projectSession,
+            MediaPlaybackViewModel? mediaPlayback,
+            WindowOptionsViewModel? options,
+            IDialogService? dialogService,
+            Action<Action>? dispatchToUi,
+            AppUpdateViewModel? updateState,
+            UnexpectedErrorViewModel? unexpectedErrors,
+            LocalizationService? localizationService,
+            WorkspaceProductivityStore? productivityStore,
+            TaskCenterService? taskCenterService,
+            SessionRecoveryService? sessionRecoveryService,
+            KeyboardShortcutRegistry? keyboardShortcuts,
+            WorkspaceTabsViewModel? workspaceTabs,
+            WorkspaceLayoutViewModel? workspaceLayout,
+            SessionRecoveryViewModel? sessionRecovery,
+            EditHistoryViewModel? editHistory,
+            Scene3DPreviewViewModel? scene3DPreview,
+            Live2DPreviewViewModel? live2DPreview,
+            UiCanvasPreviewViewModel? uiCanvasPreview,
+            ParticleSystemPreviewViewModel? particleSystemPreview,
+            UnreadableFilesViewModel? unreadableFiles)
         {
             var effectiveDispatch = dispatchToUi ?? (static action => action());
             _loadingService = loadingService ?? new AssetLoadingService();
-            _dialogService = dialogService ?? NoOpDialogService.Instance;
+            _dialogService = dialogService ?? MainWindowPresentationFormatters.HeadlessNoOpDialogService.Instance;
             _ownsUpdateState = updateState == null;
             _ownsTaskCenterService = taskCenterService == null;
 
@@ -358,10 +419,11 @@ namespace AssetStudio.Avalonia.ViewModels
             IndexingProgress = indexingProgress ?? new IndexingProgressViewModel();
             PreviewSession = previewSession ?? new PreviewSessionViewModel(effectiveDispatch);
             MeshPreview = meshPreview ?? new MeshPreviewViewModel(effectiveDispatch);
-            Scene3DPreview = new Scene3DPreviewViewModel();
-            Live2DPreview = new Live2DPreviewViewModel();
-            UiCanvasPreview = new UiCanvasPreviewViewModel();
-            ParticleSystemPreview = new ParticleSystemPreviewViewModel();
+            Scene3DPreview = scene3DPreview ?? new Scene3DPreviewViewModel();
+            EditHistory = editHistory ?? new EditHistoryViewModel();
+            Live2DPreview = live2DPreview ?? new Live2DPreviewViewModel();
+            UiCanvasPreview = uiCanvasPreview ?? new UiCanvasPreviewViewModel();
+            ParticleSystemPreview = particleSystemPreview ?? new ParticleSystemPreviewViewModel();
             Export = export ?? new ExportViewModel(effectiveDispatch);
             SceneHierarchy = sceneHierarchy ?? new SceneHierarchyViewModel(effectiveDispatch);
             ProjectSession = projectSession ?? new ProjectSessionViewModel(effectiveDispatch);
@@ -369,20 +431,20 @@ namespace AssetStudio.Avalonia.ViewModels
             Options = options ?? new WindowOptionsViewModel();
             UpdateState = updateState ?? new AppUpdateViewModel();
             UnexpectedErrors = unexpectedErrors ?? new UnexpectedErrorViewModel(UnexpectedErrorEnvironment.Current(), Array.Empty<string>());
-            UnreadableFiles = new UnreadableFilesViewModel();
+            UnreadableFiles = unreadableFiles ?? new UnreadableFilesViewModel();
             CommandHandlers = new MainWindowCommandHandlers();
 
-            var effectiveProductivityStore = productivityStore ?? WorkspaceProductivityStore.Shared;
+            var effectiveProductivityStore = productivityStore ?? workspaceLayout?.Store ?? new WorkspaceProductivityStore();
             LocalizationService = localizationService ?? new LocalizationService(Options.PreferredCulture);
             KeyboardShortcuts = keyboardShortcuts ?? new KeyboardShortcutRegistry();
             Localization = new LocalizationViewModel(LocalizationService, KeyboardShortcuts);
-            WorkspaceLayout = new WorkspaceLayoutViewModel(effectiveProductivityStore, LocalizationService);
+            WorkspaceLayout = workspaceLayout ?? new WorkspaceLayoutViewModel(effectiveProductivityStore, LocalizationService);
             WorkspaceTabs = workspaceTabs ?? new WorkspaceTabsViewModel(effectiveProductivityStore, LocalizationService);
             TaskCenterService = taskCenterService ?? new TaskCenterService();
             TaskCenter = new TaskCenterViewModel(TaskCenterService, LocalizationService, effectiveDispatch);
             TaskCenter.CopyToClipboardAsync = text => _dialogService.CopyTextToClipboardAsync(text);
-            SessionRecoveryService = sessionRecoveryService ?? SessionRecoveryService.Shared;
-            SessionRecovery = new SessionRecoveryViewModel(SessionRecoveryService, LocalizationService);
+            SessionRecoveryService = sessionRecoveryService ?? sessionRecovery?.Service ?? new SessionRecoveryService();
+            SessionRecovery = sessionRecovery ?? new SessionRecoveryViewModel(SessionRecoveryService, LocalizationService);
 
             PreviewSession.IsPreviewEnabled = Options.EnablePreview;
             PreviewSession.IsDisplayInfoEnabled = Options.DisplayInfo;
@@ -656,7 +718,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public Scene3DPreviewViewModel Scene3DPreview { get; }
 
-        public EditHistoryViewModel EditHistory { get; } = new();
+        public EditHistoryViewModel EditHistory { get; }
 
         public Live2DPreviewViewModel Live2DPreview { get; }
 
@@ -1082,9 +1144,7 @@ namespace AssetStudio.Avalonia.ViewModels
             if (IndexingProgress.IsActive)
             {
                 var title = IndexingProgressViewModel.BuildIndexingProgressTitle(IndexingProgress.RawStatus, IndexingProgress.Status);
-                var detail = !string.IsNullOrWhiteSpace(IndexingProgress.DetailStatusText)
-                    ? IndexingProgress.DetailStatusText
-                    : IndexingProgress.CurrentFileName;
+                var detail = MainWindowPresentationFormatters.ResolveIndexingTaskDetail(IndexingProgress);
 
                 if (_activeIndexingTaskHandle == null)
                 {
@@ -1138,12 +1198,7 @@ namespace AssetStudio.Avalonia.ViewModels
                     handle.MarkCancelled(IndexingProgress.DetailStatusText);
                     break;
                 case IndexingStatus.Failed:
-                    var reason = !string.IsNullOrWhiteSpace(IndexingProgress.DetailStatusText)
-                        ? IndexingProgress.DetailStatusText
-                        : (!string.IsNullOrWhiteSpace(IndexingProgress.PrimaryStatusText)
-                            ? IndexingProgress.PrimaryStatusText
-                            : "Indexing failed.");
-                    handle.Fail(reason);
+                    handle.Fail(MainWindowPresentationFormatters.ResolveIndexingFailureReason(IndexingProgress));
                     break;
                 default:
                     handle.MarkCancelled();
@@ -1162,12 +1217,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             if (Export.Status == ExportOperationStatus.Running)
             {
-                var title = Export.ActiveMode == ExportOperationMode.ExtractBundle
-                    ? "Extracting bundle files"
-                    : "Exporting assets";
-                var detail = !string.IsNullOrWhiteSpace(Export.CurrentItemName)
-                    ? $"{Export.CompletedCount:N0}/{Export.TotalCount:N0} • {Export.CurrentItemName}"
-                    : Export.StatusText;
+                var (title, detail) = MainWindowPresentationFormatters.ResolveExportTaskPresentation(Export);
 
                 if (_activeExportTaskHandle == null)
                 {
@@ -1292,13 +1342,7 @@ namespace AssetStudio.Avalonia.ViewModels
             _isApplyingWorkspaceLayout = true;
             try
             {
-                PreviewSession.ActiveRightTab = preset.RightTab switch
-                {
-                    WorkspaceRightTab.Dump => RightPanelTab.Dump,
-                    WorkspaceRightTab.References => RightPanelTab.References,
-                    WorkspaceRightTab.Script => RightPanelTab.Script,
-                    _ => RightPanelTab.Preview
-                };
+                PreviewSession.ActiveRightTab = MainWindowPresentationFormatters.ToRightPanelTab(preset.RightTab);
                 PreviewSession.IsInfoExpanded = preset.ShowPreviewInfoBar;
                 if (PreviewSession.IsAssemblyExplorerVisible != preset.ShowAssemblyExplorer)
                 {
@@ -1369,10 +1413,7 @@ namespace AssetStudio.Avalonia.ViewModels
             var tabsSnapshot = WorkspaceTabs.ExportTabContexts();
             var activeTabId = WorkspaceTabs.ActiveTabId;
             SessionRecoveryService.UpdateCheckpoint(state =>
-            {
-                state.OpenTabs = tabsSnapshot;
-                state.ActiveTabId = activeTabId;
-            });
+                WorkspaceTabPersistenceService.ApplyToSessionRecoveryState(state, tabsSnapshot, activeTabId));
         }
 
         public void ScheduleSyncWorkspaceTabsToSessionRecovery()
@@ -1385,22 +1426,25 @@ namespace AssetStudio.Avalonia.ViewModels
             var tabsSnapshot = WorkspaceTabs.ExportTabContexts();
             var activeTabId = WorkspaceTabs.ActiveTabId;
             SessionRecoveryService.ScheduleCheckpoint(state =>
-            {
-                state.OpenTabs = tabsSnapshot;
-                state.ActiveTabId = activeTabId;
-            });
+                WorkspaceTabPersistenceService.ApplyToSessionRecoveryState(state, tabsSnapshot, activeTabId));
         }
 
         public bool RestoreWorkspaceTabsFromRecoveryState(SessionRecoveryState? state, bool persist = true)
         {
-            if (_disposed || state?.OpenTabs == null || state.OpenTabs.Count == 0)
+            if (_disposed)
+            {
+                return false;
+            }
+
+            var extracted = WorkspaceTabPersistenceService.ExtractFromSessionRecoveryState(state);
+            if (extracted == null)
             {
                 return false;
             }
 
             return WorkspaceTabs.RestoreFromContexts(
-                state.OpenTabs,
-                state.ActiveTabId,
+                extracted.Value.Tabs,
+                extracted.Value.ActiveTabId,
                 persist: persist,
                 raiseActivatedEvent: true);
         }
@@ -1463,62 +1507,10 @@ namespace AssetStudio.Avalonia.ViewModels
             if (WorkspaceLayout.SelectedLeftTab == WorkspaceLeftTab.SceneHierarchy
                 && SceneHierarchy.SelectedNode is { IsPlaceholder: false } selectedNode)
             {
-                var sceneRoot = selectedNode;
-                while (sceneRoot.Parent != null)
-                {
-                    sceneRoot = sceneRoot.Parent;
-                }
-
-                WorkspaceTabContext sceneContext;
-                if (selectedNode.IsLazySceneRoot || (selectedNode.Parent == null && selectedNode.GameObject == null))
-                {
-                    var sceneTitle = !string.IsNullOrWhiteSpace(selectedNode.LazyScene?.Name)
-                        ? selectedNode.LazyScene!.Name
-                        : (selectedNode.Name ?? string.Empty);
-                    var sceneState = new WorkspaceTabScene3DState
-                    {
-                        SceneTitle = sceneTitle,
-                        SceneSerializedFileName = selectedNode.LazyScene?.SerializedFileName ?? selectedNode.CachedSerializedFileName ?? string.Empty,
-                        SceneSourcePath = !string.IsNullOrWhiteSpace(selectedNode.LazyScene?.OriginalPath)
-                            ? selectedNode.LazyScene!.OriginalPath
-                            : (selectedNode.LazyScene?.ScenePath ?? string.Empty),
-                        TargetNodeName = selectedNode.Name ?? string.Empty,
-                        EntireScene = true
-                    };
-                    sceneContext = new WorkspaceTabContext
-                    {
-                        ContentKind = WorkspaceTabContentKind.Scene3D,
-                        Title = sceneTitle,
-                        Subtitle = "Scene 3D",
-                        Scene3DState = sceneState,
-                        ActiveLeftTab = WorkspaceLeftTab.SceneHierarchy,
-                        ActiveRightTab = WorkspaceRightTab.Preview,
-                        SearchQuery = AssetList.SearchText ?? string.Empty
-                    };
-                }
-                else
-                {
-                    var nodePathId = selectedNode.GameObject?.m_PathID ?? selectedNode.CachedGameObjectPathId;
-                    var serializedFileName = selectedNode.GameObject?.assetsFile?.fileName
-                        ?? selectedNode.CachedSerializedFileName
-                        ?? sceneRoot.LazyScene?.SerializedFileName
-                        ?? string.Empty;
-                    var sceneName = sceneRoot.LazyScene?.Name ?? sceneRoot.Name ?? string.Empty;
-                    sceneContext = new WorkspaceTabContext
-                    {
-                        ContentKind = WorkspaceTabContentKind.SceneHierarchyNode,
-                        Title = selectedNode.Name ?? sceneName,
-                        Subtitle = !string.IsNullOrWhiteSpace(sceneName) ? $"Scene Hierarchy • {sceneName}" : "Scene Hierarchy",
-                        HierarchyNodeName = selectedNode.Name ?? string.Empty,
-                        HierarchyNodePathId = nodePathId,
-                        HierarchySceneFileName = serializedFileName,
-                        HierarchyViewMode = SceneHierarchy.ActiveMode.ToString(),
-                        ActiveLeftTab = WorkspaceLeftTab.SceneHierarchy,
-                        ActiveRightTab = WorkspaceRightTab.Preview,
-                        SearchQuery = AssetList.SearchText ?? string.Empty
-                    };
-                }
-
+                var sceneContext = MainWindowPresentationFormatters.BuildSceneHierarchyTabContext(
+                    selectedNode,
+                    SceneHierarchy.ActiveMode,
+                    AssetList.SearchText);
                 var openedSceneTab = WorkspaceTabs.OpenNewTab(sceneContext);
                 StatusText = Localization.FormatString("WorkspaceTabs.OpenedStatus", openedSceneTab.DisplayTitle);
                 return;
@@ -1531,28 +1523,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var uniqueId = selected.Handle != null && !string.IsNullOrWhiteSpace(selected.Handle.UniqueID)
-                ? selected.Handle.UniqueID
-                : (selected.UniqueID ?? string.Empty);
-            var serializedFile = selected.SourceFile?.fileName ?? selected.Handle?.SerializedFileName ?? string.Empty;
-            var typeName = !string.IsNullOrWhiteSpace(selected.DisplayType)
-                ? selected.DisplayType
-                : AssetItem.GetCachedTypeString(selected.Type);
-
-            var context = new WorkspaceTabContext
-            {
-                ContentKind = WorkspaceTabContentKind.Asset,
-                Title = selected.Name ?? string.Empty,
-                Subtitle = WorkspaceTabItemViewModel.BuildSubtitle(typeName, serializedFile),
-                AssetUniqueId = uniqueId,
-                PathId = selected.PathID,
-                AssetType = typeName,
-                AssetTypeId = (int)selected.Type,
-                SerializedFileName = serializedFile,
-                ActiveRightTab = ToWorkspaceRightTab(PreviewSession.ActiveRightTab),
-                ActiveLeftTab = WorkspaceLayout.SelectedLeftTab,
-                SearchQuery = AssetList.SearchText ?? string.Empty
-            };
+            var context = MainWindowPresentationFormatters.BuildAssetTabContext(
+                selected,
+                PreviewSession.ActiveRightTab,
+                WorkspaceLayout.SelectedLeftTab,
+                AssetList.SearchText);
 
             var tab = WorkspaceTabs.OpenNewTab(context);
             StatusText = Localization.FormatString("WorkspaceTabs.OpenedStatus", tab.DisplayTitle);
@@ -1649,85 +1624,10 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public void CaptureScene3DViewSettingsToState(WorkspaceTabScene3DState target)
-        {
-            ArgumentNullException.ThrowIfNull(target);
-
-            target.CameraMoveSpeed = Scene3DPreview.CameraMoveSpeed;
-            target.IsFreeCameraEnabled = Scene3DPreview.IsFreeCameraEnabled;
-            target.IsWalkModeEnabled = Scene3DPreview.IsWalkModeEnabled;
-            target.IsThirdPersonWalkCamera = Scene3DPreview.IsThirdPersonWalkCamera;
-            target.SelectedCameraLabel = Scene3DPreview.IsStudioCamera
-                ? string.Empty
-                : (Scene3DPreview.SelectedCamera?.Label ?? string.Empty);
-            target.IsShaderViewEnabled = Scene3DPreview.UseOriginalShaders;
-            target.SelectedDisplayModeIndex = Scene3DPreview.SelectedDisplayModeIndex;
-            target.UseSceneLights = Scene3DPreview.UseSceneLights;
-            target.ShowRenderers = Scene3DPreview.ShowRenderers;
-            target.ShowColliders = Scene3DPreview.ShowColliders;
-            target.ShowTriggers = Scene3DPreview.ShowTriggers;
-            target.ShowInactiveObjects = Scene3DPreview.ShowInactiveObjects;
-            target.VisibleLayerMask = Scene3DPreview.VisibleLayerMask;
-            target.SelectedMeshDebugModeIndex = Scene3DPreview.SelectedMeshDebugModeIndex;
-            target.ShowVolumeOverlay = Scene3DPreview.ShowVolumeOverlay;
-            target.ShowCameraOverlay = Scene3DPreview.ShowCameraOverlay;
-            target.ShowLightOverlay = Scene3DPreview.ShowLightOverlay;
-        }
+            => MainWindowPresentationFormatters.CaptureScene3DViewSettings(Scene3DPreview, target);
 
         public void ApplyScene3DViewSettingsFromState(WorkspaceTabScene3DState state, bool includeWalkMode = true)
-        {
-            ArgumentNullException.ThrowIfNull(state);
-
-            if (Scene3DPreview.IsShaderViewAvailable)
-            {
-                Scene3DPreview.UseOriginalShaders = state.IsShaderViewEnabled;
-            }
-            else if (!state.IsShaderViewEnabled)
-            {
-                Scene3DPreview.UseOriginalShaders = false;
-            }
-
-            Scene3DPreview.SelectedDisplayModeIndex = state.SelectedDisplayModeIndex;
-            Scene3DPreview.UseSceneLights = state.UseSceneLights;
-            Scene3DPreview.ShowRenderers = state.ShowRenderers;
-            Scene3DPreview.ShowColliders = state.ShowColliders;
-            Scene3DPreview.ShowTriggers = state.ShowTriggers;
-            Scene3DPreview.ShowInactiveObjects = state.ShowInactiveObjects;
-            Scene3DPreview.ShowVolumeOverlay = state.ShowVolumeOverlay;
-            Scene3DPreview.ShowCameraOverlay = state.ShowCameraOverlay;
-            Scene3DPreview.ShowLightOverlay = state.ShowLightOverlay;
-            Scene3DPreview.SelectedMeshDebugModeIndex = state.SelectedMeshDebugModeIndex;
-            Scene3DPreview.IsFreeCameraEnabled = state.IsFreeCameraEnabled;
-            Scene3DPreview.IsThirdPersonWalkCamera = state.IsThirdPersonWalkCamera;
-            Scene3DPreview.CameraMoveSpeed = state.CameraMoveSpeed;
-
-            if (Scene3DPreview.LayerFilters.Count > 0)
-            {
-                for (var i = 0; i < Scene3DPreview.LayerFilters.Count; i++)
-                {
-                    var layer = Scene3DPreview.LayerFilters[i];
-                    var bit = 1u << (layer.Layer & 31);
-                    layer.IsVisible = (state.VisibleLayerMask & bit) != 0;
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(state.SelectedCameraLabel))
-            {
-                for (var i = 0; i < Scene3DPreview.CameraChoices.Count; i++)
-                {
-                    var choice = Scene3DPreview.CameraChoices[i];
-                    if (string.Equals(choice.Label, state.SelectedCameraLabel, StringComparison.OrdinalIgnoreCase))
-                    {
-                        Scene3DPreview.SelectedCamera = choice;
-                        break;
-                    }
-                }
-            }
-
-            if (includeWalkMode)
-            {
-                Scene3DPreview.IsWalkModeEnabled = state.IsWalkModeEnabled;
-            }
-        }
+            => MainWindowPresentationFormatters.ApplyScene3DViewSettings(Scene3DPreview, state, includeWalkMode);
 
         private void OnBeforeWorkspaceTabDeactivating(WorkspaceTabItemViewModel outgoing)
         {
@@ -1804,100 +1704,16 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         private void SyncPreviewSessionNavigationFromTab(WorkspaceTabItemViewModel? tab)
-        {
-            PreviewSession.ClearNavigationHistory();
-            if (tab == null)
-            {
-                return;
-            }
-
-            var current = tab.CreateCurrentHistoryEntry();
-            var back = tab.BackHistory;
-            var forward = tab.ForwardHistory;
-            if (current == null && back.Count == 0 && forward.Count == 0)
-            {
-                return;
-            }
-
-            var capacity = Math.Max(1, PreviewSession.NavigationHistory.Capacity);
-            var forwardBudget = Math.Min(forward.Count, Math.Max(0, (capacity - 1) / 2));
-            var backBudget = Math.Min(back.Count, Math.Max(0, capacity - 1 - forwardBudget));
-            var backStart = back.Count - backBudget;
-
-            for (var i = backStart; i < back.Count; i++)
-            {
-                PreviewSession.RecordNavigation(ToAssetNavigationEntry(back[i]));
-            }
-
-            if (current != null)
-            {
-                PreviewSession.RecordNavigation(ToAssetNavigationEntry(current));
-            }
-
-            var pushedForward = 0;
-            for (var i = 0; i < forwardBudget; i++)
-            {
-                var forwardEntry = forward[forward.Count - 1 - i];
-                if (PreviewSession.RecordNavigation(ToAssetNavigationEntry(forwardEntry)))
-                {
-                    pushedForward++;
-                }
-            }
-
-            for (var i = 0; i < pushedForward; i++)
-            {
-                PreviewSession.TryNavigateBack(out _);
-            }
-        }
+            => MainWindowPresentationFormatters.SyncPreviewNavigationFromTab(PreviewSession, tab);
 
         internal static AssetNavigationEntry? ToAssetNavigationEntry(WorkspaceTabHistoryEntry? entry)
-        {
-            if (entry == null || !entry.HasIdentity)
-            {
-                return null;
-            }
-
-            var assetType = Enum.IsDefined(typeof(ClassIDType), entry.AssetTypeId)
-                ? (ClassIDType)entry.AssetTypeId
-                : ClassIDType.UnknownType;
-            var typeName = !string.IsNullOrWhiteSpace(entry.TypeName)
-                ? entry.TypeName
-                : AssetItem.GetCachedTypeString(assetType);
-
-            var nav = new AssetNavigationEntry
-            {
-                AssetUniqueId = entry.AssetUniqueId,
-                Name = entry.Name,
-                AssetType = assetType,
-                TypeName = typeName,
-                PathId = entry.PathId,
-                SerializedFileName = entry.SerializedFileName
-            };
-
-            return nav.IsValid ? nav : null;
-        }
+            => MainWindowPresentationFormatters.ToAssetNavigationEntry(entry);
 
         internal static WorkspaceRightTab ToWorkspaceRightTab(RightPanelTab tab)
-        {
-            return tab switch
-            {
-                RightPanelTab.Dump => WorkspaceRightTab.Dump,
-                RightPanelTab.References => WorkspaceRightTab.References,
-                RightPanelTab.Script => WorkspaceRightTab.Script,
-                _ => WorkspaceRightTab.Preview
-            };
-        }
+            => MainWindowPresentationFormatters.ToWorkspaceRightTab(tab);
 
         internal static RightPanelTab ToRightPanelTab(WorkspaceRightTab tab)
-        {
-            return tab switch
-            {
-                WorkspaceRightTab.Dump => RightPanelTab.Dump,
-                WorkspaceRightTab.References => RightPanelTab.References,
-                WorkspaceRightTab.Script => RightPanelTab.Script,
-                _ => RightPanelTab.Preview
-            };
-        }
+            => MainWindowPresentationFormatters.ToRightPanelTab(tab);
 
         private void OnOptionsEnablePreviewChanged(bool enabled)
         {
@@ -2080,17 +1896,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var catalogHints = ProjectSession.CurrentAnalysisResult?.DecryptionHints?.Hints;
-            var barriers = CatalogHintBarriers.Select(catalogHints);
-
-            var ctx = new DecryptionDialogContext(
-                IsInitialLoadPrompt: false,
-                ProjectRoot: ProjectSession.ProjectFolderPath,
-                ReadableAssetFileCount: ProjectSession.ReadableAssetFileCount,
-                EncryptedFileCount: ProjectSession.EncryptedFileCount,
-                CoveragePercent: ProjectSession.CoveragePercent,
-                DetectedBarriers: barriers,
-                CatalogHints: catalogHints);
+            var ctx = MainWindowPresentationFormatters.BuildDecryptionDialogContext(ProjectSession);
             var result = await _dialogService.ShowDecryptionKeyDialogAsync(ctx);
             if (result?.Action == DecryptionDialogAction.ApplyAndReanalyze)
             {
@@ -2164,471 +1970,175 @@ namespace AssetStudio.Avalonia.ViewModels
         private Task ExecuteExportSelectedPrefabToUnityPackageAsync() =>
             InvokeExportHandlerOrFolderPickAsync(CommandHandlers.ExportSelectedPrefabToUnityPackageAsync, "Exporting selected prefab to .unitypackage...");
 
-        private async Task ExecuteOpenBuildDiffDialogAsync()
+        private Task ExecuteOpenBuildDiffDialogAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenBuildDiffDialogAsync, "Ready to compare builds.");
+
+        private Task ExecuteOpenGlobalSearchDialogAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenGlobalSearchDialogAsync, "Ready for global project search.");
+
+        private Task ExecuteQuerySelectedAssetGraphUsageAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.QuerySelectedAssetGraphUsageAsync, "Ready to query semantic asset usage graph.");
+
+        private Task ExecuteOpenAnimatorGraphDialogAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenAnimatorGraphDialogAsync, "Ready to open interactive Animator Graph.");
+
+        private Task ExecuteExportSelectedAnimationClipMetadataAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.ExportSelectedAnimationClipMetadataAsync, "Ready to export AnimationClip metadata JSON.");
+
+        private Task ExecuteExportCurrentTextureMipChainAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.ExportCurrentTextureMipChainAsync, "Ready to export Texture2D mipmap chain.");
+
+        private Task ExecuteExportCurrentTextureHdrExrAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.ExportCurrentTextureHdrExrAsync, "Ready to export HDR OpenEXR texture.");
+
+        private Task ExecuteExportCurrentTextureHdrTiffAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.ExportCurrentTextureHdrTiffAsync, "Ready to export HDR Float32 TIFF texture.");
+
+        private Task ExecuteExportSelectedSpriteAtlasMetadataAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.ExportSelectedSpriteAtlasMetadataAsync, "Ready to export SpriteAtlas batch and JSON manifest.");
+
+        private Task ExecuteExportLive2DModelsAsync() =>
+            InvokeHandlerOrFolderPickStatusAsync(CommandHandlers.ExportLive2DModelsAsync, "Select Live2D Export Folder", "Ready to export Live2D models to: ");
+
+        private Task ExecuteEditSelectedTextAssetCopyAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.EditSelectedTextAssetCopyAsync, "Select Replacement TextAsset File", "Ready to create verified edited TextAsset copy using: ");
+
+        private Task ExecuteEditSelectedTexture2DCopyAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.EditSelectedTexture2DCopyAsync, "Select Replacement Texture2D Image", "Ready to create verified edited Texture2D copy using: ");
+
+        private Task ExecuteEditSelectedMonoBehaviourCopyAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.EditSelectedMonoBehaviourCopyAsync, "Select MonoBehaviour Field Patch File", "Ready to create verified edited MonoBehaviour copy using: ");
+
+        private Task ExecuteEditSelectedMeshCopyAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.EditSelectedMeshCopyAsync, "Select Replacement GLB/glTF Mesh", "Ready to reimport edited GLB/glTF mesh using: ");
+
+        private Task ExecuteEditSelectedMaterialCopyAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.EditSelectedMaterialCopyAsync, "Select Material Patch JSON", "Ready to create verified edited Material copy using: ");
+
+        private Task ExecuteEditSelectedAudioClipCopyAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.EditSelectedAudioClipCopyAsync, "Select Replacement Audio (.wav / .fsb)", "Ready to replace AudioClip copy using: ");
+
+        private Task ExecuteEditSelectedAnimationClipCopyAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.EditSelectedAnimationClipCopyAsync, "Select Replacement AnimationClip (.anim)", "Ready to replace AnimationClip copy using: ");
+
+        private Task ExecuteLoadExternalTypeTreeSchemaAsync() =>
+            InvokeHandlerOrFilePickStatusAsync(CommandHandlers.LoadExternalTypeTreeSchemaAsync, "Select External TypeTree Schema (.tpk / .json)", "Ready to load external TypeTree schema: ");
+
+        private Task ExecuteCreateModPatchPackageAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.CreateModPatchPackageAsync, "Ready to create non-destructive mod patch package.");
+
+        private Task ExecuteApplyModPatchPackageAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.ApplyModPatchPackageAsync, "Ready to apply mod patch package.");
+
+        private Task ExecuteRestoreModPatchPackageAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.RestoreModPatchPackageAsync, "Ready to restore mod patch backup.");
+
+        private Task ExecuteOpenModdingHubAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenModdingHubAsync, "Ready to open Modding Hub & History.");
+
+        private Task ExecuteOpenExternalMiddlewareAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenExternalMiddlewareAsync, "Ready to open External Middleware Browser.");
+
+        private Task ExecuteOpenPluginManagerAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenPluginManagerAsync, "Ready to open Plugin & Extension Manager.");
+
+        private Task ExecuteRunPluginAnalyzerOnSelectedAssetAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.RunPluginAnalyzerOnSelectedAssetAsync, "Ready to run plugin analyzers on selected asset.");
+
+        private Task ExecuteOpenCommandPaletteAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenCommandPaletteAsync, "Ready to open Command Palette.");
+
+        private void ExecuteToggleSelectedAssetBookmark() =>
+            InvokeHandlerOrStatus(CommandHandlers.ToggleSelectedAssetBookmark, "Ready to toggle bookmark on selected asset.");
+
+        private void ExecuteSaveCurrentAssetFilter() =>
+            InvokeHandlerOrStatus(CommandHandlers.SaveCurrentAssetFilter, "Ready to save current asset filter.");
+
+        private Task ExecuteOpenStructuredInspectorAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenStructuredInspectorAsync, "Ready to open Structured Object & Component Inspector.");
+
+        private Task ExecuteOpenStructuredEditWorkbenchAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenStructuredEditWorkbenchAsync, "Ready to open Structured Edit & Transaction Workbench.");
+
+        private Task ExecuteExportSanitizedDiagnosticReportAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.ExportSanitizedDiagnosticReportAsync, "Ready to export sanitized diagnostic report.");
+
+        private Task ExecuteOpenFullScene3DPreviewAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenFullScene3DPreviewAsync, "Ready to open Full-Scene 3D Preview (Free Camera + Frustum Culling).");
+
+        private Task ExecuteOpenLive2DInteractivePreviewAsync() =>
+            InvokeHandlerOrStatusAsync(CommandHandlers.OpenLive2DInteractivePreviewAsync, "Ready to open Interactive Live2D Preview.");
+
+        private async Task InvokeHandlerOrStatusAsync(Func<Task>? handler, string readyStatus)
         {
             if (_disposed)
             {
                 return;
             }
 
-            if (CommandHandlers.OpenBuildDiffDialogAsync != null)
+            if (handler != null)
             {
-                await CommandHandlers.OpenBuildDiffDialogAsync();
+                await handler();
                 return;
             }
 
-            StatusText = "Ready to compare builds.";
+            StatusText = readyStatus;
         }
 
-        private async Task ExecuteOpenGlobalSearchDialogAsync()
+        private void InvokeHandlerOrStatus(Action? handler, string readyStatus)
         {
             if (_disposed)
             {
                 return;
             }
 
-            if (CommandHandlers.OpenGlobalSearchDialogAsync != null)
+            if (handler != null)
             {
-                await CommandHandlers.OpenGlobalSearchDialogAsync();
+                handler();
                 return;
             }
 
-            StatusText = "Ready for global project search.";
+            StatusText = readyStatus;
         }
 
-        private async Task ExecuteQuerySelectedAssetGraphUsageAsync()
+        private async Task InvokeHandlerOrFilePickStatusAsync(Func<Task>? handler, string title, string statusPrefix)
         {
             if (_disposed)
             {
                 return;
             }
 
-            if (CommandHandlers.QuerySelectedAssetGraphUsageAsync != null)
+            if (handler != null)
             {
-                await CommandHandlers.QuerySelectedAssetGraphUsageAsync();
+                await handler();
                 return;
             }
 
-            StatusText = "Ready to query semantic asset usage graph.";
+            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest(title));
+            if (files.Count > 0)
+            {
+                StatusText = statusPrefix + files[0];
+            }
         }
 
-        private async Task ExecuteOpenAnimatorGraphDialogAsync()
+        private async Task InvokeHandlerOrFolderPickStatusAsync(Func<Task>? handler, string title, string statusPrefix)
         {
             if (_disposed)
             {
                 return;
             }
 
-            if (CommandHandlers.OpenAnimatorGraphDialogAsync != null)
+            if (handler != null)
             {
-                await CommandHandlers.OpenAnimatorGraphDialogAsync();
+                await handler();
                 return;
             }
 
-            StatusText = "Ready to open interactive Animator Graph.";
-        }
-
-        private async Task ExecuteExportSelectedAnimationClipMetadataAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.ExportSelectedAnimationClipMetadataAsync != null)
-            {
-                await CommandHandlers.ExportSelectedAnimationClipMetadataAsync();
-                return;
-            }
-
-            StatusText = "Ready to export AnimationClip metadata JSON.";
-        }
-
-        private async Task ExecuteExportCurrentTextureMipChainAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.ExportCurrentTextureMipChainAsync != null)
-            {
-                await CommandHandlers.ExportCurrentTextureMipChainAsync();
-                return;
-            }
-
-            StatusText = "Ready to export Texture2D mipmap chain.";
-        }
-
-        private async Task ExecuteExportCurrentTextureHdrExrAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.ExportCurrentTextureHdrExrAsync != null)
-            {
-                await CommandHandlers.ExportCurrentTextureHdrExrAsync();
-                return;
-            }
-
-            StatusText = "Ready to export HDR OpenEXR texture.";
-        }
-
-        private async Task ExecuteExportCurrentTextureHdrTiffAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.ExportCurrentTextureHdrTiffAsync != null)
-            {
-                await CommandHandlers.ExportCurrentTextureHdrTiffAsync();
-                return;
-            }
-
-            StatusText = "Ready to export HDR Float32 TIFF texture.";
-        }
-
-        private async Task ExecuteExportSelectedSpriteAtlasMetadataAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.ExportSelectedSpriteAtlasMetadataAsync != null)
-            {
-                await CommandHandlers.ExportSelectedSpriteAtlasMetadataAsync();
-                return;
-            }
-
-            StatusText = "Ready to export SpriteAtlas batch and JSON manifest.";
-        }
-
-        private async Task ExecuteExportLive2DModelsAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.ExportLive2DModelsAsync != null)
-            {
-                await CommandHandlers.ExportLive2DModelsAsync();
-                return;
-            }
-
-            var folder = await _dialogService.PickOpenFolderAsync(new FolderPickerRequest("Select Live2D Export Folder"));
+            var folder = await _dialogService.PickOpenFolderAsync(new FolderPickerRequest(title));
             if (!string.IsNullOrWhiteSpace(folder))
             {
-                StatusText = $"Ready to export Live2D models to: {folder}";
+                StatusText = statusPrefix + folder;
             }
-        }
-
-        private async Task ExecuteEditSelectedTextAssetCopyAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.EditSelectedTextAssetCopyAsync != null)
-            {
-                await CommandHandlers.EditSelectedTextAssetCopyAsync();
-                return;
-            }
-
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement TextAsset File"));
-            if (files.Count > 0)
-            {
-                StatusText = $"Ready to create verified edited TextAsset copy using: {files[0]}";
-            }
-        }
-
-        private async Task ExecuteEditSelectedTexture2DCopyAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.EditSelectedTexture2DCopyAsync != null)
-            {
-                await CommandHandlers.EditSelectedTexture2DCopyAsync();
-                return;
-            }
-
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement Texture2D Image"));
-            if (files.Count > 0)
-            {
-                StatusText = $"Ready to create verified edited Texture2D copy using: {files[0]}";
-            }
-        }
-
-        private async Task ExecuteEditSelectedMonoBehaviourCopyAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.EditSelectedMonoBehaviourCopyAsync != null)
-            {
-                await CommandHandlers.EditSelectedMonoBehaviourCopyAsync();
-                return;
-            }
-
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select MonoBehaviour Field Patch File"));
-            if (files.Count > 0)
-            {
-                StatusText = $"Ready to create verified edited MonoBehaviour copy using: {files[0]}";
-            }
-        }
-
-        private async Task ExecuteEditSelectedMeshCopyAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.EditSelectedMeshCopyAsync != null)
-            {
-                await CommandHandlers.EditSelectedMeshCopyAsync();
-                return;
-            }
-
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement GLB/glTF Mesh"));
-            if (files.Count > 0)
-            {
-                StatusText = $"Ready to reimport edited GLB/glTF mesh using: {files[0]}";
-            }
-        }
-
-        private async Task ExecuteEditSelectedMaterialCopyAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.EditSelectedMaterialCopyAsync != null)
-            {
-                await CommandHandlers.EditSelectedMaterialCopyAsync();
-                return;
-            }
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Material Patch JSON"));
-            if (files.Count > 0) StatusText = $"Ready to create verified edited Material copy using: {files[0]}";
-        }
-
-        private async Task ExecuteEditSelectedAudioClipCopyAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.EditSelectedAudioClipCopyAsync != null)
-            {
-                await CommandHandlers.EditSelectedAudioClipCopyAsync();
-                return;
-            }
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement Audio (.wav / .fsb)"));
-            if (files.Count > 0) StatusText = $"Ready to replace AudioClip copy using: {files[0]}";
-        }
-
-        private async Task ExecuteEditSelectedAnimationClipCopyAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.EditSelectedAnimationClipCopyAsync != null)
-            {
-                await CommandHandlers.EditSelectedAnimationClipCopyAsync();
-                return;
-            }
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select Replacement AnimationClip (.anim)"));
-            if (files.Count > 0) StatusText = $"Ready to replace AnimationClip copy using: {files[0]}";
-        }
-
-        private async Task ExecuteLoadExternalTypeTreeSchemaAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.LoadExternalTypeTreeSchemaAsync != null)
-            {
-                await CommandHandlers.LoadExternalTypeTreeSchemaAsync();
-                return;
-            }
-            var files = await _dialogService.PickOpenFilesAsync(new FilePickerRequest("Select External TypeTree Schema (.tpk / .json)"));
-            if (files.Count > 0) StatusText = $"Ready to load external TypeTree schema: {files[0]}";
-        }
-
-        private async Task ExecuteCreateModPatchPackageAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.CreateModPatchPackageAsync != null)
-            {
-                await CommandHandlers.CreateModPatchPackageAsync();
-                return;
-            }
-            StatusText = "Ready to create non-destructive mod patch package.";
-        }
-
-        private async Task ExecuteApplyModPatchPackageAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.ApplyModPatchPackageAsync != null)
-            {
-                await CommandHandlers.ApplyModPatchPackageAsync();
-                return;
-            }
-            StatusText = "Ready to apply mod patch package.";
-        }
-
-        private async Task ExecuteRestoreModPatchPackageAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.RestoreModPatchPackageAsync != null)
-            {
-                await CommandHandlers.RestoreModPatchPackageAsync();
-                return;
-            }
-            StatusText = "Ready to restore mod patch backup.";
-        }
-
-        private async Task ExecuteOpenModdingHubAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.OpenModdingHubAsync != null)
-            {
-                await CommandHandlers.OpenModdingHubAsync();
-                return;
-            }
-            StatusText = "Ready to open Modding Hub & History.";
-        }
-
-        private async Task ExecuteOpenExternalMiddlewareAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.OpenExternalMiddlewareAsync != null)
-            {
-                await CommandHandlers.OpenExternalMiddlewareAsync();
-                return;
-            }
-            StatusText = "Ready to open External Middleware Browser.";
-        }
-
-        private async Task ExecuteOpenPluginManagerAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.OpenPluginManagerAsync != null)
-            {
-                await CommandHandlers.OpenPluginManagerAsync();
-                return;
-            }
-            StatusText = "Ready to open Plugin & Extension Manager.";
-        }
-
-        private async Task ExecuteRunPluginAnalyzerOnSelectedAssetAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.RunPluginAnalyzerOnSelectedAssetAsync != null)
-            {
-                await CommandHandlers.RunPluginAnalyzerOnSelectedAssetAsync();
-                return;
-            }
-            StatusText = "Ready to run plugin analyzers on selected asset.";
-        }
-
-        private async Task ExecuteOpenCommandPaletteAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.OpenCommandPaletteAsync != null)
-            {
-                await CommandHandlers.OpenCommandPaletteAsync();
-                return;
-            }
-            StatusText = "Ready to open Command Palette.";
-        }
-
-        private void ExecuteToggleSelectedAssetBookmark()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.ToggleSelectedAssetBookmark != null)
-            {
-                CommandHandlers.ToggleSelectedAssetBookmark();
-                return;
-            }
-            StatusText = "Ready to toggle bookmark on selected asset.";
-        }
-
-        private void ExecuteSaveCurrentAssetFilter()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.SaveCurrentAssetFilter != null)
-            {
-                CommandHandlers.SaveCurrentAssetFilter();
-                return;
-            }
-            StatusText = "Ready to save current asset filter.";
-        }
-
-        private async Task ExecuteOpenStructuredInspectorAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.OpenStructuredInspectorAsync != null)
-            {
-                await CommandHandlers.OpenStructuredInspectorAsync();
-                return;
-            }
-            StatusText = "Ready to open Structured Object & Component Inspector.";
-        }
-
-        private async Task ExecuteOpenStructuredEditWorkbenchAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.OpenStructuredEditWorkbenchAsync != null)
-            {
-                await CommandHandlers.OpenStructuredEditWorkbenchAsync();
-                return;
-            }
-            StatusText = "Ready to open Structured Edit & Transaction Workbench.";
-        }
-
-        private async Task ExecuteExportSanitizedDiagnosticReportAsync()
-        {
-            if (_disposed) return;
-            if (CommandHandlers.ExportSanitizedDiagnosticReportAsync != null)
-            {
-                await CommandHandlers.ExportSanitizedDiagnosticReportAsync();
-                return;
-            }
-            StatusText = "Ready to export sanitized diagnostic report.";
-        }
-
-        private async Task ExecuteOpenFullScene3DPreviewAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.OpenFullScene3DPreviewAsync != null)
-            {
-                await CommandHandlers.OpenFullScene3DPreviewAsync();
-                return;
-            }
-
-            StatusText = "Ready to open Full-Scene 3D Preview (Free Camera + Frustum Culling).";
-        }
-
-        private async Task ExecuteOpenLive2DInteractivePreviewAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.OpenLive2DInteractivePreviewAsync != null)
-            {
-                await CommandHandlers.OpenLive2DInteractivePreviewAsync();
-                return;
-            }
-
-            StatusText = "Ready to open Interactive Live2D Preview.";
         }
 
         private Task ExecuteExportAllAssetsAsync() =>
@@ -2802,23 +2312,10 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         private void ExecuteSetAssetListViewMode(string? modeKey)
-        {
-            var mode = string.Equals(modeKey?.Trim(), "gallery", StringComparison.OrdinalIgnoreCase)
-                ? AssetListViewMode.Gallery
-                : AssetListViewMode.Table;
-            AssetList.SetViewMode(mode);
-        }
+            => AssetList.SetViewMode(MainWindowPresentationFormatters.ParseAssetListViewMode(modeKey));
 
         private void ExecuteSetGalleryTileSize(string? sizeKey)
-        {
-            var size = sizeKey?.Trim().ToLowerInvariant() switch
-            {
-                "s" or "small" => AssetGalleryTileSize.Small,
-                "l" or "large" => AssetGalleryTileSize.Large,
-                _ => AssetGalleryTileSize.Medium
-            };
-            AssetList.SetGalleryTileSize(size);
-        }
+            => AssetList.SetGalleryTileSize(MainWindowPresentationFormatters.ParseGalleryTileSize(sizeKey));
 
         private void ExecuteClearClassFilter()
         {
@@ -2940,9 +2437,11 @@ namespace AssetStudio.Avalonia.ViewModels
             if (MeshPreview.TotalFrames > 0)
             {
                 MeshPreview.Pause();
-                var prev = MeshPreview.CurrentFrame > 0
-                    ? MeshPreview.CurrentFrame - 1
-                    : (MeshPreview.IsLooping ? MeshPreview.TotalFrames - 1 : 0);
+                var prev = MainWindowPresentationFormatters.ComputeSteppedAnimationFrame(
+                    MeshPreview.CurrentFrame,
+                    MeshPreview.TotalFrames,
+                    delta: -1,
+                    MeshPreview.IsLooping);
                 MeshPreview.SeekFrame(prev, MeshPreview.TotalFrames);
             }
         }
@@ -2958,9 +2457,11 @@ namespace AssetStudio.Avalonia.ViewModels
             if (MeshPreview.TotalFrames > 0)
             {
                 MeshPreview.Pause();
-                var next = MeshPreview.CurrentFrame + 1 < MeshPreview.TotalFrames
-                    ? MeshPreview.CurrentFrame + 1
-                    : (MeshPreview.IsLooping ? 0 : MeshPreview.TotalFrames - 1);
+                var next = MainWindowPresentationFormatters.ComputeSteppedAnimationFrame(
+                    MeshPreview.CurrentFrame,
+                    MeshPreview.TotalFrames,
+                    delta: 1,
+                    MeshPreview.IsLooping);
                 MeshPreview.SeekFrame(next, MeshPreview.TotalFrames);
             }
         }
@@ -3022,12 +2523,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var baseName = !string.IsNullOrWhiteSpace(MeshPreview.ActiveMeshName)
-                ? MeshPreview.ActiveMeshName
-                : !string.IsNullOrWhiteSpace(MeshPreview.ActiveAvatarName)
-                    ? MeshPreview.ActiveAvatarName
-                    : PreviewSession.ActiveAsset?.Name ?? "model";
-            var suggestedFileName = AssetExportService.FixFileName(baseName) + ".glb";
+            var suggestedFileName = MainWindowPresentationFormatters.BuildSuggestedModelExportFileName(MeshPreview, PreviewSession);
             var path = await _dialogService.PickSaveFileAsync(new SaveFilePickerRequest("Export Model", suggestedFileName, "glb"));
             if (!string.IsNullOrWhiteSpace(path))
             {
@@ -3048,12 +2544,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var baseName = !string.IsNullOrWhiteSpace(MeshPreview.ActiveMeshName)
-                ? MeshPreview.ActiveMeshName
-                : !string.IsNullOrWhiteSpace(MeshPreview.ActiveAvatarName)
-                    ? MeshPreview.ActiveAvatarName
-                    : PreviewSession.ActiveAsset?.Name ?? "model";
-            var suggestedFileName = AssetExportService.FixFileName(baseName) + ".glb";
+            var suggestedFileName = MainWindowPresentationFormatters.BuildSuggestedModelExportFileName(MeshPreview, PreviewSession);
             var path = await _dialogService.PickSaveFileAsync(new SaveFilePickerRequest("Batch Export Animations", suggestedFileName, "glb"));
             if (!string.IsNullOrWhiteSpace(path))
             {
@@ -3062,18 +2553,7 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         private void ExecuteSetReferencesTypeFilter(string? filterKey)
-        {
-            var filter = filterKey?.Trim().ToLowerInvariant() switch
-            {
-                "textures" => Services.ReferencesTypeFilter.Textures,
-                "materials" => Services.ReferencesTypeFilter.Materials,
-                "meshes" => Services.ReferencesTypeFilter.Meshes,
-                "animations" => Services.ReferencesTypeFilter.Animations,
-                "objects" => Services.ReferencesTypeFilter.Objects,
-                _ => Services.ReferencesTypeFilter.All
-            };
-            PreviewSession.SetReferencesTypeFilter(filter);
-        }
+            => PreviewSession.SetReferencesTypeFilter(MainWindowPresentationFormatters.ParseReferencesTypeFilter(filterKey));
 
         private async Task ExecuteExportLinkedAssetsAsync()
         {
@@ -3257,10 +2737,7 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var baseName = !string.IsNullOrWhiteSpace(PreviewSession.ScriptClassName)
-                ? PreviewSession.ScriptClassName
-                : (!string.IsNullOrWhiteSpace(PreviewSession.ScriptTitle) ? PreviewSession.ScriptTitle : "Script");
-            var suggestedFileName = AssetExportService.FixFileName(baseName) + ".cs";
+            var suggestedFileName = MainWindowPresentationFormatters.BuildSuggestedScriptExportFileName(PreviewSession);
             var path = await _dialogService.PickSaveFileAsync(new SaveFilePickerRequest("Save C# Script", suggestedFileName, "cs"));
             if (!string.IsNullOrWhiteSpace(path))
             {
@@ -3268,65 +2745,14 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        private async Task ExecuteExportGhidraScriptAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
+        private Task ExecuteExportGhidraScriptAsync() =>
+            InvokeHandlerOrFolderPickStatusAsync(CommandHandlers.ExportGhidraScriptAsync, "Select Ghidra Export Folder", "Ready to export Ghidra symbols to: ");
 
-            if (CommandHandlers.ExportGhidraScriptAsync != null)
-            {
-                await CommandHandlers.ExportGhidraScriptAsync();
-                return;
-            }
+        private Task ExecuteSelectScriptsFolderAsync() =>
+            InvokeHandlerOrFolderPickStatusAsync(CommandHandlers.SelectScriptsFolderAsync, "Select Managed or Il2CppDumper Folder", "Scripts folder set to: ");
 
-            var folder = await _dialogService.PickOpenFolderAsync(new FolderPickerRequest("Select Ghidra Export Folder"));
-            if (!string.IsNullOrWhiteSpace(folder))
-            {
-                StatusText = $"Ready to export Ghidra symbols to: {folder}";
-            }
-        }
-
-        private async Task ExecuteSelectScriptsFolderAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.SelectScriptsFolderAsync != null)
-            {
-                await CommandHandlers.SelectScriptsFolderAsync();
-                return;
-            }
-
-            var folder = await _dialogService.PickOpenFolderAsync(new FolderPickerRequest("Select Managed or Il2CppDumper Folder"));
-            if (!string.IsNullOrWhiteSpace(folder))
-            {
-                StatusText = $"Scripts folder set to: {folder}";
-            }
-        }
-
-        private async Task ExecuteExportCSharpProjectAsync()
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            if (CommandHandlers.ExportCSharpProjectAsync != null)
-            {
-                await CommandHandlers.ExportCSharpProjectAsync();
-                return;
-            }
-
-            var folder = await _dialogService.PickOpenFolderAsync(new FolderPickerRequest("Select Output Folder for C# Script Project (.sln/.csproj)"));
-            if (!string.IsNullOrWhiteSpace(folder))
-            {
-                StatusText = $"Ready to export C# script project to: {folder}";
-            }
-        }
+        private Task ExecuteExportCSharpProjectAsync() =>
+            InvokeHandlerOrFolderPickStatusAsync(CommandHandlers.ExportCSharpProjectAsync, "Select Output Folder for C# Script Project (.sln/.csproj)", "Ready to export C# script project to: ");
 
         private async Task ExecuteAuditIl2CppMetadataAsync()
         {
@@ -3588,8 +3014,17 @@ namespace AssetStudio.Avalonia.ViewModels
             WorkspaceTabs.ActiveTabChanged -= OnWorkspaceTabsActiveTabChanged;
             WorkspaceTabs.PropertyChanged -= OnWorkspaceTabsPropertyChanged;
             TaskCenter.PanelOpenChanged -= OnTaskCenterPanelOpenChanged;
+            TaskCenter.CopyToClipboardAsync = null;
+            TaskCenter.Dispose();
+            var activeIndexingTaskHandle = _activeIndexingTaskHandle;
             _activeIndexingTaskHandle = null;
+            activeIndexingTaskHandle?.MarkCancelled("Session closed.");
+            var activeExportTaskHandle = _activeExportTaskHandle;
             _activeExportTaskHandle = null;
+            activeExportTaskHandle?.MarkCancelled("Session closed.");
+            _lastIndexingTaskId = null;
+            _lastExportTaskId = null;
+            SessionRecovery.RestoreWorkspaceHandlerAsync = null;
             CommandHandlers.Clear();
             SessionRecoveryService.FlushPendingCheckpoint();
             _loadingService.StopIndexing();
@@ -3598,7 +3033,6 @@ namespace AssetStudio.Avalonia.ViewModels
             SessionRecovery.Dispose();
             WorkspaceTabs.Dispose();
             WorkspaceLayout.Dispose();
-            TaskCenter.Dispose();
             Localization.Dispose();
             if (_ownsTaskCenterService)
             {
@@ -3706,54 +3140,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             await _dialogService.ShowMessageAsync(
                 "About AssetStudio",
-                $"AssetStudio {AppVersionInfo.PrefixedDisplayVersion}\nhttps://github.com/GustavoMartins123/AssetStudio").ConfigureAwait(false);
-        }
-
-        private sealed class NoOpDialogService : IDialogService
-        {
-            public static readonly NoOpDialogService Instance = new();
-
-            public Task<IReadOnlyList<string>> PickOpenFilesAsync(FilePickerRequest request)
-                => Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
-
-            public Task<string?> PickOpenFolderAsync(FolderPickerRequest request)
-                => Task.FromResult<string?>(null);
-
-            public Task<string?> PickSaveFileAsync(SaveFilePickerRequest request)
-                => Task.FromResult<string?>(null);
-
-            public Task ShowMessageAsync(string title, string message)
-                => Task.CompletedTask;
-
-            public Task ShowErrorAsync(string title, string message)
-                => Task.CompletedTask;
-
-            public Task<bool> ConfirmAsync(string title, string message)
-                => Task.FromResult(false);
-
-            public Task<RiskyLoadChoice> ShowRiskyLoadDialogAsync(string title, string message)
-                => Task.FromResult(RiskyLoadChoice.Cancel);
-
-            public Task<MemoryPressureResult> ShowMemoryPressureDialogAsync(string title, string message)
-                => Task.FromResult(MemoryPressureResult.Continue);
-
-            public Task<bool> ShowExportOptionsAsync(AppSettings settings)
-                => Task.FromResult(false);
-
-            public Task<ProjectManagerDialogResult?> ShowProjectManagerAsync(string? activeProjectPath)
-                => Task.FromResult<ProjectManagerDialogResult?>(null);
-
-            public Task<SceneExportDialogResult?> ShowSceneExportDialogAsync(SceneExportDialogRequest request)
-                => Task.FromResult<SceneExportDialogResult?>(null);
-
-            public Task<bool> CopyTextToClipboardAsync(string text)
-                => Task.FromResult(false);
-
-            public Task<bool> OpenPathInExplorerAsync(string path)
-                => Task.FromResult(false);
-
-            public Task<bool> OpenUrlAsync(string url)
-                => Task.FromResult(false);
+                MainWindowPresentationFormatters.BuildAboutMessage()).ConfigureAwait(false);
         }
     }
 }

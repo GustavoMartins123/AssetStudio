@@ -1,18 +1,15 @@
 #nullable enable
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Editing;
 using AssetStudio.Editing;
-using UnityObject = AssetStudio.Object;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -210,28 +207,15 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public bool IsModified => !TryParseColor(out var parsed)
-            || BitConverter.SingleToInt32Bits(parsed.R) != BitConverter.SingleToInt32Bits(OriginalColor.R)
-            || BitConverter.SingleToInt32Bits(parsed.G) != BitConverter.SingleToInt32Bits(OriginalColor.G)
-            || BitConverter.SingleToInt32Bits(parsed.B) != BitConverter.SingleToInt32Bits(OriginalColor.B)
-            || BitConverter.SingleToInt32Bits(parsed.A) != BitConverter.SingleToInt32Bits(OriginalColor.A);
+            || !StructuredEditWorkbenchService.FloatBitEqual(parsed.R, OriginalColor.R)
+            || !StructuredEditWorkbenchService.FloatBitEqual(parsed.G, OriginalColor.G)
+            || !StructuredEditWorkbenchService.FloatBitEqual(parsed.B, OriginalColor.B)
+            || !StructuredEditWorkbenchService.FloatBitEqual(parsed.A, OriginalColor.A);
 
         public string ModifiedBadgeText => IsModified ? "Modified" : string.Empty;
 
-        public bool TryParseColor(out Color color)
-        {
-            if (float.TryParse(_rText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float r)
-                && float.TryParse(_gText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float g)
-                && float.TryParse(_bText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float b)
-                && float.TryParse(_aText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float a)
-                && float.IsFinite(r) && float.IsFinite(g) && float.IsFinite(b) && float.IsFinite(a))
-            {
-                color = new Color(r, g, b, a);
-                return true;
-            }
-
-            color = default;
-            return false;
-        }
+        public bool TryParseColor(out Color color) =>
+            StructuredEditWorkbenchService.TryParseColor(_rText, _gText, _bText, _aText, out color);
 
         private void NotifyModified()
         {
@@ -274,21 +258,12 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public bool IsModified => !TryParseFloat(out float parsed)
-            || BitConverter.SingleToInt32Bits(parsed) != BitConverter.SingleToInt32Bits(OriginalValue);
+            || !StructuredEditWorkbenchService.FloatBitEqual(parsed, OriginalValue);
 
         public string ModifiedBadgeText => IsModified ? "Modified" : string.Empty;
 
-        public bool TryParseFloat(out float value)
-        {
-            if (float.TryParse(_valueText.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value)
-                && float.IsFinite(value))
-            {
-                return true;
-            }
-
-            value = 0f;
-            return false;
-        }
+        public bool TryParseFloat(out float value) =>
+            StructuredEditWorkbenchService.TryParseFiniteFloat(_valueText, out value);
     }
 
     public sealed class StagedEditCommandRow
@@ -413,7 +388,7 @@ namespace AssetStudio.Avalonia.ViewModels
             "Transactional In-Place (WAL Journal + SHA-256 Guard + Backup)"
         };
 
-        private readonly AssetEditCapabilityRegistry _capabilityRegistry;
+        private readonly StructuredEditWorkbenchService _workbenchService;
         private readonly long? _initialTargetPathId;
         private readonly string? _initialSerializedFileName;
 
@@ -422,7 +397,6 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _isBusy;
         private string _statusMessage = "Select a Unity SerializedFile (.assets), UnityFS, legacy UnityWeb/UnityRaw bundle, or .split0 archive and click Probe Container.";
 
-        // Container & Capability Probe state
         private string _containerFilePath = string.Empty;
         private string _journalDirectoryPath;
         private string _outputCopyPath = string.Empty;
@@ -446,7 +420,6 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _compressionCompatibilityMessage = string.Empty;
         private string _capabilityMatrixSummaryText = "Probe a container to inspect the 11-dimension per-asset-class edit capability matrix.";
 
-        // Object & Field / Transform / TextAsset Editor state
         private string _objectFilterText = string.Empty;
         private EditableObjectEntry? _selectedObject;
         private EditableFieldRow? _selectedField;
@@ -461,9 +434,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private string _scaleX = "1";
         private string _scaleY = "1";
         private string _scaleZ = "1";
-        private Vector3 _originalPosition;
-        private Quaternion _originalRotation = new(0f, 0f, 0f, 1f);
-        private Vector3 _originalScale = new(1f, 1f, 1f);
+        private StructuredTransformSnapshot _originalTransform = new(default, new Quaternion(0f, 0f, 0f, 1f), new Vector3(1f, 1f, 1f));
         private bool _isTextAssetSelected;
         private string _textAssetContent = string.Empty;
         private string _originalTextAssetContent = string.Empty;
@@ -476,12 +447,10 @@ namespace AssetStudio.Avalonia.ViewModels
         private bool _originalMaterialDoubleSidedGI;
         private string _editorValidationSummary = string.Empty;
 
-        // Staged edits queue
         private readonly AssetEditCommandHistory _stagedEditHistory = new();
         private readonly ObservableCollection<StagedEditCommandRow> _stagedEdits = new();
         private StagedEditCommandRow? _selectedStagedEdit;
 
-        // Commit options & impact preview
         private BundleRepackCompressionChoice _selectedCompression = BundleRepackCompressionChoice.Preserve;
         private TransactionBackupMode _selectedBackupMode = TransactionBackupMode.Required;
         private StructuredEditCommitMode _commitMode = StructuredEditCommitMode.VerifiedCopy;
@@ -493,7 +462,6 @@ namespace AssetStudio.Avalonia.ViewModels
         private int _previewAffectedObjectCount;
         private string _previewSummaryText = "Run Preview Impact to build staged container bytes and inspect byte-size delta and validation results without touching disk.";
 
-        // Post-write verification & transaction results
         private bool _hasVerificationReport;
         private bool _verificationPassed;
         private string _verificationSummary = "No commit or verification has been executed yet.";
@@ -510,7 +478,6 @@ namespace AssetStudio.Avalonia.ViewModels
         private StructuredEndToEndVerificationReport? _lastVisualVerificationReport;
         private string _visualVerificationSummary = "Run End-to-End Verification to capture live preview, write a verified copy, and check post-reopen visual parity.";
 
-        // Journals & recovery
         private TransactionJournalRowViewModel? _selectedJournal;
         private int _incompleteJournalCount;
         private string _recoverySummaryText = "Click Refresh Journals to scan write-ahead transaction journals.";
@@ -522,15 +489,32 @@ namespace AssetStudio.Avalonia.ViewModels
             string? initialSerializedFileName = null,
             string? journalDirectoryPath = null,
             AssetEditCapabilityRegistry? capabilityRegistry = null)
+            : this(
+                initialContainerFilePath,
+                initialTargetPathId,
+                initialSerializedFileName,
+                journalDirectoryPath,
+                capabilityRegistry,
+                workbenchService: null)
         {
-            _capabilityRegistry = capabilityRegistry ?? AssetEditCapabilityRegistry.Default;
+        }
+
+        internal StructuredEditWorkbenchViewModel(
+            string? initialContainerFilePath,
+            long? initialTargetPathId,
+            string? initialSerializedFileName,
+            string? journalDirectoryPath,
+            AssetEditCapabilityRegistry? capabilityRegistry,
+            StructuredEditWorkbenchService? workbenchService)
+        {
+            _workbenchService = workbenchService ?? new StructuredEditWorkbenchService(capabilityRegistry);
             _initialTargetPathId = initialTargetPathId;
             _initialSerializedFileName = string.IsNullOrWhiteSpace(initialSerializedFileName)
                 ? null
                 : initialSerializedFileName.Trim();
 
             _journalDirectoryPath = string.IsNullOrWhiteSpace(journalDirectoryPath)
-                ? Path.Combine(DecryptionHelper.GetUserDataDirectory(), "EditTransactions")
+                ? _workbenchService.GetDefaultJournalDirectoryPath()
                 : journalDirectoryPath.Trim();
 
             if (!string.IsNullOrWhiteSpace(initialContainerFilePath))
@@ -1196,9 +1180,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        public string PreviewByteDeltaText => _previewByteSizeDelta >= 0
-            ? string.Create(CultureInfo.InvariantCulture, $"+{_previewByteSizeDelta:N0} B")
-            : string.Create(CultureInfo.InvariantCulture, $"{_previewByteSizeDelta:N0} B");
+        public string PreviewByteDeltaText => StructuredEditWorkbenchService.FormatByteDelta(_previewByteSizeDelta);
 
         public int PreviewAffectedObjectCount
         {
@@ -1393,27 +1375,14 @@ namespace AssetStudio.Avalonia.ViewModels
 
             string candidatePath = ContainerFilePath.Trim();
             IsBusy = true;
-            StatusMessage = $"Probing '{Path.GetFileName(candidatePath)}' in background...";
-            AssetsManager? preloaded = null;
-            UnitySplitArchive? split = null;
+            StatusMessage = $"Probing '{StructuredEditWorkbenchService.GetContainerFileName(candidatePath)}' in background...";
             try
             {
-                preloaded = await Task.Run(() =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    string full = Path.GetFullPath(candidatePath);
-                    if (!File.Exists(full))
-                    {
-                        return null;
-                    }
+                StructuredWorkbenchProbeResult result = await _workbenchService
+                    .ProbeContainerAsync(candidatePath, OutputCopyPath, cancellationToken)
+                    .ConfigureAwait(true);
 
-                    var mgr = CreateIsolatedAssetsManager();
-                    if (UnitySplitArchive.IsFragment(full)) split = UnitySplitArchive.Open(full);
-                    mgr.LoadFiles(split?.LogicalPath ?? full);
-                    return mgr;
-                }, cancellationToken).ConfigureAwait(true);
-
-                return ProbeContainer(preloaded, preserveVerificationState: false, split);
+                return ApplyProbeResult(result, preserveVerificationState: false);
             }
             catch (OperationCanceledException)
             {
@@ -1428,13 +1397,21 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             finally
             {
-                preloaded?.Dispose();
-                split?.Dispose();
                 IsBusy = false;
             }
         }
 
-        private bool ProbeContainer(AssetsManager? preloadedManager, bool preserveVerificationState, UnitySplitArchive? preloadedSplit = null)
+        private bool ProbeContainer(AssetsManager? preloadedManager, bool preserveVerificationState)
+        {
+            StructuredWorkbenchProbeResult result = _workbenchService.ProbeContainer(
+                ContainerFilePath,
+                OutputCopyPath,
+                preloadedManager);
+
+            return ApplyProbeResult(result, preserveVerificationState);
+        }
+
+        private bool ApplyProbeResult(StructuredWorkbenchProbeResult result, bool preserveVerificationState)
         {
             EditableObjects.Clear();
             FilteredEditableObjects.Clear();
@@ -1448,194 +1425,58 @@ namespace AssetStudio.Avalonia.ViewModels
                 ClearStagedEditsInternal();
             }
 
-            if (string.IsNullOrWhiteSpace(ContainerFilePath))
+            if (result.IsUnprobedError)
             {
-                SetUnprobedState("Container file path is empty.");
-                StatusMessage = ProbeDiagnostics;
+                SetUnprobedState(result.Diagnostics);
+                StatusMessage = result.StatusMessage;
                 return false;
             }
 
-            string fullPath;
-            try
-            {
-                fullPath = Path.GetFullPath(ContainerFilePath.Trim());
-            }
-            catch (Exception ex)
-            {
-                SetUnprobedState($"Invalid container path: {ex.Message}");
-                StatusMessage = ProbeDiagnostics;
-                return false;
-            }
+            ContainerFilePath = result.ResolvedContainerPath;
+            OutputCopyPath = result.SuggestedOutputCopyPath;
+            _lastContainerProbe = result.ContainerProbe;
+            _probedCanRepack = result.CanRepack;
+            ProbedStorageKind = result.StorageKind;
+            ProbedCompressionKind = result.CompressionKind;
+            StorageKindText = result.StorageKind.ToString();
+            CompressionKindText = result.CompressionKind.ToString();
+            SupportedOutputCompressions = result.SupportedOutputCompressions;
+            SupportedOutputCompressionsText = result.SupportedOutputCompressionsText;
+            SourceSha256 = result.SourceSha256;
+            SourceByteLength = result.SourceByteLength;
 
-            if (!File.Exists(fullPath))
+            foreach (var cap in result.ClassCapabilities)
             {
-                SetUnprobedState($"Container file does not exist on disk: '{fullPath}'.");
-                StatusMessage = ProbeDiagnostics;
-                return false;
-            }
-
-            using var ownedSplit = preloadedSplit == null && UnitySplitArchive.IsFragment(fullPath)
-                ? UnitySplitArchive.Open(fullPath) : null;
-            var split = preloadedSplit ?? ownedSplit;
-            if (split != null) fullPath = split.FirstPart;
-            ContainerFilePath = fullPath;
-            var probe = split == null ? AssetEditCapabilityRegistry.ProbeContainerCapabilities(fullPath) : split.Probe();
-            _lastContainerProbe = probe;
-            _probedCanRepack = probe.CanRepack;
-            ProbedStorageKind = probe.StorageKind;
-            ProbedCompressionKind = probe.CompressionKind;
-            StorageKindText = probe.StorageKind.ToString();
-            CompressionKindText = probe.CompressionKind.ToString();
-            SupportedOutputCompressions = probe.SupportedOutputCompressions;
-            SupportedOutputCompressionsText = probe.SupportedOutputCompressions.Count > 0
-                ? string.Join(", ", probe.SupportedOutputCompressions)
-                : "None (ReadOnly)";
-
-            if (split != null)
-            {
-                SourceSha256 = split.Sha256;
-                SourceByteLength = split.Length;
-            }
-            else
-            {
-                var fingerprint = AssetEditTransaction.CaptureFileFingerprint(fullPath);
-                SourceSha256 = fingerprint.Sha256 ?? string.Empty;
-                SourceByteLength = fingerprint.Length;
+                ClassCapabilities.Add(new CapabilityMatrixRowViewModel(cap.SerializedFileName, cap.Entry));
             }
 
-            if (string.IsNullOrWhiteSpace(OutputCopyPath) || string.Equals(Path.GetFullPath(OutputCopyPath), fullPath, SafePathValidator.PathComparison))
+            CapabilityMatrices = result.CapabilityMatrices;
+            CapabilityMatrixSummaryText = result.CapabilityMatrixSummaryText;
+            OnPropertyChanged(nameof(HasClassCapabilities));
+
+            foreach (var obj in result.Objects)
             {
-                OutputCopyPath = BuildDefaultOutputCopyPath(fullPath);
+                EditableObjects.Add(new EditableObjectEntry(
+                    serializedFileName: obj.SerializedFileName,
+                    pathId: obj.PathId,
+                    classId: obj.ClassId,
+                    assetName: obj.AssetName,
+                    byteSize: obj.ByteSize,
+                    hasTypeTree: obj.HasTypeTree,
+                    supportLevel: obj.SupportLevel,
+                    supportReason: obj.SupportReason));
             }
 
-            bool storageWritable = probe.CanRepack;
+            ProbedSupportLevel = result.SupportLevel;
+            SupportLevelText = result.SupportLevel.ToString();
+            IsEditable = result.IsEditable;
+            IsProbed = true;
+            RefreshCompressionCompatibility();
+            ProbeDiagnostics = result.Diagnostics;
 
-            var diagnostics = new List<string> { probe.DiagnosticReason };
-            if (!string.IsNullOrWhiteSpace(probe.ReEncryptProfileId))
+            if (result.Success)
             {
-                diagnostics.Add($"Reversible encryption profile: {probe.ReEncryptProfileId}.");
-            }
-
-            AssetsManager? ownedManager = null;
-            try
-            {
-                AssetsManager activeManager;
-                if (preloadedManager != null && preloadedManager.assetsFileList.Count > 0)
-                {
-                    activeManager = preloadedManager;
-                }
-                else
-                {
-                    ownedManager = CreateIsolatedAssetsManager();
-                    LoadWorkbenchFile(ownedManager, split?.LogicalPath ?? fullPath);
-                    activeManager = ownedManager;
-                }
-
-                var matchingFiles = ResolveSerializedFilesForContainer(activeManager, split?.LogicalPath ?? fullPath);
-                if (matchingFiles.Count == 0)
-                {
-                    PopulateFallbackCapabilityMatrix(probe);
-                    ProbedSupportLevel = EditSupportLevel.ReadOnly;
-                    SupportLevelText = EditSupportLevel.ReadOnly.ToString();
-                    IsEditable = false;
-                    IsProbed = true;
-                    RefreshCompressionCompatibility();
-                    diagnostics.Add("No SerializedFiles could be loaded from the container.");
-                    ProbeDiagnostics = string.Join(" ", diagnostics);
-                    StatusMessage = ProbeDiagnostics;
-                    RefreshJournals();
-                    return false;
-                }
-
-                bool anySupported = false;
-                bool anyExperimental = false;
-                string? firstReadOnlyReason = null;
-                var builtMatrices = new List<ContainerEditCapabilityMatrix>(matchingFiles.Count);
-
-                foreach (var sf in matchingFiles)
-                {
-                    string sfName = sf.fileName ?? Path.GetFileName(fullPath);
-                    ContainerEditCapabilityMatrix matrix = _capabilityRegistry.BuildContainerMatrix(sf, probe);
-                    builtMatrices.Add(matrix);
-                    foreach (AssetClassCapabilityEntry classCap in matrix.ClassCapabilities)
-                    {
-                        ClassCapabilities.Add(new CapabilityMatrixRowViewModel(sfName, classCap));
-                    }
-
-                    foreach (var objInfo in sf.m_Objects)
-                    {
-                        var assessment = _capabilityRegistry.AssessSerializedFileObject(
-                            sf,
-                            objInfo,
-                            commandKind: null,
-                            compressionKind: probe.CompressionKind,
-                            storageKind: probe.StorageKind);
-
-                        if (assessment.SupportLevel == EditSupportLevel.Supported)
-                        {
-                            anySupported = true;
-                        }
-                        else if (assessment.SupportLevel == EditSupportLevel.Experimental)
-                        {
-                            anyExperimental = true;
-                        }
-                        else if (firstReadOnlyReason == null)
-                        {
-                            firstReadOnlyReason = assessment.Reason;
-                        }
-
-                        string assetName = ResolveObjectDisplayName(sf, objInfo);
-                        bool hasTypeTree = objInfo.serializedType?.m_Type is { m_Nodes.Count: > 0 };
-
-                        EditableObjects.Add(new EditableObjectEntry(
-                            serializedFileName: sfName,
-                            pathId: objInfo.m_PathID,
-                            classId: (ClassIDType)objInfo.classID,
-                            assetName: assetName,
-                            byteSize: objInfo.byteSize,
-                            hasTypeTree: hasTypeTree,
-                            supportLevel: assessment.SupportLevel,
-                            supportReason: assessment.Reason));
-                    }
-                }
-
-                CapabilityMatrices = builtMatrices.AsReadOnly();
-                UpdateCapabilityMatrixSummary(builtMatrices);
-
-                if (!storageWritable)
-                {
-                    ProbedSupportLevel = EditSupportLevel.ReadOnly;
-                    IsEditable = false;
-                }
-                else if (anySupported)
-                {
-                    ProbedSupportLevel = EditSupportLevel.Supported;
-                    IsEditable = true;
-                }
-                else if (anyExperimental)
-                {
-                    ProbedSupportLevel = EditSupportLevel.Experimental;
-                    IsEditable = true;
-                }
-                else
-                {
-                    ProbedSupportLevel = EditSupportLevel.ReadOnly;
-                    IsEditable = false;
-                    if (!string.IsNullOrWhiteSpace(firstReadOnlyReason))
-                    {
-                        diagnostics.Add(firstReadOnlyReason);
-                    }
-                }
-
-                SupportLevelText = ProbedSupportLevel.ToString();
-                IsProbed = true;
-                RefreshCompressionCompatibility();
-                diagnostics.Add(string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Loaded {matchingFiles.Count} SerializedFile(s), {EditableObjects.Count} object(s)."));
-                ProbeDiagnostics = string.Join(" ", diagnostics);
                 ApplyObjectFilter();
-
                 EditableObjectEntry? targetSelection = null;
                 if (_initialTargetPathId.HasValue)
                 {
@@ -1646,31 +1487,12 @@ namespace AssetStudio.Avalonia.ViewModels
                 }
 
                 SelectedObject = targetSelection ?? FilteredEditableObjects.FirstOrDefault();
-                StatusMessage = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Probed '{Path.GetFileName(fullPath)}': {StorageKindText} ({CompressionKindText}), {SupportLevelText}, {EditableObjects.Count} object(s).");
-                RefreshJournals();
-                NotifyCommandStates();
-                return true;
             }
-            catch (Exception ex)
-            {
-                PopulateFallbackCapabilityMatrix(probe);
-                ProbedSupportLevel = EditSupportLevel.ReadOnly;
-                SupportLevelText = EditSupportLevel.ReadOnly.ToString();
-                IsEditable = false;
-                IsProbed = true;
-                RefreshCompressionCompatibility();
-                diagnostics.Add($"Failed to inspect container: {ex.Message}");
-                ProbeDiagnostics = string.Join(" ", diagnostics);
-                StatusMessage = ProbeDiagnostics;
-                NotifyCommandStates();
-                return false;
-            }
-            finally
-            {
-                ownedManager?.Dispose();
-            }
+
+            StatusMessage = result.StatusMessage;
+            RefreshJournals();
+            NotifyCommandStates();
+            return result.Success;
         }
 
         public bool StageEdit()
@@ -1729,11 +1551,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 SetValidationFailure("NO_CHANGES", "Edit a node, select another type or rewire a link first.");
                 return false;
             }
+
             if (HasModifiedFields || HasStagedForSelection(AssetEditCommandKind.GenericSerializedField))
             {
                 SetValidationFailure("MIXED_GRAPH_EDITS", "Finish or undo field edits on this object before staging its graph.");
                 return false;
             }
+
             try
             {
                 return StageManagedGraphCore(SelectedObject, ManagedGraph.Changes());
@@ -1755,11 +1579,13 @@ namespace AssetStudio.Avalonia.ViewModels
                 SetValidationFailure("NO_OBJECT_SELECTED", "Select a managed-reference MonoBehaviour before staging graph edits.");
                 return false;
             }
+
             if (HasModifiedFields || HasStagedForSelection(AssetEditCommandKind.GenericSerializedField))
             {
                 SetValidationFailure("MIXED_GRAPH_EDITS", "Finish or undo field edits on this object before staging its graph.");
                 return false;
             }
+
             try
             {
                 return StageManagedGraphCore(SelectedObject, spec);
@@ -1774,12 +1600,16 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private bool StageManagedGraphCore(EditableObjectEntry entry, ManagedReferenceEditSpec spec)
         {
-            return WithIsolatedSelectedObject(entry, (sf, _, obj) =>
-            {
-                if (obj is not MonoBehaviour mono) throw new InvalidDataException("A MonoBehaviour is required.");
-                var command = AssetEditCommand.CreateModifyManagedReferences(mono, spec, ContainerFilePath);
-                return ValidateAndEnqueueCommand(command, mono, sf);
-            });
+            StructuredCommandStagingResult result = _workbenchService.StageManagedGraph(
+                ContainerFilePath,
+                entry.SerializedFileName,
+                entry.PathId,
+                entry.ClassId,
+                spec,
+                ProbedCompressionKind,
+                ProbedStorageKind);
+
+            return EnqueueStagingResult(result);
         }
 
         private AssetEditCommand? LatestSelectedCommand(AssetEditCommandKind kind) =>
@@ -1852,56 +1682,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            var parseIssues = new List<AssetEditValidationIssue>();
-            bool posXOk = TryParseTransformFloat(PositionX, "m_LocalPosition.x", parseIssues, out float px);
-            bool posYOk = TryParseTransformFloat(PositionY, "m_LocalPosition.y", parseIssues, out float py);
-            bool posZOk = TryParseTransformFloat(PositionZ, "m_LocalPosition.z", parseIssues, out float pz);
+            StructuredCommandStagingResult result = _workbenchService.StageTransform(
+                ContainerFilePath,
+                SelectedObject.SerializedFileName,
+                SelectedObject.PathId,
+                SelectedObject.ClassId,
+                CaptureTransformInput(),
+                _originalTransform,
+                ProbedCompressionKind,
+                ProbedStorageKind);
 
-            bool rotXOk = TryParseTransformFloat(RotationX, "m_LocalRotation.x", parseIssues, out float rx);
-            bool rotYOk = TryParseTransformFloat(RotationY, "m_LocalRotation.y", parseIssues, out float ry);
-            bool rotZOk = TryParseTransformFloat(RotationZ, "m_LocalRotation.z", parseIssues, out float rz);
-            bool rotWOk = TryParseTransformFloat(RotationW, "m_LocalRotation.w", parseIssues, out float rw);
-
-            bool sclXOk = TryParseTransformFloat(ScaleX, "m_LocalScale.x", parseIssues, out float sx);
-            bool sclYOk = TryParseTransformFloat(ScaleY, "m_LocalScale.y", parseIssues, out float sy);
-            bool sclZOk = TryParseTransformFloat(ScaleZ, "m_LocalScale.z", parseIssues, out float sz);
-
-            if (parseIssues.Count > 0 || !posXOk || !posYOk || !posZOk || !rotXOk || !rotYOk || !rotZOk || !rotWOk || !sclXOk || !sclYOk || !sclZOk)
-            {
-                ApplyValidationIssues(parseIssues, "Transform validation failed.");
-                return false;
-            }
-
-            var newPos = new Vector3(px, py, pz);
-            var newRot = new Quaternion(rx, ry, rz, rw);
-            var newScale = new Vector3(sx, sy, sz);
-
-            bool posChanged = !Vector3BitEqual(newPos, _originalPosition);
-            bool rotChanged = !QuaternionBitEqual(newRot, _originalRotation);
-            bool scaleChanged = !Vector3BitEqual(newScale, _originalScale);
-
-            var spec = new TransformEditSpec
-            {
-                LocalPosition = posChanged ? newPos : (!rotChanged && !scaleChanged ? newPos : null),
-                LocalRotation = rotChanged ? newRot : null,
-                LocalScale = scaleChanged ? newScale : null
-            };
-
-            return WithIsolatedSelectedObject(SelectedObject, (sf, _, obj) =>
-            {
-                if (obj is not Transform transform)
-                {
-                    SetValidationFailure("TYPE_MISMATCH", $"Expected Transform object at PathID {SelectedObject.PathId}, found {obj.type}.");
-                    return false;
-                }
-
-                var command = AssetEditCommand.CreateModifyTransform(
-                    transform,
-                    spec,
-                    containerFilePath: ContainerFilePath);
-
-                return ValidateAndEnqueueCommand(command, transform, sf);
-            });
+            return EnqueueStagingResult(result);
         }
 
         public bool StageTextAssetEdit()
@@ -1914,21 +1705,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            return WithIsolatedSelectedObject(SelectedObject, (sf, _, obj) =>
-            {
-                if (obj is not TextAsset textAsset)
-                {
-                    SetValidationFailure("TYPE_MISMATCH", $"Expected TextAsset object at PathID {SelectedObject.PathId}, found {obj.type}.");
-                    return false;
-                }
+            StructuredCommandStagingResult result = _workbenchService.StageTextAsset(
+                ContainerFilePath,
+                SelectedObject.SerializedFileName,
+                SelectedObject.PathId,
+                SelectedObject.ClassId,
+                TextAssetContent ?? string.Empty,
+                ProbedCompressionKind,
+                ProbedStorageKind);
 
-                var command = AssetEditCommand.CreateReplaceTextAsset(
-                    textAsset,
-                    TextAssetContent ?? string.Empty,
-                    containerFilePath: ContainerFilePath);
-
-                return ValidateAndEnqueueCommand(command, textAsset, sf);
-            });
+            return EnqueueStagingResult(result);
         }
 
         public bool StageMaterialEdit()
@@ -1941,98 +1727,33 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            var parseIssues = new List<AssetEditValidationIssue>();
-            Dictionary<string, Color>? colors = null;
-            foreach (var row in MaterialColors)
-            {
-                if (!row.IsModified)
-                {
-                    continue;
-                }
+            var colorInputs = MaterialColors
+                .Select(static r => new StructuredMaterialColorInput(r.PropertyName, r.OriginalColor, r.RText, r.GText, r.BText, r.AText, r.IsModified))
+                .ToArray();
+            var floatInputs = MaterialFloats
+                .Select(static r => new StructuredMaterialFloatInput(r.PropertyName, r.OriginalValue, r.ValueText, r.IsModified))
+                .ToArray();
 
-                if (!row.TryParseColor(out var color))
-                {
-                    parseIssues.Add(new AssetEditValidationIssue(
-                        "INVALID_MATERIAL_COLOR",
-                        AssetEditValidationSeverity.Error,
-                        $"Invalid RGBA values for Material color '{row.PropertyName}'.",
-                        $"m_SavedProperties.m_Colors.{row.PropertyName}"));
-                    continue;
-                }
+            var input = new StructuredMaterialInput(
+                Colors: colorInputs,
+                Floats: floatInputs,
+                RenderQueueText: MaterialRenderQueueText,
+                OriginalRenderQueue: _originalMaterialRenderQueue,
+                EnableInstancing: MaterialEnableInstancing,
+                OriginalEnableInstancing: _originalMaterialEnableInstancing,
+                DoubleSidedGI: MaterialDoubleSidedGI,
+                OriginalDoubleSidedGI: _originalMaterialDoubleSidedGI);
 
-                colors ??= new Dictionary<string, Color>(StringComparer.Ordinal);
-                colors[row.PropertyName] = color;
-            }
+            StructuredCommandStagingResult result = _workbenchService.StageMaterialFromInputs(
+                ContainerFilePath,
+                SelectedObject.SerializedFileName,
+                SelectedObject.PathId,
+                SelectedObject.ClassId,
+                input,
+                ProbedCompressionKind,
+                ProbedStorageKind);
 
-            Dictionary<string, float>? floats = null;
-            foreach (var row in MaterialFloats)
-            {
-                if (!row.IsModified)
-                {
-                    continue;
-                }
-
-                if (!row.TryParseFloat(out float value))
-                {
-                    parseIssues.Add(new AssetEditValidationIssue(
-                        "INVALID_MATERIAL_FLOAT",
-                        AssetEditValidationSeverity.Error,
-                        $"Invalid floating-point value '{row.ValueText}' for Material float '{row.PropertyName}'.",
-                        $"m_SavedProperties.m_Floats.{row.PropertyName}"));
-                    continue;
-                }
-
-                floats ??= new Dictionary<string, float>(StringComparer.Ordinal);
-                floats[row.PropertyName] = value;
-            }
-
-            int? customRenderQueue = null;
-            if (!int.TryParse((MaterialRenderQueueText ?? string.Empty).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedQueue))
-            {
-                parseIssues.Add(new AssetEditValidationIssue(
-                    "INVALID_RENDER_QUEUE",
-                    AssetEditValidationSeverity.Error,
-                    $"CustomRenderQueue '{MaterialRenderQueueText}' is not a valid 32-bit integer.",
-                    "m_CustomRenderQueue"));
-            }
-            else if (parsedQueue != _originalMaterialRenderQueue)
-            {
-                customRenderQueue = parsedQueue;
-            }
-
-            bool? enableInstancing = MaterialEnableInstancing != _originalMaterialEnableInstancing
-                ? MaterialEnableInstancing
-                : null;
-            bool? doubleSidedGI = MaterialDoubleSidedGI != _originalMaterialDoubleSidedGI
-                ? MaterialDoubleSidedGI
-                : null;
-
-            if (parseIssues.Count > 0)
-            {
-                ApplyValidationIssues(parseIssues, "Material property validation failed.");
-                return false;
-            }
-
-            var spec = new MaterialEditSpec
-            {
-                Colors = colors,
-                Floats = floats,
-                CustomRenderQueue = customRenderQueue,
-                EnableInstancingVariants = enableInstancing,
-                DoubleSidedGI = doubleSidedGI
-            };
-
-            if ((colors == null || colors.Count == 0)
-                && (floats == null || floats.Count == 0)
-                && !customRenderQueue.HasValue
-                && !enableInstancing.HasValue
-                && !doubleSidedGI.HasValue)
-            {
-                SetValidationFailure("NO_MATERIAL_CHANGES", "Modify at least one Material color, float, render queue, or flag before staging.");
-                return false;
-            }
-
-            return StageMaterialEdit(spec);
+            return EnqueueStagingResult(result);
         }
 
         public bool StageMaterialEdit(MaterialEditSpec spec)
@@ -2046,21 +1767,16 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            return WithIsolatedSelectedObject(SelectedObject, (sf, _, obj) =>
-            {
-                if (obj is not Material material)
-                {
-                    SetValidationFailure("TYPE_MISMATCH", $"Expected Material object at PathID {SelectedObject.PathId}, found {obj.type}.");
-                    return false;
-                }
+            StructuredCommandStagingResult result = _workbenchService.StageMaterial(
+                ContainerFilePath,
+                SelectedObject.SerializedFileName,
+                SelectedObject.PathId,
+                SelectedObject.ClassId,
+                spec,
+                ProbedCompressionKind,
+                ProbedStorageKind);
 
-                var command = AssetEditCommand.CreateModifyMaterialProperty(
-                    material,
-                    spec,
-                    containerFilePath: ContainerFilePath);
-
-                return ValidateAndEnqueueCommand(command, material, sf);
-            });
+            return EnqueueStagingResult(result);
         }
 
         public void RemoveStagedEdit(StagedEditCommandRow row)
@@ -2071,7 +1787,6 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            // Removing a row discards it permanently. Restage the remaining rows in their original order.
             _stagedEditHistory.Clear();
             for (int i = 0; i < _stagedEdits.Count; i++)
             {
@@ -2139,7 +1854,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public async Task<bool> PreviewImpactAsync(CancellationToken cancellationToken = default)
         {
-            if (!IsProbed || string.IsNullOrWhiteSpace(ContainerFilePath) || !File.Exists(ContainerFilePath))
+            if (!IsProbed || !_workbenchService.TryResolveExistingContainerPath(ContainerFilePath, out string sourcePath))
             {
                 PreviewSummaryText = "Probe an existing container before previewing impact.";
                 StatusMessage = PreviewSummaryText;
@@ -2162,55 +1877,29 @@ namespace AssetStudio.Avalonia.ViewModels
 
             try
             {
-                string sourcePath = Path.GetFullPath(ContainerFilePath);
                 var coalesced = GetCoalescedCommands();
                 UnityFsCompressionMode? targetCompression = ResolveTargetBundleCompression();
 
-                var patchResult = await Task.Run(
-                    () => EditRoundTripVerifier.BuildPatchedContainerBytes(
-                        sourcePath,
-                        coalesced,
-                        targetCompression,
-                        _capabilityRegistry),
-                    cancellationToken).ConfigureAwait(true);
+                StructuredImpactPreviewResult result = await _workbenchService
+                    .PreviewImpactAsync(sourcePath, SourceByteLength, coalesced, StagedEdits.Count, targetCompression, cancellationToken)
+                    .ConfigureAwait(true);
 
-                long sourceLen = SourceByteLength;
-                long patchedLen = patchResult.ContainerBytes.LongLength;
-                long delta = patchedLen - sourceLen;
+                PreviewSourceByteLength = result.SourceByteLength;
+                PreviewPatchedByteLength = result.PatchedByteLength;
+                PreviewByteSizeDelta = result.ByteSizeDelta;
+                PreviewAffectedObjectCount = result.AffectedObjectCount;
 
-                int affectedObjects = coalesced
-                    .Select(static c => (c.Target.SerializedFileName, c.Target.PathId))
-                    .Distinct()
-                    .Count();
-
-                PreviewSourceByteLength = sourceLen;
-                PreviewPatchedByteLength = patchedLen;
-                PreviewByteSizeDelta = delta;
-                PreviewAffectedObjectCount = affectedObjects;
-
-                foreach (string sidecar in patchResult.UpdatedSidecarFiles.Keys.OrderBy(static k => k, StringComparer.OrdinalIgnoreCase))
+                foreach (string sidecar in result.SidecarFiles)
                 {
                     PreviewSidecarFiles.Add(sidecar);
                 }
 
-                foreach (var validation in patchResult.ValidationResults)
+                foreach (string issue in result.ValidationIssues)
                 {
-                    foreach (var issue in validation.Issues)
-                    {
-                        PreviewValidationIssues.Add(FormatValidationIssue(issue));
-                    }
+                    PreviewValidationIssues.Add(issue);
                 }
 
-                string compressionNote = patchResult.AppliedBundleCompression.HasValue
-                    ? patchResult.AppliedBundleCompression.Value.ToString()
-                    : "Standalone";
-                string modeLabel = coalesced.Count == 0
-                    ? "No-Op Repack"
-                    : string.Create(CultureInfo.InvariantCulture, $"{StagedEdits.Count} staged ({coalesced.Count} coalesced) across {affectedObjects} object(s)");
-
-                PreviewSummaryText = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Impact Preview Ready — {modeLabel}. Size: {sourceLen:N0} -> {patchedLen:N0} bytes ({PreviewByteDeltaText}), Sidecars: {PreviewSidecarFiles.Count}, Compression: {compressionNote}.");
+                PreviewSummaryText = result.SummaryText;
                 HasImpactPreview = true;
                 StatusMessage = PreviewSummaryText;
                 return true;
@@ -2236,7 +1925,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public async Task<bool> ExecuteCommitAsync(CancellationToken cancellationToken = default)
         {
-            if (!IsProbed || string.IsNullOrWhiteSpace(ContainerFilePath) || !File.Exists(ContainerFilePath))
+            if (!IsProbed || !_workbenchService.TryResolveExistingContainerPath(ContainerFilePath, out _))
             {
                 VerificationPassed = false;
                 HasVerificationReport = true;
@@ -2262,7 +1951,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public async Task<StructuredEndToEndVerificationReport?> RunEndToEndVerificationAsync(
             CancellationToken cancellationToken = default)
         {
-            if (!IsProbed || string.IsNullOrWhiteSpace(ContainerFilePath) || !File.Exists(ContainerFilePath))
+            if (!IsProbed || !_workbenchService.TryResolveExistingContainerPath(ContainerFilePath, out _))
             {
                 VisualVerificationSummary = "Probe a valid container before running end-to-end verification.";
                 StatusMessage = VisualVerificationSummary;
@@ -2276,16 +1965,17 @@ namespace AssetStudio.Avalonia.ViewModels
                 return null;
             }
 
-            string sourcePath = Path.GetFullPath(ContainerFilePath.Trim());
-            if (string.IsNullOrWhiteSpace(OutputCopyPath))
+            bool pathsReady = _workbenchService.TryPrepareEndToEndVerificationPaths(
+                ContainerFilePath,
+                OutputCopyPath,
+                out string sourcePath,
+                out string outputPath,
+                out string updatedOutputCopyPath,
+                out string pathError);
+            OutputCopyPath = updatedOutputCopyPath;
+            if (!pathsReady)
             {
-                OutputCopyPath = BuildDefaultOutputCopyPath(sourcePath);
-            }
-
-            string outputPath = Path.GetFullPath(OutputCopyPath.Trim());
-            if (string.Equals(sourcePath, outputPath, SafePathValidator.PathComparison))
-            {
-                VisualVerificationSummary = "Verified copy output path must differ from source container path.";
+                VisualVerificationSummary = pathError;
                 StatusMessage = VisualVerificationSummary;
                 return null;
             }
@@ -2293,28 +1983,9 @@ namespace AssetStudio.Avalonia.ViewModels
             IsBusy = true;
             try
             {
-                var coalesced = GetCoalescedCommands();
-                UnityFsCompressionMode? targetCompression = ResolveTargetBundleCompression();
-                string? outputDir = Path.GetDirectoryName(outputPath);
-                string stem = Path.GetFileNameWithoutExtension(outputPath);
-                string backupPath = Path.Combine(outputDir ?? ".", stem + ".backup" + Path.GetExtension(sourcePath));
-                string manifestPath = Path.Combine(outputDir ?? ".", stem + ".rollback.json");
-                string packagePath = Path.Combine(outputDir ?? ".", stem + ".asmod");
-
-                var options = new StructuredEndToEndVerificationOptions(
-                    SourceContainerPath: sourcePath,
-                    OutputCopyPath: outputPath,
-                    StagedCommands: coalesced,
-                    PreviewFrameSize: 64,
-                    BundleCompression: targetCompression,
-                    BackupFilePath: backupPath,
-                    RollbackManifestPath: manifestPath,
-                    PatchPackagePath: packagePath,
-                    CapabilityRegistry: _capabilityRegistry);
-
-                var report = await Task.Run(
-                    () => StructuredLiveVisualVerificationService.RunEndToEndVerification(options, cancellationToken),
-                    cancellationToken).ConfigureAwait(true);
+                var report = await _workbenchService
+                    .RunEndToEndVerificationAsync(sourcePath, outputPath, GetCoalescedCommands(), ResolveTargetBundleCompression(), cancellationToken)
+                    .ConfigureAwait(true);
 
                 LastVisualVerificationReport = report;
                 VisualVerificationSummary = report.Summary;
@@ -2351,74 +2022,26 @@ namespace AssetStudio.Avalonia.ViewModels
             Journals.Clear();
             SelectedJournal = null;
 
-            if (string.IsNullOrWhiteSpace(JournalDirectoryPath) || !Directory.Exists(JournalDirectoryPath))
+            StructuredJournalScanResult scan = _workbenchService.ScanJournals(JournalDirectoryPath);
+            if (!string.IsNullOrWhiteSpace(scan.ErrorMessage))
             {
-                IncompleteJournalCount = 0;
-                OnPropertyChanged(nameof(HasNoJournals));
-                OnPropertyChanged(nameof(JournalsSummaryText));
-                return;
+                RecoverySummaryText = scan.ErrorMessage;
             }
 
-            int incompleteCount = 0;
-            string[] files;
-            try
+            foreach (var entry in scan.Entries)
             {
-                files = Directory.EnumerateFiles(JournalDirectoryPath, "*" + AssetEditTransaction.JournalFileSuffix)
-                    .OrderByDescending(static p => Path.GetFileName(p), StringComparer.Ordinal)
-                    .ToArray();
-            }
-            catch (Exception ex)
-            {
-                RecoverySummaryText = $"Failed to scan journal directory: {ex.Message}";
-                IncompleteJournalCount = 0;
-                OnPropertyChanged(nameof(HasNoJournals));
-                OnPropertyChanged(nameof(JournalsSummaryText));
-                return;
+                Journals.Add(new TransactionJournalRowViewModel(
+                    transactionId: entry.TransactionId,
+                    state: entry.State,
+                    createdUtc: entry.CreatedUtc,
+                    fileCount: entry.FileCount,
+                    needsRecovery: entry.NeedsRecovery,
+                    journalPath: entry.JournalPath,
+                    failureReason: entry.FailureReason,
+                    isCorruptedOrUnreadable: entry.IsCorruptedOrUnreadable));
             }
 
-            foreach (string filePath in files)
-            {
-                try
-                {
-                    AssetEditTransactionJournal journal = AssetEditTransaction.ReadJournal(filePath);
-                    bool needsRecovery = journal.State is not (TransactionJournalState.Committed or TransactionJournalState.RolledBack);
-                    if (needsRecovery)
-                    {
-                        incompleteCount++;
-                    }
-
-                    Journals.Add(new TransactionJournalRowViewModel(
-                        transactionId: journal.TransactionId,
-                        state: journal.State,
-                        createdUtc: journal.CreatedUtc,
-                        fileCount: journal.Entries.Count,
-                        needsRecovery: needsRecovery,
-                        journalPath: filePath,
-                        failureReason: journal.FailureReason,
-                        isCorruptedOrUnreadable: false));
-                }
-                catch (Exception ex)
-                {
-                    incompleteCount++;
-                    string stem = Path.GetFileName(filePath);
-                    if (stem.EndsWith(AssetEditTransaction.JournalFileSuffix, StringComparison.OrdinalIgnoreCase))
-                    {
-                        stem = stem[..^AssetEditTransaction.JournalFileSuffix.Length];
-                    }
-
-                    Journals.Add(new TransactionJournalRowViewModel(
-                        transactionId: stem,
-                        state: TransactionJournalState.RecoveryRequired,
-                        createdUtc: default,
-                        fileCount: 0,
-                        needsRecovery: true,
-                        journalPath: filePath,
-                        failureReason: ex.Message,
-                        isCorruptedOrUnreadable: true));
-                }
-            }
-
-            IncompleteJournalCount = incompleteCount;
+            IncompleteJournalCount = scan.IncompleteCount;
             SelectedJournal = Journals.FirstOrDefault();
             OnPropertyChanged(nameof(HasNoJournals));
             OnPropertyChanged(nameof(JournalsSummaryText));
@@ -2438,37 +2061,20 @@ namespace AssetStudio.Avalonia.ViewModels
 
             try
             {
-                string journalDir = Path.GetFullPath(JournalDirectoryPath.Trim());
-                TransactionRecoveryReport report = await Task.Run(
-                    () => AssetEditTransaction.RecoverIncompleteTransactionsAsync(journalDir, options: null, cancellationToken),
-                    cancellationToken).ConfigureAwait(true);
+                StructuredJournalRecoveryResult result = await _workbenchService
+                    .RecoverIncompleteJournalsAsync(JournalDirectoryPath, cancellationToken)
+                    .ConfigureAwait(true);
 
-                LastRecoveryReport = report;
-                RecoverySummaryText = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Recovery scan complete: {report.ScannedJournalCount} journal(s) scanned, {report.RecoveredCount} recovered/rolled back, {report.SkippedTerminalCount} already terminal, {report.RecoveryRequiredCount} requiring manual recovery, {report.CleanedOrphanJournalTempFileCount} orphan temp file(s) cleaned.");
-
-                foreach (var entry in report.Entries)
+                LastRecoveryReport = result.Report;
+                RecoverySummaryText = result.SummaryText;
+                foreach (string line in result.LogEntries)
                 {
-                    string initial = entry.InitialState?.ToString() ?? "Unreadable";
-                    RecoveryLogEntries.Add(string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"[{entry.TransactionId}] {initial} -> {entry.FinalState} (restored={entry.RestoredFileCount}, deletedNew={entry.DeletedNewFileCount}, cleanedTemp={entry.CleanedTempFileCount}): {entry.Summary}"));
-
-                    foreach (string instruction in entry.ManualRecoveryInstructions)
-                    {
-                        RecoveryLogEntries.Add($"  Manual Action: {instruction}");
-                    }
-                }
-
-                if (report.Entries.Count == 0)
-                {
-                    RecoveryLogEntries.Add("No incomplete journals required recovery.");
+                    RecoveryLogEntries.Add(line);
                 }
 
                 RefreshJournals();
                 StatusMessage = RecoverySummaryText;
-                return report;
+                return result.Report;
             }
             catch (OperationCanceledException)
             {
@@ -2504,78 +2110,42 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private async Task<bool> ExecuteVerifiedCopyCommitAsync(CancellationToken cancellationToken)
         {
-            string sourcePath = Path.GetFullPath(ContainerFilePath.Trim());
-            if (string.IsNullOrWhiteSpace(OutputCopyPath))
+            bool pathsReady = _workbenchService.TryPrepareVerifiedCopyPaths(
+                ContainerFilePath,
+                OutputCopyPath,
+                out string sourcePath,
+                out string outputPath,
+                out string updatedOutputCopyPath,
+                out string pathError);
+            OutputCopyPath = updatedOutputCopyPath;
+            if (!pathsReady)
             {
-                OutputCopyPath = BuildDefaultOutputCopyPath(sourcePath);
-            }
-
-            string outputPath;
-            try
-            {
-                outputPath = Path.GetFullPath(OutputCopyPath.Trim());
-            }
-            catch (Exception ex)
-            {
-                SetVerificationFailure($"Invalid output copy path: {ex.Message}");
-                return false;
-            }
-
-            if (string.Equals(sourcePath, outputPath, SafePathValidator.PathComparison))
-            {
-                SetVerificationFailure("Verified Copy output path cannot match the source container path. Choose a new file path or switch to Transactional In-Place.");
-                return false;
-            }
-
-            if (File.Exists(outputPath))
-            {
-                SetVerificationFailure($"Verified Copy output file already exists: '{outputPath}'. Choose a new output path so existing files are never overwritten.");
+                SetVerificationFailure(pathError);
                 return false;
             }
 
             IsBusy = true;
-            LastTransactionStatus = null;
-            LastTransactionId = string.Empty;
-            LastJournalPath = string.Empty;
-            LastBackupDirectory = string.Empty;
-            LastWrittenOutputPath = string.Empty;
+            ResetTransactionResultMetadata();
 
             try
             {
-                var coalesced = GetCoalescedCommands();
-                var expectations = BuildExpectations(coalesced);
-                UnityFsCompressionMode? targetCompression = ResolveTargetBundleCompression();
+                StructuredVerifiedCopyResult result = await _workbenchService
+                    .ExecuteVerifiedCopyAsync(sourcePath, outputPath, GetCoalescedCommands(), ResolveTargetBundleCompression(), cancellationToken)
+                    .ConfigureAwait(true);
 
-                var (patchResult, report) = await Task.Run(() =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var patch = EditRoundTripVerifier.WritePatchedContainerCopy(
-                        sourcePath,
-                        outputPath,
-                        coalesced,
-                        targetCompression,
-                        _capabilityRegistry);
+                LastWrittenOutputPath = result.OutputPath;
+                ApplyVerificationReport(result.Report);
+                string outputFileName = StructuredEditWorkbenchService.GetContainerFileName(outputPath);
 
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var verification = coalesced.Count == 0
-                        ? EditRoundTripVerifier.VerifyNoOpRoundTrip(sourcePath, outputPath)
-                        : EditRoundTripVerifier.VerifyRoundTrip(sourcePath, outputPath, expectations);
-
-                    return (patch, verification);
-                }, cancellationToken).ConfigureAwait(true);
-
-                LastWrittenOutputPath = outputPath;
-                ApplyVerificationReport(report);
-
-                if (report.Passed)
+                if (result.Report.Passed)
                 {
                     StatusMessage = string.Create(
                         CultureInfo.InvariantCulture,
-                        $"Verified Copy succeeded ({patchResult.AppliedCommandCount} edit(s)): '{Path.GetFileName(outputPath)}' — {report.TotalObjectsVerified} object(s) verified ({report.UntouchedObjectsVerified} untouched bit-identical).");
+                        $"Verified Copy succeeded ({result.AppliedCommandCount} edit(s)): '{outputFileName}' — {result.Report.TotalObjectsVerified} object(s) verified ({result.Report.UntouchedObjectsVerified} untouched bit-identical).");
                     return true;
                 }
 
-                StatusMessage = $"Verified Copy wrote '{Path.GetFileName(outputPath)}' but independent round-trip verification FAILED ({report.Issues.Count} issue(s)).";
+                StatusMessage = $"Verified Copy wrote '{outputFileName}' but independent round-trip verification FAILED ({result.Report.Issues.Count} issue(s)).";
                 return false;
             }
             catch (OperationCanceledException)
@@ -2610,8 +2180,11 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            string sourcePath = Path.GetFullPath(ContainerFilePath.Trim());
-            string journalDir = Path.GetFullPath(JournalDirectoryPath.Trim());
+            _workbenchService.TryPrepareTransactionalPaths(
+                ContainerFilePath,
+                JournalDirectoryPath,
+                out string sourcePath,
+                out string journalDir);
             string expectedSourceSha = SourceSha256;
 
             if (string.IsNullOrWhiteSpace(expectedSourceSha))
@@ -2621,145 +2194,30 @@ namespace AssetStudio.Avalonia.ViewModels
             }
 
             IsBusy = true;
-            LastTransactionStatus = null;
-            LastTransactionId = string.Empty;
-            LastJournalPath = string.Empty;
-            LastBackupDirectory = string.Empty;
-            LastWrittenOutputPath = string.Empty;
+            ResetTransactionResultMetadata();
 
             try
             {
-                var coalesced = GetCoalescedCommands();
-                var expectations = BuildExpectations(coalesced);
-                UnityFsCompressionMode? targetCompression = ResolveTargetBundleCompression();
-                TransactionBackupPolicy backupPolicy = new() { Mode = SelectedBackupMode };
-
-                EditRoundTripVerificationReport? capturedReport = null;
-
-                TransactionResult txResult = await Task.Run(async () =>
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (UnitySplitArchive.IsFragment(sourcePath))
-                    {
-                        using var split = UnitySplitArchive.Open(sourcePath);
-                        if (!string.Equals(split.Sha256, expectedSourceSha, StringComparison.OrdinalIgnoreCase))
-                            return new TransactionResult
-                            {
-                                Status = TransactionStatus.ConcurrentModificationBlocked,
-                                FailureReason = "Split archive changed since the last probe."
-                            };
-                        return await split.CommitAsync(coalesced, sourcePath, new AssetEditTransactionOptions
-                        {
-                            JournalDirectory = journalDir,
-                            BackupPolicy = backupPolicy
-                        }, true, targetCompression, _capabilityRegistry, report => capturedReport = report,
-                            cancellationToken).ConfigureAwait(false);
-                    }
-
-                    // Check live fingerprint BEFORE building patched bytes so external modifications
-                    // always flow cleanly into AssetEditTransaction's ConcurrentModificationBlocked outcome.
-                    FileFingerprint liveFp = AssetEditTransaction.CaptureFileFingerprint(sourcePath);
-                    if (!liveFp.Exists || !string.Equals(liveFp.Sha256, expectedSourceSha, StringComparison.OrdinalIgnoreCase))
-                    {
-                        var concurrencyCheckOptions = new AssetEditTransactionOptions
-                        {
-                            JournalDirectory = journalDir,
-                            BackupPolicy = backupPolicy
-                        };
-                        var checkOp = FileEditOperation.FromBytes(
-                            sourcePath,
-                            Array.Empty<byte>(),
-                            expectedOriginalSha256: expectedSourceSha,
-                            allowCreateNew: false,
-                            label: Path.GetFileName(sourcePath));
-                        return await AssetEditTransaction.ExecuteAsync(new[] { checkOp }, concurrencyCheckOptions, cancellationToken).ConfigureAwait(false);
-                    }
-
-                    ContainerPatchResult patch = EditRoundTripVerifier.BuildPatchedContainerBytes(
+                StructuredTransactionalCommitResult commitResult = await _workbenchService
+                    .ExecuteTransactionalInPlaceAsync(
                         sourcePath,
-                        coalesced,
-                        targetCompression,
-                        _capabilityRegistry);
+                        journalDir,
+                        expectedSourceSha,
+                        GetCoalescedCommands(),
+                        ResolveTargetBundleCompression(),
+                        SelectedBackupMode,
+                        cancellationToken)
+                    .ConfigureAwait(true);
 
-                    var operations = new List<FileEditOperation>(1 + patch.UpdatedSidecarFiles.Count)
-                    {
-                        FileEditOperation.FromBytes(
-                            sourcePath,
-                            patch.ContainerBytes,
-                            expectedOriginalSha256: expectedSourceSha,
-                            allowCreateNew: false,
-                            label: Path.GetFileName(sourcePath))
-                    };
-
-                    string sourceDir = Path.GetDirectoryName(sourcePath)
-                        ?? throw new InvalidOperationException($"Source path '{sourcePath}' has no parent directory.");
-
-                    foreach (var kv in patch.UpdatedSidecarFiles)
-                    {
-                        string sidecarFileName = Path.GetFileName(kv.Key);
-                        string sidecarTargetPath = Path.Combine(sourceDir, sidecarFileName);
-                        FileFingerprint sidecarFp = AssetEditTransaction.CaptureFileFingerprint(sidecarTargetPath);
-                        operations.Add(FileEditOperation.FromBytes(
-                            sidecarTargetPath,
-                            kv.Value,
-                            expectedOriginalSha256: sidecarFp.Exists ? sidecarFp.Sha256 : null,
-                            allowCreateNew: !sidecarFp.Exists,
-                            label: sidecarFileName));
-                    }
-
-                    var txOptions = new AssetEditTransactionOptions
-                    {
-                        JournalDirectory = journalDir,
-                        BackupPolicy = backupPolicy,
-                        StagedFileVerifier = async (ctx, ct) =>
-                        {
-                            StagedFileVerificationResult containerCheck = await AssetEditTransaction
-                                .VerifyStagedUnityContainer(ctx, ct)
-                                .ConfigureAwait(false);
-                            if (!containerCheck.IsValid)
-                            {
-                                return containerCheck;
-                            }
-
-                            if (ctx.OperationIndex != 0)
-                            {
-                                return containerCheck;
-                            }
-
-                            EditRoundTripVerificationReport report = VerifyStagedContainerAgainstOriginal(
-                                sourcePath,
-                                ctx,
-                                coalesced.Count == 0,
-                                expectations,
-                                patch.UpdatedSidecarFiles.Count > 0);
-                            capturedReport = report;
-
-                            if (!report.Passed)
-                            {
-                                string[] diagIssues = report.Issues
-                                    .Select(static i => $"[{i.Code}] {i.Message}")
-                                    .ToArray();
-                                return StagedFileVerificationResult.Failed(report.ToSummaryString(), diagIssues);
-                            }
-
-                            return StagedFileVerificationResult.Passed(
-                                loadedSerializedFileCount: report.WrittenSerializedFileCount,
-                                loadedObjectCount: report.TotalObjectsVerified,
-                                diagnostics: new[] { report.ToSummaryString() });
-                        }
-                    };
-
-                    return await AssetEditTransaction.ExecuteAsync(operations, txOptions, cancellationToken).ConfigureAwait(false);
-                }, cancellationToken).ConfigureAwait(true);
-
+                TransactionResult txResult = commitResult.TransactionResult;
                 LastTransactionStatus = txResult.Status;
                 LastTransactionId = txResult.TransactionId;
                 LastJournalPath = txResult.JournalPath ?? string.Empty;
                 LastBackupDirectory = txResult.BackupTransactionDirectory ?? string.Empty;
 
-                if (capturedReport != null)
+                if (commitResult.VerificationReport != null)
                 {
-                    ApplyVerificationReport(capturedReport);
+                    ApplyVerificationReport(commitResult.VerificationReport);
                 }
                 else
                 {
@@ -2816,50 +2274,13 @@ namespace AssetStudio.Avalonia.ViewModels
             await ExecuteCommitAsync(cancellationToken).ConfigureAwait(true);
         }
 
-        private static EditRoundTripVerificationReport VerifyStagedContainerAgainstOriginal(
-            string originalContainerPath,
-            StagedFileVerificationContext ctx,
-            bool isNoOp,
-            IReadOnlyCollection<EditedObjectExpectation> expectations,
-            bool hasUpdatedSidecars)
+        private void ResetTransactionResultMetadata()
         {
-            if (!hasUpdatedSidecars)
-            {
-                return isNoOp
-                    ? EditRoundTripVerifier.VerifyNoOpRoundTrip(originalContainerPath, ctx.StagedFilePath)
-                    : EditRoundTripVerifier.VerifyRoundTrip(originalContainerPath, ctx.StagedFilePath, expectations);
-            }
-
-            string verifyDir = Path.Combine(
-                Path.GetTempPath(),
-                "as-tx-verify-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(verifyDir);
-            try
-            {
-                string canonicalMain = Path.Combine(verifyDir, Path.GetFileName(originalContainerPath));
-                foreach (var staged in ctx.AllStagedFiles)
-                {
-                    string dest = Path.Combine(verifyDir, Path.GetFileName(staged.TargetPath));
-                    File.Copy(staged.StagedFilePath, dest, overwrite: true);
-                }
-
-                return isNoOp
-                    ? EditRoundTripVerifier.VerifyNoOpRoundTrip(originalContainerPath, canonicalMain)
-                    : EditRoundTripVerifier.VerifyRoundTrip(originalContainerPath, canonicalMain, expectations);
-            }
-            finally
-            {
-                try
-                {
-                    if (Directory.Exists(verifyDir))
-                    {
-                        Directory.Delete(verifyDir, recursive: true);
-                    }
-                }
-                catch
-                {
-                }
-            }
+            LastTransactionStatus = null;
+            LastTransactionId = string.Empty;
+            LastJournalPath = string.Empty;
+            LastBackupDirectory = string.Empty;
+            LastWrittenOutputPath = string.Empty;
         }
 
         private async Task BrowseContainerAsync()
@@ -2915,7 +2336,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
             try
             {
-                Directory.CreateDirectory(JournalDirectoryPath);
+                _workbenchService.EnsureDirectoryExists(JournalDirectoryPath);
                 OpenFolderInShell(JournalDirectoryPath);
             }
             catch
@@ -2935,82 +2356,36 @@ namespace AssetStudio.Avalonia.ViewModels
                 return false;
             }
 
-            return WithIsolatedSelectedObject(entry, (sf, _, obj) =>
-            {
-                var command = AssetEditCommand.CreateGenericSerializedField(
-                    obj,
-                    patches,
-                    containerFilePath: ContainerFilePath);
-
-                return ValidateAndEnqueueCommand(command, obj, sf);
-            });
-        }
-
-        private bool ValidateAndEnqueueCommand(AssetEditCommand command, UnityObject obj, SerializedFile sf)
-        {
-            var validation = command.Validate(
-                obj,
-                sf,
-                _capabilityRegistry,
+            StructuredCommandStagingResult result = _workbenchService.StageGenericFields(
+                ContainerFilePath,
+                entry.SerializedFileName,
+                entry.PathId,
+                entry.ClassId,
+                patches,
                 ProbedCompressionKind,
                 ProbedStorageKind);
 
-            if (!validation.IsValid)
-            {
-                ApplyValidationIssues(validation.Issues, validation.ToSummaryString());
-                StatusMessage = $"Validation blocked staging: {validation.ToSummaryString()}";
-                return false;
-            }
-
-            _stagedEditHistory.Stage(command);
-            var row = AddStagedEditRow(command);
-            NotifyStagedQueueChanged();
-            StatusMessage = $"Staged {command.Kind} on {row.TargetSummary} ({row.FieldPath}).";
-            return true;
+            return EnqueueStagingResult(result);
         }
 
-        private bool WithIsolatedSelectedObject(
-            EditableObjectEntry entry,
-            Func<SerializedFile, ObjectInfo, UnityObject, bool> action)
+        private bool EnqueueStagingResult(StructuredCommandStagingResult result)
         {
-            if (string.IsNullOrWhiteSpace(ContainerFilePath) || !File.Exists(ContainerFilePath))
+            if (!result.IsValid || result.Command == null)
             {
-                SetValidationFailure("CONTAINER_MISSING", "Container file is no longer accessible on disk.");
+                ApplyValidationIssues(result.Issues, result.ValidationSummary);
+                if (!string.IsNullOrWhiteSpace(result.StatusMessage))
+                {
+                    StatusMessage = result.StatusMessage;
+                }
+
                 return false;
             }
 
-            using var split = UnitySplitArchive.IsFragment(ContainerFilePath) ? UnitySplitArchive.Open(ContainerFilePath) : null;
-            using var isolated = CreateIsolatedAssetsManager();
-            try
-            {
-                LoadWorkbenchFile(isolated, split?.LogicalPath ?? ContainerFilePath);
-            }
-            catch (Exception ex)
-            {
-                SetValidationFailure("CONTAINER_LOAD_FAILED", $"Failed to read container: {ex.Message}");
-                return false;
-            }
-
-            var sf = FindSerializedFile(isolated, entry.SerializedFileName);
-            if (sf == null)
-            {
-                SetValidationFailure("SERIALIZED_FILE_NOT_FOUND", $"SerializedFile '{entry.SerializedFileName}' was not found in container.");
-                return false;
-            }
-
-            if (!sf.ObjectInfoDic.TryGetValue(entry.PathId, out var objInfo))
-            {
-                SetValidationFailure("OBJECT_NOT_FOUND", $"Object PathID {entry.PathId} was not found in '{entry.SerializedFileName}'.");
-                return false;
-            }
-
-            if (!sf.TryGetObject(entry.PathId, out var obj) || obj == null)
-            {
-                SetValidationFailure("OBJECT_PARSE_FAILED", $"Object PathID {entry.PathId} ({entry.ClassId}) could not be instantiated.");
-                return false;
-            }
-
-            return action(sf, objInfo, obj);
+            _stagedEditHistory.Stage(result.Command);
+            var row = AddStagedEditRow(result.Command);
+            NotifyStagedQueueChanged();
+            StatusMessage = $"Staged {result.Command.Kind} on {row.TargetSummary} ({row.FieldPath}).";
+            return true;
         }
 
         private void LoadSelectedObjectDetails()
@@ -3019,148 +2394,89 @@ namespace AssetStudio.Avalonia.ViewModels
             ClearValidationIssues();
 
             var entry = _selectedObject;
-            if (entry == null || string.IsNullOrWhiteSpace(ContainerFilePath) || !File.Exists(ContainerFilePath))
+            if (entry == null)
             {
                 return;
             }
 
-            using var split = UnitySplitArchive.IsFragment(ContainerFilePath) ? UnitySplitArchive.Open(ContainerFilePath) : null;
-            using var isolated = CreateIsolatedAssetsManager();
-            try
+            var pending = LatestSelectedCommand(AssetEditCommandKind.ModifyManagedReferences)
+                ?.AfterState.TypedValue as ManagedReferenceEditSpec;
+
+            StructuredObjectDetailsResult details = _workbenchService.InspectObject(
+                ContainerFilePath,
+                entry.SerializedFileName,
+                entry.PathId,
+                pending);
+
+            if (details.Transform.HasValue)
             {
-                LoadWorkbenchFile(isolated, split?.LogicalPath ?? ContainerFilePath);
+                _originalTransform = details.Transform.Value;
+                PositionX = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Position.X);
+                PositionY = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Position.Y);
+                PositionZ = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Position.Z);
+
+                RotationX = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Rotation.X);
+                RotationY = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Rotation.Y);
+                RotationZ = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Rotation.Z);
+                RotationW = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Rotation.W);
+
+                ScaleX = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Scale.X);
+                ScaleY = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Scale.Y);
+                ScaleZ = StructuredEditWorkbenchService.FormatFloat(_originalTransform.Scale.Z);
+                IsTransformSelected = true;
             }
-            catch (Exception ex)
+            else if (details.TextAssetContent != null)
             {
-                EditorValidationSummary = $"Failed to inspect selected object: {ex.Message}";
-                return;
+                _originalTextAssetContent = details.TextAssetContent;
+                TextAssetContent = details.TextAssetContent;
+                IsTextAssetSelected = true;
             }
-
-            var sf = FindSerializedFile(isolated, entry.SerializedFileName);
-            if (sf == null || !sf.ObjectInfoDic.TryGetValue(entry.PathId, out var objInfo))
+            else if (details.Material != null)
             {
-                return;
-            }
+                var mat = details.Material;
+                _originalMaterialRenderQueue = mat.CustomRenderQueue;
+                MaterialRenderQueueText = mat.CustomRenderQueue.ToString(CultureInfo.InvariantCulture);
+                _originalMaterialEnableInstancing = mat.EnableInstancingVariants;
+                MaterialEnableInstancing = mat.EnableInstancingVariants;
+                _originalMaterialDoubleSidedGI = mat.DoubleSidedGI;
+                MaterialDoubleSidedGI = mat.DoubleSidedGI;
 
-            if (sf.TryGetObject(entry.PathId, out var obj) && obj != null)
-            {
-                if (obj is Transform tr)
+                foreach (var kv in mat.Colors)
                 {
-                    _originalPosition = tr.m_LocalPosition;
-                    _originalRotation = tr.m_LocalRotation;
-                    _originalScale = tr.m_LocalScale;
-
-                    PositionX = FormatFloat(tr.m_LocalPosition.X);
-                    PositionY = FormatFloat(tr.m_LocalPosition.Y);
-                    PositionZ = FormatFloat(tr.m_LocalPosition.Z);
-
-                    RotationX = FormatFloat(tr.m_LocalRotation.X);
-                    RotationY = FormatFloat(tr.m_LocalRotation.Y);
-                    RotationZ = FormatFloat(tr.m_LocalRotation.Z);
-                    RotationW = FormatFloat(tr.m_LocalRotation.W);
-
-                    ScaleX = FormatFloat(tr.m_LocalScale.X);
-                    ScaleY = FormatFloat(tr.m_LocalScale.Y);
-                    ScaleZ = FormatFloat(tr.m_LocalScale.Z);
-
-                    IsTransformSelected = true;
+                    MaterialColors.Add(new EditableMaterialColorRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
                 }
-                else if (obj is TextAsset ta)
+
+                foreach (var kv in mat.Floats)
                 {
-                    string text = ta.m_Script != null ? Encoding.UTF8.GetString(ta.m_Script) : string.Empty;
-                    _originalTextAssetContent = text;
-                    TextAssetContent = text;
-                    IsTextAssetSelected = true;
+                    MaterialFloats.Add(new EditableMaterialFloatRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
                 }
-                else if (obj is Material mat)
-                {
-                    _originalMaterialRenderQueue = mat.m_CustomRenderQueue;
-                    MaterialRenderQueueText = mat.m_CustomRenderQueue.ToString(CultureInfo.InvariantCulture);
-                    _originalMaterialEnableInstancing = mat.m_EnableInstancingVariants;
-                    MaterialEnableInstancing = mat.m_EnableInstancingVariants;
-                    _originalMaterialDoubleSidedGI = mat.m_DoubleSidedGI;
-                    MaterialDoubleSidedGI = mat.m_DoubleSidedGI;
 
-                    if (mat.m_SavedProperties?.m_Colors != null)
-                    {
-                        foreach (var kv in mat.m_SavedProperties.m_Colors)
-                        {
-                            if (!string.IsNullOrWhiteSpace(kv.Key))
-                            {
-                                MaterialColors.Add(new EditableMaterialColorRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
-                            }
-                        }
-                    }
-
-                    if (mat.m_SavedProperties?.m_Floats != null)
-                    {
-                        foreach (var kv in mat.m_SavedProperties.m_Floats)
-                        {
-                            if (!string.IsNullOrWhiteSpace(kv.Key))
-                            {
-                                MaterialFloats.Add(new EditableMaterialFloatRow(kv.Key, kv.Value, onChanged: OnFieldValueChanged));
-                            }
-                        }
-                    }
-
-                    IsMaterialSelected = true;
-                    OnPropertyChanged(nameof(HasMaterialColors));
-                    OnPropertyChanged(nameof(HasMaterialFloats));
-                }
+                IsMaterialSelected = true;
+                OnPropertyChanged(nameof(HasMaterialColors));
+                OnPropertyChanged(nameof(HasMaterialFloats));
             }
 
-            var typeTree = objInfo.serializedType?.m_Type;
-            if (typeTree is { m_Nodes.Count: > 0 })
+            if (details.HasManagedGraph && details.BaseManagedLayout != null && details.PreviewManagedLayout != null)
             {
-                try
-                {
-                    using var clonedReader = sf.reader.Clone();
-                    var objReader = new ObjectReader(clonedReader, sf, objInfo);
-                    objReader.Reset();
-                    var parsed = TypeTreeHelper.ReadType(typeTree, objReader);
-                    var extracted = ExtractEditableFields(typeTree, parsed);
-                    var managed = ManagedReferenceEditLayout.Resolve(sf, typeTree, parsed);
-                    if (managed != null)
-                    {
-                        if (obj is MonoBehaviour)
-                        {
-                            var pending = LatestSelectedCommand(AssetEditCommandKind.ModifyManagedReferences)
-                                ?.AfterState.TypedValue as ManagedReferenceEditSpec;
-                            var preview = pending == null ? managed : ManagedReferenceEditor.Preview(sf, typeTree, parsed, pending);
-                            ManagedGraph = new ManagedReferenceGraphViewModel(preview, managed, pending);
-                            OnPropertyChanged(nameof(ManagedGraph));
-                            OnPropertyChanged(nameof(HasManagedGraph));
-                        }
-                        foreach (var payload in managed.Entries)
-                        {
-                            var members = payload.Schema.m_Nodes;
-                            var ends = TypeTreeHelper.GetNextSiblingTable(members);
-                            for (int idx = 1; idx < members.Count; idx++)
-                            {
-                                if (members[idx].m_Type == "ManagedReferencesRegistry")
-                                {
-                                    idx = ends[idx] - 1;
-                                    continue;
-                                }
-                                ExtractNode(members, ends, ref idx, payload.Path, payload.Data, extracted, 0);
-                            }
-                        }
-                    }
-                    foreach (var field in extracted)
-                    {
-                        EditableFields.Add(new EditableFieldRow(
-                            field.FieldPath,
-                            field.TypeName,
-                            field.ValueText,
-                            onChanged: OnFieldValueChanged));
-                    }
+                ManagedGraph = new ManagedReferenceGraphViewModel(details.PreviewManagedLayout, details.BaseManagedLayout, pending);
+                OnPropertyChanged(nameof(ManagedGraph));
+                OnPropertyChanged(nameof(HasManagedGraph));
+            }
 
-                    SelectedField = EditableFields.FirstOrDefault();
-                }
-                catch (Exception ex)
-                {
-                    EditorValidationSummary = $"Could not extract TypeTree fields: {ex.Message}";
-                }
+            foreach (var field in details.Fields)
+            {
+                EditableFields.Add(new EditableFieldRow(
+                    field.FieldPath,
+                    field.TypeName,
+                    field.ValueText,
+                    onChanged: OnFieldValueChanged));
+            }
+
+            SelectedField = EditableFields.FirstOrDefault();
+
+            if (!string.IsNullOrWhiteSpace(details.ErrorMessage))
+            {
+                EditorValidationSummary = details.ErrorMessage;
             }
 
             OnPropertyChanged(nameof(HasEditableFields));
@@ -3186,9 +2502,7 @@ namespace AssetStudio.Avalonia.ViewModels
             MaterialEnableInstancing = false;
             _originalMaterialDoubleSidedGI = false;
             MaterialDoubleSidedGI = false;
-            _originalPosition = default;
-            _originalRotation = new Quaternion(0f, 0f, 0f, 1f);
-            _originalScale = new Vector3(1f, 1f, 1f);
+            _originalTransform = new StructuredTransformSnapshot(default, new Quaternion(0f, 0f, 0f, 1f), new Vector3(1f, 1f, 1f));
             PositionX = "0";
             PositionY = "0";
             PositionZ = "0";
@@ -3275,9 +2589,12 @@ namespace AssetStudio.Avalonia.ViewModels
                 long? selected = ManagedGraph.Selected?.Rid;
                 LoadSelectedObjectDetails();
                 if (ManagedGraph != null)
+                {
                     ManagedGraph.Selected = ManagedGraph.Nodes.FirstOrDefault(n => n.Rid == selected)
                         ?? ManagedGraph.Nodes.FirstOrDefault();
+                }
             }
+
             if (_stagedEdits.Count == 0)
             {
                 ClearValidationIssues();
@@ -3336,73 +2653,11 @@ namespace AssetStudio.Avalonia.ViewModels
             NotifyCommandStates();
         }
 
-        private void PopulateFallbackCapabilityMatrix(ContainerCapabilityProbeResult probe)
-        {
-            ClassCapabilities.Clear();
-            ContainerEditCapabilityMatrix fallback = _capabilityRegistry.BuildContainerMatrix(
-                probe,
-                unityVersion: probe.BundleUnityRevision ?? probe.BundleUnityVersion ?? string.Empty,
-                formatVersion: SerializedFileFormatVersion.Unsupported,
-                targetPlatform: BuildTarget.UnknownPlatform,
-                isLittleEndian: true,
-                hasEmbeddedTypeTrees: false,
-                hasExternalOrLearnedSchemas: false,
-                hasExternalResources: false,
-                serializedFileName: Path.GetFileName(probe.FilePath));
-            CapabilityMatrices = new[] { fallback };
-            foreach (AssetClassCapabilityEntry classCap in fallback.ClassCapabilities)
-            {
-                ClassCapabilities.Add(new CapabilityMatrixRowViewModel(fallback.SerializedFileName, classCap));
-            }
-            UpdateCapabilityMatrixSummary(CapabilityMatrices);
-        }
-
-        private void UpdateCapabilityMatrixSummary(IReadOnlyList<ContainerEditCapabilityMatrix> matrices)
-        {
-            OnPropertyChanged(nameof(HasClassCapabilities));
-            if (matrices.Count == 0)
-            {
-                CapabilityMatrixSummaryText = "No capability matrix entries available.";
-                return;
-            }
-
-            int writable = ClassCapabilities.Count(static c => c.CanWrite);
-            int readOnly = ClassCapabilities.Count - writable;
-            ContainerEditCapabilityMatrix primary = matrices[0];
-            string endian = primary.IsLittleEndian ? "LittleEndian" : "BigEndian";
-            string verPart = string.IsNullOrWhiteSpace(primary.UnityVersion) ? "unknown" : primary.UnityVersion;
-            CapabilityMatrixSummaryText = string.Create(
-                CultureInfo.InvariantCulture,
-                $"{writable} writable, {readOnly} read-only class(es) | Unity {verPart} (fmt {(uint)primary.FormatVersion}, {primary.TargetPlatform}, {endian}, TypeTrees={primary.HasEmbeddedTypeTrees}, Outputs={SupportedOutputCompressionsText})");
-        }
-
-        private bool ValidateSelectedCompressionForContainer(out string errorMessage)
-        {
-            errorMessage = string.Empty;
-            UnityFsCompressionMode? requested = ResolveTargetBundleCompression();
-            if (!requested.HasValue || _lastContainerProbe == null)
-            {
-                return true;
-            }
-
-            IReadOnlyList<UnityFsCompressionMode> supported = _lastContainerProbe.SupportedOutputCompressions;
-            if (supported.Count == 0)
-            {
-                errorMessage = $"Container '{Path.GetFileName(_lastContainerProbe.FilePath)}' is ReadOnly and does not support repacking with '{requested.Value}': {_lastContainerProbe.DiagnosticReason}";
-                return false;
-            }
-
-            if (!supported.Contains(requested.Value))
-            {
-                string containerLabel = !string.IsNullOrWhiteSpace(_lastContainerProbe.BundleSignature)
-                    ? $"{_lastContainerProbe.BundleSignature} v{_lastContainerProbe.BundleFormatVersion?.ToString(CultureInfo.InvariantCulture) ?? "?"}"
-                    : _lastContainerProbe.StorageKind.ToString();
-                errorMessage = $"Compression '{requested.Value}' is not supported for {containerLabel}. Supported output compression(s): {string.Join(", ", supported)}. Select 'Preserve Source Compression' or a supported codec.";
-                return false;
-            }
-
-            return true;
-        }
+        private bool ValidateSelectedCompressionForContainer(out string errorMessage) =>
+            _workbenchService.ValidateCompressionForContainer(
+                _lastContainerProbe,
+                ResolveTargetBundleCompression(),
+                out errorMessage);
 
         private void RefreshCompressionCompatibility()
         {
@@ -3435,7 +2690,7 @@ namespace AssetStudio.Avalonia.ViewModels
             foreach (var issue in issues)
             {
                 ValidationIssues.Add(issue);
-                ValidationIssueMessages.Add(FormatValidationIssue(issue));
+                ValidationIssueMessages.Add(StructuredEditWorkbenchService.FormatValidationIssue(issue));
             }
 
             EditorValidationSummary = summary ?? string.Empty;
@@ -3463,10 +2718,7 @@ namespace AssetStudio.Avalonia.ViewModels
             VerificationIssues.Clear();
             foreach (var issue in report.Issues)
             {
-                string location = issue.SerializedFileName != null
-                    ? (issue.PathId.HasValue ? $"{issue.SerializedFileName}#{issue.PathId.Value}" : issue.SerializedFileName)
-                    : (issue.PathId.HasValue ? $"#{issue.PathId.Value}" : "container");
-                VerificationIssues.Add($"[{issue.Code}] ({location}) {issue.Message}");
+                VerificationIssues.Add(StructuredEditWorkbenchService.FormatVerificationIssue(issue));
             }
 
             HasVerificationReport = true;
@@ -3497,176 +2749,8 @@ namespace AssetStudio.Avalonia.ViewModels
             _ => null
         };
 
-        private static IReadOnlyList<EditedObjectExpectation> BuildExpectations(IReadOnlyList<AssetEditCommand> commands)
-        {
-            if (commands.Count == 0)
-            {
-                return Array.Empty<EditedObjectExpectation>();
-            }
-
-            var grouped = new List<List<AssetEditCommand>>();
-            var indexByKey = new Dictionary<(string SerializedFileName, long PathId), int>();
-
-            foreach (var cmd in commands)
-            {
-                var key = (cmd.Target.SerializedFileName ?? string.Empty, cmd.Target.PathId);
-                if (!indexByKey.TryGetValue(key, out int idx))
-                {
-                    idx = grouped.Count;
-                    indexByKey[key] = idx;
-                    grouped.Add(new List<AssetEditCommand>());
-                }
-
-                grouped[idx].Add(cmd);
-            }
-
-            var expectations = new List<EditedObjectExpectation>(grouped.Count);
-            foreach (var group in grouped)
-            {
-                AssetEditCommand finalCmd = group[^1];
-                expectations.Add(new EditedObjectExpectation
-                {
-                    SerializedFileName = finalCmd.Target.SerializedFileName,
-                    PathId = finalCmd.Target.PathId,
-                    ExpectedClassId = finalCmd.Target.ClassId,
-                    Description = finalCmd.Description,
-                    AssertEditedObject = (writtenObj, writtenSf) => AssertCommandReadBack(finalCmd, writtenObj, writtenSf)
-                });
-            }
-
-            return expectations;
-        }
-
-        private static void AssertCommandReadBack(AssetEditCommand command, UnityObject writtenObj, SerializedFile writtenSf)
-        {
-            var profile = UnityFormatProfile.FromSerializedFile(writtenSf);
-
-            if (command.Kind == AssetEditCommandKind.ModifyManagedReferences)
-            {
-                if (writtenObj is not MonoBehaviour mono || command.AfterState.TypedValue is not ManagedReferenceEditSpec spec)
-                    throw new InvalidDataException("Missing managed graph after re-opening the edited container.");
-                ManagedReferenceEditor.VerifyReadBack(mono, spec);
-            }
-            else if (command.Kind == AssetEditCommandKind.ModifyTransform
-                && command.AfterState.TypedValue is TransformEditSpec tSpec
-                && writtenObj is Transform tr)
-            {
-                if (tSpec.LocalPosition.HasValue && !Vector3BitEqual(tr.m_LocalPosition, tSpec.LocalPosition.Value))
-                {
-                    throw new InvalidDataException($"Transform PathID {command.Target.PathId} LocalPosition read-back mismatch.");
-                }
-
-                if (tSpec.LocalRotation.HasValue)
-                {
-                    Quaternion expectedRot = NormalizeQuaternionIfNonZero(tSpec.LocalRotation.Value);
-                    if (!QuaternionBitEqual(tr.m_LocalRotation, expectedRot))
-                    {
-                        throw new InvalidDataException($"Transform PathID {command.Target.PathId} LocalRotation read-back mismatch.");
-                    }
-                }
-
-                if (tSpec.LocalScale.HasValue && !Vector3BitEqual(tr.m_LocalScale, tSpec.LocalScale.Value))
-                {
-                    throw new InvalidDataException($"Transform PathID {command.Target.PathId} LocalScale read-back mismatch.");
-                }
-            }
-            else if (command.Kind == AssetEditCommandKind.ReplaceTextAsset
-                     && writtenObj is TextAsset ta)
-            {
-                byte[]? expectedBytes = command.AfterState.TypedValue as byte[] ?? command.AfterState.GetRawBytesCopy();
-                if (expectedBytes != null && !ta.m_Script.AsSpan().SequenceEqual(expectedBytes))
-                {
-                    throw new InvalidDataException($"TextAsset PathID {command.Target.PathId} m_Script read-back mismatch.");
-                }
-            }
-            else if (command.Kind == AssetEditCommandKind.ReplaceTexture2D
-                     && command.AfterState.TypedValue is Texture2DReplacementSpec texSpec
-                     && writtenObj is Texture2D tex)
-            {
-                bool mipMismatch = profile.HasTextureMipCount
-                    ? tex.m_MipCount != texSpec.MipCount
-                    : (texSpec.MipCount > 1
-                        ? (tex.m_Width > 1 || tex.m_Height > 1) && tex.m_MipCount <= 1
-                        : tex.m_MipCount != 1);
-
-                if (tex.m_Width != texSpec.Width
-                    || tex.m_Height != texSpec.Height
-                    || tex.m_TextureFormat != texSpec.Format
-                    || mipMismatch)
-                {
-                    throw new InvalidDataException($"Texture2D PathID {command.Target.PathId} header read-back mismatch.");
-                }
-            }
-            else if (command.Kind == AssetEditCommandKind.ReplaceAudioClip
-                     && command.AfterState.TypedValue is AudioClipReplacementSpec audioSpec
-                     && writtenObj is AudioClip clip)
-            {
-                if (profile.HasAudioClipV5)
-                {
-                    if (clip.m_Channels != audioSpec.Channels || clip.m_Frequency != audioSpec.Frequency)
-                    {
-                        throw new InvalidDataException($"AudioClip PathID {command.Target.PathId} metadata read-back mismatch.");
-                    }
-                }
-                else
-                {
-                    byte[]? actualAudio = clip.m_AudioData?.GetData();
-                    if (actualAudio == null || actualAudio.LongLength != audioSpec.LegacyPayloadLength)
-                    {
-                        throw new InvalidDataException($"Legacy AudioClip PathID {command.Target.PathId} payload length read-back mismatch.");
-                    }
-                }
-            }
-            else if (command.Kind == AssetEditCommandKind.ModifyMaterialProperty
-                     && command.AfterState.TypedValue is MaterialEditSpec mSpec
-                     && writtenObj is Material mat)
-            {
-                if (profile.HasMaterialCustomRenderQueue
-                    && mSpec.CustomRenderQueue.HasValue
-                    && mat.m_CustomRenderQueue != mSpec.CustomRenderQueue.Value)
-                {
-                    throw new InvalidDataException($"Material PathID {command.Target.PathId} CustomRenderQueue mismatch: expected {mSpec.CustomRenderQueue.Value}, read {mat.m_CustomRenderQueue}.");
-                }
-                if (profile.HasMaterialInstancingAndDisabledPasses
-                    && mSpec.EnableInstancingVariants.HasValue
-                    && mat.m_EnableInstancingVariants != mSpec.EnableInstancingVariants.Value)
-                {
-                    throw new InvalidDataException($"Material PathID {command.Target.PathId} EnableInstancingVariants mismatch.");
-                }
-                if (profile.HasMaterialDoubleSidedGI
-                    && mSpec.DoubleSidedGI.HasValue
-                    && mat.m_DoubleSidedGI != mSpec.DoubleSidedGI.Value)
-                {
-                    throw new InvalidDataException($"Material PathID {command.Target.PathId} DoubleSidedGI mismatch.");
-                }
-                if (mSpec.Colors != null && mat.m_SavedProperties?.m_Colors != null)
-                {
-                    var colorMap = mat.m_SavedProperties.m_Colors.ToDictionary(static kv => kv.Key, static kv => kv.Value, StringComparer.Ordinal);
-                    foreach (var (k, expected) in mSpec.Colors)
-                    {
-                        if (!colorMap.TryGetValue(k, out var actual)
-                            || !FloatBitEqual(actual.R, expected.R)
-                            || !FloatBitEqual(actual.G, expected.G)
-                            || !FloatBitEqual(actual.B, expected.B)
-                            || !FloatBitEqual(actual.A, expected.A))
-                        {
-                            throw new InvalidDataException($"Material PathID {command.Target.PathId} color '{k}' read-back mismatch.");
-                        }
-                    }
-                }
-                if (mSpec.Floats != null && mat.m_SavedProperties?.m_Floats != null)
-                {
-                    var floatMap = mat.m_SavedProperties.m_Floats.ToDictionary(static kv => kv.Key, static kv => kv.Value, StringComparer.Ordinal);
-                    foreach (var (k, expected) in mSpec.Floats)
-                    {
-                        if (!floatMap.TryGetValue(k, out float actual) || !FloatBitEqual(actual, expected))
-                        {
-                            throw new InvalidDataException($"Material PathID {command.Target.PathId} float '{k}' read-back mismatch.");
-                        }
-                    }
-                }
-            }
-        }
+        private StructuredTransformInput CaptureTransformInput() =>
+            new(PositionX, PositionY, PositionZ, RotationX, RotationY, RotationZ, RotationW, ScaleX, ScaleY, ScaleZ);
 
         private bool HasMaterialInputChanges()
         {
@@ -3685,26 +2769,8 @@ namespace AssetStudio.Avalonia.ViewModels
                 || q != _originalMaterialRenderQueue;
         }
 
-        private bool HasTransformInputChanges()
-        {
-            if (!float.TryParse(PositionX, NumberStyles.Float, CultureInfo.InvariantCulture, out float px)
-                || !float.TryParse(PositionY, NumberStyles.Float, CultureInfo.InvariantCulture, out float py)
-                || !float.TryParse(PositionZ, NumberStyles.Float, CultureInfo.InvariantCulture, out float pz)
-                || !float.TryParse(RotationX, NumberStyles.Float, CultureInfo.InvariantCulture, out float rx)
-                || !float.TryParse(RotationY, NumberStyles.Float, CultureInfo.InvariantCulture, out float ry)
-                || !float.TryParse(RotationZ, NumberStyles.Float, CultureInfo.InvariantCulture, out float rz)
-                || !float.TryParse(RotationW, NumberStyles.Float, CultureInfo.InvariantCulture, out float rw)
-                || !float.TryParse(ScaleX, NumberStyles.Float, CultureInfo.InvariantCulture, out float sx)
-                || !float.TryParse(ScaleY, NumberStyles.Float, CultureInfo.InvariantCulture, out float sy)
-                || !float.TryParse(ScaleZ, NumberStyles.Float, CultureInfo.InvariantCulture, out float sz))
-            {
-                return true;
-            }
-
-            return !Vector3BitEqual(new Vector3(px, py, pz), _originalPosition)
-                || !QuaternionBitEqual(new Quaternion(rx, ry, rz, rw), _originalRotation)
-                || !Vector3BitEqual(new Vector3(sx, sy, sz), _originalScale);
-        }
+        private bool HasTransformInputChanges() =>
+            StructuredEditWorkbenchService.HasTransformInputChanges(CaptureTransformInput(), _originalTransform);
 
         private void NotifyCommandStates()
         {
@@ -3734,407 +2800,6 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 row.RemoveCommand.NotifyCanExecuteChanged();
             }
-        }
-
-        // Selection and staging have synchronous callers on the Avalonia thread.
-        // LoadFilesAsync must not post its continuations back to the waiting dispatcher.
-        private static void LoadWorkbenchFile(AssetsManager manager, string path) =>
-            Task.Run(() => manager.LoadFilesAsync(new[] { path })).GetAwaiter().GetResult();
-
-        private static AssetsManager CreateIsolatedAssetsManager() => new()
-        {
-            AutoLoadExternalDependencies = false,
-            AutoLoadCatalogDependencies = false,
-            ReportInputFailures = true,
-            LazyLoading = false
-        };
-
-        private static List<SerializedFile> ResolveSerializedFilesForContainer(AssetsManager manager, string fullContainerPath)
-        {
-            var matched = new List<SerializedFile>();
-            foreach (var sf in manager.assetsFileList)
-            {
-                string? candidate = !string.IsNullOrWhiteSpace(sf.originalPath) ? sf.originalPath : sf.fullName;
-                if (!string.IsNullOrWhiteSpace(candidate))
-                {
-                    try
-                    {
-                        if (string.Equals(Path.GetFullPath(candidate), fullContainerPath, SafePathValidator.PathComparison))
-                        {
-                            matched.Add(sf);
-                        }
-                    }
-                    catch
-                    {
-                    }
-                }
-            }
-
-            return matched.Count > 0 ? matched : manager.assetsFileList.ToList();
-        }
-
-        private static SerializedFile? FindSerializedFile(AssetsManager manager, string serializedFileName)
-        {
-            var exact = manager.assetsFileList.FirstOrDefault(sf =>
-                string.Equals(sf.fileName, serializedFileName, StringComparison.OrdinalIgnoreCase));
-            if (exact != null)
-            {
-                return exact;
-            }
-
-            return manager.assetsFileList.Count == 1 ? manager.assetsFileList[0] : null;
-        }
-
-        private static string ResolveObjectDisplayName(SerializedFile sf, ObjectInfo objInfo)
-        {
-            if (sf.TryGetObject(objInfo.m_PathID, out var obj) && obj != null)
-            {
-                string direct = AssetEditTarget.ExtractAssetName(obj);
-                if (!string.IsNullOrWhiteSpace(direct))
-                {
-                    return direct;
-                }
-
-                if (obj is Component component && component.m_GameObject != null && component.m_GameObject.TryGet(out var go) && !string.IsNullOrWhiteSpace(go.m_Name))
-                {
-                    return go.m_Name;
-                }
-            }
-
-            return string.Empty;
-        }
-
-        private static string BuildDefaultOutputCopyPath(string sourceFullPath)
-        {
-            string dir = Path.GetDirectoryName(sourceFullPath) ?? string.Empty;
-            string name = Path.GetFileNameWithoutExtension(sourceFullPath);
-            string ext = Path.GetExtension(sourceFullPath);
-            string candidate = Path.Combine(dir, $"{name}_edited{ext}");
-            if (!File.Exists(candidate))
-            {
-                return candidate;
-            }
-
-            for (int suffix = 2; suffix < 1000; suffix++)
-            {
-                string next = Path.Combine(dir, string.Create(CultureInfo.InvariantCulture, $"{name}_edited_{suffix}{ext}"));
-                if (!File.Exists(next))
-                {
-                    return next;
-                }
-            }
-
-            return Path.Combine(dir, $"{name}_edited_{Guid.NewGuid():N}{ext}");
-        }
-
-        private static string FormatValidationIssue(AssetEditValidationIssue issue)
-        {
-            string fieldSuffix = string.IsNullOrWhiteSpace(issue.FieldPath) ? string.Empty : $" ({issue.FieldPath})";
-            return $"[{issue.Severity}] [{issue.Code}]{fieldSuffix} {issue.Message}";
-        }
-
-        private static bool TryParseTransformFloat(
-            string text,
-            string fieldPath,
-            List<AssetEditValidationIssue> issues,
-            out float value)
-        {
-            if (float.TryParse((text ?? string.Empty).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value))
-            {
-                return true;
-            }
-
-            issues.Add(new AssetEditValidationIssue(
-                "INVALID_FLOAT_INPUT",
-                AssetEditValidationSeverity.Error,
-                $"Value '{text}' is not a valid floating-point number for '{fieldPath}'.",
-                fieldPath));
-            return false;
-        }
-
-        private static string FormatFloat(float value) => value.ToString("G9", CultureInfo.InvariantCulture);
-
-        private static bool FloatBitEqual(float a, float b) =>
-            BitConverter.SingleToInt32Bits(a) == BitConverter.SingleToInt32Bits(b);
-
-        private static bool Vector3BitEqual(Vector3 a, Vector3 b) =>
-            FloatBitEqual(a.X, b.X) && FloatBitEqual(a.Y, b.Y) && FloatBitEqual(a.Z, b.Z);
-
-        private static bool QuaternionBitEqual(Quaternion a, Quaternion b) =>
-            FloatBitEqual(a.X, b.X) && FloatBitEqual(a.Y, b.Y) && FloatBitEqual(a.Z, b.Z) && FloatBitEqual(a.W, b.W);
-
-        private static Quaternion NormalizeQuaternionIfNonZero(Quaternion q)
-        {
-            float lenSq = q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W;
-            if (lenSq > 1e-12f)
-            {
-                float inv = 1.0f / MathF.Sqrt(lenSq);
-                return new Quaternion(q.X * inv, q.Y * inv, q.Z * inv, q.W * inv);
-            }
-
-            return q;
-        }
-
-        private readonly record struct ExtractedScalarField(string FieldPath, string TypeName, string ValueText);
-
-        private static List<ExtractedScalarField> ExtractEditableFields(TypeTree typeTree, OrderedDictionary root)
-        {
-            var output = new List<ExtractedScalarField>();
-            var nodes = typeTree.m_Nodes;
-            if (nodes.Count <= 1 || root == null)
-            {
-                return output;
-            }
-
-            var nextSibling = TypeTreeHelper.GetNextSiblingTable(nodes);
-            for (int i = 1; i < nodes.Count; i++)
-            {
-                ExtractNode(nodes, nextSibling, ref i, string.Empty, root, output, depth: 0);
-            }
-
-            return output;
-        }
-
-        private static void ExtractNode(
-            List<TypeTreeNode> nodes,
-            int[] nextSibling,
-            ref int i,
-            string parentPath,
-            OrderedDictionary container,
-            List<ExtractedScalarField> output,
-            int depth)
-        {
-            if (depth > 64)
-            {
-                i = nextSibling[i] - 1;
-                return;
-            }
-
-            var node = nodes[i];
-            int nodeEnd = nextSibling[i];
-            string currentPath = string.IsNullOrEmpty(parentPath)
-                ? node.m_Name
-                : $"{parentPath}.{node.m_Name}";
-
-            if (IsPPtrType(node.m_Type))
-            {
-                if (container.Contains(node.m_Name))
-                {
-                    string valueText = FormatPPtrValue(container[node.m_Name]);
-                    if (!string.IsNullOrWhiteSpace(valueText))
-                    {
-                        output.Add(new ExtractedScalarField(currentPath, node.m_Type, valueText));
-                    }
-                }
-
-                i = nodeEnd - 1;
-                return;
-            }
-
-            if (IsScalarOrStringType(node.m_Type))
-            {
-                if (container.Contains(node.m_Name))
-                {
-                    output.Add(new ExtractedScalarField(
-                        currentPath,
-                        node.m_Type,
-                        FormatScalarValue(node.m_Type, container[node.m_Name])));
-                }
-
-                i = nodeEnd - 1;
-                return;
-            }
-
-            if (StructuredTypeContractBuilder.IsUnsupportedContainerType(node.m_Type)
-                || (StructuredTypeContractBuilder.IsManagedReferenceType(node.m_Type)
-                    && !ManagedReferenceEditLayout.IsLink(node.m_Type)))
-            {
-                i = nodeEnd - 1;
-                return;
-            }
-
-            // Emit atomic structured contract row when explicitly verified (FlatFloatComposite, CompositeStruct, or TypedArray)
-            if (container.Contains(node.m_Name)
-                && StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, i, currentPath, out var atomicContract, out _)
-                && atomicContract != null
-                && atomicContract.Kind is StructuredContractKind.FlatFloatComposite or StructuredContractKind.CompositeStruct or StructuredContractKind.TypedArray
-                && StructuredContractValueCodec.TryFormat(container[node.m_Name], atomicContract, out string atomicText))
-            {
-                output.Add(new ExtractedScalarField(currentPath, node.m_Type, atomicText));
-            }
-
-            if (i + 1 < nodeEnd && nodes[i + 1].m_Type == "Array")
-            {
-                int arrayEnd = nextSibling[i + 1];
-                int elemNodeIdx = i + 3;
-                if (elemNodeIdx < arrayEnd && container.Contains(node.m_Name) && container[node.m_Name] is IList list)
-                {
-                    for (int elem = 0; elem < list.Count; elem++)
-                    {
-                        string elemPath = string.Create(CultureInfo.InvariantCulture, $"{currentPath}[{elem}]");
-                        ExtractArrayElement(nodes, nextSibling, elemNodeIdx, elemPath, list[elem], output, depth + 1);
-                    }
-                }
-
-                i = nodeEnd - 1;
-                return;
-            }
-
-            if (container.Contains(node.m_Name) && container[node.m_Name] is OrderedDictionary childDict)
-            {
-                for (int child = i + 1; child < nodeEnd; child++)
-                {
-                    ExtractNode(nodes, nextSibling, ref child, currentPath, childDict, output, depth + 1);
-                }
-            }
-
-            i = nodeEnd - 1;
-        }
-
-        private static void ExtractArrayElement(
-            List<TypeTreeNode> nodes,
-            int[] nextSibling,
-            int elemNodeIdx,
-            string elemPath,
-            object? elemValue,
-            List<ExtractedScalarField> output,
-            int depth)
-        {
-            if (depth > 64)
-            {
-                return;
-            }
-
-            var elemNode = nodes[elemNodeIdx];
-            int elemEnd = nextSibling[elemNodeIdx];
-
-            if (IsPPtrType(elemNode.m_Type))
-            {
-                string valueText = FormatPPtrValue(elemValue);
-                if (!string.IsNullOrWhiteSpace(valueText))
-                {
-                    output.Add(new ExtractedScalarField(elemPath, elemNode.m_Type, valueText));
-                }
-
-                return;
-            }
-
-            if (IsScalarOrStringType(elemNode.m_Type))
-            {
-                output.Add(new ExtractedScalarField(
-                    elemPath,
-                    elemNode.m_Type,
-                    FormatScalarValue(elemNode.m_Type, elemValue)));
-                return;
-            }
-
-            if (StructuredTypeContractBuilder.IsUnsupportedContainerType(elemNode.m_Type)
-                || (StructuredTypeContractBuilder.IsManagedReferenceType(elemNode.m_Type)
-                    && !ManagedReferenceEditLayout.IsLink(elemNode.m_Type)))
-            {
-                return;
-            }
-
-            if (StructuredTypeContractBuilder.TryBuildContract(nodes, nextSibling, elemNodeIdx, elemPath, out var atomicContract, out _)
-                && atomicContract != null
-                && atomicContract.Kind is StructuredContractKind.FlatFloatComposite or StructuredContractKind.CompositeStruct or StructuredContractKind.TypedArray
-                && StructuredContractValueCodec.TryFormat(elemValue, atomicContract, out string atomicText))
-            {
-                output.Add(new ExtractedScalarField(elemPath, elemNode.m_Type, atomicText));
-            }
-
-            if (elemNodeIdx + 1 < elemEnd && nodes[elemNodeIdx + 1].m_Type == "Array")
-            {
-                int nestedArrayEnd = nextSibling[elemNodeIdx + 1];
-                int nestedElemIdx = elemNodeIdx + 3;
-                if (nestedElemIdx < nestedArrayEnd && elemValue is IList nestedList)
-                {
-                    for (int idx = 0; idx < nestedList.Count; idx++)
-                    {
-                        string nestedPath = string.Create(CultureInfo.InvariantCulture, $"{elemPath}[{idx}]");
-                        ExtractArrayElement(nodes, nextSibling, nestedElemIdx, nestedPath, nestedList[idx], output, depth + 1);
-                    }
-                }
-                return;
-            }
-
-            if (elemValue is KeyValuePair<object, object> kvp
-                && elemNode.m_Type == "pair"
-                && elemNodeIdx + 1 < elemEnd)
-            {
-                int firstIdx = elemNodeIdx + 1;
-                int secondIdx = firstIdx < elemEnd ? nextSibling[firstIdx] : elemEnd;
-                if (firstIdx < elemEnd && string.Equals(nodes[firstIdx].m_Name, "first", StringComparison.Ordinal))
-                {
-                    ExtractArrayElement(nodes, nextSibling, firstIdx, $"{elemPath}.first", kvp.Key, output, depth + 1);
-                }
-                if (secondIdx < elemEnd && string.Equals(nodes[secondIdx].m_Name, "second", StringComparison.Ordinal))
-                {
-                    ExtractArrayElement(nodes, nextSibling, secondIdx, $"{elemPath}.second", kvp.Value, output, depth + 1);
-                }
-                return;
-            }
-
-            if (elemValue is OrderedDictionary elemDict)
-            {
-                for (int child = elemNodeIdx + 1; child < elemEnd; child++)
-                {
-                    ExtractNode(nodes, nextSibling, ref child, elemPath, elemDict, output, depth + 1);
-                }
-            }
-        }
-
-        private static bool IsPPtrType(string? typeName) =>
-            !string.IsNullOrWhiteSpace(typeName)
-            && typeName.StartsWith("PPtr<", StringComparison.Ordinal)
-            && typeName.EndsWith('>');
-
-        private static string FormatPPtrValue(object? value)
-        {
-            if (value is not IDictionary dict
-                || dict.Count != 2
-                || !dict.Contains("m_FileID")
-                || !dict.Contains("m_PathID"))
-            {
-                return string.Empty;
-            }
-
-            try
-            {
-                int fileId = Convert.ToInt32(dict["m_FileID"], CultureInfo.InvariantCulture);
-                long pathId = Convert.ToInt64(dict["m_PathID"], CultureInfo.InvariantCulture);
-                return string.Create(CultureInfo.InvariantCulture, $"fileID={fileId},pathID={pathId}");
-            }
-            catch
-            {
-                return string.Empty;
-            }
-        }
-
-        private static bool IsScalarOrStringType(string typeName) => typeName is
-            "SInt8" or "UInt8" or "char" or
-            "short" or "SInt16" or "UInt16" or "unsigned short" or
-            "int" or "SInt32" or "UInt32" or "unsigned int" or "Type*" or
-            "long long" or "SInt64" or "UInt64" or "unsigned long long" or "FileSize" or
-            "float" or "double" or "bool" or "string";
-
-        private static string FormatScalarValue(string fieldType, object? value)
-        {
-            if (value == null)
-            {
-                return fieldType == "bool" ? "false" : string.Empty;
-            }
-
-            return value switch
-            {
-                bool b => b ? "true" : "false",
-                string s => s,
-                char c => c.ToString(),
-                float f => f.ToString("G9", CultureInfo.InvariantCulture),
-                double d => d.ToString("G17", CultureInfo.InvariantCulture),
-                IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
-                _ => value.ToString() ?? string.Empty
-            };
         }
     }
 }

@@ -2,12 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.Globalization;
 using System.Linq;
-using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.ProjectStorage;
 
 namespace AssetStudio.Avalonia.ViewModels;
@@ -235,37 +232,12 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         set => SetProperty(ref _hierarchyViewMode, (value ?? string.Empty).Trim());
     }
 
-    public string DisplayTitle
-    {
-        get
-        {
-            if (!string.IsNullOrWhiteSpace(_title))
-            {
-                return _title;
-            }
-
-            if (_contentKind == WorkspaceTabContentKind.Scene3D && _scene3DState != null)
-            {
-                if (!string.IsNullOrWhiteSpace(_scene3DState.SceneTitle))
-                {
-                    return _scene3DState.SceneTitle;
-                }
-
-                if (!string.IsNullOrWhiteSpace(_scene3DState.TargetNodeName))
-                {
-                    return _scene3DState.TargetNodeName;
-                }
-            }
-
-            if (_contentKind == WorkspaceTabContentKind.SceneHierarchyNode
-                && !string.IsNullOrWhiteSpace(_hierarchyNodeName))
-            {
-                return _hierarchyNodeName;
-            }
-
-            return _owner.GetLocalizedString("WorkspaceTabs.NewTab");
-        }
-    }
+    public string DisplayTitle => WorkspaceTabPersistenceService.ResolveDisplayTitle(
+        _title,
+        _contentKind,
+        _scene3DState,
+        _hierarchyNodeName,
+        _owner.GetLocalizedString("WorkspaceTabs.NewTab"));
 
     public string Subtitle
     {
@@ -453,90 +425,18 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
     public string CloseButtonAutomationName =>
         $"{_owner.GetLocalizedString("A11y.CloseWorkspaceTabButton")}: {DisplayTitle}";
 
-    public string TooltipText
-    {
-        get
-        {
-            var sb = new StringBuilder(64);
-            sb.Append(DisplayTitle);
-            if (_contentKind == WorkspaceTabContentKind.Scene3D && _scene3DState != null)
-            {
-                if (!string.IsNullOrWhiteSpace(_subtitle))
-                {
-                    sb.Append('\n').Append(_subtitle);
-                }
-                else
-                {
-                    sb.Append("\nScene 3D");
-                }
-
-                if (!string.IsNullOrWhiteSpace(_scene3DState.SceneSerializedFileName))
-                {
-                    sb.Append(" • ").Append(_scene3DState.SceneSerializedFileName);
-                }
-
-                if (!_scene3DState.EntireScene && _scene3DState.TargetNodePathId != 0)
-                {
-                    sb.Append("\nPathID: ").Append(_scene3DState.TargetNodePathId.ToString(CultureInfo.InvariantCulture));
-                }
-            }
-            else if (_contentKind == WorkspaceTabContentKind.SceneHierarchyNode)
-            {
-                if (!string.IsNullOrWhiteSpace(_subtitle))
-                {
-                    sb.Append('\n').Append(_subtitle);
-                }
-                else if (!string.IsNullOrWhiteSpace(_hierarchySceneFileName))
-                {
-                    sb.Append("\nScene Hierarchy • ").Append(_hierarchySceneFileName);
-                }
-                else
-                {
-                    sb.Append("\nScene Hierarchy");
-                }
-
-                if (_hierarchyNodePathId != 0)
-                {
-                    sb.Append("\nPathID: ").Append(_hierarchyNodePathId.ToString(CultureInfo.InvariantCulture));
-                }
-            }
-            else if (!string.IsNullOrWhiteSpace(_subtitle))
-            {
-                sb.Append('\n').Append(_subtitle);
-            }
-            else if (!string.IsNullOrWhiteSpace(_assetType) || !string.IsNullOrWhiteSpace(_serializedFileName))
-            {
-                sb.Append('\n');
-                if (!string.IsNullOrWhiteSpace(_assetType))
-                {
-                    sb.Append(_assetType);
-                    if (!string.IsNullOrWhiteSpace(_serializedFileName))
-                    {
-                        sb.Append(" • ");
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(_serializedFileName))
-                {
-                    sb.Append(_serializedFileName);
-                }
-            }
-
-            if (_contentKind != WorkspaceTabContentKind.Scene3D
-                && _contentKind != WorkspaceTabContentKind.SceneHierarchyNode
-                && _pathId != 0)
-            {
-                sb.Append("\nPathID: ").Append(_pathId.ToString(CultureInfo.InvariantCulture));
-            }
-
-            if (_isPinned)
-            {
-                sb.Append('\n').Append(PinStatusLabel);
-            }
-
-            return sb.ToString();
-        }
-    }
+    public string TooltipText => WorkspaceTabPersistenceService.BuildTabTooltip(
+        DisplayTitle,
+        _contentKind,
+        _scene3DState,
+        _subtitle,
+        _assetType,
+        _serializedFileName,
+        _pathId,
+        _hierarchySceneFileName,
+        _hierarchyNodePathId,
+        _isPinned,
+        PinStatusLabel);
 
     public RelayCommand ActivateCommand => _activateCommand ??= new RelayCommand(() => _owner.ActivateTab(this));
 
@@ -961,55 +861,14 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         };
     }
 
-    internal string GetLookupAssetKey()
-    {
-        if (_contentKind == WorkspaceTabContentKind.Scene3D
-            || _contentKind == WorkspaceTabContentKind.SceneHierarchyNode)
-        {
-            return string.Empty;
-        }
-
-        if (!string.IsNullOrWhiteSpace(_assetUniqueId))
-        {
-            return _assetUniqueId;
-        }
-
-        if (_pathId != 0)
-        {
-            return $"{_serializedFileName}#{_pathId.ToString(CultureInfo.InvariantCulture)}";
-        }
-
-        return string.Empty;
-    }
+    internal string GetLookupAssetKey() => WorkspaceTabPersistenceService.ComputeAssetLookupKey(
+        _contentKind,
+        _assetUniqueId,
+        _pathId,
+        _serializedFileName);
 
     internal bool MatchesScene3DTarget(WorkspaceTabScene3DState? other)
-    {
-        if (!HasScene3D || _scene3DState == null || other == null || !other.HasIdentity)
-        {
-            return false;
-        }
-
-        if (_scene3DState.EntireScene != other.EntireScene
-            || _scene3DState.TargetNodePathId != other.TargetNodePathId)
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(_scene3DState.SceneCacheKey)
-            && !string.IsNullOrWhiteSpace(other.SceneCacheKey))
-        {
-            return string.Equals(_scene3DState.SceneCacheKey, other.SceneCacheKey, StringComparison.OrdinalIgnoreCase);
-        }
-
-        if (!string.IsNullOrWhiteSpace(_scene3DState.SceneSerializedFileName)
-            && !string.IsNullOrWhiteSpace(other.SceneSerializedFileName))
-        {
-            return string.Equals(_scene3DState.SceneSerializedFileName, other.SceneSerializedFileName, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return !string.IsNullOrWhiteSpace(_scene3DState.SceneTitle)
-            && string.Equals(_scene3DState.SceneTitle, other.SceneTitle, StringComparison.OrdinalIgnoreCase);
-    }
+        => HasScene3D && WorkspaceTabPersistenceService.MatchesScene3DTarget(_scene3DState, other);
 
     internal void NotifyCanCloseChanged()
     {
@@ -1038,37 +897,10 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
     }
 
     internal static string BuildSubtitle(string? assetType, string? serializedFileName)
-    {
-        var type = (assetType ?? string.Empty).Trim();
-        var file = (serializedFileName ?? string.Empty).Trim();
-        if (!string.IsNullOrEmpty(type) && !string.IsNullOrEmpty(file))
-        {
-            return $"{type} • {file}";
-        }
-
-        return !string.IsNullOrEmpty(type) ? type : file;
-    }
+        => WorkspaceTabPersistenceService.BuildSubtitle(assetType, serializedFileName);
 
     internal static string ComputeAssetLookupKey(WorkspaceTabContext context)
-    {
-        if (context.ContentKind == WorkspaceTabContentKind.Scene3D
-            || context.ContentKind == WorkspaceTabContentKind.SceneHierarchyNode)
-        {
-            return string.Empty;
-        }
-
-        if (!string.IsNullOrWhiteSpace(context.AssetUniqueId))
-        {
-            return context.AssetUniqueId.Trim();
-        }
-
-        if (context.PathId != 0)
-        {
-            return $"{(context.SerializedFileName ?? string.Empty).Trim()}#{context.PathId.ToString(CultureInfo.InvariantCulture)}";
-        }
-
-        return string.Empty;
-    }
+        => WorkspaceTabPersistenceService.ComputeAssetLookupKey(context);
 
     private void ApplyAssetIdentityInternal(
         string assetUniqueId,
@@ -1144,23 +976,15 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
     }
 
     private static bool HistoryEntriesEqual(WorkspaceTabHistoryEntry left, WorkspaceTabHistoryEntry right)
-    {
-        if (!string.IsNullOrWhiteSpace(left.AssetUniqueId) && !string.IsNullOrWhiteSpace(right.AssetUniqueId))
-        {
-            return string.Equals(left.AssetUniqueId, right.AssetUniqueId, StringComparison.OrdinalIgnoreCase);
-        }
-
-        return left.PathId != 0
-            && left.PathId == right.PathId
-            && string.Equals(left.SerializedFileName, right.SerializedFileName, StringComparison.OrdinalIgnoreCase);
-    }
+        => WorkspaceTabPersistenceService.HistoryEntriesEqual(left, right);
 }
 
 public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
 {
-    public const string DefaultProjectKey = "default-workspace";
+    public const string DefaultProjectKey = WorkspaceTabPersistenceService.DefaultProjectKey;
 
-    private readonly WorkspaceProductivityStore? _store;
+    private readonly WorkspaceTabPersistenceService _persistenceService;
+    private readonly bool _ownsPersistenceService;
     private readonly LocalizationService _localization;
     private readonly bool _autoPersist;
 
@@ -1169,56 +993,63 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     private readonly Dictionary<string, WorkspaceTabItemViewModel> _tabsByAssetKey = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<WorkspaceTabContext> _closedTabs = new();
 
-    private sealed record PendingTabSaveSnapshot(
-        string ProjectKey,
-        List<WorkspaceTabContext> Tabs,
-        string ActiveTabId);
-
-    private readonly object _saveSync = new();
-    private PendingTabSaveSnapshot? _pendingSaveSnapshot;
-    private CancellationTokenSource? _saveDelayCts;
-    private Task? _backgroundSaveTask;
-    private long _saveDueTickMs;
-    private int _completedBackgroundSaveCount;
-    private TimeSpan _saveDebounceDelay = TimeSpan.FromMilliseconds(120);
-
     private string _activeProjectKey = DefaultProjectKey;
     private WorkspaceTabItemViewModel? _activeTab;
     private int _activeTabIndex = -1;
     private int _pinnedCount;
     private int _persistenceSuspendDepth;
     private bool _hasPendingPersist;
-    private bool _hadPersistedTabsForActiveProject;
     private bool _disposed;
 
     internal TimeSpan SaveDebounceDelay
     {
-        get => _saveDebounceDelay;
-        set => _saveDebounceDelay = value < TimeSpan.Zero ? TimeSpan.Zero : value;
+        get => _persistenceService.SaveDebounceDelay;
+        set => _persistenceService.SaveDebounceDelay = value;
     }
 
-    internal int CompletedBackgroundSaveCount => Volatile.Read(ref _completedBackgroundSaveCount);
+    internal int CompletedBackgroundSaveCount => _persistenceService.CompletedBackgroundSaveCount;
 
-    internal bool HasPendingBackgroundSave
-    {
-        get
-        {
-            lock (_saveSync)
-            {
-                return _pendingSaveSnapshot != null || (_backgroundSaveTask != null && !_backgroundSaveTask.IsCompleted);
-            }
-        }
-    }
+    internal bool HasPendingBackgroundSave => _persistenceService.HasPendingBackgroundSave;
 
     public WorkspaceTabsViewModel(
         WorkspaceProductivityStore? store = null,
         LocalizationService? localization = null,
         string? initialProjectKey = null,
         bool autoPersist = true)
+        : this(
+            persistenceService: new WorkspaceTabPersistenceService(store),
+            ownsPersistenceService: true,
+            localization: localization,
+            initialProjectKey: initialProjectKey,
+            autoPersist: autoPersist && store != null)
     {
-        _store = store;
-        _localization = localization ?? LocalizationService.Default;
-        _autoPersist = autoPersist && store != null;
+    }
+
+    internal WorkspaceTabsViewModel(
+        WorkspaceTabPersistenceService persistenceService,
+        LocalizationService? localization = null,
+        string? initialProjectKey = null,
+        bool autoPersist = true)
+        : this(
+            persistenceService: persistenceService ?? throw new ArgumentNullException(nameof(persistenceService)),
+            ownsPersistenceService: false,
+            localization: localization,
+            initialProjectKey: initialProjectKey,
+            autoPersist: autoPersist && persistenceService.HasBackingStore)
+    {
+    }
+
+    private WorkspaceTabsViewModel(
+        WorkspaceTabPersistenceService persistenceService,
+        bool ownsPersistenceService,
+        LocalizationService? localization,
+        string? initialProjectKey,
+        bool autoPersist)
+    {
+        _persistenceService = persistenceService;
+        _ownsPersistenceService = ownsPersistenceService;
+        _localization = localization ?? new LocalizationService();
+        _autoPersist = autoPersist && _persistenceService.HasBackingStore;
 
         OpenOrActivateTabCommand = new RelayCommand<WorkspaceTabContext>(
             ctx =>
@@ -1391,14 +1222,9 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
 
         var context = initialContext != null
             ? initialContext.Normalize()
-            : new WorkspaceTabContext
-            {
-                TabId = Guid.NewGuid().ToString("N"),
-                ActiveLeftTab = _activeTab?.ActiveLeftTab ?? WorkspaceLeftTab.AssetList,
-                ActiveRightTab = WorkspaceRightTab.Preview,
-                OpenedUtc = DateTime.UtcNow,
-                LastActivatedUtc = DateTime.UtcNow
-            };
+            : WorkspaceTabPersistenceService.CreateDefaultTabContext(
+                _activeTab?.ActiveLeftTab ?? WorkspaceLeftTab.AssetList,
+                isActive: false);
 
         if (_tabsById.ContainsKey(context.TabId))
         {
@@ -1437,12 +1263,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             BeforeActiveTabDeactivating?.Invoke(source);
         }
 
-        var clone = source.ToContext();
-        clone.TabId = Guid.NewGuid().ToString("N");
-        clone.IsPinned = false;
-        clone.IsActive = false;
-        clone.OpenedUtc = DateTime.UtcNow;
-        clone.LastActivatedUtc = clone.OpenedUtc;
+        var clone = WorkspaceTabPersistenceService.CreateDuplicatedTabContext(source.ToContext());
 
         var sourceIndex = ReferenceEquals(source, _activeTab) ? _activeTabIndex : _tabs.IndexOf(source);
         var insertIndex = Math.Max(_pinnedCount, sourceIndex >= 0 ? sourceIndex + 1 : _tabs.Count);
@@ -1834,17 +1655,12 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         }
 
         var lastIndex = _closedTabs.Count - 1;
-        var context = _closedTabs[lastIndex];
+        var closedContext = _closedTabs[lastIndex];
         _closedTabs.RemoveAt(lastIndex);
 
-        if (_tabsById.ContainsKey(context.TabId))
-        {
-            context.TabId = Guid.NewGuid().ToString("N");
-        }
-
-        context.IsPinned = false;
-        context.IsActive = false;
-        context.LastActivatedUtc = DateTime.UtcNow;
+        var context = WorkspaceTabPersistenceService.PrepareReopenedTabContext(
+            closedContext,
+            id => _tabsById.ContainsKey(id));
 
         var prevCount = _tabs.Count;
         var reopened = new WorkspaceTabItemViewModel(this, context);
@@ -1983,30 +1799,21 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     public void LoadForProject(string projectKey, bool raiseActivatedEvent = true)
     {
         ThrowIfDisposed();
-        FlushPendingSave();
-        var normalizedKey = string.IsNullOrWhiteSpace(projectKey)
-            ? DefaultProjectKey
-            : WorkspaceProductivityStore.NormalizeProjectKey(projectKey);
-
+        var normalizedKey = WorkspaceTabPersistenceService.NormalizeProjectKey(projectKey);
         ActiveProjectKey = normalizedKey;
 
-        if (_store != null)
+        var persisted = _persistenceService.LoadForProject(normalizedKey);
+        if (persisted != null && persisted.Tabs.Count > 0)
         {
-            var persisted = _store.GetProjectWorkspaceTabsState(normalizedKey);
-            if (persisted.Tabs.Count > 0)
-            {
-                _hadPersistedTabsForActiveProject = true;
-                RestoreFromContextsInternal(
-                    persisted.Tabs,
-                    persisted.ActiveTabId,
-                    WorkspaceTabSwitchReason.Loaded,
-                    persist: false,
-                    raiseActivatedEvent: raiseActivatedEvent);
-                return;
-            }
+            RestoreFromContextsInternal(
+                persisted.Tabs,
+                persisted.ActiveTabId,
+                WorkspaceTabSwitchReason.Loaded,
+                persist: false,
+                raiseActivatedEvent: raiseActivatedEvent);
+            return;
         }
 
-        _hadPersistedTabsForActiveProject = false;
         ResetToSingleDefaultTabInternal(
             WorkspaceTabSwitchReason.Loaded,
             persist: false,
@@ -2062,177 +1869,79 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         return list;
     }
 
+    public string ExportSnapshotJson()
+        => WorkspaceTabPersistenceService.SerializeSnapshotToJson(_activeProjectKey, ActiveTabId, ExportTabContexts());
+
+    public bool ImportSnapshotJson(string? json, bool persist = true)
+    {
+        ThrowIfDisposed();
+        var doc = WorkspaceTabPersistenceService.DeserializeSnapshotFromJson(json);
+        if (doc == null || doc.Tabs.Count == 0)
+        {
+            return false;
+        }
+
+        return RestoreFromContexts(doc.Tabs, doc.ActiveTabId, persist: persist, raiseActivatedEvent: true);
+    }
+
+    public WorkspaceTabSnapshotDiff ComputeDiffFrom(
+        IReadOnlyList<WorkspaceTabContext> baselineTabs,
+        string? baselineActiveTabId)
+        => WorkspaceTabPersistenceService.ComputeSnapshotDiff(
+            baselineTabs,
+            baselineActiveTabId,
+            ExportTabContexts(),
+            ActiveTabId);
+
+    public bool MergeWithSnapshot(
+        IReadOnlyList<WorkspaceTabContext> incomingTabs,
+        string? preferredActiveTabId = null,
+        bool persist = true)
+    {
+        ThrowIfDisposed();
+        if (incomingTabs == null || incomingTabs.Count == 0)
+        {
+            return false;
+        }
+
+        var merged = WorkspaceTabPersistenceService.MergeTabSnapshots(ExportTabContexts(), incomingTabs);
+        if (merged.Count == 0)
+        {
+            return false;
+        }
+
+        return RestoreFromContexts(
+            merged,
+            string.IsNullOrWhiteSpace(preferredActiveTabId) ? ActiveTabId : preferredActiveTabId,
+            persist: persist,
+            raiseActivatedEvent: true);
+    }
+
     public void SaveToStore()
     {
-        if (_disposed || _store == null)
+        if (_disposed || !_persistenceService.HasBackingStore)
         {
             return;
         }
 
-        if (!ShouldPersistState && !_hadPersistedTabsForActiveProject)
-        {
-            _hasPendingPersist = false;
-            FlushPendingSave();
-            return;
-        }
-
-        var projectKey = _activeProjectKey;
-        var contexts = ExportTabContexts();
-        var activeTabId = ActiveTabId;
-        _hadPersistedTabsForActiveProject = ShouldPersistState;
         _hasPendingPersist = false;
-
-        // Drop any superseded queued snapshot for this project and drain any in-flight write
-        // so synchronous SaveToStore callers always observe the exact latest state on disk immediately.
-        Task? activeTask;
-        lock (_saveSync)
-        {
-            if (_pendingSaveSnapshot != null
-                && string.Equals(_pendingSaveSnapshot.ProjectKey, projectKey, StringComparison.OrdinalIgnoreCase))
-            {
-                _pendingSaveSnapshot = null;
-            }
-
-            _saveDueTickMs = 0;
-            try { _saveDelayCts?.Cancel(); } catch (ObjectDisposedException) { }
-            activeTask = _backgroundSaveTask;
-        }
-
-        activeTask?.GetAwaiter().GetResult();
-        _store.SaveProjectWorkspaceTabsState(projectKey, contexts, activeTabId);
+        _persistenceService.SaveImmediate(_activeProjectKey, ExportTabContexts(), ActiveTabId, ShouldPersistState);
     }
 
     public void ScheduleSaveToStore()
     {
-        if (_disposed || _store == null)
+        if (_disposed || !_persistenceService.HasBackingStore)
         {
             return;
         }
 
-        if (!ShouldPersistState && !_hadPersistedTabsForActiveProject)
-        {
-            _hasPendingPersist = false;
-            return;
-        }
-
-        var snapshot = new PendingTabSaveSnapshot(_activeProjectKey, ExportTabContexts(), ActiveTabId);
-        _hadPersistedTabsForActiveProject = ShouldPersistState;
         _hasPendingPersist = false;
-
-        lock (_saveSync)
-        {
-            if (_disposed)
-            {
-                return;
-            }
-
-            _pendingSaveSnapshot = snapshot;
-            var delayMs = (long)Math.Max(0, _saveDebounceDelay.TotalMilliseconds);
-            _saveDueTickMs = Environment.TickCount64 + delayMs;
-            if (_backgroundSaveTask == null || _backgroundSaveTask.IsCompleted)
-            {
-                _backgroundSaveTask = Task.Run(RunBackgroundSaveLoopAsync);
-            }
-        }
+        _persistenceService.ScheduleSave(_activeProjectKey, ExportTabContexts(), ActiveTabId, ShouldPersistState);
     }
 
     public void FlushPendingSave()
     {
-        if (_store == null)
-        {
-            return;
-        }
-
-        Task? activeTask;
-        lock (_saveSync)
-        {
-            _saveDueTickMs = 0;
-            try { _saveDelayCts?.Cancel(); } catch (ObjectDisposedException) { }
-            activeTask = _backgroundSaveTask;
-        }
-
-        activeTask?.GetAwaiter().GetResult();
-
-        PendingTabSaveSnapshot? remaining;
-        lock (_saveSync)
-        {
-            remaining = _pendingSaveSnapshot;
-            _pendingSaveSnapshot = null;
-        }
-
-        if (remaining != null)
-        {
-            _store.SaveProjectWorkspaceTabsState(remaining.ProjectKey, remaining.Tabs, remaining.ActiveTabId);
-        }
-    }
-
-    private async Task RunBackgroundSaveLoopAsync()
-    {
-        while (true)
-        {
-            CancellationToken delayToken;
-            long remainingMs;
-            lock (_saveSync)
-            {
-                if (_pendingSaveSnapshot == null)
-                {
-                    _backgroundSaveTask = null;
-                    return;
-                }
-
-                remainingMs = _saveDueTickMs - Environment.TickCount64;
-                if (remainingMs > 0)
-                {
-                    _saveDelayCts?.Dispose();
-                    _saveDelayCts = new CancellationTokenSource();
-                    delayToken = _saveDelayCts.Token;
-                }
-                else
-                {
-                    delayToken = CancellationToken.None;
-                }
-            }
-
-            if (remainingMs > 0)
-            {
-                try
-                {
-                    await Task.Delay((int)Math.Min(remainingMs, int.MaxValue), delayToken).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                continue;
-            }
-
-            PendingTabSaveSnapshot? toWrite;
-            lock (_saveSync)
-            {
-                if (_pendingSaveSnapshot == null)
-                {
-                    _backgroundSaveTask = null;
-                    return;
-                }
-
-                if (_saveDueTickMs - Environment.TickCount64 > 0)
-                {
-                    continue;
-                }
-
-                toWrite = _pendingSaveSnapshot;
-                _pendingSaveSnapshot = null;
-            }
-
-            try
-            {
-                _store!.SaveProjectWorkspaceTabsState(toWrite.ProjectKey, toWrite.Tabs, toWrite.ActiveTabId);
-                Interlocked.Increment(ref _completedBackgroundSaveCount);
-            }
-            catch (Exception)
-            {
-                // Avoid unobserved background exceptions on transient I/O errors during debounced persistence.
-            }
-        }
+        _persistenceService.FlushPendingSave();
     }
 
     public IDisposable SuspendPersistence(bool persistOnDispose = true)
@@ -2301,14 +2010,16 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        FlushPendingSave();
+        if (_ownsPersistenceService)
+        {
+            _persistenceService.Dispose();
+        }
+        else
+        {
+            _persistenceService.FlushPendingSave();
+        }
 
         _disposed = true;
-        lock (_saveSync)
-        {
-            _saveDelayCts?.Dispose();
-            _saveDelayCts = null;
-        }
         _localization.CultureChanged -= OnLocalizationCultureChanged;
         NotifyCommandStates();
     }
@@ -2445,61 +2156,20 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         _activeTabIndex = -1;
         _pinnedCount = 0;
 
-        // Keep pinned tabs grouped at the start while preserving relative ordering.
-        var pinned = new List<WorkspaceTabContext>();
-        var unpinned = new List<WorkspaceTabContext>(rawContexts.Count);
-        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        for (var i = 0; i < rawContexts.Count; i++)
+        var plan = WorkspaceTabPersistenceService.BuildRestorePlan(rawContexts, activeTabId);
+        for (var i = 0; i < plan.OrderedContexts.Count; i++)
         {
-            var clean = rawContexts[i].Normalize();
-            if (!seenIds.Add(clean.TabId))
-            {
-                clean.TabId = Guid.NewGuid().ToString("N");
-                seenIds.Add(clean.TabId);
-            }
-
-            if (clean.IsPinned)
-            {
-                pinned.Add(clean);
-            }
-            else
-            {
-                unpinned.Add(clean);
-            }
-        }
-
-        var ordered = new List<WorkspaceTabContext>(pinned.Count + unpinned.Count);
-        ordered.AddRange(pinned);
-        ordered.AddRange(unpinned);
-
-        WorkspaceTabItemViewModel? desiredActive = null;
-        var trimmedActiveId = (activeTabId ?? string.Empty).Trim();
-
-        for (var i = 0; i < ordered.Count; i++)
-        {
-            var ctx = ordered[i];
-            var wasMarkedActive = ctx.IsActive;
-            ctx.IsActive = false;
-            var vm = new WorkspaceTabItemViewModel(this, ctx);
+            var vm = new WorkspaceTabItemViewModel(this, plan.OrderedContexts[i]);
             InsertTabInternal(vm, _tabs.Count);
-
-            if (!string.IsNullOrEmpty(trimmedActiveId)
-                && string.Equals(vm.TabId, trimmedActiveId, StringComparison.OrdinalIgnoreCase))
-            {
-                desiredActive = vm;
-            }
-            else if (desiredActive == null && wasMarkedActive)
-            {
-                desiredActive = vm;
-            }
         }
 
-        desiredActive ??= _tabs.Count > 0 ? _tabs[0] : null;
+        var desiredActive = plan.ActiveTabIndex >= 0 && plan.ActiveTabIndex < _tabs.Count
+            ? _tabs[plan.ActiveTabIndex]
+            : (_tabs.Count > 0 ? _tabs[0] : null);
         if (desiredActive != null)
         {
             _activeTab = desiredActive;
-            _activeTabIndex = _tabs.IndexOf(desiredActive);
+            _activeTabIndex = plan.ActiveTabIndex >= 0 ? plan.ActiveTabIndex : 0;
             desiredActive.IsActive = true;
             desiredActive.LastActivatedUtc = DateTime.UtcNow;
         }
@@ -2538,15 +2208,9 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
             _closedTabs.Clear();
         }
 
-        var defaultTab = new WorkspaceTabItemViewModel(this, new WorkspaceTabContext
-        {
-            TabId = Guid.NewGuid().ToString("N"),
-            ActiveLeftTab = WorkspaceLeftTab.AssetList,
-            ActiveRightTab = WorkspaceRightTab.Preview,
-            IsActive = true,
-            OpenedUtc = DateTime.UtcNow,
-            LastActivatedUtc = DateTime.UtcNow
-        });
+        var defaultTab = new WorkspaceTabItemViewModel(
+            this,
+            WorkspaceTabPersistenceService.CreateDefaultTabContext(WorkspaceLeftTab.AssetList, isActive: true));
 
         InsertTabInternal(defaultTab, 0);
         _activeTab = defaultTab;
@@ -2622,7 +2286,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
 
     private void PersistIfAllowed()
     {
-        if (!_autoPersist || _store == null || _disposed)
+        if (!_autoPersist || !_persistenceService.HasBackingStore || _disposed)
         {
             return;
         }

@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Preview;
 using AssetStudio.Scripting;
 
 namespace AssetStudio.Avalonia.ViewModels
@@ -100,16 +100,10 @@ namespace AssetStudio.Avalonia.ViewModels
         public string ResolutionText => _resolutionText;
 
         public string MetaLine =>
-            !string.IsNullOrWhiteSpace(OwnerMaterialName) && !string.IsNullOrWhiteSpace(_resolutionText)
-                ? $"{OwnerMaterialName} • {_resolutionText}"
-                : !string.IsNullOrWhiteSpace(OwnerMaterialName)
-                    ? OwnerMaterialName
-                    : _resolutionText;
+            PreviewSessionFormattingService.FormatVisualTextureMetaLine(OwnerMaterialName, _resolutionText);
 
         public string TooltipText =>
-            !string.IsNullOrWhiteSpace(OwnerMaterialName)
-                ? $"{TextureName}\nSlot: {SlotLabel}\nMaterial: {OwnerMaterialName}" + (!string.IsNullOrWhiteSpace(_resolutionText) ? $"\nSize: {_resolutionText}" : string.Empty)
-                : $"{TextureName}\nSlot: {SlotLabel}" + (!string.IsNullOrWhiteSpace(_resolutionText) ? $"\nSize: {_resolutionText}" : string.Empty);
+            PreviewSessionFormattingService.FormatVisualTextureTooltip(TextureName, SlotLabel, OwnerMaterialName, _resolutionText);
 
         public byte[]? ThumbnailPngBytes => _thumbnailPngBytes;
 
@@ -166,6 +160,7 @@ namespace AssetStudio.Avalonia.ViewModels
         public const string DefaultCandidateLabel = "Candidate";
 
         private readonly Action<Action> _dispatchToUi;
+        private readonly Func<IReadOnlyList<TextAssetDialogueCard>, bool, IReadOnlyList<TextAssetDialogueCardViewModel>>? _dialogueCardBuilder;
         private readonly object _stateLock = new();
         private readonly AsyncPreviewRequestCoordinator _previewCoordinator = new();
         private readonly AsyncPreviewRequestCoordinator _dumpCoordinator = new();
@@ -316,10 +311,22 @@ namespace AssetStudio.Avalonia.ViewModels
         public const string DefaultScriptUsageHeader = "Used By (0)";
 
         public PreviewSessionViewModel(Action<Action>? dispatchToUi = null)
+            : this(dispatchToUi, dialogueCardBuilder: null, textureMipmap: null, textureArraySlice: null)
+        {
+        }
+
+        internal PreviewSessionViewModel(
+            Action<Action>? dispatchToUi,
+            Func<IReadOnlyList<TextAssetDialogueCard>, bool, IReadOnlyList<TextAssetDialogueCardViewModel>>? dialogueCardBuilder,
+            TextureMipmapViewModel? textureMipmap,
+            TextureArraySliceViewModel? textureArraySlice)
         {
             _dispatchToUi = dispatchToUi ?? (static action => action());
+            _dialogueCardBuilder = dialogueCardBuilder;
             ShaderPreview = new ShaderPreviewViewModel(_dispatchToUi);
             ComputeShaderPreview = new ComputeShaderPreviewViewModel(_dispatchToUi);
+            TextureMipmap = textureMipmap ?? new TextureMipmapViewModel();
+            TextureArraySlice = textureArraySlice ?? new TextureArraySliceViewModel();
             DialogueCards = new BulkObservableCollection<TextAssetDialogueCardViewModel>();
             PreviewCandidates = new BulkObservableCollection<PreviewCandidateItem>();
             FilteredReferencedByItems = new BulkObservableCollection<AssetReferenceItem>();
@@ -398,6 +405,21 @@ namespace AssetStudio.Avalonia.ViewModels
         public ShaderPreviewViewModel ShaderPreview { get; }
 
         public ComputeShaderPreviewViewModel ComputeShaderPreview { get; }
+
+        public TextureMipmapViewModel TextureMipmap { get; }
+
+        public TextureArraySliceViewModel TextureArraySlice { get; }
+
+        public PreviewSessionStatistics GetStatistics() => PreviewSessionFormattingService.ComputeStatistics(
+            activeKind: _activeKind,
+            activeChannelCount: ActiveChannelCount,
+            totalReferencedByCount: TotalReferencedByCount,
+            totalReferencesCount: TotalReferencesCount,
+            candidateCount: PreviewCandidates.Count,
+            dialogueCardCount: DialogueCards.Count,
+            inspectorComponentCount: InspectorComponents.Count,
+            hasScriptSource: _hasScriptSource,
+            hasMonoBehaviourTree: _hasMonoBehaviourTree);
 
         public bool IsComputeShaderPreviewVisible
         {
@@ -710,11 +732,11 @@ namespace AssetStudio.Avalonia.ViewModels
         public string VisualReferencesToggleGlyph => _isVisualReferencesExpanded ? "▾" : "▸";
 
         public string VisualReferencesHeaderText =>
-            HasVisualLinkedTextures && HasVisualOutfitTargets
-                ? $"Visual Outfit & Textures ({VisualLinkedTextures.Count} textures • {VisualOutfitTargets.Count} models)"
-                : HasVisualLinkedTextures
-                    ? $"{_visualTexturesSectionTitle} ({VisualLinkedTextures.Count})"
-                    : $"{_visualOutfitsSectionTitle} ({VisualOutfitTargets.Count})";
+            PreviewSessionFormattingService.FormatVisualReferencesHeader(
+                VisualLinkedTextures.Count,
+                _visualTexturesSectionTitle,
+                VisualOutfitTargets.Count,
+                _visualOutfitsSectionTitle);
 
         public string VisualTexturesSectionHeader => $"{_visualTexturesSectionTitle} ({VisualLinkedTextures.Count})";
 
@@ -1473,40 +1495,13 @@ namespace AssetStudio.Avalonia.ViewModels
         public bool HasIl2CppAuditSummaryBanner => !string.IsNullOrWhiteSpace(_il2CppAuditSummaryBanner);
 
         public static string TruncatePreviewText(string? text, string fallbackText = "")
-        {
-            if (text == null)
-            {
-                return fallbackText ?? string.Empty;
-            }
+            => PreviewSessionFormattingService.TruncatePreviewText(text, fallbackText, MaxPreviewTextChars);
 
-            if (text.Length > MaxPreviewTextChars)
-            {
-                return text.Substring(0, MaxPreviewTextChars) +
-                    $"{Environment.NewLine}...{Environment.NewLine}[Preview truncated: content is too large ({text.Length:N0} characters). Please export the asset to view full content]";
-            }
-
-            return text;
-        }
+        public static string FormatHexPreview(ReadOnlySpan<byte> data, int maxBytes = 4096)
+            => PreviewSessionFormattingService.FormatHexDump(data, maxBytes);
 
         public static string FormatChannelSummary(bool showRed, bool showGreen, bool showBlue, bool showAlpha)
-        {
-            if (!showRed && !showGreen && !showBlue && !showAlpha)
-            {
-                return "None";
-            }
-
-            if (showRed && showGreen && showBlue && showAlpha)
-            {
-                return "R G B A";
-            }
-
-            var parts = new List<string>(4);
-            if (showRed) parts.Add("R");
-            if (showGreen) parts.Add("G");
-            if (showBlue) parts.Add("B");
-            if (showAlpha) parts.Add("A");
-            return string.Join(" ", parts);
-        }
+            => PreviewSessionFormattingService.FormatChannelSummary(showRed, showGreen, showBlue, showAlpha);
 
         public long NextPreviewVersion()
         {
@@ -1935,130 +1930,38 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyReferencesFilterCore()
         {
-            UpdateReferencesFilterChipCountsCore();
+            var projection = PreviewSessionFormattingService.BuildReferencesProjection(
+                _allReferencedBy,
+                _allReferences,
+                _referencesFilterText,
+                _activeReferencesTypeFilter,
+                _isReferencesLoading);
 
-            var filter = _referencesFilterText?.Trim();
-            var hasTextFilter = !string.IsNullOrEmpty(filter);
-            var typeFilter = _activeReferencesTypeFilter;
-            var hasTypeFilter = typeFilter != ReferencesTypeFilter.All;
-            var hasFilter = hasTextFilter || hasTypeFilter;
-
-            List<AssetReferenceItem> filteredUsedBy;
-            List<AssetReferenceItem> filteredUses;
-            if (!hasFilter)
-            {
-                filteredUsedBy = _allReferencedBy.Count > 0
-                    ? new List<AssetReferenceItem>(_allReferencedBy)
-                    : new List<AssetReferenceItem>();
-                filteredUses = _allReferences.Count > 0
-                    ? new List<AssetReferenceItem>(_allReferences)
-                    : new List<AssetReferenceItem>();
-            }
-            else
-            {
-                filteredUsedBy = new List<AssetReferenceItem>();
-                for (var i = 0; i < _allReferencedBy.Count; i++)
-                {
-                    var item = _allReferencedBy[i];
-                    if ((!hasTypeFilter || AssetVisualReferencesService.MatchesTypeFilter(item.AssetType, typeFilter))
-                        && (!hasTextFilter || item.MatchesFilter(filter)))
-                    {
-                        filteredUsedBy.Add(item);
-                    }
-                }
-
-                filteredUses = new List<AssetReferenceItem>();
-                for (var i = 0; i < _allReferences.Count; i++)
-                {
-                    var item = _allReferences[i];
-                    if ((!hasTypeFilter || AssetVisualReferencesService.MatchesTypeFilter(item.AssetType, typeFilter))
-                        && (!hasTextFilter || item.MatchesFilter(filter)))
-                    {
-                        filteredUses.Add(item);
-                    }
-                }
-            }
-
-            FilteredReferencedByItems.ReplaceAll(filteredUsedBy);
-            FilteredReferencesItems.ReplaceAll(filteredUses);
-            HasReferencedByItems = filteredUsedBy.Count > 0;
-            HasReferencesItems = filteredUses.Count > 0;
-            HasNoReferences = !_isReferencesLoading && _allReferencedBy.Count == 0 && _allReferences.Count == 0;
-
-            if (hasFilter)
-            {
-                ReferencedBySectionHeader = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Referenced By / Used By ({filteredUsedBy.Count:N0} of {_allReferencedBy.Count:N0})");
-                ReferencesSectionHeader = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"References / Uses ({filteredUses.Count:N0} of {_allReferences.Count:N0})");
-                ReferencesHeaderSummary = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Showing {filteredUsedBy.Count:N0}/{_allReferencedBy.Count:N0} Used By • {filteredUses.Count:N0}/{_allReferences.Count:N0} Uses");
-            }
-            else
-            {
-                ReferencedBySectionHeader = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Referenced By / Used By ({_allReferencedBy.Count:N0})");
-                ReferencesSectionHeader = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"References / Uses ({_allReferences.Count:N0})");
-                ReferencesHeaderSummary = _allReferencedBy.Count == 0 && _allReferences.Count == 0
-                    ? "No incoming or outgoing references found."
-                    : string.Create(
-                        CultureInfo.InvariantCulture,
-                        $"Used by {_allReferencedBy.Count:N0} asset(s) • Uses {_allReferences.Count:N0} asset(s)");
-            }
+            ApplyReferenceChipLabelsCore(projection.ChipLabels);
+            FilteredReferencedByItems.ReplaceAll(projection.FilteredUsedBy);
+            FilteredReferencesItems.ReplaceAll(projection.FilteredUses);
+            HasReferencedByItems = projection.HasReferencedBy;
+            HasReferencesItems = projection.HasReferences;
+            HasNoReferences = projection.HasNoReferences;
+            ReferencedBySectionHeader = projection.ReferencedByHeader;
+            ReferencesSectionHeader = projection.ReferencesHeader;
+            ReferencesHeaderSummary = projection.HeaderSummary;
         }
 
         private void UpdateReferencesFilterChipCountsCore()
         {
-            int total = _allReferencedBy.Count + _allReferences.Count;
-            int textures = 0;
-            int materials = 0;
-            int meshes = 0;
-            int animations = 0;
-            int objects = 0;
+            ApplyReferenceChipLabelsCore(
+                PreviewSessionFormattingService.ComputeReferencesFilterChips(_allReferencedBy, _allReferences));
+        }
 
-            void Count(IReadOnlyList<AssetReferenceItem> list)
-            {
-                for (int i = 0; i < list.Count; i++)
-                {
-                    var type = list[i].AssetType;
-                    if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Textures))
-                    {
-                        textures++;
-                    }
-                    else if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Materials))
-                    {
-                        materials++;
-                    }
-                    else if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Meshes))
-                    {
-                        meshes++;
-                    }
-                    else if (AssetVisualReferencesService.MatchesTypeFilter(type, ReferencesTypeFilter.Animations))
-                    {
-                        animations++;
-                    }
-                    else
-                    {
-                        objects++;
-                    }
-                }
-            }
-
-            Count(_allReferencedBy);
-            Count(_allReferences);
-
-            RefFilterAllLabel = $"All ({total})";
-            RefFilterTexturesLabel = $"Textures ({textures})";
-            RefFilterMaterialsLabel = $"Materials ({materials})";
-            RefFilterMeshesLabel = $"Meshes ({meshes})";
-            RefFilterAnimationsLabel = $"Animations ({animations})";
-            RefFilterObjectsLabel = $"Objects ({objects})";
+        private void ApplyReferenceChipLabelsCore(ReferencesFilterChipLabels chips)
+        {
+            RefFilterAllLabel = chips.AllLabel;
+            RefFilterTexturesLabel = chips.TexturesLabel;
+            RefFilterMaterialsLabel = chips.MaterialsLabel;
+            RefFilterMeshesLabel = chips.MeshesLabel;
+            RefFilterAnimationsLabel = chips.AnimationsLabel;
+            RefFilterObjectsLabel = chips.ObjectsLabel;
         }
 
         public void CancelPending()
@@ -2179,16 +2082,7 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             ArgumentNullException.ThrowIfNull(report);
             _scriptCoordinator.CancelCurrent();
-            var formatted = report.FormatSummaryReport();
-            var summary = BuildIl2CppAuditSummaryLine(report);
-            var diagnostic = report.ProtectionKind is Il2CppMetadataProtectionKind.HighEntropyEncrypted
-                or Il2CppMetadataProtectionKind.HeaderShiftedOrCustomLayout
-                or Il2CppMetadataProtectionKind.InvalidOrTruncated
-                or Il2CppMetadataProtectionKind.NoneOrMissing
-                ? report.DiagnosticDetail
-                : (report.SymbolObfuscationKind == Il2CppSymbolObfuscationKind.HeavilyObfuscated
-                    ? string.Create(CultureInfo.InvariantCulture, $"Heavy symbol obfuscation detected ({report.ObfuscatedTypeRatio * 100.0:F1}% of game types).")
-                    : string.Empty);
+            var presentation = PreviewSessionFormattingService.FormatIl2CppAuditPresentation(report);
 
             _dispatchToUi(() =>
             {
@@ -2199,45 +2093,19 @@ namespace AssetStudio.Avalonia.ViewModels
                     IsScriptLoading = false;
                     HasScriptSource = true;
                     ScriptTitle = "IL2CPP Metadata Audit";
-                    ScriptSummaryText = summary;
+                    ScriptSummaryText = presentation.SummaryLine;
                     ScriptBackendBadge = report.ShortStatusBadge;
-                    ScriptDiagnosticText = diagnostic;
+                    ScriptDiagnosticText = presentation.DiagnosticText;
                     ScriptAssemblyName = string.Empty;
                     ScriptNamespace = string.Empty;
                     ScriptClassName = "Il2CppMetadataAudit";
                     _scriptMethodSymbols = Array.Empty<ScriptMethodSymbol>();
-                    ScriptFullSourceCode = formatted;
+                    ScriptFullSourceCode = presentation.FormattedSource;
                     ApplyScriptSearchCore();
                     ClearScriptUsagesCore();
                     ActiveRightTab = RightPanelTab.Script;
                 }
             });
-        }
-
-        private static string BuildIl2CppAuditSummaryLine(Il2CppMetadataAuditReport report)
-        {
-            var parts = new List<string>(4)
-            {
-                report.ProtectionKind.ToString()
-            };
-
-            if (report.DetectedMetadataVersion > 0)
-            {
-                parts.Add(string.Create(CultureInfo.InvariantCulture, $"v{report.DetectedMetadataVersion}"));
-            }
-
-            if (report.TypeCount > 0)
-            {
-                parts.Add(string.Create(CultureInfo.InvariantCulture, $"{report.AssemblyCount:N0} assemblies / {report.TypeCount:N0} types"));
-            }
-
-            if (report.SymbolObfuscationKind != Il2CppSymbolObfuscationKind.Unknown)
-            {
-                parts.Add(string.Create(CultureInfo.InvariantCulture, $"Symbols: {report.SymbolObfuscationKind} ({report.ObfuscatedTypeRatio * 100.0:F1}%)"));
-            }
-
-            parts.Add(string.Create(CultureInfo.InvariantCulture, $"{report.ElapsedMs:N0} ms"));
-            return string.Join(" • ", parts);
         }
 
         public void CancelPendingScript()
@@ -2410,7 +2278,7 @@ namespace AssetStudio.Avalonia.ViewModels
             // automatically uncheck ShowGameAssembliesOnly so the user sees the discovered assemblies.
             if (_showGameAssembliesOnly
                 && catalog.HasAnyAssemblies
-                && !HasAnyGameAssembly(catalog))
+                && !PreviewSessionFormattingService.HasAnyGameAssembly(catalog))
             {
                 SetProperty(ref _showGameAssembliesOnly, false, nameof(ShowGameAssembliesOnly));
             }
@@ -2442,91 +2310,38 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RebuildAssemblyFilterOptionsAndFilterCore()
         {
-            var previousSelection = _selectedAssemblyFilterOption?.AssemblyShortName;
-            var options = new List<AssemblyExplorerFilterOption>();
+            var result = PreviewSessionFormattingService.BuildAssemblyFilterOptions(
+                _assemblyCatalog,
+                _showGameAssembliesOnly,
+                _selectedAssemblyFilterOption?.AssemblyShortName);
 
-            if (_assemblyCatalog.HasAnyAssemblies)
-            {
-                var visibleAssemblies = new List<AssemblyInfoEntry>();
-                var totalVisibleTypes = 0;
-                for (var i = 0; i < _assemblyCatalog.Assemblies.Count; i++)
-                {
-                    var asm = _assemblyCatalog.Assemblies[i];
-                    if (_showGameAssembliesOnly && !asm.IsGameAssembly)
-                    {
-                        continue;
-                    }
-                    visibleAssemblies.Add(asm);
-                    totalVisibleTypes += asm.TypeCount;
-                }
-
-                var allLabel = _showGameAssembliesOnly
-                    ? string.Create(CultureInfo.InvariantCulture, $"All Game Assemblies ({visibleAssemblies.Count:N0} • {totalVisibleTypes:N0} types)")
-                    : string.Create(CultureInfo.InvariantCulture, $"All Assemblies ({visibleAssemblies.Count:N0} • {totalVisibleTypes:N0} types)");
-                options.Add(new AssemblyExplorerFilterOption(null, allLabel));
-
-                for (var i = 0; i < visibleAssemblies.Count; i++)
-                {
-                    var asm = visibleAssemblies[i];
-                    options.Add(new AssemblyExplorerFilterOption(asm.AssemblyName, asm.DisplayLabel));
-                }
-            }
-
-            AssemblyFilterOptions.ReplaceAll(options);
-
-            AssemblyExplorerFilterOption? restored = null;
-            if (previousSelection != null)
-            {
-                for (var i = 0; i < options.Count; i++)
-                {
-                    if (string.Equals(options[i].AssemblyShortName, previousSelection, StringComparison.OrdinalIgnoreCase))
-                    {
-                        restored = options[i];
-                        break;
-                    }
-                }
-            }
-
-            restored ??= options.Count > 0 ? options[0] : null;
-            SetProperty(ref _selectedAssemblyFilterOption, restored, nameof(SelectedAssemblyFilterOption));
+            AssemblyFilterOptions.ReplaceAll(result.Options);
+            SetProperty(ref _selectedAssemblyFilterOption, result.SelectedOption, nameof(SelectedAssemblyFilterOption));
             ApplyAssemblyExplorerFilterCore();
         }
 
         private void ApplyAssemblyExplorerFilterCore()
         {
-            if (!_assemblyCatalog.HasAnyTypes)
+            var projection = PreviewSessionFormattingService.FilterAssemblyCatalog(
+                _assemblyCatalog,
+                _assemblyExplorerSearchText,
+                _showGameAssembliesOnly,
+                _selectedAssemblyFilterOption?.AssemblyShortName,
+                maxResults: 5000);
+
+            if (projection.Items.Count == 0)
             {
                 if (FilteredAssemblyTypes.Count > 0)
                 {
                     FilteredAssemblyTypes.Clear();
                 }
-                AssemblyExplorerFilterSummary = string.Empty;
-                return;
             }
-
-            var asmFilter = _selectedAssemblyFilterOption?.AssemblyShortName;
-            var result = _assemblyCatalog.Filter(
-                query: _assemblyExplorerSearchText,
-                showEngineAssemblies: !_showGameAssembliesOnly,
-                assemblyShortNameFilter: asmFilter,
-                maxResults: 5000);
-
-            FilteredAssemblyTypes.ReplaceAll(result.Items);
-            AssemblyExplorerFilterSummary = result.WasTruncated
-                ? string.Create(CultureInfo.InvariantCulture, $"{result.Items.Count:N0}+ / {result.TotalMatchCount:N0}")
-                : string.Create(CultureInfo.InvariantCulture, $"{result.TotalMatchCount:N0} type{(result.TotalMatchCount == 1 ? string.Empty : "s")}");
-        }
-
-        private static bool HasAnyGameAssembly(AssemblyCatalogSnapshot catalog)
-        {
-            for (var i = 0; i < catalog.Assemblies.Count; i++)
+            else
             {
-                if (catalog.Assemblies[i].IsGameAssembly)
-                {
-                    return true;
-                }
+                FilteredAssemblyTypes.ReplaceAll(projection.Items);
             }
-            return false;
+
+            AssemblyExplorerFilterSummary = projection.FilterSummary;
         }
 
         // Script Used By operations
@@ -2621,23 +2436,13 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyScriptSearchCore()
         {
-            if (string.IsNullOrEmpty(_scriptFullSourceCode))
-            {
-                ScriptSearchMatchSummary = string.Empty;
-                ScriptSourceCode = string.Empty;
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(_scriptSearchText))
-            {
-                ScriptSearchMatchSummary = string.Empty;
-                ScriptSourceCode = TruncatePreviewText(_scriptFullSourceCode);
-                return;
-            }
-
-            var searchResult = ScriptCodeSearchHelper.ApplySearch(_scriptFullSourceCode, _scriptSearchText, _isScriptSearchFilterOnly);
-            ScriptSearchMatchSummary = searchResult.MatchSummary;
-            ScriptSourceCode = TruncatePreviewText(searchResult.DisplayText);
+            var projection = PreviewSessionFormattingService.ResolveScriptSearchDisplay(
+                _scriptFullSourceCode,
+                _scriptSearchText,
+                _isScriptSearchFilterOnly,
+                MaxPreviewTextChars);
+            ScriptSearchMatchSummary = projection.MatchSummary;
+            ScriptSourceCode = projection.DisplayCode;
         }
 
         // MonoBehaviour Tree / JSON Viewer operations
@@ -2855,29 +2660,11 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyInspectorFilterCore()
         {
-            var filter = _inspectorFilterText?.Trim();
-            if (string.IsNullOrEmpty(filter))
-            {
-                InspectorComponents.ReplaceAll(_allInspectorComponents);
-                InspectorComponentsHeader = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Components ({_allInspectorComponents.Count:N0})");
-                return;
-            }
-
-            var filtered = new List<GameObjectComponentInfo>();
-            for (var i = 0; i < _allInspectorComponents.Count; i++)
-            {
-                if (_allInspectorComponents[i].MatchesFilter(filter))
-                {
-                    filtered.Add(_allInspectorComponents[i]);
-                }
-            }
-
-            InspectorComponents.ReplaceAll(filtered);
-            InspectorComponentsHeader = string.Create(
-                CultureInfo.InvariantCulture,
-                $"Components ({filtered.Count:N0} of {_allInspectorComponents.Count:N0})");
+            var projection = PreviewSessionFormattingService.BuildInspectorComponentsProjection(
+                _allInspectorComponents,
+                _inspectorFilterText);
+            InspectorComponents.ReplaceAll(projection.FilteredComponents);
+            InspectorComponentsHeader = projection.HeaderText;
         }
 
         // Back / Forward Navigation History operations
@@ -2967,15 +2754,13 @@ namespace AssetStudio.Avalonia.ViewModels
             CanNavigateBack = _navigationHistory.CanGoBack;
             CanNavigateForward = _navigationHistory.CanGoForward;
 
-            var prev = _navigationHistory.PreviousEntry;
-            NavigateBackTooltip = prev != null && !string.IsNullOrWhiteSpace(prev.Name)
-                ? $"Back to {prev.Name} (Alt+Left)"
-                : DefaultNavigateBackTooltip;
-
-            var next = _navigationHistory.NextEntry;
-            NavigateForwardTooltip = next != null && !string.IsNullOrWhiteSpace(next.Name)
-                ? $"Forward to {next.Name} (Alt+Right)"
-                : DefaultNavigateForwardTooltip;
+            var (backTooltip, forwardTooltip) = PreviewSessionFormattingService.FormatNavigationTooltips(
+                _navigationHistory.PreviousEntry,
+                _navigationHistory.NextEntry,
+                DefaultNavigateBackTooltip,
+                DefaultNavigateForwardTooltip);
+            NavigateBackTooltip = backTooltip;
+            NavigateForwardTooltip = forwardTooltip;
         }
 
         // ComputeShader Inspector & Disassembly Preview operations
@@ -3149,9 +2934,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 ActiveKind = PreviewSurfaceKind.Text;
                 ActiveAsset = asset;
                 PreviewTitle = asset?.Name ?? "TextAsset";
-                PreviewSubtitle = !string.IsNullOrWhiteSpace(formatName)
-                    ? $"{formatName} | {cardList.Count:N0} dialogue-like strings | {parsedStringCount:N0} parsed strings"
-                    : $"{cardList.Count:N0} dialogue-like strings";
+                PreviewSubtitle = PreviewSessionFormattingService.FormatDialogueSubtitle(
+                    formatName,
+                    cardList.Count,
+                    parsedStringCount);
                 _dialoguePlainTextScript = plainTextScript ?? string.Empty;
                 _dialogueDetailsText = detailsText ?? string.Empty;
 
@@ -3165,6 +2951,8 @@ namespace AssetStudio.Avalonia.ViewModels
             });
         }
 
+        internal Func<IReadOnlyList<TextAssetDialogueCard>, bool, IReadOnlyList<TextAssetDialogueCardViewModel>>? DialogueCardBuilder { get; set; }
+
         internal void ShowDialogueCards(
             AssetItem? asset,
             TextAssetPreviewResult preview,
@@ -3172,7 +2960,10 @@ namespace AssetStudio.Avalonia.ViewModels
             bool isDarkTheme = true)
         {
             ArgumentNullException.ThrowIfNull(preview);
-            var cards = prebuiltCards ?? MainWindow.BuildTextAssetDialogueCardViewModels(preview.DialogueCards, isDarkTheme);
+            var cards = prebuiltCards
+                ?? _dialogueCardBuilder?.Invoke(preview.DialogueCards, isDarkTheme)
+                ?? DialogueCardBuilder?.Invoke(preview.DialogueCards, isDarkTheme)
+                ?? Array.Empty<TextAssetDialogueCardViewModel>();
             ShowDialogueCards(
                 asset,
                 cards,
@@ -3203,22 +2994,25 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void ApplyDialogueModeTextCore(TextAssetDisplayMode mode)
         {
-            switch (mode)
+            var display = PreviewSessionFormattingService.ResolveDialogueModeDisplay(
+                mode,
+                DialogueCards.Count,
+                _dialoguePlainTextScript,
+                _dialogueDetailsText,
+                MaxPreviewTextChars);
+            if (mode == TextAssetDisplayMode.Cards)
             {
-                case TextAssetDisplayMode.Cards:
-                    if (DialogueCards.Count > 0)
-                    {
-                        IsDialogueCardsVisible = true;
-                    }
-                    break;
-                case TextAssetDisplayMode.Text:
-                    IsDialogueCardsVisible = false;
-                    TextContent = TruncatePreviewText(_dialoguePlainTextScript);
-                    break;
-                case TextAssetDisplayMode.Info:
-                    IsDialogueCardsVisible = false;
-                    TextContent = TruncatePreviewText(_dialogueDetailsText);
-                    break;
+                if (display.ShowCards)
+                {
+                    IsDialogueCardsVisible = true;
+                }
+                return;
+            }
+
+            IsDialogueCardsVisible = display.ShowCards;
+            if (display.UpdateTextContent)
+            {
+                TextContent = display.TextContent;
             }
         }
 
@@ -3275,12 +3069,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void SetChannels(bool red, bool green, bool blue, bool alpha)
         {
-            var mask = PreviewChannelMask.None;
-            if (red) mask |= PreviewChannelMask.Red;
-            if (green) mask |= PreviewChannelMask.Green;
-            if (blue) mask |= PreviewChannelMask.Blue;
-            if (alpha) mask |= PreviewChannelMask.Alpha;
-            ApplyChannelMaskCore(mask);
+            ApplyChannelMaskCore(PreviewSessionFormattingService.BuildChannelMask(red, green, blue, alpha));
         }
 
         public void SetChannels(ReadOnlySpan<bool> channels)
@@ -3321,10 +3110,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private void ApplyChannelMaskCore(PreviewChannelMask mask)
         {
             var normalized = mask & PreviewChannelMask.All;
-            var newRed = (normalized & PreviewChannelMask.Red) != 0;
-            var newGreen = (normalized & PreviewChannelMask.Green) != 0;
-            var newBlue = (normalized & PreviewChannelMask.Blue) != 0;
-            var newAlpha = (normalized & PreviewChannelMask.Alpha) != 0;
+            var (newRed, newGreen, newBlue, newAlpha) = PreviewSessionFormattingService.UnpackChannelMask(normalized);
 
             var prevCount = ActiveChannelCount;
             var prevSummary = ChannelSummaryText;
@@ -3369,21 +3155,9 @@ namespace AssetStudio.Avalonia.ViewModels
                     PreviewCandidates.ReplaceAll(items);
                     HasCandidates = PreviewCandidates.Count > 0;
 
-                    PreviewCandidateItem? effectiveSelected = null;
-                    if (selectedCandidate != null)
-                    {
-                        for (var i = 0; i < PreviewCandidates.Count; i++)
-                        {
-                            if (ReferenceEquals(PreviewCandidates[i], selectedCandidate))
-                            {
-                                effectiveSelected = PreviewCandidates[i];
-                                break;
-                            }
-                        }
-                    }
-
-                    effectiveSelected ??= PreviewCandidates.Count > 0 ? PreviewCandidates[0] : null;
-                    SelectedPreviewCandidate = effectiveSelected;
+                    SelectedPreviewCandidate = PreviewSessionFormattingService.ResolveSelectedCandidate(
+                        PreviewCandidates,
+                        selectedCandidate);
                 }
             });
         }
@@ -3448,8 +3222,8 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void UpdateCacheBadge(bool fromCache, string? sourceKind = null, bool materialsLoading = false)
         {
-            var badgeText = MainWindow.FormatPreviewCacheBadge(fromCache, sourceKind, materialsLoading);
-            var isVisible = !string.IsNullOrWhiteSpace(badgeText);
+            var badgeText = PreviewCacheBadgeFormatter.Format(fromCache, sourceKind, materialsLoading);
+            var isVisible = PreviewCacheBadgeFormatter.ShouldShow(fromCache, materialsLoading);
 
             _dispatchToUi(() =>
             {
@@ -3493,38 +3267,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 lock (_stateLock)
                 {
-                    ActiveKind = PreviewSurfaceKind.None;
-                    ActiveAsset = null;
-                    IsLoading = false;
-                    LoadingStatusText = string.Empty;
-                    PreviewTitle = placeholderTitle ?? DefaultPlaceholderTitle;
-                    PreviewSubtitle = string.Empty;
-                    PreviewMetadataSummary = string.Empty;
-                    TextContent = string.Empty;
-                    _dialoguePlainTextScript = string.Empty;
-                    _dialogueDetailsText = string.Empty;
-                    HasDialoguePreview = false;
-                    IsDialogueCardsVisible = false;
-                    DialogueDisplayMode = TextAssetDisplayMode.Cards;
-                    if (DialogueCards.Count > 0)
-                    {
-                        DialogueCards.Clear();
-                    }
-
-                    ApplyChannelMaskCore(PreviewChannelMask.All);
-                    ClearCandidatesCore();
-                    ClearMonoBehaviourTreeCore();
-                    ClearGameObjectInspectorCore();
-                    ClearComputeShaderPreviewCore();
-                    LastPreviewWasFromCache = false;
-                    LastPreviewSourceKind = null;
-                    LastPreviewMaterialsLoading = false;
-                    CacheBadgeText = string.Empty;
-                    IsCacheBadgeVisible = false;
-                    ShaderPreviewDiagnostic = null;
-                    ShaderPreviewModeBadgeText = string.Empty;
-                    ShaderPreviewModeTooltip = string.Empty;
-                    IsShaderPreviewModeBadgeVisible = false;
+                    ResetPreviewPayloadCore(placeholderTitle ?? DefaultPlaceholderTitle);
                 }
             });
         }
@@ -3536,54 +3279,82 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 lock (_stateLock)
                 {
-                    ActiveKind = PreviewSurfaceKind.None;
-                    ActiveAsset = null;
                     IsPreviewEnabled = true;
                     IsDisplayInfoEnabled = true;
-                    IsLoading = false;
-                    LoadingStatusText = string.Empty;
-                    PreviewTitle = DefaultPlaceholderTitle;
-                    PreviewSubtitle = string.Empty;
-                    PreviewMetadataSummary = string.Empty;
-                    TextContent = string.Empty;
                     DumpTextContent = string.Empty;
                     IsDumpLoading = false;
                     ActiveRightTab = RightPanelTab.Preview;
                     ClearReferencesCore();
-                    ClearMonoBehaviourTreeCore();
-                    ClearGameObjectInspectorCore();
-                    ClearComputeShaderPreviewCore();
                     ClearNavigationHistoryCore();
                     ClearScriptCore();
                     ClearAssemblyExplorerCore();
-                    _dialoguePlainTextScript = string.Empty;
-                    _dialogueDetailsText = string.Empty;
-                    HasDialoguePreview = false;
-                    IsDialogueCardsVisible = false;
-                    DialogueDisplayMode = TextAssetDisplayMode.Cards;
-                    if (DialogueCards.Count > 0)
-                    {
-                        DialogueCards.Clear();
-                    }
-
-                    ApplyChannelMaskCore(PreviewChannelMask.All);
-                    ClearCandidatesCore();
-                    LastPreviewWasFromCache = false;
-                    LastPreviewSourceKind = null;
-                    LastPreviewMaterialsLoading = false;
-                    CacheBadgeText = string.Empty;
-                    IsCacheBadgeVisible = false;
-                    ShaderPreviewDiagnostic = null;
-                    ShaderPreviewModeBadgeText = string.Empty;
-                    ShaderPreviewModeTooltip = string.Empty;
-                    IsShaderPreviewModeBadgeVisible = false;
+                    ResetPreviewPayloadCore(DefaultPlaceholderTitle);
                 }
             });
+        }
+
+        private void ResetPreviewPayloadCore(string placeholderTitle)
+        {
+            ActiveKind = PreviewSurfaceKind.None;
+            ActiveAsset = null;
+            IsLoading = false;
+            LoadingStatusText = string.Empty;
+            PreviewTitle = placeholderTitle;
+            PreviewSubtitle = string.Empty;
+            PreviewMetadataSummary = string.Empty;
+            TextContent = string.Empty;
+            _dialoguePlainTextScript = string.Empty;
+            _dialogueDetailsText = string.Empty;
+            HasDialoguePreview = false;
+            IsDialogueCardsVisible = false;
+            DialogueDisplayMode = TextAssetDisplayMode.Cards;
+            if (DialogueCards.Count > 0)
+            {
+                DialogueCards.Clear();
+            }
+
+            if (TextureMipmap.IsVisible)
+            {
+                TextureMipmap.Hide();
+            }
+
+            if (TextureArraySlice.IsVisible)
+            {
+                TextureArraySlice.Hide();
+            }
+
+            ApplyChannelMaskCore(PreviewChannelMask.All);
+            ClearCandidatesCore();
+            ClearMonoBehaviourTreeCore();
+            ClearGameObjectInspectorCore();
+            ClearComputeShaderPreviewCore();
+            LastPreviewWasFromCache = false;
+            LastPreviewSourceKind = null;
+            LastPreviewMaterialsLoading = false;
+            CacheBadgeText = string.Empty;
+            IsCacheBadgeVisible = false;
+            ShaderPreviewDiagnostic = null;
+            ShaderPreviewModeBadgeText = string.Empty;
+            ShaderPreviewModeTooltip = string.Empty;
+            IsShaderPreviewModeBadgeVisible = false;
         }
 
         public void Dispose()
         {
             DisposeVisualTextureCardsCore();
+            TextureMipmap.ExportAllMipsHandler = null;
+            TextureMipmap.ExportHdrExrHandler = null;
+            TextureMipmap.ExportHdrTiffHandler = null;
+            if (TextureMipmap.IsVisible)
+            {
+                TextureMipmap.Hide();
+            }
+
+            if (TextureArraySlice.IsVisible)
+            {
+                TextureArraySlice.Hide();
+            }
+
             ShaderPreview.Dispose();
             ComputeShaderPreview.Clear();
             _previewCoordinator.Dispose();

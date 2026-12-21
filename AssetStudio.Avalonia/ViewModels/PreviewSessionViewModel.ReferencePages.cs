@@ -2,6 +2,7 @@
 using System;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Preview;
 
 namespace AssetStudio.Avalonia.ViewModels;
 
@@ -125,41 +126,18 @@ public sealed partial class PreviewSessionViewModel
         _referencePages = pages;
         var incoming = pages.Incoming;
         var outgoing = pages.Outgoing;
+        var projection = PreviewSessionFormattingService.BuildPagedReferencesProjection(pages);
         SelectedReferenceItem = null;
         FilteredReferencedByItems.ReplaceAll(incoming.Items);
         FilteredReferencesItems.ReplaceAll(outgoing.Items);
         HasReferencedByItems = incoming.Items.Count != 0;
         HasReferencesItems = outgoing.Items.Count != 0;
-        HasNoReferences = incoming.TotalCount == 0 && outgoing.TotalCount == 0;
+        HasNoReferences = projection.HasNoReferences;
         IsReferencesLoading = false;
-        ReferencedBySectionHeader = PageHeader("Referenced By / Used By", incoming);
-        ReferencesSectionHeader = PageHeader("References / Uses", outgoing);
-        ReferencesHeaderSummary = HasNoReferences
-            ? "No references found."
-            : $"Used by {incoming.TotalCount:N0} asset(s) • Uses {outgoing.TotalCount:N0} asset(s)";
-        int Count(ReferencesTypeFilter filter)
-        {
-            var total = 0;
-            foreach (var (kind, count) in pages.TypeCounts)
-                if (AssetVisualReferencesService.MatchesTypeFilter(kind, filter)) total += count;
-            return total;
-        }
-        RefFilterAllLabel = $"All ({incoming.TotalCount + outgoing.TotalCount})";
-        RefFilterTexturesLabel = $"Textures ({Count(ReferencesTypeFilter.Textures)})";
-        RefFilterMaterialsLabel = $"Materials ({Count(ReferencesTypeFilter.Materials)})";
-        RefFilterMeshesLabel = $"Meshes ({Count(ReferencesTypeFilter.Meshes)})";
-        RefFilterAnimationsLabel = $"Animations ({Count(ReferencesTypeFilter.Animations)})";
-        RefFilterObjectsLabel = $"Objects ({Count(ReferencesTypeFilter.Objects)})";
+        ReferencedBySectionHeader = projection.ReferencedByHeader;
+        ReferencesSectionHeader = projection.ReferencesHeader;
+        ReferencesHeaderSummary = projection.HeaderSummary;
+        ApplyReferenceChipLabelsCore(projection.ChipLabels);
         NotifyPageState();
-    }
-
-    private static string PageHeader(string label, AssetReferencePage page)
-    {
-        string range = page.MatchCount > AssetReferenceBrowser.PageSize
-            ? $"{page.Offset + 1:N0}–{page.Offset + page.Items.Count:N0} of {page.MatchCount:N0}"
-            : $"{page.MatchCount:N0}";
-        if (page.MatchCount != page.TotalCount)
-            range += $" matches / {page.TotalCount:N0} total";
-        return $"{label} ({range})";
     }
 }

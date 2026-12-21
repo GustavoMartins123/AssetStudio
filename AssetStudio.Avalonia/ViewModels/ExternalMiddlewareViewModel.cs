@@ -5,16 +5,10 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Services.Middleware;
 using AssetStudio.ExternalMiddleware;
-using AssetStudio.ExternalMiddleware.Auxiliary;
-using AssetStudio.ExternalMiddleware.Criware;
-using AssetStudio.ExternalMiddleware.Fmod;
-using AssetStudio.ExternalMiddleware.Video;
-using AssetStudio.ExternalMiddleware.Wwise;
-using AssetStudio.SpecializedExport;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -396,60 +390,16 @@ namespace AssetStudio.Avalonia.ViewModels
 
     public sealed class ExternalMiddlewareViewModel : ViewModelBase, IDisposable
     {
-        public const string FilterAll = "All";
-        public const string FilterFmod = "FMOD";
-        public const string FilterWwise = "Wwise";
-        public const string FilterCriwareAudio = "CRIWARE Audio";
-        public const string FilterExternalVideo = "External Video";
-        public const string FilterAuxiliary = "Auxiliary";
+        public const string FilterAll = ExternalMiddlewareSessionService.FilterAll;
+        public const string FilterFmod = ExternalMiddlewareSessionService.FilterFmod;
+        public const string FilterWwise = ExternalMiddlewareSessionService.FilterWwise;
+        public const string FilterCriwareAudio = ExternalMiddlewareSessionService.FilterCriwareAudio;
+        public const string FilterExternalVideo = ExternalMiddlewareSessionService.FilterExternalVideo;
+        public const string FilterAuxiliary = ExternalMiddlewareSessionService.FilterAuxiliary;
 
-        private static readonly string[] BuiltInModuleFilterNames =
-        {
-            FilterAll,
-            FilterFmod,
-            FilterWwise,
-            FilterCriwareAudio,
-            FilterExternalVideo,
-            FilterAuxiliary
-        };
-
-        private static readonly string[] KindFilterChoices =
-        {
-            FilterAll,
-            nameof(ExternalResourceKind.AudioBank),
-            nameof(ExternalResourceKind.AudioStream),
-            nameof(ExternalResourceKind.AudioCueSheet),
-            nameof(ExternalResourceKind.AudioArchive),
-            nameof(ExternalResourceKind.Container),
-            nameof(ExternalResourceKind.Other),
-            nameof(ExternalResourceKind.Unknown)
-        };
-
-        private static readonly HashSet<string> DirectVideoExtensions = new(StringComparer.OrdinalIgnoreCase)
-        {
-            ".mp4",
-            ".m4v",
-            ".mov",
-            ".webm",
-            ".mkv",
-            ".ogv"
-        };
-
-        private static readonly HashSet<string> DirectVideoFormatIds = new(StringComparer.OrdinalIgnoreCase)
-        {
-            ExternalVideoModule.IsoBmffMp4FormatId,
-            ExternalVideoModule.IsoBmffMovFormatId,
-            ExternalVideoModule.WebmFormatId,
-            ExternalVideoModule.MatroskaFormatId,
-            ExternalVideoModule.OggVideoFormatId
-        };
-
-        private readonly ExternalMiddlewareRegistry _registry;
+        private readonly ExternalMiddlewareSessionService _sessionService;
+        private readonly bool _ownsSessionService;
         private readonly List<ExternalResourceItemViewModel> _allResources = new();
-        private readonly List<ExternalDiagnostic> _startupDiagnostics = new();
-        private readonly object _tempTrackingGate = new();
-        private readonly HashSet<string> _trackedTempDirectories = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, string> _tempFileToDirectory = new(StringComparer.OrdinalIgnoreCase);
 
         private readonly AsyncRelayCommand _browseRootFolderCommand;
         private readonly AsyncRelayCommand _scanCommand;
@@ -492,7 +442,6 @@ namespace AssetStudio.Avalonia.ViewModels
         private ExternalStreamItemViewModel? _selectedStream;
         private string _selectedResourceLicenseSummary = "Select a resource to view module and license information.";
 
-        // Audio preview state
         private bool _canPlaySelectedStream;
         private bool _isAudioLoading;
         private bool _isAudioPlaying;
@@ -502,7 +451,6 @@ namespace AssetStudio.Avalonia.ViewModels
         private double _audioDurationSeconds;
         private int _audioVolume = 80;
 
-        // Video preview state
         private bool _canPreviewVideo;
         private bool _isVideoLoading;
         private bool _isVideoPlaying;
@@ -520,9 +468,19 @@ namespace AssetStudio.Avalonia.ViewModels
             ExternalMiddlewareRegistry? registry = null,
             string? initialRootDirectory = null,
             Action<Action>? dispatchToUi = null)
+            : this(registry, initialRootDirectory, dispatchToUi, sessionService: null)
+        {
+        }
+
+        internal ExternalMiddlewareViewModel(
+            ExternalMiddlewareRegistry? registry,
+            string? initialRootDirectory,
+            Action<Action>? dispatchToUi,
+            ExternalMiddlewareSessionService? sessionService)
         {
             DispatchToUi = dispatchToUi;
-            _registry = registry ?? ExternalMiddlewareRegistry.CreateDefault(startupDiagnostics: _startupDiagnostics);
+            _ownsSessionService = sessionService == null;
+            _sessionService = sessionService ?? new ExternalMiddlewareSessionService(registry);
             _scanRootDirectory = initialRootDirectory?.Trim() ?? string.Empty;
 
             FilteredResources = new ObservableCollection<ExternalResourceItemViewModel>();
@@ -537,9 +495,9 @@ namespace AssetStudio.Avalonia.ViewModels
             SelectedResourceCompanions = new ObservableCollection<string>();
             ActiveKeyProfileEntries = new ObservableCollection<ExternalKeyValueItemViewModel>();
 
-            ModuleFilterOptions = BuildModuleFilterOptions(_registry);
+            ModuleFilterOptions = _sessionService.BuildModuleFilterOptions();
             RefreshModuleMatrix();
-            foreach (var diag in _startupDiagnostics)
+            foreach (var diag in _sessionService.StartupDiagnostics)
             {
                 AllDiagnostics.Add(new ExternalDiagnosticItemViewModel(diag));
             }
@@ -575,12 +533,14 @@ namespace AssetStudio.Avalonia.ViewModels
         public Action? StopVideoPlayback { get; set; }
         public Func<Task>? PrepareVideoPreviewInteractiveAsync { get; set; }
 
-        public ExternalMiddlewareRegistry Registry => _registry;
+        internal ExternalMiddlewareSessionService SessionService => _sessionService;
+
+        public ExternalMiddlewareRegistry Registry => _sessionService.Registry;
         public ExternalDiscoveryReport? LastReport => _lastReport;
 
         public string DialogTitle => "External Middleware Browser";
         public IReadOnlyList<string> ModuleFilterOptions { get; }
-        public IReadOnlyList<string> KindFilterOptions => KindFilterChoices;
+        public IReadOnlyList<string> KindFilterOptions => _sessionService.KindFilterOptions;
 
         public ObservableCollection<ExternalResourceItemViewModel> FilteredResources { get; }
         public ObservableCollection<ExternalStreamItemViewModel> SelectedResourceStreams { get; }
@@ -764,56 +724,20 @@ namespace AssetStudio.Avalonia.ViewModels
         }
 
         public ulong? TryGetUserDecryptionKey()
-        {
-            return ExternalMiddlewareKeyProfileSet.TryParseUInt64Key(_userDecryptionKeyText, out ulong parsed)
-                ? parsed
-                : null;
-        }
+            => ExternalMiddlewareSessionService.TryParseUserDecryptionKey(_userDecryptionKeyText);
 
         public ushort? TryGetUserDecryptionSubkey()
-        {
-            return ExternalMiddlewareKeyProfileSet.TryParseUInt16Subkey(_userDecryptionSubkeyText, out ushort parsed)
-                ? parsed
-                : null;
-        }
+            => ExternalMiddlewareSessionService.TryParseUserDecryptionSubkey(_userDecryptionSubkeyText);
 
         public string? TryGetFmodDecryptionKey()
-        {
-            string trimmed = _fmodDecryptionKeyText.Trim();
-            return string.IsNullOrEmpty(trimmed) ? null : trimmed;
-        }
+            => ExternalMiddlewareSessionService.TryNormalizeFmodDecryptionKey(_fmodDecryptionKeyText);
 
         public ExternalMiddlewareKeyProfileSet BuildEffectiveKeyProfiles()
-        {
-            ExternalMiddlewareKeyProfileSet effective = _keyProfiles;
-            ulong? inlineHcaKey = TryGetUserDecryptionKey();
-            ushort? inlineHcaSubkey = TryGetUserDecryptionSubkey();
-            if (inlineHcaKey.HasValue)
-            {
-                effective = effective.WithCriwareHcaKey(new CriwareHcaKeyProfile
-                {
-                    Name = "inline_hca_key",
-                    Pattern = "*",
-                    KeyCode = inlineHcaKey.Value,
-                    SubKey = inlineHcaSubkey
-                });
-            }
-
-            string? inlineFmodKey = TryGetFmodDecryptionKey();
-            if (!string.IsNullOrEmpty(inlineFmodKey)
-                && ExternalMiddlewareKeyProfileSet.TryParseFmodKeyBytes(inlineFmodKey, out _, out _))
-            {
-                effective = effective.WithFmodFsbKey(new FmodFsbKeyProfile
-                {
-                    Name = "inline_fmod_key",
-                    Pattern = "*",
-                    FsbKey = inlineFmodKey,
-                    CipherMode = FmodFsbCipherMode.Auto
-                });
-            }
-
-            return effective;
-        }
+            => ExternalMiddlewareSessionService.BuildEffectiveKeyProfiles(
+                _keyProfiles,
+                _userDecryptionKeyText,
+                _userDecryptionSubkeyText,
+                _fmodDecryptionKeyText);
 
         public bool ApplyKeyProfiles(ExternalMiddlewareKeyProfileSet? profileSet, out string? error)
         {
@@ -856,32 +780,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public int LoadKeyProfilesFromLoadedDecryptionProfiles()
         {
-            var filePaths = DecryptionHelper.GetLoadedProfileFilePaths();
-            if (filePaths.Count == 0)
-            {
-                return 0;
-            }
-
-            ExternalMiddlewareKeyProfileSet merged = _keyProfiles;
-            int addedProfiles = 0;
-
-            for (int i = 0; i < filePaths.Count; i++)
-            {
-                string path = filePaths[i];
-                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-                {
-                    continue;
-                }
-
-                if (ExternalMiddlewareKeyProfileSet.TryLoadFromFile(path, out var parsed, out _)
-                    && parsed != null
-                    && parsed.HasAnyKeys)
-                {
-                    merged = merged.Merge(parsed);
-                    addedProfiles += parsed.TotalProfileCount;
-                }
-            }
-
+            var (merged, addedProfiles) = ExternalMiddlewareSessionService.MergeLoadedDecryptionProfileFiles(_keyProfiles);
             if (addedProfiles > 0)
             {
                 _keyProfilesJsonText = merged.ToJson(indented: true);
@@ -910,151 +809,6 @@ namespace AssetStudio.Avalonia.ViewModels
             OnSelectedResourceChanged();
             NotifyKeyProfileCommands();
             StatusText = "Cleared active middleware decryption key profiles.";
-        }
-
-        private bool CanApplyKeyProfiles()
-        {
-            return !string.IsNullOrWhiteSpace(_keyProfilesJsonText)
-                || TryGetUserDecryptionKey().HasValue
-                || !string.IsNullOrWhiteSpace(_fmodDecryptionKeyText);
-        }
-
-        private void ExecuteApplyKeyProfilesCommand()
-        {
-            if (!string.IsNullOrWhiteSpace(_keyProfilesJsonText))
-            {
-                ApplyKeyProfilesFromJson(_keyProfilesJsonText, out _);
-                return;
-            }
-
-            SyncKeyProfilesToModules();
-            RefreshKeyProfileBindings();
-            OnSelectedResourceChanged();
-            NotifyKeyProfileCommands();
-        }
-
-        private void SyncKeyProfilesToModules()
-        {
-            var effective = BuildEffectiveKeyProfiles();
-            var moduleProfiles = effective.HasAnyKeys ? effective : null;
-            if (_registry.GetModule(CriwareAudioModule.DefaultModuleId) is CriwareAudioModule criModule)
-            {
-                criModule.KeyProfiles = moduleProfiles;
-            }
-
-            if (_registry.GetModule(FmodAudioModule.DefaultModuleId) is FmodAudioModule fmodModule)
-            {
-                fmodModule.KeyProfiles = moduleProfiles;
-            }
-
-            if (_registry.GetModule(WwiseAudioModule.DefaultModuleId) is WwiseAudioModule wwiseModule)
-            {
-                wwiseModule.KeyProfiles = moduleProfiles;
-            }
-        }
-
-        private void RefreshKeyProfileBindings()
-        {
-            var effective = BuildEffectiveKeyProfiles();
-            ActiveKeyProfileEntries.Clear();
-            for (int i = 0; i < effective.CriwareHcaKeys.Count; i++)
-            {
-                var p = effective.CriwareHcaKeys[i];
-                string sub = p.SubKey.HasValue ? $", subKey=0x{p.SubKey.Value:X4}" : string.Empty;
-                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
-                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
-                    $"CRIWARE HCA ({p.Name})",
-                    $"pattern={scope}, key=0x{p.KeyCode:X16}{sub}"));
-            }
-
-            for (int i = 0; i < effective.FmodFsbKeys.Count; i++)
-            {
-                var p = effective.FmodFsbKeys[i];
-                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
-                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
-                    $"FMOD FSB5 ({p.Name})",
-                    $"pattern={scope}, mode={p.CipherMode}"));
-            }
-
-            for (int i = 0; i < effective.SeededFnvXorProfiles.Count; i++)
-            {
-                var p = effective.SeededFnvXorProfiles[i];
-                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
-                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
-                    $"Wwise Seeded-FNV-XOR ({p.Name})",
-                    $"pattern={scope}, magic={p.MagicHex ?? "-"}"));
-            }
-
-            for (int i = 0; i < effective.XxteaTextProfiles.Count; i++)
-            {
-                var p = effective.XxteaTextProfiles[i];
-                string scope = string.IsNullOrWhiteSpace(p.Pattern) ? "*" : p.Pattern;
-                ActiveKeyProfileEntries.Add(new ExternalKeyValueItemViewModel(
-                    $"XXTEA Text ({p.Name})",
-                    $"pattern={scope}, base64={p.ExpectBase64}"));
-            }
-
-            if (effective.HasAnyKeys)
-            {
-                var parts = new List<string>(4)
-                {
-                    $"{effective.CriwareHcaKeys.Count} CRIWARE HCA",
-                    $"{effective.FmodFsbKeys.Count} FMOD FSB5"
-                };
-                if (effective.SeededFnvXorProfiles.Count > 0)
-                {
-                    parts.Add($"{effective.SeededFnvXorProfiles.Count} Wwise PCK");
-                }
-                if (effective.XxteaTextProfiles.Count > 0)
-                {
-                    parts.Add($"{effective.XxteaTextProfiles.Count} XXTEA Text");
-                }
-                KeyProfileStatusText = $"Active key profiles: {string.Join(", ", parts)}.";
-            }
-            else
-            {
-                KeyProfileStatusText = "No key profiles active.";
-            }
-
-            OnPropertyChanged(nameof(KeyProfiles));
-            OnPropertyChanged(nameof(HasActiveKeyProfiles));
-        }
-
-        private void NotifyKeyProfileCommands()
-        {
-            _applyKeyProfilesCommand.NotifyCanExecuteChanged();
-            _clearKeyProfilesCommand.NotifyCanExecuteChanged();
-            OnPropertyChanged(nameof(HasActiveKeyProfiles));
-        }
-
-        private bool HasMatchingKeyForResource(ExternalResourceDescriptor resource, ExternalStreamDescriptor stream)
-        {
-            var effective = BuildEffectiveKeyProfiles();
-            string? matchPath = resource.FilePath ?? resource.RelativePath ?? resource.DisplayName;
-
-            if (string.Equals(resource.ModuleId, CriwareAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                bool isHca = stream.Codec.Equals("HCA", StringComparison.OrdinalIgnoreCase)
-                    || stream.Codec.Equals("HCA-MX", StringComparison.OrdinalIgnoreCase);
-                return isHca && (TryGetUserDecryptionKey().HasValue || effective.ResolveCriwareHcaKeys(matchPath).Count > 0);
-            }
-
-            if (string.Equals(resource.ModuleId, FmodAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                return !string.IsNullOrEmpty(TryGetFmodDecryptionKey()) || effective.ResolveFmodFsbKeys(matchPath).Count > 0;
-            }
-
-            if (string.Equals(resource.ModuleId, WwiseAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                return effective.ResolveSeededFnvXorProfiles(matchPath).Count > 0;
-            }
-
-            if (IsCriUsmResource(resource))
-            {
-                return TryGetUserDecryptionKey().HasValue;
-            }
-
-            return TryGetUserDecryptionKey().HasValue;
         }
 
         public bool IsScanning
@@ -1139,7 +893,6 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        // Audio preview properties
         public bool CanPlaySelectedStream
         {
             get => _canPlaySelectedStream;
@@ -1232,7 +985,6 @@ namespace AssetStudio.Avalonia.ViewModels
         public string AudioTimeDisplay =>
             $"{ExternalMiddlewareFormatHelpers.FormatTimestamp(_audioPositionSeconds)} / {ExternalMiddlewareFormatHelpers.FormatTimestamp(_audioDurationSeconds)}";
 
-        // Video preview properties
         public bool CanPreviewVideo
         {
             get => _canPreviewVideo;
@@ -1431,17 +1183,12 @@ namespace AssetStudio.Avalonia.ViewModels
             StatusText = $"Scanning '{root}' for external middleware resources...";
             SummaryBadgeText = "Scanning...";
 
-            var options = new ExternalScanOptions
-            {
-                Recursive = RecursiveScan,
-                InspectMatchedContainers = true,
-                ProbeUnknownExtensions = ProbeUnknownExtensions
-            };
-
             try
             {
-                ExternalDiscoveryReport report = await Task.Run(
-                    () => _registry.ScanDirectory(root, options, scanCts.Token),
+                ExternalDiscoveryReport report = await _sessionService.ScanDirectoryAsync(
+                    root,
+                    RecursiveScan,
+                    ProbeUnknownExtensions,
                     scanCts.Token);
 
                 if (_disposed)
@@ -1456,7 +1203,7 @@ namespace AssetStudio.Avalonia.ViewModels
             {
                 StatusText = "Scan cancelled.";
                 SummaryBadgeText = _lastReport != null
-                    ? BuildSummaryBadge(_lastReport, FilteredResources.Count)
+                    ? ExternalMiddlewareSessionService.BuildSummaryBadge(_lastReport, FilteredResources.Count)
                     : "Scan cancelled";
                 return null;
             }
@@ -1500,102 +1247,26 @@ namespace AssetStudio.Avalonia.ViewModels
                 };
             }
 
-            var resource = resourceItem.Descriptor;
-            var stream = streamItem.Descriptor;
-            ulong? userKey = TryGetUserDecryptionKey();
-            ushort? userSubkey = TryGetUserDecryptionSubkey();
-            string? fmodKey = TryGetFmodDecryptionKey();
-            var effectiveProfiles = BuildEffectiveKeyProfiles();
-            bool hasMatchingKey = HasMatchingKeyForResource(resource, stream);
+            var outcome = await _sessionService.PrepareAudioPreviewAsync(
+                resourceItem.Descriptor,
+                streamItem.Descriptor,
+                CreateKeySnapshot(),
+                reportSummary: summary => AudioPreviewSummary = summary,
+                cancellationToken: cancellationToken);
 
-            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !hasMatchingKey)
+            if (outcome.UpdateDuration)
             {
-                string msg = $"Stream '{stream.Name}' is protected ({stream.ProtectionStatus}) and cannot be previewed.";
-                var diag = new ExternalDiagnostic("EXT_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream.Id);
-                AudioPreviewSummary = msg;
-                StatusText = msg;
-                return new ExternalAudioPreviewPreparationResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    OriginalDurationSeconds = stream.DurationSeconds,
-                    SummaryText = msg,
-                    ErrorMessage = msg,
-                    Diagnostics = new[] { diag }
-                };
+                AudioDurationSeconds = outcome.Result.PreviewDurationSeconds;
+                AudioPositionSeconds = 0d;
             }
 
-            AudioPreviewSummary = $"Preparing audio preview for '{stream.Name}' ({stream.Codec})...";
-
-            var previewOptions = new ExternalPreviewOptions
+            AudioPreviewSummary = outcome.Result.SummaryText;
+            if (outcome.StatusText != null)
             {
-                DecryptionKey = userKey,
-                DecryptionSubkey = userSubkey,
-                FsbDecryptionKey = fmodKey,
-                KeyProfiles = effectiveProfiles.HasAnyKeys ? effectiveProfiles : null
-            };
-
-            ExternalPreviewResult previewResult = await Task.Run(
-                () => IsCriUsmResource(resource) && ExternalVideoModule.SupportsUsmAudioPreview(resource, stream)
-                    ? CriUsmParser.CreateAudioPreview(resource.FilePath, stream.Id, previewOptions, cancellationToken)
-                    : _registry.CreatePreview(resource, stream, previewOptions, cancellationToken),
-                cancellationToken);
-
-            if (!previewResult.Success || previewResult.WavBytes == null || previewResult.WavBytes.Length == 0)
-            {
-                string reason = !string.IsNullOrWhiteSpace(previewResult.ErrorMessage)
-                    ? previewResult.ErrorMessage
-                    : (!string.IsNullOrWhiteSpace(stream.UnsupportedReason)
-                        ? stream.UnsupportedReason
-                        : $"Audio preview is not available for stream '{stream.Name}' ({stream.Codec}).");
-                AudioPreviewSummary = reason;
-                StatusText = reason;
-                return new ExternalAudioPreviewPreparationResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    OriginalDurationSeconds = previewResult.OriginalDurationSeconds > 0
-                        ? previewResult.OriginalDurationSeconds
-                        : stream.DurationSeconds,
-                    SummaryText = reason,
-                    ErrorMessage = reason,
-                    Diagnostics = previewResult.Diagnostics
-                };
+                StatusText = outcome.StatusText;
             }
 
-            string ext = DetectAudioPayloadExtension(previewResult.WavBytes);
-            double duration = previewResult.PreviewDurationSeconds > 0d
-                ? previewResult.PreviewDurationSeconds
-                : (stream.DurationSeconds > 0d ? stream.DurationSeconds : 0d);
-            int sampleRate = previewResult.SampleRate > 0 ? previewResult.SampleRate : stream.SampleRate;
-            int channels = previewResult.Channels > 0 ? previewResult.Channels : stream.Channels;
-            int bits = previewResult.BitsPerSample > 0 ? previewResult.BitsPerSample : stream.BitsPerSample;
-
-            string truncatedTag = previewResult.IsTruncated ? " [Bounded Preview]" : string.Empty;
-            string summary = string.Create(
-                CultureInfo.InvariantCulture,
-                $"{stream.Name} | {stream.Codec} -> {ext.TrimStart('.').ToUpperInvariant()} | {sampleRate} Hz, {channels} ch | {ExternalMiddlewareFormatHelpers.FormatDuration(duration)}{truncatedTag}");
-
-            AudioDurationSeconds = duration;
-            AudioPositionSeconds = 0d;
-            AudioPreviewSummary = summary;
-            StatusText = $"Audio preview ready: {stream.Name}";
-
-            return new ExternalAudioPreviewPreparationResult
-            {
-                Success = true,
-                StreamId = stream.Id,
-                WavBytes = previewResult.WavBytes,
-                SuggestedExtension = ext,
-                SampleRate = sampleRate,
-                Channels = channels,
-                BitsPerSample = bits,
-                PreviewDurationSeconds = duration,
-                OriginalDurationSeconds = previewResult.OriginalDurationSeconds > 0d ? previewResult.OriginalDurationSeconds : duration,
-                IsTruncated = previewResult.IsTruncated,
-                SummaryText = summary,
-                Diagnostics = previewResult.Diagnostics
-            };
+            return outcome.Result;
         }
 
         public async Task<ExternalVideoPreviewPreparationResult> PrepareVideoPreviewAsync(
@@ -1603,7 +1274,6 @@ namespace AssetStudio.Avalonia.ViewModels
             CancellationToken cancellationToken = default)
         {
             var resourceItem = SelectedResource;
-            var streamItem = SelectedStream;
             if (resourceItem == null)
             {
                 const string msg = "Select an external video resource first.";
@@ -1616,292 +1286,42 @@ namespace AssetStudio.Avalonia.ViewModels
                 };
             }
 
-            var resource = resourceItem.Descriptor;
-            var stream = streamItem?.Descriptor;
+            var outcome = await _sessionService.PrepareVideoPreviewAsync(
+                resourceItem,
+                SelectedStream,
+                tempDir,
+                TryGetUserDecryptionKey(),
+                reportSummary: summary => VideoPreviewSummary = summary,
+                cancellationToken: cancellationToken);
 
-            bool isStandardVideo = IsDirectStandardVideoResource(resource);
-            bool isCriUsm = IsCriUsmResource(resource);
-            if (!isStandardVideo && !isCriUsm)
+            if (outcome.Result.Success)
             {
-                string unsupportedMsg = $"Resource '{resourceItem.DisplayName}' ({resource.FormatId}) is not a previewable video container.";
-                var unsupportedDiag = new ExternalDiagnostic("EXT_VIDEO_PREVIEW_UNSUPPORTED", ExternalDiagnosticSeverity.Info, unsupportedMsg, resource.FilePath);
-                ActiveVideoPreviewPath = null;
-                ActiveVideoPreviewIsTemporary = false;
-                VideoPreviewSummary = unsupportedMsg;
-                return new ExternalVideoPreviewPreparationResult
-                {
-                    Success = false,
-                    SummaryText = unsupportedMsg,
-                    ErrorMessage = unsupportedMsg,
-                    Diagnostics = new[] { unsupportedDiag }
-                };
-            }
-
-            ulong? userKey = TryGetUserDecryptionKey();
-            bool isProtected = resource.IsEncrypted
-                || resource.ProtectionStatus != ExternalProtectionStatus.None
-                || (stream != null && (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None));
-            if (isProtected && !(isCriUsm && userKey.HasValue))
-            {
-                var protection = stream != null && stream.ProtectionStatus != ExternalProtectionStatus.None
-                    ? stream.ProtectionStatus
-                    : (resource.ProtectionStatus != ExternalProtectionStatus.None
-                        ? resource.ProtectionStatus
-                        : ExternalProtectionStatus.Encrypted);
-                string msg = $"Video resource '{resourceItem.DisplayName}' is protected ({protection}) and cannot be previewed.";
-                var diag = new ExternalDiagnostic("EXT_VIDEO_PREVIEW_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream?.Id ?? resource.FilePath);
-                ActiveVideoPreviewPath = null;
-                ActiveVideoPreviewIsTemporary = false;
-                VideoPreviewSummary = msg;
-                StatusText = msg;
-                return new ExternalVideoPreviewPreparationResult
-                {
-                    Success = false,
-                    TrackId = stream?.Id,
-                    SummaryText = msg,
-                    ErrorMessage = msg,
-                    Diagnostics = new[] { diag }
-                };
-            }
-
-            if (string.IsNullOrWhiteSpace(resource.FilePath) || !File.Exists(resource.FilePath))
-            {
-                string msg = $"Video file does not exist on disk: '{resource.FilePath}'.";
-                var diag = new ExternalDiagnostic("EXT_VIDEO_SOURCE_MISSING", ExternalDiagnosticSeverity.Error, msg, resource.FilePath);
-                ActiveVideoPreviewPath = null;
-                ActiveVideoPreviewIsTemporary = false;
-                VideoPreviewSummary = msg;
-                StatusText = msg;
-                return new ExternalVideoPreviewPreparationResult
-                {
-                    Success = false,
-                    SummaryText = msg,
-                    ErrorMessage = msg,
-                    Diagnostics = new[] { diag }
-                };
-            }
-
-            if (isStandardVideo)
-            {
-                double duration = ResolveVideoDurationSeconds(resource, stream);
-                string details = streamItem != null && streamItem.DetailsText != "-"
-                    ? $" | {streamItem.DetailsText}"
-                    : string.Empty;
-                string summary = $"{resourceItem.DisplayName} ({resource.FormatId}){details} | Direct container playback";
-
-                ActiveVideoPreviewPath = resource.FilePath;
-                ActiveVideoPreviewIsTemporary = false;
-                VideoDurationSeconds = duration;
+                ActiveVideoPreviewPath = outcome.Result.PreviewFilePath;
+                ActiveVideoPreviewIsTemporary = outcome.Result.IsTemporaryFile;
+                VideoDurationSeconds = outcome.DurationSeconds;
                 VideoPositionSeconds = 0d;
-                VideoPreviewSummary = summary;
-                StatusText = $"Video preview ready: {resourceItem.DisplayName}";
-
-                return new ExternalVideoPreviewPreparationResult
-                {
-                    Success = true,
-                    PreviewFilePath = resource.FilePath,
-                    IsTemporaryFile = false,
-                    TrackId = stream?.Id,
-                    SummaryText = summary
-                };
+            }
+            else if (outcome.ClearActivePath)
+            {
+                ActiveVideoPreviewPath = null;
+                ActiveVideoPreviewIsTemporary = false;
             }
 
-            if (isCriUsm)
+            VideoPreviewSummary = outcome.Result.SummaryText;
+            if (outcome.StatusText != null)
             {
-                if (string.IsNullOrWhiteSpace(tempDir))
-                {
-                    const string msg = "Temporary preview directory cannot be empty for CRIWARE USM demux.";
-                    VideoPreviewSummary = msg;
-                    return new ExternalVideoPreviewPreparationResult
-                    {
-                        Success = false,
-                        SummaryText = msg,
-                        ErrorMessage = msg
-                    };
-                }
-
-                ExternalStreamDescriptor? targetTrack = ResolveUsmPreviewTrack(resource, stream, allowEncrypted: userKey.HasValue, out string? trackError);
-                if (targetTrack == null)
-                {
-                    string reason = trackError ?? "CRIWARE USM container has no demuxable video or audio elementary track.";
-                    var diag = new ExternalDiagnostic("EXT_VIDEO_PREVIEW_UNSUPPORTED_TRACK", ExternalDiagnosticSeverity.Warning, reason, stream?.Id ?? resource.FilePath);
-                    ActiveVideoPreviewPath = null;
-                    ActiveVideoPreviewIsTemporary = false;
-                    VideoPreviewSummary = reason;
-                    StatusText = reason;
-                    return new ExternalVideoPreviewPreparationResult
-                    {
-                        Success = false,
-                        TrackId = stream?.Id,
-                        SummaryText = reason,
-                        ErrorMessage = reason,
-                        Diagnostics = new[] { diag }
-                    };
-                }
-
-                VideoPreviewSummary = $"Demuxing USM track '{targetTrack.Id}' ({targetTrack.Codec})...";
-
-                var videoModule = ResolveExternalVideoModule();
-                string workSubDir = Path.Combine(Path.GetFullPath(tempDir), "usm_preview_" + Guid.NewGuid().ToString("N"));
-                Directory.CreateDirectory(workSubDir);
-
-                VideoStreamExtractionResult extractResult;
-                try
-                {
-                    extractResult = await Task.Run(
-                        () => videoModule.StreamExtractor.ExtractStreams(
-                            resource.FilePath,
-                            workSubDir,
-                            new VideoStreamExtractionOptions
-                            {
-                                TrackIds = new[] { targetTrack.Id },
-                                WriteMetadataSidecar = false,
-                                OverwriteExisting = true,
-                                DecryptionKey = userKey
-                            },
-                            cancellationToken),
-                        cancellationToken);
-                }
-                catch (OperationCanceledException)
-                {
-                    TryDeleteDirectoryQuietly(workSubDir);
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    TryDeleteDirectoryQuietly(workSubDir);
-                    string msg = $"Failed to demux USM track '{targetTrack.Id}': {ex.Message}";
-                    var diag = new ExternalDiagnostic("EXT_VIDEO_PREVIEW_DEMUX_ERROR", ExternalDiagnosticSeverity.Error, msg, targetTrack.Id);
-                    ActiveVideoPreviewPath = null;
-                    ActiveVideoPreviewIsTemporary = false;
-                    VideoPreviewSummary = msg;
-                    StatusText = msg;
-                    return new ExternalVideoPreviewPreparationResult
-                    {
-                        Success = false,
-                        TrackId = targetTrack.Id,
-                        SummaryText = msg,
-                        ErrorMessage = msg,
-                        Diagnostics = new[] { diag }
-                    };
-                }
-
-                var extracted = extractResult.Tracks.FirstOrDefault(t =>
-                    t.Extracted && !string.IsNullOrWhiteSpace(t.OutputPath) && File.Exists(t.OutputPath));
-
-                if (!extractResult.Success || extracted == null || string.IsNullOrWhiteSpace(extracted.OutputPath))
-                {
-                    TryDeleteDirectoryQuietly(workSubDir);
-                    string? skippedReason = extractResult.Tracks.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.SkippedReason))?.SkippedReason;
-                    string reason = !string.IsNullOrWhiteSpace(extractResult.ErrorMessage)
-                        ? extractResult.ErrorMessage
-                        : (!string.IsNullOrWhiteSpace(skippedReason)
-                            ? skippedReason
-                            : $"USM track '{targetTrack.Id}' could not be demuxed for preview.");
-
-                    var diags = extractResult.Diagnostics.Count > 0
-                        ? extractResult.Diagnostics
-                        : new[] { new ExternalDiagnostic("EXT_VIDEO_PREVIEW_DEMUX_EMPTY", ExternalDiagnosticSeverity.Warning, reason, targetTrack.Id) };
-
-                    ActiveVideoPreviewPath = null;
-                    ActiveVideoPreviewIsTemporary = false;
-                    VideoPreviewSummary = reason;
-                    StatusText = reason;
-                    return new ExternalVideoPreviewPreparationResult
-                    {
-                        Success = false,
-                        TrackId = targetTrack.Id,
-                        SummaryText = reason,
-                        ErrorMessage = reason,
-                        Diagnostics = diags
-                    };
-                }
-
-                TrackTempPreviewFile(extracted.OutputPath, workSubDir);
-
-                double duration = targetTrack.DurationSeconds > 0d
-                    ? targetTrack.DurationSeconds
-                    : ResolveVideoDurationSeconds(resource, targetTrack);
-                string summary = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"{resourceItem.DisplayName} | Demuxed USM track '{targetTrack.Id}' ({targetTrack.Codec}, {ExternalMiddlewareFormatHelpers.FormatByteSize(extracted.OutputSizeBytes)})");
-
-                ActiveVideoPreviewPath = extracted.OutputPath;
-                ActiveVideoPreviewIsTemporary = true;
-                VideoDurationSeconds = duration;
-                VideoPositionSeconds = 0d;
-                VideoPreviewSummary = summary;
-                StatusText = $"USM track demuxed for preview: {targetTrack.Id}";
-
-                return new ExternalVideoPreviewPreparationResult
-                {
-                    Success = true,
-                    PreviewFilePath = extracted.OutputPath,
-                    IsTemporaryFile = true,
-                    TempDirectory = workSubDir,
-                    TrackId = targetTrack.Id,
-                    SummaryText = summary,
-                    Diagnostics = extractResult.Diagnostics
-                };
+                StatusText = outcome.StatusText;
             }
 
-            string fallbackMsg = $"Resource '{resourceItem.DisplayName}' ({resource.FormatId}) is not a previewable video container.";
-            var fallbackDiag = new ExternalDiagnostic("EXT_VIDEO_PREVIEW_UNSUPPORTED", ExternalDiagnosticSeverity.Info, fallbackMsg, resource.FilePath);
-            ActiveVideoPreviewPath = null;
-            ActiveVideoPreviewIsTemporary = false;
-            VideoPreviewSummary = fallbackMsg;
-            return new ExternalVideoPreviewPreparationResult
-            {
-                Success = false,
-                SummaryText = fallbackMsg,
-                ErrorMessage = fallbackMsg,
-                Diagnostics = new[] { fallbackDiag }
-            };
+            return outcome.Result;
         }
 
         public void ReleaseTempPreviewPath(string? filePath)
-        {
-            if (string.IsNullOrWhiteSpace(filePath))
-            {
-                return;
-            }
-
-            string? dirToDelete = null;
-            lock (_tempTrackingGate)
-            {
-                if (_tempFileToDirectory.Remove(filePath, out string? trackedDir))
-                {
-                    bool stillReferenced = _tempFileToDirectory.Values.Any(d =>
-                        string.Equals(d, trackedDir, StringComparison.OrdinalIgnoreCase));
-                    if (!stillReferenced)
-                    {
-                        _trackedTempDirectories.Remove(trackedDir);
-                        dirToDelete = trackedDir;
-                    }
-                }
-            }
-
-            if (!string.IsNullOrWhiteSpace(dirToDelete))
-            {
-                TryDeleteDirectoryQuietly(dirToDelete);
-            }
-        }
+            => _sessionService.ReleaseTempPreviewPath(filePath);
 
         public void CleanupTempVideoPreviews()
         {
-            string[] dirs;
-            lock (_tempTrackingGate)
-            {
-                dirs = _trackedTempDirectories.ToArray();
-                _trackedTempDirectories.Clear();
-                _tempFileToDirectory.Clear();
-            }
-
-            for (int i = 0; i < dirs.Length; i++)
-            {
-                TryDeleteDirectoryQuietly(dirs[i]);
-            }
-
+            _sessionService.CleanupTempVideoPreviews();
             if (ActiveVideoPreviewIsTemporary)
             {
                 ActiveVideoPreviewPath = null;
@@ -1995,8 +1415,12 @@ namespace AssetStudio.Avalonia.ViewModels
             StatusText = $"Exporting stream '{stream.Name}'...";
             try
             {
-                var result = await Task.Run(
-                    () => ExportSingleStreamInternal(resource, stream, outputDir, cancellationToken),
+                var result = await _sessionService.ExportSingleStreamAsync(
+                    resource,
+                    stream,
+                    outputDir,
+                    DecodeVideoAudioToWav,
+                    CreateKeySnapshot(),
                     cancellationToken);
 
                 StatusText = result.Success
@@ -2040,6 +1464,57 @@ namespace AssetStudio.Avalonia.ViewModels
             _disposed = true;
             CancelActiveScan();
             CleanupTempVideoPreviews();
+            if (_ownsSessionService)
+            {
+                _sessionService.Dispose();
+            }
+        }
+
+        private ExternalMiddlewareKeySnapshot CreateKeySnapshot()
+            => ExternalMiddlewareSessionService.CreateKeySnapshot(
+                _keyProfiles,
+                _userDecryptionKeyText,
+                _userDecryptionSubkeyText,
+                _fmodDecryptionKeyText);
+
+        private bool CanApplyKeyProfiles()
+        {
+            return !string.IsNullOrWhiteSpace(_keyProfilesJsonText)
+                || TryGetUserDecryptionKey().HasValue
+                || !string.IsNullOrWhiteSpace(_fmodDecryptionKeyText);
+        }
+
+        private void ExecuteApplyKeyProfilesCommand()
+        {
+            if (!string.IsNullOrWhiteSpace(_keyProfilesJsonText))
+            {
+                ApplyKeyProfilesFromJson(_keyProfilesJsonText, out _);
+                return;
+            }
+
+            SyncKeyProfilesToModules();
+            RefreshKeyProfileBindings();
+            OnSelectedResourceChanged();
+            NotifyKeyProfileCommands();
+        }
+
+        private void SyncKeyProfilesToModules()
+            => _sessionService.SyncKeyProfilesToModules(BuildEffectiveKeyProfiles());
+
+        private void RefreshKeyProfileBindings()
+        {
+            var display = ExternalMiddlewareSessionService.BuildKeyProfileDisplayState(BuildEffectiveKeyProfiles());
+            ReplaceItems(ActiveKeyProfileEntries, display.Entries);
+            KeyProfileStatusText = display.StatusText;
+            OnPropertyChanged(nameof(KeyProfiles));
+            OnPropertyChanged(nameof(HasActiveKeyProfiles));
+        }
+
+        private void NotifyKeyProfileCommands()
+        {
+            _applyKeyProfilesCommand.NotifyCanExecuteChanged();
+            _clearKeyProfilesCommand.NotifyCanExecuteChanged();
+            OnPropertyChanged(nameof(HasActiveKeyProfiles));
         }
 
         private async Task<ExternalBatchExportSummary> ExportResourcesCoreAsync(
@@ -2071,88 +1546,15 @@ namespace AssetStudio.Avalonia.ViewModels
 
             try
             {
-                var summary = await Task.Run(() =>
-                {
-                    var exportedPaths = new List<string>();
-                    var failures = new List<ExternalExportFailure>();
-                    var diagnostics = new List<ExternalDiagnostic>();
-                    var reservedSubfolders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    int succeededResources = 0;
-                    int skippedStreams = 0;
-
-                    for (int i = 0; i < resources.Count; i++)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var item = resources[i];
-                        var descriptor = item.Descriptor;
-                        string targetDir = fullRoot;
-
-                        if (createPerResourceSubfolders)
-                        {
-                            string folderSegment = DefaultExternalResourceExporter.SanitizeFileNameSegment(
-                                !string.IsNullOrWhiteSpace(item.DisplayName) ? item.DisplayName : $"resource_{i:D3}");
-                            string candidateName = folderSegment;
-                            int suffix = 1;
-                            while (!reservedSubfolders.Add(candidateName))
-                            {
-                                candidateName = $"{folderSegment}_{suffix++}";
-                            }
-
-                            targetDir = SafePathValidator.ResolveSafeOutputPath(fullRoot, candidateName);
-                        }
-
-                        var singleOutcome = ExportSingleResourceIsolated(
-                            descriptor,
-                            targetDir,
-                            exportRaw,
-                            exportMetadata,
-                            cancellationToken);
-
-                        if (singleOutcome.Diagnostics.Count > 0)
-                        {
-                            diagnostics.AddRange(singleOutcome.Diagnostics);
-                        }
-
-                        if (singleOutcome.ExportedPaths.Count > 0)
-                        {
-                            exportedPaths.AddRange(singleOutcome.ExportedPaths);
-                        }
-
-                        skippedStreams += singleOutcome.SkippedStreams;
-
-                        if (singleOutcome.Success)
-                        {
-                            succeededResources++;
-                        }
-                        else
-                        {
-                            failures.Add(new ExternalExportFailure(
-                                item.DisplayName,
-                                descriptor.FilePath,
-                                singleOutcome.ErrorMessage ?? "Export failed."));
-                        }
-                    }
-
-                    string message = failures.Count == 0
-                        ? $"Exported {exportedPaths.Count} file(s) from {succeededResources}/{resources.Count} resource(s)."
-                        : $"Exported {exportedPaths.Count} file(s) from {succeededResources}/{resources.Count} resource(s) with {failures.Count} failure(s).";
-
-                    return new ExternalBatchExportSummary
-                    {
-                        Success = failures.Count == 0,
-                        OutputDirectory = fullRoot,
-                        ProcessedResourceCount = resources.Count,
-                        SucceededResourceCount = succeededResources,
-                        FailedResourceCount = failures.Count,
-                        ExportedFileCount = exportedPaths.Count,
-                        SkippedStreamCount = skippedStreams,
-                        ExportedFilePaths = exportedPaths,
-                        Failures = failures,
-                        Diagnostics = diagnostics,
-                        SummaryMessage = message,
-                        ErrorMessage = failures.Count > 0 ? failures[0].ErrorMessage : null
-                    };
-                }, cancellationToken);
+                var summary = await _sessionService.ExportResourcesAsync(
+                    resources,
+                    fullRoot,
+                    exportRaw,
+                    exportMetadata,
+                    DecodeVideoAudioToWav,
+                    createPerResourceSubfolders,
+                    CreateKeySnapshot(),
+                    cancellationToken);
 
                 StatusText = summary.SummaryMessage;
                 return summary;
@@ -2168,384 +1570,14 @@ namespace AssetStudio.Avalonia.ViewModels
             }
         }
 
-        private (bool Success, List<string> ExportedPaths, int SkippedStreams, List<ExternalDiagnostic> Diagnostics, string? ErrorMessage)
-            ExportSingleResourceIsolated(
-                ExternalResourceDescriptor descriptor,
-                string targetDir,
-                bool exportRaw,
-                bool exportMetadata,
-                CancellationToken cancellationToken)
-        {
-            var exportedPaths = new List<string>();
-            var diagnostics = new List<ExternalDiagnostic>();
-            int skippedStreams = 0;
-
-            try
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                if (string.IsNullOrWhiteSpace(descriptor.FilePath) || !File.Exists(descriptor.FilePath))
-                {
-                    string missingMsg = $"Source file not found: '{descriptor.FilePath}'.";
-                    diagnostics.Add(new ExternalDiagnostic(
-                        "EXT_EXPORT_SOURCE_MISSING",
-                        ExternalDiagnosticSeverity.Error,
-                        missingMsg,
-                        descriptor.FilePath));
-                    return (false, exportedPaths, skippedStreams, diagnostics, missingMsg);
-                }
-
-                Directory.CreateDirectory(targetDir);
-
-                ulong? userKey = TryGetUserDecryptionKey();
-                ushort? userSubkey = TryGetUserDecryptionSubkey();
-                string? fmodKey = TryGetFmodDecryptionKey();
-                var effectiveProfiles = BuildEffectiveKeyProfiles();
-
-                if (IsCriUsmResource(descriptor))
-                {
-                    var videoModule = ResolveExternalVideoModule();
-                    var demuxResult = videoModule.StreamExtractor.ExtractStreams(
-                        descriptor.FilePath,
-                        targetDir,
-                        new VideoStreamExtractionOptions
-                        {
-                            WriteMetadataSidecar = exportMetadata,
-                            OverwriteExisting = false,
-                            DecodeAudioToWav = DecodeVideoAudioToWav,
-                            DecryptionKey = userKey
-                        },
-                        cancellationToken);
-
-                    if (demuxResult.Diagnostics.Count > 0)
-                    {
-                        diagnostics.AddRange(demuxResult.Diagnostics);
-                    }
-
-                    if (!demuxResult.Success)
-                    {
-                        return (false, exportedPaths, skippedStreams, diagnostics, demuxResult.ErrorMessage ?? "USM demux export failed.");
-                    }
-
-                    for (int t = 0; t < demuxResult.Tracks.Count; t++)
-                    {
-                        var track = demuxResult.Tracks[t];
-                        if (track.Extracted && !string.IsNullOrWhiteSpace(track.OutputPath) && File.Exists(track.OutputPath))
-                        {
-                            exportedPaths.Add(track.OutputPath);
-                            if (!string.IsNullOrWhiteSpace(track.DecodedAudioOutputPath) && File.Exists(track.DecodedAudioOutputPath))
-                            {
-                                exportedPaths.Add(track.DecodedAudioOutputPath);
-                            }
-                        }
-                        else if (!track.Extracted)
-                        {
-                            skippedStreams++;
-                        }
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(demuxResult.MetadataSidecarPath) && File.Exists(demuxResult.MetadataSidecarPath))
-                    {
-                        exportedPaths.Add(demuxResult.MetadataSidecarPath);
-                    }
-                }
-                else
-                {
-                    var exportResult = _registry.ExportResource(
-                        descriptor,
-                        targetDir,
-                        new ExternalExportOptions
-                        {
-                            WriteMetadataSidecar = exportMetadata,
-                            InjectWavSmplLoopChunk = true,
-                            OverwriteExisting = false,
-                            DecryptionKey = userKey,
-                            DecryptionSubkey = userSubkey,
-                            FsbDecryptionKey = fmodKey,
-                            KeyProfiles = effectiveProfiles.HasAnyKeys ? effectiveProfiles : null
-                        },
-                        cancellationToken);
-
-                    if (exportResult.Diagnostics.Count > 0)
-                    {
-                        diagnostics.AddRange(exportResult.Diagnostics);
-                    }
-
-                    if (!exportResult.Success)
-                    {
-                        return (false, exportedPaths, skippedStreams, diagnostics, exportResult.ErrorMessage ?? "Resource export failed.");
-                    }
-
-                    for (int s = 0; s < exportResult.Streams.Count; s++)
-                    {
-                        var entry = exportResult.Streams[s];
-                        if (entry.Exported && !string.IsNullOrWhiteSpace(entry.OutputPath) && File.Exists(entry.OutputPath))
-                        {
-                            exportedPaths.Add(entry.OutputPath);
-                        }
-                        else if (!entry.Exported)
-                        {
-                            skippedStreams++;
-                        }
-                    }
-
-                    if (!string.IsNullOrWhiteSpace(exportResult.MetadataSidecarPath) && File.Exists(exportResult.MetadataSidecarPath))
-                    {
-                        exportedPaths.Add(exportResult.MetadataSidecarPath);
-                    }
-                }
-
-                if (exportRaw)
-                {
-                    var reserved = SafePathValidator.CreateReservedPathSet();
-                    string rawName = Path.GetFileName(descriptor.FilePath);
-                    string stem = DefaultExternalResourceExporter.SanitizeFileNameSegment(Path.GetFileNameWithoutExtension(rawName));
-                    string ext = Path.GetExtension(rawName);
-                    string safeRawName = string.IsNullOrEmpty(ext) ? stem + ".bin" : stem + ext;
-                    string rawTarget = SafePathValidator.ReserveUniqueSafeOutputPath(
-                        targetDir,
-                        safeRawName,
-                        reserved,
-                        checkExistingOnDisk: true);
-                    File.Copy(descriptor.FilePath, rawTarget, overwrite: false);
-                    exportedPaths.Add(rawTarget);
-                }
-
-                return (true, exportedPaths, skippedStreams, diagnostics, null);
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                string err = $"Export failed for '{descriptor.DisplayName}': {ex.Message}";
-                diagnostics.Add(new ExternalDiagnostic("EXT_UI_EXPORT_ERROR", ExternalDiagnosticSeverity.Error, err, descriptor.FilePath));
-                return (false, exportedPaths, skippedStreams, diagnostics, err);
-            }
-        }
-
-        private ExternalSingleStreamExportResult ExportSingleStreamInternal(
-            ExternalResourceDescriptor resource,
-            ExternalStreamDescriptor stream,
-            string outputDir,
-            CancellationToken cancellationToken)
-        {
-            ulong? userKey = TryGetUserDecryptionKey();
-            ushort? userSubkey = TryGetUserDecryptionSubkey();
-            string? fmodKey = TryGetFmodDecryptionKey();
-            var effectiveProfiles = BuildEffectiveKeyProfiles();
-            bool hasMatchingKey = HasMatchingKeyForResource(resource, stream);
-            if ((stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None) && !hasMatchingKey)
-            {
-                string msg = $"Protected stream '{stream.Name}' ({stream.ProtectionStatus}) was not decoded or exported.";
-                return new ExternalSingleStreamExportResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    ErrorMessage = msg,
-                    Diagnostics = new[]
-                    {
-                        new ExternalDiagnostic("EXT_EXPORT_PROTECTED", ExternalDiagnosticSeverity.Warning, msg, stream.Id)
-                    }
-                };
-            }
-
-            if (string.IsNullOrWhiteSpace(resource.FilePath) || !File.Exists(resource.FilePath))
-            {
-                string msg = $"Source file not found: '{resource.FilePath}'.";
-                return new ExternalSingleStreamExportResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    ErrorMessage = msg,
-                    Diagnostics = new[]
-                    {
-                        new ExternalDiagnostic("EXT_EXPORT_SOURCE_MISSING", ExternalDiagnosticSeverity.Error, msg, resource.FilePath)
-                    }
-                };
-            }
-
-            string fullRoot = Path.GetFullPath(outputDir);
-            Directory.CreateDirectory(fullRoot);
-
-            if (IsCriUsmResource(resource))
-            {
-                var videoModule = ResolveExternalVideoModule();
-                var extract = videoModule.StreamExtractor.ExtractStreams(
-                    resource.FilePath,
-                    fullRoot,
-                    new VideoStreamExtractionOptions
-                    {
-                        TrackIds = new[] { stream.Id },
-                        WriteMetadataSidecar = false,
-                        OverwriteExisting = false,
-                        DecodeAudioToWav = DecodeVideoAudioToWav,
-                        DecryptionKey = userKey
-                    },
-                    cancellationToken);
-
-                var entry = extract.Tracks.FirstOrDefault(t =>
-                    string.Equals(t.TrackId, stream.Id, StringComparison.OrdinalIgnoreCase));
-
-                if (!extract.Success || entry == null || !entry.Extracted || string.IsNullOrWhiteSpace(entry.OutputPath))
-                {
-                    string reason = !string.IsNullOrWhiteSpace(extract.ErrorMessage)
-                        ? extract.ErrorMessage
-                        : (!string.IsNullOrWhiteSpace(entry?.SkippedReason)
-                            ? entry.SkippedReason
-                            : $"USM stream '{stream.Id}' could not be extracted.");
-                    return new ExternalSingleStreamExportResult
-                    {
-                        Success = false,
-                        StreamId = stream.Id,
-                        ErrorMessage = reason,
-                        Diagnostics = extract.Diagnostics
-                    };
-                }
-
-                string chosenPath = DecodeVideoAudioToWav
-                    && !string.IsNullOrWhiteSpace(entry.DecodedAudioOutputPath)
-                    && File.Exists(entry.DecodedAudioOutputPath)
-                    ? entry.DecodedAudioOutputPath
-                    : entry.OutputPath;
-                long chosenSize = string.Equals(chosenPath, entry.DecodedAudioOutputPath, StringComparison.OrdinalIgnoreCase)
-                    ? entry.DecodedAudioSizeBytes
-                    : entry.OutputSizeBytes;
-
-                return new ExternalSingleStreamExportResult
-                {
-                    Success = true,
-                    StreamId = stream.Id,
-                    OutputPath = chosenPath,
-                    OutputSizeBytes = chosenSize,
-                    Diagnostics = extract.Diagnostics
-                };
-            }
-
-            var module = _registry.GetModule(resource.ModuleId);
-            if (module == null || module.AudioDecoder == null)
-            {
-                string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
-                    ? stream.UnsupportedReason
-                    : $"Module '{resource.ModuleId}' does not provide a stream decoder; use 'Export Selected' with Raw Copy to export the container.";
-                return new ExternalSingleStreamExportResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    ErrorMessage = reason,
-                    Diagnostics = new[]
-                    {
-                        new ExternalDiagnostic("EXT_EXPORT_NO_STREAM_DECODER", ExternalDiagnosticSeverity.Loss, reason, stream.Id)
-                    }
-                };
-            }
-
-            if ((!stream.IsDecodable && !hasMatchingKey)
-                || (!stream.IsEncrypted && !module.AudioDecoder.CanDecodeCodec(stream.Codec)))
-            {
-                string reason = !string.IsNullOrWhiteSpace(stream.UnsupportedReason)
-                    ? stream.UnsupportedReason
-                    : $"Codec '{stream.Codec}' is not decodable by module '{module.ModuleId}'.";
-                return new ExternalSingleStreamExportResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    ErrorMessage = reason,
-                    Diagnostics = new[]
-                    {
-                        new ExternalDiagnostic("EXT_EXPORT_UNSUPPORTED_CODEC", ExternalDiagnosticSeverity.Loss, reason, stream.Id)
-                    }
-                };
-            }
-
-            var input = ExternalDiscoveryInput.FromFile(resource.FilePath);
-            var decoded = module.AudioDecoder.DecodeStream(
-                input,
-                stream,
-                new ExternalDecodeOptions
-                {
-                    DecryptionKey = userKey,
-                    DecryptionSubkey = userSubkey,
-                    FsbDecryptionKey = fmodKey,
-                    KeyProfiles = effectiveProfiles.HasAnyKeys ? effectiveProfiles : null
-                },
-                cancellationToken);
-            if (!decoded.Success || decoded.WavBytes == null || decoded.WavBytes.Length == 0)
-            {
-                return new ExternalSingleStreamExportResult
-                {
-                    Success = false,
-                    StreamId = stream.Id,
-                    ErrorMessage = decoded.ErrorMessage ?? $"Failed to decode stream '{stream.Name}'.",
-                    Diagnostics = decoded.Diagnostics
-                };
-            }
-
-            byte[] outputBytes = decoded.WavBytes;
-            bool loopWritten = false;
-            string extension = DetectAudioPayloadExtension(outputBytes);
-
-            if (string.Equals(extension, ".wav", StringComparison.OrdinalIgnoreCase)
-                && stream.IsLooping
-                && stream.LoopStart.HasValue
-                && stream.LoopEnd.HasValue
-                && stream.LoopStart.Value >= 0
-                && stream.LoopEnd.Value >= stream.LoopStart.Value
-                && stream.LoopEnd.Value <= uint.MaxValue
-                && AudioMetadataExporter.TryInspectWav(outputBytes, out var wavInfo)
-                && !wavInfo.HasSmplChunk)
-            {
-                int rate = wavInfo.SampleRate > 0 ? wavInfo.SampleRate : stream.SampleRate;
-                outputBytes = AudioMetadataExporter.InjectWavSmplChunk(
-                    outputBytes,
-                    (uint)stream.LoopStart.Value,
-                    (uint)stream.LoopEnd.Value,
-                    rate);
-                loopWritten = true;
-            }
-
-            string rawStem = !string.IsNullOrWhiteSpace(stream.Name) ? stream.Name : stream.Id;
-            string safeFileName = DefaultExternalResourceExporter.SanitizeFileNameSegment(rawStem) + extension;
-            var reservedPaths = SafePathValidator.CreateReservedPathSet();
-            string targetPath = SafePathValidator.ReserveUniqueSafeOutputPath(
-                fullRoot,
-                safeFileName,
-                reservedPaths,
-                checkExistingOnDisk: true);
-
-            File.WriteAllBytes(targetPath, outputBytes);
-
-            return new ExternalSingleStreamExportResult
-            {
-                Success = true,
-                StreamId = stream.Id,
-                OutputPath = targetPath,
-                OutputSizeBytes = outputBytes.Length,
-                LoopChunkWritten = loopWritten,
-                Diagnostics = decoded.Diagnostics
-            };
-        }
-
         private void ApplyDiscoveryReport(ExternalDiscoveryReport report)
         {
             _lastReport = report;
             _allResources.Clear();
-
-            var orderedResources = report.Resources
-                .OrderBy(r => r.ModuleId, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(r => r.RelativePath ?? r.FilePath, StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-
-            for (int i = 0; i < orderedResources.Length; i++)
-            {
-                var res = orderedResources[i];
-                string moduleName = MapModuleIdToFilterName(res.ModuleId, _registry);
-                _allResources.Add(new ExternalResourceItemViewModel(res, moduleName));
-            }
+            _allResources.AddRange(_sessionService.BuildResourceItems(report));
 
             AllDiagnostics.Clear();
-            foreach (var diag in _startupDiagnostics)
+            foreach (var diag in _sessionService.StartupDiagnostics)
             {
                 AllDiagnostics.Add(new ExternalDiagnosticItemViewModel(diag));
             }
@@ -2559,7 +1591,7 @@ namespace AssetStudio.Avalonia.ViewModels
             ApplyFilters();
 
             int totalStreams = _allResources.Sum(r => r.StreamCount);
-            SummaryBadgeText = BuildSummaryBadge(report, FilteredResources.Count);
+            SummaryBadgeText = ExternalMiddlewareSessionService.BuildSummaryBadge(report, FilteredResources.Count);
             StatusText = string.Create(
                 CultureInfo.InvariantCulture,
                 $"Scan complete: {_allResources.Count} resource(s), {totalStreams} stream(s), {report.ScannedFileCount} file(s) probed.");
@@ -2568,36 +1600,17 @@ namespace AssetStudio.Avalonia.ViewModels
         private void ApplyFilters()
         {
             string? previousResourceId = SelectedResource?.Descriptor.ResourceId;
-            string query = SearchText.Trim();
-            string moduleFilter = SelectedModuleFilter;
-            string kindFilter = SelectedKindFilter;
+            var filtered = ExternalMiddlewareSessionService.FilterResources(
+                _allResources,
+                SelectedModuleFilter,
+                SelectedKindFilter,
+                SearchText);
 
-            FilteredResources.Clear();
-            for (int i = 0; i < _allResources.Count; i++)
-            {
-                var item = _allResources[i];
-                if (!MatchesModuleFilter(item, moduleFilter))
-                {
-                    continue;
-                }
-
-                if (!MatchesKindFilter(item, kindFilter))
-                {
-                    continue;
-                }
-
-                if (!MatchesSearch(item, query))
-                {
-                    continue;
-                }
-
-                FilteredResources.Add(item);
-            }
-
+            ReplaceItems(FilteredResources, filtered);
             OnPropertyChanged(nameof(HasNoResources));
             if (_lastReport != null)
             {
-                SummaryBadgeText = BuildSummaryBadge(_lastReport, FilteredResources.Count);
+                SummaryBadgeText = ExternalMiddlewareSessionService.BuildSummaryBadge(_lastReport, FilteredResources.Count);
             }
 
             ExternalResourceItemViewModel? restored = null;
@@ -2615,16 +1628,15 @@ namespace AssetStudio.Avalonia.ViewModels
         {
             OnPropertyChanged(nameof(HasSelectedResource));
 
-            SelectedResourceStreams.Clear();
-            SelectedDiagnostics.Clear();
-            SelectedResourceMetadata.Clear();
-            SelectedResourceEvents.Clear();
-            SelectedResourceAssociations.Clear();
-            SelectedResourceCompanions.Clear();
-
             var resourceItem = _selectedResource;
             if (resourceItem == null)
             {
+                SelectedResourceStreams.Clear();
+                SelectedDiagnostics.Clear();
+                SelectedResourceMetadata.Clear();
+                SelectedResourceEvents.Clear();
+                SelectedResourceAssociations.Clear();
+                SelectedResourceCompanions.Clear();
                 SelectedResourceLicenseSummary = "Select a resource to view module and license information.";
                 SelectedStream = null;
                 UpdatePreviewAvailability();
@@ -2634,95 +1646,14 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var descriptor = resourceItem.Descriptor;
-            var module = _registry.GetModule(descriptor.ModuleId);
-            bool hasUserKey = TryGetUserDecryptionKey().HasValue;
-            bool moduleCanPreviewAudio = module != null && (module.Previewer != null || module.AudioDecoder != null);
-            bool directVideo = IsDirectStandardVideoResource(descriptor)
-                && !descriptor.IsEncrypted
-                && descriptor.ProtectionStatus == ExternalProtectionStatus.None;
-            bool isUsm = IsCriUsmResource(descriptor)
-                && ((!descriptor.IsEncrypted && descriptor.ProtectionStatus == ExternalProtectionStatus.None) || hasUserKey);
-
-            for (int i = 0; i < descriptor.Streams.Count; i++)
-            {
-                var stream = descriptor.Streams[i];
-                bool streamProtected = stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None;
-                bool isUsmAudio = IsCriUsmResource(descriptor) && ExternalVideoModule.SupportsUsmAudioPreview(descriptor, stream);
-                bool hasKeyForStream = HasMatchingKeyForResource(descriptor, stream);
-                bool isFmodEncryptedOpaque = string.Equals(descriptor.ModuleId, FmodAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase)
-                    && streamProtected
-                    && hasKeyForStream;
-
-                bool canAudio = ((!streamProtected
-                        && stream.IsDecodable
-                        && moduleCanPreviewAudio
-                        && (module!.AudioDecoder == null || module.AudioDecoder.CanDecodeCodec(stream.Codec)))
-                    || (hasKeyForStream
-                        && streamProtected
-                        && moduleCanPreviewAudio
-                        && (isFmodEncryptedOpaque || (module!.AudioDecoder != null && module.AudioDecoder.CanDecodeCodec(stream.Codec))))
-                    || (isUsmAudio && (!streamProtected || hasUserKey)));
-
-                bool canVideo = (!streamProtected || (isUsm && hasUserKey))
-                    && (directVideo || (isUsm && (!IsSubtitleTrack(stream))));
-
-                SelectedResourceStreams.Add(new ExternalStreamItemViewModel(descriptor, stream, canAudio, canVideo));
-            }
-
-            for (int i = 0; i < descriptor.Diagnostics.Count; i++)
-            {
-                SelectedDiagnostics.Add(new ExternalDiagnosticItemViewModel(descriptor.Diagnostics[i]));
-            }
-
-            // Populate container metadata
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("Display Name", resourceItem.DisplayName));
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("Module", $"{resourceItem.ModuleDisplayName} ({descriptor.ModuleId})"));
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("Format", descriptor.FormatId));
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("Kind", descriptor.Kind.ToString()));
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("File Path", descriptor.FilePath));
-            if (!string.IsNullOrWhiteSpace(descriptor.RelativePath))
-            {
-                SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("Relative Path", descriptor.RelativePath));
-            }
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("File Size", resourceItem.FileSizeText));
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("Protection", descriptor.ProtectionStatus.ToString()));
-            SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel("Confidence", descriptor.DetectionConfidence.ToString("0.00", CultureInfo.InvariantCulture)));
-
-            foreach (var kv in descriptor.Metadata.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
-            {
-                SelectedResourceMetadata.Add(new ExternalKeyValueItemViewModel(kv.Key, kv.Value));
-            }
-
-            for (int i = 0; i < descriptor.CompanionPaths.Count; i++)
-            {
-                SelectedResourceCompanions.Add(descriptor.CompanionPaths[i]);
-            }
-
-            for (int i = 0; i < descriptor.Events.Count; i++)
-            {
-                SelectedResourceEvents.Add(new ExternalEventItemViewModel(descriptor.Events[i]));
-            }
-
-            for (int i = 0; i < descriptor.Associations.Count; i++)
-            {
-                var assoc = descriptor.Associations[i];
-                string val = string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"{assoc.UnityAssetType}: {assoc.UnityAssetName} ({assoc.EvidenceKind}, {assoc.Confidence:0.00})");
-                SelectedResourceAssociations.Add(new ExternalKeyValueItemViewModel(assoc.UnityAssetPath, val));
-            }
-
-            if (module != null)
-            {
-                var lic = module.LicenseInfo;
-                SelectedResourceLicenseSummary =
-                    $"{lic.ModuleName} | License: {lic.LicenseSpdx} | {(lic.Redistributable ? "Redistributable" : "Restricted")} | {(lic.UsesNativeCode ? "Native" : "Pure Managed C#")} | {(lic.RequiresExternalSdk ? "Requires External SDK" : "No External SDK")}{Environment.NewLine}{lic.Notes}";
-            }
-            else
-            {
-                SelectedResourceLicenseSummary = $"Module '{descriptor.ModuleId}' is not currently registered.";
-            }
+            var inspection = _sessionService.InspectSelectedResource(resourceItem, CreateKeySnapshot());
+            ReplaceItems(SelectedResourceStreams, inspection.Streams);
+            ReplaceItems(SelectedDiagnostics, inspection.Diagnostics);
+            ReplaceItems(SelectedResourceMetadata, inspection.Metadata);
+            ReplaceItems(SelectedResourceCompanions, inspection.Companions);
+            ReplaceItems(SelectedResourceEvents, inspection.Events);
+            ReplaceItems(SelectedResourceAssociations, inspection.Associations);
+            SelectedResourceLicenseSummary = inspection.LicenseSummary;
 
             RaiseSelectionMetadataPropertyChanges();
 
@@ -2745,32 +1676,9 @@ namespace AssetStudio.Avalonia.ViewModels
             OnPropertyChanged(nameof(HasSelectedStreamUnsupportedReason));
             OnPropertyChanged(nameof(SelectedStreamUnsupportedReason));
 
-            SelectedStreamMetadata.Clear();
-            var streamItem = _selectedStream;
-            if (streamItem != null)
-            {
-                var s = streamItem.Descriptor;
-                SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Stream ID", s.Id));
-                SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Name", streamItem.Name));
-                SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Codec", streamItem.Codec));
-                if (s.Channels > 0) SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Channels", streamItem.ChannelsText));
-                if (s.SampleRate > 0) SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Sample Rate", streamItem.SampleRateText));
-                if (s.BitsPerSample > 0) SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Bit Depth", $"{s.BitsPerSample}-bit"));
-                if (s.DurationSeconds > 0d) SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Duration", streamItem.DurationText));
-                if (s.SampleCount > 0) SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Sample Count", s.SampleCount.ToString(CultureInfo.InvariantCulture)));
-                if (s.IsLooping) SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Loop Points", streamItem.LoopText));
-                SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Protection", s.ProtectionStatus.ToString()));
-                SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Decodable", s.IsDecodable ? "Yes" : "No"));
-                if (!string.IsNullOrWhiteSpace(s.UnsupportedReason))
-                {
-                    SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel("Note", s.UnsupportedReason));
-                }
-
-                foreach (var kv in s.Metadata.OrderBy(k => k.Key, StringComparer.OrdinalIgnoreCase))
-                {
-                    SelectedStreamMetadata.Add(new ExternalKeyValueItemViewModel(kv.Key, kv.Value));
-                }
-            }
+            ReplaceItems(
+                SelectedStreamMetadata,
+                ExternalMiddlewareSessionService.BuildSelectedStreamMetadata(_selectedStream));
 
             ResetAudioPlaybackState();
             ResetVideoPlaybackState(clearActivePath: true);
@@ -2781,97 +1689,16 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void UpdatePreviewAvailability()
         {
-            var resourceItem = _selectedResource;
-            var streamItem = _selectedStream;
+            var availability = ExternalMiddlewareSessionService.EvaluatePreviewAvailability(
+                _selectedResource,
+                _selectedStream);
 
-            if (resourceItem == null)
-            {
-                CanPlaySelectedStream = false;
-                CanPreviewVideo = false;
-                AudioDurationSeconds = 0d;
-                VideoDurationSeconds = 0d;
-                AudioPreviewSummary = "Select a decodable audio stream to preview.";
-                VideoPreviewSummary = "Select an external video resource (.mp4, .webm, .mkv, .mov, .ogv, or .usm) to preview.";
-                return;
-            }
-
-            var resource = resourceItem.Descriptor;
-            if (streamItem != null)
-            {
-                CanPlaySelectedStream = streamItem.CanAudioPreview;
-                AudioDurationSeconds = streamItem.DurationSeconds > 0d ? streamItem.DurationSeconds : 0d;
-
-                if ((streamItem.IsEncrypted || streamItem.ProtectionStatus != ExternalProtectionStatus.None) && !streamItem.CanAudioPreview)
-                {
-                    AudioPreviewSummary = $"Protected stream ({streamItem.ProtectionStatus}): audio preview unavailable.";
-                }
-                else if (streamItem.CanAudioPreview)
-                {
-                    AudioPreviewSummary = $"Ready: {streamItem.Name} ({streamItem.Codec}, {streamItem.SampleRateText}, {streamItem.ChannelsText}, {streamItem.DurationText})";
-                }
-                else if (!string.IsNullOrWhiteSpace(streamItem.UnsupportedReason))
-                {
-                    AudioPreviewSummary = streamItem.UnsupportedReason;
-                }
-                else
-                {
-                    AudioPreviewSummary = $"Audio preview not supported for codec '{streamItem.Codec}'.";
-                }
-            }
-            else
-            {
-                CanPlaySelectedStream = false;
-                AudioDurationSeconds = 0d;
-                AudioPreviewSummary = "No streams in selected resource.";
-            }
-
-            bool isVideoContainer = IsDirectStandardVideoResource(resource) || IsCriUsmResource(resource);
-            if (!isVideoContainer)
-            {
-                CanPreviewVideo = false;
-                VideoDurationSeconds = 0d;
-                VideoPreviewSummary = "Video preview is available for external video containers (.mp4, .m4v, .mov, .webm, .mkv, .ogv, .usm).";
-                return;
-            }
-
-            bool resourceProtected = resource.IsEncrypted || resource.ProtectionStatus != ExternalProtectionStatus.None;
-            if (resourceProtected)
-            {
-                CanPreviewVideo = false;
-                VideoDurationSeconds = 0d;
-                VideoPreviewSummary = $"Protected video container ({resource.ProtectionStatus}): video preview unavailable.";
-                return;
-            }
-
-            if (streamItem != null && streamItem.CanVideoPreview)
-            {
-                CanPreviewVideo = true;
-                VideoDurationSeconds = ResolveVideoDurationSeconds(resource, streamItem.Descriptor);
-                VideoPreviewSummary = IsCriUsmResource(resource)
-                    ? $"Ready to demux USM track '{streamItem.StreamId}' ({streamItem.Codec}, {streamItem.DetailsText}). Press Play or Prepare."
-                    : $"Ready: {resourceItem.DisplayName} ({resource.FormatId}, {streamItem.Codec}, {streamItem.DetailsText}). Press Play.";
-            }
-            else if (IsDirectStandardVideoResource(resource))
-            {
-                CanPreviewVideo = true;
-                VideoDurationSeconds = ResolveVideoDurationSeconds(resource, streamItem?.Descriptor);
-                VideoPreviewSummary = $"Ready: {resourceItem.DisplayName} ({resource.FormatId}). Press Play.";
-            }
-            else if (IsCriUsmResource(resource))
-            {
-                bool hasDemuxableTrack = resource.Streams.Any(IsDemuxableUsmMediaTrack);
-                CanPreviewVideo = hasDemuxableTrack;
-                VideoDurationSeconds = ResolveVideoDurationSeconds(resource, streamItem?.Descriptor);
-                VideoPreviewSummary = hasDemuxableTrack
-                    ? "Select a video/audio USM track (or press Play to demux primary video track)."
-                    : "No demuxable video/audio track found in this USM container.";
-            }
-            else
-            {
-                CanPreviewVideo = false;
-                VideoDurationSeconds = 0d;
-                VideoPreviewSummary = "Video preview is available for external video containers (.mp4, .m4v, .mov, .webm, .mkv, .ogv, .usm).";
-            }
+            CanPlaySelectedStream = availability.CanPlaySelectedStream;
+            AudioDurationSeconds = availability.AudioDurationSeconds;
+            AudioPreviewSummary = availability.AudioPreviewSummary;
+            CanPreviewVideo = availability.CanPreviewVideo;
+            VideoDurationSeconds = availability.VideoDurationSeconds;
+            VideoPreviewSummary = availability.VideoPreviewSummary;
         }
 
         private void RaiseSelectionMetadataPropertyChanges()
@@ -2885,12 +1712,7 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void RefreshModuleMatrix(IReadOnlyList<ExternalModuleMatrixEntry>? entries = null)
         {
-            var source = entries ?? _registry.GetCapabilityAndLicenseMatrix();
-            ModuleMatrix.Clear();
-            for (int i = 0; i < source.Count; i++)
-            {
-                ModuleMatrix.Add(new ExternalModuleMatrixItemViewModel(source[i]));
-            }
+            ReplaceItems(ModuleMatrix, _sessionService.BuildModuleMatrix(entries));
         }
 
         private void NotifyCommandStates()
@@ -3094,7 +1916,7 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             else if (ShowErrorAsync != null && !summary.Success)
             {
-                await ShowErrorAsync("External Middleware Export", BuildFailureReportText(summary));
+                await ShowErrorAsync("External Middleware Export", ExternalMiddlewareSessionService.BuildFailureReportText(summary));
             }
         }
 
@@ -3144,319 +1966,16 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             else if (!summary.Success && ShowErrorAsync != null)
             {
-                await ShowErrorAsync("Batch Export Completed with Errors", BuildFailureReportText(summary));
+                await ShowErrorAsync("Batch Export Completed with Errors", ExternalMiddlewareSessionService.BuildFailureReportText(summary));
             }
         }
 
-        private static string BuildFailureReportText(ExternalBatchExportSummary summary)
+        private static void ReplaceItems<T>(ObservableCollection<T> target, IReadOnlyList<T> items)
         {
-            var sb = new StringBuilder();
-            sb.AppendLine(summary.SummaryMessage);
-            sb.AppendLine($"Output: {summary.OutputDirectory}");
-            if (summary.Failures.Count > 0)
+            target.Clear();
+            for (int i = 0; i < items.Count; i++)
             {
-                sb.AppendLine();
-                sb.AppendLine("Failures:");
-                int maxToShow = Math.Min(10, summary.Failures.Count);
-                for (int i = 0; i < maxToShow; i++)
-                {
-                    var f = summary.Failures[i];
-                    sb.AppendLine($"- {f.ResourceName}: {f.ErrorMessage}");
-                }
-
-                if (summary.Failures.Count > maxToShow)
-                {
-                    sb.AppendLine($"... and {summary.Failures.Count - maxToShow} more.");
-                }
-            }
-
-            return sb.ToString().TrimEnd();
-        }
-
-        private void TrackTempPreviewFile(string filePath, string tempSubDirectory)
-        {
-            lock (_tempTrackingGate)
-            {
-                _trackedTempDirectories.Add(tempSubDirectory);
-                _tempFileToDirectory[filePath] = tempSubDirectory;
-            }
-        }
-
-        private ExternalVideoModule ResolveExternalVideoModule()
-        {
-            if (_registry.GetModule(ExternalVideoModule.DefaultModuleId) is ExternalVideoModule registered)
-            {
-                return registered;
-            }
-
-            return new ExternalVideoModule();
-        }
-
-        private static ExternalStreamDescriptor? ResolveUsmPreviewTrack(
-            ExternalResourceDescriptor resource,
-            ExternalStreamDescriptor? selectedStream,
-            bool allowEncrypted,
-            out string? error)
-        {
-            error = null;
-            if (selectedStream != null)
-            {
-                if (IsSubtitleTrack(selectedStream))
-                {
-                    error = $"Selected USM track '{selectedStream.Id}' is a subtitle track; select a video or audio track to preview.";
-                    return null;
-                }
-
-                if (!allowEncrypted && (selectedStream.IsEncrypted || selectedStream.ProtectionStatus != ExternalProtectionStatus.None))
-                {
-                    error = $"Selected USM track '{selectedStream.Id}' is protected ({selectedStream.ProtectionStatus}) and cannot be previewed.";
-                    return null;
-                }
-
-                return selectedStream;
-            }
-
-            var videoTrack = resource.Streams.FirstOrDefault(s =>
-                (allowEncrypted || (!s.IsEncrypted && s.ProtectionStatus == ExternalProtectionStatus.None))
-                && s.Metadata.TryGetValue("trackKind", out var kind)
-                && string.Equals(kind, nameof(VideoTrackKind.Video), StringComparison.OrdinalIgnoreCase));
-            if (videoTrack != null)
-            {
-                return videoTrack;
-            }
-
-            return allowEncrypted
-                ? resource.Streams.FirstOrDefault(s => !IsSubtitleTrack(s))
-                : resource.Streams.FirstOrDefault(IsDemuxableUsmMediaTrack);
-        }
-
-        private static bool IsDemuxableUsmMediaTrack(ExternalStreamDescriptor stream)
-        {
-            if (stream.IsEncrypted || stream.ProtectionStatus != ExternalProtectionStatus.None)
-            {
-                return false;
-            }
-
-            return !IsSubtitleTrack(stream);
-        }
-
-        private static bool IsSubtitleTrack(ExternalStreamDescriptor stream)
-        {
-            return stream.Metadata.TryGetValue("trackKind", out var kind)
-                && string.Equals(kind, nameof(VideoTrackKind.Subtitle), StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool IsDirectStandardVideoResource(ExternalResourceDescriptor resource)
-        {
-            if (DirectVideoFormatIds.Contains(resource.FormatId))
-            {
-                return true;
-            }
-
-            string ext = ExternalDiscoveryInput.NormalizeExtension(resource.FilePath);
-            return DirectVideoExtensions.Contains(ext);
-        }
-
-        private static bool IsCriUsmResource(ExternalResourceDescriptor resource)
-        {
-            if (string.Equals(resource.FormatId, ExternalVideoModule.CriUsmFormatId, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            string ext = ExternalDiscoveryInput.NormalizeExtension(resource.FilePath);
-            return string.Equals(ext, ".usm", StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static double ResolveVideoDurationSeconds(
-            ExternalResourceDescriptor resource,
-            ExternalStreamDescriptor? stream)
-        {
-            if (stream != null && stream.DurationSeconds > 0d)
-            {
-                return stream.DurationSeconds;
-            }
-
-            if (resource.Metadata.TryGetValue("durationSeconds", out var durStr)
-                && double.TryParse(durStr, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed)
-                && parsed > 0d)
-            {
-                return parsed;
-            }
-
-            double maxStream = 0d;
-            for (int i = 0; i < resource.Streams.Count; i++)
-            {
-                if (resource.Streams[i].DurationSeconds > maxStream)
-                {
-                    maxStream = resource.Streams[i].DurationSeconds;
-                }
-            }
-
-            return maxStream;
-        }
-
-        private static string DetectAudioPayloadExtension(byte[] data)
-        {
-            if (data.Length >= 4
-                && data[0] == (byte)'O'
-                && data[1] == (byte)'g'
-                && data[2] == (byte)'g'
-                && data[3] == (byte)'S')
-            {
-                return ".ogg";
-            }
-
-            return ".wav";
-        }
-
-        private static IReadOnlyList<string> BuildModuleFilterOptions(ExternalMiddlewareRegistry registry)
-        {
-            var list = new List<string>(BuiltInModuleFilterNames);
-            var seen = new HashSet<string>(list, StringComparer.OrdinalIgnoreCase);
-
-            foreach (var module in registry.Modules)
-            {
-                string label = MapModuleIdToFilterName(module.ModuleId, registry);
-                if (!string.IsNullOrWhiteSpace(label) && seen.Add(label))
-                {
-                    list.Add(label);
-                }
-            }
-
-            return list;
-        }
-
-        private static string MapModuleIdToFilterName(string moduleId, ExternalMiddlewareRegistry registry)
-        {
-            if (string.Equals(moduleId, FmodAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                return FilterFmod;
-            }
-
-            if (string.Equals(moduleId, WwiseAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                return FilterWwise;
-            }
-
-            if (string.Equals(moduleId, CriwareAudioModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                return FilterCriwareAudio;
-            }
-
-            if (string.Equals(moduleId, ExternalVideoModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                return FilterExternalVideo;
-            }
-
-            if (string.Equals(moduleId, AuxiliaryDataModule.DefaultModuleId, StringComparison.OrdinalIgnoreCase))
-            {
-                return FilterAuxiliary;
-            }
-
-            var registered = registry.GetModule(moduleId);
-            if (registered != null && !string.IsNullOrWhiteSpace(registered.DisplayName))
-            {
-                return registered.DisplayName;
-            }
-
-            return moduleId;
-        }
-
-        private static bool MatchesModuleFilter(ExternalResourceItemViewModel item, string filter)
-        {
-            if (string.IsNullOrWhiteSpace(filter)
-                || string.Equals(filter, FilterAll, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return string.Equals(item.ModuleDisplayName, filter, StringComparison.OrdinalIgnoreCase)
-                || string.Equals(item.ModuleId, filter, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool MatchesKindFilter(ExternalResourceItemViewModel item, string filter)
-        {
-            if (string.IsNullOrWhiteSpace(filter)
-                || string.Equals(filter, FilterAll, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            return string.Equals(item.KindText, filter, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool MatchesSearch(ExternalResourceItemViewModel item, string query)
-        {
-            if (string.IsNullOrWhiteSpace(query))
-            {
-                return true;
-            }
-
-            if (item.DisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || item.RelativePath.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || item.FormatId.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || item.ModuleId.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || item.ModuleDisplayName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || item.KindText.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || item.ProtectionBadge.Contains(query, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            var streams = item.Descriptor.Streams;
-            for (int i = 0; i < streams.Count; i++)
-            {
-                var s = streams[i];
-                if (s.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || s.Id.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || s.Codec.Contains(query, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            var events = item.Descriptor.Events;
-            for (int i = 0; i < events.Count; i++)
-            {
-                var e = events[i];
-                if (e.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
-                    || (!string.IsNullOrWhiteSpace(e.Path) && e.Path.Contains(query, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static string BuildSummaryBadge(ExternalDiscoveryReport report, int shownCount)
-        {
-            int totalResources = report.Resources.Count;
-            int totalStreams = report.Resources.Sum(r => r.Streams.Count);
-            if (shownCount != totalResources)
-            {
-                return string.Create(
-                    CultureInfo.InvariantCulture,
-                    $"Showing {shownCount} / {totalResources} resources ({totalStreams} streams) | {report.ScannedFileCount} scanned");
-            }
-
-            return string.Create(
-                CultureInfo.InvariantCulture,
-                $"{totalResources} resources ({totalStreams} streams) | {report.ScannedFileCount} scanned | {report.Diagnostics.Count} diagnostics");
-        }
-
-        private static void TryDeleteDirectoryQuietly(string path)
-        {
-            try
-            {
-                if (Directory.Exists(path))
-                {
-                    Directory.Delete(path, recursive: true);
-                }
-            }
-            catch
-            {
+                target.Add(items[i]);
             }
         }
     }
@@ -3464,68 +1983,12 @@ namespace AssetStudio.Avalonia.ViewModels
     internal static class ExternalMiddlewareFormatHelpers
     {
         public static string FormatByteSize(long bytes)
-        {
-            if (bytes < 0)
-            {
-                return "0 B";
-            }
-
-            if (bytes < 1024)
-            {
-                return string.Create(CultureInfo.InvariantCulture, $"{bytes} B");
-            }
-
-            double kb = bytes / 1024.0;
-            if (kb < 1024.0)
-            {
-                return string.Create(CultureInfo.InvariantCulture, $"{kb:0.0} KB");
-            }
-
-            double mb = kb / 1024.0;
-            if (mb < 1024.0)
-            {
-                return string.Create(CultureInfo.InvariantCulture, $"{mb:0.00} MB");
-            }
-
-            double gb = mb / 1024.0;
-            return string.Create(CultureInfo.InvariantCulture, $"{gb:0.00} GB");
-        }
+            => ExternalMiddlewareSessionService.FormatByteSize(bytes);
 
         public static string FormatDuration(double seconds)
-        {
-            if (seconds <= 0d || double.IsNaN(seconds) || double.IsInfinity(seconds))
-            {
-                return "-";
-            }
-
-            if (seconds < 1.0)
-            {
-                return string.Create(CultureInfo.InvariantCulture, $"{seconds:0.###} s");
-            }
-
-            var ts = TimeSpan.FromSeconds(seconds);
-            if (ts.TotalHours >= 1.0)
-            {
-                return string.Create(CultureInfo.InvariantCulture, $"{(int)ts.TotalHours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2}");
-            }
-
-            return string.Create(CultureInfo.InvariantCulture, $"{ts.Minutes:D2}:{ts.Seconds:D2}.{ts.Milliseconds / 100}");
-        }
+            => ExternalMiddlewareSessionService.FormatDuration(seconds);
 
         public static string FormatTimestamp(double seconds)
-        {
-            if (seconds <= 0d || double.IsNaN(seconds) || double.IsInfinity(seconds))
-            {
-                return "00:00.0";
-            }
-
-            var ts = TimeSpan.FromSeconds(seconds);
-            if (ts.TotalHours >= 1.0)
-            {
-                return string.Create(CultureInfo.InvariantCulture, $"{(int)ts.TotalHours:D2}:{ts.Minutes:D2}:{ts.Seconds:D2}");
-            }
-
-            return string.Create(CultureInfo.InvariantCulture, $"{ts.Minutes:D2}:{ts.Seconds:D2}.{ts.Milliseconds / 100}");
-        }
+            => ExternalMiddlewareSessionService.FormatTimestamp(seconds);
     }
 }
