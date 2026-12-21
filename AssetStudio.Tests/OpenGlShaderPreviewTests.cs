@@ -884,6 +884,60 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
         Assert.False(red.AsSpan().ContainsAnyExcept((byte)255));
     }
 
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    [InlineData(false, 8)]
+    public void ReportedTextureUnits_RenderEveryUnitThroughTheDriver(bool forceGl41, int extra)
+    {
+        using var device = new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: forceGl41);
+        using var context = device.EnterContextScope();
+        var limits = Assert.IsType<GlslTextureLimits>(device.TargetProfile.TextureLimits);
+        int regular = Math.Min(limits.Pixel, limits.Combined);
+        Assert.True(regular > 0);
+        int count = regular + extra;
+        _output.WriteLine($"GL {device.ContextCapabilities.Renderer}, pixel={limits.Pixel}, combined={limits.Combined}, bindless={limits.Bindless}");
+        const int size = 8;
+        var (vb, ib) = CreateFullscreenQuadBuffers(device);
+        var target = device.CreateTexture(new PreviewTextureDesc(size, size, PreviewTextureFormat.Rgba8Unorm,
+            PreviewTextureUsage.RenderTarget | PreviewTextureUsage.CopySource));
+        var sampler = device.CreateSampler(new PreviewSamplerDesc(FilterMode: 0, WrapMode: 1));
+        var description = new PreviewGraphicsPipelineDesc(
+            Vertex: new ShaderPreviewStage(TestDxbc.BuildFullscreenQuadVs(), [], []),
+            Fragment: new ShaderPreviewStage(DxbcTranspilerTests.CreateTextureAverageShader(count), [], []),
+            State: new ShaderPreviewState { Cull = ShaderPreviewCull.Off, ZTest = ShaderPreviewDepth.Off, ZWrite = false },
+            VertexAttributes: FullscreenQuadAttributes,
+            VertexStride: QuadVertexStride);
+        if (extra > 0 && !limits.Bindless)
+        {
+            Assert.Throws<NotSupportedException>(() => device.CreateGraphicsPipeline(description));
+            return;
+        }
+        var pipeline = device.CreateGraphicsPipeline(description);
+        device.ClearColor(target, NumericsVector4.Zero);
+        device.SetRenderPass(new PreviewRenderPassDesc(target, default, pipeline, 0, 0, size, size));
+        device.SetGeometry(vb, ib, QuadVertexStride, PreviewPrimitiveTopology.TriangleList);
+        device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, sampler);
+        for (int i = 0; i < count; i++)
+        {
+            byte[] color = [255, 0, (byte)(i == count - 1 ? 255 : 0), 255];
+            var tex = device.CreateTexture(new PreviewTextureDesc(1, 1, PreviewTextureFormat.Rgba8Unorm,
+                PreviewTextureUsage.ShaderResource), color, [new PreviewTextureSubresource(0, 4, 4, 4)]);
+            device.SetTexture(ShaderPreviewProgramKind.Pixel, i, tex);
+        }
+        device.DrawIndexed(6);
+        var pixels = device.ReadPixels(target, size, size, PreviewTextureFormat.Rgba8Unorm);
+        Assert.Equal(size * size * 4, pixels.Length);
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            Assert.Equal(255, pixels[i]);
+            Assert.Equal(0, pixels[i + 1]);
+            Assert.InRange(Math.Abs(pixels[i + 2] - 255f / count), 0f, 0.51f);
+            Assert.Equal(255, pixels[i + 3]);
+        }
+    }
+
     [Fact]
     public void DrawVertices_UsesBoundVertexStreamWithoutAnIndexBuffer()
     {
@@ -1295,6 +1349,40 @@ public sealed class OpenGlShaderPreviewTests(ITestOutputHelper output)
             device.Dispatch(2, 2, 1);
 
             return device.ReadPixels(outTex, w, h, PreviewTextureFormat.Rgba8Unorm);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RetiringBoundComputeBuffers_PreservesOtherBindingsAcrossDispatches(bool forceGl41Profile)
+    {
+        using var device = new OpenGlPreviewDevice(forceSoftware: null, forceGl41Profile: forceGl41Profile);
+        using var context = device.EnterContextScope();
+        var kernel = new ShaderPreviewComputeKernel("Test/Histogram", "CSHist",
+            new ShaderPreviewStage(TestDxbc.BuildTgsmHistogramComputeShader(), [], []), 16, 1, 1,
+            [new ShaderPreviewComputeOutput("_Bins", 0, null)]);
+        device.BindComputePipeline(device.CreateComputePipeline(new PreviewComputePipelineDesc(kernel)));
+        var input = device.CreateBuffer(new byte[128], PreviewBufferKind.StructuredShaderResource, structureStride: 4);
+        var output = device.CreateComputeBuffer(4, 4);
+        device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 0, input);
+        device.SetComputeOutput(0, output);
+        var memory = device.CaptureMemoryMetrics();
+        for (int i = 0; i < 4; i++)
+        {
+            var stale = device.CreateComputeBuffer(4, 4);
+            device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 1, stale);
+            device.SetComputeOutput(1, stale);
+            device.DestroyComputeBuffer(stale);
+            device.DestroyComputeBuffer(stale);
+            if (device.Capabilities.SupportsAppendBuffer)
+            {
+                var append = device.CreateAppendBuffer(4, 4);
+                device.SetStructuredBuffer(ShaderPreviewProgramKind.Compute, 2, append);
+                device.DestroyAppendBuffer(append);
+            }
+            Assert.Equal(memory, device.CaptureMemoryMetrics());
+            device.Dispatch(2, 1, 1);
         }
     }
 

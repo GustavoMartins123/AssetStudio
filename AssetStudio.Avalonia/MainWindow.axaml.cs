@@ -198,6 +198,11 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     }
     private int foregroundLazyLoadCount;
     private int _projectSessionTornDown;
+    internal static readonly TimeSpan GpuPresentationShutdownTimeout = TimeSpan.FromSeconds(5);
+    internal Task GpuPresentationShutdown { get; private set; } = Task.CompletedTask;
+    private bool _waitingForGpuShutdown;
+    private bool _gpuShutdownTimedOut;
+    private int _deferredGpuScopesReleased;
     private bool _scene3DCloseConfirmed;
     private bool _isReturningToProjectManager => _applicationLifecycleCoordinator?.IsReturningToProjectManager == true;
     private bool IsWindowClosingOrClosed => Volatile.Read(ref _projectSessionTornDown) != 0;
@@ -347,7 +352,6 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
                 compositionRoot.CreateOperationScope(category, title, projectSessionScope, detail, canCancel, ct));
         _loadingCoordinator = new ProjectLoadingCoordinator();
         _resourceLifetimeCoordinator = new ResourceLifetimeCoordinator(compositionRoot.UiDispatcher);
-        _resourceLifetimeCoordinator.TrackResource(_renderDeviceLease);
 
         Action<Action> dispatchToUi = action =>
         {
@@ -864,6 +868,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
 
         GetResourceLifetimeCoordinator().ExecuteUnifiedTeardown(this);
+        ScheduleDeferredGpuScopesRelease();
     }
 
     protected override void OnOpened(EventArgs e)
@@ -892,7 +897,89 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
 
         TeardownProjectSession();
+        if (!_gpuShutdownTimedOut && !GpuPresentationShutdown.IsCompleted)
+        {
+            // Keep the dispatcher alive for the compositor's in-flight update.
+            // Blocking here would prevent the producer from learning which
+            // binary semaphore the compositor consumed.
+            e.Cancel = true;
+            if (!_waitingForGpuShutdown)
+            {
+                _waitingForGpuShutdown = true;
+                _ = CloseAfterGpuPresentationAsync();
+            }
+        }
         base.OnClosing(e);
+    }
+
+    private async Task CloseAfterGpuPresentationAsync()
+    {
+        var shutdown = GpuPresentationShutdown;
+        if (!shutdown.IsCompleted)
+        {
+            var completed = await Task.WhenAny(shutdown, Task.Delay(GpuPresentationShutdownTimeout)).ConfigureAwait(true);
+            if (!ReferenceEquals(completed, shutdown))
+            {
+                _gpuShutdownTimedOut = true;
+                Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown; proceeding with window close.");
+            }
+        }
+        Dispatcher.UIThread.Post(Close);
+    }
+
+    private async Task ShutdownGpuPresentationAsync()
+    {
+        try
+        {
+            await Task.WhenAll(
+                CloseSceneGpuPresentationAsync(),
+                GLPreviewControl?.DisposeNativeMeshRendererAsync(finalTeardown: true) ?? Task.CompletedTask).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"GPU presentation shutdown failed: {ex.Message}");
+        }
+    }
+
+    private void ScheduleDeferredGpuScopesRelease()
+    {
+        var shutdown = GpuPresentationShutdown;
+        if (shutdown.IsCompleted)
+        {
+            ReleaseDeferredGpuScopes();
+            return;
+        }
+
+        _ = ReleaseDeferredGpuScopesAfterShutdownAsync(shutdown);
+    }
+
+    private async Task ReleaseDeferredGpuScopesAfterShutdownAsync(Task shutdown)
+    {
+        try
+        {
+            await Task.WhenAny(shutdown, Task.Delay(GpuPresentationShutdownTimeout)).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            ReleaseDeferredGpuScopes();
+        }
+    }
+
+    private void ReleaseDeferredGpuScopes()
+    {
+        if (Interlocked.Exchange(ref _deferredGpuScopesReleased, 1) != 0)
+        {
+            return;
+        }
+
+        try { _renderDeviceLease?.Dispose(); } catch { }
+        if (_ownsCompositionRoot)
+        {
+            try { _compositionRoot?.Dispose(); } catch { }
+        }
     }
 
     private async Task ConfirmScene3DSessionBeforeClosingAsync()
@@ -1098,7 +1185,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     ProjectSessionScope? IResourceLifetimeTeardownHost.ProjectSessionScope => _projectSessionScope;
     WorkspaceScope? IResourceLifetimeTeardownHost.WorkspaceScope => _workspaceScope;
     RenderDeviceScope? IResourceLifetimeTeardownHost.RenderDeviceScope => null;
-    ApplicationCompositionRoot? IResourceLifetimeTeardownHost.OwnedCompositionRoot => _ownsCompositionRoot ? _compositionRoot : null;
+    ApplicationCompositionRoot? IResourceLifetimeTeardownHost.OwnedCompositionRoot => null;
     void IResourceLifetimeTeardownHost.CancelAdditionalTeardownWork()
     {
         listSearchDebounce?.Cancel();
@@ -1122,8 +1209,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         TeardownWorkspaceTabs();
         ClearPreview();
         ClearMaterialShaderPreviewSession();
-        StopScene3DShaderView(synchronousDispose: true);
-        GLPreviewControl?.DisposeNativeMeshRenderer(finalTeardown: true);
+        GpuPresentationShutdown = ShutdownGpuPresentationAsync();
         ReleaseGlPreviewResources();
         TextureGLPreview?.Dispose();
         Interlocked.Exchange(ref _previewSurfaceHost, null)?.Dispose();

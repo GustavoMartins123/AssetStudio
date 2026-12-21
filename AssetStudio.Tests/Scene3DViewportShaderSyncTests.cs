@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using AssetStudio.Avalonia.Services.Viewport;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -418,7 +419,7 @@ public sealed class Scene3DViewportShaderSyncTests
             IsEnabled: true);
 
         var control = CreateScene3DControl(out var snapshot, out var vm, sceneLights: new[] { sunLight });
-        var freeCam = (FreeFlyCameraState)GetPrivateField(control, "sceneFreeCamera")!;
+        var freeCam = Assert.IsType<SceneViewportCamera>(GetPrivateField(control, "_camera")).Studio;
         freeCam.NearPlane = 0.05f;
         freeCam.FarPlane = 100000f; // Extreme far/near ratio where matrix M33+1 inversion loses precision.
 
@@ -624,7 +625,7 @@ public sealed class Scene3DViewportShaderSyncTests
     public void WalkModeEntry_PreservesActiveCameraImmediatelyInShaderView_AndShowCollidersActivatesOverlay()
     {
         var control = CreateScene3DControl(out _, out var vm);
-        var freeCam = (FreeFlyCameraState)GetPrivateField(control, "sceneFreeCamera")!;
+        var freeCam = Assert.IsType<SceneViewportCamera>(GetPrivateField(control, "_camera")).Studio;
         freeCam.Position = new NVector3(18.5f, 4.2f, -11.3f);
         freeCam.YawRadians = 0.72f;
         freeCam.PitchRadians = -0.18f;

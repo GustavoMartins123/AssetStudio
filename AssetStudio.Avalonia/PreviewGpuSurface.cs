@@ -15,81 +15,11 @@ using Avalonia.VisualTree;
 
 namespace AssetStudio.Avalonia;
 
-internal interface ID3D11PreviewSurfaceBackend
-{
-    bool IsReady { get; }
-    IImportedGpuResource ImportImage(IPlatformHandle handle, PlatformGraphicsExternalImageProperties properties);
-    Task UpdateWithKeyedMutexAsync(IImportedGpuResource image, uint acquireIndex, uint releaseIndex);
-    void SetVisualSize(double width, double height);
-    void SetVisualBounds(double offsetX, double offsetY, double width, double height);
-    void SetVisualOpacity(float opacity);
-    void DisposeSurface();
-}
-
 internal sealed class PreviewGpuSurface : IAsyncDisposable
 {
     private const string SharedTexture = KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle;
     private const int InitialSlotCapacity = 3;
 
-    private sealed class AvaloniaImportedD3D11Image(ICompositionImportedGpuImage inner) : IImportedGpuResource
-    {
-        public ICompositionImportedGpuImage Inner { get; } = inner;
-        public Task ImportCompleted => Inner.ImportCompleted;
-        public ValueTask DisposeAsync() => Inner.DisposeAsync();
-    }
-
-    private sealed class AvaloniaD3D11PreviewSurfaceBackend(
-        Control owner,
-        ICompositionGpuInterop interop,
-        CompositionDrawingSurface surface,
-        CompositionSurfaceVisual visual) : ID3D11PreviewSurfaceBackend
-    {
-        private ICompositionGpuInterop? _interop = interop;
-        private CompositionDrawingSurface? _surface = surface;
-        private CompositionSurfaceVisual? _visual = visual;
-
-        public bool IsReady => _interop is { IsLost: false } && _surface != null;
-
-        public IImportedGpuResource ImportImage(
-            IPlatformHandle handle,
-            PlatformGraphicsExternalImageProperties properties) =>
-            new AvaloniaImportedD3D11Image(
-                (_interop ?? throw new ObjectDisposedException(nameof(PreviewGpuSurface)))
-                    .ImportImage(handle, properties));
-
-        public Task UpdateWithKeyedMutexAsync(IImportedGpuResource image, uint acquireIndex, uint releaseIndex) =>
-            (_surface ?? throw new ObjectDisposedException(nameof(PreviewGpuSurface)))
-                .UpdateWithKeyedMutexAsync(((AvaloniaImportedD3D11Image)image).Inner, acquireIndex, releaseIndex);
-
-        public void SetVisualSize(double width, double height) => SetVisualBounds(0, 0, width, height);
-
-        public void SetVisualBounds(double offsetX, double offsetY, double width, double height)
-        {
-            if (_visual != null)
-            {
-                _visual.Offset = new Vector3D(offsetX, offsetY, 0);
-                _visual.Size = new Vector(width, height);
-            }
-        }
-
-        public void SetVisualOpacity(float opacity)
-        {
-            if (_visual != null)
-                _visual.Opacity = opacity;
-        }
-
-        public void DisposeSurface()
-        {
-            if (_visual != null && ElementComposition.GetElementChildVisual(owner) == _visual)
-                ElementComposition.SetElementChildVisual(owner, null);
-            if (_visual != null)
-                _visual.Surface = null;
-            _surface?.Dispose();
-            _visual = null;
-            _surface = null;
-            _interop = null;
-        }
-    }
 
     private readonly Control? _owner;
     private readonly Func<(double Width, double Height)>? _boundsProvider;
@@ -100,11 +30,13 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
     private VulkanCompositionSurface? _vulkan;
     private Task _update = Task.CompletedTask;
     private readonly SemaphoreSlim _presentGate = new(1, 1);
-    private readonly object _staleDisposalSync = new();
-    private readonly List<Task> _pendingStaleDisposals = new();
+    private readonly CompositionResourceRetirement _retirement = new();
+    private readonly object _initLock = new();
     private ShaderPreviewBackendKind? _backendKind;
     private bool _sizeHandlerAttached;
     private bool _disposed;
+    private Task? _disposal;
+    private Task? _initialization;
     private double _lastVisualOffsetX = double.NaN;
     private double _lastVisualOffsetY = double.NaN;
     private double _lastVisualWidth = -1;
@@ -157,7 +89,58 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         }
     }
 
-    internal async Task InitializeAsync(ShaderPreviewBackendKind backend)
+    internal Task InitializeAsync(ShaderPreviewBackendKind backend)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        lock (_initLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_initialization != null)
+            {
+                if (_backendKind != backend)
+                    throw new InvalidOperationException("A composition surface is bound to one graphics device.");
+                return _initialization;
+            }
+            _backendKind = backend;
+            Task? initTask = null;
+            initTask = RunInitializeAsync(backend, () => initTask);
+            if (!initTask.IsFaulted && !initTask.IsCanceled)
+            {
+                _initialization = initTask;
+            }
+            else
+            {
+                _initialization = null;
+                _backendKind = null;
+                AdapterLuid = null;
+            }
+            return initTask;
+        }
+    }
+
+    private async Task RunInitializeAsync(ShaderPreviewBackendKind backend, Func<Task?> getSelf)
+    {
+        try
+        {
+            await InitializeCoreAsync(backend).ConfigureAwait(true);
+        }
+        catch
+        {
+            lock (_initLock)
+            {
+                var self = getSelf();
+                if (self == null || ReferenceEquals(_initialization, self))
+                {
+                    _initialization = null;
+                    _backendKind = null;
+                    AdapterLuid = null;
+                }
+            }
+            throw;
+        }
+    }
+
+    private async Task InitializeCoreAsync(ShaderPreviewBackendKind backend)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_owner == null || !_owner.IsAttachedToVisualTree()) throw new InvalidOperationException("The GPU preview is detached.");
@@ -165,7 +148,6 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         {
             var vulkan = new VulkanCompositionSurface(_owner);
             _vulkan = vulkan;
-            _backendKind = backend;
             try
             {
                 await vulkan.InitializeAsync().ConfigureAwait(true);
@@ -177,7 +159,6 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 if (ReferenceEquals(_vulkan, vulkan))
                 {
                     _vulkan = null;
-                    _backendKind = null;
                     AdapterLuid = null;
                 }
                 await vulkan.DisposeAsync().ConfigureAwait(true);
@@ -192,30 +173,43 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             ?? throw new InvalidOperationException("The preview has no compositor.");
         var interop = await compositor.TryGetCompositionGpuInterop();
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (interop == null || !interop.SupportedImageHandleTypes.Contains(SharedTexture) ||
+        if (!_owner.IsAttachedToVisualTree() || ElementComposition.GetElementVisual(_owner)?.Compositor != compositor)
+            throw new InvalidOperationException("The preview owner changed during initialization.");
+        if (interop == null || interop.IsLost || !interop.SupportedImageHandleTypes.Contains(SharedTexture) ||
             !interop.GetSynchronizationCapabilities(SharedTexture).HasFlag(CompositionGpuImportedImageSynchronizationCapabilities.KeyedMutex))
             throw new NotSupportedException("The compositor cannot import a synchronized Direct3D 11 texture.");
 
         if (interop.DeviceLuid is { Length: 8 } luid && BitConverter.ToInt64(luid) is not 0)
             AdapterLuid = BitConverter.ToInt64(luid);
-        _backendKind = backend;
-        var surface = compositor.CreateDrawingSurface();
         var visual = compositor.CreateSurfaceVisual();
-        visual.Surface = surface;
+        var surface = compositor.CreateDrawingSurface();
         _d3d11Backend = new AvaloniaD3D11PreviewSurfaceBackend(_owner, interop, surface, visual);
-        _lastVisualOffsetX = double.NaN;
-        _lastVisualOffsetY = double.NaN;
-        _lastVisualWidth = -1;
-        _lastVisualHeight = -1;
-        _presentedPixelWidth = 0;
-        _presentedPixelHeight = 0;
-        _presentedSettledWidth = 0;
-        _presentedSettledHeight = 0;
-        _lastVisible = null;
-        _owner.SizeChanged += Owner_SizeChanged;
-        _sizeHandlerAttached = true;
-        Resize();
-        ElementComposition.SetElementChildVisual(_owner, visual);
+        try
+        {
+            visual.Surface = surface;
+            _lastVisualOffsetX = double.NaN;
+            _lastVisualOffsetY = double.NaN;
+            _lastVisualWidth = -1;
+            _lastVisualHeight = -1;
+            _presentedPixelWidth = 0;
+            _presentedPixelHeight = 0;
+            _presentedSettledWidth = 0;
+            _presentedSettledHeight = 0;
+            _lastVisible = null;
+            _owner.SizeChanged += Owner_SizeChanged;
+            _sizeHandlerAttached = true;
+            Resize();
+            ElementComposition.SetElementChildVisual(_owner, visual);
+        }
+        catch
+        {
+            if (_sizeHandlerAttached) _owner.SizeChanged -= Owner_SizeChanged;
+            _sizeHandlerAttached = false;
+            _d3d11Backend.DisposeSurface();
+            _d3d11Backend = null;
+            AdapterLuid = null;
+            throw;
+        }
     }
 
     private void Owner_SizeChanged(object? sender, SizeChangedEventArgs e) => Resize();
@@ -430,13 +424,13 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 try
                 {
                     await imported.ImportCompleted.ConfigureAwait(true);
+                    ObjectDisposedException.ThrowIf(_disposed, this);
                 }
                 catch
                 {
-                    try { await imported.DisposeAsync().ConfigureAwait(true); } catch { }
+                    _retirement.Retire(imported);
                     throw;
                 }
-                ObjectDisposedException.ThrowIf(_disposed, this);
                 _images[slot] = image = (handle, width, height, imported);
                 if (startEpoch != _visibilityEpoch || (isCurrent != null && !isCurrent()) || (isSuperseded != null && isSuperseded()))
                 {
@@ -453,9 +447,9 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             }
             _presentedRenderScaling = GetCurrentRenderScaling();
             Resize();
-            _update = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
             try
             {
+                _update = backend.UpdateWithKeyedMutexAsync(image.Image!, 0, 0);
                 await _update.ConfigureAwait(true);
             }
             catch
@@ -470,7 +464,9 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
                 throw;
             }
 
-            bool stillCurrent = startEpoch == _visibilityEpoch && (isCurrent == null || isCurrent());
+            // Newer frames may be queued during the keyed-mutex update. Once submitted,
+            // a frame stays valid until its scene or surface is retired.
+            bool stillCurrent = !_disposed && startEpoch == _visibilityEpoch && (isCurrent == null || isCurrent());
             if (stillCurrent)
             {
                 SetVisible(true);
@@ -480,79 +476,15 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         }
         finally
         {
-            _presentGate.Release();
-            if (detachedStale is { Count: > 0 })
-            {
-                ScheduleStaleDisposals(detachedStale);
-            }
-        }
-    }
-
-    private void ScheduleStaleDisposals(List<IImportedGpuResource> staleResources)
-    {
-        List<Task>? asyncTasks = null;
-        for (int i = 0; i < staleResources.Count; i++)
-        {
             try
             {
-                var vt = staleResources[i].DisposeAsync();
-                if (!vt.IsCompletedSuccessfully)
-                {
-                    asyncTasks ??= new List<Task>(staleResources.Count);
-                    asyncTasks.Add(vt.AsTask());
-                }
+                if (detachedStale != null)
+                    foreach (var stale in detachedStale) _retirement.Retire(stale);
             }
-            catch
+            finally
             {
+                _presentGate.Release();
             }
-        }
-
-        if (asyncTasks is not { Count: > 0 })
-        {
-            return;
-        }
-
-        Task combined = Task.WhenAll(asyncTasks);
-        lock (_staleDisposalSync)
-        {
-            _pendingStaleDisposals.Add(combined);
-        }
-
-        _ = combined.ContinueWith(
-            static (completed, state) =>
-            {
-                _ = completed.Exception;
-                var self = (PreviewGpuSurface)state!;
-                lock (self._staleDisposalSync)
-                {
-                    self._pendingStaleDisposals.Remove(completed);
-                }
-            },
-            this,
-            CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-    }
-
-    private async Task DrainPendingStaleDisposalsAsync()
-    {
-        Task[]? pending;
-        lock (_staleDisposalSync)
-        {
-            if (_pendingStaleDisposals.Count == 0)
-            {
-                return;
-            }
-            pending = _pendingStaleDisposals.ToArray();
-            _pendingStaleDisposals.Clear();
-        }
-
-        try
-        {
-            await Task.WhenAll(pending).ConfigureAwait(true);
-        }
-        catch
-        {
         }
     }
 
@@ -586,20 +518,20 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
             {
                 var image = _images[slot].Image;
                 _images[slot] = default;
-                if (image != null) await image.DisposeAsync().ConfigureAwait(true);
+                _retirement.Retire(image);
             }
+            await _retirement.DrainAsync().ConfigureAwait(true);
         }
         finally
         {
             _presentGate.Release();
         }
-
-        await DrainPendingStaleDisposalsAsync().ConfigureAwait(true);
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => new(_disposal ??= DisposeCoreAsync());
+
+    private async Task DisposeCoreAsync()
     {
-        if (_disposed) return;
         _disposed = true;
         if (_sizeHandlerAttached && _owner != null)
         {
@@ -611,7 +543,11 @@ internal sealed class PreviewGpuSurface : IAsyncDisposable
         {
             _d3d11Backend?.DisposeSurface();
             _d3d11Backend = null;
-            _backendKind = null;
+            lock (_initLock)
+            {
+                _initialization = null;
+                _backendKind = null;
+            }
             _lastVisualOffsetX = double.NaN;
             _lastVisualOffsetY = double.NaN;
             _lastVisualWidth = -1;

@@ -1,0 +1,336 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
+using Mat4 = System.Numerics.Matrix4x4;
+using Vec2 = System.Numerics.Vector2;
+using Vec3 = System.Numerics.Vector3;
+using Vec4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal sealed partial class D3D11ShaderPreviewRenderer
+{
+    internal sealed partial class SceneRenderer
+    {
+        private const int HdrpAutoExpSize128 = 128;
+        private const int HdrpAutoExpSize32 = 32;
+        private const int HdrpAutoExpSize8 = 8;
+
+        // --- 4-Pass GPU Auto-Exposure ---
+        private GpuTextureHandle _expMeter128;
+        private GpuTextureHandle _expMeter32;
+        private GpuTextureHandle _expMeter8;
+        private sealed class CameraExposureHistory
+        {
+            public GpuTextureHandle Texture;
+            public Scene3DHdrpExposureMode Mode;
+            public Vec3 Eye;
+            public Vec3 Forward;
+            public bool Valid;
+        }
+
+        private Dictionary<Scene3DAssetRef, CameraExposureHistory>? _exposureHistories;
+        private CameraExposureHistory? _activeExposureHistory;
+        private GpuTextureHandle _hdrpNeutralAutoExpTex;
+        private GpuGraphicsPipelineHandle _hdrpAutoExpDown128Pipeline;
+        private GpuGraphicsPipelineHandle _hdrpAutoExpReducePipeline;
+        private GpuGraphicsPipelineHandle _hdrpAutoExpResolvePipeline;
+        private GpuBufferHandle _hdrpAutoExpMeterCb;
+        private GpuBufferHandle _hdrpAutoExpReduceCb;
+        private GpuBufferHandle _hdrpAutoExpResolveCb;
+        private bool _hdrpAutoExpResourcesInitialized;
+        private float _hdrpAutoExpLastTime;
+
+        private static bool IsHdrpAutoExposureActive(SceneFrameContext frameCtx) =>
+            frameCtx.IsHdrpScene
+            && frameCtx.HasHdrpVolumeState
+            && frameCtx.HdrpVolumeState.Exposure.Mode is Scene3DHdrpExposureMode.Automatic or Scene3DHdrpExposureMode.AutomaticHistogram;
+
+        private GpuTextureHandle EnsureHdrpNeutralAutoExpTexture()
+        {
+            if (_hdrpNeutralAutoExpTex.IsValid)
+            {
+                return _hdrpNeutralAutoExpTex;
+            }
+
+            Span<float> neutral = [1f, 1f, 1f, 0f];
+            var sub = new PreviewTextureSubresource(0, 16, 16, 16);
+            _hdrpNeutralAutoExpTex = _device.CreateTexture(
+                new PreviewTextureDesc(
+                    Width: 1,
+                    Height: 1,
+                    Format: PreviewTextureFormat.Rgba32Float,
+                    Usage: PreviewTextureUsage.ShaderResource,
+                    MipLevels: 1,
+                    ArraySize: 1),
+                MemoryMarshal.AsBytes(neutral),
+                [sub]);
+            return _hdrpNeutralAutoExpTex;
+        }
+
+        // Automatic exposure
+
+        private void EnsureHdrpAutoExposureResources()
+        {
+            EnsureFullscreenPostPipelines();
+            if (_hdrpAutoExpResourcesInitialized)
+            {
+                return;
+            }
+
+            _expMeter128 = _device.CreateTexture(new PreviewTextureDesc(
+                Width: HdrpAutoExpSize128,
+                Height: HdrpAutoExpSize128,
+                Format: PreviewTextureFormat.Rgba32Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            _expMeter32 = _device.CreateTexture(new PreviewTextureDesc(
+                Width: HdrpAutoExpSize32,
+                Height: HdrpAutoExpSize32,
+                Format: PreviewTextureFormat.Rgba32Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+            _expMeter8 = _device.CreateTexture(new PreviewTextureDesc(
+                Width: HdrpAutoExpSize8,
+                Height: HdrpAutoExpSize8,
+                Format: PreviewTextureFormat.Rgba32Float,
+                Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource));
+
+            var fsState = new ShaderPreviewState
+            {
+                Cull = ShaderPreviewCull.Off,
+                ZTest = ShaderPreviewDepth.Always,
+                ZWrite = false,
+                Blend = false
+            };
+            var fsVs = SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.FullscreenVs);
+            _hdrpAutoExpDown128Pipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: fsVs,
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpAutoExpDown128Ps),
+                State: fsState,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+            _hdrpAutoExpReducePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: fsVs,
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpAutoExpReducePs),
+                State: fsState,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+            _hdrpAutoExpResolvePipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                Vertex: fsVs,
+                Fragment: SceneRendererBuiltinShaders.CreateStage(SceneRendererBuiltinShaders.HdrpAutoExpResolvePs),
+                State: fsState,
+                VertexAttributes: SceneRendererBuiltinShaders.FullscreenVertexAttributes,
+                VertexStride: 0));
+
+            _hdrpAutoExpMeterCb = _device.CreateBuffer<HdrpAutoExpMeterCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpAutoExpReduceCb = _device.CreateBuffer<HdrpAutoExpReduceCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpAutoExpResolveCb = _device.CreateBuffer<HdrpAutoExpResolveCb>([default], PreviewBufferKind.Constant, mutable: true);
+            _hdrpAutoExpResourcesInitialized = true;
+        }
+
+        private void PrepareHdrpAutoExposureFrame(SceneFrameContext frameCtx)
+        {
+            var camera = frameCtx.SceneLighting?.Camera?.Source ?? Scene3DAssetRef.Empty;
+            if (!IsHdrpAutoExposureActive(frameCtx))
+            {
+                frameCtx.HdrpAutoExposureActive = false;
+                frameCtx.HdrpAutoExposureSnapImmediate = false;
+                frameCtx.HdrpAutoExposureDeltaTime = 0f;
+                frameCtx.HdrpAutoExposureStateTex = default;
+                if (_exposureHistories != null && _exposureHistories.TryGetValue(camera, out var inactive))
+                    inactive.Valid = false;
+                _activeExposureHistory = null;
+                _hdrpAutoExpLastTime = frameCtx.Time;
+                UpdateHdrpExposureTexture(frameCtx.HdrpExposureMultiplier, frameCtx.HdrpInverseExposureMultiplier);
+                return;
+            }
+
+            _exposureHistories ??= new();
+            if (!_exposureHistories.TryGetValue(camera, out var history))
+            {
+                history = new CameraExposureHistory
+                {
+                    Texture = _device.CreateTexture(new PreviewTextureDesc(
+                        Width: 1, Height: 1, Format: PreviewTextureFormat.Rgba32Float,
+                        Usage: PreviewTextureUsage.RenderTarget | PreviewTextureUsage.ShaderResource | PreviewTextureUsage.CopySource))
+                };
+                _exposureHistories.Add(camera, history);
+            }
+            var exp = frameCtx.HdrpVolumeState.Exposure;
+            var camForward = NormalizeDirectionOrDefault(
+                new Vec3(-frameCtx.View.M13, -frameCtx.View.M23, -frameCtx.View.M33),
+                Vec3.UnitZ);
+            // Unity advances the selected camera by one frame, excluding the time it was inactive.
+            float dt = float.IsFinite(frameCtx.Time) && float.IsFinite(_hdrpAutoExpLastTime)
+                ? (frameCtx.Time - _hdrpAutoExpLastTime)
+                : 0f;
+
+            bool snapImmediate = !history.Valid
+                || history.Mode != exp.Mode
+                || exp.AdaptationMode == 0
+                || dt <= 0f
+                || Vec3.DistanceSquared(frameCtx.Eye, history.Eye) > 4.0f
+                || Vec3.Dot(camForward, history.Forward) < 0.85f;
+
+            frameCtx.HdrpAutoExposureActive = true;
+            frameCtx.HdrpAutoExposureSnapImmediate = snapImmediate;
+            frameCtx.HdrpAutoExposureDeltaTime = snapImmediate ? 0f : Math.Clamp(dt, 1e-4f, 0.25f);
+            frameCtx.HdrpAutoExposureStateTex = default;
+
+            EnsureHdrpExposureTexture();
+            if (snapImmediate)
+            {
+                // On frame 0 / camera cut / static time, seed _hdrpExposureTexture with deterministic midpoint EV.
+                UpdateHdrpExposureTexture(frameCtx.HdrpExposureMultiplier, frameCtx.HdrpInverseExposureMultiplier);
+            }
+            else if (history != _activeExposureHistory)
+            {
+                _device.CopySubresource(history.Texture, 0, 0, _hdrpExposureTexture, 0, 0);
+                _hdrpExposureLastValue = float.NaN;
+            }
+            _activeExposureHistory = history;
+        }
+
+        private void RenderHdrpAutoExposure(SceneFrameContext frameCtx)
+        {
+            if (!frameCtx.HdrpAutoExposureActive)
+            {
+                return;
+            }
+
+            EnsureHdrpAutoExposureResources();
+            EnsureHdrpExposureTexture();
+
+            var exp = frameCtx.HdrpVolumeState.Exposure;
+            float lo = MathF.Min(exp.LimitMin, exp.LimitMax);
+            float hi = MathF.Max(exp.LimitMin, exp.LimitMax);
+            bool histogram = exp.Mode == Scene3DHdrpExposureMode.AutomaticHistogram;
+            float calibrationK = HdrpVolumeSettings.ComputeExposureCalibrationK(exp.TargetMidGray);
+
+            var procCenter = (exp.ProceduralRadii.X > 1e-4f || exp.ProceduralRadii.Y > 1e-4f)
+                ? exp.ProceduralCenter
+                : new Vec2(0.5f, 0.5f);
+            var procRadii = new Vec2(
+                exp.ProceduralRadii.X > 1e-4f ? exp.ProceduralRadii.X : 0.3f,
+                exp.ProceduralRadii.Y > 1e-4f ? exp.ProceduralRadii.Y : 0.3f);
+
+            // Meter scene luminance in EV100 before spatial or percentile reduction.
+            var meterCb = new HdrpAutoExpMeterCb
+            {
+                MeterParams = new Vec4(Math.Clamp(exp.MeteringMode, 0, 3), calibrationK, histogram ? 1f : 0f, Math.Clamp(exp.ProceduralSoftness, 0.001f, 1f)),
+                SrcTexelSize = new Vec4(1f / frameCtx.Width, 1f / frameCtx.Height, lo, hi),
+                ProceduralMask = new Vec4(procCenter.X, procCenter.Y, procRadii.X, procRadii.Y)
+            };
+            _device.UpdateBuffer<HdrpAutoExpMeterCb>(_hdrpAutoExpMeterCb, [meterCb]);
+
+            _device.ClearBindings();
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _expMeter128,
+                DepthTarget: default,
+                Pipeline: _hdrpAutoExpDown128Pipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: HdrpAutoExpSize128,
+                ViewportHeight: HdrpAutoExpSize128));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpAutoExpMeterCb.Slot, _hdrpAutoExpMeterCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _target);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _hdrpExposureTexture);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+
+            // Histogram rows hold 128 bins packed four per pixel. Average mode reduces weighted EV instead.
+            var red128Cb = new HdrpAutoExpReduceCb { SrcInvSize = new Vec4(1f / HdrpAutoExpSize128, 1f / HdrpAutoExpSize128, histogram ? 1f : 0f, 0f) };
+            _device.UpdateBuffer<HdrpAutoExpReduceCb>(_hdrpAutoExpReduceCb, [red128Cb]);
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _expMeter32,
+                DepthTarget: default,
+                Pipeline: _hdrpAutoExpReducePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: HdrpAutoExpSize32,
+                ViewportHeight: HdrpAutoExpSize32));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpAutoExpReduceCb.Slot, _hdrpAutoExpReduceCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _expMeter128);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+
+            // Sum histogram rows or reduce the average mode to 8 x 8.
+            var red32Cb = new HdrpAutoExpReduceCb { SrcInvSize = new Vec4(1f / HdrpAutoExpSize32, 1f / HdrpAutoExpSize32, histogram ? 2f : 0f, 0f) };
+            _device.UpdateBuffer<HdrpAutoExpReduceCb>(_hdrpAutoExpReduceCb, [red32Cb]);
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: _expMeter8,
+                DepthTarget: default,
+                Pipeline: _hdrpAutoExpReducePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: HdrpAutoExpSize8,
+                ViewportHeight: HdrpAutoExpSize8));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpAutoExpReduceCb.Slot, _hdrpAutoExpReduceCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _expMeter32);
+            _device.SetSampler(ShaderPreviewProgramKind.Pixel, 0, _fallbackLinearClampSampler);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+
+            // Resolve percentiles, compensate, adapt, then clamp the final EV.
+            var history = _activeExposureHistory ?? throw new InvalidOperationException("Missing camera exposure history.");
+            GpuTextureHandle dstState = history.Texture;
+
+            float lensAtten = float.IsFinite(exp.LensAttenuation) && exp.LensAttenuation > 0f
+                ? exp.LensAttenuation
+                : HdrpVolumeSettings.ImperfectLensAttenuation;
+            float histLow = Math.Clamp(exp.HistogramLowPercent * 0.01f, 0f, 1f);
+            float histHigh = Math.Clamp(MathF.Max(exp.HistogramHighPercent, exp.HistogramLowPercent) * 0.01f, histLow, 1f);
+            var resolveCb = new HdrpAutoExpResolveCb
+            {
+                Params0 = new Vec4(
+                    histogram ? 1f : 0f,
+                    lo,
+                    hi,
+                    float.IsFinite(exp.Compensation) ? exp.Compensation : 0f),
+                Params1 = new Vec4(calibrationK, lensAtten, histLow, histHigh),
+                Params2 = new Vec4(
+                    frameCtx.HdrpAutoExposureSnapImmediate ? 1f : 0f,
+                    frameCtx.HdrpAutoExposureDeltaTime,
+                    MathF.Max(0f, exp.AdaptationSpeedDarkToLight),
+                    MathF.Max(0f, exp.AdaptationSpeedLightToDark))
+            };
+            _device.UpdateBuffer<HdrpAutoExpResolveCb>(_hdrpAutoExpResolveCb, [resolveCb]);
+
+            _device.SetRenderPass(new PreviewRenderPassDesc(
+                ColorTarget: dstState,
+                DepthTarget: default,
+                Pipeline: _hdrpAutoExpResolvePipeline,
+                ViewportX: 0,
+                ViewportY: 0,
+                ViewportWidth: 1,
+                ViewportHeight: 1));
+            _device.SetTopology(PreviewPrimitiveTopology.TriangleList);
+            _device.SetConstantBuffer(ShaderPreviewProgramKind.Pixel, HdrpAutoExpResolveCb.Slot, _hdrpAutoExpResolveCb);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 0, _expMeter8);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 1, _hdrpExposureTexture);
+            _device.SetTexture(ShaderPreviewProgramKind.Pixel, 2, _hdrpExposureTexture);
+            _device.DrawVertices(3);
+            _device.ClearBindings();
+
+            // GPU-only copy so next frame's pre-exposure begins already converged (0 CPU readbacks, 0 stalls).
+            _device.CopySubresource(dstState, 0, 0, _hdrpExposureTexture, 0, 0);
+            _hdrpExposureLastValue = float.NaN;
+            frameCtx.HdrpAutoExposureStateTex = dstState;
+
+            history.Valid = true;
+            history.Mode = exp.Mode;
+            history.Eye = frameCtx.Eye;
+            history.Forward = NormalizeDirectionOrDefault(
+                new Vec3(-frameCtx.View.M13, -frameCtx.View.M23, -frameCtx.View.M33),
+                Vec3.UnitZ);
+            _hdrpAutoExpLastTime = frameCtx.Time;
+        }
+    }
+}

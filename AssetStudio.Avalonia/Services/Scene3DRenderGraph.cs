@@ -314,14 +314,14 @@ internal readonly struct RenderGraphExecutionContext
 
 internal sealed class Scene3DRenderGraph : IDisposable
 {
-    private enum ResourceKind : byte
+    internal enum ResourceKind : byte
     {
         Imported = 0,
         Transient = 1,
         Persistent = 2
     }
 
-    private struct LogicalResource
+    internal struct LogicalResource
     {
         public string Name;
         public ResourceKind Kind;
@@ -337,7 +337,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
         public bool IsLive;
     }
 
-    private struct LogicalBufferResource
+    internal struct LogicalBufferResource
     {
         public string Name;
         public ResourceKind Kind;
@@ -354,77 +354,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
         public bool IsLive;
     }
 
-    private struct PhysicalTransientSlot
-    {
-        public RenderGraphTextureDesc Desc;
-        public GpuTextureHandle Handle;
-        public long EstimatedBytes;
-        public int LastAssignedPass;
-        public int LastUsedFrameId;
-        public bool UsedThisFrame;
-        public bool Released;
-    }
-
-    private struct PhysicalTransientBufferSlot
-    {
-        public RenderGraphBufferDesc Desc;
-        public GpuComputeBufferHandle ComputeHandle;
-        public GpuIndirectBufferHandle IndirectHandle;
-        public GpuBufferHandle GpuHandle;
-        public GpuAppendBufferHandle AppendHandle;
-        public long EstimatedBytes;
-        public int LastAssignedPass;
-        public int LastUsedFrameId;
-        public bool UsedThisFrame;
-        public bool Released;
-    }
-
-    private sealed class PersistentTextureEntry
-    {
-        public string Name;
-        public RenderGraphTextureDesc Desc;
-        public GpuTextureHandle Handle;
-        public long EstimatedBytes;
-        public int LastUsedFrameId;
-
-        public PersistentTextureEntry(string name, RenderGraphTextureDesc desc, GpuTextureHandle handle)
-        {
-            Name = name;
-            Desc = desc;
-            Handle = handle;
-            EstimatedBytes = desc.EstimateBytes();
-        }
-    }
-
-    private sealed class PersistentBufferEntry
-    {
-        public string Name;
-        public RenderGraphBufferDesc Desc;
-        public GpuComputeBufferHandle ComputeHandle;
-        public GpuIndirectBufferHandle IndirectHandle;
-        public GpuBufferHandle GpuHandle;
-        public GpuAppendBufferHandle AppendHandle;
-        public long EstimatedBytes;
-        public int LastUsedFrameId;
-
-        public PersistentBufferEntry(string name, RenderGraphBufferDesc desc)
-        {
-            Name = name;
-            Desc = desc;
-            EstimatedBytes = desc.EstimateBytes();
-        }
-
-        public bool IsValid => Desc.Kind switch
-        {
-            Scene3DGraphBufferKind.ComputeStructured => ComputeHandle.IsValid,
-            Scene3DGraphBufferKind.IndirectArgs => IndirectHandle.IsValid,
-            Scene3DGraphBufferKind.VertexOrStructured => GpuHandle.IsValid,
-            Scene3DGraphBufferKind.AppendConsume => AppendHandle.IsValid,
-            _ => false
-        };
-    }
-
-    private struct PassRecord
+    internal struct PassRecord
     {
         public string Name;
         public Scene3DRenderGraphPassKind Kind;
@@ -443,7 +373,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
         public object? State;
     }
 
-    private struct TrackedResourceState
+    internal struct TrackedResourceState
     {
         public int LastPassIndex;
         public Scene3DRenderGraphPassKind LastPassKind;
@@ -457,10 +387,6 @@ internal sealed class Scene3DRenderGraph : IDisposable
     private readonly IShaderPreviewDevice _device;
     private readonly List<LogicalResource> _logicalResources = new(32);
     private readonly List<LogicalBufferResource> _logicalBuffers = new(32);
-    private readonly List<PhysicalTransientSlot> _transientPool = new(16);
-    private readonly List<PhysicalTransientBufferSlot> _transientBufferPool = new(16);
-    private readonly Dictionary<string, PersistentTextureEntry> _persistentTextures = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, PersistentBufferEntry> _persistentBuffers = new(StringComparer.Ordinal);
     private readonly List<PassRecord> _passes = new(16);
     private readonly List<Scene3DGraphResourceAccess> _passAccesses = new(64);
     private readonly List<Scene3DGraphBarrier> _compiledBarriers = new(64);
@@ -468,11 +394,11 @@ internal sealed class Scene3DRenderGraph : IDisposable
     private readonly List<TrackedResourceState> _textureSubresourceStates = new(64);
     private readonly List<TrackedResourceState> _bufferStates = new(32);
     private readonly List<GpuBarrierTransition> _barrierDispatchScratch = new(16);
-    private readonly List<int> _transientOrderScratch = new(32);
-    private readonly List<string> _pruneScratch = new(8);
     private VulkanComputeQueueTopology _vulkanQueueTopology;
     private bool _hasExplicitVulkanTopology;
-    private int _frameId;
+    private readonly RenderGraphResourcePool _pool;
+    private readonly RenderGraphBarrierPlanner _barriers;
+    private readonly RenderGraphPassAnalysis _analysis;
     private int _eliminatedCopiesThisFrame;
     private bool _compiled;
     private bool _disposed;
@@ -480,6 +406,9 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public Scene3DRenderGraph(IShaderPreviewDevice device)
     {
         _device = device ?? throw new ArgumentNullException(nameof(device));
+        _pool = new(device, _logicalResources, _logicalBuffers);
+        _barriers = new(_logicalResources, _passes, _compiledBarriers, _compiledSyncPoints, _textureSubresourceStates, _bufferStates);
+        _analysis = new(_logicalResources, _logicalBuffers, _passes, _passAccesses, _compiledBarriers, _compiledSyncPoints);
         _vulkanQueueTopology = new VulkanComputeQueueTopology(
             GraphicsQueueFamilyIndex: 0u,
             DedicatedComputeQueueFamilyIndex: null,
@@ -496,38 +425,8 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public int PassCount => _passes.Count;
     public bool AutoApplyD3D11HazardUnbinds { get; set; } = true;
 
-    public int PhysicalPoolCount
-    {
-        get
-        {
-            int count = 0;
-            for (int i = 0; i < _transientPool.Count; i++)
-            {
-                if (!_transientPool[i].Released && _transientPool[i].Handle.IsValid)
-                {
-                    count++;
-                }
-            }
-            return count;
-        }
-    }
-
-    public int PhysicalBufferPoolCount
-    {
-        get
-        {
-            int count = 0;
-            for (int i = 0; i < _transientBufferPool.Count; i++)
-            {
-                var slot = _transientBufferPool[i];
-                if (!slot.Released && IsBufferSlotValid(in slot))
-                {
-                    count++;
-                }
-            }
-            return count;
-        }
-    }
+    public int PhysicalPoolCount => _pool.PhysicalPoolCount;
+    public int PhysicalBufferPoolCount => _pool.PhysicalBufferPoolCount;
 
     public void ConfigureVulkanQueueTopology(VulkanComputeQueueTopology topology)
     {
@@ -538,7 +437,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
     public void BeginFrame()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _frameId++;
+        _pool.BeginFrame();
         _logicalResources.Clear();
         _logicalBuffers.Clear();
         _passes.Clear();
@@ -589,38 +488,8 @@ internal sealed class Scene3DRenderGraph : IDisposable
         return new RenderGraphResourceHandle(idx);
     }
 
-    public RenderGraphResourceHandle GetOrCreatePersistentTexture(string name, RenderGraphTextureDesc desc, out bool wasRecreated)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_persistentTextures.TryGetValue(name, out var existing))
-        {
-            if (existing.Desc == desc && existing.Handle.IsValid)
-            {
-                existing.LastUsedFrameId = _frameId;
-                wasRecreated = false;
-                return RegisterPersistentLogical(name, desc, existing.Handle);
-            }
-
-            if (existing.Handle.IsValid)
-            {
-                _device.DestroyTexture(existing.Handle);
-            }
-
-            var recreated = _device.CreateTexture(desc.ToPreviewDesc());
-            existing.Desc = desc;
-            existing.Handle = recreated;
-            existing.EstimatedBytes = desc.EstimateBytes();
-            existing.LastUsedFrameId = _frameId;
-            wasRecreated = true;
-            return RegisterPersistentLogical(name, desc, recreated);
-        }
-
-        var handle = _device.CreateTexture(desc.ToPreviewDesc());
-        var entry = new PersistentTextureEntry(name, desc, handle) { LastUsedFrameId = _frameId };
-        _persistentTextures[name] = entry;
-        wasRecreated = true;
-        return RegisterPersistentLogical(name, desc, handle);
-    }
+    public RenderGraphResourceHandle GetOrCreatePersistentTexture(string name, RenderGraphTextureDesc desc, out bool wasRecreated) =>
+        _pool.GetOrCreatePersistentTexture(name, desc, out wasRecreated);
 
     public Scene3DGraphBufferHandle ImportComputeBuffer(string name, GpuComputeBufferHandle handle, RenderGraphBufferDesc desc)
     {
@@ -716,72 +585,20 @@ internal sealed class Scene3DRenderGraph : IDisposable
         return new Scene3DGraphBufferHandle(idx);
     }
 
-    public Scene3DGraphBufferHandle GetOrCreatePersistentBuffer(string name, RenderGraphBufferDesc desc, out bool wasRecreated)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_persistentBuffers.TryGetValue(name, out var existing))
-        {
-            if (existing.Desc == desc && existing.IsValid)
-            {
-                existing.LastUsedFrameId = _frameId;
-                wasRecreated = false;
-                return RegisterPersistentLogicalBuffer(name, existing);
-            }
+    public Scene3DGraphBufferHandle GetOrCreatePersistentBuffer(string name, RenderGraphBufferDesc desc, out bool wasRecreated) =>
+        _pool.GetOrCreatePersistentBuffer(name, desc, out wasRecreated);
 
-            DestroyPersistentBufferEntry(existing);
-            AllocatePersistentBufferEntry(existing, desc);
-            existing.LastUsedFrameId = _frameId;
-            wasRecreated = true;
-            return RegisterPersistentLogicalBuffer(name, existing);
-        }
+    public bool TryGetPersistentTextureHandle(string name, out GpuTextureHandle handle) =>
+        _pool.TryGetPersistentTextureHandle(name, out handle);
 
-        var entry = new PersistentBufferEntry(name, desc);
-        AllocatePersistentBufferEntry(entry, desc);
-        entry.LastUsedFrameId = _frameId;
-        _persistentBuffers[name] = entry;
-        wasRecreated = true;
-        return RegisterPersistentLogicalBuffer(name, entry);
-    }
+    public bool SwapPersistentTextures(string nameA, string nameB) =>
+        _pool.SwapPersistentTextures(nameA, nameB);
 
-    public bool TryGetPersistentTextureHandle(string name, out GpuTextureHandle handle)
-    {
-        if (_persistentTextures.TryGetValue(name, out var entry) && entry.Handle.IsValid)
-        {
-            handle = entry.Handle;
-            return true;
-        }
-        handle = default;
-        return false;
-    }
+    public void ReleasePersistentTexture(string name) =>
+        _pool.ReleasePersistentTexture(name);
 
-    public bool SwapPersistentTextures(string nameA, string nameB)
-    {
-        if (!_persistentTextures.TryGetValue(nameA, out var a) || !_persistentTextures.TryGetValue(nameB, out var b))
-        {
-            return false;
-        }
-
-        (a.Handle, b.Handle) = (b.Handle, a.Handle);
-        (a.Desc, b.Desc) = (b.Desc, a.Desc);
-        (a.EstimatedBytes, b.EstimatedBytes) = (b.EstimatedBytes, a.EstimatedBytes);
-        return true;
-    }
-
-    public void ReleasePersistentTexture(string name)
-    {
-        if (_persistentTextures.Remove(name, out var entry) && entry.Handle.IsValid)
-        {
-            _device.DestroyTexture(entry.Handle);
-        }
-    }
-
-    public void ReleasePersistentBuffer(string name)
-    {
-        if (_persistentBuffers.Remove(name, out var entry))
-        {
-            DestroyPersistentBufferEntry(entry);
-        }
-    }
+    public void ReleasePersistentBuffer(string name) =>
+        _pool.ReleasePersistentBuffer(name);
 
     public int AddPass(
         string name,
@@ -935,7 +752,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
         _bufferStates.Clear();
 
         // Step 1: Dead-pass culling (backward liveness propagation from pinned passes and external/persistent outputs).
-        RunDeadPassCulling(out int culledPassCount);
+        _analysis.RunDeadPassCulling(out int culledPassCount);
 
         // Step 2: Resolve queue assignments (async compute vs graphics) and initial lifetimes across live passes.
         bool canUseAsyncCompute = _hasExplicitVulkanTopology
@@ -1061,7 +878,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
                 var acc = _passAccesses[a];
                 if (acc.IsBuffer)
                 {
-                    EvaluateBufferAccessBarrier(
+                    _barriers.EvaluateBufferAccessBarrier(
                         p,
                         in pass,
                         in acc,
@@ -1074,7 +891,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
                 }
                 else
                 {
-                    EvaluateTextureAccessBarrier(
+                    _barriers.EvaluateTextureAccessBarrier(
                         p,
                         in pass,
                         in acc,
@@ -1092,10 +909,10 @@ internal sealed class Scene3DRenderGraph : IDisposable
         }
 
         // Step 4: Extend transient lifetimes across async compute intervals so no concurrent graphics pass aliases a live async resource.
-        int asyncLifetimeExtensions = ExtendAsyncComputeTransientLifetimes();
+        int asyncLifetimeExtensions = _analysis.ExtendAsyncComputeTransientLifetimes();
 
         // Step 5: Interval-based transient pooling & aliasing for textures and buffers using effective lifetimes.
-        AllocateTransientTextures(
+        _pool.AllocateTransientTextures(
             out int logicalTransientCount,
             out int aliasedReuses,
             out long naiveTransientBytes,
@@ -1103,23 +920,14 @@ internal sealed class Scene3DRenderGraph : IDisposable
             out int totalPhysicalPool,
             out long activeVramBytes);
 
-        AllocateTransientBuffers(
+        _pool.AllocateTransientBuffers(
             out int logicalTransientBufferCount,
             out int aliasedBufferReuses,
             out long naiveBufferBytes,
             out int activePhysicalBuffers,
             out long activeBufferBytes);
 
-        int persistentCount = 0;
-        long persistentBytes = 0;
-        foreach (var entry in _persistentTextures.Values)
-        {
-            if (entry.Handle.IsValid)
-            {
-                persistentCount++;
-                persistentBytes += entry.EstimatedBytes;
-            }
-        }
+        var (persistentCount, persistentBytes) = _pool.GetPersistentTextureMetrics();
 
         int livePassCount = _passes.Count - culledPassCount;
         LastFrameMetrics = new RenderGraphFrameMetrics(
@@ -1252,140 +1060,23 @@ internal sealed class Scene3DRenderGraph : IDisposable
         return (buf.FirstPass, buf.LastPass, buf.EffectiveFirstPass, buf.EffectiveLastPass);
     }
 
-    public void PruneUnusedPoolEntries(int maxIdleFrames = 8)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        int idleThreshold = Math.Max(1, maxIdleFrames);
-        for (int p = 0; p < _transientPool.Count; p++)
-        {
-            var slot = _transientPool[p];
-            if (!slot.Released && slot.Handle.IsValid && (_frameId - slot.LastUsedFrameId) >= idleThreshold)
-            {
-                _device.DestroyTexture(slot.Handle);
-                slot.Handle = default;
-                slot.Released = true;
-                _transientPool[p] = slot;
-            }
-        }
+    public void PruneUnusedPoolEntries(int maxIdleFrames = 8) =>
+        _pool.PruneUnusedPoolEntries(maxIdleFrames);
 
-        for (int p = 0; p < _transientBufferPool.Count; p++)
-        {
-            var slot = _transientBufferPool[p];
-            if (!slot.Released && IsBufferSlotValid(in slot) && (_frameId - slot.LastUsedFrameId) >= idleThreshold)
-            {
-                DestroyBufferSlot(ref slot);
-                slot.Released = true;
-                _transientBufferPool[p] = slot;
-            }
-        }
+    internal GpuTextureHandle ResolveTexture(RenderGraphResourceHandle handle) =>
+        _pool.ResolveTexture(handle);
 
-        _pruneScratch.Clear();
-        foreach (var kv in _persistentTextures)
-        {
-            if ((_frameId - kv.Value.LastUsedFrameId) >= idleThreshold * 4)
-            {
-                _pruneScratch.Add(kv.Key);
-            }
-        }
-        for (int i = 0; i < _pruneScratch.Count; i++)
-        {
-            ReleasePersistentTexture(_pruneScratch[i]);
-        }
+    internal GpuComputeBufferHandle ResolveComputeBuffer(Scene3DGraphBufferHandle handle) =>
+        _pool.ResolveComputeBuffer(handle);
 
-        _pruneScratch.Clear();
-        foreach (var kv in _persistentBuffers)
-        {
-            if ((_frameId - kv.Value.LastUsedFrameId) >= idleThreshold * 4)
-            {
-                _pruneScratch.Add(kv.Key);
-            }
-        }
-        for (int i = 0; i < _pruneScratch.Count; i++)
-        {
-            ReleasePersistentBuffer(_pruneScratch[i]);
-        }
-    }
+    internal GpuIndirectBufferHandle ResolveIndirectBuffer(Scene3DGraphBufferHandle handle) =>
+        _pool.ResolveIndirectBuffer(handle);
 
-    internal GpuTextureHandle ResolveTexture(RenderGraphResourceHandle handle)
-    {
-        if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalResources.Count)
-        {
-            return default;
-        }
+    internal GpuBufferHandle ResolveGpuBuffer(Scene3DGraphBufferHandle handle) =>
+        _pool.ResolveGpuBuffer(handle);
 
-        var res = _logicalResources[handle.Index];
-        if (res.Kind == ResourceKind.Transient)
-        {
-            return (uint)res.PhysicalPoolIndex < (uint)_transientPool.Count
-                ? _transientPool[res.PhysicalPoolIndex].Handle
-                : default;
-        }
-        return res.ExternalHandle;
-    }
-
-    internal GpuComputeBufferHandle ResolveComputeBuffer(Scene3DGraphBufferHandle handle)
-    {
-        if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalBuffers.Count)
-        {
-            return default;
-        }
-        var buf = _logicalBuffers[handle.Index];
-        if (buf.Kind == ResourceKind.Transient)
-        {
-            return (uint)buf.PhysicalPoolIndex < (uint)_transientBufferPool.Count
-                ? _transientBufferPool[buf.PhysicalPoolIndex].ComputeHandle
-                : default;
-        }
-        return buf.ExternalComputeHandle;
-    }
-
-    internal GpuIndirectBufferHandle ResolveIndirectBuffer(Scene3DGraphBufferHandle handle)
-    {
-        if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalBuffers.Count)
-        {
-            return default;
-        }
-        var buf = _logicalBuffers[handle.Index];
-        if (buf.Kind == ResourceKind.Transient)
-        {
-            return (uint)buf.PhysicalPoolIndex < (uint)_transientBufferPool.Count
-                ? _transientBufferPool[buf.PhysicalPoolIndex].IndirectHandle
-                : default;
-        }
-        return buf.ExternalIndirectHandle;
-    }
-
-    internal GpuBufferHandle ResolveGpuBuffer(Scene3DGraphBufferHandle handle)
-    {
-        if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalBuffers.Count)
-        {
-            return default;
-        }
-        var buf = _logicalBuffers[handle.Index];
-        if (buf.Kind == ResourceKind.Transient)
-        {
-            return (uint)buf.PhysicalPoolIndex < (uint)_transientBufferPool.Count
-                ? _transientBufferPool[buf.PhysicalPoolIndex].GpuHandle
-                : default;
-        }
-        return buf.ExternalGpuBufferHandle;
-    }
-
-    internal GpuAppendBufferHandle ResolveAppendBuffer(Scene3DGraphBufferHandle handle)
-    {
-        if (!handle.IsValid || (uint)handle.Index >= (uint)_logicalBuffers.Count)
-        {
-            return default;
-        }
-        var buf = _logicalBuffers[handle.Index];
-        if (buf.Kind == ResourceKind.Transient)
-        {
-            return (uint)buf.PhysicalPoolIndex < (uint)_transientBufferPool.Count
-                ? _transientBufferPool[buf.PhysicalPoolIndex].AppendHandle
-                : default;
-        }
-        return buf.ExternalAppendHandle;
-    }
+    internal GpuAppendBufferHandle ResolveAppendBuffer(Scene3DGraphBufferHandle handle) =>
+        _pool.ResolveAppendBuffer(handle);
 
     internal int GetPhysicalSlotIndex(RenderGraphResourceHandle handle)
     {
@@ -1404,1011 +1095,6 @@ internal sealed class Scene3DRenderGraph : IDisposable
         }
         return _logicalBuffers[handle.Index].PhysicalPoolIndex;
     }
-
-    private void RunDeadPassCulling(out int culledPassCount)
-    {
-        for (int i = 0; i < _logicalResources.Count; i++)
-        {
-            var r = _logicalResources[i];
-            r.IsLive = r.Kind != ResourceKind.Transient;
-            _logicalResources[i] = r;
-        }
-        for (int i = 0; i < _logicalBuffers.Count; i++)
-        {
-            var b = _logicalBuffers[i];
-            b.IsLive = b.Kind != ResourceKind.Transient;
-            _logicalBuffers[i] = b;
-        }
-
-        // Seed live passes: pinned passes (!AllowPassCulling) or passes writing an external/persistent resource.
-        for (int p = 0; p < _passes.Count; p++)
-        {
-            var pass = _passes[p];
-            bool live = !pass.AllowPassCulling;
-            if (!live)
-            {
-                int end = pass.AccessStart + pass.AccessCount;
-                for (int a = pass.AccessStart; a < end; a++)
-                {
-                    var acc = _passAccesses[a];
-                    if (!acc.Access.IsWrite())
-                    {
-                        continue;
-                    }
-                    bool externalOrPersistent = acc.IsBuffer
-                        ? _logicalBuffers[acc.ResourceIndex].Kind != ResourceKind.Transient
-                        : _logicalResources[acc.ResourceIndex].Kind != ResourceKind.Transient;
-                    if (externalOrPersistent)
-                    {
-                        live = true;
-                        break;
-                    }
-                }
-            }
-            pass.IsLive = live;
-            _passes[p] = pass;
-        }
-
-        // Backward propagation: any pass writing a resource consumed by a downstream live pass is live.
-        for (int p = _passes.Count - 1; p >= 0; p--)
-        {
-            var pass = _passes[p];
-            int end = pass.AccessStart + pass.AccessCount;
-
-            if (!pass.IsLive)
-            {
-                for (int a = pass.AccessStart; a < end; a++)
-                {
-                    var acc = _passAccesses[a];
-                    if (!acc.Access.IsWrite())
-                    {
-                        continue;
-                    }
-                    bool consumedDownstream = acc.IsBuffer
-                        ? _logicalBuffers[acc.ResourceIndex].IsLive
-                        : _logicalResources[acc.ResourceIndex].IsLive;
-                    if (consumedDownstream)
-                    {
-                        pass.IsLive = true;
-                        _passes[p] = pass;
-                        break;
-                    }
-                }
-            }
-
-            if (pass.IsLive)
-            {
-                for (int a = pass.AccessStart; a < end; a++)
-                {
-                    var acc = _passAccesses[a];
-                    if (!acc.Access.IsRead())
-                    {
-                        continue;
-                    }
-                    if (acc.IsBuffer)
-                    {
-                        var b = _logicalBuffers[acc.ResourceIndex];
-                        b.IsLive = true;
-                        _logicalBuffers[acc.ResourceIndex] = b;
-                    }
-                    else
-                    {
-                        var r = _logicalResources[acc.ResourceIndex];
-                        r.IsLive = true;
-                        _logicalResources[acc.ResourceIndex] = r;
-                    }
-                }
-            }
-        }
-
-        culledPassCount = 0;
-        for (int p = 0; p < _passes.Count; p++)
-        {
-            if (!_passes[p].IsLive)
-            {
-                culledPassCount++;
-            }
-        }
-    }
-
-    private void EvaluateTextureAccessBarrier(
-        int passIndex,
-        in PassRecord pass,
-        in Scene3DGraphResourceAccess acc,
-        bool requiresQfot,
-        ref int nextSemaphoreId,
-        ref int d3d11UavUnbinds,
-        ref int d3d11SrvUnbinds,
-        ref int eliminatedRedundantBarriers,
-        ref int qfotTransitions)
-    {
-        var res = _logicalResources[acc.ResourceIndex];
-        bool isDepth = PreviewTextureFormatInfo.IsDepthFormat(res.Desc.Format);
-        int mipStart = acc.MipLevel >= 0 ? Math.Clamp(acc.MipLevel, 0, res.SubresourceStateCount - 1) : 0;
-        int mipEnd = acc.MipLevel >= 0 ? mipStart + 1 : res.SubresourceStateCount;
-
-        // Track whether we can coalesce a whole-texture barrier (when all mips share identical prior state).
-        bool wholeTextureUniform = acc.MipLevel < 0 && res.SubresourceStateCount > 1;
-        if (wholeTextureUniform)
-        {
-            var first = _textureSubresourceStates[res.SubresourceStateStart];
-            for (int m = 1; m < res.SubresourceStateCount; m++)
-            {
-                var cur = _textureSubresourceStates[res.SubresourceStateStart + m];
-                if (cur.HasBeenAccessed != first.HasBeenAccessed
-                    || cur.LastPassIndex != first.LastPassIndex
-                    || cur.LastAccess != first.LastAccess
-                    || cur.LastPassKind != first.LastPassKind
-                    || cur.LastQueueFamily != first.LastQueueFamily
-                    || cur.CurrentLayout != first.CurrentLayout)
-                {
-                    wholeTextureUniform = false;
-                    break;
-                }
-            }
-        }
-
-        if (wholeTextureUniform)
-        {
-            var state = _textureSubresourceStates[res.SubresourceStateStart];
-            EvaluateSingleResourceState(
-                passIndex,
-                in pass,
-                isBuffer: false,
-                resourceIndex: acc.ResourceIndex,
-                mipLevel: -1,
-                isDepthFormat: isDepth,
-                nextAccess: acc.Access,
-                nextBindingSlot: acc.BindingSlot,
-                requiresQfot: requiresQfot,
-                ref state,
-                ref nextSemaphoreId,
-                ref d3d11UavUnbinds,
-                ref d3d11SrvUnbinds,
-                ref eliminatedRedundantBarriers,
-                ref qfotTransitions);
-
-            for (int m = 0; m < res.SubresourceStateCount; m++)
-            {
-                _textureSubresourceStates[res.SubresourceStateStart + m] = state;
-            }
-            return;
-        }
-
-        for (int m = mipStart; m < mipEnd; m++)
-        {
-            int stateIdx = res.SubresourceStateStart + m;
-            var state = _textureSubresourceStates[stateIdx];
-            int reportedMip = acc.MipLevel >= 0 || res.SubresourceStateCount > 1 ? m : -1;
-            EvaluateSingleResourceState(
-                passIndex,
-                in pass,
-                isBuffer: false,
-                resourceIndex: acc.ResourceIndex,
-                mipLevel: reportedMip,
-                isDepthFormat: isDepth,
-                nextAccess: acc.Access,
-                nextBindingSlot: acc.BindingSlot,
-                requiresQfot: requiresQfot,
-                ref state,
-                ref nextSemaphoreId,
-                ref d3d11UavUnbinds,
-                ref d3d11SrvUnbinds,
-                ref eliminatedRedundantBarriers,
-                ref qfotTransitions);
-            _textureSubresourceStates[stateIdx] = state;
-        }
-    }
-
-    private void EvaluateBufferAccessBarrier(
-        int passIndex,
-        in PassRecord pass,
-        in Scene3DGraphResourceAccess acc,
-        bool requiresQfot,
-        ref int nextSemaphoreId,
-        ref int d3d11UavUnbinds,
-        ref int d3d11SrvUnbinds,
-        ref int eliminatedRedundantBarriers,
-        ref int qfotTransitions)
-    {
-        var state = _bufferStates[acc.ResourceIndex];
-        EvaluateSingleResourceState(
-            passIndex,
-            in pass,
-            isBuffer: true,
-            resourceIndex: acc.ResourceIndex,
-            mipLevel: -1,
-            isDepthFormat: false,
-            nextAccess: acc.Access,
-            nextBindingSlot: acc.BindingSlot,
-            requiresQfot: requiresQfot,
-            ref state,
-            ref nextSemaphoreId,
-            ref d3d11UavUnbinds,
-            ref d3d11SrvUnbinds,
-            ref eliminatedRedundantBarriers,
-            ref qfotTransitions);
-        _bufferStates[acc.ResourceIndex] = state;
-    }
-
-    private void EvaluateSingleResourceState(
-        int passIndex,
-        in PassRecord pass,
-        bool isBuffer,
-        int resourceIndex,
-        int mipLevel,
-        bool isDepthFormat,
-        Scene3DRenderGraphAccess nextAccess,
-        int nextBindingSlot,
-        bool requiresQfot,
-        ref TrackedResourceState state,
-        ref int nextSemaphoreId,
-        ref int d3d11UavUnbinds,
-        ref int d3d11SrvUnbinds,
-        ref int eliminatedRedundantBarriers,
-        ref int qfotTransitions)
-    {
-        var nextLayout = VulkanComputeBarrierPlanner.ResolveImageLayout(pass.Kind, nextAccess, isBuffer, isDepthFormat);
-
-        if (!state.HasBeenAccessed)
-        {
-            // Initial use of resource in this frame.
-            state.HasBeenAccessed = true;
-            state.LastPassIndex = passIndex;
-            state.LastPassKind = pass.Kind;
-            state.LastAccess = nextAccess;
-            state.LastQueueFamily = pass.QueueFamilyIndex;
-            state.CurrentLayout = nextLayout;
-            state.LastBindingSlot = nextBindingSlot;
-            return;
-        }
-
-        if (state.LastPassIndex == passIndex)
-        {
-            // Same-pass combined access (e.g. different subresource handled separately, or combined flags).
-            state.LastAccess |= nextAccess;
-            state.CurrentLayout = nextLayout;
-            if (nextBindingSlot >= 0) state.LastBindingSlot = nextBindingSlot;
-            return;
-        }
-
-        bool prevWrite = state.LastAccess.IsWrite();
-        bool nextWrite = nextAccess.IsWrite();
-        bool layoutChanged = !isBuffer && state.CurrentLayout != nextLayout;
-
-        var producerPass = _passes[state.LastPassIndex];
-        bool crossQueue = producerPass.RunsOnAsyncComputeQueue != pass.RunsOnAsyncComputeQueue;
-        bool crossFamily = requiresQfot && state.LastQueueFamily != pass.QueueFamilyIndex;
-
-        bool prevUav = state.LastAccess.IsUnorderedAccess(state.LastPassKind);
-        bool nextUav = nextAccess.IsUnorderedAccess(pass.Kind);
-        bool prevSrv = state.LastAccess.IsShaderResourceRead(state.LastPassKind);
-        bool nextSrv = nextAccess.IsShaderResourceRead(pass.Kind);
-
-        bool needsD3D11UavUnbind = prevUav && !nextUav;
-        bool needsD3D11SrvUnbind = prevSrv && (nextUav
-            || (nextAccess & (Scene3DRenderGraphAccess.ColorAttachment | Scene3DRenderGraphAccess.DepthAttachment)) != 0);
-
-        Scene3DGraphBarrierHazardKind hazardKind;
-        if (prevWrite && !nextWrite)
-        {
-            hazardKind = Scene3DGraphBarrierHazardKind.ReadAfterWrite;
-        }
-        else if (prevWrite && nextWrite)
-        {
-            hazardKind = Scene3DGraphBarrierHazardKind.WriteAfterWrite;
-        }
-        else if (!prevWrite && nextWrite)
-        {
-            hazardKind = Scene3DGraphBarrierHazardKind.WriteAfterRead;
-        }
-        else if (layoutChanged || crossQueue)
-        {
-            hazardKind = Scene3DGraphBarrierHazardKind.LayoutTransition;
-        }
-        else
-        {
-            // Pure Read -> Read on same queue & compatible layout: no barrier needed!
-            eliminatedRedundantBarriers++;
-            state.LastPassIndex = passIndex;
-            state.LastPassKind = pass.Kind;
-            state.LastAccess = nextAccess;
-            if (nextBindingSlot >= 0) state.LastBindingSlot = nextBindingSlot;
-            return;
-        }
-
-        if (needsD3D11UavUnbind) d3d11UavUnbinds++;
-        if (needsD3D11SrvUnbind) d3d11SrvUnbinds++;
-
-        var vk = VulkanComputeBarrierPlanner.ResolveTransition(
-            state.LastPassKind,
-            pass.Kind,
-            state.LastAccess,
-            nextAccess,
-            isBuffer,
-            isDepthFormat,
-            hazardKind,
-            state.CurrentLayout,
-            nextLayout);
-
-        if (crossQueue)
-        {
-            var syncKind = pass.RunsOnAsyncComputeQueue
-                ? Scene3DGraphSyncPointKind.GraphicsToAsyncComputeFence
-                : Scene3DGraphSyncPointKind.AsyncComputeToGraphicsFence;
-            RegisterCrossQueueSyncPoint(
-                state.LastPassIndex,
-                passIndex,
-                syncKind,
-                state.LastQueueFamily,
-                pass.QueueFamilyIndex,
-                ref nextSemaphoreId);
-        }
-
-        if (crossFamily)
-        {
-            // Emit explicit Vulkan Queue Family Ownership Transfer (Release on source family + Acquire on destination family).
-            qfotTransitions++;
-            _compiledBarriers.Add(new Scene3DGraphBarrier(
-                ProducerPassIndex: state.LastPassIndex,
-                ConsumerPassIndex: passIndex,
-                IsBuffer: isBuffer,
-                ResourceIndex: resourceIndex,
-                MipLevel: mipLevel,
-                ProducerPassKind: state.LastPassKind,
-                ConsumerPassKind: pass.Kind,
-                PreviousAccess: state.LastAccess,
-                NextAccess: nextAccess,
-                HazardKind: Scene3DGraphBarrierHazardKind.QueueOwnershipRelease,
-                RequiresD3D11UavUnbind: needsD3D11UavUnbind,
-                RequiresD3D11SrvUnbind: needsD3D11SrvUnbind,
-                PreviousBindingSlot: state.LastBindingSlot,
-                VkSrcStageMask: vk.SrcStageMask,
-                VkDstStageMask: VulkanApi.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                VkSrcAccessMask: vk.SrcAccessMask,
-                VkDstAccessMask: 0u,
-                VkOldLayout: vk.OldLayout,
-                VkNewLayout: vk.NewLayout,
-                VkSrcQueueFamily: state.LastQueueFamily,
-                VkDstQueueFamily: pass.QueueFamilyIndex,
-                IsCrossQueueHandoff: true,
-                IsExecutionOnly: false));
-
-            _compiledBarriers.Add(new Scene3DGraphBarrier(
-                ProducerPassIndex: state.LastPassIndex,
-                ConsumerPassIndex: passIndex,
-                IsBuffer: isBuffer,
-                ResourceIndex: resourceIndex,
-                MipLevel: mipLevel,
-                ProducerPassKind: state.LastPassKind,
-                ConsumerPassKind: pass.Kind,
-                PreviousAccess: state.LastAccess,
-                NextAccess: nextAccess,
-                HazardKind: Scene3DGraphBarrierHazardKind.QueueOwnershipAcquire,
-                RequiresD3D11UavUnbind: false,
-                RequiresD3D11SrvUnbind: false,
-                PreviousBindingSlot: state.LastBindingSlot,
-                VkSrcStageMask: VulkanApi.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VkDstStageMask: vk.DstStageMask,
-                VkSrcAccessMask: 0u,
-                VkDstAccessMask: vk.DstAccessMask,
-                VkOldLayout: vk.OldLayout,
-                VkNewLayout: vk.NewLayout,
-                VkSrcQueueFamily: state.LastQueueFamily,
-                VkDstQueueFamily: pass.QueueFamilyIndex,
-                IsCrossQueueHandoff: true,
-                IsExecutionOnly: false));
-        }
-        else
-        {
-            _compiledBarriers.Add(new Scene3DGraphBarrier(
-                ProducerPassIndex: state.LastPassIndex,
-                ConsumerPassIndex: passIndex,
-                IsBuffer: isBuffer,
-                ResourceIndex: resourceIndex,
-                MipLevel: mipLevel,
-                ProducerPassKind: state.LastPassKind,
-                ConsumerPassKind: pass.Kind,
-                PreviousAccess: state.LastAccess,
-                NextAccess: nextAccess,
-                HazardKind: hazardKind,
-                RequiresD3D11UavUnbind: needsD3D11UavUnbind,
-                RequiresD3D11SrvUnbind: needsD3D11SrvUnbind,
-                PreviousBindingSlot: state.LastBindingSlot,
-                VkSrcStageMask: vk.SrcStageMask,
-                VkDstStageMask: vk.DstStageMask,
-                VkSrcAccessMask: vk.SrcAccessMask,
-                VkDstAccessMask: vk.DstAccessMask,
-                VkOldLayout: vk.OldLayout,
-                VkNewLayout: vk.NewLayout,
-                VkSrcQueueFamily: VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-                VkDstQueueFamily: VulkanApi.VK_QUEUE_FAMILY_IGNORED,
-                IsCrossQueueHandoff: crossQueue,
-                IsExecutionOnly: vk.IsExecutionOnly));
-        }
-
-        state.LastPassIndex = passIndex;
-        state.LastPassKind = pass.Kind;
-        state.LastAccess = nextAccess;
-        state.LastQueueFamily = pass.QueueFamilyIndex;
-        state.CurrentLayout = nextLayout;
-        state.LastBindingSlot = nextBindingSlot;
-    }
-
-    private void RegisterCrossQueueSyncPoint(
-        int signalPassIndex,
-        int waitPassIndex,
-        Scene3DGraphSyncPointKind kind,
-        uint signalQueueFamily,
-        uint waitQueueFamily,
-        ref int nextSemaphoreId)
-    {
-        for (int i = 0; i < _compiledSyncPoints.Count; i++)
-        {
-            var existing = _compiledSyncPoints[i];
-            if (existing.SignalPassIndex == signalPassIndex
-                && existing.WaitPassIndex == waitPassIndex
-                && existing.Kind == kind)
-            {
-                return;
-            }
-        }
-
-        _compiledSyncPoints.Add(new Scene3DGraphQueueSyncPoint(
-            SignalPassIndex: signalPassIndex,
-            WaitPassIndex: waitPassIndex,
-            Kind: kind,
-            SignalQueueFamily: signalQueueFamily,
-            WaitQueueFamily: waitQueueFamily,
-            SemaphoreId: nextSemaphoreId++));
-    }
-
-    private int ExtendAsyncComputeTransientLifetimes()
-    {
-        // Initialize effective lifetimes equal to raw lifetimes.
-        for (int i = 0; i < _logicalResources.Count; i++)
-        {
-            var r = _logicalResources[i];
-            r.EffectiveFirstPass = r.FirstPass;
-            r.EffectiveLastPass = r.LastPass;
-            _logicalResources[i] = r;
-        }
-        for (int i = 0; i < _logicalBuffers.Count; i++)
-        {
-            var b = _logicalBuffers[i];
-            b.EffectiveFirstPass = b.FirstPass;
-            b.EffectiveLastPass = b.LastPass;
-            _logicalBuffers[i] = b;
-        }
-
-        if (_passes.Count == 0)
-        {
-            return 0;
-        }
-
-        // For every live async compute pass, determine its graphics fork pass (wait-on-graphics)
-        // and its graphics join pass (first graphics pass waiting on the async compute fence).
-        int lastLivePass = _passes.Count - 1;
-        while (lastLivePass >= 0 && !_passes[lastLivePass].IsLive)
-        {
-            lastLivePass--;
-        }
-
-        for (int p = 0; p < _passes.Count; p++)
-        {
-            var pass = _passes[p];
-            if (!pass.IsLive || !pass.RunsOnAsyncComputeQueue)
-            {
-                continue;
-            }
-
-            int forkPass = p;
-            int joinPass = -1;
-
-            for (int s = 0; s < _compiledSyncPoints.Count; s++)
-            {
-                var sync = _compiledSyncPoints[s];
-                if (sync.Kind == Scene3DGraphSyncPointKind.GraphicsToAsyncComputeFence && sync.WaitPassIndex == p)
-                {
-                    if (sync.SignalPassIndex < forkPass)
-                    {
-                        forkPass = sync.SignalPassIndex;
-                    }
-                }
-                else if (sync.Kind == Scene3DGraphSyncPointKind.AsyncComputeToGraphicsFence && sync.SignalPassIndex == p)
-                {
-                    if (joinPass < 0 || sync.WaitPassIndex > joinPass)
-                    {
-                        joinPass = sync.WaitPassIndex;
-                    }
-                }
-            }
-
-            pass.AsyncForkPass = forkPass;
-            pass.AsyncJoinPass = joinPass;
-            _passes[p] = pass;
-        }
-
-        // Propagate join pass backward along async-to-async dependency chains so intermediate
-        // async passes stay pinned through their downstream async consumer's graphics join fence.
-        for (int i = _compiledBarriers.Count - 1; i >= 0; i--)
-        {
-            var b = _compiledBarriers[i];
-            if (b.ProducerPassIndex < 0 || b.ConsumerPassIndex < 0)
-            {
-                continue;
-            }
-            var prod = _passes[b.ProducerPassIndex];
-            var cons = _passes[b.ConsumerPassIndex];
-            if (prod.IsLive && cons.IsLive && prod.RunsOnAsyncComputeQueue && cons.RunsOnAsyncComputeQueue)
-            {
-                if (cons.AsyncJoinPass >= 0 && (prod.AsyncJoinPass < 0 || cons.AsyncJoinPass > prod.AsyncJoinPass))
-                {
-                    prod.AsyncJoinPass = cons.AsyncJoinPass;
-                    _passes[b.ProducerPassIndex] = prod;
-                }
-            }
-        }
-
-        for (int p = 0; p < _passes.Count; p++)
-        {
-            var pass = _passes[p];
-            if (!pass.IsLive || !pass.RunsOnAsyncComputeQueue)
-            {
-                continue;
-            }
-            if (pass.AsyncJoinPass < 0)
-            {
-                pass.AsyncJoinPass = Math.Max(p, lastLivePass);
-                _passes[p] = pass;
-            }
-        }
-
-        // Propagate extended lifetimes to every transient resource touched by an async compute pass.
-        int extensions = 0;
-        for (int p = 0; p < _passes.Count; p++)
-        {
-            var pass = _passes[p];
-            if (!pass.IsLive || !pass.RunsOnAsyncComputeQueue)
-            {
-                continue;
-            }
-
-            int forkPass = pass.AsyncForkPass;
-            int joinPass = pass.AsyncJoinPass;
-            int end = pass.AccessStart + pass.AccessCount;
-
-            for (int a = pass.AccessStart; a < end; a++)
-            {
-                var acc = _passAccesses[a];
-                if (acc.IsBuffer)
-                {
-                    var b = _logicalBuffers[acc.ResourceIndex];
-                    if (b.Kind != ResourceKind.Transient || b.EffectiveLastPass < b.EffectiveFirstPass)
-                    {
-                        continue;
-                    }
-                    bool extended = false;
-                    if (forkPass < b.EffectiveFirstPass)
-                    {
-                        b.EffectiveFirstPass = forkPass;
-                        extended = true;
-                    }
-                    if (joinPass > b.EffectiveLastPass)
-                    {
-                        b.EffectiveLastPass = joinPass;
-                        extended = true;
-                    }
-                    if (extended)
-                    {
-                        _logicalBuffers[acc.ResourceIndex] = b;
-                        extensions++;
-                    }
-                }
-                else
-                {
-                    var r = _logicalResources[acc.ResourceIndex];
-                    if (r.Kind != ResourceKind.Transient || r.EffectiveLastPass < r.EffectiveFirstPass)
-                    {
-                        continue;
-                    }
-                    bool extended = false;
-                    if (forkPass < r.EffectiveFirstPass)
-                    {
-                        r.EffectiveFirstPass = forkPass;
-                        extended = true;
-                    }
-                    if (joinPass > r.EffectiveLastPass)
-                    {
-                        r.EffectiveLastPass = joinPass;
-                        extended = true;
-                    }
-                    if (extended)
-                    {
-                        _logicalResources[acc.ResourceIndex] = r;
-                        extensions++;
-                    }
-                }
-            }
-        }
-
-        return extensions;
-    }
-
-    private void AllocateTransientTextures(
-        out int logicalTransientCount,
-        out int aliasedReuses,
-        out long naiveTransientBytes,
-        out int activePhysicalCount,
-        out int totalPhysicalPool,
-        out long activeVramBytes)
-    {
-        for (int p = 0; p < _transientPool.Count; p++)
-        {
-            var slot = _transientPool[p];
-            slot.LastAssignedPass = -1;
-            slot.UsedThisFrame = false;
-            _transientPool[p] = slot;
-        }
-
-        logicalTransientCount = 0;
-        aliasedReuses = 0;
-        naiveTransientBytes = 0;
-
-        _transientOrderScratch.Clear();
-        for (int i = 0; i < _logicalResources.Count; i++)
-        {
-            var res = _logicalResources[i];
-            if (res.Kind == ResourceKind.Transient && res.EffectiveLastPass >= res.EffectiveFirstPass)
-            {
-                _transientOrderScratch.Add(i);
-            }
-        }
-        // Sort transient resources by (EffectiveFirstPass, EffectiveLastPass) for optimal interval-graph aliasing.
-        for (int k = 1; k < _transientOrderScratch.Count; k++)
-        {
-            int keyIdx = _transientOrderScratch[k];
-            var keyRes = _logicalResources[keyIdx];
-            int j = k - 1;
-            while (j >= 0)
-            {
-                var prevRes = _logicalResources[_transientOrderScratch[j]];
-                if (prevRes.EffectiveFirstPass < keyRes.EffectiveFirstPass
-                    || (prevRes.EffectiveFirstPass == keyRes.EffectiveFirstPass && prevRes.EffectiveLastPass <= keyRes.EffectiveLastPass))
-                {
-                    break;
-                }
-                _transientOrderScratch[j + 1] = _transientOrderScratch[j];
-                j--;
-            }
-            _transientOrderScratch[j + 1] = keyIdx;
-        }
-
-        for (int order = 0; order < _transientOrderScratch.Count; order++)
-        {
-            int i = _transientOrderScratch[order];
-            var res = _logicalResources[i];
-
-            logicalTransientCount++;
-            long estBytes = res.Desc.EstimateBytes();
-            naiveTransientBytes += estBytes;
-
-            int chosenSlot = -1;
-            int freeReleasedSlot = -1;
-            for (int p = 0; p < _transientPool.Count; p++)
-            {
-                var slot = _transientPool[p];
-                if (slot.Released)
-                {
-                    if (freeReleasedSlot < 0)
-                    {
-                        freeReleasedSlot = p;
-                    }
-                    continue;
-                }
-
-                // Alias whenever descriptors match and effective lifetimes do not overlap.
-                if (slot.Desc == res.Desc && slot.LastAssignedPass < res.EffectiveFirstPass)
-                {
-                    chosenSlot = p;
-                    break;
-                }
-            }
-
-            if (chosenSlot >= 0)
-            {
-                var slot = _transientPool[chosenSlot];
-                if (slot.UsedThisFrame)
-                {
-                    aliasedReuses++;
-                }
-                slot.LastAssignedPass = res.EffectiveLastPass;
-                slot.LastUsedFrameId = _frameId;
-                slot.UsedThisFrame = true;
-                _transientPool[chosenSlot] = slot;
-                res.PhysicalPoolIndex = chosenSlot;
-                _logicalResources[i] = res;
-            }
-            else
-            {
-                var gpuHandle = _device.CreateTexture(res.Desc.ToPreviewDesc());
-                var newSlot = new PhysicalTransientSlot
-                {
-                    Desc = res.Desc,
-                    Handle = gpuHandle,
-                    EstimatedBytes = estBytes,
-                    LastAssignedPass = res.EffectiveLastPass,
-                    LastUsedFrameId = _frameId,
-                    UsedThisFrame = true,
-                    Released = false
-                };
-                if (freeReleasedSlot >= 0)
-                {
-                    _transientPool[freeReleasedSlot] = newSlot;
-                    chosenSlot = freeReleasedSlot;
-                }
-                else
-                {
-                    chosenSlot = _transientPool.Count;
-                    _transientPool.Add(newSlot);
-                }
-
-                res.PhysicalPoolIndex = chosenSlot;
-                _logicalResources[i] = res;
-            }
-        }
-
-        activePhysicalCount = 0;
-        totalPhysicalPool = 0;
-        activeVramBytes = 0;
-        for (int p = 0; p < _transientPool.Count; p++)
-        {
-            var slot = _transientPool[p];
-            if (slot.Released || !slot.Handle.IsValid)
-            {
-                continue;
-            }
-
-            totalPhysicalPool++;
-            if (slot.UsedThisFrame)
-            {
-                activePhysicalCount++;
-                activeVramBytes += slot.EstimatedBytes;
-            }
-        }
-    }
-
-    private void AllocateTransientBuffers(
-        out int logicalTransientBufferCount,
-        out int aliasedBufferReuses,
-        out long naiveBufferBytes,
-        out int activePhysicalBuffers,
-        out long activeBufferBytes)
-    {
-        for (int p = 0; p < _transientBufferPool.Count; p++)
-        {
-            var slot = _transientBufferPool[p];
-            slot.LastAssignedPass = -1;
-            slot.UsedThisFrame = false;
-            _transientBufferPool[p] = slot;
-        }
-
-        logicalTransientBufferCount = 0;
-        aliasedBufferReuses = 0;
-        naiveBufferBytes = 0;
-
-        _transientOrderScratch.Clear();
-        for (int i = 0; i < _logicalBuffers.Count; i++)
-        {
-            var buf = _logicalBuffers[i];
-            if (buf.Kind == ResourceKind.Transient && buf.EffectiveLastPass >= buf.EffectiveFirstPass)
-            {
-                _transientOrderScratch.Add(i);
-            }
-        }
-        // Sort transient buffers by (EffectiveFirstPass, EffectiveLastPass) for optimal interval-graph aliasing.
-        for (int k = 1; k < _transientOrderScratch.Count; k++)
-        {
-            int keyIdx = _transientOrderScratch[k];
-            var keyBuf = _logicalBuffers[keyIdx];
-            int j = k - 1;
-            while (j >= 0)
-            {
-                var prevBuf = _logicalBuffers[_transientOrderScratch[j]];
-                if (prevBuf.EffectiveFirstPass < keyBuf.EffectiveFirstPass
-                    || (prevBuf.EffectiveFirstPass == keyBuf.EffectiveFirstPass && prevBuf.EffectiveLastPass <= keyBuf.EffectiveLastPass))
-                {
-                    break;
-                }
-                _transientOrderScratch[j + 1] = _transientOrderScratch[j];
-                j--;
-            }
-            _transientOrderScratch[j + 1] = keyIdx;
-        }
-
-        for (int order = 0; order < _transientOrderScratch.Count; order++)
-        {
-            int i = _transientOrderScratch[order];
-            var buf = _logicalBuffers[i];
-
-            logicalTransientBufferCount++;
-            long estBytes = buf.Desc.EstimateBytes();
-            naiveBufferBytes += estBytes;
-
-            int chosenSlot = -1;
-            int freeReleasedSlot = -1;
-            for (int p = 0; p < _transientBufferPool.Count; p++)
-            {
-                var slot = _transientBufferPool[p];
-                if (slot.Released)
-                {
-                    if (freeReleasedSlot < 0)
-                    {
-                        freeReleasedSlot = p;
-                    }
-                    continue;
-                }
-
-                if (slot.Desc == buf.Desc && slot.LastAssignedPass < buf.EffectiveFirstPass)
-                {
-                    chosenSlot = p;
-                    break;
-                }
-            }
-
-            if (chosenSlot >= 0)
-            {
-                var slot = _transientBufferPool[chosenSlot];
-                if (slot.UsedThisFrame)
-                {
-                    aliasedBufferReuses++;
-                }
-                slot.LastAssignedPass = buf.EffectiveLastPass;
-                slot.LastUsedFrameId = _frameId;
-                slot.UsedThisFrame = true;
-                _transientBufferPool[chosenSlot] = slot;
-                buf.PhysicalPoolIndex = chosenSlot;
-                _logicalBuffers[i] = buf;
-            }
-            else
-            {
-                var newSlot = CreatePhysicalBufferSlot(buf.Desc, estBytes, buf.EffectiveLastPass);
-                if (freeReleasedSlot >= 0)
-                {
-                    _transientBufferPool[freeReleasedSlot] = newSlot;
-                    chosenSlot = freeReleasedSlot;
-                }
-                else
-                {
-                    chosenSlot = _transientBufferPool.Count;
-                    _transientBufferPool.Add(newSlot);
-                }
-
-                buf.PhysicalPoolIndex = chosenSlot;
-                _logicalBuffers[i] = buf;
-            }
-        }
-
-        activePhysicalBuffers = 0;
-        activeBufferBytes = 0;
-        for (int p = 0; p < _transientBufferPool.Count; p++)
-        {
-            var slot = _transientBufferPool[p];
-            if (slot.Released || !IsBufferSlotValid(in slot))
-            {
-                continue;
-            }
-            if (slot.UsedThisFrame)
-            {
-                activePhysicalBuffers++;
-                activeBufferBytes += slot.EstimatedBytes;
-            }
-        }
-    }
-
-    private PhysicalTransientBufferSlot CreatePhysicalBufferSlot(RenderGraphBufferDesc desc, long estimatedBytes, int lastAssignedPass)
-    {
-        var slot = new PhysicalTransientBufferSlot
-        {
-            Desc = desc,
-            EstimatedBytes = estimatedBytes,
-            LastAssignedPass = lastAssignedPass,
-            LastUsedFrameId = _frameId,
-            UsedThisFrame = true,
-            Released = false
-        };
-
-        int elemCount = Math.Max(1, desc.ElementCount);
-        int elemStride = Math.Max(4, desc.ElementStride);
-        switch (desc.Kind)
-        {
-            case Scene3DGraphBufferKind.ComputeStructured:
-                slot.ComputeHandle = _device.CreateComputeBuffer(elemCount, elemStride);
-                break;
-            case Scene3DGraphBufferKind.IndirectArgs:
-                slot.IndirectHandle = _device.CreateIndirectArgumentsBuffer(elemCount);
-                break;
-            case Scene3DGraphBufferKind.AppendConsume:
-                slot.AppendHandle = _device.CreateAppendBuffer(elemCount, elemStride);
-                break;
-            case Scene3DGraphBufferKind.VertexOrStructured:
-                slot.GpuHandle = _device.CreateBuffer(new byte[checked(elemCount * elemStride)], PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: elemStride);
-                break;
-        }
-        return slot;
-    }
-
-    private void AllocatePersistentBufferEntry(PersistentBufferEntry entry, RenderGraphBufferDesc desc)
-    {
-        entry.Desc = desc;
-        entry.EstimatedBytes = desc.EstimateBytes();
-        int elemCount = Math.Max(1, desc.ElementCount);
-        int elemStride = Math.Max(4, desc.ElementStride);
-        switch (desc.Kind)
-        {
-            case Scene3DGraphBufferKind.ComputeStructured:
-                entry.ComputeHandle = _device.CreateComputeBuffer(elemCount, elemStride);
-                break;
-            case Scene3DGraphBufferKind.IndirectArgs:
-                entry.IndirectHandle = _device.CreateIndirectArgumentsBuffer(elemCount);
-                break;
-            case Scene3DGraphBufferKind.AppendConsume:
-                entry.AppendHandle = _device.CreateAppendBuffer(elemCount, elemStride);
-                break;
-            case Scene3DGraphBufferKind.VertexOrStructured:
-                entry.GpuHandle = _device.CreateBuffer(new byte[checked(elemCount * elemStride)], PreviewBufferKind.StructuredShaderResource, mutable: true, structureStride: elemStride);
-                break;
-        }
-    }
-
-    private void DestroyPersistentBufferEntry(PersistentBufferEntry entry)
-    {
-        if (entry.ComputeHandle.IsValid)
-        {
-            _device.DestroyComputeBuffer(entry.ComputeHandle);
-            entry.ComputeHandle = default;
-        }
-        if (entry.IndirectHandle.IsValid)
-        {
-            _device.DestroyIndirectArgumentsBuffer(entry.IndirectHandle);
-            entry.IndirectHandle = default;
-        }
-        if (entry.GpuHandle.IsValid)
-        {
-            _device.DestroyBuffer(entry.GpuHandle);
-            entry.GpuHandle = default;
-        }
-        entry.AppendHandle = default;
-    }
-
-    private void DestroyBufferSlot(ref PhysicalTransientBufferSlot slot)
-    {
-        if (slot.ComputeHandle.IsValid)
-        {
-            _device.DestroyComputeBuffer(slot.ComputeHandle);
-            slot.ComputeHandle = default;
-        }
-        if (slot.IndirectHandle.IsValid)
-        {
-            _device.DestroyIndirectArgumentsBuffer(slot.IndirectHandle);
-            slot.IndirectHandle = default;
-        }
-        if (slot.GpuHandle.IsValid)
-        {
-            _device.DestroyBuffer(slot.GpuHandle);
-            slot.GpuHandle = default;
-        }
-        slot.AppendHandle = default;
-    }
-
-    private static bool IsBufferSlotValid(in PhysicalTransientBufferSlot slot) => slot.Desc.Kind switch
-    {
-        Scene3DGraphBufferKind.ComputeStructured => slot.ComputeHandle.IsValid,
-        Scene3DGraphBufferKind.IndirectArgs => slot.IndirectHandle.IsValid,
-        Scene3DGraphBufferKind.VertexOrStructured => slot.GpuHandle.IsValid,
-        Scene3DGraphBufferKind.AppendConsume => slot.AppendHandle.IsValid,
-        _ => false
-    };
 
     private void ApplyD3D11BarrierUnbinds(ReadOnlySpan<Scene3DGraphBarrier> barriers)
     {
@@ -2457,45 +1143,6 @@ internal sealed class Scene3DRenderGraph : IDisposable
         }
     }
 
-    private RenderGraphResourceHandle RegisterPersistentLogical(string name, RenderGraphTextureDesc desc, GpuTextureHandle handle)
-    {
-        int idx = _logicalResources.Count;
-        _logicalResources.Add(new LogicalResource
-        {
-            Name = name,
-            Kind = ResourceKind.Persistent,
-            Desc = desc,
-            ExternalHandle = handle,
-            PhysicalPoolIndex = -1,
-            FirstPass = int.MaxValue,
-            LastPass = -1,
-            EffectiveFirstPass = int.MaxValue,
-            EffectiveLastPass = -1
-        });
-        return new RenderGraphResourceHandle(idx);
-    }
-
-    private Scene3DGraphBufferHandle RegisterPersistentLogicalBuffer(string name, PersistentBufferEntry entry)
-    {
-        int idx = _logicalBuffers.Count;
-        _logicalBuffers.Add(new LogicalBufferResource
-        {
-            Name = name,
-            Kind = ResourceKind.Persistent,
-            Desc = entry.Desc,
-            ExternalComputeHandle = entry.ComputeHandle,
-            ExternalIndirectHandle = entry.IndirectHandle,
-            ExternalGpuBufferHandle = entry.GpuHandle,
-            ExternalAppendHandle = entry.AppendHandle,
-            PhysicalPoolIndex = -1,
-            FirstPass = int.MaxValue,
-            LastPass = -1,
-            EffectiveFirstPass = int.MaxValue,
-            EffectiveLastPass = -1
-        });
-        return new Scene3DGraphBufferHandle(idx);
-    }
-
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void TouchTextureLifetime(int resourceIndex, int passIndex)
     {
@@ -2521,41 +1168,7 @@ internal sealed class Scene3DRenderGraph : IDisposable
             return;
         }
 
-        for (int i = 0; i < _transientPool.Count; i++)
-        {
-            var slot = _transientPool[i];
-            if (!slot.Released && slot.Handle.IsValid)
-            {
-                _device.DestroyTexture(slot.Handle);
-            }
-        }
-        _transientPool.Clear();
-
-        for (int i = 0; i < _transientBufferPool.Count; i++)
-        {
-            var slot = _transientBufferPool[i];
-            if (!slot.Released)
-            {
-                DestroyBufferSlot(ref slot);
-            }
-        }
-        _transientBufferPool.Clear();
-
-        foreach (var entry in _persistentTextures.Values)
-        {
-            if (entry.Handle.IsValid)
-            {
-                _device.DestroyTexture(entry.Handle);
-            }
-        }
-        _persistentTextures.Clear();
-
-        foreach (var entry in _persistentBuffers.Values)
-        {
-            DestroyPersistentBufferEntry(entry);
-        }
-        _persistentBuffers.Clear();
-
+        _pool.Dispose();
         _logicalResources.Clear();
         _logicalBuffers.Clear();
         _passes.Clear();

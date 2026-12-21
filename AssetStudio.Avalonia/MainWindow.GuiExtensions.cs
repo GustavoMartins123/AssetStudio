@@ -34,8 +34,8 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     private Scene3DCoordinator Scene3D =>
         _scene3DCoordinator ??= new Scene3DCoordinator(new Scene3DSessionState(), this);
 
-    private bool IsScene3DAssetStreamingActive => _scene3DCoordinator?.State.IsAssetStreamingActive ?? false;
-    private bool IsScene3DMeshStreamingActive => _scene3DCoordinator?.State.IsMeshStreamingActive ?? false;
+    private bool IsScene3DAssetStreamingActive => _scene3DCoordinator?.State.Streams.IsAssetStreamingActive ?? false;
+    private bool IsScene3DMeshStreamingActive => _scene3DCoordinator?.State.Streams.IsMeshStreamingActive ?? false;
 
     private void InitializeScene3DAndLive2DPreviewHooks()
     {
@@ -166,8 +166,9 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         var sessionLinkedCts = _projectSessionScope != null
             ? _projectSessionScope.CreateLinkedCancellationTokenSource()
             : new CancellationTokenSource();
-        var cts = Scene3D.State.ReplacePreviewCts(sessionLinkedCts)!;
+        var cts = Scene3D.State.Streams.ReplacePreviewCts(sessionLinkedCts)!;
         var token = cts.Token;
+        var generation = Scene3D.State.Streams.Generation;
         bool previewFinishedLoading = false;
 
         void ReportPreviewLoading(int percent, string status)
@@ -221,7 +222,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
 
         try
         {
-            var result = await Scene3D.BuildSceneSnapshotAsync(buildReq, ReportPreviewLoading, token);
+            var result = await Scene3D.Snapshots.BuildSceneSnapshotAsync(buildReq, ReportPreviewLoading, token);
             if (IsWindowClosingOrClosed || token.IsCancellationRequested || !IsExecutionTokenCurrentForActiveContext(capturedToken)) return;
 
             var snapshot = result.Snapshot;
@@ -249,12 +250,12 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             Volatile.Write(ref previewFinishedLoading, true);
             bool useStreaming = ApplyLoadedScene3DSnapshotToView(snapshot, buildReq, result.UseStreamingGpuUpload, restoreSceneState, activeSceneState, skipWorkspaceTabUpdate);
             var cacheSuffix = result.LoadedFromCache ? " [cached layout]" : string.Empty;
-            StatusStripUpdate(Scene3DCoordinator.FormatSceneLoadedStatus(
+            StatusStripUpdate(SceneSnapshotBuilder.FormatSceneLoadedStatus(
                 buildReq.Title, cacheSuffix, snapshot, ViewModel.Scene3DPreview.IsShaderViewEnabled, useStreaming));
 
             if ((useStreaming && snapshot.UniqueMeshCount > 0) || snapshot.UniqueTextureCount > 0)
             {
-                _ = Scene3D.StreamScenePreviewAssetsAsync(snapshot, buildReq.Title, cacheSuffix, streamMeshes: useStreaming, token, cts);
+                _ = Scene3D.Streaming.StreamScenePreviewAssetsAsync(snapshot, buildReq.Title, cacheSuffix, streamMeshes: useStreaming, token, cts);
                 cts = null!;
             }
         }
@@ -263,7 +264,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
             Volatile.Write(ref previewFinishedLoading, true);
             Dispatcher.UIThread.Post(() =>
             {
-                if (!IsWindowClosingOrClosed && cts != null && ReferenceEquals(Volatile.Read(ref Scene3D.State.PreviewCts), cts))
+                if (!IsWindowClosingOrClosed && generation == Scene3D.State.Streams.Generation)
                 {
                     ViewModel.Scene3DPreview.EndLoading();
                     ResumeScene3DShaderViewAfterAbortedTransition();
@@ -274,6 +275,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         catch (Exception ex)
         {
             Volatile.Write(ref previewFinishedLoading, true);
+            if (IsWindowClosingOrClosed || !Scene3D.State.Streams.IsCurrent(generation, token)) return;
             Logger.Error("Error opening full-scene 3D preview", ex);
             ViewModel.Scene3DPreview.EndLoading();
             ResumeScene3DShaderViewAfterAbortedTransition();
@@ -282,7 +284,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         }
         finally
         {
-            if (cts != null) Scene3D.State.ReleasePreviewCtsIfCurrent(cts);
+            if (cts != null) Scene3D.State.Streams.ReleasePreviewCtsIfCurrent(cts);
         }
     }
 
@@ -366,7 +368,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         GLPreviewControl.IsVisible = false;
         PreviewLabel.IsVisible = true;
         string detail = snapshot != null
-            ? Scene3DCoordinator.BuildEmptySceneDetailMessage(req.Title, req.EntireScene, req.ReportedRenderers, snapshot)
+            ? SceneSnapshotBuilder.BuildEmptySceneDetailMessage(req.Title, req.EntireScene, req.ReportedRenderers, snapshot)
             : $"No renderable meshes or colliders were found in '{req.Title}'.";
         StatusStripUpdate(detail);
         if (!skipWorkspaceTabUpdate) await ViewModel.DialogService.ShowMessageAsync("Full-Scene 3D Preview", detail);
@@ -418,7 +420,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
     }
 
     private void OnScene3DGlFallbackSyncRequested(Scene3DPreviewSnapshot snapshot, bool needMeshes, bool needTextures) =>
-        Scene3D.RequestGlFallbackSync(snapshot, needMeshes, needTextures);
+        Scene3D.Streaming.RequestGlFallbackSync(snapshot, needMeshes, needTextures);
 
     internal int StreamSnapshotTexturesToGpu(
         Scene3DPreviewSnapshot snapshot,
@@ -428,93 +430,93 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         Func<int, bool>? textureIndexFilter = null,
         Action<IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)>>? onTextureBatch = null,
         CancellationToken cancellationToken = default) =>
-        Scene3D.StreamSnapshotTexturesToGpu(snapshot, shouldCancel, onProgress, forceGlUpload, textureIndexFilter, onTextureBatch, cancellationToken);
+        Scene3D.Textures.StreamSnapshotTexturesToGpu(snapshot, shouldCancel, onProgress, forceGlUpload, textureIndexFilter, onTextureBatch, cancellationToken);
 
     internal Scene3DResolvedSurface ResolveUnifiedPbrSurfaceForMaterial(
         Material rootMat,
         string? cacheFolder,
         string? cacheSignature,
         string? meshOrObjectNameHint = null) =>
-        Scene3D.ResolveUnifiedPbrSurfaceForMaterial(rootMat, cacheFolder, cacheSignature, meshOrObjectNameHint);
+        Scene3D.Materials.ResolveUnifiedPbrSurfaceForMaterial(rootMat, cacheFolder, cacheSignature, meshOrObjectNameHint);
 
     internal Scene3DResolvedSurface BuildUnifiedPbrSurfaceFromResolvedSlot(
         ResolvedMeshSubMeshMaterial slot,
         string? cacheFolder,
         string? cacheSignature,
         string? meshOrObjectNameHint = null) =>
-        Scene3D.BuildUnifiedPbrSurfaceFromResolvedSlot(slot, cacheFolder, cacheSignature, meshOrObjectNameHint);
+        Scene3D.Materials.BuildUnifiedPbrSurfaceFromResolvedSlot(slot, cacheFolder, cacheSignature, meshOrObjectNameHint);
 
-    bool IScene3DHost.IsClosingOrClosed => IsWindowClosingOrClosed;
+    bool ISceneViewLifetime.IsClosingOrClosed => IsWindowClosingOrClosed;
     bool IScene3DHost.IsWindowVisible => IsVisible;
-    bool IScene3DHost.IsViewportAvailable => GLPreviewControl != null;
-    bool IScene3DHost.IsSceneModeActive => ViewModel.Scene3DPreview.IsSceneModeActive;
+    bool ISceneStreamHost.IsViewportAvailable => GLPreviewControl != null;
+    bool ISceneStreamHost.IsSceneModeActive => ViewModel.Scene3DPreview.IsSceneModeActive;
     bool IScene3DHost.IsTransformGizmoDragging => GLPreviewControl?.IsTransformGizmoDragging == true;
-    AssetsManager IScene3DHost.AssetsManager => assetsManager;
-    SQLiteProjectIndexCache IScene3DHost.SqliteCache => _sqliteCache;
-    Scene3DPreviewViewModel IScene3DHost.Scene3DPreview => ViewModel.Scene3DPreview;
+    AssetsManager ISceneAssetSource.AssetsManager => assetsManager;
+    SQLiteProjectIndexCache ISceneSurfaceHost.SqliteCache => _sqliteCache;
+    Scene3DPreviewViewModel ISceneViewLifetime.Scene3DPreview => ViewModel.Scene3DPreview;
     SceneTransformEditorViewModel? IScene3DHost.DockedTransformEditorVm => _dockedTransformEditorVm;
     MaterialEditorViewModel? IScene3DHost.DockedMaterialEditorVm => _dockedMaterialEditorVm;
-    int IScene3DHost.MaxCachedPreviewTextureDimension => MaxCachedPreviewTextureDimension;
+    int ISceneStreamHost.MaxCachedPreviewTextureDimension => MaxCachedPreviewTextureDimension;
 
-    void IScene3DHost.PostToUi(Action action, Scene3DUiDispatchPriority priority) => Dispatcher.UIThread.Post(action, MapDispatchPriority(priority));
-    void IScene3DHost.StatusStripUpdate(string text) => StatusStripUpdate(text);
+    void ISceneStreamHost.PostToUi(Action action, Scene3DUiDispatchPriority priority) => Dispatcher.UIThread.Post(action, MapDispatchPriority(priority));
+    void ISceneViewLifetime.StatusStripUpdate(string text) => StatusStripUpdate(text);
     Task IScene3DHost.ShowErrorAsync(string title, string message) => ViewModel.DialogService.ShowErrorAsync(title, message);
     Task<Scene3DLeavePromptChoice> IScene3DHost.ShowLeaveSceneSessionPromptAsync(int pendingCount) => ShowScene3DLeavePromptDialogAsync(pendingCount);
     Task<bool> IScene3DHost.ShowOpenModdingHubAfterQueuePromptAsync(int stagedCount, int totalQueued, int distinctFiles) =>
         ShowOpenModdingHubAfterScene3DQueueDialogAsync(stagedCount, totalQueued, distinctFiles);
     Task IScene3DHost.OpenModdingHubAsync(int initialTabIndex) => OpenModdingHubCommandHandlerAsync(initialTabIndex);
-    string? IScene3DHost.ResolveDiskPath(string serializedFileName) => ResolveSceneDependencyDiskPath(serializedFileName);
-    void IScene3DHost.RemovePendingFileFromProgressiveQueue(string diskPath) => RemovePendingFileFromProgressiveQueue(diskPath);
-    Task IScene3DHost.ExpandLazySceneNodeAsync(GameObjectNode sceneRoot) => ExpandLazySceneNodeAsync(sceneRoot);
-    Func<Renderer, Mesh?> IScene3DHost.CreateSceneMeshResolver()
+    string? ISceneAssetSource.ResolveDiskPath(string serializedFileName) => ResolveSceneDependencyDiskPath(serializedFileName);
+    void ISceneSnapshotHost.RemovePendingFileFromProgressiveQueue(string diskPath) => RemovePendingFileFromProgressiveQueue(diskPath);
+    Task ISceneSnapshotHost.ExpandLazySceneNodeAsync(GameObjectNode sceneRoot) => ExpandLazySceneNodeAsync(sceneRoot);
+    Func<Renderer, Mesh?> ISceneSnapshotHost.CreateSceneMeshResolver()
     {
         var resolverContext = new SceneExportResolverContext();
         return renderer => ResolveSceneMeshForRenderer(renderer, resolverContext);
     }
-    AssetHandle? IScene3DHost.FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> pptr) => FindMaterialHandleForPPtr(owner, pptr);
-    AssetHandle? IScene3DHost.FindTextureHandleForPPtr(Material owner, PPtr<Texture> pptr) => FindTextureHandleForPPtr(owner, pptr);
-    AssetStudio.Object? IScene3DHost.ResolveSemanticRelationHandleForPreview(AssetHandle handle) => ResolveSemanticRelationHandleForPreview(handle);
-    string IScene3DHost.GetPreviewObjectKey(AssetStudio.Object obj) => GetPreviewObjectKey(obj);
-    Texture2D? IScene3DHost.ResolveTexturePPtrForPreview(Material owner, PPtr<Texture> pptr) => ResolveTexturePPtrForPreview(owner, pptr);
-    bool IScene3DHost.ShouldPreserveMaterialTextureAlpha(Material? material, string? shaderName) => ShouldPreserveMaterialTextureAlpha(material, shaderName);
-    bool IScene3DHost.ShouldPreserveResolvedSlotTextureAlphaForPreview(ResolvedMeshSubMeshMaterial slot, string? meshOrObjectNameHint) =>
+    AssetHandle? ISceneSurfaceHost.FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> pptr) => FindMaterialHandleForPPtr(owner, pptr);
+    AssetHandle? ISceneSurfaceHost.FindTextureHandleForPPtr(Material owner, PPtr<Texture> pptr) => FindTextureHandleForPPtr(owner, pptr);
+    AssetStudio.Object? ISceneSurfaceHost.ResolveSemanticRelationHandleForPreview(AssetHandle handle) => ResolveSemanticRelationHandleForPreview(handle);
+    string ISceneSurfaceHost.GetPreviewObjectKey(AssetStudio.Object obj) => GetPreviewObjectKey(obj);
+    Texture2D? ISceneSurfaceHost.ResolveTexturePPtrForPreview(Material owner, PPtr<Texture> pptr) => ResolveTexturePPtrForPreview(owner, pptr);
+    bool ISceneSurfaceHost.ShouldPreserveMaterialTextureAlpha(Material? material, string? shaderName) => ShouldPreserveMaterialTextureAlpha(material, shaderName);
+    bool ISceneSurfaceHost.ShouldPreserveResolvedSlotTextureAlphaForPreview(ResolvedMeshSubMeshMaterial slot, string? meshOrObjectNameHint) =>
         ShouldPreserveResolvedSlotTextureAlphaForPreview(slot, meshOrObjectNameHint);
-    List<ResolvedMeshSubMeshMaterial> IScene3DHost.TryLoadResolvedMeshMaterialsForPreview(Mesh mesh, string? rendererObjectKey) =>
+    List<ResolvedMeshSubMeshMaterial> ISceneSurfaceHost.TryLoadResolvedMeshMaterialsForPreview(Mesh mesh, string? rendererObjectKey) =>
         TryLoadResolvedMeshMaterialsForPreview(mesh, rendererObjectKey);
-    AssetHandle? IScene3DHost.ResolveMaterialHandleByAssetIdForPreview(string materialAssetId) => ResolveMaterialHandleByAssetIdForPreview(materialAssetId);
-    Material? IScene3DHost.ResolveMaterialForPreview(Material rootMat) => ResolveMaterialForPreview(rootMat);
-    Texture2D? IScene3DHost.FindTextureForMaterial(Material mat) => FindTextureForMaterial(mat);
-    bool IScene3DHost.IsDecalMeshOrObjectName(string? name) => IsDecalMeshOrObjectName(name);
-    string IScene3DHost.GetPreviewHandleName(string assetId, string fallback) => GetPreviewHandleName(assetId, fallback);
-    float IScene3DHost.ClampPreviewColor(float channel) => ClampPreviewColor(channel);
-    string? IScene3DHost.ResolveLazyHandleSourcePath(AssetHandle handle) => ResolveLazyHandleSourcePath(handle);
-    TexturePreviewImageResult? IScene3DHost.TryLoadCachedTexturePreviewThumbnailByAssetId(string assetId, int maxDimension, bool isNormalMap) =>
+    AssetHandle? ISceneSurfaceHost.ResolveMaterialHandleByAssetIdForPreview(string materialAssetId) => ResolveMaterialHandleByAssetIdForPreview(materialAssetId);
+    Material? ISceneSurfaceHost.ResolveMaterialForPreview(Material rootMat) => ResolveMaterialForPreview(rootMat);
+    Texture2D? ISceneSurfaceHost.FindTextureForMaterial(Material mat) => FindTextureForMaterial(mat);
+    bool ISceneSurfaceHost.IsDecalMeshOrObjectName(string? name) => IsDecalMeshOrObjectName(name);
+    string ISceneSurfaceHost.GetPreviewHandleName(string assetId, string fallback) => GetPreviewHandleName(assetId, fallback);
+    float ISceneSurfaceHost.ClampPreviewColor(float channel) => ClampPreviewColor(channel);
+    string? ISceneStreamHost.ResolveLazyHandleSourcePath(AssetHandle handle) => ResolveLazyHandleSourcePath(handle);
+    TexturePreviewImageResult? ISceneStreamHost.TryLoadCachedTexturePreviewThumbnailByAssetId(string assetId, int maxDimension, bool isNormalMap) =>
         TryLoadCachedTexturePreviewThumbnailByAssetId(assetId, maxDimension, isNormalMap);
-    TexturePreviewImageResult? IScene3DHost.LoadTexturePreviewThumbnail(Texture2D texture, int maxDimension, bool isNormalMap) =>
+    TexturePreviewImageResult? ISceneStreamHost.LoadTexturePreviewThumbnail(Texture2D texture, int maxDimension, bool isNormalMap) =>
         LoadTexturePreviewThumbnail(texture, maxDimension, isNormalMap);
-    byte[]? IScene3DHost.ConvertPreviewImageToRgbaBytes(TexturePreviewImageResult? image, out int width, out int height, bool preserveAlpha, bool preserveRawAlpha) =>
+    byte[]? ISceneStreamHost.ConvertPreviewImageToRgbaBytes(TexturePreviewImageResult? image, out int width, out int height, bool preserveAlpha, bool preserveRawAlpha) =>
         ConvertScene3DPreviewImageToRgbaBytes(image, out width, out height, preserveAlpha, preserveRawAlpha: preserveRawAlpha);
-    void IScene3DHost.ConvertBgraToPreviewRgbaInPlace(byte[] bgra, bool preserveAlpha) => ConvertBgraToPreviewRgbaInPlace(bgra, preserveAlpha);
-    (bool Meshes, bool Textures) IScene3DHost.DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes) =>
+    void ISceneStreamHost.ConvertBgraToPreviewRgbaInPlace(byte[] bgra, bool preserveAlpha) => ConvertBgraToPreviewRgbaInPlace(bgra, preserveAlpha);
+    (bool Meshes, bool Textures) ISceneStreamHost.DeferScene3DInspectionAssets(Scene3DPreviewSnapshot snapshot, bool streamMeshes) =>
         GLPreviewControl.DeferScene3DInspectionAssets(snapshot, streamMeshes);
-    void IScene3DHost.ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload) =>
+    void ISceneStreamHost.ApplyScene3DMeshBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch, bool forceGlUpload) =>
         GLPreviewControl.ApplyScene3DMeshBatch(snapshot, batch, forceGlUpload);
-    long IScene3DHost.GetPendingScene3DMeshUploadBytes() => GLPreviewControl.GetPendingScene3DMeshUploadBytes();
-    int IScene3DHost.GetPendingScene3DTextureUploadCount() => GLPreviewControl.GetPendingScene3DTextureUploadCount();
-    void IScene3DHost.ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload) =>
+    long ISceneStreamHost.GetPendingScene3DMeshUploadBytes() => GLPreviewControl.GetPendingScene3DMeshUploadBytes();
+    int ISceneStreamHost.GetPendingScene3DTextureUploadCount() => GLPreviewControl.GetPendingScene3DTextureUploadCount();
+    void ISceneStreamHost.ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload) =>
         GLPreviewControl.ApplyScene3DTextureBatch(snapshot, batch, forceGlUpload);
-    void IScene3DHost.NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully) =>
+    void ISceneStreamHost.NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully) =>
         GLPreviewControl?.NotifyDeferredGlFallbackSyncCompleted(snapshot, syncedMeshes, syncedTextures, completedSuccessfully);
-    void IScene3DHost.OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot) => OnScene3DMeshStreamingCompleted(snapshot);
-    void IScene3DHost.SetScene3DAnimationFrame(Scene3DAnimationFrame frame) => GLPreviewControl?.SetScene3DAnimationFrame(frame);
-    void IScene3DHost.ClearScene3DAnimationFrame() => GLPreviewControl?.ClearScene3DAnimationFrame();
-    void IScene3DHost.SetAnimationScrubberSmallChange(double smallChange) => Scene3DAnimationScrubber.SmallChange = smallChange;
-    void IScene3DHost.StartAnimationTimer() { _scene3DAnimationTimer ??= CreateScene3DAnimationTimer(); _scene3DAnimationTimer.Start(); }
-    void IScene3DHost.StopAnimationTimer() => _scene3DAnimationTimer?.Stop();
-    Task<AssetItem?> IScene3DHost.ResolveAssetItemAsync(string? sourceFileName, long pathId, ClassIDType expectedType, string? displayName) =>
+    void ISceneStreamHost.OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot) => OnScene3DMeshStreamingCompleted(snapshot);
+    void ISceneAnimationHost.SetScene3DAnimationFrame(Scene3DAnimationFrame frame) => GLPreviewControl?.SetScene3DAnimationFrame(frame);
+    void ISceneAnimationHost.ClearScene3DAnimationFrame() => GLPreviewControl?.ClearScene3DAnimationFrame();
+    void ISceneAnimationHost.SetAnimationScrubberSmallChange(double smallChange) => Scene3DAnimationScrubber.SmallChange = smallChange;
+    void ISceneAnimationHost.StartAnimationTimer() { _scene3DAnimationTimer ??= CreateScene3DAnimationTimer(); _scene3DAnimationTimer.Start(); }
+    void ISceneAnimationHost.StopAnimationTimer() => _scene3DAnimationTimer?.Stop();
+    Task<AssetItem?> ISceneAnimationHost.ResolveAssetItemAsync(string? sourceFileName, long pathId, ClassIDType expectedType, string? displayName) =>
         ResolveScene3DAssetItemAsync(sourceFileName, pathId, expectedType, displayName);
-    AssetStudio.Object? IScene3DHost.ResolveAssetForPreview(AssetItem item) => ResolveAssetForPreview(item);
-    void IScene3DHost.EnsureLocalHierarchyObjectsLoadedForFile(SerializedFile? file) => EnsureLocalHierarchyObjectsLoadedForFile(file);
+    AssetStudio.Object? ISceneAnimationHost.ResolveAssetForPreview(AssetItem item) => ResolveAssetForPreview(item);
+    void ISceneAnimationHost.EnsureLocalHierarchyObjectsLoadedForFile(SerializedFile? file) => EnsureLocalHierarchyObjectsLoadedForFile(file);
     void IScene3DHost.StopShaderView() => StopScene3DShaderView();
     void IScene3DHost.CloseAllDockedEditors(bool restoreLivePreview) => CloseAllDockedEditors(restoreLivePreview);
     void IScene3DHost.ClearDockedAssetSessionEdit() => _dockedAssetSessionEdit = null;
@@ -541,7 +543,7 @@ public partial class MainWindow : IScene3DHost, ILive2DAndEditPreviewHost
         MaterialPendingLocalTextureEdit localEdit, SerializedFile? materialSourceFile, string materialDiskPath,
         string? materialSerializedEntryName, out string? targetDiskPath, out string? targetSerializedEntry) =>
         TryResolveLocalTextureEditTarget(localEdit, materialSourceFile, materialDiskPath, materialSerializedEntryName, out targetDiskPath, out targetSerializedEntry);
-    ExecutionContextToken IScene3DHost.CaptureExecutionContextToken() => CaptureCurrentExecutionToken();
+    ExecutionContextToken ISceneViewLifetime.CaptureExecutionContextToken() => CaptureCurrentExecutionToken();
     ModBatchQueueService? IScene3DHost.SessionModBatchQueue => _projectSessionScope?.ModBatchQueue;
 
     internal async Task OpenLive2DInteractivePreviewCommandHandlerAsync()

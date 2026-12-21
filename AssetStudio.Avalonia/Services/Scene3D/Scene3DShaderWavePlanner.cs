@@ -1,7 +1,9 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
@@ -273,7 +275,8 @@ internal static class Scene3DShaderWavePlanner
                 return activeCmp;
             }
 
-            return a.ViewDepth.CompareTo(b.ViewDepth);
+            int depth = a.ViewDepth.CompareTo(b.ViewDepth);
+            return depth != 0 ? depth : (a.Item?.Index ?? -1).CompareTo(b.Item?.Index ?? -1);
         });
         return ordered;
     }
@@ -436,7 +439,7 @@ internal static class Scene3DShaderWavePlanner
         IEnumerable<int> materialKeysRequiringFullMesh,
         Scene3DShaderMaterialMeshIndex? materialMeshIndex,
         IReadOnlyDictionary<int, Scene3DShaderMeshTier> meshTiers,
-        HashSet<int> urgentFullMeshUpgrades,
+        ISet<int> urgentFullMeshUpgrades,
         bool includeInactive)
     {
         if (materialMeshIndex == null)
@@ -729,7 +732,16 @@ internal static class Scene3DShaderWavePlanner
                 }
             }
 
-            foreach (int meshIdx in _urgentFullMeshUpgrades)
+            _prepToken.ThrowIfCancellationRequested();
+            if (IsMeshWaveSaturated)
+            {
+                HasMore |= ConsumedUrgent.Count < _urgentFullMeshUpgrades.Count;
+                return;
+            }
+
+            // The session freezes a sorted snapshot once per change. Iterating a wave
+            // stops at its budget without copying or ordering the remaining requests.
+            foreach (int meshIdx in _urgentFullMeshUpgrades.ToImmutableSortedSet())
             {
                 _prepToken.ThrowIfCancellationRequested();
                 if (_waveMeshIndices.Contains(meshIdx))

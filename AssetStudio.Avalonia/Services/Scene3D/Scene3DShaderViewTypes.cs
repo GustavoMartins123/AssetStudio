@@ -148,12 +148,14 @@ internal sealed class Scene3DShaderItemDenseCache
         Scene3DPreviewSnapshot snapshot,
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
         bool uses2DRenderer,
-        Scene3DReflectionProbeBounds[] reflectionProbes)
+        Scene3DReflectionProbeBounds[] reflectionProbes,
+        SceneMaterialVariants variants)
     {
         Snapshot = snapshot;
         DeclaredLightmaps = declaredLightmaps;
         Uses2DRenderer = uses2DRenderer;
         ReflectionProbes = reflectionProbes;
+        Variants = variants;
 
         int maxIndex = -1;
         var snapshotItems = snapshot.Items;
@@ -182,6 +184,7 @@ internal sealed class Scene3DShaderItemDenseCache
     public FrozenDictionary<int, Scene3DLightmapEntry> DeclaredLightmaps { get; }
     public bool Uses2DRenderer { get; }
     public Scene3DReflectionProbeBounds[] ReflectionProbes { get; }
+    public SceneMaterialVariants Variants { get; }
     public int[] RealMaterialKeys { get; }
     public Scene3DDualReflectionProbeSelection[] StaticDualProbesNoRot { get; }
     public Scene3DDualReflectionProbeSelection[] StaticDualProbesWithRot { get; }
@@ -230,7 +233,8 @@ internal sealed class Scene3DShaderDrawStateSnapshot
         HashSet<int> failedLightmaps,
         bool environmentLoadCompleted,
         FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
-        Scene3DReflectionProbeBounds[] reflectionProbes)
+        Scene3DReflectionProbeBounds[] reflectionProbes,
+        SceneMaterialVariants? variants = null)
     {
         MaterialStates = materialStates;
         AnimatedMaterials = animatedMaterials;
@@ -245,6 +249,7 @@ internal sealed class Scene3DShaderDrawStateSnapshot
         EnvironmentLoadCompleted = environmentLoadCompleted;
         DeclaredLightmaps = declaredLightmaps;
         ReflectionProbes = reflectionProbes;
+        Variants = variants ?? new SceneMaterialVariants();
         HasAnyRenderablePair = (materialStates.ContainsValue(Scene3DShaderAssetState.Ready)
             || readyLiveOverrideMaterials.Count > 0)
             && (readyMeshes.Count > 0 || uploadedSessionMeshes.Count > 0 || uploadedAnimatedMeshes.Count > 0);
@@ -462,6 +467,7 @@ internal sealed class Scene3DShaderDrawStateSnapshot
     public bool EnvironmentLoadCompleted { get; }
     public FrozenDictionary<int, Scene3DLightmapEntry> DeclaredLightmaps { get; }
     public Scene3DReflectionProbeBounds[] ReflectionProbes { get; }
+    public SceneMaterialVariants Variants { get; }
     public bool HasAnyRenderablePair { get; }
 }
 

@@ -1793,13 +1793,15 @@ public sealed class ProjectAndTabIsolationTests
         public FakeSceneRenderingHost(AssetsManager assetsManager) => AssetsManager = assetsManager;
 
         public bool StopFrameLoopCalled { get; private set; }
+        public bool SuspendForHiddenTabCalled { get; private set; }
+        public bool ResumeAfterHiddenTabCalled { get; private set; }
         public bool IsClosingOrClosed => false;
         public bool IsWindowMinimized => false;
         public bool IsRenderingPaused => false;
         public bool IsViewportAvailable => true;
         public bool IsSceneModeActive => true;
         public bool IsShaderViewEnabled => true;
-        public bool IsShaderViewAvailable => false;
+        public bool IsShaderViewAvailable { get; set; }
         public bool IsMeshDebugModeActive => false;
         public bool ShowInactiveObjects => false;
         public bool Uses2DRenderer => false;
@@ -1811,7 +1813,7 @@ public sealed class ProjectAndTabIsolationTests
         public bool IsMeshStreamingActive => false;
         public bool NativeScenePresentationActive { get; set; }
         public bool IsGpuPreviewHostVisible { get; set; }
-        public Scene3DPreviewSnapshot? CurrentSnapshot => null;
+        public Scene3DPreviewSnapshot? CurrentSnapshot { get; set; }
         public AssetsManager AssetsManager { get; }
         public AssetStudio.Avalonia.Services.OpenGl.OpenGlOffscreenContext.Viewport? SharedOpenGlViewport => null;
         public bool SupportsZeroCopyD3D11Interop => false;
@@ -1837,8 +1839,8 @@ public sealed class ProjectAndTabIsolationTests
         public void SetGpuHiZActive(bool active) { }
         public void NotifyShaderOptionsChanged() { }
         public void RequestDeferredGlFallbackSyncIfNeeded() { }
-        public void SuspendForHiddenTab() { }
-        public void ResumeAfterHiddenTab() { }
+        public void SuspendForHiddenTab() => SuspendForHiddenTabCalled = true;
+        public void ResumeAfterHiddenTab() => ResumeAfterHiddenTabCalled = true;
         public void SetSceneShaderOccluders(Scene3DPreviewSnapshot snapshot, (int MeshIndex, Scene3DOccluderMesh Occluder)[] occluders) { }
         public void SetShaderViewStatusText(string text) { }
         public bool CanPreInitializeGpuSurface(ShaderPreviewBackendKind backend) => false;
@@ -2462,6 +2464,190 @@ public sealed class ProjectAndTabIsolationTests
         Assert.False(control.IsSuspendedForHiddenTab);
         Assert.False(control.IsScene3DSuspendedByHiddenTab);
         Assert.True(control.IsSceneNavigationLoopActive, "Resuming Scene3D after hidden tab must restart walk physics loop.");
+    }
+
+    [Fact]
+    public void SceneFrameBuilder_CapturesMaterialVariantsAndIsolatesItemDenseCacheAcrossReset()
+    {
+        var item = new Scene3DRenderItem
+        {
+            Index = 0,
+            MeshIndex = 0,
+            Name = "MaterialObj",
+            SourceFileName = "scene_variants.assets",
+            MaterialSourceFileName = "scene_variants.assets",
+            MaterialPathId = 4242,
+            GameObjectPathId = 100,
+            IsActive = true,
+            WorldMatrix = System.Numerics.Matrix4x4.Identity,
+            WorldMin = new System.Numerics.Vector3(-1f, -1f, -1f),
+            WorldMax = new System.Numerics.Vector3(1f, 1f, 1f)
+        };
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "variants_isolation_test",
+            Items = new List<Scene3DRenderItem> { item }
+        };
+
+        using var state = new Scene3DShaderViewSessionState { Snapshot = snapshot };
+        var variantsA = state.Variants;
+        // Advance variantsA's key counter so its resolved material key differs from a fresh scene.
+        variantsA.ReserveKey();
+        variantsA.ReserveKey();
+
+        var drawStateA = new Scene3DShaderDrawStateSnapshot(
+            new Dictionary<int, Scene3DShaderAssetState> { [3] = Scene3DShaderAssetState.Ready },
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int> { 0 },
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            environmentLoadCompleted: true,
+            System.Collections.Frozen.FrozenDictionary<int, Scene3DLightmapEntry>.Empty,
+            Array.Empty<Scene3DReflectionProbeBounds>(),
+            variantsA);
+
+        var request = new Scene3DShaderViewRequest(
+            System.Numerics.Matrix4x4.Identity,
+            System.Numerics.Matrix4x4.Identity,
+            System.Numerics.Vector3.Zero,
+            64,
+            64,
+            snapshot,
+            new[] { new Scene3DShaderViewItem(item, System.Numerics.Matrix4x4.Identity, 1f) });
+
+        var builder = new SceneFrameBuilder(state);
+        using var device = new Scene3DShaderViewTests.RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Recording");
+        using var renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device);
+
+        // Reset scene before retired worker runs with drawStateA.
+        state.ClearSceneState();
+        state.Snapshot = snapshot;
+        var variantsB = state.Variants;
+        Assert.NotSame(variantsA, variantsB);
+        Assert.Null(state.ItemDenseCache);
+
+        _ = builder.BuildAndRenderFrame(
+            renderer, request, drawStateA, Scene3DDisplayMode.LitPbr,
+            enableShadows: false, enableSkybox: false, enableFog: false,
+            allowSharedPresent: false, forceRender: true, time: 0f, CancellationToken.None);
+
+        // Retired drawStateA must NEVER pollute variantsB or install its dense cache onto the new scene.
+        Assert.Null(state.ItemDenseCache);
+        Assert.True(variantsB.TryGetRealMaterialKey(
+            item,
+            System.Collections.Frozen.FrozenDictionary<int, Scene3DLightmapEntry>.Empty,
+            uses2DRenderer: false,
+            out int keyInB,
+            out _,
+            out _,
+            out _));
+        Assert.Equal(1, keyInB);
+
+        // Rendering with drawStateB installs a cache keyed to variantsB and never reuses variantsA's keys.
+        var drawStateB = new Scene3DShaderDrawStateSnapshot(
+            new Dictionary<int, Scene3DShaderAssetState> { [1] = Scene3DShaderAssetState.Ready },
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int> { 0 },
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            new HashSet<int>(),
+            environmentLoadCompleted: true,
+            System.Collections.Frozen.FrozenDictionary<int, Scene3DLightmapEntry>.Empty,
+            Array.Empty<Scene3DReflectionProbeBounds>(),
+            variantsB);
+
+        _ = builder.BuildAndRenderFrame(
+            renderer, request, drawStateB, Scene3DDisplayMode.LitPbr,
+            enableShadows: false, enableSkybox: false, enableFog: false,
+            allowSharedPresent: false, forceRender: true, time: 0f, CancellationToken.None);
+
+        Assert.NotNull(state.ItemDenseCache);
+        Assert.Same(variantsB, state.ItemDenseCache!.Variants);
+        Assert.Equal(1, state.ItemDenseCache.RealMaterialKeys[0]);
+    }
+
+    [Fact]
+    public void SceneRenderingCoordinator_AbortedTransition_RecreatesPrepCtsAndClearsDispatchedFastMeshes()
+    {
+        using var manager = new AssetsManager();
+        var snapshot = new Scene3DPreviewSnapshot { SceneTitle = "aborted_transition_scene" };
+        using var state = new Scene3DShaderViewSessionState { Snapshot = snapshot };
+        using var device = new Scene3DShaderViewTests.RecordingScenePreviewDevice(ShaderPreviewBackendKind.Vulkan, "Recording");
+        using var worker = new Scene3DShaderViewWorker(() => new D3D11ShaderPreviewRenderer.SceneRenderer(device));
+        state.Worker = worker;
+        state.ReplacePrepCts(new CancellationTokenSource());
+        state.DispatchedFastMeshIndices.Add(7);
+
+        var host = new FakeSceneRenderingHost(manager)
+        {
+            IsShaderViewAvailable = true,
+            CurrentSnapshot = snapshot
+        };
+        using var coordinator = new SceneRenderingCoordinator(state, host);
+
+        coordinator.PauseForSceneTransition();
+        Assert.Null(state.PrepCts);
+        Assert.Empty(state.DispatchedFastMeshIndices);
+        Assert.True(host.SuspendForHiddenTabCalled);
+
+        coordinator.ResumeAfterAbortedTransition();
+        Assert.True(host.ResumeAfterHiddenTabCalled);
+        Assert.NotNull(state.PrepCts);
+        Assert.False(state.PrepCts!.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task Scene3DShaderViewWorker_PresentLifecycleDuringDispose_DoesNotConstructRenderer()
+    {
+        int factoryCalls = 0;
+        using var worker = new Scene3DShaderViewWorker(() =>
+        {
+            Interlocked.Increment(ref factoryCalls);
+            throw new InvalidOperationException("Present lifecycle drain must not construct a renderer.");
+        });
+
+        var packet = new AssetStudio.Avalonia.Services.Vulkan.VulkanZeroCopyFramePacket(
+            1, 0, 8, 8, PreviewTextureFormat.Rgba8Unorm, true, true, default, null, null, 0, 1);
+        var discardTask = worker.DiscardVulkanPresentFrameAsync(packet);
+        var notifyTask = worker.NotifyVulkanPresentConsumerCompletedAsync(packet, consumerSignaledExternalSemaphore: true);
+        worker.Dispose();
+
+        await worker.Completion.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(await discardTask);
+        Assert.False(await notifyTask);
+        Assert.Equal(0, Volatile.Read(ref factoryCalls));
+    }
+
+    [Fact]
+    public async Task NativeMeshPresentationGate_ResetAsync_ReleasesResourcesWithoutClosingGate()
+    {
+        var gate = new NativeMeshPresentationGate();
+        int resets = 0;
+        int closes = 0;
+
+        await gate.ResetAsync(() => resets++);
+        Assert.Equal(1, resets);
+        Assert.False(gate.IsClosed);
+
+        await gate.WaitAsync();
+        gate.Release();
+
+        await gate.CloseAsync(() => closes++);
+        Assert.Equal(1, closes);
+        Assert.True(gate.IsClosed);
+
+        Assert.True(MainWindow.GpuPresentationShutdownTimeout > TimeSpan.Zero
+            && MainWindow.GpuPresentationShutdownTimeout <= TimeSpan.FromSeconds(10));
+        Assert.Equal(2, typeof(MainWindow).GetConstructors(BindingFlags.Public | BindingFlags.Instance).Length);
     }
 
     private sealed class MinimalModdingWorkflowHostFake : IModdingWorkflowHost

@@ -1566,7 +1566,7 @@ namespace AssetStudio.Avalonia
         {
             return previewTextureId != 0
                 || previewTextureIds?.Any(id => id != 0) == true
-                || (isUnifiedAssetPreviewMode && sceneGpuTextureIds?.Any(id => id != 0) == true);
+                || (isUnifiedAssetPreviewMode && _sceneTextures.Ids?.Any(id => id != 0) == true);
         }
 
         private void DeleteBasePreviewTextures()

@@ -117,7 +117,7 @@ public sealed class PendingPostLoadTabRestore
 }
 
 /// <summary>
-/// Pure Avalonia-free capture and restore engine coordinating all 13 Requirement 41 per-tab
+/// Pure Avalonia-free capture and restore engine coordinating per-tab
 /// preserved state categories, bidirectional hierarchy/container expansion diffing,
 /// post-layout deferred scroll restoration, and token-guarded post-load preview restoration.
 /// </summary>

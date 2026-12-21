@@ -392,7 +392,7 @@ public sealed class PreviewMemoryLessTests
                 mainManager,
                 name => string.Equals(Path.GetFileName(name), "level_combined.assets", StringComparison.OrdinalIgnoreCase) ? assetsPath : null);
 
-            var matMeshIndex = MainWindow.BuildSceneShaderMaterialMeshIndex(
+            var matMeshIndex = Scene3DShaderWavePlanner.BuildMaterialMeshIndex(
                 items,
                 uniqueMeshes.Count,
                 _ => (false, 0),
@@ -412,7 +412,7 @@ public sealed class PreviewMemoryLessTests
 
             while (true)
             {
-                var sel = MainWindow.SelectScene3DShaderPrepWave(
+                var sel = Scene3DShaderWavePlanner.SelectPrepWave(
                     snapshot,
                     items,
                     currentVisibleItems: null,

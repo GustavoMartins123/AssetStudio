@@ -1,5 +1,7 @@
 #nullable enable
 using System;
+using static AssetStudio.Avalonia.Services.Viewport.SceneGlProgramFactory;
+using AssetStudio.Avalonia.Services.Viewport;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -474,7 +476,18 @@ void main()
         public bool IsScene3DRenderingPaused =>
             !isScene3DMode || scene3DSuspendedByHiddenTab || !IsVisible;
 
-        internal bool NativeScenePresentationActive { get; set; }
+        private bool _nativeScenePresentationActive;
+        internal bool NativeScenePresentationActive
+        {
+            get => _nativeScenePresentationActive;
+            set
+            {
+                if (_nativeScenePresentationActive == value) return;
+                PickSession.Cancel();
+                lastUnifiedOverlayOnlyValid = false;
+                _nativeScenePresentationActive = value;
+            }
+        }
         internal bool NativeMeshPresentationActive { get; private set; }
         internal Func<Task<PreviewGpuSurface>>? GetNativeMeshSurface { get; set; }
 
@@ -535,6 +548,8 @@ void main()
 
         public void NotifySceneShaderOptionsChanged()
         {
+            PickSession.Cancel();
+            lastUnifiedOverlayOnlyValid = false;
             MarkSceneShaderDirty();
             if (isScene3DMode && !scene3DSuspendedByHiddenTab)
             {
@@ -566,6 +581,8 @@ void main()
                 return;
             }
 
+            PickSession.Cancel();
+            lastUnifiedOverlayOnlyValid = false;
             MarkSceneShaderDirty();
             long now = Stopwatch.GetTimestamp();
             long prevNotify = Volatile.Read(ref lastSceneLiveEditNotifyTimestamp);
@@ -645,9 +662,9 @@ void main()
                     changed = true;
                 }
 
-                if (sceneAnimationMeshVersion != lastObservedAnimationMeshVersion)
+                if (_animationState.Version != lastObservedAnimationMeshVersion)
                 {
-                    lastObservedAnimationMeshVersion = sceneAnimationMeshVersion;
+                    lastObservedAnimationMeshVersion = _animationState.Version;
                     changed = true;
                 }
 
@@ -657,9 +674,9 @@ void main()
                     changed = true;
                 }
 
-                if (!ReferenceEquals(activeSceneAnimationTransformOverrides, lastObservedAnimationTransformOverrides))
+                if (!ReferenceEquals(_animationState.Transforms, lastObservedAnimationTransformOverrides))
                 {
-                    lastObservedAnimationTransformOverrides = activeSceneAnimationTransformOverrides;
+                    lastObservedAnimationTransformOverrides = _animationState.Transforms;
                     changed = true;
                 }
             }
@@ -991,7 +1008,8 @@ void main()
                         }
                     }
                 }
-                SnapshotSceneAnimationMeshesLocked(out animationVersion, out animatedMeshes);
+                animationVersion = _animationState.Version;
+                animatedMeshes = _animationState.Meshes;
             }
 
             int overrideVersion = HashCode.Combine(sessionVersion, animationVersion, liveMaterial);
@@ -1037,12 +1055,12 @@ void main()
                     Volatile.Read(ref sceneOccluderMeshVersion));
 
             var accelerator = Scene3DCullingAccelerator.GetOrCreate(snapshot);
-            var activeLodMasks = EvaluateSceneActiveLodMasks(
+            var activeLodMasks = SceneVisibilityScratch.EvaluateSceneActiveLodMasks(
                 accelerator,
                 in projection,
                 eye,
                 filters.EnableLodGroups,
-                ref sceneShaderActiveLodMasksScratch);
+                ref _shaderVisibility.LodMasks);
             bool hasLodMasks = !activeLodMasks.IsEmpty;
             bool includeInactive = filters.ShowInactiveObjects;
             int scanCount = includeInactive ? accelerator.TotalCount : accelerator.ActiveCount;
@@ -1055,16 +1073,16 @@ void main()
             ViewFrustum frustum = enableFrustum ? ViewFrustum.FromViewProjection(viewProj) : default;
             if (enableFrustum && filters.ShowRenderers && scanCount > 0)
             {
-                accelerator.EvaluateFrustumIntoCache(in viewProj, in frustum, includeInactive, sceneFrustumEvalCache);
+                accelerator.EvaluateFrustumIntoCache(in viewProj, in frustum, includeInactive, _shaderVisibility.Frustum);
             }
 
             if (hasOverrides)
             {
-                accelerator.ResolveOverriddenSlots(overrides, sceneOverrideMatchesScratch, ref sceneOverrideBitsetScratch);
+                accelerator.ResolveOverriddenSlots(overrides, _shaderVisibility.Overrides, ref _shaderVisibility.OverrideBits);
             }
             else
             {
-                sceneOverrideMatchesScratch.Clear();
+                _shaderVisibility.Overrides.Clear();
             }
 
             ulong visibleLayerMask = Scene3DCullingAccelerator.BuildVisibleLayerMask(filters.VisibleLayers, out bool hasOutOfRangeLayers);
@@ -1092,14 +1110,14 @@ void main()
                 if (enableFrustum)
                 {
                     int passedLimit = includeInactive
-                        ? sceneFrustumEvalCache.TotalPassedCount
-                        : sceneFrustumEvalCache.ActivePassedCount;
-                    var passedSlots = sceneFrustumEvalCache.PassedSlots;
+                        ? _shaderVisibility.Frustum.TotalPassedCount
+                        : _shaderVisibility.Frustum.ActivePassedCount;
+                    var passedSlots = _shaderVisibility.Frustum.PassedSlots;
 
                     for (int pi = 0; pi < passedLimit; pi++)
                     {
                         int slot = passedSlots[pi];
-                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                        if (hasOverrides && ((_shaderVisibility.OverrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
                         {
                             continue;
                         }
@@ -1191,11 +1209,11 @@ void main()
                     for (int fi = 0; fi < followsCameraSlots.Length; fi++)
                     {
                         int slot = followsCameraSlots[fi];
-                        if (slot >= scanCount || sceneFrustumEvalCache.IsSlotInsideFrustum(slot))
+                        if (slot >= scanCount || _shaderVisibility.Frustum.IsSlotInsideFrustum(slot))
                         {
                             continue;
                         }
-                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                        if (hasOverrides && ((_shaderVisibility.OverrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
                         {
                             continue;
                         }
@@ -1236,11 +1254,11 @@ void main()
                         {
                             if (!accelerator.TryGetSlotByLogicalItemIndex(animLogicalIdx, out int slot)
                                 || slot >= scanCount
-                                || sceneFrustumEvalCache.IsSlotInsideFrustum(slot))
+                                || _shaderVisibility.Frustum.IsSlotInsideFrustum(slot))
                             {
                                 continue;
                             }
-                            if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                            if (hasOverrides && ((_shaderVisibility.OverrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
                             {
                                 continue;
                             }
@@ -1277,14 +1295,14 @@ void main()
 
                     // Off-screen shadow casters (ShadowsOnly proxies + opaque casters within 180m + radius).
                     int failedShadowLimit = includeInactive
-                        ? sceneFrustumEvalCache.TotalFailedShadowCount
-                        : sceneFrustumEvalCache.ActiveFailedShadowCount;
-                    var failedShadowSlots = sceneFrustumEvalCache.FailedShadowEligibleSlots;
+                        ? _shaderVisibility.Frustum.TotalFailedShadowCount
+                        : _shaderVisibility.Frustum.ActiveFailedShadowCount;
+                    var failedShadowSlots = _shaderVisibility.Frustum.FailedShadowEligibleSlots;
 
                     for (int fi = 0; fi < failedShadowLimit; fi++)
                     {
                         int slot = failedShadowSlots[fi];
-                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                        if (hasOverrides && ((_shaderVisibility.OverrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
                         {
                             continue;
                         }
@@ -1343,7 +1361,7 @@ void main()
                 {
                     for (int slot = 0; slot < scanCount; slot++)
                     {
-                        if (hasOverrides && ((sceneOverrideBitsetScratch[slot >> 6] >> (slot & 63)) & 1UL) != 0)
+                        if (hasOverrides && ((_shaderVisibility.OverrideBits[slot >> 6] >> (slot & 63)) & 1UL) != 0)
                         {
                             continue;
                         }
@@ -1432,12 +1450,12 @@ void main()
                 }
             }
 
-            if (sceneOverrideMatchesScratch.Count > 0)
+            if (_shaderVisibility.Overrides.Count > 0)
             {
                 var heightFog = snapshot.Environment?.HeightFog is { CameraRelativeBasis: not null } fog ? fog : null;
-                for (int mi = 0; mi < sceneOverrideMatchesScratch.Count; mi++)
+                for (int mi = 0; mi < _shaderVisibility.Overrides.Count; mi++)
                 {
-                    var (slot, transformOverride) = sceneOverrideMatchesScratch[mi];
+                    var (slot, transformOverride) = _shaderVisibility.Overrides[mi];
                     var item = snapshotItems[origIndexSpan[slot]];
                     if (item.IsCollider)
                     {
@@ -1473,7 +1491,7 @@ void main()
                         continue;
                     }
 
-                    if (!PassesFilterWithOverride(item, filters, active))
+                    if (!SceneItemOverrides.PassesFilterWithOverride(item, filters, active))
                     {
                         continue;
                     }
@@ -1510,7 +1528,7 @@ void main()
                     visible.Add(new Scene3DShaderViewItem(item, world, -center.Z, min, max));
                 }
 
-                Scene3DCullingAccelerator.ClearOverrideBitset(sceneOverrideMatchesScratch, sceneOverrideBitsetScratch);
+                Scene3DCullingAccelerator.ClearOverrideBitset(_shaderVisibility.Overrides, _shaderVisibility.OverrideBits);
             }
 
             Volatile.Write(ref lastCapturedScene3DShaderCamera, camera);
@@ -1527,7 +1545,7 @@ void main()
                     }
                 }
                 int culledFrustum = enableFrustum && filters.ShowRenderers && scanCount > 0
-                    ? Math.Max(0, scanCount - (includeInactive ? sceneFrustumEvalCache.TotalPassedCount : sceneFrustumEvalCache.ActivePassedCount))
+                    ? Math.Max(0, scanCount - (includeInactive ? _shaderVisibility.Frustum.TotalPassedCount : _shaderVisibility.Frustum.ActivePassedCount))
                     : 0;
                 int culledOcclusion = usePublishedOcclusion ? occlusionSnapshot!.OccludedCount : 0;
                 int remainingCulled = Math.Max(0, totalItems - visibleRenderers - culledFrustum - culledOcclusion);
@@ -1972,6 +1990,7 @@ void main()
                 || previousCamera.FarPlane != farPlane;
             if (cameraChanged)
             {
+                PickSession.Cancel();
                 Volatile.Write(
                     ref lastScene3DShaderCamera,
                     new Scene3DShaderCameraSnapshot(view, projection, eye, currentViewProj, nearPlane, farPlane));

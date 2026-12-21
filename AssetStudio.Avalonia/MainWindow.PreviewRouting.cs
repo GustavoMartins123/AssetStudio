@@ -496,7 +496,7 @@ public partial class MainWindow : Window
             if (!loading) GLPreviewControl.ResumeAfterHiddenTab();
             bool showNativeScene = !loading && GLPreviewControl.NativeScenePresentationActive && ViewModel.Scene3DPreview.IsShaderViewEnabled
                 && MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode()) && !ViewModel.Scene3DPreview.IsMeshDebugModeActive;
-            if (SceneGpuPreviewHost != null) { SceneGpuPreviewHost.IsVisible = showNativeScene; if (showNativeScene) _sceneGpuSurface?.Resize(); }
+            if (SceneGpuPreviewHost != null) { SceneGpuPreviewHost.IsVisible = showNativeScene; if (showNativeScene) _sceneSurfaces.Current?.Resize(); }
             SyncSceneOverlayHostVisibility(allowOverlay: showNativeScene);
         }
         _previewLifecycle.ResumeActiveSession();

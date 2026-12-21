@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using static AssetStudio.Avalonia.Services.D3D11Native;
 
 namespace AssetStudio.Avalonia.Services;
 
@@ -14,6 +15,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
     {
         private const uint Timestamp = 2, TimestampDisjoint = 3;
         private readonly nint _immediate;
+        private readonly nint _ownerDevice;
         private readonly nint[] _timestamps = new nint[5];
         private nint _disjoint;
         private bool _open;
@@ -28,6 +30,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
         internal D3D11FrameProfiler(D3D11PreviewDevice device) : base(device)
         {
             _immediate = device._context;
+            _ownerDevice = device._device;
             try
             {
                 _disjoint = CreateQuery(device._device, TimestampDisjoint);
@@ -45,8 +48,8 @@ internal sealed unsafe partial class D3D11PreviewDevice
         {
             uint* desc = stackalloc uint[2] { type, 0 };
             nint query = 0;
-            Check(((delegate* unmanaged[Stdcall]<nint, uint*, nint*, int>)Slot(device, 24))(
-                device, desc, &query), "create a GPU timer");
+            D3D11Native.Check(((delegate* unmanaged[Stdcall]<nint, uint*, nint*, int>)Slot(device, 24))(
+                device, desc, &query), "create a GPU timer", device);
             return query;
         }
 
@@ -78,7 +81,7 @@ internal sealed unsafe partial class D3D11PreviewDevice
                 int status = ((delegate* unmanaged[Stdcall]<nint, nint, void*, uint, uint, int>)Slot(_immediate, 29))(
                     _immediate, query, &result, (uint)sizeof(T), 0);
                 if (status == 0) return result;
-                Check(status, "read GPU timestamps");
+                D3D11Native.Check(status, "read GPU timestamps", _ownerDevice);
                 if (Stopwatch.GetElapsedTime(start).TotalSeconds > 5)
                     throw new TimeoutException("Direct3D 11 GPU timestamps timed out.");
                 spin.SpinOnce();

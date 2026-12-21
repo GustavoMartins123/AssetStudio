@@ -1,0 +1,126 @@
+#nullable enable
+using System;
+using System.Threading;
+
+namespace AssetStudio.Avalonia.Services.Scene3D;
+
+internal sealed class SceneStreamState
+{
+    // A cancelled worker can still be unwinding while the new scene completes.
+    // Its finally block must only change its own generation's counters.
+    internal sealed class Activity(long generation, CancellationTokenSource? source)
+    {
+        internal readonly long Generation = generation;
+        internal CancellationTokenSource? Source = source;
+        internal int Assets;
+        internal int Meshes;
+    }
+
+    private Activity _current = new(0, null);
+    private volatile bool _isSuspendedForHiddenTab;
+    internal Activity Current => Volatile.Read(ref _current);
+    public long Generation => Current.Generation;
+    public bool IsAssetStreamingActive => Volatile.Read(ref Current.Assets) > 0;
+    public bool IsMeshStreamingActive => Volatile.Read(ref Current.Meshes) > 0;
+    public bool IsSuspendedForHiddenTab
+    {
+        get => _isSuspendedForHiddenTab;
+        set => _isSuspendedForHiddenTab = value;
+    }
+    public bool IsAnyStreamingActive =>
+        IsAssetStreamingActive
+        || IsMeshStreamingActive
+        || MeshSync.IsActive
+        || TextureSync.IsActive;
+
+    public bool IsCurrent(long generation, CancellationToken token) =>
+        generation == Generation && !token.IsCancellationRequested && !_isSuspendedForHiddenTab;
+
+    internal GlSyncSlot MeshSync { get; } = new();
+    internal GlSyncSlot TextureSync { get; } = new();
+
+    public CancellationTokenSource? ReplacePreviewCts(CancellationTokenSource? next)
+    {
+        Activity previous;
+        do
+        {
+            previous = Current;
+        }
+        while (!ReferenceEquals(Interlocked.CompareExchange(ref _current,
+            new Activity(previous.Generation + 1, next), previous), previous));
+
+        var old = Interlocked.Exchange(ref previous.Source, null);
+        if (old != null)
+        {
+            try { old.Cancel(); }
+            finally { old.Dispose(); }
+        }
+        return next;
+    }
+
+    public void CancelPendingPreview()
+    {
+        ReplacePreviewCts(null);
+        MeshSync.Cancel();
+        TextureSync.Cancel();
+    }
+
+    public void ReleasePreviewCtsIfCurrent(CancellationTokenSource ownedCts)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref Current.Source, null, ownedCts), ownedCts))
+            ownedCts.Dispose();
+    }
+
+    // Cancel must return the viewport's in-flight flag before the old scene can
+    // resume, even if the thread pool never started the job. Only the slot owner
+    // may signal completion, including when reloading the same snapshot.
+    internal sealed class GlSyncSlot
+    {
+        internal sealed class Request
+        {
+            private readonly CancellationTokenSource _cts = new();
+            private readonly Action<bool> _notify;
+            internal Scene3DPreviewSnapshot Snapshot { get; }
+            internal CancellationToken Token { get; }
+
+            internal Request(Scene3DPreviewSnapshot snapshot, Action<bool> notify)
+            {
+                Snapshot = snapshot;
+                Token = _cts.Token;
+                _notify = notify;
+            }
+
+            internal void Finish(bool completed, bool superseded = false)
+            {
+                try
+                {
+                    if (!completed) _cts.Cancel();
+                }
+                finally
+                {
+                    _cts.Dispose();
+                    if (!superseded) _notify(completed);
+                }
+            }
+        }
+
+        private Request? _pending;
+        internal bool IsActive => Volatile.Read(ref _pending) != null;
+
+        internal Request Begin(Scene3DPreviewSnapshot snapshot, Action<bool> notify)
+        {
+            var next = new Request(snapshot, notify);
+            var previous = Interlocked.Exchange(ref _pending, next);
+            previous?.Finish(false, ReferenceEquals(previous.Snapshot, snapshot));
+            return next;
+        }
+
+        internal void Complete(Request owner, bool success)
+        {
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _pending, null, owner), owner))
+                owner.Finish(success);
+        }
+
+        internal void Cancel() => Interlocked.Exchange(ref _pending, null)?.Finish(false);
+    }
+}

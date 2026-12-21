@@ -326,7 +326,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal Task<(bool Success, PreviewZeroCopyExportInfo ExportInfo)> TryExportVulkanPresentSlotAsync(
         VulkanZeroCopyFramePacket packet,
         CancellationToken cancellationToken = default) =>
-        SchedulePresentLifecycleAsync(_ =>
+        SchedulePresentLifecycleAsync(() =>
         {
             var vkDevice = Volatile.Read(ref _vulkanDevice);
             var ring = Volatile.Read(ref _vulkanPresentRing);
@@ -344,7 +344,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal Task SetVulkanConsumerExternalSemaphoreSupportAsync(
         bool supported,
         CancellationToken cancellationToken = default) =>
-        SchedulePresentLifecycleAsync(_ =>
+        SchedulePresentLifecycleAsync(() =>
         {
             var vkDevice = Volatile.Read(ref _vulkanDevice);
             var ring = Volatile.Read(ref _vulkanPresentRing);
@@ -361,7 +361,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal Task<bool> FlushVulkanPresentSlotForFenceConsumerAsync(
         VulkanZeroCopyFramePacket packet,
         CancellationToken cancellationToken = default) =>
-        SchedulePresentLifecycleAsync(_ =>
+        SchedulePresentLifecycleAsync(() =>
         {
             var vkDevice = Volatile.Read(ref _vulkanDevice);
             var ring = Volatile.Read(ref _vulkanPresentRing);
@@ -379,7 +379,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         VulkanZeroCopyFramePacket packet,
         bool consumerSignaledExternalSemaphore,
         CancellationToken cancellationToken = default) =>
-        SchedulePresentLifecycleAsync(_ =>
+        SchedulePresentLifecycleAsync(() =>
         {
             var vkDevice = Volatile.Read(ref _vulkanDevice);
             var ring = Volatile.Read(ref _vulkanPresentRing);
@@ -396,7 +396,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal Task<bool> DiscardVulkanPresentFrameAsync(
         VulkanZeroCopyFramePacket packet,
         CancellationToken cancellationToken = default) =>
-        SchedulePresentLifecycleAsync(_ =>
+        SchedulePresentLifecycleAsync(() =>
         {
             var vkDevice = Volatile.Read(ref _vulkanDevice);
             var ring = Volatile.Read(ref _vulkanPresentRing);
@@ -414,7 +414,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     /// or corrupt binary semaphore state on a recycled worker.
     /// </summary>
     private Task<T> SchedulePresentLifecycleAsync<T>(
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, T> work,
+        Func<T> work,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(work);
@@ -430,7 +430,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 return Task.FromCanceled<T>(cancellationToken.CanBeCanceled ? cancellationToken : new CancellationToken(canceled: true));
             }
 
-            var item = new UploadWorkItem<T>(work, cancellationToken, epoch: 0, cancelableByClearPending: false);
+            var item = new PresentLifecycleWorkItem<T>(work, cancellationToken);
             _presentLifecycleQueue.Enqueue(item);
             Monitor.Pulse(_sync);
             return item.Task;
@@ -621,13 +621,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             _disposed = true;
             _workEpoch++;
 
-            if (_presentLifecycleQueue.Count > 0 || _interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
+            // The compositor may have consumed a binary semaphore already. Its acknowledgement
+            // must reach the ring before the worker releases pending slots.
+            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_presentLifecycleQueue.Count + _interactiveQueue.Count + _uploadQueue.Count);
-                while (_presentLifecycleQueue.Count > 0)
-                {
-                    canceledUploads.Add(_presentLifecycleQueue.Dequeue());
-                }
+                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count);
                 while (_interactiveQueue.Count > 0)
                 {
                     canceledUploads.Add(_interactiveQueue.Dequeue());
@@ -670,7 +668,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                         Monitor.Wait(_sync);
                     }
 
-                    if (_disposed)
+                    if (_disposed && _presentLifecycleQueue.Count == 0)
                     {
                         break;
                     }
@@ -802,8 +800,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         bool canceled;
         lock (_sync)
         {
-            canceled = _disposed
-                || (item.CancelableByClearPending && item.Epoch != _workEpoch)
+            canceled = (item.CancelableByClearPending && (_disposed || item.Epoch != _workEpoch))
                 || item.CallerToken.IsCancellationRequested;
         }
 
@@ -815,8 +812,15 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
 
         try
         {
-            var renderer = GetOrCreateRenderer();
-            item.Execute(renderer);
+            if (item.RequiresRenderer)
+            {
+                var renderer = GetOrCreateRenderer();
+                item.Execute(renderer);
+            }
+            else
+            {
+                item.Execute(Volatile.Read(ref _renderer));
+            }
         }
         catch (OperationCanceledException)
         {
@@ -965,13 +969,18 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     private static double ElapsedMilliseconds(long startTimestamp) =>
         (Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency;
 
-    private abstract class UploadWorkItem(CancellationToken callerToken, long epoch, bool cancelableByClearPending = true)
+    private abstract class UploadWorkItem(
+        CancellationToken callerToken,
+        long epoch,
+        bool cancelableByClearPending = true,
+        bool requiresRenderer = true)
     {
         public CancellationToken CallerToken { get; } = callerToken;
         public long Epoch { get; } = epoch;
         public bool CancelableByClearPending { get; } = cancelableByClearPending;
+        public bool RequiresRenderer { get; } = requiresRenderer;
 
-        public abstract void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer);
+        public abstract void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer);
         public abstract void Cancel();
         public abstract void Fail(Exception ex);
     }
@@ -981,14 +990,41 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         CancellationToken callerToken,
         long epoch,
         bool cancelableByClearPending = true)
-        : UploadWorkItem(callerToken, epoch, cancelableByClearPending)
+        : UploadWorkItem(callerToken, epoch, cancelableByClearPending, requiresRenderer: true)
     {
         private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<T> Task => _completion.Task;
 
-        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer renderer) =>
-            _completion.TrySetResult(work(renderer));
+        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer) =>
+            _completion.TrySetResult(work(renderer!));
+
+        public override void Cancel()
+        {
+            if (CallerToken.IsCancellationRequested)
+            {
+                _completion.TrySetCanceled(CallerToken);
+            }
+            else
+            {
+                _completion.TrySetCanceled();
+            }
+        }
+
+        public override void Fail(Exception ex) => _completion.TrySetException(ex);
+    }
+
+    private sealed class PresentLifecycleWorkItem<T>(
+        Func<T> work,
+        CancellationToken callerToken)
+        : UploadWorkItem(callerToken, epoch: 0, cancelableByClearPending: false, requiresRenderer: false)
+    {
+        private readonly TaskCompletionSource<T> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<T> Task => _completion.Task;
+
+        public override void Execute(D3D11ShaderPreviewRenderer.SceneRenderer? renderer) =>
+            _completion.TrySetResult(work());
 
         public override void Cancel()
         {

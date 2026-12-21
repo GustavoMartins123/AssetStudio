@@ -77,14 +77,16 @@ internal sealed class Scene3DEnvironmentCoordinator
         Scene3DShaderAssetSession session,
         Scene3DShaderViewRequest request,
         int generation,
-        CancellationToken prepToken)
+        CancellationToken prepToken,
+        SceneMaterialVariants? variants = null)
     {
         var snapshot = request.Snapshot;
+        var capturedVariants = variants ?? _state.Variants;
         bool hasEnv = snapshot.Environment != null;
         bool hasLightmaps = snapshot.Lightmaps is { Count: > 0 };
         bool hasProbes = snapshot.ReflectionProbes is { Count: > 0 };
         bool hasUrpDecals = snapshot.Environment?.UrpDecalProjectors is { Count: > 0 };
-        bool hasHdrpCookies = HasHdrpLightCookies(snapshot);
+        bool hasHdrpCookies = SceneLightmapPlanner.HasHdrpLightCookies(snapshot);
 
         if (!hasEnv && !hasLightmaps && !hasProbes && !hasHdrpCookies && !hasUrpDecals)
         {
@@ -97,7 +99,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         HashSet<int>? attemptedLightmapIndices = null;
         if (hasLightmaps)
         {
-            BuildLightmapQueues(
+            SceneLightmapPlanner.BuildLightmapQueues(
                 snapshot,
                 _host.ShowInactiveObjects,
                 out initialLightmapQueue,
@@ -115,6 +117,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                 initialLightmapQueue,
                 attemptedLightmapIndices,
                 hasHdrpCookies,
+                capturedVariants,
                 generation,
                 prepToken).ConfigureAwait(false);
         }, prepToken);
@@ -188,6 +191,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         List<Scene3DLightmapEntry>? initialLightmapQueue,
         HashSet<int>? attemptedLightmapIndices,
         bool hasHdrpCookies,
+        SceneMaterialVariants variants,
         int generation,
         CancellationToken prepToken)
     {
@@ -224,7 +228,7 @@ internal sealed class Scene3DEnvironmentCoordinator
 
             if (initialLightmapQueue is { Count: > 0 })
             {
-                var orderedLightmaps = OrderLightmapsByViewDepth(initialLightmapQueue, request.Items);
+                var orderedLightmaps = SceneLightmapPlanner.OrderLightmapsByViewDepth(initialLightmapQueue, request.Items);
                 await LoadLightmapEntriesAsync(
                     worker,
                     session,
@@ -248,6 +252,8 @@ internal sealed class Scene3DEnvironmentCoordinator
                     env,
                     hdrpDecals,
                     cache,
+                    variants,
+                    generation,
                     isUrp: false,
                     prepToken,
                     err => fatalError = err).ConfigureAwait(false);
@@ -261,6 +267,8 @@ internal sealed class Scene3DEnvironmentCoordinator
                     env,
                     urpDecals,
                     cache,
+                    variants,
+                    generation,
                     isUrp: true,
                     prepToken,
                     err => fatalError = err).ConfigureAwait(false);
@@ -590,7 +598,14 @@ internal sealed class Scene3DEnvironmentCoordinator
                         throw new InvalidDataException("Missing shadow mask texture.");
 
                     var gpuEntry = new Scene3DLightmapGpuEntry(entry.Index, colorTex, colorFormat, dirTex, maskTex);
-                    await worker.EnqueueUploadAsync(r => r.AddLightmap(gpuEntry), prepToken).ConfigureAwait(false);
+                    await worker.EnqueueUploadAsync(r =>
+                    {
+                        if (generation != _state.Generation || prepToken.IsCancellationRequested || _state.IsSuspendedForHiddenTab)
+                        {
+                            throw new OperationCanceledException(prepToken);
+                        }
+                        r.AddLightmap(gpuEntry);
+                    }, prepToken).ConfigureAwait(false);
                     if (reclaimLohPerLightmap)
                     {
                         SceneRenderingCoordinator.TryReclaimStreamingWaveLohGarbage(ref _state.LastWaveLohTrimAllocatedBytes);
@@ -676,7 +691,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                         continue;
                     }
 
-                    var gpuEntry = ConvertReflectionProbeToGpuEntry(probe, cubeTex, cubeFormat, out var bounds);
+                    var gpuEntry = SceneReflectionProbes.ConvertReflectionProbeToGpuEntry(probe, cubeTex, cubeFormat, out var bounds);
                     gpuProbes.Add(gpuEntry);
                     probeBoundsList.Add(bounds);
                 }
@@ -726,6 +741,8 @@ internal sealed class Scene3DEnvironmentCoordinator
         Scene3DEnvironmentInfo env,
         IReadOnlyList<Scene3DHdrpDecalProjectorInfo> decalProjectors,
         ShaderPreviewSceneCache cache,
+        SceneMaterialVariants variants,
+        int generation,
         bool isUrp,
         CancellationToken prepToken,
         Action<string> setFatalError)
@@ -765,8 +782,15 @@ internal sealed class Scene3DEnvironmentCoordinator
                         continue;
                     }
 
-                    int matKey = Interlocked.Increment(ref _state.NextMaterialKey);
-                    await worker.EnqueueUploadAsync(r => r.AddMaterial(matKey, decalScene), prepToken).ConfigureAwait(false);
+                    int matKey = variants.ReserveKey();
+                    await worker.EnqueueUploadAsync(r =>
+                    {
+                        if (generation != _state.Generation || prepToken.IsCancellationRequested || _state.IsSuspendedForHiddenTab)
+                        {
+                            throw new OperationCanceledException(prepToken);
+                        }
+                        r.AddMaterial(matKey, decalScene);
+                    }, prepToken).ConfigureAwait(false);
                     uploadedMatKeys[matId] = matKey;
                 }
                 catch (OperationCanceledException)
@@ -812,6 +836,10 @@ internal sealed class Scene3DEnvironmentCoordinator
                 await worker.EnqueueUploadAsync(
                     r =>
                     {
+                        if (generation != _state.Generation || prepToken.IsCancellationRequested || _state.IsSuspendedForHiddenTab)
+                        {
+                            throw new OperationCanceledException(prepToken);
+                        }
                         if (isUrp)
                         {
                             r.SetUrpDecalProjectors(projectorDraws);
@@ -966,75 +994,6 @@ internal sealed class Scene3DEnvironmentCoordinator
         _tickRender();
     }
 
-    private static bool HasHdrpLightCookies(Scene3DPreviewSnapshot snapshot)
-    {
-        if (snapshot.SceneLights is not { Count: > 0 } snapshotLights)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < snapshotLights.Count; i++)
-        {
-            if (snapshotLights[i].Hdrp?.CookieTextureRef is { IsValid: true })
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static void BuildLightmapQueues(
-        Scene3DPreviewSnapshot snapshot,
-        bool includeInactive,
-        out List<Scene3DLightmapEntry> initialQueue,
-        out List<Scene3DLightmapEntry>? deferredInactive,
-        out HashSet<int> attemptedIndices)
-    {
-        var activeLmRefs = CollectReferencedLightmapIndices(snapshot, includeInactive: false);
-        var allLmRefs = CollectReferencedLightmapIndices(snapshot, includeInactive: true);
-        var initialLmRefs = includeInactive ? allLmRefs : activeLmRefs;
-
-        initialQueue = new List<Scene3DLightmapEntry>();
-        deferredInactive = null;
-        attemptedIndices = new HashSet<int>();
-
-        foreach (var entry in snapshot.Lightmaps)
-        {
-            if (entry == null || entry.Index < 0 || !entry.ColorLightmap.IsValid)
-            {
-                continue;
-            }
-            if (initialLmRefs.Contains(entry.Index))
-            {
-                initialQueue.Add(entry);
-                attemptedIndices.Add(entry.Index);
-            }
-            else if (allLmRefs.Contains(entry.Index))
-            {
-                deferredInactive ??= new List<Scene3DLightmapEntry>();
-                deferredInactive.Add(entry);
-            }
-        }
-    }
-
-    private static List<Scene3DLightmapEntry> OrderLightmapsByViewDepth(
-        List<Scene3DLightmapEntry> queue,
-        IReadOnlyList<Scene3DShaderViewItem> visibleItems)
-    {
-        var depths = new Dictionary<int, float>();
-        for (int i = 0; i < visibleItems.Count; i++)
-        {
-            var visible = visibleItems[i];
-            int index = visible.Item.LightmapIndex;
-            if (index >= 0 && (!depths.TryGetValue(index, out float depth) || visible.ViewDepth < depth))
-            {
-                depths[index] = visible.ViewDepth;
-            }
-        }
-
-        return queue.OrderBy(lm => depths.GetValueOrDefault(lm.Index, float.PositiveInfinity)).ToList();
-    }
-
     public static bool IsFatalShaderDeviceException(Exception ex)
     {
         for (Exception? current = ex; current != null; current = current.InnerException)
@@ -1071,73 +1030,6 @@ internal sealed class Scene3DEnvironmentCoordinator
             : $"{ex.GetType().Name}: {ex.Message}";
     }
 
-    public static HashSet<int> CollectReferencedLightmapIndices(Scene3DPreviewSnapshot snapshot, bool includeInactive)
-    {
-        var referenced = new HashSet<int>();
-        if (snapshot?.Items == null)
-        {
-            return referenced;
-        }
-
-        for (int i = 0; i < snapshot.Items.Count; i++)
-        {
-            var item = snapshot.Items[i];
-            if (item == null || item.IsCollider || item.LightmapIndex < 0)
-            {
-                continue;
-            }
-            if (includeInactive || item.IsActive)
-            {
-                referenced.Add(item.LightmapIndex);
-            }
-        }
-        return referenced;
-    }
-
-    public static Scene3DReflectionProbeGpuEntry ConvertReflectionProbeToGpuEntry(
-        Scene3DReflectionProbeInfo probe,
-        ShaderPreviewTexture cubemap,
-        TextureFormat sourceFormat,
-        out Scene3DReflectionProbeBounds bounds)
-    {
-        ArgumentNullException.ThrowIfNull(probe);
-        ArgumentNullException.ThrowIfNull(cubemap);
-
-        var worldPosUnity = new Vector3(-probe.WorldPositionRH.X, probe.WorldPositionRH.Y, probe.WorldPositionRH.Z);
-        var boxOffsetUnity = new Vector3(-probe.BoxOffsetRH.X, probe.BoxOffsetRH.Y, probe.BoxOffsetRH.Z);
-        var halfSize = Vector3.Abs(probe.BoxSize) * 0.5f;
-        var boxCenterUnity = worldPosUnity + boxOffsetUnity;
-        var boxMinUnity = boxCenterUnity - halfSize;
-        var boxMaxUnity = boxCenterUnity + halfSize;
-
-        var q = probe.WorldToProbeRotationUnity;
-        if (q.LengthSquared() <= 1e-8f)
-        {
-            q = Quaternion.Identity;
-        }
-        bounds = new Scene3DReflectionProbeBounds(boxMinUnity, boxMaxUnity, worldPosUnity, probe.Importance, q, probe.BlendDistance);
-        return new Scene3DReflectionProbeGpuEntry(
-            WorldPositionUnity: worldPosUnity,
-            BoxMinUnity: boxMinUnity,
-            BoxMaxUnity: boxMaxUnity,
-            Intensity: probe.Intensity,
-            BlendDistance: probe.BlendDistance,
-            BoxProjection: probe.BoxProjection,
-            Importance: probe.Importance,
-            IsHdr: probe.IsHdr,
-            Cubemap: cubemap,
-            SourceFormat: sourceFormat)
-        {
-            WorldToProbeRotationUnity = new Vector4(q.X, q.Y, q.Z, q.W),
-            LightLayerMask = probe.LightLayerMask,
-            ProbeWeight = probe.ProbeWeight,
-            IsSphereInfluence = probe.IsSphereInfluence,
-            SphereRadius = probe.SphereRadius,
-            IsHdrpProbe = probe.IsHdrpProbe,
-            SourceProbeInfo = probe
-        };
-    }
-
     public static bool HasHdrpVolumeSky(Scene3DEnvironmentInfo? environment)
     {
         var stack = environment?.HdrpVolumes;
@@ -1160,491 +1052,6 @@ internal sealed class Scene3DEnvironmentCoordinator
                 {
                     return true;
                 }
-            }
-        }
-
-        return false;
-    }
-
-    public static int SelectReflectionProbeIndex(
-        Vector3 worldCenterUnity,
-        IReadOnlyList<Scene3DReflectionProbeBounds>? probes,
-        bool useProbeRotation = false)
-    {
-        if (probes == null || probes.Count == 0)
-        {
-            return -1;
-        }
-
-        int bestIndex = -1;
-        int bestImportance = int.MinValue;
-        float bestDistSq = float.PositiveInfinity;
-
-        for (int i = 0; i < probes.Count; i++)
-        {
-            var probe = probes[i];
-            var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
-            var point = worldCenterUnity;
-            if (useProbeRotation && probe.WorldToProbeRotationUnity.LengthSquared() > 1e-8f)
-            {
-                point = Vector3.Transform(worldCenterUnity - boxCenter, probe.WorldToProbeRotationUnity) + boxCenter;
-            }
-
-            if (point.X < probe.BoxMinUnity.X || point.X > probe.BoxMaxUnity.X
-                || point.Y < probe.BoxMinUnity.Y || point.Y > probe.BoxMaxUnity.Y
-                || point.Z < probe.BoxMinUnity.Z || point.Z > probe.BoxMaxUnity.Z)
-            {
-                continue;
-            }
-
-            float distSq = Vector3.DistanceSquared(worldCenterUnity, boxCenter);
-            if (probe.Importance > bestImportance || (probe.Importance == bestImportance && distSq < bestDistSq))
-            {
-                bestImportance = probe.Importance;
-                bestDistSq = distSq;
-                bestIndex = i;
-            }
-        }
-
-        return bestIndex;
-    }
-
-    public static Scene3DDualReflectionProbeSelection SelectDualReflectionProbes(
-        Vector3 worldCenterUnity,
-        IReadOnlyList<Scene3DReflectionProbeBounds>? probes,
-        bool useProbeRotation = false)
-    {
-        if (probes == null || probes.Count == 0)
-        {
-            return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
-        }
-
-        var best0 = ProbeRank.Empty;
-        var best1 = ProbeRank.Empty;
-
-        for (int i = 0; i < probes.Count; i++)
-        {
-            if (!TryEvaluateDualProbeCandidate(i, probes[i], worldCenterUnity, useProbeRotation, out var candidate))
-            {
-                continue;
-            }
-
-            if (candidate.IsBetterThan(best0))
-            {
-                best1 = best0;
-                best0 = candidate;
-            }
-            else if (candidate.IsBetterThan(best1))
-            {
-                best1 = candidate;
-            }
-        }
-
-        if (best0.Index < 0)
-        {
-            return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
-        }
-
-        if (best1.Index < 0)
-        {
-            return new Scene3DDualReflectionProbeSelection(best0.Index, -1, 1f);
-        }
-
-        float blendWeight = ComputeDualProbeBlendWeight(best0, best1);
-        return new Scene3DDualReflectionProbeSelection(best0.Index, best1.Index, blendWeight);
-    }
-
-    private readonly record struct ProbeRank(int Index, int Importance, float Shell, float Volume, float DistSq)
-    {
-        public static readonly ProbeRank Empty = new(-1, int.MinValue, -1f, float.PositiveInfinity, float.PositiveInfinity);
-
-        public bool IsBetterThan(in ProbeRank other)
-        {
-            if (Importance != other.Importance) return Importance > other.Importance;
-            if (MathF.Abs(Shell - other.Shell) > 1e-4f) return Shell > other.Shell;
-            if (MathF.Abs(Volume - other.Volume) > 1e-3f) return Volume < other.Volume;
-            return DistSq < other.DistSq;
-        }
-    }
-
-    private static bool TryEvaluateDualProbeCandidate(
-        int index,
-        Scene3DReflectionProbeBounds probe,
-        Vector3 worldCenterUnity,
-        bool useProbeRotation,
-        out ProbeRank rank)
-    {
-        var boxCenter = (probe.BoxMinUnity + probe.BoxMaxUnity) * 0.5f;
-        var point = worldCenterUnity;
-        if (useProbeRotation && probe.WorldToProbeRotationUnity.LengthSquared() > 1e-8f)
-        {
-            point = Vector3.Transform(worldCenterUnity - boxCenter, probe.WorldToProbeRotationUnity) + boxCenter;
-        }
-
-        float blendDist = float.IsFinite(probe.BlendDistance) && probe.BlendDistance > 1e-4f
-            ? probe.BlendDistance
-            : 0f;
-        var pad = new Vector3(blendDist);
-        var expMin = probe.BoxMinUnity - pad;
-        var expMax = probe.BoxMaxUnity + pad;
-        if (point.X < expMin.X || point.X > expMax.X
-            || point.Y < expMin.Y || point.Y > expMax.Y
-            || point.Z < expMin.Z || point.Z > expMax.Z)
-        {
-            rank = default;
-            return false;
-        }
-
-        float shellWeight;
-        if (blendDist <= 1e-4f)
-        {
-            shellWeight = 1f;
-        }
-        else
-        {
-            var dLow = point - expMin;
-            var dHigh = expMax - point;
-            float minEdge = MathF.Min(
-                MathF.Min(dLow.X, dHigh.X),
-                MathF.Min(MathF.Min(dLow.Y, dHigh.Y), MathF.Min(dLow.Z, dHigh.Z)));
-            shellWeight = Math.Clamp(minEdge / blendDist, 0f, 1f);
-        }
-
-        var size = probe.BoxMaxUnity - probe.BoxMinUnity;
-        float vol = MathF.Abs(size.X * size.Y * size.Z);
-        float distSq = Vector3.DistanceSquared(worldCenterUnity, boxCenter);
-        rank = new ProbeRank(index, probe.Importance, shellWeight, vol, distSq);
-        return true;
-    }
-
-    private static float ComputeDualProbeBlendWeight(in ProbeRank best0, in ProbeRank best1)
-    {
-        if (best0.Importance > best1.Importance)
-        {
-            return Math.Clamp(best0.Shell, 0f, 1f);
-        }
-
-        float s0 = MathF.Max(best0.Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best0.DistSq)) + 0.05f);
-        float s1 = MathF.Max(best1.Shell, 1e-4f) / (MathF.Sqrt(MathF.Max(0f, best1.DistSq)) + 0.05f);
-        return Math.Clamp(s0 / MathF.Max(s0 + s1, 1e-5f), 0f, 1f);
-    }
-
-    public static Scene3DFallbackMaterialTextureSignature ComputeFallbackMaterialTextureSignature(
-        Scene3DRenderItem item,
-        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata> textureMeta)
-    {
-        int baseVer = item.TextureIndex >= 0 && textureMeta.TryGetValue(item.TextureIndex, out var bm) ? bm.Version : 0;
-        int normVer = item.NormalTextureIndex >= 0 && textureMeta.TryGetValue(item.NormalTextureIndex, out var nm) ? nm.Version : 0;
-        int maskVer = item.MaskTextureIndex >= 0 && textureMeta.TryGetValue(item.MaskTextureIndex, out var mm) ? mm.Version : 0;
-        int emisVer = item.EmissionTextureIndex >= 0 && textureMeta.TryGetValue(item.EmissionTextureIndex, out var em) ? em.Version : 0;
-        int hdrpVer = 0;
-        if (item.HdrpLit is { } lit)
-        {
-            foreach (var map in lit.Maps)
-            {
-                if (textureMeta.TryGetValue(map.TextureIndex, out var meta))
-                {
-                    hdrpVer = HashCode.Combine(hdrpVer, map.Slot, meta.Version);
-                }
-            }
-        }
-        return new Scene3DFallbackMaterialTextureSignature(baseVer, normVer, maskVer, emisVer, hdrpVer);
-    }
-
-    public static FallbackPbrMaterialData BuildFallbackPbrMaterialData(
-        Scene3DRenderItem item,
-        MaterialLivePreviewOverride? liveOverride,
-        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta,
-        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides)
-    {
-        var tint = liveOverride != null ? liveOverride.Tint : item.Tint;
-        var baseColorLinear = new Vector4(
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(Math.Clamp(tint.X, 0f, 1f)),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(Math.Clamp(tint.Y, 0f, 1f)),
-            D3D11ShaderPreviewRenderer.SrgbToLinearChannel(Math.Clamp(tint.Z, 0f, 1f)),
-            Math.Clamp(float.IsFinite(tint.W) ? tint.W : 1f, 0f, 1f));
-
-        var rawEmission = liveOverride != null ? liveOverride.EmissionColor : item.EmissionColor;
-        var emissionLinear = new Vector4(
-            float.IsFinite(rawEmission.X) ? MathF.Max(0f, rawEmission.X) : 0f,
-            float.IsFinite(rawEmission.Y) ? MathF.Max(0f, rawEmission.Y) : 0f,
-            float.IsFinite(rawEmission.Z) ? MathF.Max(0f, rawEmission.Z) : 0f,
-            1f);
-
-        var uvSt = liveOverride != null ? liveOverride.UvScaleOffset : item.UvScaleOffset;
-        if (!float.IsFinite(uvSt.X) || !float.IsFinite(uvSt.Y) || (uvSt.X == 0f && uvSt.Y == 0f))
-        {
-            uvSt = new Vector4(1f, 1f, 0f, 0f);
-        }
-
-        float metallic = Math.Clamp(liveOverride != null ? liveOverride.Metallic : item.Metallic, 0f, 1f);
-        float roughness = liveOverride?.Roughness ?? item.Roughness;
-        float smoothness = ShaderConversionClassifier.IsHdrpShader(item.ShaderName)
-            ? Math.Clamp(1f - roughness, 0f, 1f)
-            : Math.Clamp(1f - roughness, 0.04f, 0.98f);
-        float normalScale = liveOverride != null ? liveOverride.NormalScale : item.NormalScale;
-        if (!float.IsFinite(normalScale))
-        {
-            normalScale = 1f;
-        }
-        float alphaCutoff = Math.Clamp(liveOverride != null ? liveOverride.AlphaCutoff : item.AlphaCutoff, 0.01f, 0.99f);
-        int alphaMode = liveOverride != null ? liveOverride.AlphaMode : item.AlphaMode;
-        if (alphaMode == 0 && baseColorLinear.W < 0.98f)
-        {
-            alphaMode = 2;
-        }
-
-        var maskMode = ResolveFallbackMaskMode(item, liveOverride);
-        bool isDoubleSided = liveOverride != null ? liveOverride.IsDoubleSided : item.IsDoubleSided;
-        var shadingMode = liveOverride != null ? liveOverride.ShadingMode : item.ShadingMode;
-        bool isUnlit = (liveOverride != null ? liveOverride.IsUnlit : item.IsUnlit) || shadingMode == Scene3DShadingMode.Unlit;
-        bool isToon = !isUnlit && ((liveOverride != null ? liveOverride.IsToon : item.IsToon) || shadingMode == Scene3DShadingMode.ToonApproximation);
-        bool isWater = !isUnlit && IsLikelyWaterSurface(item);
-
-        var (baseMap, baseMapIdx) = ResolveChannelForFallback(
-            liveOverride, liveOverride?.BaseColorTextureMode, liveOverride?.BaseColorTexture,
-            item.TextureIndex, srgb: true, textureMeta, sessionTextureOverrides);
-        var (normalMap, normalMapIdx) = ResolveChannelForFallback(
-            liveOverride, liveOverride?.NormalTextureMode, liveOverride?.NormalTexture,
-            item.NormalTextureIndex, srgb: false, textureMeta, sessionTextureOverrides);
-        var (maskMap, maskMapIdx) = ResolveChannelForFallback(
-            liveOverride, liveOverride?.MaskTextureMode, liveOverride?.MaskTexture,
-            item.MaskTextureIndex, srgb: false, textureMeta, sessionTextureOverrides);
-        var (emissionMap, emissionMapIdx) = ResolveChannelForFallback(
-            liveOverride, liveOverride?.EmissionTextureMode, liveOverride?.EmissionTexture,
-            item.EmissionTextureIndex, srgb: true, textureMeta, sessionTextureOverrides);
-
-        bool hasMaskTexture = maskMap != null || maskMapIdx >= 0;
-        bool autoAlphaClip = ResolveFallbackAutoAlphaClip(item, liveOverride, alphaMode, isDoubleSided, textureMeta, sessionTextureOverrides);
-        int renderQueue = alphaMode == 2 ? 3000 : ((alphaMode == 1 || autoAlphaClip) ? 2450 : 2000);
-
-        return new FallbackPbrMaterialData(
-            BaseColorLinear: baseColorLinear,
-            EmissionColorLinear: emissionLinear,
-            UvScaleOffset: uvSt,
-            Metallic: metallic,
-            Smoothness: smoothness,
-            NormalScale: normalScale,
-            OcclusionStrength: 1f,
-            AlphaCutoff: alphaCutoff,
-            AlphaMode: alphaMode,
-            MaskMode: hasMaskTexture ? maskMode : FallbackMaskPackingMode.None,
-            IsDoubleSided: isDoubleSided,
-            IsUnlit: isUnlit,
-            IsToon: isToon,
-            IsWater: isWater,
-            RenderQueue: renderQueue,
-            BaseMap: baseMap,
-            NormalMap: normalMap,
-            MaskMap: maskMap,
-            EmissionMap: emissionMap,
-            UseVertexColor: item.IsVertexColorMaterial,
-            AutoAlphaClip: autoAlphaClip,
-            BaseMapTextureIndex: baseMapIdx,
-            NormalMapTextureIndex: normalMapIdx,
-            MaskMapTextureIndex: maskMapIdx,
-            EmissionMapTextureIndex: emissionMapIdx)
-        {
-            IsUnityStandard = item.ShaderName == "Standard",
-            HdrpLit = item.HdrpLit,
-            HdrpMaps = item.HdrpLit is { Maps.Length: > 0 } lit
-                ? Array.ConvertAll(lit.Maps, map =>
-                {
-                    var (texture, index) = ResolveSceneFallbackTexture(map.TextureIndex, map.Srgb, textureMeta, sessionTextureOverrides);
-                    return new HdrpLitTexture(map.Slot, map.Srgb, texture, index);
-                })
-                : []
-        };
-    }
-
-    private static FallbackMaskPackingMode ResolveFallbackMaskMode(Scene3DRenderItem item, MaterialLivePreviewOverride? liveOverride)
-    {
-        int maskPackingKind = liveOverride != null
-            ? (liveOverride.MaskPackingKind > 0
-                ? liveOverride.MaskPackingKind
-                : (liveOverride.MaskTextureMode == LiveTextureOverrideMode.Replace
-                    ? (item.MaskPackingKind > 0 ? item.MaskPackingKind : 1)
-                    : (liveOverride.MaskTextureMode == LiveTextureOverrideMode.Clear ? 0 : item.MaskPackingKind)))
-            : item.MaskPackingKind;
-        return (FallbackMaskPackingMode)Math.Clamp(maskPackingKind, 0, (int)FallbackMaskPackingMode.OrmRoughnessMetallic);
-    }
-
-    private static (ShaderPreviewTexture? InlineTexture, int GpuTextureIndex) ResolveSceneFallbackTexture(
-        int texIndex,
-        bool srgb,
-        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta,
-        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides)
-    {
-        if (texIndex < 0)
-        {
-            return (null, -1);
-        }
-
-        if (sessionTextureOverrides != null
-            && sessionTextureOverrides.TryGetValue(texIndex, out var sessionPayload)
-            && sessionPayload is { RgbaBytes: { Length: > 0 }, Width: > 0, Height: > 0 })
-        {
-            return (CreateBottomUpShaderPreviewTexture(
-                sessionPayload.RgbaBytes,
-                sessionPayload.Width,
-                sessionPayload.Height,
-                srgb,
-                $"scene-sess-tex:{RuntimeHelpers.GetHashCode(sessionPayload)}:{(srgb ? "srgb" : "lin")}"), -1);
-        }
-
-        if (textureMeta != null && textureMeta.TryGetValue(texIndex, out var meta)
-            && (srgb ? meta.HasSrgbGpu : meta.HasLinearGpu))
-        {
-            return (null, texIndex);
-        }
-
-        return (null, -1);
-    }
-
-    private static (ShaderPreviewTexture? InlineTexture, int GpuTextureIndex) ResolveChannelForFallback(
-        MaterialLivePreviewOverride? liveOverride,
-        LiveTextureOverrideMode? mode,
-        MaterialLiveTexturePayload? payload,
-        int originalTexIndex,
-        bool srgb,
-        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta,
-        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides)
-    {
-        if (liveOverride == null || mode == null)
-        {
-            return ResolveSceneFallbackTexture(originalTexIndex, srgb, textureMeta, sessionTextureOverrides);
-        }
-
-        return mode.Value switch
-        {
-            LiveTextureOverrideMode.Clear => (null, -1),
-            LiveTextureOverrideMode.Replace when payload is { RgbaBytes: { Length: > 0 }, Width: > 0, Height: > 0 } =>
-                (CreateBottomUpShaderPreviewTexture(
-                    payload.RgbaBytes,
-                    payload.Width,
-                    payload.Height,
-                    srgb,
-                    $"scene-live-tex:{RuntimeHelpers.GetHashCode(payload)}:{(srgb ? "srgb" : "lin")}"), -1),
-            _ => ResolveSceneFallbackTexture(originalTexIndex, srgb, textureMeta, sessionTextureOverrides)
-        };
-    }
-
-    private static bool ResolveFallbackAutoAlphaClip(
-        Scene3DRenderItem item,
-        MaterialLivePreviewOverride? liveOverride,
-        int alphaMode,
-        bool isDoubleSided,
-        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta,
-        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides)
-    {
-        bool baseHasTransparentPixels = false;
-        bool baseMetaPreserveAlpha = false;
-        if (liveOverride != null && liveOverride.BaseColorTextureMode == LiveTextureOverrideMode.Replace)
-        {
-            baseHasTransparentPixels = liveOverride.BaseColorTexture is { HasAlpha: true };
-        }
-        else if (liveOverride == null || liveOverride.BaseColorTextureMode != LiveTextureOverrideMode.Clear)
-        {
-            if (item.TextureIndex >= 0
-                && sessionTextureOverrides != null
-                && sessionTextureOverrides.TryGetValue(item.TextureIndex, out var sessBase))
-            {
-                baseHasTransparentPixels = sessBase.HasAlpha;
-            }
-            else if (item.TextureIndex >= 0
-                && textureMeta != null
-                && textureMeta.TryGetValue(item.TextureIndex, out var baseMeta))
-            {
-                baseHasTransparentPixels = baseMeta.HasTransparentPixels;
-                baseMetaPreserveAlpha = baseMeta.PreserveAlpha;
-            }
-        }
-
-        return alphaMode == 1
-            || (alphaMode == 0
-                && baseHasTransparentPixels
-                && (item.PreserveAlpha || baseMetaPreserveAlpha || isDoubleSided || IsLikelyFoliageOrCutoutSurface(item)));
-    }
-
-    public static FallbackPbrMaterialData BuildFallbackPbrMaterialDataForTest(
-        Scene3DRenderItem item,
-        MaterialLivePreviewOverride? liveOverride = null,
-        IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides = null,
-        IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta = null) =>
-        BuildFallbackPbrMaterialData(item, liveOverride, textureMeta, sessionTextureOverrides);
-
-    private static bool IsLikelyFoliageOrCutoutSurface(Scene3DRenderItem item) =>
-        Scene3DSceneBuilder.ContainsCutoutHint(item.ShaderName)
-        || Scene3DSceneBuilder.ContainsCutoutHint(item.MaterialName)
-        || Scene3DSceneBuilder.ContainsCutoutHint(item.Name);
-
-    private static bool IsLikelyWaterSurface(Scene3DRenderItem item) =>
-        item.Layer == 4
-        || MaterialPbrApproximationResolver.IsWaterName(item.ShaderName)
-        || MaterialPbrApproximationResolver.IsWaterName(item.MaterialName);
-
-    public static ShaderPreviewTexture CreateBottomUpShaderPreviewTexture(
-        byte[] topDownRgba,
-        int width,
-        int height,
-        bool srgb,
-        string assetCacheKey)
-    {
-        byte[] bottomUp = FlipRgbaRowsVertically(topDownRgba, width, height);
-        return CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, width, height, srgb, assetCacheKey);
-    }
-
-    public static ShaderPreviewTexture CreateShaderPreviewTextureFromBottomUpRgba(
-        byte[] bottomUpRgba,
-        int width,
-        int height,
-        bool srgb,
-        string assetCacheKey) =>
-        new(
-            Width: width,
-            Height: height,
-            MipCount: 1,
-            Format: PreviewTextureFormat.Rgba8Unorm,
-            BytesPerBlock: 4,
-            BlockCompressed: false,
-            Pixels: bottomUpRgba,
-            Filter: 1,
-            Wrap: 0,
-            Anisotropy: 1,
-            MipBias: 0f,
-            ArraySize: 1,
-            Comparison: false,
-            VolumeDepth: 0,
-            Dimension: ShaderPreviewTextureDimension.Texture2D,
-            Srgb: srgb)
-        {
-            AssetCacheKey = assetCacheKey
-        };
-
-    public static byte[] FlipRgbaRowsVertically(byte[] src, int width, int height)
-    {
-        int rowBytes = checked(width * 4);
-        int totalBytes = checked(rowBytes * height);
-        var flipped = new byte[totalBytes];
-        for (int y = 0; y < height; y++)
-        {
-            Buffer.BlockCopy(src, y * rowBytes, flipped, (height - 1 - y) * rowBytes, rowBytes);
-        }
-        return flipped;
-    }
-
-    public static bool HasTransparentPixels(byte[]? rgbaBytes)
-    {
-        if (rgbaBytes == null || rgbaBytes.Length < 4)
-        {
-            return false;
-        }
-
-        for (int p = 3; p < rgbaBytes.Length; p += 4)
-        {
-            if (rgbaBytes[p] < 250)
-            {
-                return true;
             }
         }
 

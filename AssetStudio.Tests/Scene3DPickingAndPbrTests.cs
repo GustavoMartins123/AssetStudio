@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -379,6 +380,68 @@ public sealed class Scene3DPickingAndPbrTests
 
         Assert.NotNull(hit);
         Assert.Same(visibleLayerItem, hit!.Item);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SecondaryMaps_SceneBuildKeepsEveryRendererAndDeduplicatesSharedMaps(bool streaming)
+    {
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "CAB-many-normals");
+        var mesh = CreateUnitCubeMesh(file, 10, "Cube");
+        var shader = CreateSyntheticShader(file, 11, "Universal Render Pipeline/Lit");
+        var albedo = CreateSyntheticTexture(file, 12, "Common");
+        long id = 100;
+        const int count = 513;
+        var roots = new List<GameObject>();
+        for (int i = 0; i < count; i++)
+        {
+            var normal = CreateSyntheticTexture(file, id++, $"Normal{i}");
+            var material = CreateSyntheticMaterial(file, id++, $"Mat{i}", shader, texEnvs:
+                [new("_BaseMap", CreateTexEnv(file, albedo)), new("_BumpMap", CreateTexEnv(file, normal))]);
+            roots.Add(AddRenderedGameObject(file, ref id, $"Box{i}", mesh, material, new AssetStudio.Vector3(i, 0, 0)));
+        }
+        var scene = streaming
+            ? Scene3DStreamingSceneAssembler.BuildLazySceneMetadataSnapshot(manager, null, roots, "Stream", true,
+                0, _ => null, (_, _) => false)
+            : Scene3DSceneBuilder.BuildFromRootGameObjects(roots, "Eager");
+        Assert.NotNull(scene);
+        Assert.Equal(count, scene.Items.Count);
+        Assert.Equal(count + 1, scene.UniqueTextures.Count);
+        Assert.Single(scene.Items.Select(item => item.TextureIndex).Distinct());
+        Assert.Equal(count, scene.Items.Select(item => item.NormalTextureIndex).Distinct().Count());
+        Assert.All(scene.Items, item => Assert.True(scene.UniqueTextures[item.NormalTextureIndex].IsNormalMap));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StreamingMaterialChain_UsesInheritedMapBeyondEightLevelsAndStopsOnCycles(bool cycle)
+    {
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "CAB-variant-chain");
+        var cube = CreateUnitCubeMesh(file, 10, "Cube");
+        var shader = CreateSyntheticShader(file, 11, "Universal Render Pipeline/Lit");
+        var albedo = CreateSyntheticTexture(file, 12, "ParentMap");
+        var root = CreateSyntheticMaterial(file, 13, "Ancestor", shader,
+            texEnvs: [new("_BaseMap", CreateTexEnv(file, albedo))]);
+        Material leaf = root;
+        long id = 100;
+        for (int i = 0; i < 20; i++)
+        {
+            var variant = CreateSyntheticMaterial(file, id++, $"Variant{i}", shader);
+            variant.m_Parent = new PPtr<Material>(0, leaf.m_PathID, file);
+            leaf = variant;
+        }
+        if (cycle) root.m_Parent = new PPtr<Material>(0, leaf.m_PathID, file);
+        var go = AddRenderedGameObject(file, ref id, "Box", cube, leaf, new AssetStudio.Vector3(1, 0, 0));
+        var scene = Scene3DStreamingSceneAssembler.BuildLazySceneMetadataSnapshot(manager, null, [go],
+            "Variants", true, 0, _ => null, (_, _) => false);
+        Assert.NotNull(scene);
+        var item = Assert.Single(scene.Items);
+        Assert.Equal(0, item.TextureIndex);
+        Assert.Equal(AssetHandle.BuildUniqueID(file, albedo.m_PathID), Assert.Single(scene.UniqueTextures).AssetUniqueId);
     }
 
     [Fact]

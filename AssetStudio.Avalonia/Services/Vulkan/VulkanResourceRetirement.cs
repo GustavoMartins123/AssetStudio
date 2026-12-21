@@ -1,0 +1,206 @@
+using System;
+using System.Collections.Generic;
+using static AssetStudio.Avalonia.Services.Vulkan.VulkanApi;
+
+namespace AssetStudio.Avalonia.Services.Vulkan;
+
+// Deferred resource retirement queue (drains automatically when command slot fences complete, zero vkDeviceWaitIdle)
+internal enum DeferredDestroyKind : byte
+{
+    Buffer,
+    Texture,
+    Sampler,
+    GraphicsPipeline,
+    ComputePipeline,
+    Framebuffer
+}
+
+internal readonly struct DeferredDestroyEntry
+{
+    public DeferredDestroyKind Kind { get; init; }
+    public ulong LastUsedBatchSeq { get; init; }
+    public ulong Handle { get; init; }
+    public VulkanMemoryAllocation Allocation { get; init; }
+    public VkTextureResource? Texture { get; init; }
+    public VkGraphicsPipelineResource? GraphicsPipeline { get; init; }
+    public VkComputePipelineResource? ComputePipeline { get; init; }
+}
+
+/// <summary>Owns resources once detached, until their recording batch and submission fence have retired.</summary>
+internal sealed unsafe class VulkanResourceRetirement(VulkanContext context, VulkanCommandBatch batch)
+{
+    internal int Pending => _deferredDestroys.Count;
+    private readonly List<DeferredDestroyEntry> _deferredDestroys = new();
+
+    internal int Enqueued { get; private set; }
+    internal int Reclaimed { get; private set; }
+
+    internal void RetireBuffer(ulong buffer, VulkanMemoryAllocation allocation, ulong lastUse) =>
+        Enqueue(new DeferredDestroyEntry
+        {
+            Kind = DeferredDestroyKind.Buffer,
+            LastUsedBatchSeq = lastUse,
+            Handle = buffer,
+            Allocation = allocation
+        });
+
+    internal void Enqueue(DeferredDestroyEntry entry)
+    {
+        Enqueued++;
+        bool inUse = (batch.IsOpen && entry.LastUsedBatchSeq == batch.Sequence)
+            || context.IsBatchSeqInFlight(entry.LastUsedBatchSeq);
+        if (!inUse)
+        {
+            ExecuteDeferredDestroy(in entry);
+            Reclaimed++;
+            return;
+        }
+        _deferredDestroys.Add(entry);
+    }
+
+    internal void Drain(bool forceAll)
+    {
+        if (_deferredDestroys.Count == 0)
+        {
+            return;
+        }
+        int write = 0;
+        for (int i = 0; i < _deferredDestroys.Count; i++)
+        {
+            var entry = _deferredDestroys[i];
+            bool inUse = !forceAll && (
+                (batch.IsOpen && entry.LastUsedBatchSeq == batch.Sequence) ||
+                context.IsBatchSeqInFlight(entry.LastUsedBatchSeq));
+            if (inUse)
+            {
+                _deferredDestroys[write++] = entry;
+            }
+            else
+            {
+                ExecuteDeferredDestroy(in entry);
+                Reclaimed++;
+            }
+        }
+        if (write < _deferredDestroys.Count)
+        {
+            _deferredDestroys.RemoveRange(write, _deferredDestroys.Count - write);
+        }
+    }
+
+    private void ExecuteDeferredDestroy(in DeferredDestroyEntry entry)
+    {
+        switch (entry.Kind)
+        {
+            case DeferredDestroyKind.Buffer:
+                DestroyBuffer(entry.Handle, entry.Allocation);
+                break;
+            case DeferredDestroyKind.Texture:
+                if (entry.Texture != null) DestroyTextureResource(entry.Texture);
+                break;
+            case DeferredDestroyKind.Sampler:
+                if (entry.Handle != 0) context.Api.DestroySampler(context.Device, entry.Handle, null);
+                break;
+            case DeferredDestroyKind.GraphicsPipeline:
+                if (entry.GraphicsPipeline != null) DestroyGraphicsPipelineResources(entry.GraphicsPipeline);
+                break;
+            case DeferredDestroyKind.ComputePipeline:
+                if (entry.ComputePipeline != null) DestroyComputePipelineResources(entry.ComputePipeline);
+                break;
+            case DeferredDestroyKind.Framebuffer:
+                if (entry.Handle != 0) context.Api.DestroyFramebuffer(context.Device, entry.Handle, null);
+                break;
+        }
+    }
+
+    internal void DestroyGraphicsPipelineResources(VkGraphicsPipelineResource gp)
+    {
+        foreach (var pbs in gp.PersistentBindlessSets)
+        {
+            if (pbs != null) context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+        }
+        foreach (ulong pipe in gp.CompiledVariants.Values)
+        {
+            if (pipe != 0) context.Api.DestroyPipeline(context.Device, pipe, null);
+        }
+        if (gp.PipelineLayout != 0) context.Api.DestroyPipelineLayout(context.Device, gp.PipelineLayout, null);
+        foreach (ulong dsl in gp.SetLayouts)
+        {
+            if (dsl != 0) context.Api.DestroyDescriptorSetLayout(context.Device, dsl, null);
+        }
+        foreach (var st in gp.Stages)
+        {
+            if (st.Module != 0) context.Api.DestroyShaderModule(context.Device, st.Module, null);
+        }
+    }
+
+    internal void DestroyTextureResource(VkTextureResource tex)
+    {
+        if (tex.SingleMipViews != null)
+        {
+            foreach (ulong mipView in tex.SingleMipViews.Values)
+            {
+                if (mipView != 0)
+                {
+                    context.Api.DestroyImageView(context.Device, mipView, null);
+                }
+            }
+            tex.SingleMipViews.Clear();
+        }
+        if (tex.SubresourceAttachmentViews != null)
+        {
+            foreach (ulong subView in tex.SubresourceAttachmentViews.Values)
+            {
+                if (subView != 0)
+                {
+                    context.Api.DestroyImageView(context.Device, subView, null);
+                }
+            }
+            tex.SubresourceAttachmentViews.Clear();
+        }
+        if (tex.AttachmentView != 0 && tex.AttachmentView != tex.SampledView)
+        {
+            context.Api.DestroyImageView(context.Device, tex.AttachmentView, null);
+        }
+        if (tex.SampledView != 0)
+        {
+            context.Api.DestroyImageView(context.Device, tex.SampledView, null);
+        }
+        tex.ExportedImage?.DestroySyncObjects(context);
+        if (tex.Image != 0)
+        {
+            context.Api.DestroyImage(context.Device, tex.Image, null);
+        }
+        if (tex.ExportedImage != null)
+        {
+            if (tex.Allocation.Memory != 0)
+            {
+                context.Api.FreeMemory(context.Device, tex.Allocation.Memory, null);
+            }
+        }
+        else if (tex.Allocation.IsValid)
+        {
+            context.FreeSuballocation(tex.Allocation);
+        }
+    }
+
+    internal void DestroyComputePipelineResources(VkComputePipelineResource cp)
+    {
+        foreach (var pbs in cp.PersistentBindlessSets)
+        {
+            if (pbs != null) context.FreeDescriptorSet(pbs.Pool, pbs.Set);
+        }
+        if (cp.Pipeline != 0) context.Api.DestroyPipeline(context.Device, cp.Pipeline, null);
+        if (cp.PipelineLayout != 0) context.Api.DestroyPipelineLayout(context.Device, cp.PipelineLayout, null);
+        foreach (ulong dsl in cp.SetLayouts)
+        {
+            if (dsl != 0) context.Api.DestroyDescriptorSetLayout(context.Device, dsl, null);
+        }
+        if (cp.Stage.Module != 0) context.Api.DestroyShaderModule(context.Device, cp.Stage.Module, null);
+    }
+
+    internal void DestroyBuffer(ulong buffer, VulkanMemoryAllocation allocation)
+    {
+        if (buffer != 0) context.Api.DestroyBuffer(context.Device, buffer, null);
+        if (allocation.IsValid) context.FreeSuballocation(allocation);
+    }
+}

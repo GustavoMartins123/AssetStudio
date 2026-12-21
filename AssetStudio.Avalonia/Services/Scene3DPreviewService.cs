@@ -1021,7 +1021,8 @@ public sealed record Scene3DVisibilityResult(
 /// </summary>
 public static class Scene3DSceneBuilder
 {
-    public const int MaxSecondarySceneTextures = 384;
+    // Public index range. Scene maps are interned independently of per-draw texture units.
+    public const int MaxSecondarySceneTextures = int.MaxValue;
     public const int MaxSceneLights = 64;
     public const int MaxAdditionalSceneLights = 32;
 
@@ -2982,9 +2983,8 @@ public static class Scene3DSceneBuilder
             cancellationToken: cancellationToken,
             transformSolver: transformSolver);
 
-        int secondaryTextureCount = 0;
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTexture, bool isSecondary = false, bool isNormalMap = false)
+        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTexture, bool isNormalMap = false)
         {
             var effectiveId = assetUniqueId;
             if (string.IsNullOrWhiteSpace(effectiveId) && directTexture?.assetsFile != null)
@@ -2999,17 +2999,9 @@ public static class Scene3DSceneBuilder
             var key = (effectiveId!, preserveAlpha, isNormalMap);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
-                if (isSecondary && secondaryTextureCount >= MaxSecondarySceneTextures)
-                {
-                    return -1;
-                }
                 texIdx = uniqueTextures.Count;
                 uniqueTextures.Add(new Scene3DTextureRef(texIdx, effectiveId!, preserveAlpha, isNormalMap));
                 textureKeyToIndex[key] = texIdx;
-                if (isSecondary)
-                {
-                    secondaryTextureCount++;
-                }
             }
             if (directTexture != null && !directTexturesByIndex.ContainsKey(texIdx))
             {
@@ -3412,10 +3404,10 @@ public static class Scene3DSceneBuilder
                         }
 
                         bool itemActive = effectiveActive && !isAuxiliary;
-                        int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, isSecondary: false);
-                        int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture, isSecondary: true, isNormalMap: true);
-                        int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture, isSecondary: true);
-                        int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture, isSecondary: true);
+                        int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
+                        int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture, isNormalMap: true);
+                        int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture);
+                        int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture);
 
                         var tint = itemActive
                             ? surface.BaseColor
@@ -3441,7 +3433,7 @@ public static class Scene3DSceneBuilder
                             MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                             HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
                             {
-                                TextureIndex = InternTexture(map.AssetId, true, map.Texture, isSecondary: true),
+                                TextureIndex = InternTexture(map.AssetId, true, map.Texture),
                                 Texture = null
                             }),
                             EmissionTextureIndex = emissionTexIdx,
@@ -4086,7 +4078,7 @@ public static class Scene3DSceneBuilder
         int customRenderQueue = -1;
         var visitedMats = new HashSet<Material>(ReferenceEqualityComparer.Instance);
         Material? curMat = mat;
-        for (int depth = 0; curMat != null && depth < 8 && visitedMats.Add(curMat); depth++)
+        while (curMat != null && visitedMats.Add(curMat))
         {
             if (customRenderQueue <= 0 && curMat.m_CustomRenderQueue > 0)
             {

@@ -1197,7 +1197,7 @@ public sealed class Scene3DShaderViewTests
         return ms.ToArray();
     }
 
-    private sealed class RecordingScenePreviewDevice(ShaderPreviewBackendKind kind, string name) : IShaderPreviewDevice
+    internal sealed class RecordingScenePreviewDevice(ShaderPreviewBackendKind kind, string name) : IShaderPreviewDevice
     {
         private int _nextId = 1;
 

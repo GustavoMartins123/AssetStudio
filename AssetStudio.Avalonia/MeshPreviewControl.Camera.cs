@@ -700,8 +700,8 @@ namespace AssetStudio.Avalonia
                     {
                         if (dx != 0f || dy != 0f)
                         {
-                            scenePlanarCamera.Pan(dx, dy, (float)Math.Max(1, Bounds.Height));
-                            activeSceneViewModel?.UpdateCameraReadout(scenePlanarCamera.Eye);
+                            _camera.Planar.Pan(dx, dy, (float)Math.Max(1, Bounds.Height));
+                            activeSceneViewModel?.UpdateCameraReadout(_camera.Planar.Eye);
                             NotifySceneCameraMoved(pointerDrag: true);
                             RequestNextFrameRendering();
                         }
@@ -730,7 +730,7 @@ namespace AssetStudio.Avalonia
                         else if (isRight)
                         {
                             float panScale = isUnifiedAssetPreviewMode
-                                ? MathF.Max(unifiedOrbitBaseRadius * 0.001f, NavigationOrbit.Distance * 0.002f)
+                                ? MathF.Max(_camera.BaseRadius * 0.001f, NavigationOrbit.Distance * 0.002f)
                                 : Math.Max(0.05f, NavigationOrbit.Distance * 0.002f);
                             var fwd = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(MathF.Sin(NavigationOrbit.Yaw), 0f, MathF.Cos(NavigationOrbit.Yaw)));
                             var right = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(System.Numerics.Vector3.UnitY, fwd));
@@ -782,7 +782,7 @@ namespace AssetStudio.Avalonia
             {
                 if (IsPlanarCameraActive)
                 {
-                    scenePlanarCamera.Zoom(delta);
+                    _camera.Planar.Zoom(delta);
                     NotifySceneCameraMoved();
                 }
                 else if (IsWalkModeActive)
@@ -820,7 +820,7 @@ namespace AssetStudio.Avalonia
                 {
                     float factor = delta > 0 ? 0.86f : 1.16f;
                     NavigationOrbit.Distance = isUnifiedAssetPreviewMode
-                        ? Math.Clamp(NavigationOrbit.Distance * factor, MathF.Max(0.05f, unifiedOrbitBaseRadius * 0.25f), MathF.Max(500f, unifiedOrbitBaseRadius * 80f))
+                        ? Math.Clamp(NavigationOrbit.Distance * factor, MathF.Max(0.05f, _camera.BaseRadius * 0.25f), MathF.Max(500f, _camera.BaseRadius * 80f))
                         : Math.Clamp(NavigationOrbit.Distance * factor, 0.5f, 5000f);
                     if (delta != 0f)
                     {

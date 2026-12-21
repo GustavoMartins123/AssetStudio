@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using AssetStudio.Avalonia.Services.Viewport;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -825,11 +826,10 @@ public sealed class LodGroupSceneSupportTests
         // Verify clean scene-swap memory release in LoadFullScene3DStreaming.
         var uploadedFrame = new Scene3DShaderFrame(4, 4, new byte[64], new float[16], new HashSet<int> { 0 }, IsUnifiedSceneFrame: true);
         SetPrivateField(control, "uploadedScene3DShaderFrame", uploadedFrame);
-        var opaqueBuckets = (System.Collections.IDictionary)GetPrivateField(control, "sceneOpaqueCullableBuckets")!;
-        Assert.NotNull(opaqueBuckets);
-        var batchKeyType = typeof(MeshPreviewControl).GetNestedType("SceneBatchKey", BindingFlags.NonPublic);
-        Assert.NotNull(batchKeyType);
-        opaqueBuckets.Add(Activator.CreateInstance(batchKeyType!)!, new List<Scene3DRenderItem> { items[0] });
+        var planner = Assert.IsType<SceneDrawPlanner>(GetPrivateField(control, "_drawPlan"));
+        var opaqueBuckets = Assert.IsType<Dictionary<SceneBatchKey, List<Scene3DRenderItem>>>(
+            GetPrivateField(planner, "_cullable"));
+        opaqueBuckets.Add(default, new List<Scene3DRenderItem> { items[0] });
         Assert.Single(opaqueBuckets);
 
         var snapshotB = new Scene3DPreviewSnapshot

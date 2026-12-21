@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using static AssetStudio.Avalonia.Services.Viewport.SceneGlProgramFactory;
 using System.Collections.Generic;
 using AssetStudio.Avalonia.Services;
 using OpenTK.Graphics.OpenGL;

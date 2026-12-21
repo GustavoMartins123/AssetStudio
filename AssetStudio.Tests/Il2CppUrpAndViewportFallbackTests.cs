@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
@@ -23,7 +22,6 @@ namespace AssetStudio.Tests;
 
 public sealed class Il2CppUrpAndViewportFallbackTests
 {
-    private const BindingFlags PrivateInstance = BindingFlags.Instance | BindingFlags.NonPublic;
 
     [Fact]
     public void TryReadStrippedUniversalPipeline_DecodesUrp14RendererListDefaultIndexAndFlags()
@@ -268,12 +266,10 @@ public sealed class Il2CppUrpAndViewportFallbackTests
         control.ApplyScene3DMeshBatch(snapshot, [(0, payload)]);
         control.ApplyScene3DTextureBatch(snapshot, [(0, new byte[4 * 4 * 4], 4, 4, false)]);
 
-        var pendingMeshes = (ICollection)typeof(MeshPreviewControl)
-            .GetField("pendingScene3DMeshUploads", PrivateInstance)!.GetValue(control)!;
-        var pendingTextures = (ICollection)typeof(MeshPreviewControl)
-            .GetField("pendingScene3DTextureUploads", PrivateInstance)!.GetValue(control)!;
-        Assert.Single(pendingMeshes);
-        Assert.Single(pendingTextures);
+        var uploadStatus = control.SceneUploadStatus;
+        Assert.Equal(1, uploadStatus.Meshes);
+        Assert.Equal(1, uploadStatus.Textures);
+        Assert.Equal(payload.EstimatedCpuBytes, control.GetPendingScene3DMeshUploadBytes());
     }
 
     [Fact]

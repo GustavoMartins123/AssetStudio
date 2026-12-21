@@ -1,0 +1,191 @@
+#nullable enable
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Vulkan;
+using BitOperations = System.Numerics.BitOperations;
+using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
+using NumericsVector3 = System.Numerics.Vector3;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services;
+
+internal sealed partial class D3D11ShaderPreviewRenderer
+{
+    internal static float AcesToneMap(float x)
+    {
+        if (!float.IsFinite(x) || x <= 0f)
+        {
+            return 0f;
+        }
+        float mapped = (x * (2.51f * x + 0.03f)) / MathF.Max(x * (2.43f * x + 0.59f) + 0.14f, 1e-5f);
+        return Math.Clamp(mapped, 0f, 1f);
+    }
+
+    internal static float LinearToSrgbChannel(float linear)
+    {
+        if (!float.IsFinite(linear) || linear <= 0f)
+        {
+            return 0f;
+        }
+        if (linear >= 1f)
+        {
+            return 1f;
+        }
+        return linear <= 0.0031308f
+            ? 12.92f * linear
+            : 1.055f * MathF.Pow(linear, 1f / 2.4f) - 0.055f;
+    }
+
+    internal static float SrgbToLinearChannel(float srgb)
+    {
+        if (!float.IsFinite(srgb) || srgb <= 0f)
+        {
+            return 0f;
+        }
+        return srgb <= 0.04045f
+            ? srgb / 12.92f
+            : MathF.Pow((srgb + 0.055f) / 1.055f, 2.4f);
+    }
+
+    internal static byte[] ResolveHdrToRgba8(
+        ReadOnlySpan<Half> hdrRgba,
+        int pixelCount,
+        bool transparent,
+        ReadOnlySpan<float> unblendedDepth = default)
+    {
+        var output = new byte[checked(pixelCount * 4)];
+        int count = Math.Min(pixelCount, hdrRgba.Length / 4);
+        bool hasUnblendedMask = transparent && unblendedDepth.Length >= count;
+
+        for (int i = 0; i < count; i++)
+        {
+            int o = i * 4;
+            float r = (float)hdrRgba[o];
+            float g = (float)hdrRgba[o + 1];
+            float b = (float)hdrRgba[o + 2];
+            float a = (float)hdrRgba[o + 3];
+            if (!float.IsFinite(r)) r = 0f;
+            if (!float.IsFinite(g)) g = 0f;
+            if (!float.IsFinite(b)) b = 0f;
+            if (!float.IsFinite(a)) a = 0f;
+
+            if (!transparent)
+            {
+                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                output[o + 3] = ToByte(Math.Clamp(a, 0f, 1f));
+                continue;
+            }
+
+            bool isUnblendedPixel = hasUnblendedMask && unblendedDepth[i] < 1f
+                && (r > 1e-6f || g > 1e-6f || b > 1e-6f || a > 1e-6f);
+            if (isUnblendedPixel)
+            {
+                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                output[o + 3] = 255;
+            }
+            else if (a > 1e-4f)
+            {
+                float alphaClamped = Math.Clamp(a, 0f, 1f);
+                float invA = 1f / alphaClamped;
+                float sr = LinearToSrgbChannel(AcesToneMap(r * invA)) * alphaClamped;
+                float sg = LinearToSrgbChannel(AcesToneMap(g * invA)) * alphaClamped;
+                float sb = LinearToSrgbChannel(AcesToneMap(b * invA)) * alphaClamped;
+                output[o] = ToByte(sr);
+                output[o + 1] = ToByte(sg);
+                output[o + 2] = ToByte(sb);
+                output[o + 3] = ToByte(alphaClamped);
+            }
+            else if (r > 1e-6f || g > 1e-6f || b > 1e-6f)
+            {
+                output[o] = ToByte(LinearToSrgbChannel(AcesToneMap(r)));
+                output[o + 1] = ToByte(LinearToSrgbChannel(AcesToneMap(g)));
+                output[o + 2] = ToByte(LinearToSrgbChannel(AcesToneMap(b)));
+                output[o + 3] = 0;
+            }
+        }
+
+        return output;
+    }
+
+    private static byte ToByte(float value) =>
+        (byte)Math.Clamp((int)MathF.Round(Math.Clamp(value, 0f, 1f) * 255f), 0, 255);
+
+    internal static ShaderPreviewState AdjustTransparentOverlayBlend(ShaderPreviewState state)
+    {
+        if (!state.Blend || state.Operation != ShaderPreviewBlendOp.Add)
+        {
+            return state;
+        }
+
+        if (state.Source == ShaderPreviewBlend.SrcAlpha && state.Destination == ShaderPreviewBlend.OneMinusSrcAlpha)
+        {
+            return state with
+            {
+                SourceAlpha = ShaderPreviewBlend.One,
+                DestinationAlpha = ShaderPreviewBlend.OneMinusSrcAlpha,
+                AlphaOperation = ShaderPreviewBlendOp.Add
+            };
+        }
+
+        if (state.Destination == ShaderPreviewBlend.One)
+        {
+            return state with
+            {
+                SourceAlpha = ShaderPreviewBlend.Zero,
+                DestinationAlpha = ShaderPreviewBlend.One,
+                AlphaOperation = ShaderPreviewBlendOp.Add
+            };
+        }
+
+        return state;
+    }
+
+    internal static void PromoteUnblendedTransparentAlpha(byte[] rgbaPixels, float[] transparentDepth) =>
+        PromoteUnblendedTransparentAlpha(rgbaPixels, transparentDepth, promotePartialAlpha: false);
+
+    internal static void PromoteUnblendedTransparentAlpha(byte[] rgbaPixels, float[] transparentDepth, bool promotePartialAlpha)
+    {
+        int pixelCount = Math.Min(rgbaPixels.Length / 4, transparentDepth.Length);
+        for (int i = 0; i < pixelCount; i++)
+        {
+            int o = i * 4;
+            if (transparentDepth[i] < 1f
+                && (promotePartialAlpha ? rgbaPixels[o + 3] < 255 : rgbaPixels[o + 3] == 0)
+                && (rgbaPixels[o] != 0 || rgbaPixels[o + 1] != 0 || rgbaPixels[o + 2] != 0 || (promotePartialAlpha && rgbaPixels[o + 3] != 0)))
+            {
+                rgbaPixels[o + 3] = 255;
+            }
+        }
+    }
+
+    internal static void CullOccludedTransparentDepth(float[] transparentDepth, float[] opaqueDepth)
+    {
+        int pixelCount = Math.Min(transparentDepth.Length, opaqueDepth.Length);
+        for (int i = 0; i < pixelCount; i++)
+        {
+            float td = transparentDepth[i];
+            if (td < 1f && td > opaqueDepth[i] + 1e-5f)
+            {
+                transparentDepth[i] = 1f;
+            }
+        }
+    }
+}
