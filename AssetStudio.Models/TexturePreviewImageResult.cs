@@ -2,7 +2,7 @@ using SkiaSharp;
 
 namespace AssetStudio.Models;
 
-internal sealed class TexturePreviewImageResult : System.IDisposable
+public sealed class TexturePreviewImageResult : System.IDisposable
 {
     public TexturePreviewImageResult(SKBitmap image, bool fromCache, bool downscaled, int sourceWidth, int sourceHeight)
     {

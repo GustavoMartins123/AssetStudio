@@ -54,11 +54,11 @@ internal sealed class HdrpLitPreviewRenderer : IShaderPreviewRenderer
                 diffusionProfile: payload.DiffusionProfile);
             var item = snapshot.Items[0];
             _lighting = Scene3DSceneBuilder.ComputeEffectiveLighting(null, false, snapshot.Environment);
-            var metadata = new Dictionary<int, MainWindow.Scene3DFallbackTextureMetadata>();
+            var metadata = new Dictionary<int, FallbackPbrTextureMetadata>();
             void Upload(int index, MaterialPbrTexturePayload? map, bool srgb)
             {
                 if (map == null) return;
-                var texture = MainWindow.CreateBottomUpShaderPreviewTexture(map.RgbaBytes, map.Width, map.Height,
+                var texture = FallbackPbrMaterialPreviewBuilder.CreateBottomUpShaderPreviewTexture(map.RgbaBytes, map.Width, map.Height,
                     srgb, snapshot.UniqueTextures[index].AssetUniqueId);
                 _renderer.UploadFallbackSceneTexture(index, texture, srgb);
                 metadata.Add(index, new(map.Width, map.Height, false, true, srgb, !srgb, 1));
@@ -72,7 +72,7 @@ internal sealed class HdrpLitPreviewRenderer : IShaderPreviewRenderer
                 throw new InvalidOperationException("The HDRP material is missing assigned textures.");
             for (int i = 0; i < lit.Maps.Length; i++)
                 Upload(lit.Maps[i].TextureIndex, payload.HdrpMaps[i], lit.Maps[i].Srgb);
-            _renderer.SetFallbackMaterial(1, MainWindow.BuildFallbackPbrMaterialData(item, preview.LiveOverride, metadata, null));
+            _renderer.SetFallbackMaterial(1, FallbackPbrMaterialPreviewBuilder.BuildFallbackPbrMaterialData(item, preview.LiveOverride, metadata, null));
             var (positions, uvs, triangles) = MaterialPreviewGeometry.CreateSphere(48, 48);
             var vertices = new ShaderPreviewRenderer.Vertex[positions.Length];
             for (int i = 0; i < vertices.Length; i++)
