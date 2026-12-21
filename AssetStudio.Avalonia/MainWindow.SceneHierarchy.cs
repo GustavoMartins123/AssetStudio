@@ -242,7 +242,10 @@ public partial class MainWindow
         }
 
         e.Handled = true;
-        await AssetSearch.ExecuteSearchAsync(treeSearch.Text);
+        var query = treeSearch.Text;
+        await AsyncTaskObserver.RunGuardedUiEventAsync(
+            () => AssetSearch.ExecuteSearchAsync(query),
+            "MainWindow.TreeSearch_KeyDown");
     }
 
     private void SceneTreeView_SelectionChanged(object? sender, SelectionChangedEventArgs e)

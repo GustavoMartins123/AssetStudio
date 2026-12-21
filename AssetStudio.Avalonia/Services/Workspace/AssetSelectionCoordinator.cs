@@ -84,6 +84,7 @@ public sealed class AssetSelectionHostContext
     public required Action<AssetItem> ShowOriginalFile { get; init; }
     public Func<ExecutionContextToken>? CaptureExecutionContextToken { get; init; }
     public Func<ProjectSelectionState?>? GetProjectSelectionState { get; init; }
+    public Func<MemoryBudgetTracker?>? GetMemoryBudgetTracker { get; init; }
 }
 
 public sealed class AssetSelectionCoordinator : IDisposable
@@ -96,10 +97,11 @@ public sealed class AssetSelectionCoordinator : IDisposable
     private readonly AssetSelectionHostContext _host;
     private readonly IUiDispatcher _uiDispatcher;
     private readonly AssetGalleryThumbnailCache _galleryThumbnailCache = new();
-    private readonly SemaphoreSlim _galleryDecodeSemaphore = new(2, 2);
+    private readonly SemaphoreSlim _galleryDecodeSemaphore;
     private readonly ConcurrentDictionary<string, long> _galleryInFlightKeys = new(StringComparer.Ordinal);
     private readonly object _gallerySessionLock = new();
     private readonly object _galleryCtsLock = new();
+    private CancellationTokenSource? _listSearchDebounce;
     private CancellationTokenSource? _galleryDecodeCts = new();
     private VirtualAssetGalleryRowList? _galleryRowList;
     private long _galleryDecodeGeneration;
@@ -117,11 +119,41 @@ public sealed class AssetSelectionCoordinator : IDisposable
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _uiDispatcher = uiDispatcher ?? ImmediateUiDispatcher.Instance;
+        var decodeConcurrency = Math.Max(2, Environment.ProcessorCount / 2);
+        _galleryDecodeSemaphore = new SemaphoreSlim(decodeConcurrency, decodeConcurrency);
     }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
-    public CancellationTokenSource? ListSearchDebounce { get; set; }
+    public CancellationTokenSource? ListSearchDebounce
+    {
+        get => Volatile.Read(ref _listSearchDebounce);
+        set
+        {
+            var previous = Interlocked.Exchange(ref _listSearchDebounce, value);
+            if (previous != null && !ReferenceEquals(previous, value))
+            {
+                CancelAndDisposeQuietly(previous);
+            }
+        }
+    }
+
+    public void CancelAndDisposeSearchDebounce()
+    {
+        var previous = Interlocked.Exchange(ref _listSearchDebounce, null);
+        CancelAndDisposeQuietly(previous);
+    }
+
+    private static void CancelAndDisposeQuietly(CancellationTokenSource? cts)
+    {
+        if (cts == null)
+        {
+            return;
+        }
+
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
+    }
 
     public bool IsGallerySuspendedForHiddenTab => _isGallerySuspendedForHiddenTab;
 
@@ -142,21 +174,27 @@ public sealed class AssetSelectionCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(filterAsync);
 
         _host.PrioritizeUserInteraction();
-        ListSearchDebounce?.Cancel();
         var debounce = new CancellationTokenSource();
-        ListSearchDebounce = debounce;
+        var previous = Interlocked.Exchange(ref _listSearchDebounce, debounce);
+        CancelAndDisposeQuietly(previous);
 
+        var token = debounce.Token;
         try
         {
-            await Task.Delay(delayMilliseconds, debounce.Token);
-            if (!debounce.IsCancellationRequested)
+            await Task.Delay(delayMilliseconds, token);
+            if (!token.IsCancellationRequested)
             {
                 _host.PrioritizeUserInteraction();
-                await filterAsync(debounce.Token);
+                await filterAsync(token);
             }
         }
         catch (OperationCanceledException)
         {
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _listSearchDebounce, null, debounce);
+            try { debounce.Dispose(); } catch (ObjectDisposedException) { }
         }
     }
 
@@ -603,13 +641,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
             try { ctsToDispose.Dispose(); } catch (ObjectDisposedException) { }
         }
 
-        var debounce = ListSearchDebounce;
-        ListSearchDebounce = null;
-        if (debounce != null)
-        {
-            try { debounce.Cancel(); } catch (ObjectDisposedException) { }
-            try { debounce.Dispose(); } catch (ObjectDisposedException) { }
-        }
+        CancelAndDisposeSearchDebounce();
 
         try { _galleryDecodeSemaphore.Dispose(); } catch (ObjectDisposedException) { }
     }
@@ -948,9 +980,10 @@ public sealed class AssetSelectionCoordinator : IDisposable
 
         var assetItem = card.Item;
 
-        _ = Task.Run(async () =>
+        var decodeTask = Task.Run(async () =>
         {
             var acquired = false;
+            ConcurrencyLease? budgetCpuLease = null;
             Interlocked.Increment(ref _activeGalleryDecodeCount);
             try
             {
@@ -959,8 +992,16 @@ public sealed class AssetSelectionCoordinator : IDisposable
                     return;
                 }
 
-                await _galleryDecodeSemaphore.WaitAsync(decodeCt).ConfigureAwait(false);
-                acquired = true;
+                var budgetTracker = _host.GetMemoryBudgetTracker?.Invoke();
+                if (budgetTracker != null)
+                {
+                    budgetCpuLease = await budgetTracker.AcquireCpuSlotAsync(WorkPriority.Batch, decodeCt).ConfigureAwait(false);
+                }
+                else
+                {
+                    await _galleryDecodeSemaphore.WaitAsync(decodeCt).ConfigureAwait(false);
+                    acquired = true;
+                }
 
                 if (IsDisposed || !IsGalleryDecodeCurrent(capturedToken, generation, decodeCt))
                 {
@@ -1007,11 +1048,19 @@ public sealed class AssetSelectionCoordinator : IDisposable
                     card.ApplyHydratedThumbnail(decoded.PngBytes, decoded.Subtitle, decoded.SwatchHex);
                 }, UiDispatchPriority.Background);
             }
-            catch
+            catch (OperationCanceledException)
             {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Gallery thumbnail decode failed for '{cacheKey}': {ex.Message}");
             }
             finally
             {
+                budgetCpuLease?.Dispose();
                 if (acquired)
                 {
                     try
@@ -1027,6 +1076,7 @@ public sealed class AssetSelectionCoordinator : IDisposable
                 _galleryInFlightKeys.TryRemove(new KeyValuePair<string, long>(cacheKey, generation));
             }
         }, CancellationToken.None);
+        AsyncTaskObserver.Observe(decodeTask, "gallery-thumbnail-decode");
     }
 
     public static List<AssetClassItem> BuildAssetClassItems(AssetsManager assetsManager)

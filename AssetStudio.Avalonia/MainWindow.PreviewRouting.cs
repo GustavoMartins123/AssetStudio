@@ -361,37 +361,40 @@ public partial class MainWindow : Window
 
     private async void AssetListDataGrid_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (isRefreshingFilterList) return;
-        PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
-        _scene3DInspectOverrideTarget = null;
-        if ((sender is DataGrid grid ? grid.SelectedItem : AssetListDataGrid.SelectedItem) is AssetItem assetItem)
+        await AsyncTaskObserver.RunGuardedUiEventAsync(async () =>
         {
-            var id = assetItem.Handle != null ? assetItem.Handle.UniqueID : assetItem.UniqueID;
-            if (!string.Equals(_currentlySelectedUniqueID, id, StringComparison.Ordinal))
+            if (isRefreshingFilterList) return;
+            PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
+            _scene3DInspectOverrideTarget = null;
+            if ((sender is DataGrid grid ? grid.SelectedItem : AssetListDataGrid.SelectedItem) is AssetItem assetItem)
             {
-                PreviewSession.ShaderPreview.Clear();
-                ClearMaterialShaderPreviewSession();
-                PreviewSession.ClearComputeShaderPreview();
+                var id = assetItem.Handle != null ? assetItem.Handle.UniqueID : assetItem.UniqueID;
+                if (!string.Equals(_currentlySelectedUniqueID, id, StringComparison.Ordinal))
+                {
+                    PreviewSession.ShaderPreview.Clear();
+                    ClearMaterialShaderPreviewSession();
+                    PreviewSession.ClearComputeShaderPreview();
+                }
+                _currentlySelectedUniqueID = id;
+                RecordRecentAssetSelection(assetItem);
+                if (RightTabControl.SelectedIndex == 1) await UpdateDumpForSelectedAsset();
+                else if (RightTabControl.SelectedIndex == 2) await UpdateReferencesForActiveSelectionAsync();
+                else if (RightTabControl.SelectedIndex == 3) await UpdateScriptForActiveSelectionAsync();
+                UpdatePreloadWindow(assetItem);
+                QueuePreviewAsset(assetItem);
+                return;
             }
-            _currentlySelectedUniqueID = id;
-            RecordRecentAssetSelection(assetItem);
-            if (RightTabControl.SelectedIndex == 1) await UpdateDumpForSelectedAsset();
-            else if (RightTabControl.SelectedIndex == 2) await UpdateReferencesForActiveSelectionAsync();
-            else if (RightTabControl.SelectedIndex == 3) await UpdateScriptForActiveSelectionAsync();
-            UpdatePreloadWindow(assetItem);
-            QueuePreviewAsset(assetItem);
-            return;
-        }
 
-        _currentlySelectedUniqueID = null;
-        _dumpRequestCoordinator.CancelCurrent(); _referencesRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
-        PreviewSession.DumpTextContent = string.Empty; PreviewSession.ClearReferences(); PreviewSession.ClearScript();
-        CancelPendingPreview();
-        if (!ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.IsLoading && !ViewModel.Live2DPreview.IsActive && !IsUiOrParticlePreviewActive)
-            ClearPreview("Preview Panel");
-        else if (!ViewModel.Scene3DPreview.IsLoading)
-            ScheduleLazyLruEviction(keepAtLeastOne: false);
-        lock (preloaderLock) { preloaderCts?.Cancel(); }
+            _currentlySelectedUniqueID = null;
+            _dumpRequestCoordinator.CancelCurrent(); _referencesRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
+            PreviewSession.DumpTextContent = string.Empty; PreviewSession.ClearReferences(); PreviewSession.ClearScript();
+            CancelPendingPreview();
+            if (!ViewModel.Scene3DPreview.IsSceneModeActive && !ViewModel.Scene3DPreview.IsLoading && !ViewModel.Live2DPreview.IsActive && !IsUiOrParticlePreviewActive)
+                ClearPreview("Preview Panel");
+            else if (!ViewModel.Scene3DPreview.IsLoading)
+                ScheduleLazyLruEviction(keepAtLeastOne: false);
+            lock (preloaderLock) { preloaderCts?.Cancel(); }
+        }, "MainWindow.AssetListDataGrid_SelectionChanged");
     }
 
     private void EnsurePreviewTabUnsuspendedForFreshAsset()
@@ -439,49 +442,52 @@ public partial class MainWindow : Window
 
     private async void RightTabControl_SelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (e.Source != RightTabControl) return;
-        PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
-        if (RightTabControl.SelectedIndex == 1)
+        await AsyncTaskObserver.RunGuardedUiEventAsync(async () =>
         {
-            PreviewSession.ActiveRightTab = RightPanelTab.Dump; _referencesRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
-            SuspendPreviewForHiddenTab(); await UpdateDumpForSelectedAsset();
-        }
-        else if (RightTabControl.SelectedIndex == 2)
-        {
-            PreviewSession.ActiveRightTab = RightPanelTab.References; _dumpRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
-            SuspendPreviewForHiddenTab(); await UpdateReferencesForActiveSelectionAsync();
-        }
-        else if (RightTabControl.SelectedIndex == 3)
-        {
-            PreviewSession.ActiveRightTab = RightPanelTab.Script; _dumpRequestCoordinator.CancelCurrent(); _referencesRequestCoordinator.CancelCurrent();
-            SuspendPreviewForHiddenTab(); await UpdateScriptForActiveSelectionAsync();
-        }
-        else if (RightTabControl.SelectedIndex == 0)
-        {
-            PreviewSession.ActiveRightTab = RightPanelTab.Preview;
-            _dumpRequestCoordinator.CancelCurrent(); _referencesRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
-            if (_previewLifecycle.TryConsumeSuppressedRightTabSelection()) return;
+            if (e.Source != RightTabControl) return;
+            PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
+            if (RightTabControl.SelectedIndex == 1)
+            {
+                PreviewSession.ActiveRightTab = RightPanelTab.Dump; _referencesRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
+                SuspendPreviewForHiddenTab(); await UpdateDumpForSelectedAsset();
+            }
+            else if (RightTabControl.SelectedIndex == 2)
+            {
+                PreviewSession.ActiveRightTab = RightPanelTab.References; _dumpRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
+                SuspendPreviewForHiddenTab(); await UpdateReferencesForActiveSelectionAsync();
+            }
+            else if (RightTabControl.SelectedIndex == 3)
+            {
+                PreviewSession.ActiveRightTab = RightPanelTab.Script; _dumpRequestCoordinator.CancelCurrent(); _referencesRequestCoordinator.CancelCurrent();
+                SuspendPreviewForHiddenTab(); await UpdateScriptForActiveSelectionAsync();
+            }
+            else if (RightTabControl.SelectedIndex == 0)
+            {
+                PreviewSession.ActiveRightTab = RightPanelTab.Preview;
+                _dumpRequestCoordinator.CancelCurrent(); _referencesRequestCoordinator.CancelCurrent(); _scriptRequestCoordinator.CancelCurrent();
+                if (_previewLifecycle.TryConsumeSuppressedRightTabSelection()) return;
 
-            if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading) { ResumeScene3DPreviewForVisibleTab(); return; }
-            if (ViewModel.Live2DPreview.IsActive) { ResumeLive2DPreviewForVisibleTab(); return; }
-            if (IsUiOrParticlePreviewActive)
-            {
-                _previewLifecycle.ResumeActiveSession();
-                _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
-                return;
-            }
+                if (ViewModel.Scene3DPreview.IsSceneModeActive || ViewModel.Scene3DPreview.IsLoading) { ResumeScene3DPreviewForVisibleTab(); return; }
+                if (ViewModel.Live2DPreview.IsActive) { ResumeLive2DPreviewForVisibleTab(); return; }
+                if (IsUiOrParticlePreviewActive)
+                {
+                    _previewLifecycle.ResumeActiveSession();
+                    _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                    return;
+                }
 
-            if (_previewLifecycle.CanResumeCurrentPreviewAsset(_currentlySelectedUniqueID))
-            {
-                _previewLifecycle.ResumeActiveSession();
-                _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                if (_previewLifecycle.CanResumeCurrentPreviewAsset(_currentlySelectedUniqueID))
+                {
+                    _previewLifecycle.ResumeActiveSession();
+                    _tabSuspensionCoordinator.ResumeTab(ActiveWorkspaceScope?.ActiveTabScope, this);
+                }
+                else
+                {
+                    EnsurePreviewTabUnsuspendedForFreshAsset();
+                    PreviewSelectedAssetImmediately();
+                }
             }
-            else
-            {
-                EnsurePreviewTabUnsuspendedForFreshAsset();
-                PreviewSelectedAssetImmediately();
-            }
-        }
+        }, "MainWindow.RightTabControl_SelectionChanged");
     }
 
     private void ResumeScene3DPreviewForVisibleTab()

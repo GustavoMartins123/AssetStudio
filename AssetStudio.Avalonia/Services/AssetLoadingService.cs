@@ -19,6 +19,7 @@ namespace AssetStudio.Avalonia.Services
         private static readonly StringComparer PathKeyComparer =
             OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
+        private readonly object _indexingCtsLock = new();
         private CancellationTokenSource? _indexingCts;
         private Task? _indexingTask;
         private volatile bool _isIndexingPaused;
@@ -311,14 +312,21 @@ namespace AssetStudio.Avalonia.Services
             int handleFlushBatchSize = DefaultHandleFlushBatchSize,
             Action<string, ProjectScanResult, IReadOnlyList<AssetHandle>?>? saveReconciledCacheCallback = null)
         {
-            if (_indexingCts != null)
+            CancellationTokenSource? previousCts;
+            var newCts = new CancellationTokenSource();
+            var token = newCts.Token;
+            lock (_indexingCtsLock)
             {
-                _indexingCts.Cancel();
-                _indexingCts.Dispose();
+                previousCts = _indexingCts;
+                _indexingCts = newCts;
             }
 
-            _indexingCts = new CancellationTokenSource();
-            var token = _indexingCts.Token;
+            if (previousCts != null)
+            {
+                try { previousCts.Cancel(); } catch (ObjectDisposedException) { }
+                try { previousCts.Dispose(); } catch (ObjectDisposedException) { }
+            }
+
             _isIndexingPaused = false;
             InitializePendingQueue(files);
             _uiThrottleStopwatch = System.Diagnostics.Stopwatch.StartNew();
@@ -339,7 +347,7 @@ namespace AssetStudio.Avalonia.Services
 
             var sceneMetadataCollector = ProjectLoadingService.ResetSceneMetadataCollector(assetsManager);
             var previousLazyCallback = assetsManager.OnLazySerializedFileIndexed;
-            assetsManager.OnLazySerializedFileIndexed = (sf, bundle, buildSettings, hasGameObjects) =>
+            Action<SerializedFile, AssetBundle?, BuildSettings?, bool> wrappedLazyCallback = (sf, bundle, buildSettings, hasGameObjects) =>
             {
                 ProjectLoadingService.RecordFromLazyIndexedSerializedFile(
                     sf,
@@ -349,11 +357,26 @@ namespace AssetStudio.Avalonia.Services
                     sceneMetadataCollector);
                 previousLazyCallback?.Invoke(sf, bundle, buildSettings, hasGameObjects);
             };
+            assetsManager.OnLazySerializedFileIndexed = wrappedLazyCallback;
 
-            _indexingTask = Task.Run(async () =>
+            void RestoreLazyCallback()
+            {
+                lock (_indexingCtsLock)
+                {
+                    if (ReferenceEquals(assetsManager.OnLazySerializedFileIndexed, wrappedLazyCallback))
+                    {
+                        assetsManager.OnLazySerializedFileIndexed = previousLazyCallback;
+                    }
+                }
+            }
+
+            var indexingTask = Task.Run(async () =>
             {
                 int checkpointBatchSize = DefaultProgressCheckpointBatchSize;
                 int loadedCount = 0;
+                var finishedEmitted = false;
+                try
+                {
                 var pendingHandleFlushBuffer = onHandleBatchReady != null
                     ? new List<AssetHandle>(Math.Min(effectiveHandleFlushBatchSize, DefaultHandleFlushBatchSize))
                     : null;
@@ -604,7 +627,7 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 var wasCancelled = token.IsCancellationRequested;
-                assetsManager.OnLazySerializedFileIndexed = previousLazyCallback;
+                RestoreLazyCallback();
                 EmitIndexingProgress(wasCancelled ? "cancelled" : "completed");
 
                 if (currentScanResult != null && paths.Length == 1 && Directory.Exists(paths[0]) && !wasCancelled)
@@ -620,6 +643,9 @@ namespace AssetStudio.Avalonia.Services
 
                         if (reconciliation.CanCommit)
                         {
+                            using var indexWriteLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
+                                ResourceAccessCoordinator.ProjectIndexKey(paths[0]),
+                                token).ConfigureAwait(false);
                             if (saveReconciledCacheCallback != null)
                             {
                                 saveReconciledCacheCallback(paths[0], reconciliation.ValidatedScanResult, reconciliation.ReconciledHandles);
@@ -644,11 +670,43 @@ namespace AssetStudio.Avalonia.Services
                     }
                 }
 
-                _uiThrottleStopwatch?.Stop();
-                _uiThrottleStopwatch = null;
-
+                finishedEmitted = true;
                 onFinished(wasCancelled, loadedCount, originalTotal);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    if (!finishedEmitted)
+                    {
+                        EmitIndexingProgress("cancelled");
+                        onFinished(true, Volatile.Read(ref loadedCount), originalTotal);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error($"Progressive indexing failed: {ex.Message}", ex);
+                    if (!finishedEmitted)
+                    {
+                        EmitIndexingProgress("cancelled");
+                        onFinished(true, Volatile.Read(ref loadedCount), originalTotal);
+                    }
+                }
+                finally
+                {
+                    RestoreLazyCallback();
+                    _uiThrottleStopwatch?.Stop();
+                    _uiThrottleStopwatch = null;
+                    lock (_indexingCtsLock)
+                    {
+                        if (ReferenceEquals(_indexingCts, newCts))
+                        {
+                            _indexingCts = null;
+                        }
+                    }
+                    try { newCts.Dispose(); } catch (ObjectDisposedException) { }
+                }
             });
+            _indexingTask = indexingTask;
+            AsyncTaskObserver.Observe(indexingTask, "progressive-indexing");
         }
 
         public static int FlushHandleBatches(
@@ -903,7 +961,22 @@ namespace AssetStudio.Avalonia.Services
         public void StopIndexing()
         {
             EmitIndexingProgress("cancelling");
-            _indexingCts?.Cancel();
+            CancellationTokenSource? cts;
+            lock (_indexingCtsLock)
+            {
+                cts = _indexingCts;
+            }
+
+            if (cts != null)
+            {
+                try
+                {
+                    cts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
         }
 
         private void EmitIndexingProgress(string status, IReadOnlyList<string>? newlyReadFiles = null)

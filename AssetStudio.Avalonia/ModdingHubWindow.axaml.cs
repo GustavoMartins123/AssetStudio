@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using AssetStudio;
 using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
@@ -84,16 +85,13 @@ public sealed partial class ModdingHubWindow : Window
     protected override async void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
-        try
+        await AsyncTaskObserver.RunGuardedUiEventAsync(async () =>
         {
             if (ViewModel.VerifyAllInstallsCommand.CanExecute(null))
             {
                 await ViewModel.VerifyAllInstallsCommand.ExecuteAsync();
             }
-        }
-        catch
-        {
-        }
+        }, "ModdingHubWindow.OnOpened");
     }
 
     protected override void OnClosed(EventArgs e)

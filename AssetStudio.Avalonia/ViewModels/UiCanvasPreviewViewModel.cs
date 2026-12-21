@@ -53,6 +53,7 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
     private readonly List<UiHierarchyTreeRow> _allRows = new();
     private readonly UiCanvasRenderSession _renderSession = new();
     private readonly object _renderSync = new();
+    private readonly object _renderSessionSync = new();
     private UiPreviewDocument? _document;
     private UiRenderLayoutCache? _lastLayoutCache;
     private bool _isActive;
@@ -493,7 +494,10 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             previous = _document;
             _document = doc;
             _lastLayoutCache = null;
-            _renderSession.InvalidateLayout();
+            lock (_renderSessionSync)
+            {
+                _renderSession.InvalidateLayout();
+            }
             _panX = 0f;
             _panY = 0f;
             _zoom = 1.0;
@@ -547,6 +551,8 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             return false;
         }
 
+        UiPreviewDocument? document;
+        UiRenderOptions options;
         lock (_renderSync)
         {
             if (_disposed || _document == null)
@@ -554,20 +560,39 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
                 return false;
             }
 
-            var options = BuildCurrentRenderOptionsLocked();
+            document = _document;
+            options = BuildCurrentRenderOptionsLocked();
             LastFrameUsedGpu = isGpuCanvas;
+        }
+
+        UiRenderLayoutCache? cache;
+        lock (_renderSessionSync)
+        {
+            if (_disposed || !ReferenceEquals(_document, document))
+            {
+                return false;
+            }
+
             UiCanvasPreviewRenderer.RenderToCanvas(
                 canvas,
-                _document,
+                document,
                 options,
                 width,
                 height,
-                out var cache,
+                out cache,
                 isGpuCanvas: isGpuCanvas,
                 session: _renderSession);
-            _lastLayoutCache = cache;
-            return true;
         }
+
+        lock (_renderSync)
+        {
+            if (ReferenceEquals(_document, document))
+            {
+                _lastLayoutCache = cache;
+            }
+        }
+
+        return true;
     }
 
     public SKBitmap? RenderCurrentFrame(int width, int height)
@@ -577,6 +602,8 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             return null;
         }
 
+        UiPreviewDocument? document;
+        UiRenderOptions options;
         lock (_renderSync)
         {
             if (_disposed || _document == null)
@@ -584,31 +611,51 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
                 return null;
             }
 
-            var options = BuildCurrentRenderOptionsLocked();
-            int vpW = Math.Clamp(width, 16, 8192);
-            int vpH = Math.Clamp(height, 16, 8192);
-            var bmp = new SKBitmap(new SKImageInfo(vpW, vpH, SKColorType.Bgra8888, SKAlphaType.Premul));
-            try
+            document = _document;
+            options = BuildCurrentRenderOptionsLocked();
+        }
+
+        int vpW = Math.Clamp(width, 16, 8192);
+        int vpH = Math.Clamp(height, 16, 8192);
+        var bmp = new SKBitmap(new SKImageInfo(vpW, vpH, SKColorType.Bgra8888, SKAlphaType.Premul));
+        try
+        {
+            UiRenderLayoutCache? cache;
+            using var canvas = new SKCanvas(bmp);
+            lock (_renderSessionSync)
             {
-                using var canvas = new SKCanvas(bmp);
+                if (_disposed || !ReferenceEquals(_document, document))
+                {
+                    bmp.Dispose();
+                    return null;
+                }
+
                 UiCanvasPreviewRenderer.RenderToCanvas(
                     canvas,
-                    _document,
+                    document,
                     options,
                     vpW,
                     vpH,
-                    out var cache,
+                    out cache,
                     isGpuCanvas: false,
                     session: _renderSession);
                 canvas.Flush();
-                _lastLayoutCache = cache;
-                return bmp;
             }
-            catch
+
+            lock (_renderSync)
             {
-                bmp.Dispose();
-                throw;
+                if (ReferenceEquals(_document, document))
+                {
+                    _lastLayoutCache = cache;
+                }
             }
+
+            return bmp;
+        }
+        catch
+        {
+            bmp.Dispose();
+            throw;
         }
     }
 
@@ -786,8 +833,11 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             prev = _document;
             _document = null;
             _lastLayoutCache = null;
-            _renderSession.InvalidateLayout();
             _selectedPathId = 0;
+        }
+        lock (_renderSessionSync)
+        {
+            _renderSession.InvalidateLayout();
         }
         prev?.Dispose();
 
@@ -828,6 +878,9 @@ public sealed class UiCanvasPreviewViewModel : ViewModelBase, IDisposable
             prev = _document;
             _document = null;
             _lastLayoutCache = null;
+        }
+        lock (_renderSessionSync)
+        {
             _renderSession.Dispose();
         }
         prev?.Dispose();

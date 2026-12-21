@@ -68,9 +68,7 @@ public partial class MainWindow
         AssetClassesDataGrid.ItemsSource = visibleAssetClassItems;
         sceneTreeNodes.Clear();
         treeSearchResults.Clear();
-        listSearchDebounce?.Cancel();
-        listSearchDebounce?.Dispose();
-        listSearchDebounce = null;
+        _assetSelectionCoordinator?.CancelAndDisposeSearchDebounce();
         assetContextCellText = string.Empty;
         assetContextItem = null;
         lock (assemblyLoader)

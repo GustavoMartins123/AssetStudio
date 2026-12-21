@@ -86,7 +86,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
             Dictionary<string, AssetReferenceItem>? semanticLookup);
     }
 
-    internal sealed class AssetNavigationCoordinator
+    internal sealed class AssetNavigationCoordinator : IDisposable
     {
         private readonly IAssetNavigationHost _host;
         private readonly IUiDispatcher _uiDispatcher;
@@ -156,6 +156,12 @@ namespace AssetStudio.Avalonia.Services.Workspace
             Interlocked.Increment(ref _containerPreviewRequestId);
         }
 
+        public void Dispose()
+        {
+            CancelLazySceneHierarchyOperations();
+            _lazySceneLoadGate.Dispose();
+        }
+
         public CancellationToken GetOrCreateLazySceneHierarchyToken()
         {
             var existing = Volatile.Read(ref _lazySceneHierarchyCts);
@@ -191,7 +197,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
             if (_host.SceneHierarchy.IsContainersMode)
             {
-                _ = EnsureContainersIndexBuiltAsync(forceRebuild: true);
+                AsyncTaskObserver.Observe(EnsureContainersIndexBuiltAsync(forceRebuild: true), "containers-index-rebuild");
             }
 
             _host.ScheduleRestorePersistedActiveWorkspaceTabAfterProjectLoad();
@@ -305,14 +311,14 @@ namespace AssetStudio.Avalonia.Services.Workspace
 
                     if (_host.SceneHierarchy.IsContainersMode)
                     {
-                        _ = EnsureContainersIndexBuiltAsync(forceRebuild: false);
+                        AsyncTaskObserver.Observe(EnsureContainersIndexBuiltAsync(forceRebuild: false), "containers-index-build");
                     }
 
                     _host.ScheduleRestorePersistedActiveWorkspaceTabAfterProjectLoad();
                 });
             }
 
-            _ = Task.Run(() =>
+            var refreshTask = Task.Run(() =>
             {
                 try
                 {
@@ -386,6 +392,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                     _host.LogWarning($"Failed to populate lazy Scene Hierarchy: {ex.Message}");
                 }
             }, token);
+            AsyncTaskObserver.Observe(refreshTask, "refresh-lazy-scene-hierarchy");
         }
 
         public void OnLazySceneRootExpanded(GameObjectNode sceneRootNode)
@@ -400,7 +407,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
                 return;
             }
 
-            _ = ExpandLazySceneNodeAsync(sceneRootNode);
+            AsyncTaskObserver.Observe(ExpandLazySceneNodeAsync(sceneRootNode), "expand-lazy-scene-node");
         }
 
         public Task ExpandLazySceneNodeAsync(GameObjectNode sceneRootNode)
@@ -528,18 +535,20 @@ namespace AssetStudio.Avalonia.Services.Workspace
                     var sfNameToCache = descriptor.SerializedFileName;
                     var cacheFolderToSave = cacheFolder;
                     var cacheSignatureToSave = cacheSignature;
-                    _ = Task.Run(() =>
-                    {
-                        _host.SqliteCache.SaveCachedSceneHierarchy(
-                            cacheFolderToSave,
-                            cacheSignatureToSave,
-                            sceneCacheKey,
-                            sfNameToCache,
-                            rootsToCache,
-                            totalGoToCache,
-                            renderersToCache,
-                            companionsToCache);
-                    });
+                    AsyncTaskObserver.Observe(
+                        Task.Run(() =>
+                        {
+                            _host.SqliteCache.SaveCachedSceneHierarchy(
+                                cacheFolderToSave,
+                                cacheSignatureToSave,
+                                sceneCacheKey,
+                                sfNameToCache,
+                                rootsToCache,
+                                totalGoToCache,
+                                renderersToCache,
+                                companionsToCache);
+                        }),
+                        "sqlite-save-cached-scene-hierarchy");
                 }
 
                 await _uiDispatcher.InvokeAsync(() =>
@@ -1023,36 +1032,38 @@ namespace AssetStudio.Avalonia.Services.Workspace
             _host.ActivateRightPreviewTabSuppressingSelectionPreview();
 
             _host.StatusStripUpdate($"Loading container asset: {directItem.Name}...");
-            _ = Task.Run(() =>
-            {
-                try
+            AsyncTaskObserver.Observe(
+                Task.Run(() =>
                 {
-                    var resolved = _host.ResolveAssetForPreview(directItem);
-                    _uiDispatcher.Post(() =>
+                    try
                     {
-                        if (_host.IsClosingOrClosed
-                            || requestId != Volatile.Read(ref _containerPreviewRequestId)
-                            || !ReferenceEquals(_host.SelectedContainerTreeNode, node))
+                        var resolved = _host.ResolveAssetForPreview(directItem);
+                        _uiDispatcher.Post(() =>
                         {
-                            return;
-                        }
+                            if (_host.IsClosingOrClosed
+                                || requestId != Volatile.Read(ref _containerPreviewRequestId)
+                                || !ReferenceEquals(_host.SelectedContainerTreeNode, node))
+                            {
+                                return;
+                            }
 
-                        _host.PreviewResolvedAsset(directItem, resolved);
-                        _host.StatusStripUpdate($"Container asset: {node.FullPath} [{node.TypeBadge}]");
-                    });
-                }
-                catch (Exception ex)
-                {
-                    _host.LogWarning($"Failed to preview container asset '{node.Name}': {ex.Message}");
-                    _uiDispatcher.Post(() =>
+                            _host.PreviewResolvedAsset(directItem, resolved);
+                            _host.StatusStripUpdate($"Container asset: {node.FullPath} [{node.TypeBadge}]");
+                        });
+                    }
+                    catch (Exception ex)
                     {
-                        if (!_host.IsClosingOrClosed && requestId == Volatile.Read(ref _containerPreviewRequestId))
+                        _host.LogWarning($"Failed to preview container asset '{node.Name}': {ex.Message}");
+                        _uiDispatcher.Post(() =>
                         {
-                            _host.StatusStripUpdate($"Preview error: {ex.Message}");
-                        }
-                    });
-                }
-            });
+                            if (!_host.IsClosingOrClosed && requestId == Volatile.Read(ref _containerPreviewRequestId))
+                            {
+                                _host.StatusStripUpdate($"Preview error: {ex.Message}");
+                            }
+                        });
+                    }
+                }),
+                "container-asset-preview");
         }
 
         public AssetItem? TryLocateExistingAssetItemForContainerNode(ContainerTreeNode node)
@@ -1157,7 +1168,7 @@ namespace AssetStudio.Avalonia.Services.Workspace
             var scanResultSnapshot = _host.CurrentScanResult;
             var folderPath = _host.GetCurrentCacheFolderPath();
 
-            _ = Task.Run(() =>
+            var refreshTask = Task.Run(() =>
             {
                 try
                 {

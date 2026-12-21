@@ -147,17 +147,26 @@ public partial class App : Application
             return;
         }
 
-        _ = Task.Run(async () =>
+        var appToken = CompositionRoot.Scope.CancellationToken;
+        var startupTask = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(900)).ConfigureAwait(false);
-                await coordinator.RunStartupCheckOnceAsync().ConfigureAwait(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(900), appToken).ConfigureAwait(false);
+                if (!appToken.IsCancellationRequested)
+                {
+                    await coordinator.RunStartupCheckOnceAsync().ConfigureAwait(false);
+                }
             }
-            catch
+            catch (OperationCanceledException)
             {
             }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Startup update check failed: {ex.Message}");
+            }
         });
+        AsyncTaskObserver.Observe(startupTask, "startup-update-check");
     }
 
     internal Task ShowUpdateDialogAsync(Window? owner = null, bool checkIfIdle = false)
@@ -298,6 +307,7 @@ public partial class App : Application
                     if (window is MainWindow mainWindow)
                     {
                         mainWindow.TeardownProjectSession();
+                        presentationShutdowns.Add(mainWindow.ProjectSessionTeardown);
                         presentationShutdowns.Add(mainWindow.GpuPresentationShutdown);
                     }
                 }
@@ -307,10 +317,18 @@ public partial class App : Application
         if (presentationShutdowns.Count > 0)
         {
             var allShutdowns = Task.WhenAll(presentationShutdowns);
-            var completed = await Task.WhenAny(allShutdowns, Task.Delay(MainWindow.GpuPresentationShutdownTimeout)).ConfigureAwait(false);
-            if (!ReferenceEquals(completed, allShutdowns))
+            try
             {
+                await allShutdowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                AsyncTaskObserver.Observe(allShutdowns, "update-shutdown-drain");
                 Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown before update exit.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Error while waiting for shutdown before update exit: {ex.Message}");
             }
         }
         await Task.Run(root.Settings.PrepareForApplicationShutdown).ConfigureAwait(false);
@@ -417,7 +435,9 @@ public partial class App : Application
             onAfterTransition: nextWindow =>
             {
                 nextWindow.BeginRefreshProjects(selectedProjectId);
-                _ = ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync();
+                AsyncTaskObserver.Observe(
+                    ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(),
+                    "post-close-memory-reclaim");
             });
     }
 

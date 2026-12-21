@@ -185,7 +185,9 @@ public sealed class ProjectSessionCoordinator
             return;
         }
 
-        _uiDispatcher.Post(() => _ = startOnOpenAsync(), UiDispatchPriority.Background);
+        _uiDispatcher.Post(
+            () => AsyncTaskObserver.Observe(startOnOpenAsync(), "project-indexing-on-open"),
+            UiDispatchPriority.Background);
     }
 
     public async Task StartProjectIndexingOnOpenAsync(
@@ -382,7 +384,7 @@ public sealed class ProjectSessionCoordinator
 
         while (!token.IsCancellationRequested && ShouldPauseBackgroundWork(getForegroundLazyLoadCount()))
         {
-            await Task.Delay(DefaultUserInteractionYieldDelayMilliseconds).ConfigureAwait(false);
+            await Task.Delay(DefaultUserInteractionYieldDelayMilliseconds, token).ConfigureAwait(false);
         }
     }
 

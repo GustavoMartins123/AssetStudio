@@ -10,7 +10,7 @@ using Avalonia.Controls;
 
 namespace AssetStudio.Avalonia
 {
-    class GUILogger : ILogger, ISessionLogStore
+    class GUILogger : ILogger, ISessionLogStore, IDisposable
     {
         public bool ShowErrorMessage;
         private readonly Action<string> action;
@@ -18,6 +18,9 @@ namespace AssetStudio.Avalonia
         private readonly TimeSpan errorBatchDelay;
         private readonly List<(LoggerEvent Event, string Message)> messages = new();
         private readonly object messagesLock = new();
+        private readonly object _disposeLock = new();
+        private readonly CancellationTokenSource _disposeCts = new();
+        private int _disposed;
 
         private int _pendingErrorCount;
         private int _errorStatusPending;
@@ -70,6 +73,11 @@ namespace AssetStudio.Avalonia
 
         private void ScheduleErrorStatusUpdate()
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             Interlocked.Increment(ref _pendingErrorCount);
             if (Interlocked.CompareExchange(ref _errorStatusPending, 1, 0) == 0)
             {
@@ -79,15 +87,64 @@ namespace AssetStudio.Avalonia
                     return;
                 }
 
-                Task.Delay(errorBatchDelay).ContinueWith(_ => FlushErrorStatusUpdate(), TaskScheduler.Default);
+                CancellationToken token;
+                lock (_disposeLock)
+                {
+                    if (Volatile.Read(ref _disposed) != 0)
+                    {
+                        Interlocked.Exchange(ref _errorStatusPending, 0);
+                        return;
+                    }
+
+                    token = _disposeCts.Token;
+                }
+
+                var flushTask = FlushErrorStatusAfterDelayAsync(token);
+                AsyncTaskObserver.Observe(flushTask, "gui-logger-error-batch-flush");
+            }
+        }
+
+        private async Task FlushErrorStatusAfterDelayAsync(CancellationToken token)
+        {
+            try
+            {
+                await Task.Delay(errorBatchDelay, token).ConfigureAwait(false);
+                FlushErrorStatusUpdate();
+            }
+            catch (OperationCanceledException)
+            {
+                Interlocked.Exchange(ref _errorStatusPending, 0);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _errorStatusPending, 0);
+                System.Diagnostics.Debug.WriteLine($"GUILogger batch flush failed: {ex.Message}");
             }
         }
 
         private void FlushErrorStatusUpdate()
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                Interlocked.Exchange(ref _errorStatusPending, 0);
+                return;
+            }
+
             var count = Interlocked.Exchange(ref _pendingErrorCount, 0);
             Interlocked.Exchange(ref _errorStatusPending, 0);
-            action($"Error logged ({count} new). Export errors.txt to inspect details.");
+            if (count <= 0 || Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                action($"Error logged ({count} new). Export errors.txt to inspect details.");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"GUILogger status callback failed: {ex.Message}");
+            }
         }
 
         private void AddMessage(LoggerEvent loggerEvent, string message)
@@ -116,6 +173,27 @@ namespace AssetStudio.Avalonia
                 messages.Clear();
             }
             Interlocked.Exchange(ref _pendingErrorCount, 0);
+        }
+
+        public void Dispose()
+        {
+            lock (_disposeLock)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                {
+                    return;
+                }
+
+                try
+                {
+                    _disposeCts.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
+                _disposeCts.Dispose();
+            }
         }
     }
 }

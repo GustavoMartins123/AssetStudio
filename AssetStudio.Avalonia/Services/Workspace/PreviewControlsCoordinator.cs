@@ -136,11 +136,14 @@ public sealed class PreviewControlsCoordinator
 
     private readonly PreviewControlsHostContext _host;
     private readonly IUiDispatcher _uiDispatcher;
+    private readonly ScopedAsyncGate _candidateSelectionGate = new();
+    private readonly ScopedAsyncGate _candidateListGate = new();
     private MeshPreviewBlendShapeSession? _activeBlendShapeSession;
     private Dictionary<string, float>? _pendingTabBlendShapeWeights;
     private bool _suppressGlobalSettingsPersistence;
     private long _previewCandidateListVersion;
     private long _previewCandidateSelectionVersion;
+    private CancellationTokenSource? _externalCandidateSelectionCts;
 
     public PreviewControlsCoordinator(
         PreviewControlsHostContext host,
@@ -154,7 +157,26 @@ public sealed class PreviewControlsCoordinator
 
     public ObservableCollection<PreviewCandidateItem> CandidateItems { get; } = new();
 
-    public CancellationTokenSource? CandidateSelectionCts { get; set; }
+    public CancellationTokenSource? CandidateSelectionCts
+    {
+        get => Volatile.Read(ref _externalCandidateSelectionCts);
+        set
+        {
+            var previous = Interlocked.Exchange(ref _externalCandidateSelectionCts, value);
+            if (previous != null && !ReferenceEquals(previous, value))
+            {
+                try { previous.Cancel(); } catch (ObjectDisposedException) { }
+                try { previous.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    public void CancelCandidateSelection()
+    {
+        _candidateSelectionGate.CancelCurrent();
+        _candidateListGate.CancelCurrent();
+        CandidateSelectionCts = null;
+    }
 
     public static int NormalizeWireframeMode(int mode)
     {
@@ -920,9 +942,11 @@ public sealed class PreviewControlsCoordinator
     {
         ArgumentNullException.ThrowIfNull(runGuardedControlUpdate);
 
-        _previewCandidateListVersion++;
-        _previewCandidateSelectionVersion++;
-        CandidateSelectionCts?.Cancel();
+        Interlocked.Increment(ref _previewCandidateListVersion);
+        Interlocked.Increment(ref _previewCandidateSelectionVersion);
+        _candidateSelectionGate.CancelCurrent();
+        _candidateListGate.CancelCurrent();
+        CandidateSelectionCts = null;
         _host.GetPreviewSession().ClearCandidates();
         var meshPreview = _host.GetMeshPreview();
         meshPreview.SetAvailableAnimations(null, null);
@@ -941,7 +965,7 @@ public sealed class PreviewControlsCoordinator
         ArgumentNullException.ThrowIfNull(runGuardedControlPopulate);
         ArgumentNullException.ThrowIfNull(readEffectiveSelected);
 
-        var version = ++_previewCandidateListVersion;
+        var version = Interlocked.Increment(ref _previewCandidateListVersion);
         var initialCount = Math.Min(candidates.Count, PreviewCandidateInitialBatchSize);
 
         runGuardedControlPopulate(() =>
@@ -966,7 +990,18 @@ public sealed class PreviewControlsCoordinator
         if (initialCount < candidates.Count)
         {
             var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
-            _ = AppendPreviewCandidatesAsync(candidates.Skip(initialCount).ToList(), version, capturedToken);
+            var (_, listCt) = _candidateListGate.BeginNext(
+                sessionId: capturedToken.SessionId,
+                sessionGeneration: capturedToken.SessionGeneration,
+                tabId: capturedToken.TabId,
+                tabGeneration: capturedToken.TabGeneration);
+            AsyncTaskObserver.Observe(
+                AppendPreviewCandidatesAsync(candidates.Skip(initialCount).ToList(), version, capturedToken, listCt),
+                "preview-candidates-append");
+        }
+        else
+        {
+            _candidateListGate.CancelCurrent();
         }
     }
 
@@ -1060,12 +1095,13 @@ public sealed class PreviewControlsCoordinator
     {
         ArgumentNullException.ThrowIfNull(candidate);
 
-        CandidateSelectionCts?.Cancel();
-        CandidateSelectionCts?.Dispose();
-        CandidateSelectionCts = new CancellationTokenSource();
-        var token = CandidateSelectionCts.Token;
-        var version = ++_previewCandidateSelectionVersion;
         var capturedToken = _host.CaptureExecutionContextToken?.Invoke() ?? ExecutionContextToken.Empty;
+        var (_, token) = _candidateSelectionGate.BeginNext(
+            sessionId: capturedToken.SessionId,
+            sessionGeneration: capturedToken.SessionGeneration,
+            tabId: capturedToken.TabId,
+            tabGeneration: capturedToken.TabGeneration);
+        var version = Interlocked.Increment(ref _previewCandidateSelectionVersion);
 
         if (candidate.AnimationClip != null
             && _host.TryApplyCachedAnimationTargetPreview(candidate.AnimationClip, candidate))
@@ -1075,7 +1111,7 @@ public sealed class PreviewControlsCoordinator
 
         _host.UpdateStatus(GetCandidatePreparationStatusMessage(candidate));
 
-        _ = Task.Run(async () =>
+        var selectTask = Task.Run(async () =>
         {
             try
             {
@@ -1085,7 +1121,7 @@ public sealed class PreviewControlsCoordinator
 
                 await _uiDispatcher.InvokeAsync(() =>
                 {
-                    if (version != _previewCandidateSelectionVersion
+                    if (version != Volatile.Read(ref _previewCandidateSelectionVersion)
                         || !IsCandidateExecutionCurrent(capturedToken, token))
                     {
                         return;
@@ -1102,7 +1138,7 @@ public sealed class PreviewControlsCoordinator
                 _host.LogError($"Preview candidate selection failed: {ex}");
                 _uiDispatcher.Post(() =>
                 {
-                    if (version == _previewCandidateSelectionVersion
+                    if (version == Volatile.Read(ref _previewCandidateSelectionVersion)
                         && IsCandidateExecutionCurrent(capturedToken, token))
                     {
                         _host.UpdateStatus($"Preview target error: {ex.Message}");
@@ -1110,6 +1146,7 @@ public sealed class PreviewControlsCoordinator
                 });
             }
         }, token);
+        AsyncTaskObserver.Observe(selectTask, "preview-candidate-selection");
     }
 
     public static string GetCandidatePreparationStatusMessage(PreviewCandidateItem candidate)
@@ -1499,42 +1536,49 @@ public sealed class PreviewControlsCoordinator
     private async Task AppendPreviewCandidatesAsync(
         IReadOnlyList<PreviewCandidateItem> candidates,
         long version,
-        ExecutionContextToken capturedToken)
+        ExecutionContextToken capturedToken,
+        CancellationToken cancellationToken)
     {
-        var index = 0;
-        while (index < candidates.Count
-            && version == _previewCandidateListVersion
-            && IsCandidateExecutionCurrent(capturedToken, CancellationToken.None))
+        try
         {
-            var start = index;
-            var count = Math.Min(PreviewCandidateAppendBatchSize, candidates.Count - index);
-            index += count;
-
-            await Task.Delay(1).ConfigureAwait(false);
-            if (version != _previewCandidateListVersion
-                || !IsCandidateExecutionCurrent(capturedToken, CancellationToken.None))
+            var index = 0;
+            while (index < candidates.Count
+                && version == Volatile.Read(ref _previewCandidateListVersion)
+                && IsCandidateExecutionCurrent(capturedToken, cancellationToken))
             {
-                return;
-            }
+                var start = index;
+                var count = Math.Min(PreviewCandidateAppendBatchSize, candidates.Count - index);
+                index += count;
 
-            await _uiDispatcher.InvokeAsync(() =>
-            {
-                if (version != _previewCandidateListVersion
-                    || !IsCandidateExecutionCurrent(capturedToken, CancellationToken.None))
+                await Task.Delay(1, cancellationToken).ConfigureAwait(false);
+                if (version != Volatile.Read(ref _previewCandidateListVersion)
+                    || !IsCandidateExecutionCurrent(capturedToken, cancellationToken))
                 {
                     return;
                 }
 
-                var chunk = new PreviewCandidateItem[count];
-                for (var i = 0; i < count; i++)
+                await _uiDispatcher.InvokeAsync(() =>
                 {
-                    var item = candidates[start + i];
-                    CandidateItems.Add(item);
-                    chunk[i] = item;
-                }
+                    if (version != Volatile.Read(ref _previewCandidateListVersion)
+                        || !IsCandidateExecutionCurrent(capturedToken, cancellationToken))
+                    {
+                        return;
+                    }
 
-                _host.GetPreviewSession().AppendCandidates(chunk);
-            }, UiDispatchPriority.Background).ConfigureAwait(false);
+                    var chunk = new PreviewCandidateItem[count];
+                    for (var i = 0; i < count; i++)
+                    {
+                        var item = candidates[start + i];
+                        CandidateItems.Add(item);
+                        chunk[i] = item;
+                    }
+
+                    _host.GetPreviewSession().AppendCandidates(chunk);
+                }, UiDispatchPriority.Background).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 }

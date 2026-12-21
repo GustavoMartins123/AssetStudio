@@ -20,6 +20,8 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
     private readonly IUiDispatcher _uiDispatcher;
     private readonly Func<AppUpdateCoordinator?>? _updateCoordinatorProvider;
     private readonly RenderDeviceScope? _renderDeviceScope;
+    private readonly object _promptCtsLock = new();
+    private readonly CancellationTokenSource _promptShutdownCts = new();
     private int _startupUpdateCheckScheduled;
     private int _isReturningToProjectManager;
     private int _disposed;
@@ -86,20 +88,25 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
             return;
         }
 
-        _ = Task.Run(async () =>
+        var startupTask = Task.Run(async () =>
         {
             try
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(900), _applicationScope.CancellationToken).ConfigureAwait(false);
-                if (Volatile.Read(ref _disposed) == 0)
+                if (Volatile.Read(ref _disposed) == 0 && !_applicationScope.CancellationToken.IsCancellationRequested)
                 {
                     await coordinator.RunStartupCheckOnceAsync().ConfigureAwait(false);
                 }
             }
-            catch
+            catch (OperationCanceledException)
             {
             }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Startup update check failed: {ex.Message}");
+            }
         });
+        AsyncTaskObserver.Observe(startupTask, "startup-update-check");
     }
 
     public Task CheckForUpdatesAsync(AppUpdateViewModel updateState)
@@ -166,6 +173,7 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
             return false;
         }
 
+        CancelPendingPrompts();
         var currentProjectId = resolveCurrentProjectId();
         try
         {
@@ -368,11 +376,24 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
         Func<bool> isClosingOrReturning,
         int enqueuedSoFar,
         int currentFileExternalsCount)
+        => PromptConfirmExternalCascade(
+            dialogService,
+            isClosingOrReturning,
+            enqueuedSoFar,
+            currentFileExternalsCount,
+            CancellationToken.None);
+
+    public bool PromptConfirmExternalCascade(
+        IDialogService dialogService,
+        Func<bool> isClosingOrReturning,
+        int enqueuedSoFar,
+        int currentFileExternalsCount,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(dialogService);
         ArgumentNullException.ThrowIfNull(isClosingOrReturning);
 
-        if (isClosingOrReturning())
+        if (isClosingOrReturning() || cancellationToken.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
         {
             return false;
         }
@@ -384,26 +405,91 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
             $"Do you want to continue loading all remaining external .assets dependencies?\n" +
             $"(Click No to keep only the files queued so far. You can also toggle Options -> Auto-load .assets external dependencies.)";
 
+        if (_uiDispatcher.CheckAccess())
+        {
+            return false;
+        }
+
+        using var linkedCts = TryCreateLinkedPromptCts(cancellationToken);
+        if (linkedCts == null || linkedCts.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        Task<bool> dialogTask;
         try
         {
-            if (_uiDispatcher.CheckAccess())
+            dialogTask = _uiDispatcher.InvokeAsync(async () =>
             {
-                return false;
-            }
-
-            return _uiDispatcher.InvokeAsync(async () =>
-            {
-                if (isClosingOrReturning())
+                if (isClosingOrReturning() || linkedCts.IsCancellationRequested)
                 {
                     return false;
                 }
 
                 return await dialogService.ConfirmAsync("External .assets cascade detected", message);
-            }).GetAwaiter().GetResult();
+            });
         }
-        catch
+        catch (OperationCanceledException)
         {
             return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to dispatch external cascade confirmation dialog: {ex.Message}");
+            return false;
+        }
+
+        return ResourceLifetimeCoordinator.WaitForDialogResultOrCancellation(
+            dialogTask,
+            () => isClosingOrReturning() || Volatile.Read(ref _disposed) != 0,
+            linkedCts.Token,
+            fallbackResult: false,
+            operationName: "external-cascade-confirm-dialog");
+    }
+
+    private void CancelPendingPrompts()
+    {
+        lock (_promptCtsLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            try
+            {
+                _promptShutdownCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private CancellationTokenSource? TryCreateLinkedPromptCts(CancellationToken externalToken)
+    {
+        lock (_promptCtsLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return null;
+            }
+
+            var appToken = _applicationScope.CancellationToken;
+            if (externalToken.CanBeCanceled && appToken.CanBeCanceled)
+            {
+                return CancellationTokenSource.CreateLinkedTokenSource(_promptShutdownCts.Token, appToken, externalToken);
+            }
+            if (externalToken.CanBeCanceled)
+            {
+                return CancellationTokenSource.CreateLinkedTokenSource(_promptShutdownCts.Token, externalToken);
+            }
+            if (appToken.CanBeCanceled)
+            {
+                return CancellationTokenSource.CreateLinkedTokenSource(_promptShutdownCts.Token, appToken);
+            }
+
+            return CancellationTokenSource.CreateLinkedTokenSource(_promptShutdownCts.Token);
         }
     }
 
@@ -412,6 +498,18 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
+        }
+
+        lock (_promptCtsLock)
+        {
+            try
+            {
+                _promptShutdownCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            _promptShutdownCts.Dispose();
         }
 
         _renderDeviceScope?.Dispose();

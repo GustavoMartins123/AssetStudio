@@ -27,10 +27,7 @@ public partial class MainWindow
     {
         var presets = new ExportPresetCoordinator();
         var validation = new ExportValidationCoordinator();
-        var exportSessionToken = CaptureCurrentExecutionToken(
-            requestGeneration: _projectSessionScope?.ExportState.ExportGeneration ?? 0L,
-            operationId: "export",
-            includeActiveTab: false);
+        ExportCoordinator? createdCoordinator = null;
 
         bool IsExportSessionCurrent()
         {
@@ -39,9 +36,10 @@ public partial class MainWindow
                 return false;
             }
 
-            return exportSessionToken.IsEmpty
+            var activeToken = createdCoordinator?.CurrentExportExecutionToken ?? ExecutionContextToken.Empty;
+            return activeToken.IsEmpty
                 || ExecutionContextValidator.IsSessionCurrent(
-                    exportSessionToken,
+                    activeToken,
                     CaptureCurrentExecutionToken(includeActiveTab: false));
         }
 
@@ -216,7 +214,18 @@ public partial class MainWindow
         };
 
         var preparation = new ExportPreparationService(host, presets);
-        return new ExportCoordinator(host, preparation, presets, validation);
+        createdCoordinator = new ExportCoordinator(host, preparation, presets, validation)
+        {
+            CaptureExportExecutionToken = () => CaptureCurrentExecutionToken(
+                requestGeneration: _projectSessionScope?.ExportState.ExportGeneration ?? 0L,
+                operationId: string.Empty,
+                includeActiveTab: false),
+            BeginOperationScope = descriptor => _projectSessionScope != null && !_projectSessionScope.IsTearingDownOrDisposed
+                ? _projectSessionScope.CreateOperationScope(descriptor)
+                : null,
+            SessionCancellationTokenProvider = () => _projectSessionScope?.CancellationToken ?? CancellationToken.None
+        };
+        return createdCoordinator;
     }
 
     internal sealed class ExportProgressTracker : Services.Export.ExportProgressTracker

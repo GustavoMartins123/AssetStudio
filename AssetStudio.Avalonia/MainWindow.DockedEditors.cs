@@ -358,11 +358,13 @@ public partial class MainWindow
         if (snapshot.UniqueTextureCount > 0)
         {
             var meshToken = CaptureCurrentExecutionToken();
-            _ = Task.Run(() => StreamSnapshotTexturesToGpu(
-                snapshot,
-                shouldCancel: () => IsWindowClosingOrClosed
-                    || !IsExecutionTokenCurrentForActiveContext(meshToken)
-                    || !ReferenceEquals(_dockedEditorSessions.ActiveMeshEditorVm, vm)));
+            AsyncTaskObserver.Observe(
+                Task.Run(() => StreamSnapshotTexturesToGpu(
+                    snapshot,
+                    shouldCancel: () => IsWindowClosingOrClosed
+                        || !IsExecutionTokenCurrentForActiveContext(meshToken)
+                        || !ReferenceEquals(_dockedEditorSessions.ActiveMeshEditorVm, vm))),
+                "StreamSnapshotTexturesToGpu");
         }
 
         StatusStripUpdate($"Live Mesh preview: {vm.ReplacementFileName} ({vm.ReplacementStatsSummary}) — toggle Live Preview to compare before/after.");

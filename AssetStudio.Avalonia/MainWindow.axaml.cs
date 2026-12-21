@@ -200,6 +200,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private int _projectSessionTornDown;
     internal static readonly TimeSpan GpuPresentationShutdownTimeout = TimeSpan.FromSeconds(5);
     internal Task GpuPresentationShutdown { get; private set; } = Task.CompletedTask;
+    internal Task ProjectSessionTeardown { get; private set; } = Task.CompletedTask;
     private bool _waitingForGpuShutdown;
     private bool _gpuShutdownTimedOut;
     private int _deferredGpuScopesReleased;
@@ -483,7 +484,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
                 ShowMemoryPressureWarningDialog,
                 operation,
                 loadPercent,
-                limitPercent);
+                limitPercent,
+                _projectSessionScope?.CancellationToken ?? CancellationToken.None);
         assetsManager.InstanceMemoryPressureCallback = _memoryPressureCallback;
         projectSessionScope.TryTrackResource(
             projectSessionScope.CancellationToken.Register(() => ViewModel.Export.RequestCancel()));
@@ -669,7 +671,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         handlers.FilterTypeAll = ExecuteFilterTypeAllFromUi;
         handlers.ToggleFilterType = ExecuteToggleFilterTypeFromUi;
         handlers.ExportClassStructuresAsync = ExportClassStructuresCommandHandlerAsync;
-        handlers.PauseIndexing = () => BuildAssetStructures(incremental: true);
+        handlers.PauseIndexing = () => AsyncTaskObserver.Observe(BuildAssetStructuresAsync(incremental: true), "BuildAssetStructures.PauseIndexing");
 
         handlers.ClearClassFilter = ExecuteClearClassFilter;
         handlers.CopyAssetCellTextAsync = CopyAssetCellTextCommandHandlerAsync;
@@ -791,7 +793,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
     private Task LoadFileCommandHandlerAsync() => GetLoadingCoordinator().LoadFileAsync(this);
     private Task LoadSingleFilesCoreAsync(string[] filePaths, bool allowPrompt, string statusPrefix) => GetLoadingCoordinator().LoadSingleFilesCoreAsync(this, filePaths, allowPrompt, statusPrefix);
-    private bool PromptConfirmExternalCascade(int enqueuedSoFar, int currentFileExternalsCount) => _applicationLifecycleCoordinator?.PromptConfirmExternalCascade(ViewModel.DialogService, () => IsWindowClosingOrClosed || _isReturningToProjectManager, enqueuedSoFar, currentFileExternalsCount) ?? false;
+    private bool PromptConfirmExternalCascade(int enqueuedSoFar, int currentFileExternalsCount) => _applicationLifecycleCoordinator?.PromptConfirmExternalCascade(ViewModel.DialogService, () => IsWindowClosingOrClosed || _isReturningToProjectManager, enqueuedSoFar, currentFileExternalsCount, _projectSessionScope?.CancellationToken ?? CancellationToken.None) ?? false;
     private Task LoadFolderCommandHandlerAsync() => GetLoadingCoordinator().LoadFolderAsync(this);
     private Task LoadFolderEagerCommandHandlerAsync() => GetLoadingCoordinator().LoadFolderEagerCommandAsync(this);
     private Task LoadFolderEagerAsync(string folderPath, bool promptForDecryptionKey = true, bool forceProjectAnalysisRefresh = false) => GetLoadingCoordinator().LoadFolderEagerAsync(this, folderPath, promptForDecryptionKey, forceProjectAnalysisRefresh);
@@ -802,7 +804,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private int AppendNewLazyAssetsFromProjectIndex(int? maxHandlesToDrain = null) => GetLoadingCoordinator().AppendNewLazyAssetsFromProjectIndex(this, maxHandlesToDrain);
     private int AppendLazyArenaIndices(ReadOnlySpan<int> pendingIndices) => GetLoadingCoordinator().AppendLazyArenaIndices(this, pendingIndices);
     private static void UpdateLazyAssetItemHandle(AssetItem assetItem, AssetHandle handle) => ProjectLoadingCoordinator.UpdateLazyAssetItemHandle(assetItem, handle);
-    private async void BuildAssetStructures(bool incremental = false) => await BuildAssetStructuresAsync(incremental);
+    private void BuildAssetStructures(bool incremental = false) => AsyncTaskObserver.Observe(BuildAssetStructuresAsync(incremental), "BuildAssetStructures");
     private Task BuildAssetStructuresAsync(bool incremental = false, bool showStructureProgress = false) => GetLoadingCoordinator().BuildAssetStructuresAsync(this, incremental, showStructureProgress);
     private void SaveCurrentProjectAfterLoad(string? productName, int assetCount, int exportableAssetCount) => Services.Lifecycle.ProjectSessionCoordinator.SaveCurrentProjectAfterLoad(projectContext, _sqliteCache, currentScanResult, productName, assetCount, exportableAssetCount);
     internal static string BuildSafeClassStructurePath(string savePath, string? unityVersion, string? typeName) => ProjectLoadingCoordinator.BuildSafeClassStructurePath(savePath, unityVersion, typeName);
@@ -827,7 +829,9 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
         if (paths == null || paths.Length == 0) return;
 
-        await GetLoadingCoordinator().LoadDroppedPathsAsync(this, paths);
+        await AsyncTaskObserver.RunGuardedUiEventAsync(
+            () => GetLoadingCoordinator().LoadDroppedPathsAsync(this, paths),
+            "MainWindow.Window_Drop");
     }
 
     private Task ReturnToProjectManagerCommandHandlerAsync()
@@ -867,8 +871,32 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             return;
         }
 
-        GetResourceLifetimeCoordinator().ExecuteUnifiedTeardown(this);
+        var lifetime = GetResourceLifetimeCoordinator();
+        var activeIndexing = ViewModel.LoadingService.ActiveIndexingTask;
+        if (activeIndexing != null && !activeIndexing.IsCompleted && Dispatcher.UIThread.CheckAccess())
+        {
+            ProjectSessionTeardown = TeardownProjectSessionAfterIndexingAsync(lifetime);
+            return;
+        }
+
+        lifetime.ExecuteUnifiedTeardown(this);
         ScheduleDeferredGpuScopesRelease();
+    }
+
+    private async Task TeardownProjectSessionAfterIndexingAsync(ResourceLifetimeCoordinator lifetime)
+    {
+        try
+        {
+            await lifetime.ExecuteUnifiedTeardownAsync(this).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Project session teardown failed: {ex.Message}");
+        }
+        finally
+        {
+            ScheduleDeferredGpuScopesRelease();
+        }
     }
 
     protected override void OnOpened(EventArgs e)
@@ -897,16 +925,16 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
 
         TeardownProjectSession();
-        if (!_gpuShutdownTimedOut && !GpuPresentationShutdown.IsCompleted)
+        if (!_gpuShutdownTimedOut && (!GpuPresentationShutdown.IsCompleted || !ProjectSessionTeardown.IsCompleted))
         {
-            // Keep the dispatcher alive for the compositor's in-flight update.
+            // Keep the dispatcher alive for the compositor's in-flight update and active teardown drain.
             // Blocking here would prevent the producer from learning which
             // binary semaphore the compositor consumed.
             e.Cancel = true;
             if (!_waitingForGpuShutdown)
             {
                 _waitingForGpuShutdown = true;
-                _ = CloseAfterGpuPresentationAsync();
+                AsyncTaskObserver.Observe(CloseAfterGpuPresentationAsync(), "MainWindow.CloseAfterGpuPresentation");
             }
         }
         base.OnClosing(e);
@@ -914,14 +942,40 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
 
     private async Task CloseAfterGpuPresentationAsync()
     {
+        var teardown = ProjectSessionTeardown;
+        if (!teardown.IsCompleted)
+        {
+            try
+            {
+                await teardown.WaitAsync(GpuPresentationShutdownTimeout).ConfigureAwait(true);
+            }
+            catch (TimeoutException)
+            {
+                AsyncTaskObserver.Observe(teardown, "MainWindow.ProjectSessionTeardown");
+                Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for project session teardown; proceeding with window close.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Project session teardown faulted during window close: {ex.Message}");
+            }
+        }
+
         var shutdown = GpuPresentationShutdown;
         if (!shutdown.IsCompleted)
         {
-            var completed = await Task.WhenAny(shutdown, Task.Delay(GpuPresentationShutdownTimeout)).ConfigureAwait(true);
-            if (!ReferenceEquals(completed, shutdown))
+            try
             {
+                await shutdown.WaitAsync(GpuPresentationShutdownTimeout).ConfigureAwait(true);
+            }
+            catch (TimeoutException)
+            {
+                AsyncTaskObserver.Observe(shutdown, "MainWindow.GpuPresentationShutdown");
                 _gpuShutdownTimedOut = true;
                 Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown; proceeding with window close.");
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"GPU presentation shutdown faulted during window close: {ex.Message}");
             }
         }
         Dispatcher.UIThread.Post(Close);
@@ -950,17 +1004,26 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             return;
         }
 
-        _ = ReleaseDeferredGpuScopesAfterShutdownAsync(shutdown);
+        AsyncTaskObserver.Observe(ReleaseDeferredGpuScopesAfterShutdownAsync(shutdown), "MainWindow.ReleaseDeferredGpuScopes");
     }
 
     private async Task ReleaseDeferredGpuScopesAfterShutdownAsync(Task shutdown)
     {
         try
         {
-            await Task.WhenAny(shutdown, Task.Delay(GpuPresentationShutdownTimeout)).ConfigureAwait(false);
+            await shutdown.WaitAsync(GpuPresentationShutdownTimeout).ConfigureAwait(false);
         }
-        catch
+        catch (TimeoutException)
         {
+            AsyncTaskObserver.Observe(shutdown, "MainWindow.GpuPresentationShutdown.Deferred");
+            Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU shutdown before releasing deferred GPU scopes.");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Error awaiting GPU shutdown before releasing deferred GPU scopes: {ex.Message}");
         }
         finally
         {
@@ -975,10 +1038,25 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             return;
         }
 
-        try { _renderDeviceLease?.Dispose(); } catch { }
+        try
+        {
+            _renderDeviceLease?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to dispose render device lease: {ex.Message}");
+        }
+
         if (_ownsCompositionRoot)
         {
-            try { _compositionRoot?.Dispose(); } catch { }
+            try
+            {
+                _compositionRoot?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to dispose owned composition root: {ex.Message}");
+            }
         }
     }
 
@@ -1188,12 +1266,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     ApplicationCompositionRoot? IResourceLifetimeTeardownHost.OwnedCompositionRoot => null;
     void IResourceLifetimeTeardownHost.CancelAdditionalTeardownWork()
     {
-        listSearchDebounce?.Cancel();
-        listSearchDebounce?.Dispose();
-        listSearchDebounce = null;
-        previewCandidateSelectionCts?.Cancel();
-        previewCandidateSelectionCts?.Dispose();
-        previewCandidateSelectionCts = null;
+        _assetSelectionCoordinator?.CancelAndDisposeSearchDebounce();
+        _previewControlsCoordinator?.CancelCandidateSelection();
         _audioVideoPreviewCoordinator?.CancelVideoPreviewLoad();
     }
     void IResourceLifetimeTeardownHost.ClearPreviewAndAnimationCaches()
@@ -1222,6 +1296,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         ViewModel.CommandHandlers.Clear();
         CloseAllDockedEditors(restoreLivePreview: false);
         DisposeAssetGallery();
+        Interlocked.Exchange(ref _assetNavigationCoordinator, null)?.Dispose();
     }
     void IResourceLifetimeTeardownHost.DetachUiEventHandlersAndTimers()
     {
@@ -1319,6 +1394,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     void IResourceLifetimeTeardownHost.ClearAuxiliaryStaticCaches() => Volatile.Write(ref _spriteDependenciesLoadedFor, null);
     void IResourceLifetimeTeardownHost.DisposeAuxiliaryRuntimes()
     {
+        logger.Dispose();
         DisposeScriptDecompilerService();
         DisposePluginRuntime();
         _applicationLifecycleCoordinator?.Dispose();

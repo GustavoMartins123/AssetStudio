@@ -185,6 +185,37 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public int ProgressDispatchCount => Volatile.Read(ref _progressDispatchCount);
 
+        public long OperationGeneration => Volatile.Read(ref _operationGeneration);
+
+        private int _externalTaskCenterDepth;
+
+        internal bool IsTaskCenterHandledExternally => Volatile.Read(ref _externalTaskCenterDepth) > 0;
+
+        internal IDisposable EnterExternalTaskCenterScope()
+        {
+            Interlocked.Increment(ref _externalTaskCenterDepth);
+            return new ExternalTaskCenterScopeLease(this);
+        }
+
+        private sealed class ExternalTaskCenterScopeLease : IDisposable
+        {
+            private ExportViewModel? _owner;
+
+            public ExternalTaskCenterScopeLease(ExportViewModel owner)
+            {
+                _owner = owner;
+            }
+
+            public void Dispose()
+            {
+                var owner = Interlocked.Exchange(ref _owner, null);
+                if (owner != null)
+                {
+                    Interlocked.Decrement(ref owner._externalTaskCenterDepth);
+                }
+            }
+        }
+
         public static ExportOperationMode FromExportMode(ExportMode mode)
         {
             return mode switch

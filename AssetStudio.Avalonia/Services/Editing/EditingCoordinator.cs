@@ -1289,7 +1289,7 @@ public sealed class EditingCoordinator
         string? projectRoot,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run(() =>
+        return RunWithExclusiveFileLockAsync(sourcePath, cancellationToken, () =>
         {
             var result = AssetEditUseCases.CreateVerifiedTextAssetEditedCopy(
                 sourcePath, serializedEntryName, pathId, replacementFilePath, outputRoot,
@@ -1314,7 +1314,7 @@ public sealed class EditingCoordinator
                 "Edit & Repack TextAsset Copy",
                 summary,
                 result.OutputDirectory);
-        }, cancellationToken);
+        });
     }
 
     public Task<AssetEditExecutionReport> ExecuteMonoBehaviourEditAsync(
@@ -1329,7 +1329,7 @@ public sealed class EditingCoordinator
         UnityFsCompressionMode? compression = UnityFsCompressionMode.Lz4HC,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run(() =>
+        return RunWithExclusiveFileLockAsync(sourcePath, cancellationToken, () =>
         {
             var result = AssetEditUseCases.CreateVerifiedMonoBehaviourEditedCopy(
                 sourcePath, serializedEntryName, pathId, patches, outputRoot,
@@ -1351,7 +1351,7 @@ public sealed class EditingCoordinator
                 "Edit & Repack MonoBehaviour Fields",
                 summary,
                 result.OutputDirectory);
-        }, cancellationToken);
+        });
     }
 
     public Task<AssetEditExecutionReport> ExecuteTexture2DEditAsync(
@@ -1367,7 +1367,7 @@ public sealed class EditingCoordinator
         UnityFsCompressionMode? compression = UnityFsCompressionMode.Lz4HC,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run(() =>
+        return RunWithExclusiveFileLockAsync(sourcePath, cancellationToken, () =>
         {
             var result = AssetEditUseCases.CreateVerifiedTexture2DEditedCopy(
                 sourcePath, serializedEntryName, pathId, replacementFilePath, outputRoot,
@@ -1393,7 +1393,7 @@ public sealed class EditingCoordinator
                 "Edit & Repack Texture2D Copy",
                 summary,
                 result.OutputDirectory);
-        }, cancellationToken);
+        });
     }
 
     public Task<AssetEditExecutionReport> ExecuteMeshEditAsync(
@@ -1408,7 +1408,7 @@ public sealed class EditingCoordinator
         UnityFsCompressionMode? compression = UnityFsCompressionMode.Lz4HC,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run(() =>
+        return RunWithExclusiveFileLockAsync(sourcePath, cancellationToken, () =>
         {
             var result = AssetEditUseCases.CreateVerifiedMeshEditedCopy(
                 sourcePath, serializedEntryName, pathId, replacementFilePath, outputRoot,
@@ -1434,7 +1434,7 @@ public sealed class EditingCoordinator
                 "Reimport .glb / .gltf into Mesh Copy",
                 summary,
                 result.OutputDirectory);
-        }, cancellationToken);
+        });
     }
 
     public Task<AssetEditExecutionReport> ExecuteMaterialEditAsync(
@@ -1448,7 +1448,7 @@ public sealed class EditingCoordinator
         string? projectRoot,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run(() =>
+        return RunWithExclusiveFileLockAsync(sourcePath, cancellationToken, () =>
         {
             var result = AssetEditUseCases.CreateVerifiedMaterialEditedCopy(
                 sourcePath, serializedEntryName, pathId, spec, outputRoot,
@@ -1471,7 +1471,23 @@ public sealed class EditingCoordinator
                 "Edit & Repack Material Properties",
                 summary,
                 result.OutputDirectory);
-        }, cancellationToken);
+        });
+    }
+
+    private static async Task<AssetEditExecutionReport> RunWithExclusiveFileLockAsync(
+        string sourcePath,
+        CancellationToken cancellationToken,
+        Func<AssetEditExecutionReport> work)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath))
+        {
+            return await Task.Run(work, cancellationToken).ConfigureAwait(false);
+        }
+
+        using var fileLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
+            ResourceAccessCoordinator.FileKey(sourcePath),
+            cancellationToken).ConfigureAwait(false);
+        return await Task.Run(work, cancellationToken).ConfigureAwait(false);
     }
 
     public Task<AssetEditExecutionReport> ExecuteMaterialWithTexturesBatchEditAsync(

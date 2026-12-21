@@ -129,9 +129,17 @@ public static class ProjectSessionMemoryReclaimer
                     }
                 }
 
-                return ReclaimAfterProjectClose(
-                    clearSharedCaches: runClearSharedCaches,
-                    trimOsWorkingSet: runTrimOsWorkingSet);
+                try
+                {
+                    return ReclaimAfterProjectClose(
+                        clearSharedCaches: runClearSharedCaches,
+                        trimOsWorkingSet: runTrimOsWorkingSet);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Logger.Warning($"Post-close memory reclaim failed: {ex.Message}");
+                    throw;
+                }
             });
 
             s_pendingScheduledTask = createdTask;
@@ -174,8 +182,9 @@ public static class ProjectSessionMemoryReclaimer
             using var process = Process.GetCurrentProcess();
             return SetProcessWorkingSetSizeEx(process.Handle, nuint.MaxValue, nuint.MaxValue, 0);
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Working set trim failed: {ex.Message}");
             return false;
         }
     }
@@ -200,8 +209,9 @@ public static class ProjectSessionMemoryReclaimer
         {
             action();
         }
-        catch
+        catch (Exception ex)
         {
+            Logger.Warning($"Shared cache cleanup step failed during memory reclaim: {ex.Message}");
         }
     }
 }

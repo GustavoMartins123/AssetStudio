@@ -1927,8 +1927,21 @@ public sealed class StructuredEditWorkbenchService
         }
     }
 
-    private static void LoadWorkbenchFile(AssetsManager manager, string path) =>
-        Task.Run(() => manager.LoadFilesAsync(new[] { path })).GetAwaiter().GetResult();
+    private static void LoadWorkbenchFile(AssetsManager manager, string path, CancellationToken cancellationToken = default)
+    {
+        if (SynchronizationContext.Current != null)
+        {
+            Task.Run(() => LoadWorkbenchFileAsync(manager, path, cancellationToken), cancellationToken)
+                .GetAwaiter()
+                .GetResult();
+            return;
+        }
+
+        LoadWorkbenchFileAsync(manager, path, cancellationToken).GetAwaiter().GetResult();
+    }
+
+    private static Task LoadWorkbenchFileAsync(AssetsManager manager, string path, CancellationToken cancellationToken = default)
+        => manager.LoadFilesAsync(new[] { path }, cancellationToken);
 
     private static AssetsManager CreateIsolatedAssetsManager() => new()
     {

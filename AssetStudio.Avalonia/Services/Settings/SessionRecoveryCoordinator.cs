@@ -380,6 +380,7 @@ public sealed class SessionRecoveryCoordinator : IDisposable
         }
     }
 
+    [Obsolete("Prefer RestoreSessionsIntoRegistryAsync to avoid blocking the calling thread.")]
     public IReadOnlyList<ManagedProjectSession> RestoreSessionsIntoRegistry(
         ProjectSessionRegistry registry,
         MultiSessionRecoverySnapshot snapshot,
@@ -389,19 +390,11 @@ public sealed class SessionRecoveryCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(snapshot);
 
-        if (clearExistingFirst)
-        {
-            if (SynchronizationContext.Current != null)
-            {
-                Task.Run(() => registry.CloseAllSessionsAsync()).GetAwaiter().GetResult();
-            }
-            else
-            {
-                registry.CloseAllSessionsAsync().GetAwaiter().GetResult();
-            }
-        }
-
-        return RestoreSessionsIntoRegistryCore(registry, snapshot, optionsFactory);
+        return RestoreSessionsIntoRegistryAsync(
+            registry,
+            snapshot,
+            optionsFactory,
+            closeExistingFirst: clearExistingFirst).GetAwaiter().GetResult();
     }
 
     public async Task<IReadOnlyList<ManagedProjectSession>> RestoreSessionsIntoRegistryAsync(

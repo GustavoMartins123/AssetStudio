@@ -373,11 +373,34 @@ namespace AssetStudio.Modding
 
             Directory.CreateDirectory(fullOutputRoot);
 
+            var lockKeySet = new HashSet<string>(ResourceAccessCoordinator.KeyComparer);
+            foreach (var group in groups)
+            {
+                lockKeySet.Add(ResourceAccessCoordinator.FileKey(group.Key));
+                string? groupCatalog = group
+                    .Select(static x => x.CatalogPath)
+                    .FirstOrDefault(static p => !string.IsNullOrWhiteSpace(p) && File.Exists(p));
+                if (!string.IsNullOrWhiteSpace(groupCatalog))
+                {
+                    lockKeySet.Add(ResourceAccessCoordinator.FileKey(Path.GetFullPath(groupCatalog)));
+                }
+            }
+
+            var sortedLockKeys = lockKeySet.OrderBy(static k => k, ResourceAccessCoordinator.KeyComparer).ToArray();
+            var acquiredLocks = new List<IDisposable>(sortedLockKeys.Length);
             var fileResults = new List<ModBatchQueueExecutionFileResult>(groups.Length);
             var latestCatalogBySource = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             int totalOpsApplied = 0;
+            string? createdModPackagePath = null;
 
-            foreach (var group in groups)
+            try
+            {
+                for (int i = 0; i < sortedLockKeys.Length; i++)
+                {
+                    acquiredLocks.Add(ResourceAccessCoordinator.Shared.AcquireWrite(sortedLockKeys[i], cancellationToken));
+                }
+
+                foreach (var group in groups)
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
@@ -499,7 +522,6 @@ namespace AssetStudio.Modding
                 });
             }
 
-            string? createdModPackagePath = null;
             if (alsoBuildModPackage && fullGameRoot != null && resolvedPackagePath != null && resolvedMetadata != null)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -510,6 +532,14 @@ namespace AssetStudio.Modding
                     latestCatalogBySource,
                     resolvedMetadata,
                     resolvedPackagePath);
+            }
+            }
+            finally
+            {
+                for (int i = acquiredLocks.Count - 1; i >= 0; i--)
+                {
+                    acquiredLocks[i].Dispose();
+                }
             }
 
             if (clearQueueOnSuccess)

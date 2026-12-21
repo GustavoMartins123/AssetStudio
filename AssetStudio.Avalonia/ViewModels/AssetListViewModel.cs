@@ -1323,62 +1323,107 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            CancelPendingArenaCoalescedSort();
-            var cts = new CancellationTokenSource();
-            _arenaCoalescedSortCts = cts;
-            var token = cts.Token;
-            var sortVersion = _arenaCoalescedSortVersion;
-            var queryVersion = Volatile.Read(ref _queryVersion);
-            var sortMember = _sortColumn;
-            var sortDescending = SortDescending;
-            var expectedCount = _visibleArenaCount;
-            var snapshot = new int[expectedCount];
-            Array.Copy(_visibleArenaIndices, snapshot, expectedCount);
+            CancellationTokenSource? previousCts;
+            CancellationTokenSource cts;
+            long sortVersion;
+            int queryVersion;
+            string sortMember;
+            bool sortDescending;
+            int expectedCount;
+            int[] snapshot;
 
-            _ = Task.Run(async () =>
+            lock (_uiApplyLock)
             {
-                try
+                sortVersion = Interlocked.Increment(ref _arenaCoalescedSortVersion);
+                previousCts = _arenaCoalescedSortCts;
+                cts = new CancellationTokenSource();
+                _arenaCoalescedSortCts = cts;
+                queryVersion = Volatile.Read(ref _queryVersion);
+                sortMember = _sortColumn;
+                sortDescending = SortDescending;
+                expectedCount = _visibleArenaCount;
+                snapshot = new int[expectedCount];
+                Array.Copy(_visibleArenaIndices, snapshot, expectedCount);
+            }
+
+            CancelAndDisposeArenaSortCts(previousCts);
+            var token = cts.Token;
+
+            AsyncTaskObserver.Observe(
+                RunCoalescedArenaSortAsync(arena, snapshot, sortVersion, queryVersion, sortMember, sortDescending, expectedCount, cts, token),
+                "coalesced-arena-sort");
+        }
+
+        private async Task RunCoalescedArenaSortAsync(
+            AssetIndexArena arena,
+            int[] snapshot,
+            long sortVersion,
+            int queryVersion,
+            string sortMember,
+            bool sortDescending,
+            int expectedCount,
+            CancellationTokenSource cts,
+            CancellationToken token)
+        {
+            try
+            {
+                await Task.Delay(60, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+
+                await Task.Run(() =>
                 {
-                    await Task.Delay(60, token);
                     token.ThrowIfCancellationRequested();
                     AssetListQuery.SortArenaInPlace(arena, snapshot, snapshot.Length, sortMember, sortDescending);
-                    token.ThrowIfCancellationRequested();
+                }, token).ConfigureAwait(false);
 
-                    _dispatchToUi(() =>
+                token.ThrowIfCancellationRequested();
+
+                _dispatchToUi(() =>
+                {
+                    lock (_uiApplyLock)
                     {
-                        lock (_uiApplyLock)
+                        if (token.IsCancellationRequested
+                            || sortVersion != Volatile.Read(ref _arenaCoalescedSortVersion)
+                            || queryVersion != Volatile.Read(ref _queryVersion)
+                            || !_isArenaMode
+                            || _visibleArenaCount != expectedCount
+                            || !string.Equals(_sortColumn, sortMember, StringComparison.Ordinal)
+                            || SortDescending != sortDescending)
                         {
-                            if (token.IsCancellationRequested
-                                || sortVersion != _arenaCoalescedSortVersion
-                                || queryVersion != Volatile.Read(ref _queryVersion)
-                                || !_isArenaMode
-                                || _visibleArenaCount != expectedCount
-                                || !string.Equals(_sortColumn, sortMember, StringComparison.Ordinal)
-                                || SortDescending != sortDescending)
-                            {
-                                return;
-                            }
-
-                            IsRefreshing = true;
-                            try
-                            {
-                                ApplyVisibleArenaIndicesCore(snapshot, snapshot.Length, isStrictlyIncreasing: false, isIdentity: false);
-                            }
-                            finally
-                            {
-                                IsRefreshing = false;
-                            }
+                            return;
                         }
-                    });
-                }
-                catch (OperationCanceledException)
+
+                        IsRefreshing = true;
+                        try
+                        {
+                            ApplyVisibleArenaIndicesCore(snapshot, snapshot.Length, isStrictlyIncreasing: false, isIdentity: false);
+                        }
+                        finally
+                        {
+                            IsRefreshing = false;
+                        }
+                    }
+                });
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Coalesced arena sort failed: {ex.Message}");
+            }
+            finally
+            {
+                lock (_uiApplyLock)
                 {
+                    if (ReferenceEquals(_arenaCoalescedSortCts, cts))
+                    {
+                        _arenaCoalescedSortCts = null;
+                    }
                 }
-                catch (Exception ex)
-                {
-                    Logger.Warning($"Coalesced arena sort failed: {ex.Message}");
-                }
-            }, token);
+
+                try { cts.Dispose(); } catch (ObjectDisposedException) { }
+            }
         }
 
         public Task<bool> FilterAsync(string? searchText, CancellationToken cancellationToken = default)
@@ -2092,40 +2137,52 @@ namespace AssetStudio.Avalonia.ViewModels
 
         public void CancelPendingArenaCoalescedSort()
         {
-            Interlocked.Increment(ref _arenaCoalescedSortVersion);
-            var cts = _arenaCoalescedSortCts;
-            _arenaCoalescedSortCts = null;
-            if (cts != null)
+            CancellationTokenSource? cts;
+            lock (_uiApplyLock)
             {
-                try
-                {
-                    cts.Cancel();
-                }
-                catch
-                {
-                }
+                Interlocked.Increment(ref _arenaCoalescedSortVersion);
+                cts = _arenaCoalescedSortCts;
+                _arenaCoalescedSortCts = null;
+            }
+
+            CancelAndDisposeArenaSortCts(cts);
+        }
+
+        private static void CancelAndDisposeArenaSortCts(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+            {
+                return;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            try
+            {
                 cts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
 
         private void CancelPendingOperationsCore()
         {
             Interlocked.Increment(ref _queryVersion);
-            CancelPendingArenaCoalescedSort();
-
+            Interlocked.Increment(ref _arenaCoalescedSortVersion);
+            var sortCts = _arenaCoalescedSortCts;
+            _arenaCoalescedSortCts = null;
             var queryCts = _activeQueryCts;
             _activeQueryCts = null;
-            if (queryCts != null)
-            {
-                try
-                {
-                    queryCts.Cancel();
-                }
-                catch
-                {
-                }
-                queryCts.Dispose();
-            }
+
+            CancelAndDisposeArenaSortCts(sortCts);
+            CancelAndDisposeArenaSortCts(queryCts);
         }
 
         public void ResetArenaState()

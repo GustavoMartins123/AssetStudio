@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
 using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Editing;
@@ -103,12 +104,30 @@ public sealed class ModdingCoordinator
 
     public ModBatchQueueService ResolveBatchQueue(
         IModdingWorkflowHost? host = null,
-        ModBatchQueueService? explicitQueue = null) =>
-        explicitQueue
-        ?? host?.SessionBatchQueue
-        ?? _defaultBatchQueue
-        ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
-        ?? ModBatchQueueService.Default;
+        ModBatchQueueService? explicitQueue = null)
+        => ResolveBatchQueueOrThrow(explicitQueue ?? host?.SessionBatchQueue ?? _defaultBatchQueue);
+
+    private static ModBatchQueueService ResolveBatchQueueOrThrow(ModBatchQueueService? candidate)
+    {
+        if (candidate != null)
+        {
+            return candidate;
+        }
+
+        var singleActive = ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue();
+        if (singleActive != null)
+        {
+            return singleActive;
+        }
+
+        if (ActiveSessionRegistry.GlobalActiveSessionCount > 1)
+        {
+            throw new InvalidOperationException(
+                "Multiple project sessions are active; a session-bound ModBatchQueueService must be supplied instead of falling back to the global queue.");
+        }
+
+        return ModBatchQueueService.Default;
+    }
 
     public string? ResolveCurrentProjectRootForHistory(string? projectFolderPath, string? cacheFolderPath)
     {
@@ -142,10 +161,7 @@ public sealed class ModdingCoordinator
         return new ModdingHubViewModel(
             historyStore: historyStore ?? ModHistoryStore.Default,
             currentProjectRoot: currentProjectRoot,
-            batchQueue: batchQueue
-                ?? _defaultBatchQueue
-                ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
-                ?? ModBatchQueueService.Default)
+            batchQueue: ResolveBatchQueueOrThrow(batchQueue ?? _defaultBatchQueue))
         {
             SelectedTabIndex = initialTabIndex
         };
@@ -157,10 +173,7 @@ public sealed class ModdingCoordinator
         string changeSummary,
         ModBatchQueueService? batchQueue = null)
     {
-        int existingCount = (batchQueue
-            ?? _defaultBatchQueue
-            ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
-            ?? ModBatchQueueService.Default).Count;
+        int existingCount = ResolveBatchQueueOrThrow(batchQueue ?? _defaultBatchQueue).Count;
         string queueHint = existingCount > 0
             ? $"There are currently {existingCount} edit(s) staged in the Batch Queue."
             : "Use the Batch Queue to combine multiple edits into one single repack/re-encryption pass per bundle or build a .asmod package directly.";
@@ -226,10 +239,7 @@ public sealed class ModdingCoordinator
         bool replaceExistingSameTarget = false,
         ModBatchQueueService? batchQueue = null)
     {
-        var queue = batchQueue
-            ?? _defaultBatchQueue
-            ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
-            ?? ModBatchQueueService.Default;
+        var queue = ResolveBatchQueueOrThrow(batchQueue ?? _defaultBatchQueue);
         var queued = queue.Enqueue(ModBatchQueuedItem.Create(
             sourceFilePath: sourcePath,
             serializedEntryName: serializedEntryName,
@@ -319,9 +329,7 @@ public sealed class ModdingCoordinator
         int addedCount,
         ModBatchQueueService? batchQueue = null)
     {
-        var queue = batchQueue
-            ?? ActiveSessionRegistry.TryGetSingleActiveSessionBatchQueue()
-            ?? ModBatchQueueService.Default;
+        var queue = ResolveBatchQueueOrThrow(batchQueue);
         int totalQueued = queue.Count;
         int distinctFiles = queue.GroupBySourceFile().Count;
         string statusMessage =
@@ -396,7 +404,8 @@ public sealed class ModdingCoordinator
 
         try
         {
-            var result = await LoadExternalTypeTreeSchemasAsync(host.AssetsManager, files);
+            var sessionId = (host as IWorkspaceHost)?.CaptureExecutionContextToken().SessionId;
+            var result = await LoadExternalTypeTreeSchemasAsync(host.AssetsManager, files, sessionId: sessionId);
             host.UpdateStatus(result.StatusMessage);
             await host.Dialogs.ShowMessageAsync(result.DialogTitle, result.DialogMessage);
         }
@@ -412,11 +421,28 @@ public sealed class ModdingCoordinator
         AssetsManager assetsManager,
         IReadOnlyList<string> schemaFilePaths,
         CancellationToken cancellationToken = default)
+        => LoadExternalTypeTreeSchemasAsync(assetsManager, schemaFilePaths, sessionId: null, cancellationToken);
+
+    public async Task<ExternalTypeTreeSchemaBatchResult> LoadExternalTypeTreeSchemasAsync(
+        AssetsManager assetsManager,
+        IReadOnlyList<string> schemaFilePaths,
+        string? sessionId,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(assetsManager);
         ArgumentNullException.ThrowIfNull(schemaFilePaths);
 
-        return Task.Run(() =>
+        var effectiveKey = !string.IsNullOrWhiteSpace(sessionId)
+            ? sessionId
+            : (!string.IsNullOrWhiteSpace(assetsManager.ProjectRoot)
+                ? assetsManager.ProjectRoot
+                : $"am-{System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(assetsManager)}");
+
+        using var schemaWriteLock = await ResourceAccessCoordinator.Shared.AcquireWriteAsync(
+            ResourceAccessCoordinator.TypeTreeKey(effectiveKey),
+            cancellationToken).ConfigureAwait(false);
+
+        return await Task.Run(() =>
         {
             int totalLoaded = 0;
             foreach (var file in schemaFilePaths)
@@ -446,7 +472,7 @@ public sealed class ModdingCoordinator
                 StatusMessage: statusMessage,
                 DialogTitle: "External TypeTree Schemas",
                 DialogMessage: dialogMessage);
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task CreateModPatchPackageWorkflowAsync(IModdingWorkflowHost host)
@@ -549,13 +575,21 @@ public sealed class ModdingCoordinator
         }
     }
 
-    public Task<ModPackageOperationReport> ApplyModPatchPackageAsync(
+    public async Task<ModPackageOperationReport> ApplyModPatchPackageAsync(
         string packagePath,
         string targetGameDir,
         string backupDir,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run(() =>
+        using var fileLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(
+            new[]
+            {
+                (ResourceAccessCoordinator.FileKey(packagePath), false),
+                (ResourceAccessCoordinator.FileKey(targetGameDir), true)
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             var result = ModPackageUseCases.ApplyModPatchPackage(
@@ -572,7 +606,7 @@ public sealed class ModdingCoordinator
                     $"Files applied: {result.Manifest.Entries.Count}\n" +
                     $"Restore manifest: {result.RestoreManifestPath}\n" +
                     $"Backup folder: {result.BackupDirectory}");
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task RestoreModPatchPackageWorkflowAsync(IModdingWorkflowHost host)
@@ -606,12 +640,20 @@ public sealed class ModdingCoordinator
         }
     }
 
-    public Task<ModPackageOperationReport> RestoreModPatchPackageAsync(
+    public async Task<ModPackageOperationReport> RestoreModPatchPackageAsync(
         string manifestPath,
         string targetGameDir,
         CancellationToken cancellationToken = default)
     {
-        return Task.Run(() =>
+        using var fileLocks = await ResourceAccessCoordinator.Shared.AcquireManyAsync(
+            new[]
+            {
+                (ResourceAccessCoordinator.FileKey(manifestPath), false),
+                (ResourceAccessCoordinator.FileKey(targetGameDir), true)
+            },
+            cancellationToken).ConfigureAwait(false);
+
+        return await Task.Run(() =>
         {
             cancellationToken.ThrowIfCancellationRequested();
             var result = ModPackageUseCases.RestoreModPatchPackage(
@@ -626,7 +668,7 @@ public sealed class ModdingCoordinator
                     $"Game folder restored successfully.\n\n" +
                     $"Original files restored: {result.RestoredFileCount}\n" +
                     $"Mod-added files removed: {result.RemovedAddedFileCount}");
-        }, cancellationToken);
+        }, cancellationToken).ConfigureAwait(false);
     }
 
     public LocalTextureTargetResolutionResult ResolveLocalTextureTargets(

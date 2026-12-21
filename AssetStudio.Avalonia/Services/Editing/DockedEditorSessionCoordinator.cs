@@ -77,6 +77,8 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         "_EmissionMap", "_EmissiveColorMap", "_EmissiveMap", "_EmissiveTex"
     };
 
+    private readonly object _ctsLock = new();
+    private readonly object _liveTextureDecodeLock = new();
     private CancellationTokenSource? _materialThumbCts;
     private CancellationTokenSource? _materialTextureChoicesCts;
     private CancellationTokenSource? _texture2DPreviewCts;
@@ -195,7 +197,10 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         ActiveMaterialEditorSerializedEntryName = null;
         ActiveMaterialEditorDisplayName = null;
         _liveTexturePayloadCache.Clear();
-        _liveTextureDecodeInFlight.Clear();
+        lock (_liveTextureDecodeLock)
+        {
+            _liveTextureDecodeInFlight.Clear();
+        }
         return closingVm;
     }
 
@@ -272,12 +277,9 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         Func<Texture2D, int, TexturePreviewImageResult?> loadPreviewThumbnail,
         Action<Action> dispatchToUi)
     {
-        CancelAndDispose(ref _texture2DPreviewCts);
-        var cts = new CancellationTokenSource();
-        _texture2DPreviewCts = cts;
-        var token = cts.Token;
+        var token = ReplaceCts(ref _texture2DPreviewCts);
 
-        _ = Task.Run(() =>
+        var hydrationTask = Task.Run(() =>
         {
             try
             {
@@ -301,10 +303,15 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                     });
                 }
             }
-            catch
+            catch (OperationCanceledException)
             {
             }
-        }, token);
+            catch (Exception ex)
+            {
+                Logger.Warning($"Texture2D original thumbnail hydration failed: {ex.Message}");
+            }
+        }, CancellationToken.None);
+        AsyncTaskObserver.Observe(hydrationTask, "texture2d-editor-thumbnail-hydration");
     }
 
     public ClosedTexture2DSessionResult CloseTexture2DSession(bool restoreLivePreview, bool hasCurrentPreviewTexture)
@@ -1445,14 +1452,11 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         Func<bool> isShuttingDown,
         Action<Action> dispatchBackgroundToUi)
     {
-        CancelAndDispose(ref _materialTextureChoicesCts);
-        var cts = new CancellationTokenSource();
-        _materialTextureChoicesCts = cts;
-        var token = cts.Token;
+        var token = ReplaceCts(ref _materialTextureChoicesCts);
 
         StartMaterialThumbnailHydration(editorVm, sourceFile, serializedEntryName, context, isShuttingDown, dispatchBackgroundToUi);
 
-        _ = Task.Run(() =>
+        var choicesTask = Task.Run(() =>
         {
             if (token.IsCancellationRequested)
             {
@@ -1474,8 +1478,9 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
             {
                 return;
             }
-            catch
+            catch (Exception ex)
             {
+                Logger.Warning($"Material texture choice hydration failed: {ex.Message}");
                 return;
             }
 
@@ -1496,7 +1501,8 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                 editorVm.UpdateAvailableTextures(fullChoices);
                 StartMaterialThumbnailHydration(editorVm, sourceFile, serializedEntryName, context, isShuttingDown, dispatchBackgroundToUi);
             });
-        }, token);
+        }, CancellationToken.None);
+        AsyncTaskObserver.Observe(choicesTask, "material-texture-choice-hydration");
     }
 
     public void StartMaterialThumbnailHydration(
@@ -1507,10 +1513,7 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         Func<bool> isShuttingDown,
         Action<Action> dispatchBackgroundToUi)
     {
-        CancelAndDispose(ref _materialThumbCts);
-        var cts = new CancellationTokenSource();
-        _materialThumbCts = cts;
-        var token = cts.Token;
+        var token = ReplaceCts(ref _materialThumbCts);
 
         var targets = new List<(int FileId, long PathId, string? SerializedFileName, string? DiskPath, string? SourceLabel)>();
         var seen = new HashSet<(int FileId, long PathId)>();
@@ -2246,13 +2249,16 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         Action<Action> dispatchToUi,
         Action<MaterialEditorViewModel> onTextureDecoded)
     {
-        if (!_liveTextureDecodeInFlight.Add(cacheKey))
+        lock (_liveTextureDecodeLock)
         {
-            return;
+            if (!_liveTextureDecodeInFlight.Add(cacheKey))
+            {
+                return;
+            }
         }
 
-        var token = _materialThumbCts?.Token ?? CancellationToken.None;
-        _ = Task.Run(() =>
+        var token = GetSafeCtsToken(ref _materialThumbCts);
+        var decodeTask = Task.Run(() =>
         {
             MaterialLiveTexturePayload? decoded = null;
             try
@@ -2264,14 +2270,29 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                         MaterialEditorLiveTextureMaxDimension);
                 }
             }
-            catch
+            catch (OperationCanceledException)
             {
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Live local texture decode failed for '{localImagePath}': {ex.Message}");
                 decoded = null;
+            }
+            finally
+            {
+                lock (_liveTextureDecodeLock)
+                {
+                    _liveTextureDecodeInFlight.Remove(cacheKey);
+                }
+            }
+
+            if (token.IsCancellationRequested || isShuttingDown())
+            {
+                return;
             }
 
             dispatchToUi(() =>
             {
-                _liveTextureDecodeInFlight.Remove(cacheKey);
                 if (token.IsCancellationRequested || isShuttingDown() || !ReferenceEquals(ActiveMaterialEditorVm, vm))
                 {
                     return;
@@ -2280,7 +2301,8 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                 StoreLiveTextureCacheEntry(cacheKey, decoded);
                 onTextureDecoded(vm);
             });
-        }, token);
+        }, CancellationToken.None);
+        AsyncTaskObserver.Observe(decodeTask, "live-local-texture-decode");
     }
 
     private void StartAsyncLiveProjectTextureDecode(
@@ -2296,9 +2318,12 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         Action<Action> dispatchToUi,
         Action<MaterialEditorViewModel> onTextureDecoded)
     {
-        if (!_liveTextureDecodeInFlight.Add(cacheKey))
+        lock (_liveTextureDecodeLock)
         {
-            return;
+            if (!_liveTextureDecodeInFlight.Add(cacheKey))
+            {
+                return;
+            }
         }
 
         string? resolvedSfName = targetSfName;
@@ -2327,8 +2352,8 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
             resolvedDiskPath = context.ResolveSceneDependencyDiskPath(resolvedSfName);
         }
 
-        var token = _materialThumbCts?.Token ?? CancellationToken.None;
-        _ = Task.Run(() =>
+        var token = GetSafeCtsToken(ref _materialThumbCts);
+        var decodeTask = Task.Run(() =>
         {
             MaterialLiveTexturePayload? decoded = null;
             try
@@ -2391,14 +2416,29 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                     }
                 }
             }
-            catch
+            catch (OperationCanceledException)
             {
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Live project texture decode failed for '{cacheKey}': {ex.Message}");
                 decoded = null;
+            }
+            finally
+            {
+                lock (_liveTextureDecodeLock)
+                {
+                    _liveTextureDecodeInFlight.Remove(cacheKey);
+                }
+            }
+
+            if (token.IsCancellationRequested || isShuttingDown())
+            {
+                return;
             }
 
             dispatchToUi(() =>
             {
-                _liveTextureDecodeInFlight.Remove(cacheKey);
                 if (token.IsCancellationRequested || isShuttingDown() || !ReferenceEquals(ActiveMaterialEditorVm, vm))
                 {
                     return;
@@ -2407,7 +2447,8 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
                 StoreLiveTextureCacheEntry(cacheKey, decoded);
                 onTextureDecoded(vm);
             });
-        }, token);
+        }, CancellationToken.None);
+        AsyncTaskObserver.Observe(decodeTask, "live-project-texture-decode");
     }
 
     private void StoreLiveTextureCacheEntry(string cacheKey, MaterialLiveTexturePayload? payload)
@@ -2420,22 +2461,61 @@ public sealed class DockedEditorSessionCoordinator : IDisposable
         _liveTexturePayloadCache[cacheKey] = payload;
     }
 
-    private static void CancelAndDispose(ref CancellationTokenSource? cts)
+    private CancellationToken ReplaceCts(ref CancellationTokenSource? slot)
+    {
+        CancellationTokenSource? previous;
+        var next = new CancellationTokenSource();
+        var token = next.Token;
+        lock (_ctsLock)
+        {
+            previous = slot;
+            slot = next;
+        }
+
+        CancelAndDisposeQuietly(previous);
+        return token;
+    }
+
+    private CancellationToken GetSafeCtsToken(ref CancellationTokenSource? slot)
+    {
+        lock (_ctsLock)
+        {
+            if (slot == null)
+            {
+                return CancellationToken.None;
+            }
+
+            try
+            {
+                return slot.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return CancellationToken.None;
+            }
+        }
+    }
+
+    private void CancelAndDispose(ref CancellationTokenSource? cts)
+    {
+        CancellationTokenSource? previous;
+        lock (_ctsLock)
+        {
+            previous = cts;
+            cts = null;
+        }
+
+        CancelAndDisposeQuietly(previous);
+    }
+
+    private static void CancelAndDisposeQuietly(CancellationTokenSource? cts)
     {
         if (cts == null)
         {
             return;
         }
 
-        try
-        {
-            cts.Cancel();
-        }
-        catch
-        {
-        }
-
-        cts.Dispose();
-        cts = null;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
     }
 }

@@ -64,18 +64,24 @@ public partial class MainWindow
                 CopyTextToClipboardAsync = text => ViewModel.DialogService.CopyTextToClipboardAsync(text),
                 ShowOriginalFile = item => ShowOriginalFile(item),
                 CaptureExecutionContextToken = () => CaptureCurrentExecutionToken(),
-                GetProjectSelectionState = () => _projectSessionScope?.Selection
+                GetProjectSelectionState = () => _projectSessionScope?.Selection,
+                GetMemoryBudgetTracker = () => CompositionRoot?.Scope.MemoryBudget
             },
             CompositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);
     }
 
     private async void ListSearch_TextChanged(object? sender, TextChangedEventArgs e)
-        => await SelectionCoordinator.ScheduleSearchDebounceAsync(FilterAssetListAsync);
+        => await AsyncTaskObserver.RunGuardedUiEventAsync(
+            () => SelectionCoordinator.ScheduleSearchDebounceAsync(FilterAssetListAsync),
+            "MainWindow.ListSearch_TextChanged");
 
     private async void AssetListDataGrid_Sorting(object? sender, DataGridColumnEventArgs e)
     {
         e.Handled = true;
-        await SelectionCoordinator.SortByColumnAsync(e.Column?.SortMemberPath ?? e.Column?.Header?.ToString());
+        var sortMember = e.Column?.SortMemberPath ?? e.Column?.Header?.ToString();
+        await AsyncTaskObserver.RunGuardedUiEventAsync(
+            () => SelectionCoordinator.SortByColumnAsync(sortMember),
+            "MainWindow.AssetListDataGrid_Sorting");
     }
 
     private void AssetListDataGrid_CellPointerPressed(object? sender, DataGridCellPointerPressedEventArgs e)

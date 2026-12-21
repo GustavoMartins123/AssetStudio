@@ -2,6 +2,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Middleware;
 using AssetStudio.Avalonia.ViewModels;
@@ -71,16 +72,13 @@ public sealed partial class ExternalMiddlewareWindow : Window
             return;
         }
 
-        try
+        await AsyncTaskObserver.RunGuardedUiEventAsync(async () =>
         {
-            if (ViewModel.ScanCommand.CanExecute(null))
+            if (!_isClosed && ViewModel.ScanCommand.CanExecute(null))
             {
                 await ViewModel.ScanCommand.ExecuteAsync();
             }
-        }
-        catch
-        {
-        }
+        }, "ExternalMiddlewareWindow.OnOpened");
     }
 
     protected override void OnClosed(EventArgs e)

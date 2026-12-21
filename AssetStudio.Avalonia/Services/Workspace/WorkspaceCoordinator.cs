@@ -634,7 +634,9 @@ public sealed class WorkspaceCoordinator : IDisposable
         if (!needsAdvancedEngine)
         {
             _advancedFilterGate.CancelCurrent();
-            _ = _host.FilterAssetListAsync(CancellationToken.None);
+            AsyncTaskObserver.Observe(
+                _host.FilterAssetListAsync(_host.ActiveTabCancellationToken.CanBeCanceled ? _host.ActiveTabCancellationToken : _host.SessionCancellationToken),
+                "workspace-saved-filter-list");
             _host.ReportStatus($"Applied saved filter: {query.Name}");
             return;
         }
@@ -645,7 +647,12 @@ public sealed class WorkspaceCoordinator : IDisposable
             return;
         }
 
-        _ = ApplyAdvancedSavedFilterQueryAsync(query, spec, CancellationToken.None);
+        var filterToken = _host.ActiveTabCancellationToken.CanBeCanceled
+            ? _host.ActiveTabCancellationToken
+            : _host.SessionCancellationToken;
+        AsyncTaskObserver.Observe(
+            ApplyAdvancedSavedFilterQueryAsync(query, spec, filterToken),
+            "workspace-saved-filter-advanced");
     }
 
     public async Task<bool> TryApplyAdvancedInlineAssetListFilterAsync(string? rawSearchText, CancellationToken token)

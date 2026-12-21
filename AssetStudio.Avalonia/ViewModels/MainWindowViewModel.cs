@@ -306,7 +306,7 @@ namespace AssetStudio.Avalonia.ViewModels
         private readonly bool _ownsUpdateState;
         private readonly bool _ownsTaskCenterService;
         private TaskCenterTaskHandle? _activeIndexingTaskHandle;
-        private TaskCenterTaskHandle? _activeExportTaskHandle;
+        private readonly Dictionary<long, TaskCenterTaskHandle> _exportTaskHandlesByGeneration = new();
         private string? _lastIndexingTaskId;
         private string? _lastExportTaskId;
         private bool _isApplyingWorkspaceLayout;
@@ -1210,43 +1210,79 @@ namespace AssetStudio.Avalonia.ViewModels
 
         private void SyncExportToTaskCenter()
         {
-            if (_disposed)
+            if (_disposed || Export.IsTaskCenterHandledExternally)
             {
                 return;
             }
+
+            var currentGen = Export.OperationGeneration;
 
             if (Export.Status == ExportOperationStatus.Running)
             {
                 var (title, detail) = MainWindowPresentationFormatters.ResolveExportTaskPresentation(Export);
 
-                if (_activeExportTaskHandle == null)
+                if (!_exportTaskHandlesByGeneration.TryGetValue(currentGen, out var activeHandle))
                 {
-                    _activeExportTaskHandle = TaskCenterService.BeginTrackedTask(
-                        TaskCenterCategory.Export,
-                        title,
-                        detail,
-                        canCancel: true,
-                        onCancelRequested: () => Export.RequestCancel(),
-                        startImmediately: true);
-                    _lastExportTaskId = _activeExportTaskHandle.TaskId;
+                    SupersedeStaleExportTaskHandles(currentGen);
+                    activeHandle = TaskCenterService.BeginOperation(new OperationDescriptor
+                    {
+                        Category = TaskCenterCategory.Export,
+                        Title = title,
+                        Detail = detail,
+                        OperationKind = "export.ui",
+                        RequestGeneration = currentGen,
+                        CompletionStrategy = OperationCompletionStrategy.LatestWinsSupersede,
+                        CanCancel = true,
+                        StartImmediately = true,
+                        OnCancelRequested = () => Export.RequestCancel()
+                    });
+                    _exportTaskHandlesByGeneration[currentGen] = activeHandle;
+                    _lastExportTaskId = activeHandle.TaskId;
                 }
 
                 double? progress = Export.TotalCount > 0 || Export.ProgressPercent > 0
                     ? Export.ProgressPercent
                     : null;
-                _activeExportTaskHandle.ReportProgress(progress, detail, title);
+                activeHandle.ReportProgress(progress, detail, title);
                 CancelActiveTaskCommand.NotifyCanExecuteChanged();
                 return;
             }
 
             if (Export.Status == ExportOperationStatus.Cancelling)
             {
-                _activeExportTaskHandle?.MarkCancelling(Export.StatusText);
+                if (_exportTaskHandlesByGeneration.TryGetValue(currentGen, out var cancellingHandle))
+                {
+                    cancellingHandle.MarkCancelling(Export.StatusText);
+                }
+                else
+                {
+                    foreach (var kvp in _exportTaskHandlesByGeneration)
+                    {
+                        kvp.Value.MarkCancelling(Export.StatusText);
+                    }
+                }
                 CancelActiveTaskCommand.NotifyCanExecuteChanged();
                 return;
             }
 
-            if (_activeExportTaskHandle == null)
+            if (!_exportTaskHandlesByGeneration.Remove(currentGen, out var handle))
+            {
+                if (_exportTaskHandlesByGeneration.Count > 0)
+                {
+                    var onlyKey = -1L;
+                    foreach (var key in _exportTaskHandlesByGeneration.Keys)
+                    {
+                        onlyKey = key;
+                        break;
+                    }
+                    if (_exportTaskHandlesByGeneration.Count == 1 && _exportTaskHandlesByGeneration.Remove(onlyKey, out var fallbackHandle))
+                    {
+                        handle = fallbackHandle;
+                    }
+                }
+            }
+
+            if (handle == null)
             {
                 if (!string.IsNullOrEmpty(_lastExportTaskId))
                 {
@@ -1270,29 +1306,71 @@ namespace AssetStudio.Avalonia.ViewModels
                 return;
             }
 
-            var handle = _activeExportTaskHandle;
             _lastExportTaskId = handle.TaskId;
-            _activeExportTaskHandle = null;
-
-            switch (Export.Status)
+            try
             {
-                case ExportOperationStatus.Completed:
-                    handle.Complete(Export.StatusText);
-                    break;
-                case ExportOperationStatus.Cancelled:
-                    handle.MarkCancelled(Export.StatusText);
-                    break;
-                case ExportOperationStatus.Failed:
-                    handle.Fail(
-                        string.IsNullOrWhiteSpace(Export.StatusText) ? "Export failed." : Export.StatusText,
-                        Export.LastErrorLogPath);
-                    break;
-                default:
-                    handle.MarkCancelled();
-                    break;
+                switch (Export.Status)
+                {
+                    case ExportOperationStatus.Completed:
+                        handle.Complete(Export.StatusText);
+                        break;
+                    case ExportOperationStatus.Cancelled:
+                        handle.MarkCancelled(Export.StatusText);
+                        break;
+                    case ExportOperationStatus.Failed:
+                        handle.Fail(
+                            string.IsNullOrWhiteSpace(Export.StatusText) ? "Export failed." : Export.StatusText,
+                            Export.LastErrorLogPath);
+                        break;
+                    default:
+                        handle.MarkCancelled();
+                        break;
+                }
+            }
+            finally
+            {
+                handle.Dispose();
             }
 
             CancelActiveTaskCommand.NotifyCanExecuteChanged();
+        }
+
+        private void SupersedeStaleExportTaskHandles(long activeGeneration)
+        {
+            if (_exportTaskHandlesByGeneration.Count == 0)
+            {
+                return;
+            }
+
+            List<long>? staleKeys = null;
+            foreach (var kvp in _exportTaskHandlesByGeneration)
+            {
+                if (kvp.Key != activeGeneration)
+                {
+                    staleKeys ??= new List<long>();
+                    staleKeys.Add(kvp.Key);
+                }
+            }
+
+            if (staleKeys == null)
+            {
+                return;
+            }
+
+            for (var i = 0; i < staleKeys.Count; i++)
+            {
+                if (_exportTaskHandlesByGeneration.Remove(staleKeys[i], out var staleHandle))
+                {
+                    try
+                    {
+                        staleHandle.MarkSuperseded("Superseded by a newer export operation.");
+                    }
+                    finally
+                    {
+                        staleHandle.Dispose();
+                    }
+                }
+            }
         }
 
         private void OnOptionsPreferredCultureChanged(string culture)
@@ -3018,10 +3096,34 @@ namespace AssetStudio.Avalonia.ViewModels
             TaskCenter.Dispose();
             var activeIndexingTaskHandle = _activeIndexingTaskHandle;
             _activeIndexingTaskHandle = null;
-            activeIndexingTaskHandle?.MarkCancelled("Session closed.");
-            var activeExportTaskHandle = _activeExportTaskHandle;
-            _activeExportTaskHandle = null;
-            activeExportTaskHandle?.MarkCancelled("Session closed.");
+            if (activeIndexingTaskHandle != null)
+            {
+                try
+                {
+                    activeIndexingTaskHandle.MarkCancelled("Session closed.");
+                }
+                finally
+                {
+                    activeIndexingTaskHandle.Dispose();
+                }
+            }
+
+            if (_exportTaskHandlesByGeneration.Count > 0)
+            {
+                var remainingHandles = new List<TaskCenterTaskHandle>(_exportTaskHandlesByGeneration.Values);
+                _exportTaskHandlesByGeneration.Clear();
+                for (var i = 0; i < remainingHandles.Count; i++)
+                {
+                    try
+                    {
+                        remainingHandles[i].MarkCancelled("Session closed.");
+                    }
+                    finally
+                    {
+                        remainingHandles[i].Dispose();
+                    }
+                }
+            }
             _lastIndexingTaskId = null;
             _lastExportTaskId = null;
             SessionRecovery.RestoreWorkspaceHandlerAsync = null;

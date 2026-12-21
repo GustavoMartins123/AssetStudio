@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Input;
+using AssetStudio;
 
 namespace AssetStudio.Avalonia.ViewModels
 {
@@ -159,6 +160,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     _onException(ex);
                 }
+                else
+                {
+                    Logger.Error("Unhandled exception in AsyncRelayCommand.Execute", ex);
+                }
             }
         }
 
@@ -180,9 +185,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 _runningCount++;
                 cts = new CancellationTokenSource();
                 _activeCts.Add(cts);
-                IsRunning = true;
             }
 
+            IsRunning = true;
             NotifyCanExecuteChanged();
 
             try
@@ -205,13 +210,15 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             finally
             {
+                bool stillRunning;
                 lock (_syncRoot)
                 {
                     _activeCts.Remove(cts);
                     _runningCount = Math.Max(0, _runningCount - 1);
-                    IsRunning = _runningCount > 0;
+                    stillRunning = _runningCount > 0;
                 }
 
+                IsRunning = stillRunning;
                 cts.Dispose();
                 NotifyCanExecuteChanged();
             }
@@ -330,6 +337,10 @@ namespace AssetStudio.Avalonia.ViewModels
                 {
                     _onException(ex);
                 }
+                else
+                {
+                    Logger.Error($"Unhandled exception in AsyncRelayCommand<{typeof(T).Name}>.Execute", ex);
+                }
             }
         }
 
@@ -351,9 +362,9 @@ namespace AssetStudio.Avalonia.ViewModels
                 _runningCount++;
                 cts = new CancellationTokenSource();
                 _activeCts.Add(cts);
-                IsRunning = true;
             }
 
+            IsRunning = true;
             NotifyCanExecuteChanged();
 
             try
@@ -376,13 +387,15 @@ namespace AssetStudio.Avalonia.ViewModels
             }
             finally
             {
+                bool stillRunning;
                 lock (_syncRoot)
                 {
                     _activeCts.Remove(cts);
                     _runningCount = Math.Max(0, _runningCount - 1);
-                    IsRunning = _runningCount > 0;
+                    stillRunning = _runningCount > 0;
                 }
 
+                IsRunning = stillRunning;
                 cts.Dispose();
                 NotifyCanExecuteChanged();
             }

@@ -395,7 +395,9 @@ internal sealed class ProjectLoadingCoordinator
         if (choice == RiskyLoadChoice.LazyLoad)
         {
             host.RecordLoadedSourcePaths(new[] { folderPath }, isEager: false, isSingleFiles: false, statusPrefix: "Indexing folder");
-            _ = LoadPathsProgressiveAsync(host, new[] { folderPath }, forceProjectAnalysisRefresh);
+            AsyncTaskObserver.Observe(
+                LoadPathsProgressiveAsync(host, new[] { folderPath }, forceProjectAnalysisRefresh),
+                "load-paths-progressive");
             return;
         }
 
@@ -403,6 +405,7 @@ internal sealed class ProjectLoadingCoordinator
         host.ResetFormPreservingWorkspaceTabs();
         var activeToken = host.CaptureExecutionContextToken();
         var activeSessionId = host.LazyIndexingSessionId;
+        var sessionCancellationToken = host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None;
         host.PrepareWorkspaceTabsForLoadedProject();
         host.ViewModel.UnreadableFiles.BeginLoad(folderPath);
         host.ApplyScanCoverageToUi(host.CurrentScanResult);
@@ -416,12 +419,30 @@ internal sealed class ProjectLoadingCoordinator
             : folderPath;
         host.ApplyUnityVersionOption();
         host.StartProjectAnalysisAsync(folderPath, forceProjectAnalysisRefresh);
+        using var loadScope = host.BeginScopedOperation(
+            TaskCenterCategory.Loading,
+            "Load folder",
+            detail: folderPath,
+            canCancel: true,
+            externalCancellationToken: sessionCancellationToken);
+        var loadToken = loadScope?.CancellationToken ?? sessionCancellationToken;
         try
         {
-            await Task.Run(() => host.AssetsManager.LoadFolderAsync(folderPath));
+            await host.AssetsManager.LoadFolderAsync(folderPath, loadToken);
+            loadScope?.Complete($"Loaded folder: {folderPath}");
+        }
+        catch (OperationCanceledException) when (loadToken.IsCancellationRequested)
+        {
+            loadScope?.MarkCancelled("Folder load cancelled.");
+            if (IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
+            {
+                host.StatusStripUpdate("Folder load cancelled.");
+            }
+            return;
         }
         catch (MemoryPressureException ex)
         {
+            loadScope?.Fail(ex, ex.Message);
             if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
             {
                 return;
@@ -431,6 +452,7 @@ internal sealed class ProjectLoadingCoordinator
         }
         catch (Exception ex)
         {
+            loadScope?.Fail(ex, ex.Message);
             if (!IsLoadSessionCurrent(host, activeToken, loadGeneration, activeSessionId))
             {
                 return;
@@ -737,7 +759,7 @@ internal sealed class ProjectLoadingCoordinator
 
                         var classItems = AssetListQuery.BuildArenaAssetClassItems(arena);
                         var exportableSnapshot = localExportable.ToArray();
-                        var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, classFilter, selectedTypes, filterText, CancellationToken.None);
+                        var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, classFilter, selectedTypes, filterText, host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None);
                         AssetListQuery.SortArenaInPlace(arena, visible, visible.Length, sortMember, sortDescending);
 
                         return (Loaded: true, MissingPaths: false, ExportableIndices: localExportable, ExportableBitset: bitset, ExportableTypes: localTypes, ClassItems: classItems, VisibleIndices: visible);
@@ -924,7 +946,7 @@ internal sealed class ProjectLoadingCoordinator
 
                     var classItems = AssetListQuery.BuildArenaAssetClassItems(arena);
                     var exportableSnapshot = localExportable.ToArray();
-                    var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, incClassFilter, incSelectedTypes, incFilterText, CancellationToken.None);
+                    var visible = AssetListQuery.FilterArena(arena, exportableSnapshot, exportableSnapshot.Length, incClassFilter, incSelectedTypes, incFilterText, host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None);
                     AssetListQuery.SortArenaInPlace(arena, visible, visible.Length, incSortMember, incSortDescending);
 
                     return (
@@ -1207,18 +1229,20 @@ internal sealed class ProjectLoadingCoordinator
             },
             (wasCancelled, finalLoadedCount, originalTotal) =>
             {
-                host.UiDispatcher.Post(() => _ = FinalizeProgressiveIndexingOnUiAsync(
-                    host,
-                    indexingSessionId,
-                    indexingLoadGeneration,
-                    indexingExecutionToken,
-                    paths,
-                    files,
-                    incrementalDeltaPlan,
-                    Volatile.Read(ref committedIndexSignature),
-                    wasCancelled,
-                    finalLoadedCount,
-                    originalTotal));
+                host.UiDispatcher.Post(() => AsyncTaskObserver.Observe(
+                    FinalizeProgressiveIndexingOnUiAsync(
+                        host,
+                        indexingSessionId,
+                        indexingLoadGeneration,
+                        indexingExecutionToken,
+                        paths,
+                        files,
+                        incrementalDeltaPlan,
+                        Volatile.Read(ref committedIndexSignature),
+                        wasCancelled,
+                        finalLoadedCount,
+                        originalTotal),
+                    "finalize-progressive-indexing"));
             },
             onHandleBatchReady: batch =>
             {
@@ -1625,7 +1649,8 @@ internal sealed class ProjectLoadingCoordinator
                 });
 
                 if (IsStructureAborted()) return;
-                await host.WaitForUserInteractionPriorityToClearAsync(CancellationToken.None);
+                var sessionCt = host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None;
+                await host.WaitForUserInteractionPriorityToClearAsync(sessionCt);
                 if (IsStructureAborted()) return;
                 PublishStructureStage(5, "Applying asset structure to UI");
 
@@ -1646,7 +1671,7 @@ internal sealed class ProjectLoadingCoordinator
                 host.BuildFilterTypeMenu();
                 if (needsFullRefresh)
                 {
-                    await host.FilterAssetListAsync(CancellationToken.None);
+                    await host.FilterAssetListAsync(sessionCt);
                     if (IsStructureAborted()) return;
                     host.FilterAssetClasses();
                 }
@@ -1815,7 +1840,8 @@ internal sealed class ProjectLoadingCoordinator
             });
 
             if (IsStructureAborted()) return;
-            await host.WaitForUserInteractionPriorityToClearAsync(CancellationToken.None);
+            var eagerSessionCt = host.ProjectSessionScope?.CancellationToken ?? CancellationToken.None;
+            await host.WaitForUserInteractionPriorityToClearAsync(eagerSessionCt);
             if (IsStructureAborted()) return;
             PublishStructureStage(5, "Applying asset structure to UI");
 
@@ -1828,7 +1854,7 @@ internal sealed class ProjectLoadingCoordinator
             else
             {
                 host.ApplyEagerBuildResult(result, incremental: false);
-                await host.FilterAssetListAsync(CancellationToken.None);
+                await host.FilterAssetListAsync(eagerSessionCt);
                 if (IsStructureAborted()) return;
                 host.FilterAssetClasses();
                 if (IsStructureAborted()) return;

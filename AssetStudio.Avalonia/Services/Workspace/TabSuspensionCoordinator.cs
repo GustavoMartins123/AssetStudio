@@ -361,8 +361,15 @@ public sealed class TabSuspensionCoordinator
         {
             action();
         }
-        catch
+        catch (OperationCanceledException)
         {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Tab suspension action failed: {ex.Message}");
         }
     }
 
@@ -372,8 +379,17 @@ public sealed class TabSuspensionCoordinator
         {
             return probe();
         }
-        catch
+        catch (OperationCanceledException)
         {
+            return false;
+        }
+        catch (ObjectDisposedException)
+        {
+            return false;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Tab suspension bool probe failed: {ex.Message}");
             return false;
         }
     }
@@ -384,8 +400,17 @@ public sealed class TabSuspensionCoordinator
         {
             return Math.Max(0, probe());
         }
-        catch
+        catch (OperationCanceledException)
         {
+            return 0;
+        }
+        catch (ObjectDisposedException)
+        {
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Tab suspension count probe failed: {ex.Message}");
             return 0;
         }
     }
