@@ -386,18 +386,20 @@ namespace AssetStudio.Tests
             var repoRoot = FindRepoRoot();
 
             var previewRouting = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.PreviewRouting.cs"));
-            var suspendMediaBody = ExtractMethodBody(previewRouting, "private void SuspendPreviewMediaAndTimersForHiddenTab()");
-            Assert.Contains("FfmpegVideoPlayer", suspendMediaBody);
-            Assert.Contains("_ffmpegVideoTimer?.Stop()", suspendMediaBody);
-            Assert.Contains("_audioPlaybackService", suspendMediaBody);
-            Assert.Contains("_audioTimer?.Stop()", suspendMediaBody);
-            Assert.Contains("_2dAnimTimer?.Stop()", suspendMediaBody);
-            Assert.Contains("_live2DPreviewTimer?.Stop()", suspendMediaBody);
-            Assert.Contains("_scene3DAnimationTimer?.Stop()", suspendMediaBody);
-
             var suspendTabBody = ExtractMethodBody(previewRouting, "private void SuspendPreviewForHiddenTab()");
             Assert.Contains("IsVideoPreparationInFlight()", suspendTabBody);
             Assert.Contains("_lastPreviewedAssetUniqueId = null;", suspendTabBody);
+            Assert.Contains("_tabSuspensionCoordinator.SuspendTab", suspendTabBody);
+
+            var mainWindowCs = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MainWindow.axaml.cs"));
+            var suspendAvBody = ExtractMethodBody(mainWindowCs, "void ITabSuspensionTarget.SuspendAudioAndVideo()");
+            Assert.Contains("FfmpegVideoPlayer", suspendAvBody);
+            Assert.Contains("_ffmpegVideoTimer?.Stop()", suspendAvBody);
+            Assert.Contains("_audioPlaybackService", suspendAvBody);
+            Assert.Contains("_audioTimer?.Stop()", suspendAvBody);
+            Assert.Contains("_2dAnimTimer?.Stop()", ExtractMethodBody(mainWindowCs, "void ITabSuspensionTarget.Suspend2DAnimation()"));
+            Assert.Contains("_live2DPreviewTimer?.Stop()", ExtractMethodBody(mainWindowCs, "void ITabSuspensionTarget.SuspendLive2D()"));
+            Assert.Contains("_scene3DAnimationTimer?.Stop()", ExtractMethodBody(mainWindowCs, "void ITabSuspensionTarget.SuspendScene3DAnimation()"));
 
             var previewAssetBody = ExtractMethodBody(previewRouting, "private void PreviewAsset(");
             Assert.Contains("ScheduleLazyLruEviction(keepAtLeastOne: true)", previewAssetBody);

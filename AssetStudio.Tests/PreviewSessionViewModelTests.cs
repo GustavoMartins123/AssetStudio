@@ -30,7 +30,35 @@ namespace AssetStudio.Tests
             Assert.Equal(PreviewSessionViewModel.DefaultPlaceholderTitle, vm.PreviewTitle);
 
             var allKinds = Enum.GetValues<PreviewSurfaceKind>();
-            Assert.Equal(19, allKinds.Length);
+            Assert.Equal(26, allKinds.Length);
+
+            // Verify existing enum integer values 0..18 remain unchanged for binary/serialization compatibility.
+            Assert.Equal(0, (int)PreviewSurfaceKind.None);
+            Assert.Equal(1, (int)PreviewSurfaceKind.Text);
+            Assert.Equal(2, (int)PreviewSurfaceKind.Texture);
+            Assert.Equal(3, (int)PreviewSurfaceKind.Sprite);
+            Assert.Equal(4, (int)PreviewSurfaceKind.Font);
+            Assert.Equal(5, (int)PreviewSurfaceKind.Mesh3D);
+            Assert.Equal(6, (int)PreviewSurfaceKind.Animation3D);
+            Assert.Equal(7, (int)PreviewSurfaceKind.Animation2D);
+            Assert.Equal(8, (int)PreviewSurfaceKind.Avatar);
+            Assert.Equal(9, (int)PreviewSurfaceKind.Material);
+            Assert.Equal(10, (int)PreviewSurfaceKind.Audio);
+            Assert.Equal(11, (int)PreviewSurfaceKind.Video);
+            Assert.Equal(12, (int)PreviewSurfaceKind.Shader);
+            Assert.Equal(13, (int)PreviewSurfaceKind.MonoBehaviour);
+            Assert.Equal(14, (int)PreviewSurfaceKind.AnimatorGraph);
+            Assert.Equal(15, (int)PreviewSurfaceKind.Prefab);
+            Assert.Equal(16, (int)PreviewSurfaceKind.UiCanvas);
+            Assert.Equal(17, (int)PreviewSurfaceKind.ParticleSystem);
+            Assert.Equal(18, (int)PreviewSurfaceKind.ComputeShader);
+            Assert.Equal(19, (int)PreviewSurfaceKind.SpriteAtlas);
+            Assert.Equal(20, (int)PreviewSurfaceKind.Terrain);
+            Assert.Equal(21, (int)PreviewSurfaceKind.UiToolkit);
+            Assert.Equal(22, (int)PreviewSurfaceKind.Live2D);
+            Assert.Equal(23, (int)PreviewSurfaceKind.Scene3D);
+            Assert.Equal(24, (int)PreviewSurfaceKind.ExternalMiddleware);
+            Assert.Equal(25, (int)PreviewSurfaceKind.ExtensionPlugin);
 
             foreach (var kind in allKinds)
             {
