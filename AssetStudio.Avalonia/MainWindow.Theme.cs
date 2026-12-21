@@ -1,40 +1,40 @@
+#nullable enable
 using Avalonia;
 using Avalonia.Styling;
+using AssetStudio.Avalonia.Services.Lifecycle;
 using AssetStudio.Avalonia.ViewModels;
 
-namespace AssetStudio.Avalonia
+namespace AssetStudio.Avalonia;
+
+public partial class MainWindow
 {
-    public partial class MainWindow
-    {
-        private void InitializeTheme()
-        {
-            ApplyTheme(ViewModel.Options.SelectedTheme);
-        }
+    private void InitializeTheme() => ApplyTheme(ViewModel.Options.SelectedTheme);
 
-        private void OnThemeOptionChanged(AppThemePreference theme)
-        {
-            appSettings.SelectedTheme = WindowOptionsViewModel.FormatThemePreference(theme);
-            SaveAppSettings();
-            ApplyTheme(theme);
-
-            if (currentTextAssetPreview != null && PreviewSession.HasDialoguePreview)
+    private void OnThemeOptionChanged(AppThemePreference theme)
+        => ApplicationLifecycleCoordinator.ApplyThemePreference(
+            theme,
+            appSettings,
+            SaveAppSettings,
+            ApplyTheme,
+            () =>
             {
-                BuildTextAssetDialogueCards(currentTextAssetPreview);
-                SetTextAssetPreviewMode(currentPreviewMode);
-            }
-        }
-
-        private void ApplyTheme(AppThemePreference theme)
-        {
-            if (Application.Current is { } app)
-            {
-                app.RequestedThemeVariant = theme switch
+                if (currentTextAssetPreview != null && PreviewSession.HasDialoguePreview)
                 {
-                    AppThemePreference.Dark => ThemeVariant.Dark,
-                    AppThemePreference.Light => ThemeVariant.Light,
-                    _ => ThemeVariant.Default
-                };
-            }
+                    BuildTextAssetDialogueCards(currentTextAssetPreview);
+                    SetTextAssetPreviewMode(currentPreviewMode);
+                }
+            });
+
+    private static void ApplyTheme(AppThemePreference theme)
+    {
+        if (Application.Current is { } app)
+        {
+            app.RequestedThemeVariant = theme switch
+            {
+                AppThemePreference.Dark => ThemeVariant.Dark,
+                AppThemePreference.Light => ThemeVariant.Light,
+                _ => ThemeVariant.Default
+            };
         }
     }
 }

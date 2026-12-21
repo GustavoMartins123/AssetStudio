@@ -1,0 +1,1591 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Input;
+using AssetStudio;
+using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Indexing;
+using AssetStudio.Modding;
+using AssetStudio.Models;
+using AssetStudio.ProjectStorage;
+
+namespace AssetStudio.Avalonia.Services.Workspace;
+
+public readonly record struct WorkspaceCommandBindingEntry(
+    string ActionId,
+    string GestureText,
+    ICommand Command);
+
+public readonly record struct WorkspaceSplitLayoutUpdate(
+    bool ShowLeftPane,
+    double LeftStarWeight,
+    double SplitterPixels,
+    double RightStarWeight);
+
+public interface IWorkspaceHost
+{
+    bool IsClosingOrClosed { get; }
+    MainWindowViewModel ViewModel { get; }
+    AssetsManager AssetsManager { get; }
+    AppSettings AppSettings { get; }
+    ProjectLaunchContext? ProjectContext { get; }
+    WorkspaceProductivityStore ProductivityStore { get; }
+    bool IsArenaAssetListMode { get; }
+    IReadOnlyList<AssetItem> EagerExportableAssets { get; }
+
+    string? GetCurrentCacheFolderPath();
+    IReadOnlyList<string>? GetLastLoadedPaths();
+    AssetItem? GetSelectedAssetItem();
+    AssetItem? GetBookmarkTargetAssetItem();
+    string GetCurrentSearchBoxText();
+    IReadOnlyList<ClassIDType> GetSelectedFilterTypes();
+
+    void ApplyTypeFilterSelection(IReadOnlySet<ClassIDType> selectedTypes);
+    void ApplyLayoutPresetToView(WorkspaceLayoutPreset preset, bool applyTabs);
+    void ApplySplitColumnsToView(WorkspaceSplitLayoutUpdate layout);
+    void ApplyTabIndicesToView(int? leftTabIndex, int? rightTabIndex);
+    void ApplySearchBoxTextToView(string text, bool cancelDebounce);
+    void SyncKeyBindingsToView(IReadOnlyList<WorkspaceCommandBindingEntry> bindings);
+    void SaveAppSettings();
+    void ReportStatus(string message);
+    void LogError(string message);
+    void PrioritizeUserInteraction();
+
+    Task FilterAssetListAsync(CancellationToken token);
+    int[] SnapshotExportableArenaIndices();
+    void ApplyFilteredArenaIndices(int[] matchedIndices);
+    void ApplyFilteredEagerAssets(List<AssetItem> matchedItems);
+    Task NavigateToReferencedAssetAsync(AssetReferenceItem target, bool recordHistory);
+    Task NavigateBackHistoryAsync();
+    Task NavigateForwardHistoryAsync();
+    Task ClearAssetListFiltersForNavigationAsync();
+    Task ExportSelectedAssetsAsync();
+
+    bool FocusSearchBox();
+    bool FocusNavigationRegion();
+    bool FocusPreviewRegion();
+    bool FocusTaskCenterRegion();
+}
+
+public sealed class WorkspaceCoordinator : IDisposable
+{
+    private const int LandmarkCount = 3;
+
+    private readonly IWorkspaceHost _host;
+    private readonly Func<SessionRestorePlan, Task> _restoreWorkspaceHandler;
+    private bool _initialized;
+    private bool _disposed;
+    private int _currentLandmarkIndex;
+
+    public WorkspaceCoordinator(IWorkspaceHost host)
+    {
+        _host = host ?? throw new ArgumentNullException(nameof(host));
+        _restoreWorkspaceHandler = RestoreWorkspaceSessionFromPlanAsync;
+    }
+
+    public bool IsInitialized => _initialized;
+
+    public int CurrentLandmarkIndex => _currentLandmarkIndex;
+
+    public void Initialize()
+    {
+        if (_initialized || _disposed)
+        {
+            return;
+        }
+
+        _initialized = true;
+
+        var viewModel = _host.ViewModel;
+        var settings = _host.AppSettings;
+
+        viewModel.KeyboardShortcuts.LoadFromSettings(settings);
+        viewModel.Localization.CurrentCultureName = string.IsNullOrWhiteSpace(settings.PreferredCulture)
+            ? LocalizationService.DefaultCultureName
+            : settings.PreferredCulture;
+
+        var projectKey = GetCurrentProductivityProjectKey();
+        viewModel.WorkspaceLayout.LoadForProject(projectKey, raiseAppliedEvent: false);
+        _host.ApplyLayoutPresetToView(viewModel.WorkspaceLayout.CreateCurrentPresetSnapshot(), applyTabs: false);
+
+        viewModel.WorkspaceLayout.LayoutApplied += OnWorkspaceLayoutApplied;
+        viewModel.WorkspaceLayout.PropertyChanged += OnWorkspaceLayoutPropertyChanged;
+        viewModel.Options.PreferredCultureChanged += OnPreferredCultureOptionChanged;
+        viewModel.KeyboardShortcuts.ShortcutsChanged += OnKeyboardShortcutsRegistryChanged;
+        viewModel.SessionRecovery.RestoreWorkspaceHandlerAsync = _restoreWorkspaceHandler;
+
+        SyncWindowKeyBindings();
+
+        viewModel.SessionRecovery.CheckForPendingRecovery();
+        BeginActiveSessionRecoveryCheckpoint();
+    }
+
+    public void Teardown()
+    {
+        if (!_initialized)
+        {
+            return;
+        }
+
+        _initialized = false;
+
+        var viewModel = _host.ViewModel;
+        viewModel.WorkspaceLayout.LayoutApplied -= OnWorkspaceLayoutApplied;
+        viewModel.WorkspaceLayout.PropertyChanged -= OnWorkspaceLayoutPropertyChanged;
+        viewModel.Options.PreferredCultureChanged -= OnPreferredCultureOptionChanged;
+        viewModel.KeyboardShortcuts.ShortcutsChanged -= OnKeyboardShortcutsRegistryChanged;
+        viewModel.SessionRecovery.RestoreWorkspaceHandlerAsync = null;
+
+        try
+        {
+            viewModel.SessionRecoveryService.MarkCleanShutdown();
+        }
+        catch
+        {
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        Teardown();
+        _disposed = true;
+    }
+
+    public void BeginActiveSessionRecoveryCheckpoint()
+    {
+        var viewModel = _host.ViewModel;
+        var projectContext = _host.ProjectContext;
+        var projectKey = GetCurrentProductivityProjectKey();
+        var projectId = projectContext?.Project?.Id ?? string.Empty;
+        var projectName = projectContext?.Project?.DisplayName ?? viewModel.ProjectSession.ProjectDisplayName;
+        var projectRoot = projectContext?.Project?.ProjectRoot ?? viewModel.ProjectSession.ProjectFolderPath;
+
+        viewModel.SessionRecoveryService.BeginSession(
+            projectKey: projectKey,
+            projectId: projectId,
+            projectName: projectName,
+            projectRootPath: projectRoot,
+            activity: viewModel.WorkspaceLayout.ActiveActivity,
+            leftTab: viewModel.WorkspaceLayout.SelectedLeftTab,
+            rightTab: viewModel.WorkspaceLayout.SelectedRightTab);
+    }
+
+    public void UpdateSessionRecoveryCheckpoint()
+    {
+        if (_host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        var viewModel = _host.ViewModel;
+        var projectContext = _host.ProjectContext;
+        var selectedAsset = _host.GetSelectedAssetItem();
+        var lastLoadedPaths = _host.GetLastLoadedPaths();
+        var openPaths = lastLoadedPaths != null
+            ? lastLoadedPaths.Where(static p => !string.IsNullOrWhiteSpace(p)).ToList()
+            : new List<string>();
+        var projectRoot = projectContext?.Project?.ProjectRoot ?? viewModel.ProjectSession.ProjectFolderPath ?? string.Empty;
+
+        viewModel.SessionRecoveryService.UpdateCheckpoint(state =>
+        {
+            state.ProjectKey = GetCurrentProductivityProjectKey();
+            state.ProjectId = projectContext?.Project?.Id ?? string.Empty;
+            state.ProjectName = projectContext?.Project?.DisplayName ?? viewModel.ProjectSession.ProjectDisplayName ?? string.Empty;
+            state.ProjectRootPath = projectRoot;
+            state.OpenLoadPaths = openPaths;
+            state.IsLazyMode = _host.AssetsManager.LazyLoading;
+            state.ActiveActivity = viewModel.WorkspaceLayout.ActiveActivity;
+            state.SelectedLeftTab = viewModel.WorkspaceLayout.SelectedLeftTab;
+            state.SelectedRightTab = viewModel.WorkspaceLayout.SelectedRightTab;
+            state.ActiveSearchQuery = viewModel.AssetList.SearchText ?? string.Empty;
+            if (selectedAsset != null)
+            {
+                state.SelectedAssetUniqueId = ResolveCanonicalAssetUniqueId(selectedAsset);
+                state.SelectedAssetPathId = selectedAsset.PathID;
+                state.SelectedAssetName = selectedAsset.Name ?? string.Empty;
+            }
+        });
+    }
+
+    public Task RestoreWorkspaceSessionFromPlanAsync(SessionRestorePlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+
+        if (_host.IsClosingOrClosed)
+        {
+            return Task.CompletedTask;
+        }
+
+        var viewModel = _host.ViewModel;
+
+        if (!string.IsNullOrWhiteSpace(plan.ProjectKey))
+        {
+            viewModel.WorkspaceLayout.LoadForProject(plan.ProjectKey, raiseAppliedEvent: false);
+        }
+
+        viewModel.WorkspaceLayout.SwitchActivity(plan.ActiveActivity);
+        viewModel.WorkspaceLayout.SelectedLeftTab = plan.SelectedLeftTab;
+        viewModel.WorkspaceLayout.SelectedRightTab = plan.SelectedRightTab;
+
+        _host.ApplyTabIndicesToView((int)plan.SelectedLeftTab, (int)plan.SelectedRightTab);
+
+        if (!string.IsNullOrWhiteSpace(plan.ActiveSearchQuery))
+        {
+            viewModel.AssetList.SearchText = plan.ActiveSearchQuery;
+            _host.ApplySearchBoxTextToView(plan.ActiveSearchQuery, cancelDebounce: false);
+        }
+
+        _host.ReportStatus(viewModel.Localization.FormatString(
+            "Recovery.RestoredStatus",
+            string.IsNullOrWhiteSpace(plan.ProjectName)
+                ? viewModel.Localization.GetString("Recovery.UnnamedProject")
+                : plan.ProjectName));
+        return Task.CompletedTask;
+    }
+
+    public static WorkspaceSplitLayoutUpdate ComputeSplitLayout(bool showLeftPane, double leftPaneWidthRatio)
+    {
+        if (!showLeftPane)
+        {
+            return new WorkspaceSplitLayoutUpdate(
+                ShowLeftPane: false,
+                LeftStarWeight: 0.0,
+                SplitterPixels: 0.0,
+                RightStarWeight: 1.0);
+        }
+
+        var clamped = WorkspaceLayoutPreset.ClampRatio(leftPaneWidthRatio, 0.68);
+        return new WorkspaceSplitLayoutUpdate(
+            ShowLeftPane: true,
+            LeftStarWeight: clamped * 100.0,
+            SplitterPixels: 5.0,
+            RightStarWeight: (1.0 - clamped) * 100.0);
+    }
+
+    public void HandleSplitterDragCompleted(double leftWidth, double rightWidth)
+    {
+        if (_host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        var total = leftWidth + rightWidth;
+        if (total > 10.0)
+        {
+            _host.ViewModel.WorkspaceLayout.SyncFromExternalViewState(
+                leftPaneWidthRatio: leftWidth / total,
+                persist: true);
+        }
+    }
+
+    public void HandleLeftTabSelectionChanged(int selectedIndex)
+    {
+        if (_host.IsClosingOrClosed || selectedIndex is < 0 or > 2)
+        {
+            return;
+        }
+
+        _host.ViewModel.WorkspaceLayout.SyncFromExternalViewState(
+            leftTab: (WorkspaceLeftTab)selectedIndex,
+            persist: true);
+        UpdateSessionRecoveryCheckpoint();
+    }
+
+    public void HandleRightTabSelectionChanged(int selectedIndex)
+    {
+        if (_host.IsClosingOrClosed || selectedIndex is < 0 or > 3)
+        {
+            return;
+        }
+
+        _host.ViewModel.WorkspaceLayout.SyncFromExternalViewState(
+            rightTab: (WorkspaceRightTab)selectedIndex,
+            persist: true);
+        UpdateSessionRecoveryCheckpoint();
+    }
+
+    public void HandleAssetSelectionChanged(bool isRefreshingFilterList)
+    {
+        if (_host.IsClosingOrClosed || isRefreshingFilterList)
+        {
+            return;
+        }
+
+        UpdateSessionRecoveryCheckpoint();
+    }
+
+    public IReadOnlyList<WorkspaceCommandBindingEntry> BuildWindowKeyBindings()
+    {
+        var viewModel = _host.ViewModel;
+        var pairs = new (string ActionId, ICommand Command)[]
+        {
+            (KeyboardShortcutActions.OpenProjectManager, viewModel.OpenProjectManagerCommand),
+            (KeyboardShortcutActions.OpenModdingHub, viewModel.OpenModdingHubCommand),
+            (KeyboardShortcutActions.OpenCommandPalette, viewModel.OpenCommandPaletteCommand),
+            (KeyboardShortcutActions.OpenCommandPaletteAlt, viewModel.OpenCommandPaletteCommand),
+            (KeyboardShortcutActions.GlobalSearch, viewModel.OpenGlobalSearchDialogCommand),
+            (KeyboardShortcutActions.ToggleBookmark, viewModel.ToggleSelectedAssetBookmarkCommand),
+            (KeyboardShortcutActions.OpenStructuredInspector, viewModel.OpenStructuredInspectorCommand),
+            (KeyboardShortcutActions.OpenStructuredEditWorkbench, viewModel.OpenStructuredEditWorkbenchCommand),
+            (KeyboardShortcutActions.ToggleTaskCenter, viewModel.ToggleTaskCenterCommand)
+        };
+
+        var result = new List<WorkspaceCommandBindingEntry>(pairs.Length);
+        for (var i = 0; i < pairs.Length; i++)
+        {
+            var gestureText = viewModel.KeyboardShortcuts.GetGesture(pairs[i].ActionId);
+            if (!string.IsNullOrWhiteSpace(gestureText))
+            {
+                result.Add(new WorkspaceCommandBindingEntry(pairs[i].ActionId, gestureText, pairs[i].Command));
+            }
+        }
+
+        return result;
+    }
+
+    public void SyncWindowKeyBindings()
+    {
+        _host.SyncKeyBindingsToView(BuildWindowKeyBindings());
+    }
+
+    public string GetCurrentProductivityProjectKey()
+    {
+        var candidate = _host.ViewModel.ProjectSession.ProjectFolderPath;
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            candidate = _host.ProjectContext?.Project?.ProjectRoot;
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            candidate = _host.GetCurrentCacheFolderPath();
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate) && _host.AssetsManager.assetsFileList.Count > 0)
+        {
+            candidate = _host.AssetsManager.assetsFileList[0]?.originalPath;
+        }
+
+        if (string.IsNullOrWhiteSpace(candidate))
+        {
+            return "default-workspace";
+        }
+
+        var trimmed = candidate.Trim();
+        try
+        {
+            var fullPath = Path.GetFullPath(trimmed);
+            return WorkspaceProductivityStore.NormalizeProjectKey(fullPath);
+        }
+        catch
+        {
+            return WorkspaceProductivityStore.NormalizeProjectKey(trimmed);
+        }
+    }
+
+    public bool IsAssetBookmarked(string? uniqueId)
+    {
+        if (string.IsNullOrWhiteSpace(uniqueId))
+        {
+            return false;
+        }
+
+        return _host.ProductivityStore.IsBookmarked(GetCurrentProductivityProjectKey(), uniqueId);
+    }
+
+    public void ToggleSelectedAssetBookmark()
+    {
+        if (_host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        var item = _host.GetBookmarkTargetAssetItem();
+        if (item == null)
+        {
+            _host.ReportStatus("Select an asset in the Asset List to toggle bookmark.");
+            return;
+        }
+
+        var uniqueId = ResolveCanonicalAssetUniqueId(item);
+        if (string.IsNullOrWhiteSpace(uniqueId))
+        {
+            _host.ReportStatus("Selected asset does not have a stable UniqueID to bookmark.");
+            return;
+        }
+
+        var projectKey = GetCurrentProductivityProjectKey();
+        var sourceFile = ResolveAssetSourceFileName(item);
+        var added = _host.ProductivityStore.ToggleBookmark(
+            projectKey,
+            uniqueId,
+            item.Name,
+            item.DisplayType,
+            sourceFile,
+            item.PathID,
+            item.Container);
+
+        _host.ReportStatus(added
+            ? $"Bookmarked {item.DisplayType}: {item.Name}"
+            : $"Removed bookmark: {item.Name}");
+    }
+
+    public void RecordRecentAssetSelection(AssetItem? item)
+    {
+        if (item == null || _host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        var uniqueId = ResolveCanonicalAssetUniqueId(item);
+        if (string.IsNullOrWhiteSpace(uniqueId))
+        {
+            return;
+        }
+
+        var projectKey = GetCurrentProductivityProjectKey();
+        var sourceFile = ResolveAssetSourceFileName(item);
+        _host.ProductivityStore.RecordRecentAsset(
+            projectKey,
+            uniqueId,
+            item.Name,
+            item.DisplayType,
+            sourceFile,
+            item.PathID,
+            item.Container);
+    }
+
+    public SavedFilterQueryEntry SaveCurrentAssetListFilterQuery(string? name = null, bool globalScope = false)
+    {
+        var projectKey = globalScope ? string.Empty : GetCurrentProductivityProjectKey();
+        var queryText = _host.GetCurrentSearchBoxText().Trim();
+        var typeFilter = FormatActiveTypeFilterString(_host.GetSelectedFilterTypes());
+
+        var resolvedName = string.IsNullOrWhiteSpace(name)
+            ? BuildDefaultSavedFilterName(queryText, typeFilter)
+            : name.Trim();
+
+        var saved = _host.ProductivityStore.SaveFilterQuery(new SavedFilterQueryEntry
+        {
+            Name = resolvedName,
+            ProjectKey = projectKey,
+            QueryText = queryText,
+            TypeFilter = typeFilter
+        });
+
+        _host.ReportStatus($"Saved filter query: {saved.Name}");
+        return saved;
+    }
+
+    public CommandPaletteViewModel CreateCommandPaletteViewModel(
+        string initialQuery,
+        bool includeWorkspaceCommands,
+        out string projectKey)
+    {
+        projectKey = GetCurrentProductivityProjectKey();
+        var viewModel = _host.ViewModel;
+        var commands = new List<CommandPaletteCommandDescriptor>(BuildCommandPaletteCommands(projectKey));
+        if (includeWorkspaceCommands)
+        {
+            commands.AddRange(CommandPaletteViewModel.BuildWorkspaceCommands(
+                viewModel.WorkspaceLayout,
+                viewModel.TaskCenter,
+                viewModel.SessionRecovery,
+                viewModel.Localization,
+                viewModel.KeyboardShortcuts));
+        }
+
+        var modifiedTargets = SnapshotModifiedAssetTargets();
+        var assetSource = BuildCommandPaletteAssetSource(modifiedTargets);
+
+        return includeWorkspaceCommands
+            ? new CommandPaletteViewModel(
+                commands: commands,
+                assets: null,
+                store: _host.ProductivityStore,
+                projectKey: projectKey,
+                bookmarks: null,
+                recentAssets: null,
+                savedFilters: null,
+                assetSource: assetSource,
+                initialQuery: initialQuery,
+                shortcutRegistry: viewModel.KeyboardShortcuts,
+                localization: viewModel.LocalizationService)
+            : new CommandPaletteViewModel(
+                commands: commands,
+                assets: null,
+                store: _host.ProductivityStore,
+                projectKey: projectKey,
+                bookmarks: null,
+                recentAssets: null,
+                savedFilters: null,
+                assetSource: assetSource,
+                initialQuery: initialQuery);
+    }
+
+    public async Task DispatchCommandPaletteSelectionAsync(CommandPaletteSelectionResult selection, string projectKey)
+    {
+        ArgumentNullException.ThrowIfNull(selection);
+
+        switch (selection.Kind)
+        {
+            case CommandPaletteResultKind.ExecutedCommand when selection.Command?.ExecuteAsync != null:
+                try
+                {
+                    await selection.Command.ExecuteAsync();
+                }
+                catch (Exception ex)
+                {
+                    _host.LogError($"Command '{selection.Command.Title}' failed: {ex.Message}");
+                    _host.ReportStatus($"Command failed: {selection.Command.Title}");
+                }
+                break;
+
+            case CommandPaletteResultKind.NavigateToAsset when selection.Asset != null:
+            {
+                var asset = selection.Asset;
+                var referenceItem = new AssetReferenceItem
+                {
+                    AssetUniqueId = asset.UniqueId,
+                    Name = asset.Name,
+                    AssetType = asset.AssetType,
+                    TypeName = asset.TypeName,
+                    Relation = "Quick Search",
+                    PathId = asset.PathId,
+                    SerializedFileName = asset.SourceFile,
+                    Direction = AssetReferenceDirection.ReferencedBy
+                };
+
+                await _host.NavigateToReferencedAssetAsync(referenceItem, recordHistory: true);
+
+                if (!string.IsNullOrWhiteSpace(asset.UniqueId))
+                {
+                    _host.ProductivityStore.RecordRecentAsset(
+                        projectKey,
+                        asset.UniqueId,
+                        asset.Name,
+                        asset.TypeName,
+                        asset.SourceFile,
+                        asset.PathId,
+                        asset.Container);
+                }
+                break;
+            }
+
+            case CommandPaletteResultKind.ApplySavedFilter when selection.SavedFilter != null:
+                ApplySavedFilterQueryToAssetList(selection.SavedFilter);
+                break;
+        }
+    }
+
+    public void ApplySavedFilterQueryToAssetList(SavedFilterQueryEntry? query)
+    {
+        if (query == null || _host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        _host.PrioritizeUserInteraction();
+        _host.ApplyTabIndicesToView(leftTabIndex: 1, rightTabIndex: null);
+
+        var viewModel = _host.ViewModel;
+        viewModel.AssetList.ClearClassFilterOverride();
+
+        var parsedTypes = ParseSavedTypeFilter(query.TypeFilter);
+        _host.ApplyTypeFilterSelection(parsedTypes);
+
+        var searchText = query.QueryText?.Trim() ?? string.Empty;
+        viewModel.AssetList.SearchText = searchText;
+        _host.ApplySearchBoxTextToView(searchText, cancelDebounce: true);
+
+        var spec = AssetAdvancedFilterEngine.FromSavedQuery(query);
+        var parsedQuery = spec.GetParsed();
+        var needsAdvancedEngine = query.FavoritesOnly
+            || query.ModifiedOnly
+            || query.UseRegex
+            || query.MinByteSize.HasValue
+            || query.MaxByteSize.HasValue
+            || !string.IsNullOrWhiteSpace(query.ContainerFilter)
+            || parsedQuery.HasStructuredTokens;
+
+        if (!needsAdvancedEngine)
+        {
+            _ = _host.FilterAssetListAsync(CancellationToken.None);
+            _host.ReportStatus($"Applied saved filter: {query.Name}");
+            return;
+        }
+
+        if (parsedQuery.HasError)
+        {
+            _host.ReportStatus($"Saved filter '{query.Name}' error: {parsedQuery.DiagnosticError}");
+            return;
+        }
+
+        _ = ApplyAdvancedSavedFilterQueryAsync(query, spec);
+    }
+
+    public async Task<bool> TryApplyAdvancedInlineAssetListFilterAsync(string? rawSearchText, CancellationToken token)
+    {
+        if (string.IsNullOrWhiteSpace(rawSearchText))
+        {
+            return false;
+        }
+
+        var parsed = AssetAdvancedFilterEngine.Parse(rawSearchText);
+        if (!parsed.HasStructuredTokens)
+        {
+            return false;
+        }
+
+        if (parsed.HasError)
+        {
+            _host.ReportStatus($"Filter syntax error: {parsed.DiagnosticError}");
+            return true;
+        }
+
+        var activeTypeNames = FormatActiveTypeFilterString(_host.GetSelectedFilterTypes());
+        var inlineQuery = new SavedFilterQueryEntry
+        {
+            Name = rawSearchText.Trim(),
+            QueryText = rawSearchText.Trim(),
+            TypeFilter = activeTypeNames
+        };
+        var spec = AssetAdvancedFilterEngine.FromSavedQuery(inlineQuery);
+        token.ThrowIfCancellationRequested();
+        await ApplyAdvancedSavedFilterQueryAsync(inlineQuery, spec);
+        return true;
+    }
+
+    public async Task ApplyAdvancedSavedFilterQueryAsync(SavedFilterQueryEntry query, AssetAdvancedFilterSpec spec)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ArgumentNullException.ThrowIfNull(spec);
+
+        try
+        {
+            var projectKey = GetCurrentProductivityProjectKey();
+            var bookmarkedIds = _host.ProductivityStore.GetBookmarkedUniqueIds(projectKey);
+            var modifiedTargets = SnapshotModifiedAssetTargets();
+
+            if (_host.IsArenaAssetListMode)
+            {
+                var arena = _host.AssetsManager.ProjectIndex.Arena;
+                var exportableIndices = _host.SnapshotExportableArenaIndices();
+
+                var matchedIndices = await Task.Run(() =>
+                {
+                    var matched = new List<int>(Math.Min(exportableIndices.Length, 1024));
+                    for (var i = 0; i < exportableIndices.Length; i++)
+                    {
+                        var arenaIndex = exportableIndices[i];
+                        var uniqueId = arena.GetUniqueId(arenaIndex);
+                        var type = arena.GetType(arenaIndex);
+                        var sourceFile = arena.GetSerializedFileName(arenaIndex);
+                        var pathId = arena.GetPathId(arenaIndex);
+
+                        var target = new AssetFilterTarget(
+                            UniqueId: uniqueId,
+                            Name: arena.GetName(arenaIndex),
+                            TypeName: AssetItem.GetCachedTypeString(type),
+                            SourceFile: sourceFile,
+                            Container: arena.GetContainer(arenaIndex),
+                            PathId: pathId,
+                            ByteSize: arena.GetByteSize(arenaIndex),
+                            IsBookmarked: bookmarkedIds.Contains(uniqueId),
+                            IsModified: IsAssetModified(modifiedTargets, sourceFile, pathId));
+
+                        if (AssetAdvancedFilterEngine.Matches(spec, target))
+                        {
+                            matched.Add(arenaIndex);
+                        }
+                    }
+
+                    return matched.ToArray();
+                });
+
+                if (_host.IsClosingOrClosed)
+                {
+                    return;
+                }
+
+                _host.ApplyFilteredArenaIndices(matchedIndices);
+                _host.ReportStatus($"Applied saved filter '{query.Name}': {matchedIndices.Length:N0} matching asset(s).");
+                return;
+            }
+
+            var eagerSnapshot = _host.EagerExportableAssets.ToList();
+            var filteredEager = await Task.Run(() =>
+            {
+                var matched = new List<AssetItem>(Math.Min(eagerSnapshot.Count, 1024));
+                for (var i = 0; i < eagerSnapshot.Count; i++)
+                {
+                    var item = eagerSnapshot[i];
+                    var uniqueId = ResolveCanonicalAssetUniqueId(item);
+                    var sourceFile = ResolveAssetSourceFileName(item);
+                    var target = new AssetFilterTarget(
+                        UniqueId: uniqueId,
+                        Name: item.Name,
+                        TypeName: item.TypeString,
+                        SourceFile: sourceFile,
+                        Container: item.Container,
+                        PathId: item.PathID,
+                        ByteSize: item.FullSize > 0 ? item.FullSize : item.Size,
+                        IsBookmarked: bookmarkedIds.Contains(uniqueId),
+                        IsModified: IsAssetModified(modifiedTargets, sourceFile, item.PathID));
+
+                    if (AssetAdvancedFilterEngine.Matches(spec, target))
+                    {
+                        matched.Add(item);
+                    }
+                }
+
+                return matched;
+            });
+
+            if (_host.IsClosingOrClosed)
+            {
+                return;
+            }
+
+            _host.ApplyFilteredEagerAssets(filteredEager);
+            _host.ReportStatus($"Applied saved filter '{query.Name}': {filteredEager.Count:N0} matching asset(s).");
+        }
+        catch (Exception ex)
+        {
+            _host.LogError($"Failed to apply saved filter '{query.Name}': {ex.Message}");
+            _host.ReportStatus($"Failed to apply saved filter '{query.Name}'.");
+        }
+    }
+
+    public ICommandPaletteAssetSource BuildCommandPaletteAssetSource(HashSet<(string FileKey, long PathId)> modifiedTargets)
+    {
+        ArgumentNullException.ThrowIfNull(modifiedTargets);
+
+        var projectIndex = _host.AssetsManager.ProjectIndex;
+        if (_host.IsArenaAssetListMode && projectIndex.Count > 0)
+        {
+            var exportableIndices = _host.SnapshotExportableArenaIndices();
+            return new ArenaCommandPaletteAssetSource(projectIndex.Arena, exportableIndices, modifiedTargets);
+        }
+
+        var eager = _host.EagerExportableAssets;
+        if (eager.Count == 0 && projectIndex.Count > 0)
+        {
+            return new ArenaCommandPaletteAssetSource(projectIndex.Arena, exportableIndices: null, modifiedTargets);
+        }
+
+        var descriptors = new List<CommandPaletteAssetDescriptor>(eager.Count);
+        for (var i = 0; i < eager.Count; i++)
+        {
+            var item = eager[i];
+            var uniqueId = ResolveCanonicalAssetUniqueId(item);
+            var sourceFile = ResolveAssetSourceFileName(item);
+            descriptors.Add(new CommandPaletteAssetDescriptor
+            {
+                UniqueId = uniqueId,
+                Name = item.Name,
+                TypeName = item.TypeString,
+                AssetType = item.Type,
+                SourceFile = sourceFile,
+                Container = item.Container,
+                PathId = item.PathID,
+                ByteSize = item.FullSize > 0 ? item.FullSize : item.Size,
+                IsModified = IsAssetModified(modifiedTargets, sourceFile, item.PathID)
+            });
+        }
+
+        return new ListCommandPaletteAssetSource(descriptors);
+    }
+
+    public IReadOnlyList<CommandPaletteCommandDescriptor> BuildCommandPaletteCommands(string projectKey)
+    {
+        var viewModel = _host.ViewModel;
+        var handlers = viewModel.CommandHandlers;
+
+        return new List<CommandPaletteCommandDescriptor>
+        {
+            new()
+            {
+                Id = "search.global",
+                Title = "Global Project Search",
+                Category = "Search",
+                Description = "Search across indexed assets, GUIDs, PathIDs, and TextAsset contents",
+                ShortcutHint = "Ctrl+Shift+F",
+                Keywords = "find query textasset guid pathid",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenGlobalSearchDialogAsync)
+            },
+            new()
+            {
+                Id = "search.usage-graph",
+                Title = "Query Selected Asset Usage Graph",
+                Category = "Analysis",
+                Description = "Inspect semantic references and reverse usage for the selected asset",
+                Keywords = "references dependencies shader material mesh",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.QuerySelectedAssetGraphUsageAsync)
+            },
+            new()
+            {
+                Id = "tools.build-diff",
+                Title = "Build Diff / Version Comparison",
+                Category = "Analysis",
+                Description = "Compare assets between two builds or snapshots",
+                Keywords = "compare diff delta changes",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenBuildDiffDialogAsync)
+            },
+            new()
+            {
+                Id = "tools.external-middleware",
+                Title = "External Middleware Browser",
+                Category = "Tools",
+                Description = "Inspect external audio banks, video media, and middleware packages",
+                Keywords = "wwise fmod criware usm bnk awb media",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenExternalMiddlewareAsync)
+            },
+            new()
+            {
+                Id = "tools.modding-hub",
+                Title = "Modding Hub & Restore Manager",
+                Category = "Modding",
+                Description = "Manage applied .asmod packages, backups, batch queue, and 1-click restore",
+                ShortcutHint = "Ctrl+Shift+M",
+                Keywords = "mod patch backup restore queue history",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenModdingHubAsync)
+            },
+            new()
+            {
+                Id = "tools.structured-edit-workbench",
+                Title = "Structured Edit & Transaction Workbench",
+                Category = "Modding",
+                Description = "Stage TypeTree/Transform edits, repack bundles safely with WAL journals, and run round-trip verification",
+                ShortcutHint = "Ctrl+Shift+E",
+                Keywords = "transaction repack verify roundtrip edit field transform journal rollback",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenStructuredEditWorkbenchAsync)
+            },
+            new()
+            {
+                Id = "tools.structured-inspector",
+                Title = "Structured Object & Component Inspector",
+                Category = "Inspection",
+                Description = "Inspect multi-component GameObjects/assets with field search, clickable PPtr links, copy paths, and JSON/CSV export",
+                ShortcutHint = "Ctrl+Shift+I",
+                Keywords = "inspector component monobehaviour pptr field path csv json",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenStructuredInspectorAsync)
+            },
+            new()
+            {
+                Id = "tools.export-sanitized-diagnostics",
+                Title = "Export Sanitized Diagnostic Report",
+                Category = "Diagnostics",
+                Description = "Export shareable JSON or text error/diagnostic report with personal paths, machine names, and secrets redacted",
+                Keywords = "bug report crash log sanitize redact diagnostic export",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.ExportSanitizedDiagnosticReportAsync)
+            },
+            new()
+            {
+                Id = "tools.plugin-manager",
+                Title = "Plugin Manager",
+                Category = "Tools",
+                Description = "Inspect and manage installed AssetStudio plugins and analyzers",
+                Keywords = "extensions analyzer plugin",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenPluginManagerAsync)
+            },
+            new()
+            {
+                Id = "tools.animator-graph",
+                Title = "Animator Graph Viewer",
+                Category = "Analysis",
+                Description = "Inspect AnimatorController states, layers, and clip overrides",
+                Keywords = "animation state machine controller clip",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenAnimatorGraphDialogAsync)
+            },
+            new()
+            {
+                Id = "preview.scene3d",
+                Title = "Open Full Scene 3D Preview",
+                Category = "Preview",
+                Description = "Render the selected scene or hierarchy in the interactive 3D viewport",
+                Keywords = "viewport 3d mesh camera",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenFullScene3DPreviewAsync)
+            },
+            new()
+            {
+                Id = "preview.live2d",
+                Title = "Open Live2D Interactive Preview",
+                Category = "Preview",
+                Description = "Preview detected Live2D moc3 models, motions, and expressions",
+                Keywords = "moc3 cubism 2d animation",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenLive2DInteractivePreviewAsync)
+            },
+            new()
+            {
+                Id = "workspace.toggle-bookmark",
+                Title = "Toggle Bookmark on Selected Asset",
+                Category = "Workspace",
+                Description = "Star or unstar the currently selected asset in the Asset List",
+                ShortcutHint = "Ctrl+D",
+                Keywords = "favorite star pin bookmark",
+                ExecuteAsync = () =>
+                {
+                    ToggleSelectedAssetBookmark();
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "workspace.save-current-filter",
+                Title = "Save Current Asset List Filter",
+                Category = "Workspace",
+                Description = "Save the active Asset List search text and type filter for quick reuse",
+                Keywords = "preset filter query save",
+                ExecuteAsync = () =>
+                {
+                    SaveCurrentAssetListFilterQuery();
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "workspace.clear-filters",
+                Title = "Clear Asset List Filters",
+                Category = "Workspace",
+                Description = "Reset Asset List search box and type filters to show all assets",
+                Keywords = "reset search filter show all",
+                ExecuteAsync = _host.ClearAssetListFiltersForNavigationAsync
+            },
+            new()
+            {
+                Id = "workspace.clear-recent",
+                Title = "Clear Recent Assets History",
+                Category = "Workspace",
+                Description = "Clear the recent assets list for the current project",
+                Keywords = "history recent clean",
+                ExecuteAsync = () =>
+                {
+                    var removed = _host.ProductivityStore.ClearRecentAssets(projectKey);
+                    _host.ReportStatus($"Cleared {removed} recent asset history entry(ies).");
+                    return Task.CompletedTask;
+                }
+            },
+            new()
+            {
+                Id = "navigation.back",
+                Title = "Navigate Back",
+                Category = "Navigation",
+                Description = "Jump to the previous asset in navigation history",
+                ShortcutHint = "Alt+Left",
+                Keywords = "history previous back",
+                CanExecute = () => viewModel.NavigateBackCommand.CanExecute(),
+                ExecuteAsync = _host.NavigateBackHistoryAsync
+            },
+            new()
+            {
+                Id = "navigation.forward",
+                Title = "Navigate Forward",
+                Category = "Navigation",
+                Description = "Jump to the next asset in navigation history",
+                ShortcutHint = "Alt+Right",
+                Keywords = "history next forward",
+                CanExecute = () => viewModel.NavigateForwardCommand.CanExecute(),
+                ExecuteAsync = _host.NavigateForwardHistoryAsync
+            },
+            new()
+            {
+                Id = "file.load-folder",
+                Title = "Load Folder (Lazy Indexed)",
+                Category = "File",
+                Description = "Open a Unity game or asset folder using lazy indexing",
+                Keywords = "open project directory folder",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.LoadFolderAsync)
+            },
+            new()
+            {
+                Id = "file.load-file",
+                Title = "Load File",
+                Category = "File",
+                Description = "Open one or more individual Unity asset or bundle files",
+                Keywords = "open bundle assets file",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.LoadFileAsync)
+            },
+            new()
+            {
+                Id = "file.project-manager",
+                Title = "Open Project Manager",
+                Category = "File",
+                Description = "Return to the Project Manager hub",
+                Keywords = "projects switch workspace",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenProjectManagerAsync)
+            },
+            new()
+            {
+                Id = "export.selected",
+                Title = "Export Selected Assets",
+                Category = "Export",
+                Description = "Convert and export currently selected assets",
+                Keywords = "extract save selected",
+                ExecuteAsync = _host.ExportSelectedAssetsAsync
+            },
+            new()
+            {
+                Id = "export.filtered",
+                Title = "Export Filtered Assets",
+                Category = "Export",
+                Description = "Convert and export all assets matching the current Asset List filter",
+                Keywords = "extract save filtered",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.ExportFilteredAssetsAsync)
+            },
+            new()
+            {
+                Id = "options.export-options",
+                Title = "Export Options",
+                Category = "Options",
+                Description = "Configure asset conversion and export settings",
+                Keywords = "settings preferences fbx png wav",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.ShowExportOptionsAsync)
+            },
+            new()
+            {
+                Id = "options.decryption",
+                Title = "Decryption & Custom Header Settings",
+                Category = "Options",
+                Description = "Configure bundle decryption keys and profiles",
+                Keywords = "xor key decrypt header profile",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.OpenDecryptionSettingsAsync)
+            },
+            new()
+            {
+                Id = "options.clear-cache",
+                Title = "Clear Project Cache",
+                Category = "Options",
+                Description = "Clear cached index, preview thumbnails, and geometry caches for this project",
+                Keywords = "sqlite cache reset disk",
+                ExecuteAsync = WrapAsyncHandler(() => handlers.ClearProjectCacheAsync)
+            }
+        };
+    }
+
+    public static string FormatKeyGesture(string? rawKeyToken, bool ctrl, bool alt, bool shift, bool meta)
+    {
+        var keyToken = KeyboardShortcutRegistry.NormalizeKeyToken(rawKeyToken);
+        if (string.IsNullOrEmpty(keyToken))
+        {
+            return string.Empty;
+        }
+
+        var normalized = new NormalizedKeyGesture(
+            Ctrl: ctrl,
+            Alt: alt,
+            Shift: shift,
+            Meta: meta,
+            Key: keyToken);
+        return normalized.Format();
+    }
+
+    public bool TryHandleKeyGesture(string? gesture)
+    {
+        if (string.IsNullOrEmpty(gesture))
+        {
+            return false;
+        }
+
+        var resolvedAction = _host.ViewModel.KeyboardShortcuts.ResolvePrimaryActionForGesture(gesture);
+        return !string.IsNullOrEmpty(resolvedAction) && TryDispatchShortcutAction(resolvedAction);
+    }
+
+    public bool TryDispatchShortcutAction(string actionId)
+    {
+        var viewModel = _host.ViewModel;
+
+        switch (actionId)
+        {
+            case KeyboardShortcutActions.OpenCommandPalette:
+            case KeyboardShortcutActions.OpenCommandPaletteAlt:
+                return TryExecuteCommand(viewModel.OpenCommandPaletteCommand);
+
+            case KeyboardShortcutActions.GlobalSearch:
+                return TryExecuteCommand(viewModel.OpenGlobalSearchDialogCommand);
+
+            case KeyboardShortcutActions.ToggleTaskCenter:
+                return TryExecuteCommand(viewModel.ToggleTaskCenterCommand);
+
+            case KeyboardShortcutActions.CancelActiveTask:
+                return TryExecuteCommand(viewModel.CancelActiveTaskCommand);
+
+            case KeyboardShortcutActions.SwitchWorkspaceInspection:
+                viewModel.SwitchWorkspaceActivityCommand.Execute(WorkspaceActivityKind.Inspection);
+                return true;
+
+            case KeyboardShortcutActions.SwitchWorkspaceEditing:
+                viewModel.SwitchWorkspaceActivityCommand.Execute(WorkspaceActivityKind.Editing);
+                return true;
+
+            case KeyboardShortcutActions.SwitchWorkspaceComparison:
+                viewModel.SwitchWorkspaceActivityCommand.Execute(WorkspaceActivityKind.Comparison);
+                return true;
+
+            case KeyboardShortcutActions.SwitchWorkspaceReconstruction:
+                viewModel.SwitchWorkspaceActivityCommand.Execute(WorkspaceActivityKind.Reconstruction);
+                return true;
+
+            case KeyboardShortcutActions.ResetWorkspaceLayout:
+                return TryExecuteCommand(viewModel.ResetWorkspaceLayoutCommand);
+
+            case KeyboardShortcutActions.FocusSearch:
+                return FocusActiveSearchBox();
+
+            case KeyboardShortcutActions.FocusNavigation:
+                return FocusNavigationRegion();
+
+            case KeyboardShortcutActions.FocusPreview:
+                return FocusPreviewRegion();
+
+            case KeyboardShortcutActions.CycleLandmarkForward:
+                return CycleLandmarkFocus(reverse: false);
+
+            case KeyboardShortcutActions.CycleLandmarkBackward:
+                return CycleLandmarkFocus(reverse: true);
+
+            case KeyboardShortcutActions.ToggleBookmark:
+                return TryExecuteCommand(viewModel.ToggleSelectedAssetBookmarkCommand);
+
+            case KeyboardShortcutActions.OpenStructuredInspector:
+                return TryExecuteCommand(viewModel.OpenStructuredInspectorCommand);
+
+            case KeyboardShortcutActions.OpenStructuredEditWorkbench:
+                return TryExecuteCommand(viewModel.OpenStructuredEditWorkbenchCommand);
+
+            case KeyboardShortcutActions.OpenModdingHub:
+                return TryExecuteCommand(viewModel.OpenModdingHubCommand);
+
+            case KeyboardShortcutActions.OpenProjectManager:
+                return TryExecuteCommand(viewModel.OpenProjectManagerCommand);
+
+            case KeyboardShortcutActions.NavigateBack:
+                return TryExecuteCommand(viewModel.NavigateBackCommand);
+
+            case KeyboardShortcutActions.NavigateForward:
+                return TryExecuteCommand(viewModel.NavigateForwardCommand);
+
+            case KeyboardShortcutActions.NewWorkspaceTab:
+                return TryExecuteCommand(viewModel.OpenNewWorkspaceTabCommand);
+
+            case KeyboardShortcutActions.CloseActiveWorkspaceTab:
+                if (viewModel.CloseActiveWorkspaceTabCommand.CanExecute())
+                {
+                    viewModel.CloseActiveWorkspaceTabCommand.Execute();
+                    return true;
+                }
+
+                if (viewModel.WorkspaceTabs.TabCount > 1 && viewModel.WorkspaceTabs.ActiveTab?.IsPinned == true)
+                {
+                    _host.ReportStatus(viewModel.Localization.GetString("WorkspaceTabs.TabPinnedCannotClose"));
+                    return true;
+                }
+
+                return false;
+
+            case KeyboardShortcutActions.NextWorkspaceTab:
+                return TryExecuteCommand(viewModel.ActivateNextWorkspaceTabCommand);
+
+            case KeyboardShortcutActions.PreviousWorkspaceTab:
+                return TryExecuteCommand(viewModel.ActivatePreviousWorkspaceTabCommand);
+
+            case KeyboardShortcutActions.ReopenClosedWorkspaceTab:
+                return TryExecuteCommand(viewModel.ReopenLastClosedWorkspaceTabCommand);
+
+            default:
+                return false;
+        }
+    }
+
+    public bool TryHandlePreviewContextShortcut(
+        string? rawKeyName,
+        bool isControlOnly,
+        bool isGlPreviewVisible,
+        bool glHasLoadedTextures,
+        bool hasTexturePreview)
+    {
+        if (!isControlOnly || string.IsNullOrEmpty(rawKeyName))
+        {
+            return false;
+        }
+
+        var viewModel = _host.ViewModel;
+
+        if (isGlPreviewVisible)
+        {
+            switch (rawKeyName)
+            {
+                case "W":
+                    viewModel.CycleWireframeModeCommand.Execute();
+                    return true;
+
+                case "S":
+                    if (glHasLoadedTextures)
+                    {
+                        viewModel.MeshPreview.UseTextures = !viewModel.MeshPreview.UseTextures;
+                    }
+                    else
+                    {
+                        viewModel.ToggleShadeModeCommand.Execute();
+                    }
+
+                    return true;
+
+                case "N":
+                    viewModel.ToggleNormalModeCommand.Execute();
+                    return true;
+
+                case "B":
+                    if (viewModel.MeshPreview.IsBoneControlsVisible)
+                    {
+                        viewModel.ToggleShowSkeletonCommand.Execute();
+                        return true;
+                    }
+
+                    break;
+            }
+        }
+
+        if (hasTexturePreview)
+        {
+            switch (rawKeyName)
+            {
+                case "R":
+                    viewModel.ToggleTextureChannelCommand.Execute(PreviewChannelMask.Red);
+                    return true;
+
+                case "G":
+                    viewModel.ToggleTextureChannelCommand.Execute(PreviewChannelMask.Green);
+                    return true;
+
+                case "B":
+                    viewModel.ToggleTextureChannelCommand.Execute(PreviewChannelMask.Blue);
+                    return true;
+
+                case "A":
+                    viewModel.ToggleTextureChannelCommand.Execute(PreviewChannelMask.Alpha);
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    public bool FocusActiveSearchBox()
+    {
+        if (!_host.ViewModel.WorkspaceLayout.ShowLeftPane)
+        {
+            _host.ViewModel.WorkspaceLayout.ShowLeftPane = true;
+        }
+
+        if (_host.FocusSearchBox())
+        {
+            _currentLandmarkIndex = 0;
+            return true;
+        }
+
+        return false;
+    }
+
+    public bool FocusNavigationRegion()
+    {
+        if (!_host.ViewModel.WorkspaceLayout.ShowLeftPane)
+        {
+            _host.ViewModel.WorkspaceLayout.ShowLeftPane = true;
+        }
+
+        _currentLandmarkIndex = 0;
+        return _host.FocusNavigationRegion();
+    }
+
+    public bool FocusPreviewRegion()
+    {
+        _currentLandmarkIndex = 1;
+        return _host.FocusPreviewRegion();
+    }
+
+    public bool FocusTaskCenterRegion()
+    {
+        _currentLandmarkIndex = 2;
+        return _host.FocusTaskCenterRegion();
+    }
+
+    public bool CycleLandmarkFocus(bool reverse)
+    {
+        _currentLandmarkIndex = reverse
+            ? (_currentLandmarkIndex + LandmarkCount - 1) % LandmarkCount
+            : (_currentLandmarkIndex + 1) % LandmarkCount;
+
+        return _currentLandmarkIndex switch
+        {
+            0 => FocusNavigationRegion(),
+            1 => FocusPreviewRegion(),
+            _ => FocusTaskCenterRegion()
+        };
+    }
+
+    public static string ResolveCanonicalAssetUniqueId(AssetItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+
+        if (item.Handle != null && !string.IsNullOrWhiteSpace(item.Handle.UniqueID))
+        {
+            return item.Handle.UniqueID;
+        }
+
+        if (item.SourceFile != null)
+        {
+            return AssetHandle.BuildUniqueID(item.SourceFile, item.PathID);
+        }
+
+        return item.UniqueID ?? string.Empty;
+    }
+
+    public static string ResolveAssetSourceFileName(AssetItem item)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+
+        if (!string.IsNullOrWhiteSpace(item.Handle?.SerializedFileName))
+        {
+            return item.Handle.SerializedFileName;
+        }
+
+        return item.SourceFile?.fileName ?? string.Empty;
+    }
+
+    public static HashSet<ClassIDType> ParseSavedTypeFilter(string? rawTypeFilter)
+    {
+        var result = new HashSet<ClassIDType>();
+        if (string.IsNullOrWhiteSpace(rawTypeFilter))
+        {
+            return result;
+        }
+
+        var trimmed = rawTypeFilter.Trim();
+        if (string.Equals(trimmed, "All Types", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "All", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, "*", StringComparison.Ordinal))
+        {
+            return result;
+        }
+
+        var parts = trimmed.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        foreach (var part in parts)
+        {
+            if (Enum.TryParse<ClassIDType>(part, ignoreCase: true, out var classId))
+            {
+                result.Add(classId);
+            }
+        }
+
+        return result;
+    }
+
+    public static string BuildDefaultSavedFilterName(string queryText, string typeFilter)
+    {
+        if (!string.IsNullOrWhiteSpace(typeFilter) && !string.IsNullOrWhiteSpace(queryText))
+        {
+            return $"{typeFilter}: {queryText}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(queryText))
+        {
+            return queryText;
+        }
+
+        if (!string.IsNullOrWhiteSpace(typeFilter))
+        {
+            return $"Type: {typeFilter}";
+        }
+
+        return $"Filter {DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}";
+    }
+
+    public static HashSet<(string FileKey, long PathId)> SnapshotModifiedAssetTargets()
+    {
+        var set = new HashSet<(string FileKey, long PathId)>();
+        var queued = ModBatchQueueService.Default.GetSnapshot();
+        for (var i = 0; i < queued.Count; i++)
+        {
+            var entry = queued[i];
+            if (!string.IsNullOrWhiteSpace(entry.SerializedEntryName))
+            {
+                set.Add((AssetIndexArena.NormalizeSerializedFileName(entry.SerializedEntryName).ToLowerInvariant(), entry.PathId));
+            }
+
+            var leaf = Path.GetFileName(entry.SourceFilePath);
+            if (!string.IsNullOrWhiteSpace(leaf))
+            {
+                set.Add((AssetIndexArena.NormalizeSerializedFileName(leaf).ToLowerInvariant(), entry.PathId));
+            }
+        }
+
+        return set;
+    }
+
+    public static bool IsAssetModified(HashSet<(string FileKey, long PathId)> modifiedTargets, string? sourceFile, long pathId)
+    {
+        if (modifiedTargets.Count == 0 || string.IsNullOrWhiteSpace(sourceFile))
+        {
+            return false;
+        }
+
+        var normalized = AssetIndexArena.NormalizeSerializedFileName(sourceFile).ToLowerInvariant();
+        return modifiedTargets.Contains((normalized, pathId));
+    }
+
+    private void OnWorkspaceLayoutApplied(WorkspaceLayoutPreset preset)
+    {
+        if (_host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        _host.ApplyLayoutPresetToView(preset, applyTabs: true);
+        UpdateSessionRecoveryCheckpoint();
+    }
+
+    private void OnWorkspaceLayoutPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (_host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        if (e.PropertyName is nameof(WorkspaceLayoutViewModel.ShowLeftPane)
+            or nameof(WorkspaceLayoutViewModel.LeftPaneWidthRatio))
+        {
+            var layout = _host.ViewModel.WorkspaceLayout;
+            _host.ApplySplitColumnsToView(ComputeSplitLayout(layout.ShowLeftPane, layout.LeftPaneWidthRatio));
+        }
+    }
+
+    private void OnPreferredCultureOptionChanged(string culture)
+    {
+        if (_host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        _host.AppSettings.PreferredCulture = culture;
+        _host.SaveAppSettings();
+    }
+
+    private void OnKeyboardShortcutsRegistryChanged()
+    {
+        if (_host.IsClosingOrClosed)
+        {
+            return;
+        }
+
+        _host.ViewModel.KeyboardShortcuts.ApplyToSettings(_host.AppSettings);
+        _host.SaveAppSettings();
+        SyncWindowKeyBindings();
+    }
+
+    private static string FormatActiveTypeFilterString(IReadOnlyList<ClassIDType> selectedTypes)
+    {
+        if (selectedTypes == null || selectedTypes.Count == 0)
+        {
+            return string.Empty;
+        }
+
+        var names = selectedTypes
+            .Select(static type => type.ToString())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return names.Length > 0 ? string.Join(", ", names) : string.Empty;
+    }
+
+    private static Func<Task> WrapAsyncHandler(Func<Func<Task>?> handlerProvider)
+        => () => handlerProvider()?.Invoke() ?? Task.CompletedTask;
+
+    private static bool TryExecuteCommand(ICommand command)
+    {
+        if (command.CanExecute(null))
+        {
+            command.Execute(null);
+            return true;
+        }
+
+        return false;
+    }
+
+    private sealed class ArenaCommandPaletteAssetSource : ICommandPaletteAssetSource
+    {
+        private readonly AssetIndexArena _arena;
+        private readonly int[]? _exportableIndices;
+        private readonly HashSet<(string FileKey, long PathId)> _modifiedTargets;
+
+        public ArenaCommandPaletteAssetSource(
+            AssetIndexArena arena,
+            int[]? exportableIndices,
+            HashSet<(string FileKey, long PathId)> modifiedTargets)
+        {
+            _arena = arena;
+            _exportableIndices = exportableIndices is { Length: > 0 } ? exportableIndices : null;
+            _modifiedTargets = modifiedTargets;
+        }
+
+        public int Count => _exportableIndices?.Length ?? _arena.Count;
+
+        private int MapIndex(int index) => _exportableIndices != null ? _exportableIndices[index] : index;
+
+        public string GetName(int index) => _arena.GetName(MapIndex(index));
+
+        public string GetTypeName(int index) => AssetItem.GetCachedTypeString(_arena.GetType(MapIndex(index)));
+
+        public string GetSourceFile(int index) => _arena.GetSerializedFileName(MapIndex(index));
+
+        public string GetContainer(int index) => _arena.GetContainer(MapIndex(index));
+
+        public long GetPathId(int index) => _arena.GetPathId(MapIndex(index));
+
+        public long GetByteSize(int index) => _arena.GetByteSize(MapIndex(index));
+
+        public string GetUniqueId(int index) => _arena.GetUniqueId(MapIndex(index));
+
+        public bool GetIsModified(int index)
+        {
+            if (_modifiedTargets.Count == 0)
+            {
+                return false;
+            }
+
+            var arenaIndex = MapIndex(index);
+            return IsAssetModified(_modifiedTargets, _arena.GetSerializedFileName(arenaIndex), _arena.GetPathId(arenaIndex));
+        }
+
+        public CommandPaletteAssetDescriptor Materialize(int index)
+        {
+            var arenaIndex = MapIndex(index);
+            var type = _arena.GetType(arenaIndex);
+            var sourceFile = _arena.GetSerializedFileName(arenaIndex);
+            var pathId = _arena.GetPathId(arenaIndex);
+            return new CommandPaletteAssetDescriptor
+            {
+                UniqueId = _arena.GetUniqueId(arenaIndex),
+                Name = _arena.GetName(arenaIndex),
+                TypeName = AssetItem.GetCachedTypeString(type),
+                AssetType = type,
+                SourceFile = sourceFile,
+                Container = _arena.GetContainer(arenaIndex),
+                PathId = pathId,
+                ByteSize = _arena.GetByteSize(arenaIndex),
+                IsModified = IsAssetModified(_modifiedTargets, sourceFile, pathId)
+            };
+        }
+    }
+}

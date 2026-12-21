@@ -1,0 +1,671 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using AssetStudio;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.ViewModels;
+using AssetStudio.Extensions;
+using AssetStudio.ExternalMiddleware;
+
+namespace AssetStudio.Avalonia.Services.Lifecycle;
+
+public sealed record PluginManagerSession(
+    PluginRuntimeManager Manager,
+    PluginManagerViewModel ViewModel,
+    HashSet<string> DecryptionSnapshotBefore);
+
+public sealed record PluginAnalyzerWorkflowResult(
+    bool HasDialog,
+    string DialogTitle,
+    string DialogMessage,
+    bool UseMonospaceCopyDialog,
+    string? StatusSummary,
+    int TotalFindings,
+    int MatchedAnalyzerCount,
+    int FaultCount)
+{
+    public static PluginAnalyzerWorkflowResult None { get; } = new(
+        HasDialog: false,
+        DialogTitle: string.Empty,
+        DialogMessage: string.Empty,
+        UseMonospaceCopyDialog: false,
+        StatusSummary: null,
+        TotalFindings: 0,
+        MatchedAnalyzerCount: 0,
+        FaultCount: 0);
+}
+
+public sealed partial class OperationCoordinator
+{
+    private readonly object _pluginRuntimeLock = new();
+    private PluginRuntimeManager? _pluginRuntimeManager;
+    private ExternalMiddlewareRegistry? _pluginMiddlewareRegistry;
+    private bool _pluginRuntimeDisposed;
+
+    public ExternalMiddlewareRegistry PluginMiddlewareRegistry
+        => EnsurePluginRuntimeInitialized().MiddlewareRegistry;
+
+    public PluginRuntimeManager EnsurePluginRuntimeInitialized(ExternalMiddlewareRegistry? sharedMiddlewareRegistry = null)
+    {
+        lock (_pluginRuntimeLock)
+        {
+            if (_pluginRuntimeManager is not null && !_pluginRuntimeDisposed)
+            {
+                return _pluginRuntimeManager;
+            }
+
+            if (_pluginRuntimeDisposed)
+            {
+                _pluginRuntimeDisposed = false;
+            }
+
+            ExternalMiddlewareRegistry middlewareRegistry = sharedMiddlewareRegistry
+                ?? _pluginMiddlewareRegistry
+                ?? EnsureExternalMiddlewareRegistry();
+            _pluginMiddlewareRegistry = middlewareRegistry;
+
+            var manager = new PluginRuntimeManager(
+                configurationPath: null,
+                middlewareRegistry: middlewareRegistry,
+                includeDefaultDirectories: true,
+                includeLegacyDecryptionDirectories: true);
+
+            try
+            {
+                IReadOnlyList<PluginRuntimeEntry> discovered = manager.DiscoverAndLoadAll(requireIntegrityCheck: true);
+                if (discovered.Count > 0)
+                {
+                    int loadedCount = discovered.Count(static e => e.IsEnabled);
+                    int awaitingCount = discovered.Count(static e => e.Status == PluginRuntimeStatus.AwaitingConsent);
+                    int faultedCount = discovered.Count(static e => e.Status is PluginRuntimeStatus.Faulted or PluginRuntimeStatus.VerificationFailed);
+                    Logger.Info(string.Create(
+                        CultureInfo.InvariantCulture,
+                        $"Plugin runtime initialized: {discovered.Count} plugin(s) discovered ({loadedCount} active, {awaitingCount} awaiting consent, {faultedCount} with issues)."));
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Plugin discovery encountered an isolated error during startup: {ex.Message}");
+            }
+
+            _pluginRuntimeManager = manager;
+            return manager;
+        }
+    }
+
+    public PluginRuntimeManager? TryGetInitializedPluginRuntimeManager()
+    {
+        lock (_pluginRuntimeLock)
+        {
+            return !_pluginRuntimeDisposed ? _pluginRuntimeManager : null;
+        }
+    }
+
+    public void DisposePluginRuntime()
+    {
+        PluginRuntimeManager? managerToDispose;
+        lock (_pluginRuntimeLock)
+        {
+            if (_pluginRuntimeDisposed)
+            {
+                return;
+            }
+
+            _pluginRuntimeDisposed = true;
+            managerToDispose = _pluginRuntimeManager;
+            _pluginRuntimeManager = null;
+        }
+
+        if (managerToDispose is not null)
+        {
+            try
+            {
+                managerToDispose.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Plugin runtime shutdown encountered an isolated error: {ex.Message}");
+            }
+        }
+    }
+
+    public PluginManagerSession PreparePluginManagerSession()
+    {
+        PluginRuntimeManager manager = EnsurePluginRuntimeInitialized();
+        HashSet<string> decryptionSnapshotBefore = CaptureDecryptionPipelineSignature();
+        var vm = new PluginManagerViewModel(
+            manager,
+            initializeOnConstruct: false,
+            requireIntegrityCheck: true,
+            ownsRuntimeManager: false);
+
+        return new PluginManagerSession(manager, vm, decryptionSnapshotBefore);
+    }
+
+    public bool FinalizePluginManagerSession(
+        PluginManagerSession session,
+        string? currentDecryptionRoot,
+        Action<string>? reportStatus = null)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+
+        bool decryptionChanged = session.ViewModel.HasDecryptionPluginsChanged
+            || !session.DecryptionSnapshotBefore.SetEquals(CaptureDecryptionPipelineSignature());
+
+        if (decryptionChanged)
+        {
+            RefreshDecryptionProvidersAfterPluginChanges(session.Manager, currentDecryptionRoot, reportStatus);
+        }
+
+        return decryptionChanged;
+    }
+
+    public async Task<PluginAnalyzerWorkflowResult> RunPluginAnalyzersOnAssetAsync(
+        AssetItem? selectedItem,
+        Func<AssetItem, AssetStudio.Object?> resolveAssetForPreview,
+        Action<string>? reportStatus = null,
+        Func<bool>? isCancelledOrClosing = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(resolveAssetForPreview);
+
+        if (isCancelledOrClosing?.Invoke() == true)
+        {
+            return PluginAnalyzerWorkflowResult.None;
+        }
+
+        if (selectedItem is null)
+        {
+            const string noSelectionMsg = "Select an asset in the Asset List first to run enabled plugin analyzers.";
+            reportStatus?.Invoke(noSelectionMsg);
+            return new PluginAnalyzerWorkflowResult(
+                HasDialog: true,
+                DialogTitle: "Run Plugin Analyzer",
+                DialogMessage: noSelectionMsg,
+                UseMonospaceCopyDialog: false,
+                StatusSummary: noSelectionMsg,
+                TotalFindings: 0,
+                MatchedAnalyzerCount: 0,
+                FaultCount: 0);
+        }
+
+        PluginRuntimeManager manager = EnsurePluginRuntimeInitialized();
+        IReadOnlyList<PluginRuntimeEntry> activeAnalyzers = GetActiveExtensionAnalyzers(manager);
+        if (activeAnalyzers.Count == 0)
+        {
+            const string noAnalyzerMsg = "No enabled analyzer plugins are currently loaded. Open the Plugin Manager to enable an analyzer plugin.";
+            reportStatus?.Invoke(noAnalyzerMsg);
+            return new PluginAnalyzerWorkflowResult(
+                HasDialog: true,
+                DialogTitle: "Run Plugin Analyzer",
+                DialogMessage: noAnalyzerMsg,
+                UseMonospaceCopyDialog: false,
+                StatusSummary: noAnalyzerMsg,
+                TotalFindings: 0,
+                MatchedAnalyzerCount: 0,
+                FaultCount: 0);
+        }
+
+        string assetDisplayName = !string.IsNullOrWhiteSpace(selectedItem.Name)
+            ? selectedItem.Name
+            : string.Create(CultureInfo.InvariantCulture, $"{selectedItem.TypeString} #{selectedItem.PathID}");
+
+        reportStatus?.Invoke($"Running plugin analyzer(s) on '{assetDisplayName}'...");
+
+        using OperationScope? scope = BeginOperationScope(
+            TaskCenterCategory.Analysis,
+            $"Plugin Analyzer: {assetDisplayName}",
+            detail: selectedItem.TypeString,
+            canCancel: true,
+            externalCancellationToken: cancellationToken);
+        CancellationToken effectiveToken = scope?.CancellationToken ?? cancellationToken;
+
+        try
+        {
+            byte[] payloadBytes = await Task.Run(
+                () => ExtractSelectedAssetPayloadSafe(selectedItem, resolveAssetForPreview),
+                effectiveToken);
+
+            if (isCancelledOrClosing?.Invoke() == true || effectiveToken.IsCancellationRequested)
+            {
+                scope?.MarkCancelled("Plugin analyzer run cancelled.");
+                return PluginAnalyzerWorkflowResult.None;
+            }
+
+            List<ExtensionAssetDescriptor> candidateDescriptors = BuildCandidateAssetDescriptors(
+                selectedItem,
+                assetDisplayName,
+                payloadBytes.Length);
+
+            var executionSummaries = new List<PluginAnalyzerExecutionRecord>();
+            int totalFindings = 0;
+            int matchedCount = 0;
+            int faultCount = 0;
+
+            using OwnedBufferLease payloadLease = OwnedBufferLease.CopyFrom(payloadBytes);
+            ExtensionRegistry registry = manager.Registry;
+
+            for (int i = 0; i < activeAnalyzers.Count; i++)
+            {
+                effectiveToken.ThrowIfCancellationRequested();
+                PluginRuntimeEntry entry = activeAnalyzers[i];
+                if (!registry.TryGetEntry(entry.PluginId, out RegisteredExtensionEntry? regEntry)
+                    || regEntry?.Instance is not IExtensionAnalyzer analyzer)
+                {
+                    continue;
+                }
+
+                (ExtensionAssetDescriptor? matchedDescriptor, string? matchFaultMessage) = MatchAnalyzerDescriptor(analyzer, candidateDescriptors);
+                if (matchFaultMessage is not null)
+                {
+                    faultCount++;
+                    executionSummaries.Add(new PluginAnalyzerExecutionRecord(
+                        entry.PluginId,
+                        entry.Name,
+                        ExtensionOperationStatus.Faulted,
+                        Report: null,
+                        ErrorMessage: matchFaultMessage));
+                    continue;
+                }
+
+                if (matchedDescriptor is null)
+                {
+                    continue;
+                }
+
+                matchedCount++;
+                scope?.ReportProgress(
+                    activeAnalyzers.Count > 0 ? (i * 100.0) / activeAnalyzers.Count : null,
+                    entry.Name);
+
+                PluginAnalyzerExecutionRecord record = await InvokeSingleAnalyzerAsync(
+                    manager,
+                    entry,
+                    matchedDescriptor,
+                    payloadLease,
+                    effectiveToken);
+                executionSummaries.Add(record);
+
+                if (record.Report is not null)
+                {
+                    totalFindings += record.Report.Findings.Count;
+                }
+                else if (record.Status is ExtensionOperationStatus.Faulted or ExtensionOperationStatus.TimedOut)
+                {
+                    faultCount++;
+                }
+            }
+
+            if (isCancelledOrClosing?.Invoke() == true)
+            {
+                scope?.MarkCancelled("Session closing before plugin analyzer results were displayed.");
+                return PluginAnalyzerWorkflowResult.None;
+            }
+
+            if (executionSummaries.Count == 0)
+            {
+                string noMatchMsg = string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"None of the {activeAnalyzers.Count} enabled analyzer plugin(s) matched '{assetDisplayName}' ({selectedItem.TypeString}).");
+                reportStatus?.Invoke(noMatchMsg);
+                scope?.Complete(noMatchMsg);
+                return new PluginAnalyzerWorkflowResult(
+                    HasDialog: true,
+                    DialogTitle: "Run Plugin Analyzer",
+                    DialogMessage: noMatchMsg,
+                    UseMonospaceCopyDialog: false,
+                    StatusSummary: noMatchMsg,
+                    TotalFindings: 0,
+                    MatchedAnalyzerCount: 0,
+                    FaultCount: 0);
+            }
+
+            string statusSummary = faultCount > 0
+                ? string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Plugin analysis for '{assetDisplayName}': {totalFindings} finding(s) from {matchedCount} analyzer(s), {faultCount} fault(s).")
+                : string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Plugin analysis for '{assetDisplayName}': {totalFindings} finding(s) from {matchedCount} analyzer(s).");
+            reportStatus?.Invoke(statusSummary);
+            scope?.Complete(statusSummary);
+
+            string reportText = FormatPluginAnalysisReport(selectedItem, assetDisplayName, payloadBytes.Length, executionSummaries);
+            string dialogTitle = $"Plugin Analyzer Findings — {assetDisplayName}";
+            return new PluginAnalyzerWorkflowResult(
+                HasDialog: true,
+                DialogTitle: dialogTitle,
+                DialogMessage: reportText,
+                UseMonospaceCopyDialog: true,
+                StatusSummary: statusSummary,
+                TotalFindings: totalFindings,
+                MatchedAnalyzerCount: matchedCount,
+                FaultCount: faultCount);
+        }
+        catch (OperationCanceledException)
+        {
+            scope?.MarkCancelled("Plugin analyzer run cancelled.");
+            if (isCancelledOrClosing?.Invoke() != true)
+            {
+                reportStatus?.Invoke($"Plugin analysis cancelled for '{assetDisplayName}'.");
+            }
+
+            return PluginAnalyzerWorkflowResult.None;
+        }
+        catch (Exception ex)
+        {
+            scope?.Fail(ex);
+            throw;
+        }
+    }
+
+    private static IReadOnlyList<PluginRuntimeEntry> GetActiveExtensionAnalyzers(PluginRuntimeManager manager)
+    {
+        return manager.GetEntries()
+            .Where(static e => e.IsEnabled
+                && e.Status == PluginRuntimeStatus.Loaded
+                && e.Origin == PluginOrigin.ExtensionPackage
+                && e.Capabilities.Any(static c => c.CapabilityKind == ExtensionCapabilityKind.Analyzer))
+            .ToArray();
+    }
+
+    private static (ExtensionAssetDescriptor? MatchedDescriptor, string? MatchFaultMessage) MatchAnalyzerDescriptor(
+        IExtensionAnalyzer analyzer,
+        List<ExtensionAssetDescriptor> candidateDescriptors)
+    {
+        for (int c = 0; c < candidateDescriptors.Count; c++)
+        {
+            ExtensionAssetDescriptor candidate = candidateDescriptors[c];
+            try
+            {
+                if (analyzer.CanAnalyze(candidate))
+                {
+                    return (candidate, null);
+                }
+            }
+            catch (Exception ex)
+            {
+                return (null, $"CanAnalyze threw {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        return (null, null);
+    }
+
+    private static async Task<PluginAnalyzerExecutionRecord> InvokeSingleAnalyzerAsync(
+        PluginRuntimeManager manager,
+        PluginRuntimeEntry entry,
+        ExtensionAssetDescriptor matchedDescriptor,
+        OwnedBufferLease payloadLease,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var context = new ExtensionOperationContext(cancellationToken);
+            ExtensionResult<ExtensionAnalysisReport> result = await Task.Run(
+                () => manager.InvokeAnalyzerAsync(entry.PluginId, matchedDescriptor, payloadLease, context).AsTask(),
+                cancellationToken);
+
+            if (result.IsSuccess && result.Value is not null)
+            {
+                return new PluginAnalyzerExecutionRecord(
+                    entry.PluginId,
+                    entry.Name,
+                    result.Status,
+                    result.Value,
+                    ErrorMessage: null);
+            }
+
+            return new PluginAnalyzerExecutionRecord(
+                entry.PluginId,
+                entry.Name,
+                result.Status,
+                Report: null,
+                ErrorMessage: result.ErrorMessage ?? $"Analyzer returned status {result.Status}.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return new PluginAnalyzerExecutionRecord(
+                entry.PluginId,
+                entry.Name,
+                ExtensionOperationStatus.Faulted,
+                Report: null,
+                ErrorMessage: $"Isolated invocation fault: {ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    private static void RefreshDecryptionProvidersAfterPluginChanges(
+        PluginRuntimeManager manager,
+        string? currentRoot,
+        Action<string>? reportStatus)
+    {
+        try
+        {
+            DecryptionHelper.ReloadLocalProfilesAndPlugins(currentRoot);
+            manager.ReloadAll(requireIntegrityCheck: true);
+            int providerCount = DecryptionHelper.GetRegisteredProviders().Count;
+            reportStatus?.Invoke(string.Create(
+                CultureInfo.InvariantCulture,
+                $"Plugin changes applied. Active decryption pipeline provider(s): {providerCount}."));
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to refresh decryption providers after plugin changes: {ex.Message}");
+        }
+    }
+
+    private static byte[] ExtractSelectedAssetPayloadSafe(
+        AssetItem item,
+        Func<AssetItem, AssetStudio.Object?> resolveAssetForPreview)
+    {
+        try
+        {
+            AssetStudio.Object? resolved = item.Asset ?? resolveAssetForPreview(item);
+            if (resolved is TextAsset textAsset && textAsset.m_Script is not null)
+            {
+                return textAsset.m_Script;
+            }
+
+            if (resolved is not null)
+            {
+                byte[]? raw = resolved.GetRawData();
+                if (raw is not null)
+                {
+                    return raw;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Could not read raw payload bytes for '{item.Name}': {ex.Message}");
+        }
+
+        return Array.Empty<byte>();
+    }
+
+    private static List<ExtensionAssetDescriptor> BuildCandidateAssetDescriptors(
+        AssetItem item,
+        string displayName,
+        long payloadLength)
+    {
+        string assetId = !string.IsNullOrWhiteSpace(item.UniqueID)
+            ? item.UniqueID
+            : string.Create(CultureInfo.InvariantCulture, $"{item.TypeString}#{item.PathID}");
+        string assetKind = string.IsNullOrWhiteSpace(item.TypeString) ? "Asset" : item.TypeString;
+
+        var metadata = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["assetType"] = assetKind,
+            ["pathId"] = item.PathID.ToString(CultureInfo.InvariantCulture),
+            ["container"] = item.Container ?? string.Empty,
+            ["sourceFile"] = item.SourceFile?.fileName ?? item.Handle?.SerializedFileName ?? string.Empty
+        };
+
+        var formatIds = new List<string>(6);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddFormat(string? fmt)
+        {
+            if (!string.IsNullOrWhiteSpace(fmt))
+            {
+                string trimmed = fmt.Trim().ToLowerInvariant();
+                if (seen.Add(trimmed))
+                {
+                    formatIds.Add(trimmed);
+                }
+            }
+        }
+
+        AddFormat(assetKind);
+        AddFormat(TryExtractExtensionToken(item.Container));
+        AddFormat(TryExtractExtensionToken(displayName));
+
+        if (item.Type is ClassIDType.TextAsset or ClassIDType.Shader)
+        {
+            AddFormat("text");
+        }
+
+        AddFormat("binary");
+        AddFormat(MetadataSummaryAnalyzerExtension.FormatIdGeneric);
+
+        var descriptors = new List<ExtensionAssetDescriptor>(formatIds.Count);
+        for (int i = 0; i < formatIds.Count; i++)
+        {
+            descriptors.Add(new ExtensionAssetDescriptor(
+                assetId,
+                displayName,
+                assetKind,
+                formatIds[i],
+                payloadLength,
+                metadata));
+        }
+
+        return descriptors;
+    }
+
+    private static string? TryExtractExtensionToken(string? pathOrName)
+    {
+        if (string.IsNullOrWhiteSpace(pathOrName))
+        {
+            return null;
+        }
+
+        try
+        {
+            string ext = Path.GetExtension(pathOrName.Trim());
+            if (!string.IsNullOrWhiteSpace(ext))
+            {
+                return ext.TrimStart('.');
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private static string FormatPluginAnalysisReport(
+        AssetItem item,
+        string displayName,
+        long payloadBytes,
+        IReadOnlyList<PluginAnalyzerExecutionRecord> records)
+    {
+        var sb = new StringBuilder(512);
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Asset: {displayName} ({item.TypeString}, PathID {item.PathID})"));
+        sb.AppendLine(string.Create(CultureInfo.InvariantCulture, $"Payload Size: {payloadBytes:N0} byte(s)"));
+        if (!string.IsNullOrWhiteSpace(item.Container))
+        {
+            sb.AppendLine($"Container: {item.Container}");
+        }
+
+        sb.AppendLine();
+
+        for (int i = 0; i < records.Count; i++)
+        {
+            PluginAnalyzerExecutionRecord rec = records[i];
+            sb.AppendLine($"=== {rec.PluginName} ({rec.PluginId}) — {rec.Status} ===");
+
+            if (rec.Report is not null)
+            {
+                if (!string.IsNullOrWhiteSpace(rec.Report.Summary))
+                {
+                    sb.AppendLine(rec.Report.Summary);
+                }
+
+                if (rec.Report.Findings.Count == 0)
+                {
+                    sb.AppendLine("  (No findings reported)");
+                }
+                else
+                {
+                    for (int f = 0; f < rec.Report.Findings.Count; f++)
+                    {
+                        ExtensionAnalysisFinding finding = rec.Report.Findings[f];
+                        string sev = finding.Severity switch
+                        {
+                            ExtensionDiagnosticSeverity.Error => "ERROR",
+                            ExtensionDiagnosticSeverity.Warning => "WARN",
+                            _ => "INFO"
+                        };
+                        sb.AppendLine($"  [{sev}] {finding.RuleId}: {finding.Message}");
+                        if (finding.Properties is { Count: > 0 })
+                        {
+                            foreach (KeyValuePair<string, string> prop in finding.Properties)
+                            {
+                                sb.AppendLine($"      {prop.Key} = {prop.Value}");
+                            }
+                        }
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(rec.ErrorMessage))
+            {
+                sb.AppendLine($"  Error: {rec.ErrorMessage}");
+            }
+
+            if (i < records.Count - 1)
+            {
+                sb.AppendLine();
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static HashSet<string> CaptureDecryptionPipelineSignature()
+    {
+        var sig = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<IStreamTransformProvider> providers = DecryptionHelper.GetRegisteredProviders();
+        for (int i = 0; i < providers.Count; i++)
+        {
+            sig.Add("P:" + providers[i].Id);
+        }
+
+        IReadOnlyList<AssetStudio.Adapters.IGameVariantAdapter> adapters = DecryptionHelper.GetRegisteredVariantAdapters();
+        for (int i = 0; i < adapters.Count; i++)
+        {
+            sig.Add("A:" + adapters[i].Id);
+        }
+
+        return sig;
+    }
+
+    private sealed record PluginAnalyzerExecutionRecord(
+        string PluginId,
+        string PluginName,
+        ExtensionOperationStatus Status,
+        ExtensionAnalysisReport? Report,
+        string? ErrorMessage);
+}

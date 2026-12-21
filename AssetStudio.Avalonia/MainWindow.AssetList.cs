@@ -1,18 +1,13 @@
 using Avalonia.Controls;
-using Avalonia.Input;
-using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
 using System;
-using System.Buffers;
-using System.Collections.Concurrent;
-using System.Collections.Frozen;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -20,8 +15,18 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
-    private CancellationTokenSource? listSearchDebounce;
-    private bool isSorting;
+    private AssetSelectionCoordinator? _assetSelectionCoordinator;
+
+    private AssetSelectionCoordinator SelectionCoordinator =>
+        Volatile.Read(ref _assetSelectionCoordinator)
+        ?? Interlocked.CompareExchange(ref _assetSelectionCoordinator, CreateAssetSelectionCoordinator(), null)
+        ?? _assetSelectionCoordinator!;
+
+    private CancellationTokenSource? listSearchDebounce
+    {
+        get => _assetSelectionCoordinator?.ListSearchDebounce;
+        set { if (value != null || _assetSelectionCoordinator != null) SelectionCoordinator.ListSearchDebounce = value; }
+    }
 
     private bool isRefreshingFilterList
     {
@@ -32,85 +37,48 @@ public partial class MainWindow
     private bool _isArenaAssetListMode
     {
         get => ViewModel.AssetList.IsArenaMode;
-        set
-        {
-            if (value)
-            {
-                ViewModel.AssetList.BeginArenaMode(assetsManager.ProjectIndex);
-            }
-            else
-            {
-                ViewModel.AssetList.ResetArenaState();
-            }
-        }
+        set => SelectionCoordinator.SetArenaMode(value);
     }
 
     private int ExportableAssetCount => ViewModel.AssetList.TotalAssetCount;
     private int VisibleAssetCount => ViewModel.AssetList.VisibleAssetCount;
 
-    private async void ListSearch_TextChanged(object? sender, TextChangedEventArgs e)
+    private AssetSelectionCoordinator CreateAssetSelectionCoordinator()
     {
-        PrioritizeUserInteraction();
-        listSearchDebounce?.Cancel();
-        var debounce = new CancellationTokenSource();
-        listSearchDebounce = debounce;
-
-        try
-        {
-            await Task.Delay(800, debounce.Token);
-            if (!debounce.IsCancellationRequested)
+        return new AssetSelectionCoordinator(
+            new AssetSelectionHostContext
             {
-                PrioritizeUserInteraction();
-                await FilterAssetListAsync(debounce.Token);
-            }
-        }
-        catch (TaskCanceledException)
-        {
-        }
+                GetAssetsManager = () => assetsManager,
+                GetAssetListViewModel = () => ViewModel.AssetList,
+                IsClosingOrClosed = () => IsWindowClosingOrClosed,
+                GetPrimarySelectedAsset = () => AssetListDataGrid?.SelectedItem as AssetItem,
+                GetGalleryAvailableWidth = () => GetGalleryAvailableWidth(),
+                PrioritizeUserInteraction = () => PrioritizeUserInteraction(),
+                UpdateStatus = text => StatusStripUpdate(text),
+                LogError = static (message, ex) => Logger.Error(message, ex),
+                EnsureAssetListItemsSource = () => EnsureAssetListItemsSource(),
+                SyncFilterInputsToViewModel = () => SyncFilterInputsToAssetListViewModel(),
+                CaptureSelectionToViewModel = () => CaptureDataGridSelectionToViewModel(),
+                RestoreSelectionFromViewModel = () => RestoreDataGridSelectionFromViewModel(),
+                UpdateSortHeaderIndicators = () => UpdateAssetListSortHeaderIndicators(),
+                CopyTextToClipboardAsync = text => ViewModel.DialogService.CopyTextToClipboardAsync(text),
+                ShowOriginalFile = item => ShowOriginalFile(item)
+            },
+            CompositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance);
     }
+
+    private async void ListSearch_TextChanged(object? sender, TextChangedEventArgs e)
+        => await SelectionCoordinator.ScheduleSearchDebounceAsync(FilterAssetListAsync);
 
     private async void AssetListDataGrid_Sorting(object? sender, DataGridColumnEventArgs e)
     {
         e.Handled = true;
-        if (isSorting) return;
-        PrioritizeUserInteraction();
-        isSorting = true;
-        try
-        {
-            var column = e.Column;
-            if (column == null) return;
-
-            var sortMember = column.SortMemberPath ?? column.Header?.ToString();
-            if (string.IsNullOrEmpty(sortMember)) return;
-
-            if (assetListSortMember == sortMember)
-            {
-                assetListSortDescending = !assetListSortDescending;
-            }
-            else
-            {
-                assetListSortMember = sortMember;
-                assetListSortDescending = false;
-            }
-
-            await ApplyAssetListSortAsync();
-            UpdateAssetListSortHeaderIndicators();
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Error sorting asset list", ex);
-            StatusStripUpdate("Error sorting asset list. See error log.");
-        }
-        finally
-        {
-            isSorting = false;
-        }
+        await SelectionCoordinator.SortByColumnAsync(e.Column?.SortMemberPath ?? e.Column?.Header?.ToString());
     }
 
     private void AssetListDataGrid_CellPointerPressed(object? sender, DataGridCellPointerPressedEventArgs e)
     {
-        var row = e.Row;
-        if (row?.DataContext is not AssetItem item)
+        if (e.Row?.DataContext is not AssetItem item)
         {
             assetContextItem = null;
             assetContextCellText = string.Empty;
@@ -118,15 +86,10 @@ public partial class MainWindow
         }
 
         assetContextItem = item;
-        var column = e.Column;
-        assetContextCellText = GetAssetCellText(item, column?.SortMemberPath ?? column?.Header?.ToString());
+        assetContextCellText = AssetSelectionCoordinator.GetAssetCellText(item, e.Column?.SortMemberPath ?? e.Column?.Header?.ToString());
 
-        var isRightButton = e.PointerPressedEventArgs?
-            .GetCurrentPoint(AssetListDataGrid)
-            .Properties
-            .IsRightButtonPressed == true;
-        var selectedItems = AssetListDataGrid.SelectedItems;
-        if (isRightButton && selectedItems != null && !selectedItems.Contains(item))
+        var isRightButton = e.PointerPressedEventArgs?.GetCurrentPoint(AssetListDataGrid).Properties.IsRightButtonPressed == true;
+        if (isRightButton && AssetListDataGrid.SelectedItems is { } selectedItems && !selectedItems.Contains(item))
         {
             AssetListDataGrid.SelectedItem = item;
         }
@@ -134,141 +97,65 @@ public partial class MainWindow
 
     private void AssetListContextMenu_Opened(object? sender, RoutedEventArgs e)
     {
-        var selectedAssets = GetSelectedAssets();
-        var singleSelected = selectedAssets.Count == 1;
-        var hasModelWithClips = Services.BatchAnimationExportHelper.CanExportSelectionWithAnimationClips(selectedAssets);
-        var hasModelGroupTarget = selectedAssets.Any(x => x.Type is ClassIDType.Mesh or ClassIDType.Animator or ClassIDType.Avatar);
-
-        goToSceneHierarchyMenuItem.IsVisible = singleSelected && selectedAssets[0].TreeNode != null;
-        showOriginalFileMenuItem.IsVisible = singleSelected;
-        editTextAssetCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.TextAsset;
-        editTexture2DCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.Texture2D;
-        editMonoBehaviourCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.MonoBehaviour;
-        editMeshCopyContextMenuItem.IsVisible = singleSelected && selectedAssets[0].Type == ClassIDType.Mesh;
-        exportAnimatorWithSelectedAnimationClipMenuItem.IsVisible = hasModelWithClips;
-        exportModelGroupFbxMenuItem.IsVisible = hasModelGroupTarget;
+        var state = AssetSelectionCoordinator.ComputeContextMenuState(GetSelectedAssets());
+        goToSceneHierarchyMenuItem.IsVisible = state.ShowGoToSceneHierarchy;
+        showOriginalFileMenuItem.IsVisible = state.ShowOriginalFile;
+        editTextAssetCopyContextMenuItem.IsVisible = state.ShowEditTextAssetCopy;
+        editTexture2DCopyContextMenuItem.IsVisible = state.ShowEditTexture2DCopy;
+        editMonoBehaviourCopyContextMenuItem.IsVisible = state.ShowEditMonoBehaviourCopy;
+        editMeshCopyContextMenuItem.IsVisible = state.ShowEditMeshCopy;
+        exportAnimatorWithSelectedAnimationClipMenuItem.IsVisible = state.ShowExportAnimatorWithSelectedAnimationClip;
+        exportModelGroupFbxMenuItem.IsVisible = state.ShowExportModelGroupFbx;
     }
 
-    private async Task CopyAssetCellTextCommandHandlerAsync()
-    {
-        var text = assetContextCellText;
-        if (string.IsNullOrEmpty(text) && AssetListDataGrid.SelectedItem is AssetItem item)
-        {
-            text = item.Name;
-        }
-
-        if (await ViewModel.DialogService.CopyTextToClipboardAsync(text))
-        {
-            StatusStripUpdate("Copied asset cell text.");
-        }
-    }
+    private Task CopyAssetCellTextCommandHandlerAsync()
+        => SelectionCoordinator.CopyAssetCellTextAsync(assetContextCellText, AssetListDataGrid.SelectedItem as AssetItem);
 
     private Task ShowOriginalFileCommandHandlerAsync()
     {
-        var item = assetContextItem ?? AssetListDataGrid.SelectedItem as AssetItem;
-        if (item == null) return Task.CompletedTask;
-        ShowOriginalFile(item);
+        SelectionCoordinator.TryShowOriginalFile(assetContextItem, AssetListDataGrid.SelectedItem as AssetItem);
         return Task.CompletedTask;
     }
 
     private void SyncFilterInputsToAssetListViewModel()
     {
-        ViewModel.AssetList.SearchText = listSearch?.Text?.Trim() ?? string.Empty;
-        if (filterTypeAll.IsChecked == true)
-        {
-            ViewModel.AssetList.SelectAllClassTypes();
-        }
-        else
-        {
-            var selectedTypes = GetFilterTypeItems()
-                .Where(x => x.IsChecked == true && x.Tag is ClassIDType)
-                .Select(x => (ClassIDType)x.Tag!);
-            ViewModel.AssetList.SetSelectedClassTypes(selectedTypes);
-        }
+        var selectedTypes = GetFilterTypeItems()
+            .Where(x => x.IsChecked == true && x.Tag is ClassIDType)
+            .Select(x => (ClassIDType)x.Tag!);
+        SelectionCoordinator.SyncFilterInputs(listSearch?.Text, filterTypeAll.IsChecked == true, selectedTypes);
     }
 
     private AssetSelectionKey CaptureDataGridSelectionToViewModel()
-    {
-        AssetSelectionKey oldSelectedKey = default;
-        if (AssetListDataGrid.SelectedItems != null)
-        {
-            var primary = AssetListDataGrid.SelectedItem as AssetItem;
-            AssetListViewModel.TryGetAssetSelectionKey(primary, out oldSelectedKey);
-            ViewModel.AssetList.SetSelection(AssetListDataGrid.SelectedItems.OfType<AssetItem>(), primary);
-        }
-        else
-        {
-            ViewModel.AssetList.ClearSelection();
-        }
-
-        return oldSelectedKey;
-    }
+        => AssetSelectionCoordinator.CaptureSelectionToViewModel(
+            ViewModel.AssetList,
+            AssetListDataGrid.SelectedItems?.OfType<AssetItem>(),
+            AssetListDataGrid.SelectedItem as AssetItem);
 
     private void RestoreDataGridSelectionFromViewModel()
     {
         var selectedItems = AssetListDataGrid.SelectedItems;
-        if (selectedItems == null)
-        {
-            return;
-        }
-
-        var vmSelected = ViewModel.AssetList.SelectedItems;
-        var vmKeys = ViewModel.AssetList.SelectedKeys;
-        if (vmKeys.Count == 0)
-        {
-            return;
-        }
-
-        if (selectedItems.Count > 0 && !_isArenaAssetListMode)
-        {
-            var preservedCount = 0;
-            foreach (var item in selectedItems.OfType<AssetItem>())
-            {
-                if (AssetListViewModel.TryGetAssetSelectionKey(item, out var key) && vmKeys.Contains(key))
-                {
-                    preservedCount++;
-                }
-            }
-
-            if (preservedCount == vmKeys.Count || preservedCount == selectedItems.Count)
-            {
-                return;
-            }
-        }
-
-        if (vmSelected.Count == 0 && selectedItems.Count == 0)
+        if (selectedItems == null || !AssetSelectionCoordinator.ShouldRestoreSelection(
+            ViewModel.AssetList, selectedItems.Count, selectedItems.OfType<AssetItem>(), _isArenaAssetListMode))
         {
             return;
         }
 
         selectedItems.Clear();
-        for (var i = 0; i < vmSelected.Count; i++)
-        {
-            selectedItems.Add(vmSelected[i]);
-        }
+        var vmSelected = ViewModel.AssetList.SelectedItems;
+        for (var i = 0; i < vmSelected.Count; i++) selectedItems.Add(vmSelected[i]);
     }
 
     private async Task FilterAssetListAsync(CancellationToken token)
     {
         SyncFilterInputsToAssetListViewModel();
         var oldSelectedKey = CaptureDataGridSelectionToViewModel();
-
-        // Find scroll viewer and save scroll offset
         var scrollViewer = FindVisualChild<ScrollViewer>(AssetListDataGrid);
         var scrollOffset = scrollViewer?.Offset ?? default;
 
         try
         {
-            if (await TryApplyAdvancedInlineAssetListFilterAsync(ViewModel.AssetList.SearchText, token))
-            {
-                return;
-            }
-
-            var applied = await ViewModel.AssetList.FilterAsync(token);
-            if (!applied)
-            {
-                return;
-            }
+            if (await TryApplyAdvancedInlineAssetListFilterAsync(ViewModel.AssetList.SearchText, token)) return;
+            if (!await ViewModel.AssetList.FilterAsync(token)) return;
 
             isRefreshingFilterList = true;
             try
@@ -277,33 +164,17 @@ public partial class MainWindow
                 RestoreDataGridSelectionFromViewModel();
                 StatusStripUpdate(ViewModel.AssetList.StatusSummary);
             }
-            finally
-            {
-                isRefreshingFilterList = false;
-            }
+            finally { isRefreshingFilterList = false; }
 
-            // Restore scroll position
             if (scrollViewer != null && scrollOffset != default)
             {
-                Dispatcher.UIThread.Post(() =>
-                {
-                    scrollViewer.Offset = scrollOffset;
-                }, DispatcherPriority.Background);
+                Dispatcher.UIThread.Post(() => scrollViewer.Offset = scrollOffset, DispatcherPriority.Background);
             }
 
-            // Trigger selection changed logic if the selected item actually changed
             var newSelectedItem = AssetListDataGrid.SelectedItem as AssetItem;
-            if (newSelectedItem != null)
-            {
-                UpdatePreloadWindow(newSelectedItem);
-            }
-            else
-            {
-                lock (preloaderLock)
-                {
-                    preloaderCts?.Cancel();
-                }
-            }
+            if (newSelectedItem != null) UpdatePreloadWindow(newSelectedItem);
+            else lock (preloaderLock) { preloaderCts?.Cancel(); }
+
             AssetListViewModel.TryGetAssetSelectionKey(newSelectedItem, out var newSelectedKey);
             if (newSelectedKey != oldSelectedKey)
             {
@@ -311,18 +182,9 @@ public partial class MainWindow
                 _currentlySelectedUniqueID = AssetListViewModel.GetAssetUniqueKey(newSelectedItem);
                 if (newSelectedItem != null)
                 {
-                    if (RightTabControl.SelectedIndex == 1)
-                    {
-                        _ = UpdateDumpForSelectedAsset();
-                    }
-                    else if (RightTabControl.SelectedIndex == 2)
-                    {
-                        _ = UpdateReferencesForActiveSelectionAsync();
-                    }
-                    else if (RightTabControl.SelectedIndex == 3)
-                    {
-                        _ = UpdateScriptForActiveSelectionAsync();
-                    }
+                    if (RightTabControl.SelectedIndex == 1) _ = UpdateDumpForSelectedAsset();
+                    else if (RightTabControl.SelectedIndex == 2) _ = UpdateReferencesForActiveSelectionAsync();
+                    else if (RightTabControl.SelectedIndex == 3) _ = UpdateScriptForActiveSelectionAsync();
                     QueuePreviewAsset(newSelectedItem);
                 }
                 else
@@ -344,10 +206,7 @@ public partial class MainWindow
                 }
             }
         }
-        catch (OperationCanceledException)
-        {
-            // Task canceled, ignore
-        }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             Logger.Error("Error filtering asset list", ex);
@@ -355,111 +214,23 @@ public partial class MainWindow
         }
     }
 
-    private async Task ApplyAssetListSortAsync()
-    {
-        CaptureDataGridSelectionToViewModel();
-
-        try
-        {
-            var applied = await ViewModel.AssetList.ApplySortAsync();
-            if (!applied)
-            {
-                return;
-            }
-
-            isRefreshingFilterList = true;
-            try
-            {
-                EnsureAssetListItemsSource();
-                RestoreDataGridSelectionFromViewModel();
-                StatusStripUpdate(ViewModel.AssetList.StatusSummary);
-            }
-            finally
-            {
-                isRefreshingFilterList = false;
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.Error("Error sorting asset list", ex);
-            StatusStripUpdate("Error sorting asset list. See error log.");
-        }
-    }
-
-    private bool TryMarkExportableArenaIndex(int arenaIndex) => ViewModel.AssetList.TryMarkExportableArenaIndex(arenaIndex);
-
-    private void ResetArenaAssetListState() => ViewModel.AssetList.ResetArenaState();
-
-    private void CancelPendingArenaCoalescedSort() => ViewModel.AssetList.CancelPendingArenaCoalescedSort();
-
-    private int[] SnapshotExportableArenaIndices() => ViewModel.AssetList.SnapshotExportableArenaIndices();
-
-    private int[] SnapshotVisibleArenaIndices() => ViewModel.AssetList.SnapshotVisibleArenaIndices();
-
-    private AssetItem MaterializeArenaAssetItem(int arenaIndex) => ViewModel.AssetList.MaterializeArenaAssetItem(arenaIndex);
-
-    private List<AssetItem> MaterializeArenaAssetItems(IReadOnlyList<int> indices) => ViewModel.AssetList.MaterializeArenaAssetItems(indices);
-
-    private static bool IsIdentityArenaIndices(int[] indices, int count) => AssetListViewModel.IsIdentityArenaIndices(indices, count);
-
-    private static bool IsStrictlyIncreasingIndices(int[] indices, int count) => AssetListViewModel.IsStrictlyIncreasingIndices(indices, count);
+    private void CancelPendingArenaCoalescedSort() => SelectionCoordinator.CancelPendingArenaCoalescedSort();
+    private int[] SnapshotExportableArenaIndices() => SelectionCoordinator.SnapshotExportableArenaIndices();
+    private int[] SnapshotVisibleArenaIndices() => SelectionCoordinator.SnapshotVisibleArenaIndices();
+    private static bool IsIdentityArenaIndices(int[] indices, int count) => AssetSelectionCoordinator.IsIdentityArenaIndices(indices, count);
+    private static bool IsStrictlyIncreasingIndices(int[] indices, int count) => AssetSelectionCoordinator.IsStrictlyIncreasingIndices(indices, count);
 
     private void ApplyVisibleArenaIndices(int[] indices, int count, bool isStrictlyIncreasing, bool isIdentity)
-    {
-        EnsureAssetListItemsSource();
-        ViewModel.AssetList.ApplyVisibleArenaIndices(indices, count, isStrictlyIncreasing, isIdentity);
-    }
-
-    private static bool AssetMatchesClassFilter(AssetItem item, AssetClassItem classFilter)
-    {
-        return AssetListQuery.MatchesClassFilter(item, classFilter);
-    }
-
-    private static List<AssetItem> SortAssetList(IEnumerable<AssetItem>? assets, string? sortMember, bool descending)
-    {
-        return AssetListQuery.Sort(assets, sortMember, descending);
-    }
-
-    private static int CompareAssetItems(AssetItem? left, AssetItem? right, string sortMember, bool descending)
-    {
-        return AssetListQuery.Compare(left, right, AssetListQuery.ResolveSortKey(sortMember), descending);
-    }
-
-    private static string GetAssetCellText(AssetItem item, string? member)
-    {
-        return member switch
-        {
-            "Container" => item.Container ?? string.Empty,
-            "DisplayType" or "Type" => item.DisplayType ?? string.Empty,
-            "PathID" => item.PathIDString ?? string.Empty,
-            "FullSize" or "Size" => item.FullSize.ToString(CultureInfo.InvariantCulture),
-            _ => item.Name ?? string.Empty
-        };
-    }
-
-    private void ReplaceVisibleAssets(IReadOnlyList<AssetItem>? items)
-    {
-        EnsureAssetListItemsSource();
-        ViewModel.AssetList.ReplaceVisibleEagerAssets(items);
-    }
+        => SelectionCoordinator.ApplyVisibleArenaIndices(indices, count, isStrictlyIncreasing, isIdentity);
 
     private void ReplaceVisibleAssetsOwned(List<AssetItem> ownedItems)
-    {
-        EnsureAssetListItemsSource();
-        ViewModel.AssetList.ReplaceVisibleEagerAssetsOwned(ownedItems);
-    }
-
-    private void SyncExportableAssetHandleIds()
-    {
-        ViewModel.AssetList.SyncExportableAssetHandleIds();
-    }
+        => SelectionCoordinator.ReplaceVisibleAssetsOwned(ownedItems);
 
     private void ApplyExportableAssetIndexes(BuildAssetStructuresResult result)
-    {
-        lazyAssetItemsByHandleId = result.LazyAssetItemsByHandleId ?? new Dictionary<AssetHandleKey, AssetItem>();
-        exportableAssetHandleIds = result.ExportableAssetHandleIds ?? new HashSet<AssetHandleKey>();
-        exportableAssetTypes = result.ExportableAssetTypes ?? new HashSet<ClassIDType>();
-    }
+        => SelectionCoordinator.ApplyExportableAssetIndexes(
+            result.LazyAssetItemsByHandleId,
+            result.ExportableAssetHandleIds,
+            result.ExportableAssetTypes);
 
     private void EnsureAssetListItemsSource()
     {
@@ -474,42 +245,11 @@ public partial class MainWindow
         foreach (var column in AssetListDataGrid.Columns)
         {
             var sortMember = column.SortMemberPath ?? column.Header?.ToString();
-            var baseHeader = sortMember switch
-            {
-                "Name" => "Name",
-                "Container" => "Container",
-                "DisplayType" or "Type" => "Type",
-                "PathID" => "PathID",
-                "FullSize" or "Size" => "Size",
-                _ => column.Header?.ToString() ?? string.Empty
-            };
-
-            column.Header = sortMember == assetListSortMember
-                ? $"{baseHeader} {(assetListSortDescending ? "(desc)" : "(asc)")}"
-                : baseHeader;
+            column.Header = AssetSelectionCoordinator.FormatSortColumnHeader(
+                sortMember, column.Header?.ToString(), assetListSortMember, assetListSortDescending);
         }
     }
 
     private void AppendFilteredAssetsToVisible(List<AssetItem> newItems)
-    {
-        if (newItems == null || newItems.Count == 0) return;
-
-        EnsureAssetListItemsSource();
-        SyncFilterInputsToAssetListViewModel();
-        ViewModel.AssetList.AppendFilteredEagerAssetsToVisible(newItems);
-        StatusStripUpdate(ViewModel.AssetList.StatusSummary);
-    }
-
-    private void AppendFilteredArenaIndicesToVisible(List<int> newArenaIndices)
-    {
-        if (newArenaIndices == null || newArenaIndices.Count == 0)
-        {
-            return;
-        }
-
-        EnsureAssetListItemsSource();
-        SyncFilterInputsToAssetListViewModel();
-        ViewModel.AssetList.AppendFilteredArenaIndicesToVisible(newArenaIndices);
-        StatusStripUpdate(ViewModel.AssetList.StatusSummary);
-    }
+        => SelectionCoordinator.AppendFilteredAssetsToVisible(newItems);
 }

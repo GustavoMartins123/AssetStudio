@@ -1,63 +1,20 @@
-using AssetStudio;
-using AssetStudio.Avalonia.Services;
+#nullable enable
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Threading;
+using AssetStudio;
+using AssetStudio.Avalonia.Composition;
+using AssetStudio.Avalonia.Services;
 
 namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
-    private void EnsureLazyAssetReadyForPreview(AssetItem assetItem)
-    {
-        LazyAssetResolutionService.EnsureLazyAssetReadyForPreview(
-            assetsManager,
-            assetItem,
-            lazySourcePathBySerializedFile,
-            lazySourceFileSearchCache,
-            resolvedSourcePathCache,
-            ViewModel.LoadingService.PendingFilesToIndex,
-            RemovePendingFileFromProgressiveQueue,
-            sourcePath => global::Avalonia.Threading.Dispatcher.UIThread.Post(() => StatusStripUpdate($"Loading preview source: {Path.GetFileName(sourcePath)}")),
-            (evt, msg) => logger.Log(evt, msg),
-            sourcePath =>
-            {
-                // Preserve semantic preview RAM caches across lazy file loads; only clear full-project unload/Clear Project Cache.
-                lock (previewCacheLock)
-                {
-                    objectToAssetItemCache = null;
-                }
+    private void EnsureLazyAssetReadyForPreview(AssetItem assetItem) =>
+        GetLoadingCoordinator().EnsureLazyAssetReadyForPreview(this, assetItem);
 
-                global::Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-                {
-                    var addedAssets = AppendNewLazyAssetsFromProjectIndex();
-                    if (addedAssets > 0)
-                    {
-                        StatusStripUpdate($"Loaded preview source: {Path.GetFileName(sourcePath)} | Showing {visibleAssets.Count:N0} assets (+{addedAssets:N0})");
-                    }
-                });
-            });
-    }
-
-    private void EnsureLazyAssetReadyForPreload(AssetItem assetItem)
-    {
-        // Background preloading must never overwrite the foreground status bar or wipe preview RAM caches.
-        LazyAssetResolutionService.EnsureLazyAssetReadyForPreview(
-            assetsManager,
-            assetItem,
-            lazySourcePathBySerializedFile,
-            lazySourceFileSearchCache,
-            resolvedSourcePathCache,
-            ViewModel.LoadingService.PendingFilesToIndex,
-            RemovePendingFileFromProgressiveQueue,
-            notifyLoadingSource: null,
-            logWarning: null,
-            onSourceLoaded: _ =>
-            {
-                global::Avalonia.Threading.Dispatcher.UIThread.Post(() => AppendNewLazyAssetsFromProjectIndex());
-            });
-    }
+    private void EnsureLazyAssetReadyForPreload(AssetItem assetItem) =>
+        GetLoadingCoordinator().EnsureLazyAssetReadyForPreload(this, assetItem);
 
     private AssetStudio.Object? ResolveSemanticRelationHandleForPreview(AssetHandle handle) =>
         LazyAssetResolutionService.ResolveSemanticRelationHandleForPreview(
@@ -77,17 +34,11 @@ public partial class MainWindow
     private void RememberLazySourcePathForSerializedFile(string? serializedFileName, string? sourcePath) =>
         LazyAssetResolutionService.RememberLazySourcePathForSerializedFile(lazySourcePathBySerializedFile, serializedFileName, sourcePath);
 
-    private static string? GetSafeFileName(string? path) =>
-        LazyAssetResolutionService.GetSafeFileName(path);
-
     private static string? TryResolveExistingPath(string? path) =>
         LazyAssetResolutionService.TryResolveExistingPath(path);
 
     private string? FindSourceFileByNameInProjectRoot(string? fileName) =>
         LazyAssetResolutionService.FindSourceFileByNameInProjectRoot(lazySourceFileSearchCache, assetsManager.ProjectRoot, fileName);
-
-    private string? ResolvePathBySuffix(string originalPath, string projectRoot) =>
-        LazyAssetResolutionService.ResolvePathBySuffix(originalPath, projectRoot);
 
     private string? ResolveLazyHandleSourcePath(AssetHandle handle) =>
         LazyAssetResolutionService.ResolveLazyHandleSourcePath(
@@ -114,39 +65,27 @@ public partial class MainWindow
         IReadOnlyList<AssetItem> items,
         int maxSourceFilesPerBatch = DefaultLazyExportBatchSourceFileLimit,
         long maxAssetBytesPerBatch = DefaultLazyExportBatchByteLimit) =>
-        BuildLazyExportBatchesForItems(
-            items,
-            ResolveLazyExportSourceKey,
-            maxSourceFilesPerBatch,
-            maxAssetBytesPerBatch);
+        BuildLazyExportBatchesForItems(items, ResolveLazyExportSourceKey, maxSourceFilesPerBatch, maxAssetBytesPerBatch);
 
     internal static List<LazyExportSourceBatch> BuildLazyExportBatchesForItems(
         IReadOnlyList<AssetItem> items,
         Func<AssetItem, string?> sourcePathResolver,
         int maxSourceFilesPerBatch = DefaultLazyExportBatchSourceFileLimit,
         long maxAssetBytesPerBatch = DefaultLazyExportBatchByteLimit) =>
-        LazyAssetResolutionService.BuildLazyExportBatches(
-            items,
-            sourcePathResolver,
-            maxSourceFilesPerBatch,
-            maxAssetBytesPerBatch);
+        LazyAssetResolutionService.BuildLazyExportBatches(items, sourcePathResolver, maxSourceFilesPerBatch, maxAssetBytesPerBatch);
 
-    internal void EnsureLazyBatchLoadedForExport(
-        LazyExportSourceBatch batch,
-        CancellationToken cancellationToken = default) =>
+    internal void EnsureLazyBatchLoadedForExport(LazyExportSourceBatch batch, CancellationToken cancellationToken = default) =>
         LazyAssetResolutionService.EnsureLazyBatchLoadedForExport(
             assetsManager,
             batch,
             ResolveLazyHandleSourcePath,
             TryAttachLoadedSourceFile,
             RemovePendingFileFromProgressiveQueue,
-            count => global::Avalonia.Threading.Dispatcher.UIThread.Post(
+            count => (_compositionRoot?.UiDispatcher ?? AvaloniaUiDispatcher.Instance).Post(
                 () => StatusStripUpdate($"Loading {count} source file(s) for export batch...")),
             cancellationToken);
 
-    internal void ReleaseLazyExportBatch(
-        LazyExportSourceBatch batch,
-        HashSet<string>? protectedFileNames = null) =>
+    internal void ReleaseLazyExportBatch(LazyExportSourceBatch batch, HashSet<string>? protectedFileNames = null) =>
         LazyAssetResolutionService.ReleaseLazyExportBatch(assetsManager, batch, protectedFileNames);
 
     private void EnsureLazyAssetsLoadedForExport(List<AssetItem> items) =>

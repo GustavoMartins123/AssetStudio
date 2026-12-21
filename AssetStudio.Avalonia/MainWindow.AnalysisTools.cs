@@ -1,16 +1,15 @@
+#nullable enable
 using System;
 using System.Threading.Tasks;
 using AssetStudio;
-using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Lifecycle;
 using AssetStudio.Avalonia.ViewModels;
-using Avalonia.Threading;
 
 namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
     private GlobalSearchDialog? _activeGlobalSearchDialog;
-    private string? _activeGlobalSearchContextKey;
 
     internal async Task OpenBuildDiffDialogCommandHandlerAsync()
     {
@@ -19,7 +18,7 @@ public partial class MainWindow
             return;
         }
 
-        var vm = new BuildDiffDialogViewModel(initialBaselinePath: GetCurrentCacheFolderPath());
+        BuildDiffDialogViewModel vm = OperationCoordinator.CreateBuildDiffViewModel(GetCurrentCacheFolderPath());
         var dialog = new BuildDiffDialog(vm);
 
         if (IsVisible)
@@ -39,7 +38,7 @@ public partial class MainWindow
             return Task.CompletedTask;
         }
 
-        var dialog = EnsureGlobalSearchDialog();
+        GlobalSearchDialog dialog = EnsureGlobalSearchDialog();
         dialog.ViewModel.SelectedMode = GlobalSearchDialogMode.GlobalAssetSearch;
         ShowOrActivateGlobalSearchDialog(dialog);
         return Task.CompletedTask;
@@ -52,8 +51,9 @@ public partial class MainWindow
             return;
         }
 
-        var selectedItem = AssetListDataGrid.SelectedItem as AssetItem ?? assetContextItem;
-        if (selectedItem == null)
+        AssetItem? selectedItem = AssetListDataGrid.SelectedItem as AssetItem ?? assetContextItem;
+        AssetGraphUsageQueryTarget? target = OperationCoordinator.ResolveAssetGraphUsageTarget(selectedItem);
+        if (target is null)
         {
             await ViewModel.DialogService.ShowMessageAsync(
                 "Semantic Usage Graph",
@@ -61,31 +61,28 @@ public partial class MainWindow
             return;
         }
 
-        var uniqueId = selectedItem.Handle != null && !string.IsNullOrWhiteSpace(selectedItem.Handle.UniqueID)
-            ? selectedItem.Handle.UniqueID
-            : selectedItem.UniqueID;
-
-        var dialog = EnsureGlobalSearchDialog();
-        dialog.ViewModel.ConfigureGraphUsageForAsset(uniqueId, selectedItem.Type, selectedItem.Name);
+        GlobalSearchDialog dialog = EnsureGlobalSearchDialog();
+        dialog.ViewModel.ConfigureGraphUsageForAsset(target.UniqueId, target.AssetType, target.Name);
         ShowOrActivateGlobalSearchDialog(dialog);
         await dialog.ViewModel.ExecuteQueryCommand.ExecuteAsync();
     }
 
     private GlobalSearchDialog EnsureGlobalSearchDialog()
     {
-        var folderPath = GetCurrentCacheFolderPath();
-        var signature = currentScanResult != null && !string.IsNullOrWhiteSpace(folderPath)
-            ? _sqliteCache.GetFolderSignature(currentScanResult)
-            : null;
-        var contextKey = $"{folderPath}|{signature}|{assetsManager.ProjectIndex.Count}";
+        GlobalSearchSessionPlan plan = OperationCoordinator.PrepareGlobalSearchSession(
+            hasActiveDialog: _activeGlobalSearchDialog is not null,
+            assetsManager: assetsManager,
+            sqliteCache: _sqliteCache,
+            folderPath: GetCurrentCacheFolderPath(),
+            currentScanResult: currentScanResult);
 
-        if (_activeGlobalSearchDialog != null)
+        if (plan.ReuseExisting && _activeGlobalSearchDialog is not null)
         {
-            if (string.Equals(_activeGlobalSearchContextKey, contextKey, StringComparison.Ordinal))
-            {
-                return _activeGlobalSearchDialog;
-            }
+            return _activeGlobalSearchDialog;
+        }
 
+        if (_activeGlobalSearchDialog is not null)
+        {
             try
             {
                 _activeGlobalSearchDialog.Close();
@@ -97,18 +94,12 @@ public partial class MainWindow
             _activeGlobalSearchDialog = null;
         }
 
-        var vm = new GlobalSearchDialogViewModel(
-            projectIndex: assetsManager.ProjectIndex,
-            assetsManager: assetsManager,
-            sqliteCache: _sqliteCache,
-            folderPath: folderPath,
-            signature: signature);
-
+        GlobalSearchDialogViewModel vm = plan.ViewModel!;
         var dialog = new GlobalSearchDialog(vm);
 
         void OnNavigateResult(GlobalSearchResultItem item)
         {
-            Dispatcher.UIThread.Post(() =>
+            OperationCoordinator.UiDispatcher.Post(() =>
             {
                 _ = NavigateFromAnalysisResultAsync(item);
             });
@@ -121,7 +112,7 @@ public partial class MainWindow
             if (ReferenceEquals(_activeGlobalSearchDialog, dialog))
             {
                 _activeGlobalSearchDialog = null;
-                _activeGlobalSearchContextKey = null;
+                OperationCoordinator.ClearGlobalSearchContext();
             }
         }
 
@@ -129,7 +120,6 @@ public partial class MainWindow
         dialog.Closed += OnDialogClosed;
 
         _activeGlobalSearchDialog = dialog;
-        _activeGlobalSearchContextKey = contextKey;
         return dialog;
     }
 
@@ -154,22 +144,16 @@ public partial class MainWindow
 
     private async Task NavigateFromAnalysisResultAsync(GlobalSearchResultItem item)
     {
-        if (item == null || !item.IsNavigable || IsWindowClosingOrClosed)
+        if (IsWindowClosingOrClosed)
         {
             return;
         }
 
-        var referenceItem = new AssetReferenceItem
+        AssetReferenceItem? referenceItem = OperationCoordinator.BuildNavigationReferenceItem(item);
+        if (referenceItem is null)
         {
-            AssetUniqueId = item.AssetUniqueId,
-            Name = item.Name,
-            AssetType = item.AssetType,
-            TypeName = item.TypeName,
-            Relation = item.MatchReason,
-            PathId = item.PathId,
-            SerializedFileName = item.SourceFile,
-            Direction = AssetReferenceDirection.ReferencedBy
-        };
+            return;
+        }
 
         await NavigateToReferencedAssetCoreAsync(referenceItem, recordHistory: true);
     }
