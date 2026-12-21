@@ -428,6 +428,31 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
         }
     }
 
+    public static string SerializeMultiSessionSnapshotToJson(MultiSessionRecoverySnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        var normalized = snapshot.Normalize();
+        return JsonSerializer.Serialize(normalized, SnapshotSerializerOptions);
+    }
+
+    public static MultiSessionRecoverySnapshot? DeserializeMultiSessionSnapshotFromJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<MultiSessionRecoverySnapshot>(json, SnapshotSerializerOptions);
+            return parsed?.Normalize();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     public static void ApplyToSessionRecoveryState(
         SessionRecoveryState state,
         IReadOnlyList<WorkspaceTabContext> tabs,
@@ -528,8 +553,17 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
             var clean = incomingTabs[i].Normalize();
             if (indexById.TryGetValue(clean.TabId, out var existingIndex))
             {
-                if (clean.LastActivatedUtc >= merged[existingIndex].LastActivatedUtc)
+                var existing = merged[existingIndex];
+                if (clean.LastActivatedUtc >= existing.LastActivatedUtc)
                 {
+                    if (clean.ExtendedState == null
+                        && existing.ExtendedState != null
+                        && clean.ContentKind == existing.ContentKind
+                        && string.Equals(clean.AssetUniqueId, existing.AssetUniqueId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        clean.ExtendedState = existing.ExtendedState.Clone();
+                    }
+
                     merged[existingIndex] = clean;
                 }
             }
@@ -564,7 +598,42 @@ public sealed class WorkspaceTabPersistenceService : IDisposable
             && left.IsPinned == right.IsPinned
             && string.Equals(left.HierarchyNodeName, right.HierarchyNodeName, StringComparison.Ordinal)
             && left.HierarchyNodePathId == right.HierarchyNodePathId
-            && string.Equals(left.HierarchySceneFileName, right.HierarchySceneFileName, StringComparison.OrdinalIgnoreCase);
+            && string.Equals(left.HierarchySceneFileName, right.HierarchySceneFileName, StringComparison.OrdinalIgnoreCase)
+            && AreScene3DStatesEquivalent(left.Scene3DState, right.Scene3DState)
+            && WorkspaceTabExtendedState.AreEqual(left.ExtendedState, right.ExtendedState);
+    }
+
+    private static bool AreScene3DStatesEquivalent(WorkspaceTabScene3DState? left, WorkspaceTabScene3DState? right)
+    {
+        if (ReferenceEquals(left, right)) return true;
+        if (left == null || right == null) return false;
+        return string.Equals(left.SceneCacheKey, right.SceneCacheKey, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(left.SceneSerializedFileName, right.SceneSerializedFileName, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(left.SceneTitle, right.SceneTitle, StringComparison.Ordinal)
+            && left.TargetNodePathId == right.TargetNodePathId
+            && left.EntireScene == right.EntireScene
+            && left.HasCameraPose == right.HasCameraPose
+            && MathF.Abs(left.CameraPosX - right.CameraPosX) <= 1e-4f
+            && MathF.Abs(left.CameraPosY - right.CameraPosY) <= 1e-4f
+            && MathF.Abs(left.CameraPosZ - right.CameraPosZ) <= 1e-4f
+            && MathF.Abs(left.CameraYaw - right.CameraYaw) <= 1e-4f
+            && MathF.Abs(left.CameraPitch - right.CameraPitch) <= 1e-4f
+            && left.IsShaderViewEnabled == right.IsShaderViewEnabled
+            && left.SelectedDisplayModeIndex == right.SelectedDisplayModeIndex
+            && left.UseSceneLights == right.UseSceneLights
+            && left.ShowRenderers == right.ShowRenderers
+            && left.ShowColliders == right.ShowColliders
+            && left.ShowTriggers == right.ShowTriggers
+            && left.ShowInactiveObjects == right.ShowInactiveObjects
+            && left.VisibleLayerMask == right.VisibleLayerMask
+            && left.SelectedMeshDebugModeIndex == right.SelectedMeshDebugModeIndex
+            && left.ShowVolumeOverlay == right.ShowVolumeOverlay
+            && left.ShowCameraOverlay == right.ShowCameraOverlay
+            && left.ShowLightOverlay == right.ShowLightOverlay
+            && left.EnableShadows == right.EnableShadows
+            && left.EnableSkybox == right.EnableSkybox
+            && left.EnableSceneFog == right.EnableSceneFog
+            && left.Uses2DRenderer == right.Uses2DRenderer;
     }
 
     public static string BuildSubtitle(string? assetType, string? serializedFileName)

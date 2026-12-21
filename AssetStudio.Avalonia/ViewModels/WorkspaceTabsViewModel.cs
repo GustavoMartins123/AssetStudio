@@ -50,6 +50,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
     private int _assetTypeId;
     private string _serializedFileName;
     private WorkspaceTabScene3DState? _scene3DState;
+    private WorkspaceTabExtendedState? _extendedState;
     private string _hierarchyNodeName;
     private long _hierarchyNodePathId;
     private string _hierarchySceneFileName;
@@ -87,6 +88,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
         _assetTypeId = normalized.AssetTypeId;
         _serializedFileName = normalized.SerializedFileName;
         _scene3DState = normalized.Scene3DState?.Clone();
+        _extendedState = normalized.ExtendedState?.Clone();
         _hierarchyNodeName = normalized.HierarchyNodeName;
         _hierarchyNodePathId = normalized.HierarchyNodePathId;
         _hierarchySceneFileName = normalized.HierarchySceneFileName;
@@ -179,6 +181,12 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
                 OnPropertyChanged(nameof(CloseButtonAutomationName));
             }
         }
+    }
+
+    public WorkspaceTabExtendedState? ExtendedState
+    {
+        get => _extendedState;
+        set => SetProperty(ref _extendedState, value?.Normalize());
     }
 
     public string HierarchyNodeName
@@ -845,6 +853,7 @@ public sealed class WorkspaceTabItemViewModel : ViewModelBase
             AssetTypeId = _assetTypeId,
             SerializedFileName = _serializedFileName,
             Scene3DState = _scene3DState?.Clone(),
+            ExtendedState = _extendedState?.Clone(),
             HierarchyNodeName = _hierarchyNodeName,
             HierarchyNodePathId = _hierarchyNodePathId,
             HierarchySceneFileName = _hierarchySceneFileName,
@@ -1102,6 +1111,8 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         ActivateNextTabCommand = new RelayCommand(() => ActivateNextTab(), () => CanCycleTabs);
         ActivatePreviousTabCommand = new RelayCommand(() => ActivatePreviousTab(), () => CanCycleTabs);
         ReopenLastClosedTabCommand = new RelayCommand(() => ReopenLastClosedTab(), () => CanReopenClosedTab);
+        MoveActiveTabLeftCommand = new RelayCommand(() => MoveActiveTabLeft(), () => CanMoveActiveTabLeft);
+        MoveActiveTabRightCommand = new RelayCommand(() => MoveActiveTabRight(), () => CanMoveActiveTabRight);
 
         _localization.CultureChanged += OnLocalizationCultureChanged;
 
@@ -1111,6 +1122,7 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
 
     public event Action<WorkspaceTabItemViewModel>? BeforeActiveTabDeactivating;
     public event Action<WorkspaceTabSwitchEventArgs>? ActiveTabChanged;
+    public event Action<WorkspaceTabItemViewModel>? TabClosed;
     public event Action? TabsStateChanged;
 
     public ObservableCollection<WorkspaceTabItemViewModel> Tabs => _tabs;
@@ -1159,6 +1171,36 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
 
     public bool CanCloseTabsToRight => !_disposed && _activeTab != null && HasCloseableTabsToRight(_activeTab.TabId);
 
+    public bool CanMoveActiveTabLeft
+    {
+        get
+        {
+            if (_disposed || _activeTab == null || _tabs.Count <= 1)
+            {
+                return false;
+            }
+
+            var currentIndex = ResolveActiveTabIndex();
+            var minIndex = _activeTab.IsPinned ? 0 : _pinnedCount;
+            return currentIndex > minIndex;
+        }
+    }
+
+    public bool CanMoveActiveTabRight
+    {
+        get
+        {
+            if (_disposed || _activeTab == null || _tabs.Count <= 1)
+            {
+                return false;
+            }
+
+            var currentIndex = ResolveActiveTabIndex();
+            var maxIndex = _activeTab.IsPinned ? _pinnedCount - 1 : _tabs.Count - 1;
+            return currentIndex < maxIndex;
+        }
+    }
+
     public RelayCommand<WorkspaceTabContext> OpenOrActivateTabCommand { get; }
     public RelayCommand OpenNewTabCommand { get; }
     public RelayCommand DuplicateActiveTabCommand { get; }
@@ -1174,6 +1216,8 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
     public RelayCommand ActivateNextTabCommand { get; }
     public RelayCommand ActivatePreviousTabCommand { get; }
     public RelayCommand ReopenLastClosedTabCommand { get; }
+    public RelayCommand MoveActiveTabLeftCommand { get; }
+    public RelayCommand MoveActiveTabRightCommand { get; }
 
     public WorkspaceTabItemViewModel OpenOrActivateTab(WorkspaceTabContext context)
     {
@@ -1354,6 +1398,8 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         NotifyCollectionAndCommandState();
         PersistIfAllowed();
 
+        TabClosed?.Invoke(tab);
+
         if (wasActive)
         {
             ActiveTabChanged?.Invoke(new WorkspaceTabSwitchEventArgs(tab, nextActive, WorkspaceTabSwitchReason.Closed));
@@ -1430,6 +1476,11 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
 
         NotifyCollectionAndCommandState();
         PersistIfAllowed();
+
+        for (var i = 0; i < toClose.Count; i++)
+        {
+            TabClosed?.Invoke(toClose[i]);
+        }
 
         if (activeWasClosed)
         {
@@ -1521,6 +1572,11 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         NotifyCollectionAndCommandState();
         PersistIfAllowed();
 
+        for (var i = 0; i < toClose.Count; i++)
+        {
+            TabClosed?.Invoke(toClose[i]);
+        }
+
         if (activeWasClosed)
         {
             ActiveTabChanged?.Invoke(new WorkspaceTabSwitchEventArgs(previousActive, anchorTab, WorkspaceTabSwitchReason.Closed));
@@ -1589,6 +1645,92 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         PersistIfAllowed();
         TabsStateChanged?.Invoke();
         return true;
+    }
+
+    public bool MoveTab(int oldIndex, int newIndex)
+    {
+        ThrowIfDisposed();
+        if (_tabs.Count <= 1 || oldIndex < 0 || oldIndex >= _tabs.Count)
+        {
+            return false;
+        }
+
+        var movingTab = _tabs[oldIndex];
+        var minIndex = movingTab.IsPinned ? 0 : _pinnedCount;
+        var maxIndex = movingTab.IsPinned ? _pinnedCount - 1 : _tabs.Count - 1;
+        if (maxIndex <= minIndex)
+        {
+            return false;
+        }
+
+        var clampedTarget = Math.Clamp(newIndex, minIndex, maxIndex);
+        if (clampedTarget == oldIndex)
+        {
+            return false;
+        }
+
+        _tabs.Move(oldIndex, clampedTarget);
+
+        if (_activeTab != null)
+        {
+            if (_activeTabIndex == oldIndex)
+            {
+                _activeTabIndex = clampedTarget;
+            }
+            else if (oldIndex < _activeTabIndex && clampedTarget >= _activeTabIndex)
+            {
+                _activeTabIndex--;
+            }
+            else if (oldIndex > _activeTabIndex && clampedTarget <= _activeTabIndex)
+            {
+                _activeTabIndex++;
+            }
+            else if (_activeTabIndex < 0 || _activeTabIndex >= _tabs.Count || !ReferenceEquals(_tabs[_activeTabIndex], _activeTab))
+            {
+                _activeTabIndex = _tabs.IndexOf(_activeTab);
+            }
+        }
+
+        NotifyCollectionAndCommandState();
+        PersistIfAllowed();
+        TabsStateChanged?.Invoke();
+        return true;
+    }
+
+    public bool MoveTab(string? tabId, int targetIndex)
+    {
+        ThrowIfDisposed();
+        if (string.IsNullOrWhiteSpace(tabId) || !_tabsById.TryGetValue(tabId.Trim(), out var tab))
+        {
+            return false;
+        }
+
+        var oldIndex = ReferenceEquals(tab, _activeTab) ? ResolveActiveTabIndex() : _tabs.IndexOf(tab);
+        return oldIndex >= 0 && MoveTab(oldIndex, targetIndex);
+    }
+
+    public bool MoveActiveTabLeft()
+    {
+        ThrowIfDisposed();
+        if (_activeTab == null || _tabs.Count <= 1)
+        {
+            return false;
+        }
+
+        var currentIndex = ResolveActiveTabIndex();
+        return MoveTab(currentIndex, currentIndex - 1);
+    }
+
+    public bool MoveActiveTabRight()
+    {
+        ThrowIfDisposed();
+        if (_activeTab == null || _tabs.Count <= 1)
+        {
+            return false;
+        }
+
+        var currentIndex = ResolveActiveTabIndex();
+        return MoveTab(currentIndex, currentIndex + 1);
     }
 
     public bool ActivateTab(string? tabId)
@@ -2262,6 +2404,8 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(CanReopenClosedTab));
         OnPropertyChanged(nameof(CanCloseOtherTabs));
         OnPropertyChanged(nameof(CanCloseTabsToRight));
+        OnPropertyChanged(nameof(CanMoveActiveTabLeft));
+        OnPropertyChanged(nameof(CanMoveActiveTabRight));
         NotifyCommandStates();
     }
 
@@ -2282,6 +2426,8 @@ public sealed class WorkspaceTabsViewModel : ViewModelBase, IDisposable
         ActivateNextTabCommand.NotifyCanExecuteChanged();
         ActivatePreviousTabCommand.NotifyCanExecuteChanged();
         ReopenLastClosedTabCommand.NotifyCanExecuteChanged();
+        MoveActiveTabLeftCommand.NotifyCanExecuteChanged();
+        MoveActiveTabRightCommand.NotifyCanExecuteChanged();
     }
 
     private void PersistIfAllowed()

@@ -1,9 +1,15 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Lifecycle;
+using AssetStudio.Avalonia.Services.Workspace;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.ProjectStorage;
 
@@ -63,6 +69,17 @@ public sealed class SessionRecoveryCoordinator : IDisposable
     public SessionRecoveryService Service => _service;
 
     public bool IsInitialized => _initialized;
+
+    public string MultiSessionCheckpointPath
+    {
+        get
+        {
+            var directory = Path.GetDirectoryName(_service.CheckpointPath);
+            return string.IsNullOrEmpty(directory)
+                ? "multi-session-recovery.json"
+                : Path.Combine(directory, "multi-session-recovery.json");
+        }
+    }
 
     public bool Initialize(SessionCheckpointContext initialContext, SessionRestoreCallbacks? callbacks = null)
     {
@@ -207,6 +224,281 @@ public sealed class SessionRecoveryCoordinator : IDisposable
         catch
         {
         }
+    }
+
+    public MultiSessionRecoverySnapshot CaptureMultiSessionRecoverySnapshot(
+        ProjectSessionRegistry registry,
+        bool isCleanShutdown = false)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+
+        var workspaceSnapshot = registry.CaptureMultiSessionSnapshot();
+        var liveSessionsById = new Dictionary<string, ManagedProjectSession>(StringComparer.Ordinal);
+        var liveSessions = registry.Sessions;
+        for (var i = 0; i < liveSessions.Count; i++)
+        {
+            liveSessionsById[liveSessions[i].SessionId] = liveSessions[i];
+        }
+
+        var entries = new List<SessionRecoveryEntry>(workspaceSnapshot.Sessions.Count);
+        for (var i = 0; i < workspaceSnapshot.Sessions.Count; i++)
+        {
+            var snap = workspaceSnapshot.Sessions[i];
+            liveSessionsById.TryGetValue(snap.SessionId, out var liveSession);
+
+            var openLoadPaths = liveSession?.ProjectSession.LoadState.LastLoadedPaths is { Length: > 0 } loadedPaths
+                ? loadedPaths.Where(static p => !string.IsNullOrWhiteSpace(p)).ToList()
+                : new List<string>();
+
+            var layout = liveSession?.Workspace.Layout;
+            var projectRecord = liveSession?.ProjectSession.ProjectContext?.Project;
+
+            var clonedTabs = new List<WorkspaceTabContext>(snap.Tabs.Count);
+            for (var t = 0; t < snap.Tabs.Count; t++)
+            {
+                if (snap.Tabs[t] != null)
+                {
+                    clonedTabs.Add(snap.Tabs[t].Clone());
+                }
+            }
+
+            entries.Add(new SessionRecoveryEntry
+            {
+                SessionId = snap.SessionId,
+                ProjectKey = snap.ProjectKey,
+                ProjectId = projectRecord?.Id ?? string.Empty,
+                ProjectName = projectRecord?.Name ?? string.Empty,
+                ProjectRootPath = snap.ProjectRootPath,
+                OpenLoadPaths = openLoadPaths,
+                IsLazyMode = snap.IsLazyMode,
+                SessionOrder = snap.SessionOrder,
+                IsActive = snap.IsActive,
+                ActiveActivity = layout?.ActiveActivity ?? WorkspaceActivityKind.Inspection,
+                SelectedLeftTab = layout?.SelectedLeftTab ?? WorkspaceLeftTab.AssetList,
+                SelectedRightTab = layout?.SelectedRightTab ?? WorkspaceRightTab.Preview,
+                ActiveSearchQuery = liveSession?.ProjectSession.Selection.ActiveSearchQuery ?? string.Empty,
+                ActiveTabId = snap.ActiveTabId,
+                OpenTabs = clonedTabs,
+                CreatedUtc = snap.CreatedAtUtc,
+                LastActivatedUtc = snap.LastActivatedAtUtc,
+                UncommittedEdits = new UncommittedEditsSummary()
+            });
+        }
+
+        return new MultiSessionRecoverySnapshot
+        {
+            SchemaVersion = 1,
+            CapturedUtc = workspaceSnapshot.CapturedAtUtc,
+            ActiveSessionId = workspaceSnapshot.ActiveSessionId ?? string.Empty,
+            IsCleanShutdown = isCleanShutdown,
+            Sessions = entries
+        }.Normalize();
+    }
+
+    public void SaveMultiSessionRecoverySnapshot(
+        MultiSessionRecoverySnapshot snapshot,
+        string? filePath = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        var targetPath = string.IsNullOrWhiteSpace(filePath)
+            ? MultiSessionCheckpointPath
+            : filePath.Trim();
+
+        var json = WorkspaceTabPersistenceService.SerializeMultiSessionSnapshotToJson(snapshot);
+        var directory = Path.GetDirectoryName(targetPath);
+        if (!string.IsNullOrEmpty(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var tempPath = targetPath + $".{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var writer = new StreamWriter(fs, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
+            {
+                writer.Write(json);
+                writer.Flush();
+                fs.Flush(flushToDisk: true);
+            }
+
+            File.Move(tempPath, targetPath, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                try
+                {
+                    File.Delete(tempPath);
+                }
+                catch
+                {
+                }
+            }
+        }
+    }
+
+    public MultiSessionRecoverySnapshot? TryLoadMultiSessionRecoverySnapshot(string? filePath = null)
+    {
+        var targetPath = string.IsNullOrWhiteSpace(filePath)
+            ? MultiSessionCheckpointPath
+            : filePath.Trim();
+
+        try
+        {
+            if (!File.Exists(targetPath))
+            {
+                return null;
+            }
+
+            var json = File.ReadAllText(targetPath, Encoding.UTF8);
+            return WorkspaceTabPersistenceService.DeserializeMultiSessionSnapshotFromJson(json);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void ClearMultiSessionRecoverySnapshot(string? filePath = null)
+    {
+        var targetPath = string.IsNullOrWhiteSpace(filePath)
+            ? MultiSessionCheckpointPath
+            : filePath.Trim();
+
+        try
+        {
+            if (File.Exists(targetPath))
+            {
+                File.Delete(targetPath);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    public IReadOnlyList<ManagedProjectSession> RestoreSessionsIntoRegistry(
+        ProjectSessionRegistry registry,
+        MultiSessionRecoverySnapshot snapshot,
+        Func<SessionRecoveryEntry, ProjectSessionScopeOptions>? optionsFactory = null,
+        bool clearExistingFirst = false)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        if (clearExistingFirst)
+        {
+            if (SynchronizationContext.Current != null)
+            {
+                Task.Run(() => registry.CloseAllSessionsAsync()).GetAwaiter().GetResult();
+            }
+            else
+            {
+                registry.CloseAllSessionsAsync().GetAwaiter().GetResult();
+            }
+        }
+
+        return RestoreSessionsIntoRegistryCore(registry, snapshot, optionsFactory);
+    }
+
+    public async Task<IReadOnlyList<ManagedProjectSession>> RestoreSessionsIntoRegistryAsync(
+        ProjectSessionRegistry registry,
+        MultiSessionRecoverySnapshot snapshot,
+        Func<SessionRecoveryEntry, ProjectSessionScopeOptions>? optionsFactory = null,
+        bool closeExistingFirst = false)
+    {
+        ArgumentNullException.ThrowIfNull(registry);
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        if (closeExistingFirst)
+        {
+            await registry.CloseAllSessionsAsync().ConfigureAwait(false);
+        }
+
+        return RestoreSessionsIntoRegistryCore(registry, snapshot, optionsFactory);
+    }
+
+    private static IReadOnlyList<ManagedProjectSession> RestoreSessionsIntoRegistryCore(
+        ProjectSessionRegistry registry,
+        MultiSessionRecoverySnapshot snapshot,
+        Func<SessionRecoveryEntry, ProjectSessionScopeOptions>? optionsFactory)
+    {
+        var normalized = snapshot.Normalize();
+        if (normalized.Sessions.Count == 0)
+        {
+            return Array.Empty<ManagedProjectSession>();
+        }
+
+        var restored = new List<ManagedProjectSession>(normalized.Sessions.Count);
+        ManagedProjectSession? desiredActiveSession = null;
+
+        for (var i = 0; i < normalized.Sessions.Count; i++)
+        {
+            var entry = normalized.Sessions[i];
+            var options = optionsFactory != null
+                ? optionsFactory(entry)
+                : new ProjectSessionScopeOptions
+                {
+                    ProjectKey = entry.ProjectKey,
+                    ProjectRootPath = entry.ProjectRootPath,
+                    IsLazyMode = entry.IsLazyMode
+                };
+
+            var session = registry.OpenSession(options, activate: false);
+
+            if (entry.OpenLoadPaths.Count > 0)
+            {
+                session.ProjectSession.LoadState.LastLoadedPaths = entry.OpenLoadPaths.ToArray();
+            }
+
+            if (!string.IsNullOrEmpty(entry.ActiveSearchQuery))
+            {
+                session.ProjectSession.Selection.ActiveSearchQuery = entry.ActiveSearchQuery;
+            }
+
+            session.Workspace.Layout.SyncFromExternalViewState(
+                leftTab: entry.SelectedLeftTab,
+                rightTab: entry.SelectedRightTab,
+                searchFilter: entry.ActiveSearchQuery,
+                persist: false);
+
+            if (entry.OpenTabs.Count > 0)
+            {
+                session.Workspace.Tabs.RestoreFromContexts(
+                    entry.OpenTabs,
+                    entry.ActiveTabId,
+                    persist: false,
+                    raiseActivatedEvent: false);
+            }
+
+            var activeTabId = session.Workspace.Tabs.ActiveTabId;
+            for (var t = 0; t < session.Workspace.Tabs.Tabs.Count; t++)
+            {
+                var tabVm = session.Workspace.Tabs.Tabs[t];
+                var isActiveTab = string.Equals(tabVm.TabId, activeTabId, StringComparison.OrdinalIgnoreCase);
+                var tabScope = session.Workspace.CreateTabScope(tabVm.TabId, tabVm.ToContext(), activate: isActiveTab);
+                if (tabVm.ExtendedState != null && !tabScope.IsDisposed)
+                {
+                    var capturer = new WorkspaceTabStateCapturer();
+                    capturer.SyncExtendedStateToTabScope(tabScope, tabVm, tabVm.ExtendedState);
+                }
+            }
+
+            restored.Add(session);
+
+            if (string.Equals(entry.SessionId, normalized.ActiveSessionId, StringComparison.Ordinal)
+                || (desiredActiveSession == null && entry.IsActive))
+            {
+                desiredActiveSession = session;
+            }
+        }
+
+        desiredActiveSession ??= restored[0];
+        registry.ActivateSession(desiredActiveSession.SessionId);
+        return restored;
     }
 
     public void Dispose()

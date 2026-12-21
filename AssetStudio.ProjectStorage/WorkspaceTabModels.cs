@@ -46,6 +46,10 @@ public sealed class WorkspaceTabScene3DState
     public bool ShowVolumeOverlay { get; set; }
     public bool ShowCameraOverlay { get; set; }
     public bool ShowLightOverlay { get; set; }
+    public bool EnableShadows { get; set; } = true;
+    public bool EnableSkybox { get; set; } = true;
+    public bool EnableSceneFog { get; set; } = true;
+    public bool Uses2DRenderer { get; set; }
 
     public bool HasIdentity =>
         !string.IsNullOrWhiteSpace(SceneCacheKey)
@@ -98,7 +102,11 @@ public sealed class WorkspaceTabScene3DState
             SelectedMeshDebugModeIndex = Math.Clamp(SelectedMeshDebugModeIndex, 0, 3),
             ShowVolumeOverlay = ShowVolumeOverlay,
             ShowCameraOverlay = ShowCameraOverlay,
-            ShowLightOverlay = ShowLightOverlay
+            ShowLightOverlay = ShowLightOverlay,
+            EnableShadows = EnableShadows,
+            EnableSkybox = EnableSkybox,
+            EnableSceneFog = EnableSceneFog,
+            Uses2DRenderer = Uses2DRenderer
         };
     }
 
@@ -135,7 +143,11 @@ public sealed class WorkspaceTabScene3DState
             SelectedMeshDebugModeIndex = SelectedMeshDebugModeIndex,
             ShowVolumeOverlay = ShowVolumeOverlay,
             ShowCameraOverlay = ShowCameraOverlay,
-            ShowLightOverlay = ShowLightOverlay
+            ShowLightOverlay = ShowLightOverlay,
+            EnableShadows = EnableShadows,
+            EnableSkybox = EnableSkybox,
+            EnableSceneFog = EnableSceneFog,
+            Uses2DRenderer = Uses2DRenderer
         };
     }
 }
@@ -190,6 +202,7 @@ public sealed class WorkspaceTabContext
     public int AssetTypeId { get; set; }
     public string SerializedFileName { get; set; } = string.Empty;
     public WorkspaceTabScene3DState? Scene3DState { get; set; }
+    public WorkspaceTabExtendedState? ExtendedState { get; set; }
     public string HierarchyNodeName { get; set; } = string.Empty;
     public long HierarchyNodePathId { get; set; }
     public string HierarchySceneFileName { get; set; } = string.Empty;
@@ -314,6 +327,7 @@ public sealed class WorkspaceTabContext
             AssetTypeId = AssetTypeId,
             SerializedFileName = (SerializedFileName ?? string.Empty).Trim(),
             Scene3DState = normalizedScene3D,
+            ExtendedState = ExtendedState?.Normalize(),
             HierarchyNodeName = cleanHierarchyNodeName,
             HierarchyNodePathId = HierarchyNodePathId,
             HierarchySceneFileName = cleanHierarchySceneFileName,
@@ -368,6 +382,7 @@ public sealed class WorkspaceTabContext
             AssetTypeId = AssetTypeId,
             SerializedFileName = SerializedFileName,
             Scene3DState = Scene3DState?.Clone(),
+            ExtendedState = ExtendedState?.Clone(),
             HierarchyNodeName = HierarchyNodeName,
             HierarchyNodePathId = HierarchyNodePathId,
             HierarchySceneFileName = HierarchySceneFileName,

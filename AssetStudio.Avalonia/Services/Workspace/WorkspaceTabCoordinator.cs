@@ -79,6 +79,8 @@ public interface IWorkspaceTabHost
     void CancelPendingScene3DPreview();
     void SuspendPreviewForHiddenTab();
     void ResumeGlPreviewAfterHiddenTab();
+    void ResumePreviewAfterHiddenTab() => ResumeGlPreviewAfterHiddenTab();
+    void ClearTabSuspensionSnapshot(string tabId) { }
     void ClearScene3DAndLive2DPreviewState();
     void ClearPreview(string? message = null);
     void QueuePreviewAsset(AssetItem item, bool immediate);
@@ -103,16 +105,100 @@ public interface IWorkspaceTabHost
     bool TryRestoreScene3DCameraPose(WorkspaceTabCameraPose pose);
     void SyncScene3DSettingsFromViewModel();
     void ReportStatus(string message);
+
+    WorkspaceTabExtendedScrollOffsets CaptureExtendedScrollOffsets()
+    {
+        var basic = CaptureScrollOffsets();
+        return new WorkspaceTabExtendedScrollOffsets(
+            AssetListY: basic.AssetListOffset,
+            SceneTreeY: basic.SceneTreeOffset,
+            ContainerTreeY: basic.ContainerTreeOffset,
+            AssetClassesY: 0.0,
+            GalleryY: 0.0,
+            TextDumpY: 0.0,
+            ScriptY: 0.0,
+            ReferencesY: 0.0);
+    }
+
+    void RestoreExtendedScrollOffsets(WorkspaceTabExtendedScrollOffsets offsets)
+    {
+        RestoreScrollOffsets(new WorkspaceTabScrollOffsets(
+            offsets.AssetListY,
+            offsets.SceneTreeY,
+            offsets.ContainerTreeY));
+    }
+
+    IReadOnlyList<string> CaptureMultiSelectedAssetKeys() => Array.Empty<string>();
+    void RestoreMultiSelectedAssetKeys(IReadOnlyList<string> assetKeys) { }
+    string? GetSelectedAssetClassKey() => null;
+    void RestoreSelectedAssetClassKey(string? assetClassKey) { }
+    void SelectContainerTreeNode(ContainerTreeNode? node, bool scrollIntoView) { }
+    int GetSceneTreeNextSearchMatchIndex() => ViewModel.SceneHierarchy.CurrentMatchIndex;
+    void RestoreSceneTreeSearchState(string searchQuery, int nextMatchIndex) { }
+    IReadOnlyList<string> CaptureExpandedInspectorSections() => Array.Empty<string>();
+    void RestoreExpandedInspectorSections(IReadOnlyList<string> sectionKeys) { }
+
+    bool TryCaptureAssetCameraState(out WorkspaceTabAssetCameraCapture camera)
+    {
+        camera = default;
+        return false;
+    }
+
+    bool TryRestoreAssetCameraState(WorkspaceTabAssetCameraCapture camera) => false;
+
+    bool TryCaptureShaderPreviewCamera(out float yaw, out float pitch, out float distance, out float panX, out float panY)
+    {
+        yaw = 0f;
+        pitch = 0f;
+        distance = 4f;
+        panX = 0f;
+        panY = 0f;
+        return false;
+    }
+
+    bool TryRestoreShaderPreviewCamera(float yaw, float pitch, float distance, float panX, float panY) => false;
+
+    bool TryCaptureTextureViewport(out WorkspaceTab2DViewportCapture viewport)
+    {
+        viewport = default;
+        return false;
+    }
+
+    bool TryRestoreTextureViewport(WorkspaceTab2DViewportCapture viewport) => false;
+
+    bool TryCaptureLive2DViewport(out WorkspaceTab2DViewportCapture viewport)
+    {
+        viewport = default;
+        return false;
+    }
+
+    bool TryRestoreLive2DViewport(WorkspaceTab2DViewportCapture viewport) => false;
+
+    WorkspaceTabTransformCapture CaptureTransformState() => new(-1, null, null, null);
+    void RestoreTransformState(WorkspaceTabTransformCapture transform) { }
+
+    bool TryRestorePreviewCandidate(string candidateKey) => false;
+    bool TryRestoreActiveAnimationState(WorkspaceTabAnimationSnapshotState animationState) => false;
+    void ApplyRestoredBlendShapeWeights(IReadOnlyDictionary<string, float> weights) { }
+    bool TryRestoreMediaPosition(double positionSeconds) => false;
+
+    void ApplyTabVisualizationState(WorkspaceTabVisualizationState visualization) { }
+    void ApplyRestoredMaterialSlotTints(IReadOnlyDictionary<int, float[]> slotTints) { }
+    void ApplyTabPanelState(WorkspaceTabPanelState panelState) { }
+    bool TryRestoreDockedEditor(WorkspaceTabDockedEditorMetadata metadata) => false;
+
+    ExecutionContextToken CaptureCurrentExecutionToken() => ExecutionContextToken.Empty;
 }
 
 public sealed class WorkspaceTabCoordinator : IDisposable
 {
-    private const int MaxCapturedExpandedHierarchyNodes = 512;
-
     private readonly IWorkspaceTabHost _host;
     private readonly Func<WorkspaceScope?>? _workspaceScopeProvider;
     private readonly IUiDispatcher _uiDispatcher;
+    private readonly WorkspaceTabStateCapturer _stateCapturer = new();
+    private readonly ScopedAsyncGate _activationGate = new("workspace-tab-activate");
     private readonly Dictionary<string, WorkspaceTabStateSnapshot> _tabSnapshots = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, WorkspaceTabExtendedState> _extendedStates = new(StringComparer.OrdinalIgnoreCase);
 
     private bool _initialized;
     private bool _disposed;
@@ -120,6 +206,8 @@ public sealed class WorkspaceTabCoordinator : IDisposable
     private long _activationVersion;
     private Func<SessionRestorePlan, Task>? _baseSessionRestoreHandler;
     private WorkspaceTabScene3DState? _activeScene3DTabState;
+    private PendingPostLoadTabRestore? _pendingPostLoadRestore;
+    private PendingDeferredScrollRestore? _pendingScrollRestore;
     private bool _hasPendingPersistedRestore;
     private bool _userInteractedDuringProjectLoad;
     private bool _isAutoRestoringPersistedProjectTab;
@@ -147,6 +235,10 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
     public WorkspaceTabScope? ActiveTabScope => _workspaceScopeProvider?.Invoke()?.ActiveTabScope;
 
+    public PendingPostLoadTabRestore? PendingPostLoadRestore => _pendingPostLoadRestore;
+
+    public ExecutionContextToken CurrentActivationToken => _activationGate.CurrentToken;
+
     public void Initialize()
     {
         if (_initialized || _disposed)
@@ -165,6 +257,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         viewModel.WorkspaceTabs.BeforeActiveTabDeactivating += OnBeforeWorkspaceTabDeactivating;
         viewModel.WorkspaceTabs.ActiveTabChanged += OnWorkspaceTabActivated;
+        viewModel.WorkspaceTabs.TabClosed += OnWorkspaceTabClosed;
         viewModel.WorkspaceTabs.TabsStateChanged += OnWorkspaceTabsStateChanged;
 
         _baseSessionRestoreHandler = viewModel.SessionRecovery.RestoreWorkspaceHandlerAsync;
@@ -219,10 +312,14 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         _initialized = false;
         _hasPendingPersistedRestore = false;
         _activeScene3DTabState = null;
+        _pendingPostLoadRestore = null;
+        _pendingScrollRestore = null;
         Interlocked.Increment(ref _activationVersion);
+        _activationGate.CancelCurrent();
 
         viewModel.WorkspaceTabs.BeforeActiveTabDeactivating -= OnBeforeWorkspaceTabDeactivating;
         viewModel.WorkspaceTabs.ActiveTabChanged -= OnWorkspaceTabActivated;
+        viewModel.WorkspaceTabs.TabClosed -= OnWorkspaceTabClosed;
         viewModel.WorkspaceTabs.TabsStateChanged -= OnWorkspaceTabsStateChanged;
 
         if (_baseSessionRestoreHandler != null)
@@ -233,6 +330,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         ActiveTabScope?.ClearPreview();
         _tabSnapshots.Clear();
+        _extendedStates.Clear();
     }
 
     public void Dispose()
@@ -243,6 +341,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         }
 
         Teardown();
+        _activationGate.Dispose();
         _disposed = true;
     }
 
@@ -250,6 +349,9 @@ public sealed class WorkspaceTabCoordinator : IDisposable
     {
         SnapshotAndSaveIfReady();
         Interlocked.Increment(ref _activationVersion);
+        _activationGate.CancelCurrent();
+        _pendingPostLoadRestore = null;
+        _pendingScrollRestore = null;
         Interlocked.Increment(ref _uiSyncDepth);
         try
         {
@@ -269,8 +371,12 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         }
 
         Interlocked.Increment(ref _activationVersion);
+        _activationGate.CancelCurrent();
         _activeScene3DTabState = null;
+        _pendingPostLoadRestore = null;
+        _pendingScrollRestore = null;
         _tabSnapshots.Clear();
+        _extendedStates.Clear();
 
         var viewModel = _host.ViewModel;
         var projectKey = _host.GetCurrentProductivityProjectKey();
@@ -397,6 +503,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         _userInteractedDuringProjectLoad = true;
         _hasPendingPersistedRestore = false;
+        _pendingPostLoadRestore = null;
 
         var entry = CreateHistoryEntryFromAssetItem(assetItem);
         if (entry == null)
@@ -425,6 +532,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         _userInteractedDuringProjectLoad = true;
         _hasPendingPersistedRestore = false;
+        _pendingPostLoadRestore = null;
 
         var subtitle = sceneState.EntireScene ? "Scene 3D" : "Subtree 3D";
         var viewModel = _host.ViewModel;
@@ -447,6 +555,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         _userInteractedDuringProjectLoad = true;
         _hasPendingPersistedRestore = false;
+        _pendingPostLoadRestore = null;
 
         var info = ExtractSceneHierarchyNodeDescriptor(node);
         var viewModel = _host.ViewModel;
@@ -641,6 +750,10 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         if (restoreSceneState == null)
         {
             _host.ViewModel.CaptureScene3DViewSettingsToState(state);
+            state.EnableShadows = _host.ViewModel.Scene3DPreview.EnableShadows;
+            state.EnableSkybox = _host.ViewModel.Scene3DPreview.EnableSkybox;
+            state.EnableSceneFog = _host.ViewModel.Scene3DPreview.EnableSceneFog;
+            state.Uses2DRenderer = _host.ViewModel.Scene3DPreview.Uses2DRenderer;
         }
 
         return state.Normalize();
@@ -668,6 +781,10 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         if (viewModel.Scene3DPreview.IsSceneModeActive)
         {
             viewModel.CaptureScene3DViewSettingsToState(captured);
+            captured.EnableShadows = viewModel.Scene3DPreview.EnableShadows;
+            captured.EnableSkybox = viewModel.Scene3DPreview.EnableSkybox;
+            captured.EnableSceneFog = viewModel.Scene3DPreview.EnableSceneFog;
+            captured.Uses2DRenderer = viewModel.Scene3DPreview.Uses2DRenderer;
         }
 
         return captured.Normalize();
@@ -679,6 +796,9 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
         var scene3D = _host.ViewModel.Scene3DPreview;
         scene3D.CameraMoveSpeed = restoreSceneState.CameraMoveSpeed;
+        scene3D.EnableShadows = restoreSceneState.EnableShadows;
+        scene3D.EnableSkybox = restoreSceneState.EnableSkybox;
+        scene3D.EnableSceneFog = restoreSceneState.EnableSceneFog;
 
         if (restoreSceneState.HasCameraPose)
         {
@@ -734,6 +854,80 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         }
 
         return _tabSnapshots.TryGetValue(tabId.Trim(), out var snapshot) ? snapshot : null;
+    }
+
+    public WorkspaceTabExtendedState? TryGetTabExtendedState(string? tabId)
+    {
+        if (string.IsNullOrWhiteSpace(tabId))
+        {
+            return null;
+        }
+
+        if (_extendedStates.TryGetValue(tabId.Trim(), out var cached))
+        {
+            return cached.Clone();
+        }
+
+        var tab = _host.ViewModel.WorkspaceTabs.FindTabById(tabId);
+        return tab?.ExtendedState?.Clone();
+    }
+
+    public ExecutionContextToken CaptureActiveTabExecutionToken(long requestGeneration = 0L, string operationId = "")
+    {
+        var activeTab = _host.ViewModel.WorkspaceTabs.ActiveTab;
+        var tabScope = activeTab != null ? TryGetTabScope(activeTab.TabId) : ActiveTabScope;
+        return BuildExecutionTokenForTab(activeTab, tabScope, requestGeneration, operationId);
+    }
+
+    public bool ApplyPendingPostLoadStateForActiveTab()
+        => ApplyPendingPostLoadStateForActiveTab(CaptureActiveTabExecutionToken());
+
+    public bool ApplyPendingPostLoadStateForActiveTab(ExecutionContextToken token)
+    {
+        if (_host.IsClosingOrClosed || _disposed)
+        {
+            return false;
+        }
+
+        var pending = _pendingPostLoadRestore;
+        if (pending == null)
+        {
+            return false;
+        }
+
+        var activeTab = _host.ViewModel.WorkspaceTabs.ActiveTab;
+        if (activeTab == null
+            || !string.Equals(activeTab.TabId, pending.TabId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var currentToken = CaptureActiveTabExecutionToken(
+            requestGeneration: pending.ExpectedToken.RequestGeneration,
+            operationId: pending.ExpectedToken.OperationId);
+
+        if (token.IsEmpty
+            || !ExecutionContextValidator.IsTabCurrent(token, currentToken)
+            || !ExecutionContextValidator.IsTabCurrent(pending.ExpectedToken, currentToken))
+        {
+            return false;
+        }
+
+        Interlocked.Increment(ref _uiSyncDepth);
+        try
+        {
+            var applied = _stateCapturer.ApplyPendingPostLoadState(_host, pending, markApplied: true);
+            if (applied && pending.IsApplied && ReferenceEquals(_pendingPostLoadRestore, pending))
+            {
+                _pendingPostLoadRestore = null;
+            }
+
+            return applied;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _uiSyncDepth);
+        }
     }
 
     public WorkspaceTabScope? EnsureTabScope(WorkspaceTabItemViewModel tab, bool activate)
@@ -797,6 +991,28 @@ public sealed class WorkspaceTabCoordinator : IDisposable
                 for (var i = 0; i < staleSnapshots.Count; i++)
                 {
                     _tabSnapshots.Remove(staleSnapshots[i]);
+                    _host.ClearTabSuspensionSnapshot(staleSnapshots[i]);
+                }
+            }
+        }
+
+        if (_extendedStates.Count > 0)
+        {
+            List<string>? staleExtended = null;
+            foreach (var key in _extendedStates.Keys)
+            {
+                if (!openTabIds.Contains(key))
+                {
+                    staleExtended ??= new List<string>();
+                    staleExtended.Add(key);
+                }
+            }
+
+            if (staleExtended != null)
+            {
+                for (var i = 0; i < staleExtended.Count; i++)
+                {
+                    _extendedStates.Remove(staleExtended[i]);
                 }
             }
         }
@@ -906,6 +1122,42 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         if (TryGetTabScope(outgoingTab.TabId) is { IsDisposed: false } outgoingScope)
         {
             outgoingScope.ClearPreview();
+            outgoingScope.Suspend();
+        }
+
+        _pendingPostLoadRestore = null;
+        _pendingScrollRestore = null;
+        _activationGate.CancelCurrent();
+    }
+
+    private void OnWorkspaceTabClosed(WorkspaceTabItemViewModel closedTab)
+    {
+        if (closedTab == null)
+        {
+            return;
+        }
+
+        var tabId = closedTab.TabId;
+        _tabSnapshots.Remove(tabId);
+        _extendedStates.Remove(tabId);
+        _host.ClearTabSuspensionSnapshot(tabId);
+
+        if (_pendingPostLoadRestore != null
+            && string.Equals(_pendingPostLoadRestore.TabId, tabId, StringComparison.OrdinalIgnoreCase))
+        {
+            _pendingPostLoadRestore = null;
+        }
+
+        if (_pendingScrollRestore != null
+            && string.Equals(_pendingScrollRestore.TabId, tabId, StringComparison.OrdinalIgnoreCase))
+        {
+            _pendingScrollRestore = null;
+        }
+
+        var scope = _workspaceScopeProvider?.Invoke();
+        if (scope != null && !scope.IsDisposed)
+        {
+            scope.CloseTabScope(tabId);
         }
     }
 
@@ -996,40 +1248,63 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         WorkspaceTabScene3DState? pendingScene3DToRestore = null;
         GameObjectNode? resolvedScene3DNode = null;
         var tabScope = EnsureTabScope(tab, activate: true);
+        tabScope?.Resume();
         var savedSnapshot = TryGetTabSnapshot(tab.TabId);
+        var extendedState = ResolveExtendedStateForTab(tab);
+
+        var (expectedToken, activationCt) = BeginTabActivationGuard(tab, tabScope, activationVersion);
+        _pendingPostLoadRestore = extendedState != null
+            ? new PendingPostLoadTabRestore(tab.TabId, expectedToken, extendedState)
+            : null;
+
+        var scrollToRestore = ResolveScrollStateForTab(savedSnapshot, extendedState);
+        _pendingScrollRestore = new PendingDeferredScrollRestore(tab.TabId, expectedToken, scrollToRestore);
+
+        var reachedContentReady = false;
 
         Interlocked.Increment(ref _uiSyncDepth);
         try
         {
             ApplyTabPanelIndices(tab);
 
-            var needsFilterRefresh = RestoreInspectorFilterAndSortState(tab, tabScope, savedSnapshot);
+            var sceneRoots = GetAllSceneRootNodesSnapshot();
+            var needsFilterRefresh = _stateCapturer.RestoreImmediateState(
+                _host,
+                tab,
+                tabScope,
+                savedSnapshot,
+                extendedState,
+                sceneRoots);
+
             if (needsFilterRefresh)
             {
-                await _host.FilterAssetListAsync(CancellationToken.None);
+                await _host.FilterAssetListAsync(activationCt);
             }
 
-            if (IsActivationSuperseded(activationVersion))
+            if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
             {
                 return;
             }
 
-            if (savedSnapshot != null)
+            if (_pendingScrollRestore != null)
             {
-                RestoreAnimationPreferencesFromSnapshot(savedSnapshot.AnimationState);
-                RestoreExpandedHierarchyNodes(savedSnapshot.ExpandedHierarchyNodeIds);
-                _host.RestoreScrollOffsets(new WorkspaceTabScrollOffsets(
-                    savedSnapshot.AssetListScrollOffset,
-                    savedSnapshot.SceneTreeScrollOffset,
-                    savedSnapshot.ContainerTreeScrollOffset));
+                _stateCapturer.ScheduleDeferredScrollRestore(
+                    _uiDispatcher,
+                    _host,
+                    _pendingScrollRestore,
+                    token => !IsActivationSuperseded(activationVersion, token, activationCt));
             }
 
             viewModel.SyncPreviewSessionNavigationFromActiveTab();
 
             if (tab.ContentKind == WorkspaceTabContentKind.Scene3D && tab.Scene3DState is { HasIdentity: true } scene3DState)
             {
-                resolvedScene3DNode = await ResolveGameObjectNodeForScene3DStateAsync(scene3DState, activationVersion);
-                if (IsActivationSuperseded(activationVersion))
+                resolvedScene3DNode = await ResolveGameObjectNodeForScene3DStateAsync(
+                    scene3DState,
+                    activationVersion,
+                    expectedToken,
+                    activationCt);
+                if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
                 {
                     return;
                 }
@@ -1048,26 +1323,37 @@ public sealed class WorkspaceTabCoordinator : IDisposable
                     return;
                 }
 
-                BeginTabScopePreview(tabScope, tab.DisplayTitle, scene3DState.SceneCacheKey, PreviewSurfaceKind.Mesh3D);
+                BeginTabScopePreview(tabScope, tab.DisplayTitle, scene3DState.SceneCacheKey, PreviewSurfaceKind.Mesh3D, expectedToken);
                 pendingScene3DToRestore = scene3DState.Clone();
             }
             else if (tab.ContentKind == WorkspaceTabContentKind.SceneHierarchyNode && tab.HasSceneHierarchyNode)
             {
-                await ApplySceneHierarchyNodeTabAsync(tab, tabScope, activationVersion);
-                return;
+                await ApplySceneHierarchyNodeTabAsync(tab, tabScope, activationVersion, expectedToken, activationCt);
+                reachedContentReady = true;
             }
             else if (tab.HasAsset)
             {
-                await ApplyAssetTabAsync(tab, tabScope, activationVersion);
-                return;
+                await ApplyAssetTabAsync(tab, tabScope, activationVersion, expectedToken, activationCt);
+                reachedContentReady = true;
             }
             else
             {
                 _host.SelectAssetItemInList(null, scrollIntoView: false);
                 _host.SelectSceneTreeNode(null, scrollIntoView: false);
                 ClearTabScopePreview(tabScope);
+                if ((_host.GetSelectedRightTabIndex() ?? (int)tab.ActiveRightTab) == (int)WorkspaceRightTab.Preview)
+                {
+                    _host.ResumePreviewAfterHiddenTab();
+                }
                 _host.ClearPreview();
-                return;
+                reachedContentReady = true;
+            }
+
+            if (reachedContentReady
+                && _pendingPostLoadRestore != null
+                && !IsActivationSuperseded(activationVersion, expectedToken, activationCt))
+            {
+                _stateCapturer.ApplyPendingPostLoadState(_host, _pendingPostLoadRestore, markApplied: false);
             }
         }
         finally
@@ -1075,13 +1361,27 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             Interlocked.Decrement(ref _uiSyncDepth);
         }
 
-        if (pendingScene3DToRestore != null && !IsActivationSuperseded(activationVersion))
+        if (pendingScene3DToRestore != null && !IsActivationSuperseded(activationVersion, expectedToken, activationCt))
         {
+            _host.ResumePreviewAfterHiddenTab();
             await _host.PreviewSceneHierarchyNodeIn3DAsync(
                 selectedNode: resolvedScene3DNode,
                 entireScene: pendingScene3DToRestore.EntireScene,
                 restoreSceneState: pendingScene3DToRestore,
                 skipWorkspaceTabUpdate: true);
+
+            if (_pendingPostLoadRestore != null && !IsActivationSuperseded(activationVersion, expectedToken, activationCt))
+            {
+                Interlocked.Increment(ref _uiSyncDepth);
+                try
+                {
+                    _stateCapturer.ApplyPendingPostLoadState(_host, _pendingPostLoadRestore, markApplied: false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _uiSyncDepth);
+                }
+            }
         }
     }
 
@@ -1104,71 +1404,12 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         }
     }
 
-    private bool RestoreInspectorFilterAndSortState(
-        WorkspaceTabItemViewModel tab,
-        WorkspaceTabScope? tabScope,
-        WorkspaceTabStateSnapshot? savedSnapshot)
-    {
-        var viewModel = _host.ViewModel;
-        var assetList = viewModel.AssetList;
-        var needsFilterRefresh = false;
-
-        if (savedSnapshot != null)
-        {
-            tabScope?.RestoreSnapshot(savedSnapshot);
-
-            var savedTypes = savedSnapshot.InspectorState.SelectedClassTypes;
-            var currentMatchesSavedTypes = savedTypes.Count == 0
-                ? assetList.IsAllTypesSelected
-                : (!assetList.IsAllTypesSelected
-                    && assetList.SelectedClassTypes.Count == savedTypes.Count
-                    && assetList.SelectedClassTypes.SetEquals(savedTypes));
-
-            if (!currentMatchesSavedTypes)
-            {
-                _host.ApplyTypeFilterSelection(savedTypes);
-                needsFilterRefresh = true;
-            }
-
-            if (!string.Equals(assetList.SortColumn, savedSnapshot.InspectorState.SortColumn, StringComparison.Ordinal)
-                || assetList.SortDescending != savedSnapshot.InspectorState.SortDescending)
-            {
-                assetList.SortColumn = savedSnapshot.InspectorState.SortColumn;
-                assetList.SortDescending = savedSnapshot.InspectorState.SortDescending;
-                needsFilterRefresh = true;
-            }
-
-            viewModel.WorkspaceLayout.SyncFromExternalViewState(
-                showPreviewInfoBar: savedSnapshot.InspectorState.IsPreviewInfoExpanded,
-                persist: false);
-        }
-
-        var desiredSearch = tab.SearchQuery ?? string.Empty;
-        var currentSearch = _host.GetCurrentSearchBoxText();
-        if (!string.Equals(currentSearch, desiredSearch, StringComparison.Ordinal))
-        {
-            assetList.SearchText = desiredSearch;
-            _host.SetSearchBoxText(desiredSearch, cancelDebounce: true);
-            needsFilterRefresh = true;
-        }
-
-        return needsFilterRefresh;
-    }
-
-    private void RestoreAnimationPreferencesFromSnapshot(WorkspaceTabAnimationState animationState)
-    {
-        var meshPreview = _host.ViewModel.MeshPreview;
-        meshPreview.IsLooping = animationState.IsLooping;
-        if (double.IsFinite(animationState.PlaybackSpeed) && animationState.PlaybackSpeed > 0.0)
-        {
-            meshPreview.SetPlaybackSpeed(animationState.PlaybackSpeed);
-        }
-    }
-
     private async Task ApplySceneHierarchyNodeTabAsync(
         WorkspaceTabItemViewModel tab,
         WorkspaceTabScope? tabScope,
-        long activationVersion)
+        long activationVersion,
+        ExecutionContextToken expectedToken,
+        CancellationToken activationCt)
     {
         var viewModel = _host.ViewModel;
         if (viewModel.Scene3DPreview.IsSceneModeActive || viewModel.Scene3DPreview.IsLoading)
@@ -1186,8 +1427,12 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             viewModel.SceneHierarchy.SetActiveMode(SceneHierarchyViewMode.Scenes);
         }
 
-        var resolvedHierarchyNode = await ResolveGameObjectNodeForHierarchyTabAsync(tab, activationVersion);
-        if (IsActivationSuperseded(activationVersion))
+        var resolvedHierarchyNode = await ResolveGameObjectNodeForHierarchyTabAsync(
+            tab,
+            activationVersion,
+            expectedToken,
+            activationCt);
+        if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
         {
             return;
         }
@@ -1208,7 +1453,12 @@ public sealed class WorkspaceTabCoordinator : IDisposable
                 tabScope,
                 tab.HierarchyNodeName,
                 $"{tab.HierarchySceneFileName}#{tab.HierarchyNodePathId.ToString(CultureInfo.InvariantCulture)}",
-                PreviewSurfaceKind.Prefab);
+                PreviewSurfaceKind.Prefab,
+                expectedToken);
+            if ((_host.GetSelectedRightTabIndex() ?? (int)tab.ActiveRightTab) == (int)WorkspaceRightTab.Preview)
+            {
+                _host.ResumePreviewAfterHiddenTab();
+            }
             _host.InspectSceneHierarchyNode(resolvedHierarchyNode, updateWorkspaceTab: false);
         }
         else
@@ -1221,7 +1471,9 @@ public sealed class WorkspaceTabCoordinator : IDisposable
     private async Task ApplyAssetTabAsync(
         WorkspaceTabItemViewModel tab,
         WorkspaceTabScope? tabScope,
-        long activationVersion)
+        long activationVersion,
+        ExecutionContextToken expectedToken,
+        CancellationToken activationCt)
     {
         var viewModel = _host.ViewModel;
         if (viewModel.Scene3DPreview.IsSceneModeActive || viewModel.Scene3DPreview.IsLoading)
@@ -1238,7 +1490,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         }
 
         var resolvedItem = await _host.LocateAssetItemInAssetListAsync(targetRef);
-        if (IsActivationSuperseded(activationVersion))
+        if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
         {
             return;
         }
@@ -1265,8 +1517,8 @@ public sealed class WorkspaceTabCoordinator : IDisposable
                 await _host.UpdateScriptForActiveSelectionAsync();
                 break;
             default:
-                BeginTabScopePreview(tabScope, tab.DisplayTitle, tab.AssetUniqueId, PreviewSurfaceKind.None);
-                _host.ResumeGlPreviewAfterHiddenTab();
+                BeginTabScopePreview(tabScope, tab.DisplayTitle, tab.AssetUniqueId, PreviewSurfaceKind.None, expectedToken);
+                _host.ResumePreviewAfterHiddenTab();
                 _host.QueuePreviewAsset(resolvedItem, immediate: true);
                 break;
         }
@@ -1344,193 +1596,96 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
     private void CaptureTabScopeSnapshot(WorkspaceTabItemViewModel tab)
     {
-        var viewModel = _host.ViewModel;
-        var assetList = viewModel.AssetList;
-        var meshPreview = viewModel.MeshPreview;
-        var scrollOffsets = _host.CaptureScrollOffsets();
-        var dockedEditor = _host.CaptureDockedEditorMetadata();
-        var expandedIds = CollectExpandedHierarchyNodeIds();
+        var sceneRoots = GetAllSceneRootNodesSnapshot();
+        var extendedState = _stateCapturer.CaptureExtendedState(_host, tab, sceneRoots);
+
+        tab.ExtendedState = extendedState.Clone();
+        _extendedStates[tab.TabId] = extendedState.Clone();
+
+        var tabScope = EnsureTabScope(tab, activate: false);
+        if (tabScope != null && !tabScope.IsDisposed)
+        {
+            _stateCapturer.SyncExtendedStateToTabScope(tabScope, tab, extendedState);
+            _tabSnapshots[tab.TabId] = tabScope.CaptureSnapshot();
+            return;
+        }
 
         var inspectorState = new WorkspaceTabInspectorState
         {
             ActiveLeftTab = tab.ActiveLeftTab,
             ActiveRightTab = tab.ActiveRightTab,
             SearchQuery = tab.SearchQuery,
-            SortColumn = assetList.SortColumn,
-            SortDescending = assetList.SortDescending,
-            IsPreviewInfoExpanded = viewModel.WorkspaceLayout.ShowPreviewInfoBar
+            SortColumn = extendedState.Inspector.SortColumn,
+            SortDescending = extendedState.Inspector.SortDescending,
+            IsPreviewInfoExpanded = extendedState.Panels.IsPreviewInfoExpanded
         };
-
-        if (!assetList.IsAllTypesSelected)
+        for (var i = 0; i < extendedState.Inspector.SelectedClassTypes.Count; i++)
         {
-            foreach (var classType in assetList.SelectedClassTypes)
+            var raw = extendedState.Inspector.SelectedClassTypes[i];
+            if (Enum.IsDefined(typeof(ClassIDType), raw))
             {
-                inspectorState.SelectedClassTypes.Add(classType);
+                inspectorState.SelectedClassTypes.Add((ClassIDType)raw);
             }
         }
 
-        var cameraState = new WorkspaceTabCameraState();
+        for (var i = 0; i < extendedState.Inspector.ExpandedInspectorSections.Count; i++)
+        {
+            inspectorState.ExpandedInspectorSections.Add(extendedState.Inspector.ExpandedInspectorSections[i]);
+        }
+
+        var cameraState = new WorkspaceTabCameraState
+        {
+            FieldOfViewDegrees = extendedState.OrbitCamera.FieldOfViewDegrees
+        };
         if (tab.Scene3DState is { HasIdentity: true } scene3D)
         {
             PopulateCameraState(cameraState, scene3D);
         }
+        else if (extendedState.OrbitCamera.HasOrbit)
+        {
+            cameraState.HasPose = true;
+            cameraState.PositionX = extendedState.OrbitCamera.TargetX;
+            cameraState.PositionY = extendedState.OrbitCamera.TargetY;
+            cameraState.PositionZ = extendedState.OrbitCamera.TargetZ;
+            cameraState.Yaw = extendedState.OrbitCamera.Yaw;
+            cameraState.Pitch = extendedState.OrbitCamera.Pitch;
+        }
 
         var animationState = new WorkspaceTabAnimationState
         {
-            ActiveClipUniqueId = ResolveActiveClipIdentifier(meshPreview),
-            CurrentTimeSeconds = meshPreview.CurrentTimeSeconds,
-            PlaybackSpeed = meshPreview.PlaybackSpeed,
-            IsPlaying = meshPreview.IsPlaying,
-            IsLooping = meshPreview.IsLooping
+            ActiveClipUniqueId = extendedState.Animation.ActiveClipUniqueId,
+            CurrentTimeSeconds = extendedState.Animation.CurrentTimeSeconds,
+            PlaybackSpeed = extendedState.Animation.PlaybackSpeed,
+            IsPlaying = extendedState.Animation.IsPlaying,
+            IsLooping = extendedState.Animation.IsLooping
         };
-
-        for (var i = 0; i < meshPreview.BlendShapes.Count; i++)
+        foreach (var kv in extendedState.Animation.BlendShapeWeights)
         {
-            var channel = meshPreview.BlendShapes[i];
-            if (Math.Abs(channel.Weight - channel.DefaultWeight) > 1e-4 && !string.IsNullOrEmpty(channel.ChannelName))
-            {
-                animationState.BlendShapeWeights[channel.ChannelName] = (float)channel.Weight;
-            }
+            animationState.BlendShapeWeights[kv.Key] = kv.Value;
         }
 
         var selectedAssetUniqueId = string.IsNullOrWhiteSpace(tab.AssetUniqueId) ? null : tab.AssetUniqueId;
-        var tabScope = EnsureTabScope(tab, activate: false);
-        if (tabScope != null && !tabScope.IsDisposed)
-        {
-            tabScope.SelectedAssetUniqueId = selectedAssetUniqueId;
-            tabScope.SelectedAssetPathId = tab.PathId;
-            tabScope.AssetListScrollOffset = scrollOffsets.AssetListOffset;
-            tabScope.SceneTreeScrollOffset = scrollOffsets.SceneTreeOffset;
-            tabScope.ContainerTreeScrollOffset = scrollOffsets.ContainerTreeOffset;
-
-            tabScope.ExpandedHierarchyNodeIds.Clear();
-            for (var i = 0; i < expandedIds.Count; i++)
-            {
-                tabScope.ExpandedHierarchyNodeIds.Add(expandedIds[i]);
-            }
-
-            tabScope.CameraState = cameraState;
-            tabScope.AnimationState = animationState;
-            tabScope.InspectorState = inspectorState;
-            tabScope.ActiveDockedEditorKind = dockedEditor.Kind;
-            tabScope.ActiveDockedEditorTargetId = dockedEditor.TargetId;
-            tabScope.HasUnsavedDockedEditorChanges = dockedEditor.HasUnsavedChanges;
-
-            _tabSnapshots[tab.TabId] = tabScope.CaptureSnapshot();
-            return;
-        }
-
         _tabSnapshots[tab.TabId] = new WorkspaceTabStateSnapshot(
             TabId: tab.TabId,
             SelectedAssetUniqueId: selectedAssetUniqueId,
             SelectedAssetPathId: tab.PathId,
-            AssetListScrollOffset: scrollOffsets.AssetListOffset,
-            SceneTreeScrollOffset: scrollOffsets.SceneTreeOffset,
-            ContainerTreeScrollOffset: scrollOffsets.ContainerTreeOffset,
-            ExpandedHierarchyNodeIds: expandedIds,
+            AssetListScrollOffset: extendedState.Scroll.AssetListY,
+            SceneTreeScrollOffset: extendedState.Scroll.SceneTreeY,
+            ContainerTreeScrollOffset: extendedState.Scroll.ContainerTreeY,
+            ExpandedHierarchyNodeIds: extendedState.Inspector.ExpandedHierarchyNodeIds.ToArray(),
             CameraState: cameraState,
             AnimationState: animationState,
             InspectorState: inspectorState,
-            ActiveDockedEditorKind: dockedEditor.Kind,
-            ActiveDockedEditorTargetId: dockedEditor.TargetId,
-            HasUnsavedDockedEditorChanges: dockedEditor.HasUnsavedChanges);
-    }
-
-    private List<string> CollectExpandedHierarchyNodeIds()
-    {
-        var roots = GetAllSceneRootNodesSnapshot();
-        var expanded = new List<string>();
-        if (roots.Count == 0)
-        {
-            return expanded;
-        }
-
-        var stack = new Stack<GameObjectNode>();
-        for (var i = roots.Count - 1; i >= 0; i--)
-        {
-            stack.Push(roots[i]);
-        }
-
-        while (stack.Count > 0 && expanded.Count < MaxCapturedExpandedHierarchyNodes)
-        {
-            var current = stack.Pop();
-            if (current.IsPlaceholder || !current.IsExpanded)
-            {
-                continue;
-            }
-
-            var key = BuildHierarchyNodeKey(current);
-            if (!string.IsNullOrEmpty(key))
-            {
-                expanded.Add(key);
-            }
-
-            var children = current.Children;
-            for (var i = children.Count - 1; i >= 0; i--)
-            {
-                if (children[i].IsExpanded)
-                {
-                    stack.Push(children[i]);
-                }
-            }
-        }
-
-        return expanded;
-    }
-
-    private void RestoreExpandedHierarchyNodes(IReadOnlyList<string> expandedIds)
-    {
-        if (expandedIds == null || expandedIds.Count == 0)
-        {
-            return;
-        }
-
-        var roots = GetAllSceneRootNodesSnapshot();
-        if (roots.Count == 0)
-        {
-            return;
-        }
-
-        var targetSet = new HashSet<string>(expandedIds, StringComparer.Ordinal);
-        var stack = new Stack<GameObjectNode>();
-        for (var i = roots.Count - 1; i >= 0; i--)
-        {
-            stack.Push(roots[i]);
-        }
-
-        while (stack.Count > 0)
-        {
-            var current = stack.Pop();
-            if (current.IsPlaceholder)
-            {
-                continue;
-            }
-
-            if (current.IsLazySceneRoot && !current.IsSceneLoaded)
-            {
-                continue;
-            }
-
-            var key = BuildHierarchyNodeKey(current);
-            if (!string.IsNullOrEmpty(key) && targetSet.Contains(key))
-            {
-                if (!current.IsExpanded)
-                {
-                    current.IsExpanded = true;
-                }
-
-                var children = current.Children;
-                for (var i = children.Count - 1; i >= 0; i--)
-                {
-                    stack.Push(children[i]);
-                }
-            }
-        }
+            ActiveDockedEditorKind: extendedState.Panels.ActiveDockedEditorKind,
+            ActiveDockedEditorTargetId: extendedState.Panels.ActiveDockedEditorTargetId,
+            HasUnsavedDockedEditorChanges: extendedState.Panels.HasUnsavedDockedEditorChanges);
     }
 
     private async Task<GameObjectNode?> ResolveGameObjectNodeForScene3DStateAsync(
         WorkspaceTabScene3DState state,
-        long activationVersion)
+        long activationVersion,
+        ExecutionContextToken expectedToken,
+        CancellationToken activationCt)
     {
         var sceneRoot = FindMatchingSceneRootNode(
             state.SceneCacheKey,
@@ -1581,7 +1736,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
                 return null;
             });
 
-            if (IsActivationSuperseded(activationVersion))
+            if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
             {
                 return null;
             }
@@ -1642,7 +1797,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         if (sceneRoot.IsLazySceneRoot && !sceneRoot.IsSceneLoaded)
         {
             await _host.ExpandLazySceneNodeAsync(sceneRoot);
-            if (IsActivationSuperseded(activationVersion))
+            if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
             {
                 return null;
             }
@@ -1654,7 +1809,9 @@ public sealed class WorkspaceTabCoordinator : IDisposable
 
     private async Task<GameObjectNode?> ResolveGameObjectNodeForHierarchyTabAsync(
         WorkspaceTabItemViewModel tab,
-        long activationVersion)
+        long activationVersion,
+        ExecutionContextToken expectedToken,
+        CancellationToken activationCt)
     {
         var sceneHierarchy = _host.ViewModel.SceneHierarchy;
         if (_host.AssetsManager.LazyLoading && sceneHierarchy.Nodes.Count == 0)
@@ -1662,8 +1819,16 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             _host.RefreshLazySceneHierarchyNow(_host.LazyIndexingSessionId, forceFullScan: false);
             for (var attempt = 0; attempt < 20 && sceneHierarchy.Nodes.Count == 0; attempt++)
             {
-                await Task.Delay(25);
-                if (IsActivationSuperseded(activationVersion))
+                try
+                {
+                    await Task.Delay(25, activationCt);
+                }
+                catch (OperationCanceledException)
+                {
+                    return null;
+                }
+
+                if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
                 {
                     return null;
                 }
@@ -1693,7 +1858,7 @@ public sealed class WorkspaceTabCoordinator : IDisposable
             if (matchingSceneRoot.IsLazySceneRoot && !matchingSceneRoot.IsSceneLoaded && tab.HierarchyNodePathId != 0)
             {
                 await _host.ExpandLazySceneNodeAsync(matchingSceneRoot);
-                if (IsActivationSuperseded(activationVersion))
+                if (IsActivationSuperseded(activationVersion, expectedToken, activationCt))
                 {
                     return null;
                 }
@@ -2049,21 +2214,153 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         _host.ViewModel.ScheduleSyncWorkspaceTabsToSessionRecovery();
     }
 
-    private bool IsActivationSuperseded(long activationVersion)
-        => _host.IsClosingOrClosed || activationVersion != Volatile.Read(ref _activationVersion);
+    private (ExecutionContextToken Token, CancellationToken CancellationToken) BeginTabActivationGuard(
+        WorkspaceTabItemViewModel tab,
+        WorkspaceTabScope? tabScope,
+        long activationVersion)
+    {
+        var baseToken = BuildExecutionTokenForTab(tab, tabScope, activationVersion, $"tab-activate-{activationVersion}");
+        var workspaceScope = _workspaceScopeProvider?.Invoke();
+        var sessionCt = workspaceScope?.ProjectSession?.CancellationToken ?? default;
+        var tabCt = tabScope?.CancellationToken ?? default;
+
+        return _activationGate.BeginNext(
+            sessionId: baseToken.SessionId,
+            sessionGeneration: baseToken.SessionGeneration,
+            tabId: baseToken.TabId,
+            tabGeneration: baseToken.TabGeneration,
+            operationId: baseToken.OperationId,
+            sessionCancellationToken: sessionCt,
+            tabCancellationToken: tabCt);
+    }
+
+    private ExecutionContextToken BuildExecutionTokenForTab(
+        WorkspaceTabItemViewModel? tab,
+        WorkspaceTabScope? tabScope,
+        long requestGeneration,
+        string operationId)
+    {
+        var hostToken = _host.CaptureCurrentExecutionToken();
+        var scopeToken = tabScope is { IsDisposed: false }
+            ? tabScope.CreateExecutionToken(requestGeneration, operationId)
+            : ExecutionContextToken.Empty;
+
+        var sessionId = !string.IsNullOrEmpty(scopeToken.SessionId)
+            ? scopeToken.SessionId
+            : (!string.IsNullOrEmpty(hostToken.SessionId)
+                ? hostToken.SessionId
+                : _host.GetCurrentProductivityProjectKey());
+
+        var sessionGen = scopeToken.SessionGeneration != 0L
+            ? scopeToken.SessionGeneration
+            : (hostToken.SessionGeneration != 0L
+                ? hostToken.SessionGeneration
+                : _host.LazyIndexingSessionId);
+
+        var tabId = !string.IsNullOrEmpty(scopeToken.TabId)
+            ? scopeToken.TabId
+            : (tab?.TabId ?? hostToken.TabId);
+
+        var tabGen = scopeToken.TabGeneration != 0L
+            ? scopeToken.TabGeneration
+            : (hostToken.TabGeneration != 0L
+                ? hostToken.TabGeneration
+                : Volatile.Read(ref _activationVersion));
+
+        return new ExecutionContextToken(
+            SessionId: sessionId ?? string.Empty,
+            SessionGeneration: sessionGen,
+            TabId: tabId ?? string.Empty,
+            TabGeneration: tabGen,
+            RequestGeneration: requestGeneration,
+            OperationId: operationId ?? string.Empty);
+    }
+
+    private WorkspaceTabExtendedState? ResolveExtendedStateForTab(WorkspaceTabItemViewModel tab)
+    {
+        if (_extendedStates.TryGetValue(tab.TabId, out var cached))
+        {
+            return cached.Clone();
+        }
+
+        if (tab.ExtendedState != null)
+        {
+            var cloned = tab.ExtendedState.Clone();
+            _extendedStates[tab.TabId] = cloned;
+            return cloned.Clone();
+        }
+
+        return null;
+    }
+
+    private static WorkspaceTabScrollState ResolveScrollStateForTab(
+        WorkspaceTabStateSnapshot? savedSnapshot,
+        WorkspaceTabExtendedState? extendedState)
+    {
+        if (extendedState != null)
+        {
+            return extendedState.Scroll.Clone();
+        }
+
+        if (savedSnapshot != null)
+        {
+            return new WorkspaceTabScrollState
+            {
+                AssetListY = savedSnapshot.AssetListScrollOffset,
+                SceneTreeY = savedSnapshot.SceneTreeScrollOffset,
+                ContainerTreeY = savedSnapshot.ContainerTreeScrollOffset
+            };
+        }
+
+        return new WorkspaceTabScrollState();
+    }
+
+    private bool IsActivationSuperseded(
+        long activationVersion,
+        ExecutionContextToken expectedToken,
+        CancellationToken activationCt)
+    {
+        if (_host.IsClosingOrClosed
+            || _disposed
+            || activationCt.IsCancellationRequested
+            || activationVersion != Volatile.Read(ref _activationVersion))
+        {
+            return true;
+        }
+
+        if (!expectedToken.IsEmpty && !_activationGate.IsCurrent(expectedToken, activationCt))
+        {
+            return true;
+        }
+
+        var activeTab = _host.ViewModel.WorkspaceTabs.ActiveTab;
+        if (activeTab != null
+            && !string.IsNullOrEmpty(expectedToken.TabId)
+            && !string.Equals(activeTab.TabId, expectedToken.TabId, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
+    }
 
     private static void BeginTabScopePreview(
         WorkspaceTabScope? tabScope,
         string previewIdentity,
         string? assetKey,
-        PreviewSurfaceKind surfaceKind)
+        PreviewSurfaceKind surfaceKind,
+        ExecutionContextToken executionToken)
     {
         if (tabScope == null || tabScope.IsDisposed)
         {
             return;
         }
 
-        tabScope.BeginPreview(previewIdentity, assetKey, surfaceKind);
+        var preview = tabScope.BeginPreview(previewIdentity, assetKey, surfaceKind);
+        if (!executionToken.IsEmpty)
+        {
+            preview.ExecutionContext = executionToken;
+        }
     }
 
     private static void ClearTabScopePreview(WorkspaceTabScope? tabScope)
@@ -2092,43 +2389,6 @@ public sealed class WorkspaceTabCoordinator : IDisposable
         cameraState.Pitch = sceneState.CameraPitch;
         cameraState.MoveSpeed = sceneState.CameraMoveSpeed;
         cameraState.IsFreeCameraEnabled = sceneState.IsFreeCameraEnabled;
-    }
-
-    private static string? ResolveActiveClipIdentifier(MeshPreviewViewModel meshPreview)
-    {
-        var clip = meshPreview.SelectedAnimation?.AnimationClip;
-        if (clip != null && clip.assetsFile != null)
-        {
-            return AssetHandle.BuildUniqueID(clip.assetsFile, clip.m_PathID);
-        }
-
-        if (!string.IsNullOrWhiteSpace(meshPreview.ActiveClipName))
-        {
-            return meshPreview.ActiveClipName;
-        }
-
-        return null;
-    }
-
-    private static string BuildHierarchyNodeKey(GameObjectNode node)
-    {
-        if (node.LazyScene != null)
-        {
-            var cacheKey = SQLiteProjectIndexCache.BuildSceneCacheKey(node.LazyScene);
-            if (!string.IsNullOrEmpty(cacheKey))
-            {
-                return "scene:" + cacheKey;
-            }
-        }
-
-        var pathId = node.GameObject?.m_PathID ?? node.CachedGameObjectPathId;
-        var fileName = node.GameObject?.assetsFile?.fileName ?? node.CachedSerializedFileName ?? string.Empty;
-        if (pathId != 0)
-        {
-            return $"{fileName}#{pathId.ToString(CultureInfo.InvariantCulture)}";
-        }
-
-        return string.IsNullOrWhiteSpace(node.Name) ? string.Empty : "node:" + node.Name;
     }
 
     public static WorkspaceTabHistoryEntry? CreateHistoryEntryFromAssetItem(AssetItem item)
