@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using AssetStudio;
+using AssetStudio.Avalonia.Services.Settings;
 using AssetStudio.Avalonia.ViewModels;
 using System;
 using System.Collections.Generic;
@@ -11,6 +12,11 @@ namespace AssetStudio.Avalonia;
 
 public partial class MainWindow
 {
+    private SettingsCoordinator? _settingsCoordinator;
+
+    private SettingsCoordinator GetSettingsCoordinator()
+        => _settingsCoordinator ??= new SettingsCoordinator(projectContext?.Store);
+
     private void ResetForm()
     {
         BeginProjectSessionTransition(projectContext?.Project.ProjectRoot);
@@ -88,16 +94,6 @@ public partial class MainWindow
         isRefreshingClassesList = false;
     }
 
-    private string FormatWindowTitle()
-    {
-        return ProjectSessionViewModel.FormatWindowTitle(projectContext?.Project.DisplayName);
-    }
-
-    private static string FormatLoadedWindowTitle(string? productName, SerializedFile firstFile)
-    {
-        return ProjectSessionViewModel.FormatLoadedWindowTitle(productName, firstFile);
-    }
-
     private static T? FindVisualChild<T>(global::Avalonia.Visual? visual) where T : class
     {
         if (visual == null) return null;
@@ -111,91 +107,22 @@ public partial class MainWindow
     }
 
     private void ApplyUnityVersionOption()
-    {
-        assetsManager.SpecifyUnityVersion = ViewModel.Options.SpecifyUnityVersion?.Trim() ?? string.Empty;
-        assetsManager.AutoLoadCatalogDependencies = ViewModel.Options.AutoLoadCatalogDependencies;
-        assetsManager.AutoLoadExternalDependencies = ViewModel.Options.AutoLoadExternalDependencies;
-        if (appSettings.SpecifyUnityVersion != assetsManager.SpecifyUnityVersion)
-        {
-            appSettings.SpecifyUnityVersion = assetsManager.SpecifyUnityVersion;
-            SaveAppSettings();
-        }
-    }
+        => GetSettingsCoordinator().ApplyUnityVersionOptions(assetsManager, ViewModel.Options, appSettings, projectContext);
 
     private void SaveAppSettings()
-    {
-        ViewModel.Options.ApplyToSettings(appSettings);
-        try
-        {
-            if (projectContext != null)
-            {
-                projectContext.Store.SaveProjectSettings(projectContext.Project.Id, appSettings);
-            }
-            else
-            {
-                // Preserve global updater preferences updated independently via AppUpdateCoordinator.
-                var latestGlobal = ProjectManagerStore.Shared.LoadGlobalSettings();
-                appSettings.CheckForUpdatesOnStartup = latestGlobal.CheckForUpdatesOnStartup;
-                appSettings.AutoDownloadUpdates = latestGlobal.AutoDownloadUpdates;
-                appSettings.IncludePrereleaseUpdates = latestGlobal.IncludePrereleaseUpdates;
-                appSettings.SkippedUpdateVersion = latestGlobal.SkippedUpdateVersion;
-                appSettings.LastUpdateCheckUtc = latestGlobal.LastUpdateCheckUtc;
-                ProjectManagerStore.Shared.SaveGlobalSettings(appSettings);
-            }
-        }
-        catch
-        {
-            appSettings.Save();
-        }
-    }
+        => GetSettingsCoordinator().SaveSettings(appSettings, ViewModel.Options, projectContext);
 
     private void SetPreviewInfoOverlay(string? text)
-    {
-        PreviewSession.PreviewMetadataSummary = text ?? string.Empty;
-    }
+        => PreviewSession.PreviewMetadataSummary = text ?? string.Empty;
 
     private void ClearPreviewInfoOverlay()
-    {
-        PreviewSession.PreviewMetadataSummary = string.Empty;
-    }
-
-    private int _lazyLruEvictScheduled;
+        => PreviewSession.PreviewMetadataSummary = string.Empty;
 
     private void ScheduleLazyLruEviction(bool keepAtLeastOne)
-    {
-        if (!assetsManager.LazyLoading)
-        {
-            return;
-        }
-
-        var scheduledVersion = Volatile.Read(ref texturePreviewIdCounter);
-        if (Interlocked.Exchange(ref _lazyLruEvictScheduled, 1) != 0)
-        {
-            return;
-        }
-
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                // If another preview already started before this background eviction ran,
-                // preserve at least the freshly loaded entry so it is never evicted underneath it.
-                var effectiveKeepAtLeastOne = keepAtLeastOne
-                    || Volatile.Read(ref texturePreviewIdCounter) != scheduledVersion;
-                if (assetsManager.LazyLoading)
-                {
-                    assetsManager.LruCache.EvictToBudget(keepAtLeastOne: effectiveKeepAtLeastOne);
-                }
-            }
-            catch
-            {
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _lazyLruEvictScheduled, 0);
-            }
-        });
-    }
+        => GetSettingsCoordinator().ScheduleLazyLruEviction(
+            assetsManager,
+            () => Volatile.Read(ref texturePreviewIdCounter),
+            keepAtLeastOne);
 
     private void ClearCurrentPreviewAssetPins()
     {
@@ -229,7 +156,6 @@ public partial class MainWindow
         _2dAnimWasPlayingBeforeTabSwitch = false;
         _scene3DAnimWasPlayingBeforeTabSwitch = false;
 
-        // Cancel in-flight preview work BEFORE tearing down surfaces or scheduling LRU eviction.
         _previewRequestCoordinator.CancelCurrent();
         _animationPreviewCoordinator.CancelCurrent();
         _previewResolutionCoordinator.ClearActivePreview();
@@ -312,9 +238,7 @@ public partial class MainWindow
 
     private void OnDisplayAllOptionChanged(bool displayAllEnabled)
     {
-        appSettings.DisplayAll = displayAllEnabled;
-        SaveAppSettings();
-        if (assetsManager.assetsFileList.Count > 0 || (assetsManager.LazyLoading && assetsManager.ProjectIndex.Count > 0))
+        if (GetSettingsCoordinator().ApplyDisplayAllOption(appSettings, ViewModel.Options, assetsManager, displayAllEnabled, projectContext))
         {
             BuildAssetStructures();
         }
@@ -323,8 +247,7 @@ public partial class MainWindow
     private void OnEnablePreviewOptionChanged(bool enablePreviewEnabled)
     {
         PrioritizeUserInteraction(UserPreviewPriorityMilliseconds);
-        appSettings.EnablePreview = enablePreviewEnabled;
-        SaveAppSettings();
+        GetSettingsCoordinator().ApplyEnablePreviewOption(appSettings, ViewModel.Options, enablePreviewEnabled, projectContext);
         if (!enablePreviewEnabled)
         {
             ClearPreview("Preview disabled");
@@ -336,14 +259,11 @@ public partial class MainWindow
     }
 
     internal static bool ShouldShowPreviewInfoOverlay(bool displayInfoEnabled, string? previewInfoText)
-    {
-        return displayInfoEnabled && !string.IsNullOrWhiteSpace(previewInfoText);
-    }
+        => SettingsCoordinator.ShouldShowPreviewInfoOverlay(displayInfoEnabled, previewInfoText);
 
     private void OnDisplayInfoOptionChanged(bool showInfo)
     {
-        appSettings.DisplayInfo = showInfo;
-        SaveAppSettings();
+        GetSettingsCoordinator().ApplyDisplayInfoOption(appSettings, ViewModel.Options, showInfo, projectContext);
         if (AssetListDataGrid.SelectedItem is AssetItem selected)
         {
             PreviewLabel.Text = showInfo
@@ -360,75 +280,73 @@ public partial class MainWindow
 
     private void OnUseDiskDecompressionCacheOptionChanged(bool enabled)
     {
-        appSettings.UseDiskDecompressionCache = enabled;
-        SaveAppSettings();
-
-        if (assetsManager.LazyLoading)
-        {
-            var cacheRoot = GetCurrentCacheFolderPath();
-            assetsManager.DecompressionCache = enabled && !string.IsNullOrWhiteSpace(cacheRoot)
-                ? new DecompressedBundleCache(gameScopePath: cacheRoot)
-                : null;
-            BundleFile.CacheDirectory = string.Empty;
-        }
-        else
-        {
-            assetsManager.DecompressionCache = null;
-        }
-
-        StatusStripUpdate(enabled
-            ? "Disk decompression cache (Lazy Mode) enabled."
-            : "Disk decompression cache (Lazy Mode) disabled.");
+        var status = GetSettingsCoordinator().ApplyDiskDecompressionCacheOption(
+            appSettings,
+            ViewModel.Options,
+            assetsManager,
+            enabled,
+            GetCurrentCacheFolderPath(),
+            projectContext);
+        StatusStripUpdate(status);
     }
 
     private void OnAutoLoadCatalogDependenciesOptionChanged(bool enabled)
     {
-        appSettings.AutoLoadCatalogDependencies = enabled;
-        assetsManager.AutoLoadCatalogDependencies = enabled;
-        SaveAppSettings();
-        StatusStripUpdate(enabled
-            ? "Auto-load Addressables catalog dependencies enabled."
-            : "Auto-load Addressables catalog dependencies disabled.");
+        var status = GetSettingsCoordinator().ApplyAutoLoadCatalogDependenciesOption(
+            appSettings,
+            ViewModel.Options,
+            assetsManager,
+            enabled,
+            projectContext);
+        StatusStripUpdate(status);
     }
 
     private void OnAutoLoadExternalDependenciesOptionChanged(bool enabled)
     {
-        appSettings.AutoLoadExternalDependencies = enabled;
-        assetsManager.AutoLoadExternalDependencies = enabled;
-        SaveAppSettings();
-        StatusStripUpdate(enabled
-            ? "Auto-load .assets external dependencies (cascade) enabled."
-            : "Auto-load .assets external dependencies (cascade) disabled.");
+        var status = GetSettingsCoordinator().ApplyAutoLoadExternalDependenciesOption(
+            appSettings,
+            ViewModel.Options,
+            assetsManager,
+            enabled,
+            projectContext);
+        StatusStripUpdate(status);
     }
 
     private void OnShowErrorMessageOptionChanged(bool showErrorMessage)
-    {
-        logger.ShowErrorMessage = showErrorMessage;
-        appSettings.ShowErrorMessage = showErrorMessage;
-        SaveAppSettings();
-    }
+        => GetSettingsCoordinator().ApplyShowErrorMessageOption(
+            appSettings,
+            ViewModel.Options,
+            showErrorMessage,
+            enabled => logger.ShowErrorMessage = enabled,
+            projectContext);
 
     private async Task SetProjectRootCommandHandlerAsync()
     {
         var selectedFolder = await PickLoadFolderDialogAsync("Select project root");
         if (string.IsNullOrWhiteSpace(selectedFolder)) return;
 
-        assetsManager.ProjectRoot = selectedFolder;
-        SaveLoadFolder(assetsManager.ProjectRoot);
-        appSettings.ProjectRoot = assetsManager.ProjectRoot;
-        SaveAppSettings();
-        StatusStripUpdate($"Project root set to: {assetsManager.ProjectRoot}");
+        var status = GetSettingsCoordinator().ApplyProjectRoot(
+            assetsManager,
+            appSettings,
+            ViewModel.Options,
+            selectedFolder,
+            SaveLoadFolder,
+            projectContext);
+        StatusStripUpdate(status);
     }
 
     private async Task ShowExportOptionsCommandHandlerAsync()
     {
-        appSettings.ExportOptions.CopyFrom(exportOptions);
-        var saved = await ViewModel.DialogService.ShowExportOptionsAsync(appSettings);
-        if (!saved) return;
-
-        exportOptions.CopyFrom(appSettings.ExportOptions);
-        SaveAppSettings();
-        StatusStripUpdate("Export options updated.");
+        var (saved, status) = await GetSettingsCoordinator().ShowAndApplyExportOptionsAsync(
+            appSettings,
+            exportOptions,
+            ViewModel.Options,
+            ViewModel.DialogService,
+            projectContext);
+        if (saved && !string.IsNullOrWhiteSpace(status))
+        {
+            StatusStripUpdate(status);
+        }
     }
 
     private void ResetFilterTypeMenu()
@@ -473,14 +391,7 @@ public partial class MainWindow
             filterTypeMenu.Items.Add(item);
         }
 
-        if (wasAllChecked)
-        {
-            filterTypeAll.IsChecked = true;
-        }
-        else
-        {
-            filterTypeAll.IsChecked = !GetFilterTypeItems().Any(x => x.IsChecked == true);
-        }
+        filterTypeAll.IsChecked = wasAllChecked || !GetFilterTypeItems().Any(x => x.IsChecked == true);
         updatingFilterTypeMenu = false;
     }
 
