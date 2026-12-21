@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Models;
 using Avalonia;
@@ -400,7 +401,7 @@ public sealed class PreviewMemoryLessTests
             var knownMats = new HashSet<int> { 1 }; // Skip firstPair 1-slice warmup so every wave uses full atomic grouping.
             var readyMats = new HashSet<int>();
             var reqFullMats = new HashSet<int>();
-            var meshTiers = new Dictionary<int, MainWindow.Scene3DShaderMeshTier>();
+            var meshTiers = new Dictionary<int, Scene3DShaderMeshTier>();
             var urgent = new HashSet<int>();
 
             int startIndex = 0;
@@ -448,7 +449,7 @@ public sealed class PreviewMemoryLessTests
                     reqs,
                     CancellationToken.None,
                     maxDegreeOfParallelism: 8,
-                    onMeshPrepared: (idx, _) => { lock (lockObj) { meshTiers[idx] = MainWindow.Scene3DShaderMeshTier.FullReady; } },
+                    onMeshPrepared: (idx, _) => { lock (lockObj) { meshTiers[idx] = Scene3DShaderMeshTier.FullReady; } },
                     onSharedGroupPrepared: grp =>
                     {
                         lock (lockObj)
@@ -456,7 +457,7 @@ public sealed class PreviewMemoryLessTests
                             sharedGroups.Add(grp);
                             foreach (var sl in grp.Slices)
                             {
-                                meshTiers[sl.MeshKey] = MainWindow.Scene3DShaderMeshTier.FullReady;
+                                meshTiers[sl.MeshKey] = Scene3DShaderMeshTier.FullReady;
                             }
                         }
                     },

@@ -300,9 +300,9 @@ namespace AssetStudio.Tests
             var root = FindRepoRoot();
             string Read(params string[] parts) => File.ReadAllText(Path.Combine(new[] { root, "AssetStudio.Avalonia" }.Concat(parts).ToArray()));
 
-            var picking = Read("MainWindow.Scene3DPicking.cs");
+            var picking = Read("Services", "Scene3D", "Scene3DInteractionCoordinator.cs");
             Assert.Contains("RetargetOpenMaterialEditor(hit.Item);", picking, StringComparison.Ordinal);
-            Assert.Contains("requestVersion != _scene3DMaterialEditRequestVersion", picking, StringComparison.Ordinal);
+            Assert.Contains("requestVersion != _host.CurrentMaterialEditRequestVersion", picking, StringComparison.Ordinal);
 
             var docked = Read("MainWindow.DockedEditors.cs");
             Assert.Equal(2, CountOccurrences(docked, "if (TryHandleScene3DSessionAssetChange(vm))"));

@@ -12,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Indexing;
 using AssetStudio.Models;
 using K4os.Compression.LZ4;
@@ -821,7 +822,7 @@ public sealed class MemoryBudgetAndLz4CacheTests
     public async Task Scene3DShaderTransitionGate_SerializesTeardownBeforeNextAllocation_PreventsOverlapAndCancelsObsolete()
     {
         int lohCompactionRequests = 0;
-        var gate = new MainWindow.Scene3DShaderTransitionGate(() => Interlocked.Increment(ref lohCompactionRequests));
+        var gate = new Scene3DShaderTransitionGate(() => Interlocked.Increment(ref lohCompactionRequests));
 
         int activeScenes = 0;
         int maxObservedActiveScenes = 0;

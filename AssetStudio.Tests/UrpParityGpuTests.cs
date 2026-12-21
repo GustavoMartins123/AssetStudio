@@ -10,6 +10,7 @@ using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Models;
 using Xunit;
 using Xunit.Abstractions;
@@ -831,7 +832,7 @@ public sealed class UrpParityGpuTests(ITestOutputHelper output)
         ]);
 
         // Verify CPU dual-probe selection helper mirrors GPU spatial selection cleanly.
-        MainWindow.Scene3DReflectionProbeBounds[] cpuBounds =
+        Scene3DReflectionProbeBounds[] cpuBounds =
         [
             new(new NumericsVector3(-5f, -3f, -3f), new NumericsVector3(1f, 3f, 3f), new NumericsVector3(-2f, 0f, 0f), Importance: 1, BlendDistance: 1.0f),
             new(new NumericsVector3(-1f, -3f, -3f), new NumericsVector3(5f, 3f, 3f), new NumericsVector3(2f, 0f, 0f), Importance: 1, BlendDistance: 1.0f)

@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.Services.Vulkan;
 using Xunit;
 using Xunit.Abstractions;
@@ -355,7 +356,7 @@ public sealed class VulkanZeroCopyPresentationTests(ITestOutputHelper output)
             var outcome = await worker.ScheduleVulkanSceneRenderAsync(128, 72, (renderer, _) =>
             {
                 Assert.True(renderer.HasExternalPresentTarget);
-                return new MainWindow.Scene3DShaderRenderOutcome(skipped, null, false, 0, 0, 0);
+                return new Scene3DShaderRenderOutcome(skipped, null, false, 0, 0, 0);
             });
             Assert.Equal(skipped, outcome.Skipped);
             Assert.Null(outcome.Frame);

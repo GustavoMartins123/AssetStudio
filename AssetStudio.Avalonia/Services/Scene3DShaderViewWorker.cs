@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services.OpenGl;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.Services.Vulkan;
 
 namespace AssetStudio.Avalonia.Services;
@@ -272,10 +273,10 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         }, cancellationToken);
     }
 
-    internal Task<MainWindow.Scene3DShaderRenderOutcome> ScheduleVulkanSceneRenderAsync(
+    internal Task<Scene3DShaderRenderOutcome> ScheduleVulkanSceneRenderAsync(
         int width,
         int height,
-        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, MainWindow.Scene3DShaderRenderOutcome> render,
+        Func<D3D11ShaderPreviewRenderer.SceneRenderer, CancellationToken, Scene3DShaderRenderOutcome> render,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(render);

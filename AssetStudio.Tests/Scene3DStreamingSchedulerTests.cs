@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.ViewModels;
 using Avalonia;
 using Avalonia.Threading;
@@ -119,7 +120,7 @@ public sealed class Scene3DStreamingSchedulerTests
         var knownMats = new HashSet<int> { 101 }; // Not firstPair.
         var readyMats = new HashSet<int> { 101 };
         var fullMeshMats = new HashSet<int>();
-        var meshTiers = new Dictionary<int, MainWindow.Scene3DShaderMeshTier>();
+        var meshTiers = new Dictionary<int, Scene3DShaderMeshTier>();
         var urgentUpgrades = new HashSet<int>();
 
         static (bool HasKey, int MaterialKey, bool IsLightmapped, bool HasDirLightmap, bool HasShadowMask) ResolveKey(Scene3DRenderItem item) =>
@@ -160,7 +161,7 @@ public sealed class Scene3DStreamingSchedulerTests
         {
             knownMats.Add(item.Index + 1000);
             readyMats.Add(item.Index + 1000);
-            meshTiers[item.MeshIndex] = MainWindow.Scene3DShaderMeshTier.FullReady;
+            meshTiers[item.MeshIndex] = Scene3DShaderMeshTier.FullReady;
         }
 
         var doneWave = MainWindow.SelectScene3DShaderPrepWave(
@@ -222,12 +223,12 @@ public sealed class Scene3DStreamingSchedulerTests
 
         var matMeshIndex = MainWindow.BuildSceneShaderMaterialMeshIndex(orderedItems, snapshot.UniqueMeshes.Count, ResolveShortKey);
 
-        var meshTiers = new Dictionary<int, MainWindow.Scene3DShaderMeshTier>
+        var meshTiers = new Dictionary<int, Scene3DShaderMeshTier>
         {
-            [0] = MainWindow.Scene3DShaderMeshTier.FastUploaded,
-            [1] = MainWindow.Scene3DShaderMeshTier.FastUploaded,
-            [2] = MainWindow.Scene3DShaderMeshTier.FullReady,
-            [3] = MainWindow.Scene3DShaderMeshTier.CompactOnly
+            [0] = Scene3DShaderMeshTier.FastUploaded,
+            [1] = Scene3DShaderMeshTier.FastUploaded,
+            [2] = Scene3DShaderMeshTier.FullReady,
+            [3] = Scene3DShaderMeshTier.CompactOnly
         };
         var urgentUpgrades = new HashSet<int>();
 
@@ -288,22 +289,22 @@ public sealed class Scene3DStreamingSchedulerTests
             meshKey: 7,
             itemMeshIndex: 7,
             materialRequiresFullMesh: true,
-            meshTier: MainWindow.Scene3DShaderMeshTier.FastUploaded));
+            meshTier: Scene3DShaderMeshTier.FastUploaded));
         Assert.False(MainWindow.ShouldDeferDrawForFullMeshUpgrade(
             meshKey: 7,
             itemMeshIndex: 7,
             materialRequiresFullMesh: true,
-            meshTier: MainWindow.Scene3DShaderMeshTier.CompactOnly));
+            meshTier: Scene3DShaderMeshTier.CompactOnly));
         Assert.False(MainWindow.ShouldDeferDrawForFullMeshUpgrade(
             meshKey: 7,
             itemMeshIndex: 7,
             materialRequiresFullMesh: true,
-            meshTier: MainWindow.Scene3DShaderMeshTier.FullReady));
+            meshTier: Scene3DShaderMeshTier.FullReady));
         Assert.False(MainWindow.ShouldDeferDrawForFullMeshUpgrade(
             meshKey: -8,
             itemMeshIndex: 7,
             materialRequiresFullMesh: true,
-            meshTier: MainWindow.Scene3DShaderMeshTier.FastUploaded));
+            meshTier: Scene3DShaderMeshTier.FastUploaded));
 
         // Lightmap deferral: wait ONLY while declared lightmap is still actively loading.
         var declared = new Dictionary<int, Scene3DLightmapEntry>

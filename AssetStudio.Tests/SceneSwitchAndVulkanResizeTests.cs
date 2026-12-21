@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.Services.Vulkan;
 using AssetStudio.Avalonia.ViewModels;
 using AssetStudio.Models;
@@ -489,7 +490,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
                 var frame = renderer.Render(
                     [new Scene3DShaderDraw(0, MaterialKey: 1, MeshKey: 1, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
                     view, proj, eye, 128, 128, i * 0.016f, token, zeroCopyOpts);
-                return new MainWindow.Scene3DShaderRenderOutcome(false, frame, false, i + 1, 0, 1);
+                return new Scene3DShaderRenderOutcome(false, frame, false, i + 1, 0, 1);
             }).WaitAsync(TimeSpan.FromSeconds(5));
             Assert.NotNull(outcome.Frame?.VulkanPresentPacket);
             pendingPackets.Add(outcome.Frame!.VulkanPresentPacket!.Value);
@@ -537,7 +538,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
                 var frame = renderer.Render(
                     [new Scene3DShaderDraw(0, MaterialKey: 2, MeshKey: 2, WorldUnity: NMatrix.Identity, ViewDepth: 3f, IsFallbackPbr: true)],
                     view, proj, eye, 128, 128, 0.1f + f * 0.016f, token, zeroCopyOpts);
-                return new MainWindow.Scene3DShaderRenderOutcome(false, frame, false, 100 + f, 0, 1);
+                return new Scene3DShaderRenderOutcome(false, frame, false, 100 + f, 0, 1);
             }).WaitAsync(TimeSpan.FromSeconds(5));
             var packet = outcome.Frame!.VulkanPresentPacket!.Value;
             Assert.True(packet.IsZeroCopy);
@@ -1098,7 +1099,7 @@ public sealed class SceneSwitchAndVulkanResizeTests(ITestOutputHelper output)
     [Fact]
     public void ResizeDebouncer_DiscreteResizeRendersImmediately_ContinuousDragCoalescesUntilSettle()
     {
-        var debouncer = new MainWindow.Scene3DShaderResizeDebouncer(debounceMs: 65.0);
+        var debouncer = new Scene3DShaderResizeDebouncer(debounceMs: 65.0);
 
         // Initial scene open renders immediately with zero artificial delay.
         Assert.False(debouncer.ShouldDeferResize(1280, 720, nowMs: 0.0));

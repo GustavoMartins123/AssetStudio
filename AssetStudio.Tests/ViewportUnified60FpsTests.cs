@@ -11,6 +11,7 @@ using Avalonia;
 using AssetStudio.Avalonia;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Scene3D;
 using AssetStudio.Avalonia.ViewModels;
 using Xunit;
 using Xunit.Abstractions;
@@ -1094,11 +1095,11 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     public void PrepWavePriority_FastMeshSkip_StreamingThrottle_AndStatusBarFormat_WorkCleanly()
     {
         // Missing meshes load; FastUploaded meshes are NOT re-read from disk unless a ready real shader needs extra attributes.
-        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.None, itemHasReadyMaterialRequiringFullMesh: false));
-        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: false));
-        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: true));
-        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.FullReady, itemHasReadyMaterialRequiringFullMesh: true));
-        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(MainWindow.Scene3DShaderMeshTier.Unsupported, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.None, itemHasReadyMaterialRequiringFullMesh: false));
+        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: false));
+        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FullReady, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.Unsupported, itemHasReadyMaterialRequiringFullMesh: true));
 
         // Background shader prep scales to half-cores [2..8] while streaming and up to 8 once streaming finishes.
         Assert.Equal(8, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 16));
@@ -1148,7 +1149,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     [Fact]
     public void FallbackPbrMaterialData_DisablesVertexColorForStandardPbr_AndEnablesAutoAlphaClipOnlyForCutoutOrFoliage()
     {
-        var texMeta = new Dictionary<int, MainWindow.Scene3DFallbackTextureMetadata>
+        var texMeta = new Dictionary<int, Scene3DFallbackTextureMetadata>
         {
             [3] = new(Width: 128, Height: 128, PreserveAlpha: false, HasTransparentPixels: true, HasSrgbGpu: true, HasLinearGpu: false, Version: 1),
             [4] = new(Width: 128, Height: 128, PreserveAlpha: true, HasTransparentPixels: true, HasSrgbGpu: true, HasLinearGpu: false, Version: 1)
@@ -1301,7 +1302,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     [Fact]
     public void FoliageAndCutoutTokenMatching_NeverFalseMatchesUrbanStreetOrSubstrings()
     {
-        var texMeta = new Dictionary<int, MainWindow.Scene3DFallbackTextureMetadata>
+        var texMeta = new Dictionary<int, Scene3DFallbackTextureMetadata>
         {
             [5] = new(Width: 128, Height: 128, PreserveAlpha: false, HasTransparentPixels: true, HasSrgbGpu: true, HasLinearGpu: false, Version: 1)
         };
@@ -1426,14 +1427,10 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
             Items = items
         };
 
-        var window = (MainWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
-        typeof(MainWindow).GetField("_scene3DStreamCacheLock", PrivateInstance)!.SetValue(window, new object());
-        typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshes", PrivateInstance)!.SetValue(
-            window,
-            new Dictionary<int, Scene3DMeshGeometryPayload>());
+        using var state = new Scene3DShaderViewSessionState();
 
         using var startGate = new ManualResetEventSlim(false);
-        var observed = new MainWindow.Scene3DStreamTextureUsageMap[16];
+        var observed = new Scene3DStreamTextureUsageMap[16];
         var tasks = new Task[16];
         for (int t = 0; t < tasks.Length; t++)
         {
@@ -1441,7 +1438,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
             tasks[t] = Task.Run(() =>
             {
                 startGate.Wait();
-                observed[idx] = window.EnsureStreamCacheBoundToSnapshot(snapshot);
+                observed[idx] = state.EnsureStreamCacheBoundToSnapshot(snapshot);
             });
         }
         startGate.Set();
@@ -1567,15 +1564,15 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     {
         // While Stage 1 mesh streaming is actively feeding fast meshes, prep waves must not re-open bundles for None meshes.
         Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(
-            MainWindow.Scene3DShaderMeshTier.None,
+            Scene3DShaderMeshTier.None,
             itemHasReadyMaterialRequiringFullMesh: false,
             isMeshStreamingActive: true));
         Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(
-            MainWindow.Scene3DShaderMeshTier.FastUploaded,
+            Scene3DShaderMeshTier.FastUploaded,
             itemHasReadyMaterialRequiringFullMesh: true,
             isMeshStreamingActive: true));
         Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(
-            MainWindow.Scene3DShaderMeshTier.None,
+            Scene3DShaderMeshTier.None,
             itemHasReadyMaterialRequiringFullMesh: false,
             isMeshStreamingActive: false));
 
@@ -1603,11 +1600,7 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
             ]
         };
 
-        var window = (MainWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MainWindow));
-        typeof(MainWindow).GetField("_scene3DStreamCacheLock", PrivateInstance)!.SetValue(window, new object());
-        var pendingFastMeshes = new Dictionary<int, Scene3DMeshGeometryPayload>();
-        typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshes", PrivateInstance)!.SetValue(window, pendingFastMeshes);
-        typeof(MainWindow).GetField("_scene3DShaderEnabledFlag", PrivateInstance)!.SetValue(window, false);
+        using var state = new Scene3DShaderViewSessionState { ShaderEnabledFlag = false };
 
         var largePayload = new Scene3DMeshGeometryPayload
         {
@@ -1618,12 +1611,12 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         for (int i = 0; i < 120; i++)
         {
-            window.OnScene3DShaderStreamedMeshBatch(snapshot, [(i, largePayload)]);
+            Assert.False(state.TryFilterAndStageStreamedMeshBatch(snapshot, [(i, largePayload)], workerReadyForSnapshot: false, out _));
         }
 
-        Assert.Empty(pendingFastMeshes);
-        Assert.Equal(0L, (long)typeof(MainWindow).GetField("_scene3DShaderPendingFastMeshBytes", PrivateInstance)!.GetValue(window)!);
-        Assert.Equal(snapshot.Items, MainWindow.BuildSceneShaderPreparationOrder(snapshot, []));
+        Assert.Empty(state.PendingFastMeshes);
+        Assert.Equal(0L, state.PendingFastMeshBytes);
+        Assert.Equal(snapshot.Items, Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, []));
     }
 
     private static (ShaderPreviewRenderer.Vertex[] Vertices, uint[] Indices) CreateQuadMesh()

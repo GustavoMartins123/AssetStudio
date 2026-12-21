@@ -418,9 +418,9 @@ namespace AssetStudio.Tests
         public void PickingAnotherObject_RetargetsTheOpenTransformEditor()
         {
             var root = FindRepoRoot();
-            var picking = File.ReadAllText(Path.Combine(root, "AssetStudio.Avalonia", "MainWindow.Scene3DPicking.cs"));
-            int start = picking.IndexOf("private void OnScene3DObjectPicked", StringComparison.Ordinal);
-            int end = picking.IndexOf("private async Task HydratePickedScene3DItemMaterialSummaryAsync", start, StringComparison.Ordinal);
+            var picking = File.ReadAllText(Path.Combine(root, "AssetStudio.Avalonia", "Services", "Scene3D", "Scene3DInteractionCoordinator.cs"));
+            int start = picking.IndexOf("public void HandleObjectPicked", StringComparison.Ordinal);
+            int end = picking.IndexOf("public async Task HydratePickedItemMaterialSummaryAsync", start, StringComparison.Ordinal);
             Assert.True(start >= 0 && end > start);
             Assert.Contains("RetargetOpenTransformEditor(hit.Item);", picking[start..end], StringComparison.Ordinal);
 

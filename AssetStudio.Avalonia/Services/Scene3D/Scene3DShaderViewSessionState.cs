@@ -1,0 +1,482 @@
+#nullable enable
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Frozen;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Numerics;
+using System.Threading;
+
+namespace AssetStudio.Avalonia.Services.Scene3D;
+
+using Matrix4x4 = System.Numerics.Matrix4x4;
+
+internal sealed class Scene3DShaderViewSessionState : IDisposable
+{
+    public const int ViewIntervalMs = 16;
+    public const int StreamingRedrawIntervalMs = 150;
+    public const int MaterialUploadBatchSize = 16;
+    public const int MeshUploadBatchSize = 32;
+    public const int MaxInFlightMaterialBatches = 4;
+    public const int PrepWaveLimit = 24;
+    public const int MeshWaveLimit = 96;
+    public const int MaxMultiSliceSourceMeshesPerWave = 6;
+    public const int WaveSoftSliceBudget = 512;
+    public const int StatusThrottleMs = 250;
+    public const int AnimatedIdleIntervalMs = 33;
+    public const int MaxLoggedWarningsPerSession = 12;
+    public const int MaxSilentSharedBusyFrames = 8;
+    public const long MaxPendingFastMeshBytes = 64L * 1024 * 1024;
+    public const long WaveLohTrimAllocationIntervalBytes = 512L * 1024 * 1024;
+
+    private int _disposed;
+
+    public Scene3DShaderTransitionGate TransitionGate { get; } = new();
+    public Scene3DShaderResizeDebouncer ResizeDebouncer { get; } = new();
+    public Stopwatch Clock { get; } = new();
+
+    public bool DeferShaderViewStartDuringSceneLoad { get; set; }
+    public Scene3DPreviewSnapshot? PendingTransitionSnapshot { get; set; }
+    public int PendingTransitionGeneration { get; set; }
+    public Scene3DShaderViewWorker? Worker { get; set; }
+    public Scene3DShaderAssetSession? AssetSession { get; set; }
+
+    public bool RafActive { get; set; }
+    public long ScheduledRafGeneration;
+    public long RafGeneration { get; set; }
+    public int PresentedGeneration { get; set; }
+    public long LatestD3D11PresentSeq;
+    public long LatestVulkanPresentSeq;
+    public bool DeferredPresentRetry { get; set; }
+
+    public CancellationTokenSource? PrepCts;
+    public Scene3DPreviewSnapshot? Snapshot { get; set; }
+
+    public ConcurrentDictionary<Scene3DRealMaterialVariantKey, int> MaterialKeys { get; } = new();
+    public Dictionary<int, Scene3DShaderAssetState> MaterialStates { get; } = new();
+    public HashSet<int> AnimatedMaterials { get; } = new();
+    public HashSet<int> MaterialsRequiringFullMesh { get; } = new();
+
+    public Dictionary<int, int> DispatchedLiveOverrideVersions { get; } = new();
+    public HashSet<int> ReadyLiveOverrideMaterials { get; } = new();
+
+    public Dictionary<int, Scene3DShaderMeshTier> MeshTiers { get; } = new();
+    public HashSet<int> DispatchedFastMeshIndices { get; } = new();
+    public ConcurrentDictionary<int, byte> FastUploadedMeshIndices { get; } = new();
+    public SemaphoreSlim FastMeshConvertGate { get; } = new(
+        Math.Max(2, Math.Min(4, Environment.ProcessorCount)),
+        Math.Max(2, Math.Min(4, Environment.ProcessorCount)));
+    public Dictionary<int, Scene3DMeshGeometryPayload> DispatchedSessionMeshes { get; } = new();
+    public HashSet<int> UploadedSessionMeshKeys { get; } = new();
+    public Dictionary<int, Scene3DAnimatedMeshFrame> DispatchedAnimatedMeshes { get; } = new();
+    public HashSet<int> UploadedAnimatedMeshKeys { get; } = new();
+    public ConcurrentDictionary<int, long> LatestDynamicMeshSeq { get; } = new();
+    public ConcurrentDictionary<(string Key, string Reason), byte> LoggedWarnings { get; } = new();
+
+    public object StreamCacheLock { get; } = new();
+    private volatile Scene3DStreamTextureUsageMap? _streamUsageMap;
+    public Scene3DStreamTextureUsageMap? StreamUsageMap
+    {
+        get => _streamUsageMap;
+        set => _streamUsageMap = value;
+    }
+
+    public ConcurrentDictionary<int, Scene3DFallbackTextureMetadata> FallbackTextureMeta { get; } = new();
+    public HashSet<int> EditTextureRequests { get; } = new();
+    private volatile bool _shaderEnabledFlag;
+    public bool ShaderEnabledFlag
+    {
+        get => _shaderEnabledFlag;
+        set => _shaderEnabledFlag = value;
+    }
+
+    public Dictionary<int, Scene3DMeshGeometryPayload> PendingFastMeshes { get; } = new();
+    public long PendingFastMeshBytes;
+    public int FallbackTextureSeq;
+
+    public FrozenDictionary<int, Scene3DLightmapEntry> Lightmaps { get; set; } = FrozenDictionary<int, Scene3DLightmapEntry>.Empty;
+    public HashSet<int> LoadedLightmapIndices { get; } = new();
+    public HashSet<int> FailedLightmapIndices { get; } = new();
+    public List<Scene3DLightmapEntry>? DeferredInactiveLightmaps { get; set; }
+    public bool DeferredLightmapLoading { get; set; }
+    public bool EnvironmentLoadCompleted { get; set; }
+    public Scene3DReflectionProbeBounds[] ReflectionProbeBounds { get; set; } = Array.Empty<Scene3DReflectionProbeBounds>();
+    public bool HasSkybox { get; set; }
+
+    public Scene3DShaderDrawStateSnapshot DrawStateSnapshot { get; set; } = Scene3DShaderDrawStateSnapshot.Empty;
+    private volatile Scene3DShaderItemDenseCache? _itemDenseCache;
+    public Scene3DShaderItemDenseCache? ItemDenseCache
+    {
+        get => _itemDenseCache;
+        set => _itemDenseCache = value;
+    }
+    public List<Scene3DShaderDraw>? DrawsPool;
+    public bool DrawStateDirty { get; set; } = true;
+    public int NextMaterialKey;
+    public int EmittedWarningCount;
+    public int ConsecutiveSharedBusyCount { get; set; }
+    public long LastWaveLohTrimAllocatedBytes;
+    public int IdleCompactedGeneration { get; set; } = -1;
+    public long DynamicMeshSeq;
+    public bool Preparing { get; set; }
+    public bool DeviceFailed { get; set; }
+    public bool AssetsChanged { get; set; }
+    public bool HasMoreToPrepare { get; set; }
+    public Lazy<IReadOnlyList<Scene3DRenderItem>>? PreparationOrder { get; set; }
+    public HashSet<int> UrgentFullMeshUpgrades { get; } = new();
+    public Scene3DShaderMaterialMeshIndex? MaterialMeshIndex { get; set; }
+    public int NextPrepItem { get; set; }
+    public bool? PrepUses2DRenderer { get; set; }
+    public bool? PrepShowInactive { get; set; }
+    public bool HasAnimatedVisibleDraws { get; set; }
+    public bool HasRenderedUnifiedFrame { get; set; }
+    public bool NeedsFrameRefresh { get; set; }
+    public bool PendingOccluderDirtyFromWave { get; set; }
+    public bool WorkerCreatedWithSharedPresent { get; set; }
+    public bool WorkerUsesVulkanZeroCopy { get; set; }
+    public ShaderPreviewBackendKind? WorkerBackendKind { get; set; }
+    public long? WorkerAdapterLuid { get; set; }
+    public int Generation { get; set; }
+    public long RenderSequence { get; set; }
+    public long LastAppliedRenderSequence { get; set; }
+    public long LastCapturedDirtyVersion { get; set; } = -1;
+    public int LastCapturedOverrideVersion { get; set; }
+    public Matrix4x4 LastCapturedView { get; set; }
+    public Matrix4x4 LastCapturedProj { get; set; }
+    public int LastCapturedWidth { get; set; }
+    public int LastCapturedHeight { get; set; }
+    public bool LastCapturedGpuOcclusion { get; set; }
+    public long LastAnimatedRenderTimestamp { get; set; }
+    public long LastStreamingRenderTimestamp { get; set; }
+    public long LastStatusUpdateTimestamp { get; set; }
+    public int LastRenderedSignature;
+    public int LastRenderedCount { get; set; }
+    public int LastRealDrawCount { get; set; }
+    public int LastFallbackDrawCount { get; set; }
+    public Scene3DDisplayMode LastDisplayMode { get; set; } = Scene3DDisplayMode.LitPbr;
+
+    public bool IsRafScheduled =>
+        RafActive
+        && RafGeneration > 0
+        && ScheduledRafGeneration == RafGeneration;
+
+    public CancellationTokenSource? ReplacePrepCts(CancellationTokenSource? next)
+    {
+        var previous = Interlocked.Exchange(ref PrepCts, next);
+        if (previous != null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+            previous.Dispose();
+        }
+        return next;
+    }
+
+    public static Scene3DStreamTextureUsageMap BuildStreamTextureUsageMap(Scene3DPreviewSnapshot snapshot)
+    {
+        var srgb = new HashSet<int>();
+        var linear = new HashSet<int>();
+        var baseMaps = new HashSet<int>();
+        var items = snapshot.Items;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item == null) continue;
+            if (item.TextureIndex >= 0)
+            {
+                baseMaps.Add(item.TextureIndex);
+                srgb.Add(item.TextureIndex);
+            }
+            if (item.EmissionTextureIndex >= 0)
+            {
+                srgb.Add(item.EmissionTextureIndex);
+            }
+            if (item.NormalTextureIndex >= 0)
+            {
+                linear.Add(item.NormalTextureIndex);
+            }
+            if (item.MaskTextureIndex >= 0)
+            {
+                linear.Add(item.MaskTextureIndex);
+            }
+            if (item.HdrpLit is { } lit)
+            {
+                foreach (var map in lit.Maps)
+                {
+                    if (map.TextureIndex < 0) continue;
+                    (map.Srgb ? srgb : linear).Add(map.TextureIndex);
+                    if (map.Srgb) baseMaps.Add(map.TextureIndex);
+                }
+            }
+        }
+
+        return new Scene3DStreamTextureUsageMap(snapshot, srgb, linear, baseMaps);
+    }
+
+    public Scene3DStreamTextureUsageMap EnsureStreamCacheBoundToSnapshot(Scene3DPreviewSnapshot snapshot)
+    {
+        var existing = _streamUsageMap;
+        if (existing != null && ReferenceEquals(existing.Snapshot, snapshot))
+        {
+            return existing;
+        }
+
+        lock (StreamCacheLock)
+        {
+            existing = _streamUsageMap;
+            if (existing != null && ReferenceEquals(existing.Snapshot, snapshot))
+            {
+                return existing;
+            }
+
+            var built = BuildStreamTextureUsageMap(snapshot);
+            PendingFastMeshes.Clear();
+            PendingFastMeshBytes = 0;
+            _streamUsageMap = built;
+            return built;
+        }
+    }
+
+    public bool TryFilterAndStageStreamedMeshBatch(
+        Scene3DPreviewSnapshot snapshot,
+        IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch,
+        bool workerReadyForSnapshot,
+        out List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> toUpload)
+    {
+        toUpload = new List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>(0);
+        if (snapshot == null || batch == null || batch.Count == 0)
+        {
+            return false;
+        }
+
+        EnsureStreamCacheBoundToSnapshot(snapshot);
+        if (!ShaderEnabledFlag)
+        {
+            return false;
+        }
+
+        toUpload = new List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>(batch.Count);
+        for (int i = 0; i < batch.Count; i++)
+        {
+            var entry = batch[i];
+            if (entry.MeshIndex >= 0 && entry.Payload != null && entry.Payload.IsValid)
+            {
+                toUpload.Add(entry);
+            }
+        }
+
+        if (toUpload.Count == 0)
+        {
+            return false;
+        }
+
+        if (!workerReadyForSnapshot)
+        {
+            StagePendingFastMeshes(snapshot, toUpload);
+        }
+
+        return true;
+    }
+
+    public void StagePendingFastMeshes(
+        Scene3DPreviewSnapshot snapshot,
+        IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> entries)
+    {
+        lock (StreamCacheLock)
+        {
+            if (!ReferenceEquals(_streamUsageMap?.Snapshot, snapshot))
+            {
+                return;
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                if (PendingFastMeshes.ContainsKey(entry.MeshIndex))
+                {
+                    continue;
+                }
+
+                long bytes = entry.Payload.EstimatedCpuBytes;
+                if (PendingFastMeshBytes + bytes <= MaxPendingFastMeshBytes)
+                {
+                    PendingFastMeshes[entry.MeshIndex] = entry.Payload;
+                    PendingFastMeshBytes += bytes;
+                }
+            }
+        }
+    }
+
+    public bool TryGetPendingFastMesh(Scene3DPreviewSnapshot snapshot, int meshIndex, out Scene3DMeshGeometryPayload? payload)
+    {
+        lock (StreamCacheLock)
+        {
+            if (ReferenceEquals(_streamUsageMap?.Snapshot, snapshot)
+                && PendingFastMeshes.TryGetValue(meshIndex, out payload))
+            {
+                return true;
+            }
+        }
+
+        payload = null;
+        return false;
+    }
+
+    public void RemovePendingFastMesh(Scene3DPreviewSnapshot snapshot, int meshIndex)
+    {
+        lock (StreamCacheLock)
+        {
+            if (ReferenceEquals(_streamUsageMap?.Snapshot, snapshot)
+                && PendingFastMeshes.Remove(meshIndex, out var removedPayload))
+            {
+                PendingFastMeshBytes = Math.Max(0L, PendingFastMeshBytes - removedPayload.EstimatedCpuBytes);
+            }
+        }
+    }
+
+    public void RemovePendingFastMeshes(
+        Scene3DPreviewSnapshot? snapshot,
+        IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> entries)
+    {
+        if (snapshot == null || entries.Count == 0)
+        {
+            return;
+        }
+
+        lock (StreamCacheLock)
+        {
+            if (!ReferenceEquals(_streamUsageMap?.Snapshot, snapshot) || PendingFastMeshes.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                if (PendingFastMeshes.Remove(entries[i].MeshIndex, out var removedPayload))
+                {
+                    PendingFastMeshBytes = Math.Max(0L, PendingFastMeshBytes - removedPayload.EstimatedCpuBytes);
+                }
+            }
+        }
+    }
+
+    public List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> SnapshotPendingFastMeshes(Scene3DPreviewSnapshot snapshot)
+    {
+        lock (StreamCacheLock)
+        {
+            if (!ReferenceEquals(_streamUsageMap?.Snapshot, snapshot) || PendingFastMeshes.Count == 0)
+            {
+                return new List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>(0);
+            }
+
+            var list = new List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>(PendingFastMeshes.Count);
+            foreach (var kvp in PendingFastMeshes)
+            {
+                list.Add((kvp.Key, kvp.Value));
+            }
+            return list;
+        }
+    }
+
+    public void ClearSceneState(bool clearStreamCaches = true)
+    {
+        Snapshot = null;
+        MaterialKeys.Clear();
+        MaterialStates.Clear();
+        AnimatedMaterials.Clear();
+        MaterialsRequiringFullMesh.Clear();
+        DispatchedLiveOverrideVersions.Clear();
+        ReadyLiveOverrideMaterials.Clear();
+        MeshTiers.Clear();
+        DispatchedFastMeshIndices.Clear();
+        FastUploadedMeshIndices.Clear();
+        DispatchedSessionMeshes.Clear();
+        UploadedSessionMeshKeys.Clear();
+        DispatchedAnimatedMeshes.Clear();
+        UploadedAnimatedMeshKeys.Clear();
+        LatestDynamicMeshSeq.Clear();
+        LoggedWarnings.Clear();
+        Lightmaps = FrozenDictionary<int, Scene3DLightmapEntry>.Empty;
+        LoadedLightmapIndices.Clear();
+        FailedLightmapIndices.Clear();
+        DeferredInactiveLightmaps = null;
+        DeferredLightmapLoading = false;
+        EnvironmentLoadCompleted = false;
+        ReflectionProbeBounds = Array.Empty<Scene3DReflectionProbeBounds>();
+        HasSkybox = false;
+        FallbackTextureMeta.Clear();
+        EditTextureRequests.Clear();
+        Volatile.Write(ref FallbackTextureSeq, 0);
+
+        if (clearStreamCaches)
+        {
+            lock (StreamCacheLock)
+            {
+                _streamUsageMap = null;
+                PendingFastMeshes.Clear();
+                PendingFastMeshBytes = 0;
+            }
+        }
+
+        DrawStateSnapshot = Scene3DShaderDrawStateSnapshot.Empty;
+        _itemDenseCache = null;
+        Interlocked.Exchange(ref DrawsPool, null);
+        DrawStateDirty = true;
+        Volatile.Write(ref NextMaterialKey, 0);
+        Volatile.Write(ref EmittedWarningCount, 0);
+        ConsecutiveSharedBusyCount = 0;
+        Preparing = false;
+        AssetsChanged = false;
+        HasMoreToPrepare = false;
+        PreparationOrder = null;
+        UrgentFullMeshUpgrades.Clear();
+        MaterialMeshIndex = null;
+        NextPrepItem = 0;
+        PrepUses2DRenderer = null;
+        PrepShowInactive = null;
+        HasAnimatedVisibleDraws = false;
+        HasRenderedUnifiedFrame = false;
+        NeedsFrameRefresh = false;
+        PendingOccluderDirtyFromWave = false;
+        RenderSequence = 0;
+        LastAppliedRenderSequence = 0;
+        LastCapturedDirtyVersion = -1;
+        LastCapturedOverrideVersion = 0;
+        LastCapturedView = default;
+        LastCapturedProj = default;
+        LastCapturedWidth = 0;
+        LastCapturedHeight = 0;
+        LastCapturedGpuOcclusion = false;
+        ResizeDebouncer.Reset();
+        LastAnimatedRenderTimestamp = 0;
+        LastStreamingRenderTimestamp = 0;
+        LastStatusUpdateTimestamp = 0;
+        Volatile.Write(ref LastRenderedSignature, 0);
+        LastRenderedCount = 0;
+        LastRealDrawCount = 0;
+        LastFallbackDrawCount = 0;
+        LastDisplayMode = Scene3DDisplayMode.LitPbr;
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        ReplacePrepCts(null);
+        var worker = Worker;
+        Worker = null;
+        var session = AssetSession;
+        AssetSession = null;
+
+        worker?.ClearPendingWork();
+        TransitionGate.DrainSynchronous(TimeSpan.FromSeconds(5));
+        try { worker?.Dispose(); } catch { }
+        try { session?.Dispose(); } catch { }
+
+        ClearSceneState(clearStreamCaches: true);
+        Clock.Reset();
+        FastMeshConvertGate.Dispose();
+    }
+}
