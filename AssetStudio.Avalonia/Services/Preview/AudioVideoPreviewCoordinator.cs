@@ -1,11 +1,13 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Audio;
 using AssetStudio.Avalonia.Services.Export;
@@ -155,6 +157,29 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
     }
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    public Func<ExecutionContextToken>? ExecutionContextReader { get; set; }
+
+    private ExecutionContextToken CaptureExecutionContext()
+        => ExecutionContextReader?.Invoke() ?? ExecutionContextToken.Empty;
+
+    private bool IsCapturedContextCurrent(ExecutionContextToken captured, CancellationToken cancellationToken = default)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        var reader = ExecutionContextReader;
+        if (reader == null || captured.IsEmpty)
+        {
+            return true;
+        }
+
+        return captured.HasTab
+            ? ExecutionContextValidator.IsTabCurrent(captured, reader, cancellationToken)
+            : ExecutionContextValidator.IsSessionCurrent(captured, reader, cancellationToken);
+    }
 
     public CancellationTokenSource? VideoPreviewLoadCts
     {
@@ -321,9 +346,12 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
         try
         {
+            var capturedContext = CaptureExecutionContext();
             if (audioClip != null)
             {
-                if (!await EnsureAudioPreviewFileAsync(audioClip) || !ReferenceEquals(_currentAudioClip, audioClip))
+                if (!await EnsureAudioPreviewFileAsync(audioClip)
+                    || !ReferenceEquals(_currentAudioClip, audioClip)
+                    || !IsCapturedContextCurrent(capturedContext))
                 {
                     return;
                 }
@@ -331,7 +359,8 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             else if (directAudio != null)
             {
                 if (!await EnsureDirectAudioPreviewFileAsync(directAudio, directAssetId ?? directAudio.ExistingFilePath ?? "external-audio", directTitle ?? "External Audio")
-                    || !ReferenceEquals(_directAudioPreviewSource, directAudio))
+                    || !ReferenceEquals(_directAudioPreviewSource, directAudio)
+                    || !IsCapturedContextCurrent(capturedContext))
                 {
                     return;
                 }
@@ -345,7 +374,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             AudioPreviewResult result;
             try
             {
-                result = await service.PlayFromStartAsync();
+                result = await service.PlayFromStartAsync(capturedContext, ExecutionContextReader);
             }
             finally
             {
@@ -363,6 +392,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 : ReferenceEquals(_directAudioPreviewSource, directAudio);
             if (!isStillTarget
                 || sessionId != service.SessionId
+                || !IsCapturedContextCurrent(capturedContext)
                 || result.Status == AudioPreviewResultStatus.Cancelled)
             {
                 return;
@@ -406,10 +436,11 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         _host.MediaPlayback.BeginAudioLoad(title, preservedInfoText);
         _host.SetAudioPlayButtonEnabled(false);
 
+        var capturedContext = CaptureExecutionContext();
         AudioPreviewResult result;
         try
         {
-            result = await service.LoadAsync(assetId, _ => directSource);
+            result = await service.LoadAsync(assetId, _ => directSource, capturedContext, ExecutionContextReader);
         }
         finally
         {
@@ -419,7 +450,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             }
         }
 
-        if (!ReferenceEquals(_directAudioPreviewSource, directSource) || result.Status == AudioPreviewResultStatus.Cancelled)
+        if (!ReferenceEquals(_directAudioPreviewSource, directSource)
+            || !IsCapturedContextCurrent(capturedContext)
+            || result.Status == AudioPreviewResultStatus.Cancelled)
         {
             return false;
         }
@@ -522,8 +555,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         {
             service.Seek(newMs);
         }
-        catch
+        catch (Exception ex)
         {
+            _host.LogWarning($"Failed to seek audio preview: {ex.Message}");
         }
     }
 
@@ -545,6 +579,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         _host.MediaPlayback.BeginAudioLoad(audioClip.m_Name, preservedInfoText);
         _host.SetAudioPlayButtonEnabled(false);
 
+        var capturedContext = CaptureExecutionContext();
         var isLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
         var preferTranscode = Environment.GetEnvironmentVariable("ASSETSTUDIO_PREFER_TRANSCODE_PREVIEW") == "1";
 
@@ -553,7 +588,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         {
             result = await service.LoadAsync(
                 assetId,
-                token => AudioPreviewPreparer.PrepareAudioClip(audioClip, isLinux, preferTranscode, token));
+                token => AudioPreviewPreparer.PrepareAudioClip(audioClip, isLinux, preferTranscode, token),
+                capturedContext,
+                ExecutionContextReader);
         }
         finally
         {
@@ -563,7 +600,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             }
         }
 
-        if (!ReferenceEquals(_currentAudioClip, audioClip) || result.Status == AudioPreviewResultStatus.Cancelled)
+        if (!ReferenceEquals(_currentAudioClip, audioClip)
+            || !IsCapturedContextCurrent(capturedContext)
+            || result.Status == AudioPreviewResultStatus.Cancelled)
         {
             return false;
         }
@@ -652,8 +691,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             _host.MediaPlayback.SetStopped();
             _host.SetAudioProgressBarPermille(0);
         }
-        catch
+        catch (Exception ex)
         {
+            _host.LogWarning($"Failed to stop audio preview: {ex.Message}");
         }
     }
 
@@ -685,8 +725,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             {
                 service.Seek(newMs);
             }
-            catch
+            catch (Exception ex)
             {
+                _host.LogWarning($"Failed to seek audio preview: {ex.Message}");
             }
         }
     }
@@ -734,7 +775,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         if (!_staleTempCleanupStarted)
         {
             _staleTempCleanupStarted = true;
-            _ = VideoPreviewService.CleanupStaleTempVideoFilesInBackground();
+            AsyncTaskObserver.Observe(
+                VideoPreviewService.CleanupStaleTempVideoFilesInBackground(),
+                "AudioVideoPreviewCoordinator.CleanupStaleTempVideoFiles");
         }
     }
 
@@ -981,8 +1024,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             _host.StopVideoTimer();
             _host.StopVideoPlayer();
         }
-        catch
+        catch (Exception ex)
         {
+            _host.LogWarning($"Failed to stop video preview: {ex.Message}");
         }
 
         if (_host.MediaPlayback.IsVideoActive)
@@ -1133,7 +1177,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             VolumeSliderValue: _host.MediaPlayback.VideoVolume,
             HideTextAndImageBoxes: false));
 
-        _ = RunVideoThumbnailPreviewAsync(source, sessionId);
+        AsyncTaskObserver.Observe(
+            RunVideoThumbnailPreviewAsync(source, sessionId),
+            "AudioVideoPreviewCoordinator.VideoThumbnailPreview");
         _host.StatusStripUpdate($"Loaded video clip: {videoClip.m_Name}");
     }
 
@@ -1242,7 +1288,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             VolumeSliderValue: _host.MediaPlayback.VideoVolume,
             HideTextAndImageBoxes: true));
 
-        _ = RunVideoThumbnailPreviewAsync(source, sessionId);
+        AsyncTaskObserver.Observe(
+            RunVideoThumbnailPreviewAsync(source, sessionId),
+            "AudioVideoPreviewCoordinator.VideoThumbnailPreview");
         _host.StatusStripUpdate($"Loaded video preview: {resolvedTitle}");
     }
 
@@ -1314,7 +1362,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             VolumeSliderValue: _host.MediaPlayback.VideoVolume,
             HideTextAndImageBoxes: true));
 
-        _ = RunVideoThumbnailPreviewAsync(source, sessionId);
+        AsyncTaskObserver.Observe(
+            RunVideoThumbnailPreviewAsync(source, sessionId),
+            "AudioVideoPreviewCoordinator.VideoThumbnailPreview");
         _host.StatusStripUpdate($"Loaded external video stream: {resolvedTitle}");
     }
 
@@ -1328,7 +1378,8 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         _host.MediaPlayback.SetMediaTitle($"{vpName} (VideoPlayer)");
 
         var token = _host.BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
-        _ = Task.Run(() =>
+        var capturedContext = CaptureExecutionContext();
+        AsyncTaskObserver.Observe(Task.Run(() =>
         {
             try
             {
@@ -1341,6 +1392,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 _host.PostToUi(() =>
                 {
                     if (_host.IsPreviewRequestCurrent(requestId, previewVersion, token)
+                        && IsCapturedContextCurrent(capturedContext, token)
                         && sessionId == Volatile.Read(ref _videoSessionCounter))
                     {
                         _host.MediaPlayback.SetMediaInfo(infoText);
@@ -1350,10 +1402,11 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             catch (OperationCanceledException)
             {
             }
-            catch
+            catch (Exception ex)
             {
+                _host.LogWarning($"Failed to format VideoPlayer preview metadata: {ex.Message}");
             }
-        }, token);
+        }, token), "AudioVideoPreviewCoordinator.PreviewVideoPlayerWithClip");
     }
 
     public void PreviewVideoPlayerWithoutClip(AssetItem assetItem, VideoPlayer videoPlayer)
@@ -1365,9 +1418,10 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
 
         _host.PreviewSession.ActivateSurface(PreviewSurfaceKind.Text, assetItem, title: $"{assetItem.DisplayType}: {assetItem.Name}");
         var token = _host.BeginAsyncPreviewRequest(out var requestId, out var previewVersion);
+        var capturedContext = CaptureExecutionContext();
         _host.ShowVideoFallbackText("Loading VideoPlayer preview...");
 
-        _ = Task.Run(() =>
+        AsyncTaskObserver.Observe(Task.Run(() =>
         {
             try
             {
@@ -1375,7 +1429,8 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 var truncated = PreviewSessionViewModel.TruncatePreviewText(videoPlayer.Dump());
                 _host.PostToUi(() =>
                 {
-                    if (_host.IsPreviewRequestCurrent(requestId, previewVersion, token))
+                    if (_host.IsPreviewRequestCurrent(requestId, previewVersion, token)
+                        && IsCapturedContextCurrent(capturedContext, token))
                     {
                         _host.ShowVideoFallbackText(truncated);
                     }
@@ -1389,13 +1444,14 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 var errText = PreviewSessionViewModel.TruncatePreviewText($"Failed to dump VideoPlayer:{Environment.NewLine}{ex.Message}");
                 _host.PostToUi(() =>
                 {
-                    if (_host.IsPreviewRequestCurrent(requestId, previewVersion, token))
+                    if (_host.IsPreviewRequestCurrent(requestId, previewVersion, token)
+                        && IsCapturedContextCurrent(capturedContext, token))
                     {
                         _host.ShowVideoFallbackText(errText);
                     }
                 });
             }
-        }, token);
+        }, token), "AudioVideoPreviewCoordinator.PreviewVideoPlayerWithoutClip");
     }
 
     public async Task ExecuteVideoPlayPauseAsync()
@@ -1509,6 +1565,7 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             return false;
         }
 
+        var capturedContext = CaptureExecutionContext();
         var token = loadCts.Token;
 
         try
@@ -1517,8 +1574,10 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             _host.SetVideoTransportButtonsEnabled(playEnabled: null, stopEnabled: true);
             _host.StatusStripUpdate($"Preparing video preview: {source.Title}");
 
-            var prepared = await PrepareVideoPreviewFileAsync(source, sessionId, token);
-            if (token.IsCancellationRequested || !IsVideoSourceCurrent(source, sessionId))
+            var prepared = await PrepareVideoPreviewFileAsync(source, sessionId, token, capturedContext);
+            if (token.IsCancellationRequested
+                || !IsVideoSourceCurrent(source, sessionId)
+                || !IsCapturedContextCurrent(capturedContext, token))
             {
                 return false;
             }
@@ -1533,7 +1592,9 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
             SwapActiveTempVideoPath(source.AssetIdKey, prepared.FilePath, prepared.IsOwnedTempFile);
 
             bool opened = await _host.OpenVideoPlayerAsync(prepared.FilePath, token);
-            if (token.IsCancellationRequested || !IsVideoSourceCurrent(source, sessionId))
+            if (token.IsCancellationRequested
+                || !IsVideoSourceCurrent(source, sessionId)
+                || !IsCapturedContextCurrent(capturedContext, token))
             {
                 return false;
             }
@@ -1579,8 +1640,15 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
     private Task<VideoPreviewPreparedFile?> PrepareVideoPreviewFileAsync(
         ActiveVideoPreviewSource source,
         long sessionId,
-        CancellationToken loadToken)
+        CancellationToken loadToken,
+        ExecutionContextToken capturedContext)
     {
+        var sourceFilePath = !string.IsNullOrWhiteSpace(source.DirectFilePath)
+            ? source.DirectFilePath
+            : (!string.IsNullOrWhiteSpace(source.VideoClip?.assetsFile?.originalPath)
+                ? source.VideoClip!.assetsFile!.originalPath
+                : source.VideoClip?.assetsFile?.fullName);
+
         return _videoPreviewCoordinator.PrepareOrReuseFileAsync(
             source.AssetIdKey,
             sessionId,
@@ -1596,7 +1664,6 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                         isOwnedTempFile: false);
                 }
 
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, loadToken);
                 return VideoPreviewService.PrepareVideoFile(
                     source.AssetIdKey,
                     source.ExportBaseName,
@@ -1605,8 +1672,13 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                     source.VideoClip,
                     source.RawVideoBytes,
                     _videoPreviewCoordinator.TempDirectory,
-                    linked.Token);
-            });
+                    ct);
+            },
+            capturedContext,
+            ExecutionContextReader,
+            sourceFilePath,
+            operationScope: null,
+            externalCancellationToken: loadToken);
     }
 
     private void SwapActiveTempVideoPath(string assetIdKey, string newFilePath, bool isOwnedTempFile)
@@ -1935,7 +2007,10 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
         }
     }
 
-    private async Task<bool> WriteVideoExportPayloadAsync(ActiveVideoPreviewSource source, string filePath)
+    private async Task<bool> WriteVideoExportPayloadAsync(
+        ActiveVideoPreviewSource source,
+        string filePath,
+        CancellationToken cancellationToken = default)
     {
         if (source.VideoClip != null)
         {
@@ -1946,8 +2021,25 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                 return false;
             }
 
+            var sourcePath = !string.IsNullOrWhiteSpace(source.VideoClip.assetsFile?.originalPath)
+                ? source.VideoClip.assetsFile!.originalPath
+                : source.VideoClip.assetsFile?.fullName;
+            var lockKeys = new List<(string Key, bool Exclusive)>(2)
+            {
+                (ResourceAccessCoordinator.ExportFileKey(filePath), true)
+            };
+            if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
+            {
+                lockKeys.Add((ResourceAccessCoordinator.FileKey(sourcePath), false));
+            }
+
+            using var leases = await ResourceAccessCoordinator.Shared
+                .AcquireManyAsync(lockKeys, cancellationToken)
+                .ConfigureAwait(false);
+
             await Task.Run(() =>
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (File.Exists(filePath))
                 {
                     File.Delete(filePath);
@@ -1956,22 +2048,36 @@ internal sealed class AudioVideoPreviewCoordinator : IDisposable
                     source.VideoClip,
                     filePath,
                     extRes.m_Size,
-                    CancellationToken.None);
-            });
+                    cancellationToken);
+            }, cancellationToken);
             return true;
         }
 
         if (!string.IsNullOrWhiteSpace(source.DirectFilePath) && File.Exists(source.DirectFilePath))
         {
             var directPath = source.DirectFilePath;
-            await Task.Run(() => File.Copy(directPath, filePath, overwrite: true));
+            using var leases = await ResourceAccessCoordinator.Shared
+                .AcquireManyAsync(
+                    new[]
+                    {
+                        (ResourceAccessCoordinator.FileKey(directPath), false),
+                        (ResourceAccessCoordinator.ExportFileKey(filePath), true)
+                    },
+                    cancellationToken)
+                .ConfigureAwait(false);
+
+            await Task.Run(() => File.Copy(directPath, filePath, overwrite: true), cancellationToken);
             return true;
         }
 
         if (source.RawVideoBytes != null && source.RawVideoBytes.Length > 0)
         {
             var rawBytes = source.RawVideoBytes;
-            await Task.Run(() => File.WriteAllBytes(filePath, rawBytes));
+            using var writeLease = await ResourceAccessCoordinator.Shared
+                .AcquireWriteAsync(ResourceAccessCoordinator.ExportFileKey(filePath), cancellationToken)
+                .ConfigureAwait(false);
+
+            await Task.Run(() => File.WriteAllBytes(filePath, rawBytes), cancellationToken);
             return true;
         }
 

@@ -1474,6 +1474,9 @@ public sealed class UiAndParticlePreviewCoordinator
     }
 
     public NonMeshPreviewPreparationResult TryPrepareNonMeshPreview(GameObject rootGo, CancellationToken token)
+        => TryPrepareNonMeshPreviewAsync(rootGo, token).GetAwaiter().GetResult();
+
+    public async Task<NonMeshPreviewPreparationResult> TryPrepareNonMeshPreviewAsync(GameObject rootGo, CancellationToken token)
     {
         var host = RequireHost();
         token.ThrowIfCancellationRequested();
@@ -1504,12 +1507,20 @@ public sealed class UiAndParticlePreviewCoordinator
 
         if (UiCanvasPreviewBuilder.CanPreviewAsUi(uiRoot))
         {
-            try
+            if (!host.GetAssemblyLoader().Loaded)
             {
-                host.EnsureAssemblyLoaderReadyAsync(token).GetAwaiter().GetResult();
-            }
-            catch
-            {
+                try
+                {
+                    await host.EnsureAssemblyLoaderReadyAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    host.GetLogger().Log(LoggerEvent.Warning, $"Failed to initialize assembly loader for UI preview: {ex.Message}");
+                }
             }
 
             var uiDoc = UiCanvasPreviewBuilder.BuildFromGameObject(uiRoot, CreateUiAssetResolver(), token);

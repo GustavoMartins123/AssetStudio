@@ -62,8 +62,13 @@ internal sealed class Live2DAndEditPreviewCoordinator
         _host = host ?? throw new ArgumentNullException(nameof(host));
     }
 
-    public async Task<IReadOnlyList<Live2DLoadedModelBundle>?> DiscoverLive2DModelsAsync(
+    public Task<IReadOnlyList<Live2DLoadedModelBundle>?> DiscoverLive2DModelsAsync(
         IReadOnlyList<SerializedFile> loadedFiles)
+        => DiscoverLive2DModelsAsync(loadedFiles, CancellationToken.None);
+
+    public async Task<IReadOnlyList<Live2DLoadedModelBundle>?> DiscoverLive2DModelsAsync(
+        IReadOnlyList<SerializedFile> loadedFiles,
+        CancellationToken cancellationToken)
     {
         if (loadedFiles.Count == 0)
         {
@@ -76,7 +81,12 @@ internal sealed class Live2DAndEditPreviewCoordinator
         _host.UpdateStatus("Discovering Live2D models for interactive preview...");
         try
         {
-            var models = await Task.Run(() => Live2DPreviewDiscoveryService.DiscoverModels(loadedFiles));
+            cancellationToken.ThrowIfCancellationRequested();
+            var models = await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Live2DPreviewDiscoveryService.DiscoverModels(loadedFiles);
+            }, cancellationToken);
             if (models.Count == 0)
             {
                 const string msg = "No Live2D Cubism (.moc3 / CubismMoc) models were found in the loaded files.";
@@ -86,6 +96,10 @@ internal sealed class Live2DAndEditPreviewCoordinator
             }
 
             return models;
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
         }
         catch (Exception ex)
         {
@@ -208,7 +222,10 @@ internal sealed class Live2DAndEditPreviewCoordinator
         return true;
     }
 
-    public async Task ExportLive2DModelsAsync()
+    public Task ExportLive2DModelsAsync()
+        => ExportLive2DModelsAsync(CancellationToken.None);
+
+    public async Task ExportLive2DModelsAsync(CancellationToken cancellationToken)
     {
         var loadedFiles = _host.AssetsManager.assetsFileList.ToList();
         if (loadedFiles.Count == 0)
@@ -220,7 +237,7 @@ internal sealed class Live2DAndEditPreviewCoordinator
         }
 
         var savePath = await _host.PickExportFolderAsync("Select folder to export Live2D models (Cubism 3/4/5)");
-        if (string.IsNullOrWhiteSpace(savePath))
+        if (string.IsNullOrWhiteSpace(savePath) || cancellationToken.IsCancellationRequested)
         {
             return;
         }
@@ -231,7 +248,7 @@ internal sealed class Live2DAndEditPreviewCoordinator
         try
         {
             var summary = await Task.Run(() =>
-                Live2DExportUseCases.ExportModels(loadedFiles, savePath, CancellationToken.None));
+                Live2DExportUseCases.ExportModels(loadedFiles, savePath, cancellationToken), cancellationToken);
 
             _host.UpdateStatus(summary.StatusMessage);
 
@@ -247,6 +264,10 @@ internal sealed class Live2DAndEditPreviewCoordinator
             {
                 _host.OpenFolder(savePath);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            _host.UpdateStatus("Live2D export cancelled.");
         }
         catch (Exception ex)
         {
@@ -360,10 +381,11 @@ internal sealed class Live2DAndEditPreviewCoordinator
         AssetItem item,
         string sourcePath,
         string? serializedEntryName,
-        string replacementPath)
+        string replacementPath,
+        CancellationToken cancellationToken = default)
     {
         var outputRoot = await _host.PickExportFolderAsync("Select destination folder for verified Mesh edited copy (original file is never modified)");
-        if (string.IsNullOrWhiteSpace(outputRoot))
+        if (string.IsNullOrWhiteSpace(outputRoot) || cancellationToken.IsCancellationRequested)
         {
             return;
         }
@@ -386,9 +408,9 @@ internal sealed class Live2DAndEditPreviewCoordinator
                 writeToStreamedResS: null,
                 compression: null,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None,
+                cancellationToken: cancellationToken,
                 projectRoot: projectRoot,
-                assetName: item.Name));
+                assetName: item.Name), cancellationToken);
 
             string kind = ModdingCoordinator.FormatEditedContainerKindLabel(
                 result.IsUnityFsBundle,
@@ -530,10 +552,11 @@ internal sealed class Live2DAndEditPreviewCoordinator
         AssetItem item,
         string sourcePath,
         string? serializedEntryName,
-        string replacementPath)
+        string replacementPath,
+        CancellationToken cancellationToken = default)
     {
         var outputRoot = await _host.PickExportFolderAsync("Select destination folder for verified edited copy (original file is never modified)");
-        if (string.IsNullOrWhiteSpace(outputRoot))
+        if (string.IsNullOrWhiteSpace(outputRoot) || cancellationToken.IsCancellationRequested)
         {
             return;
         }
@@ -551,11 +574,11 @@ internal sealed class Live2DAndEditPreviewCoordinator
                 item.PathID,
                 replacementPath,
                 outputRoot,
-                CancellationToken.None,
+                cancellationToken,
                 compression: null,
                 catalogPath: catalogPath,
                 projectRoot: projectRoot,
-                assetName: item.Name));
+                assetName: item.Name), cancellationToken);
 
             string kind = ModdingCoordinator.FormatEditedContainerKindLabel(
                 result.IsUnityFsBundle,
@@ -696,10 +719,11 @@ internal sealed class Live2DAndEditPreviewCoordinator
         AssetItem item,
         string sourcePath,
         string? serializedEntryName,
-        string replacementPath)
+        string replacementPath,
+        CancellationToken cancellationToken = default)
     {
         var outputRoot = await _host.PickExportFolderAsync("Select destination folder for verified Texture2D edited copy (original file is never modified)");
-        if (string.IsNullOrWhiteSpace(outputRoot))
+        if (string.IsNullOrWhiteSpace(outputRoot) || cancellationToken.IsCancellationRequested)
         {
             return;
         }
@@ -721,9 +745,9 @@ internal sealed class Live2DAndEditPreviewCoordinator
                 writeToStreamedResS: null,
                 compression: null,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None,
+                cancellationToken: cancellationToken,
                 projectRoot: projectRoot,
-                assetName: item.Name));
+                assetName: item.Name), cancellationToken);
 
             string kind = ModdingCoordinator.FormatEditedContainerKindLabel(
                 result.IsUnityFsBundle,
@@ -899,10 +923,11 @@ internal sealed class Live2DAndEditPreviewCoordinator
         AssetItem item,
         string sourcePath,
         string? serializedEntryName,
-        IReadOnlyList<MonoBehaviourFieldPatch> patches)
+        IReadOnlyList<MonoBehaviourFieldPatch> patches,
+        CancellationToken cancellationToken = default)
     {
         var outputRoot = await _host.PickExportFolderAsync("Select destination folder for verified MonoBehaviour edited copy (original file is never modified)");
-        if (string.IsNullOrWhiteSpace(outputRoot))
+        if (string.IsNullOrWhiteSpace(outputRoot) || cancellationToken.IsCancellationRequested)
         {
             return;
         }
@@ -922,9 +947,9 @@ internal sealed class Live2DAndEditPreviewCoordinator
                 outputRoot,
                 compression: null,
                 catalogPath: catalogPath,
-                cancellationToken: CancellationToken.None,
+                cancellationToken: cancellationToken,
                 projectRoot: projectRoot,
-                assetName: item.Name));
+                assetName: item.Name), cancellationToken);
 
             string kind = ModdingCoordinator.FormatEditedContainerKindLabel(
                 result.IsUnityFsBundle,

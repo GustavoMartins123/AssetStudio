@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services.Audio;
 using FFmpegVideoPlayer.Core;
 
@@ -713,14 +714,34 @@ namespace AssetStudio.Avalonia.Services
         /// file and opens it with the first backend that can handle it, falling back down the ordered factory list.
         /// A newer <see cref="LoadAsync"/> or <see cref="Reset"/> cancels this one; stale results are disposed and deleted.
         /// </summary>
-        public async Task<AudioPreviewResult> LoadAsync(string assetId, Func<CancellationToken, AudioPreviewSource?> prepareSource)
+        public Task<AudioPreviewResult> LoadAsync(string assetId, Func<CancellationToken, AudioPreviewSource?> prepareSource)
+            => LoadAsync(
+                assetId,
+                prepareSource,
+                ExecutionContextToken.Empty,
+                readCurrentContext: null,
+                externalCancellationToken: default);
+
+        public async Task<AudioPreviewResult> LoadAsync(
+            string assetId,
+            Func<CancellationToken, AudioPreviewSource?> prepareSource,
+            ExecutionContextToken executionContext,
+            Func<ExecutionContextToken>? readCurrentContext = null,
+            CancellationToken externalCancellationToken = default)
         {
             ArgumentNullException.ThrowIfNull(prepareSource);
             ObjectDisposedException.ThrowIf(_disposed, this);
 
+            if (!IsExecutionContextCurrent(executionContext, readCurrentContext, externalCancellationToken))
+            {
+                return AudioPreviewResult.Cancelled;
+            }
+
             Reset();
 
-            var loadCts = new CancellationTokenSource();
+            var loadCts = externalCancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken)
+                : new CancellationTokenSource();
             long session;
             lock (_gate)
             {
@@ -738,8 +759,18 @@ namespace AssetStudio.Avalonia.Services
                 var prepared = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
+                    if (!IsExecutionContextCurrent(executionContext, readCurrentContext, token))
+                    {
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                    }
+
                     var source = prepareSource(token);
                     token.ThrowIfCancellationRequested();
+                    if (!IsExecutionContextCurrent(executionContext, readCurrentContext, token))
+                    {
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
+                    }
+
                     if (source == null)
                     {
                         return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
@@ -768,10 +799,11 @@ namespace AssetStudio.Avalonia.Services
                         throw;
                     }
 
-                    if (token.IsCancellationRequested)
+                    if (token.IsCancellationRequested || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                     {
                         MediaTempFiles.TryDeleteNow(path);
                         token.ThrowIfCancellationRequested();
+                        return (Media: (AudioPreviewMedia?)null, OwnsTempFile: false);
                     }
 
                     return (
@@ -782,7 +814,7 @@ namespace AssetStudio.Avalonia.Services
                 var media = prepared.Media;
                 var ownsTempFile = prepared.OwnsTempFile;
                 orphanTempPath = ownsTempFile ? media?.FilePath : null;
-                if (!IsCurrent(session, token))
+                if (!IsCurrent(session, token) || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                 {
                     return AudioPreviewResult.Cancelled;
                 }
@@ -794,7 +826,8 @@ namespace AssetStudio.Avalonia.Services
 
                 lock (_gate)
                 {
-                    if (session != Interlocked.Read(ref _sessionId))
+                    if (session != Interlocked.Read(ref _sessionId)
+                        || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                     {
                         return AudioPreviewResult.Cancelled;
                     }
@@ -843,7 +876,7 @@ namespace AssetStudio.Avalonia.Services
                         loaded = false;
                     }
 
-                    if (!IsCurrent(session, token))
+                    if (!IsCurrent(session, token) || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                     {
                         return AudioPreviewResult.Cancelled;
                     }
@@ -858,7 +891,8 @@ namespace AssetStudio.Avalonia.Services
                     var adopted = candidate;
                     lock (_gate)
                     {
-                        if (session != Interlocked.Read(ref _sessionId))
+                        if (session != Interlocked.Read(ref _sessionId)
+                            || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                         {
                             return AudioPreviewResult.Cancelled;
                         }
@@ -915,11 +949,27 @@ namespace AssetStudio.Avalonia.Services
         }
 
         /// <summary>Rewinds and starts the active backend. Superseded calls report <see cref="AudioPreviewResultStatus.Cancelled"/>.</summary>
-        public async Task<AudioPreviewResult> PlayFromStartAsync()
+        public Task<AudioPreviewResult> PlayFromStartAsync()
+            => PlayFromStartAsync(
+                ExecutionContextToken.Empty,
+                readCurrentContext: null,
+                externalCancellationToken: default);
+
+        public async Task<AudioPreviewResult> PlayFromStartAsync(
+            ExecutionContextToken executionContext,
+            Func<ExecutionContextToken>? readCurrentContext = null,
+            CancellationToken externalCancellationToken = default)
         {
+            if (!IsExecutionContextCurrent(executionContext, readCurrentContext, externalCancellationToken))
+            {
+                return AudioPreviewResult.Cancelled;
+            }
+
             IAudioPreviewBackend? backend;
             long session;
-            var playCts = new CancellationTokenSource();
+            var playCts = externalCancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken)
+                : new CancellationTokenSource();
             CancellationTokenSource? previous;
             lock (_gate)
             {
@@ -955,7 +1005,9 @@ namespace AssetStudio.Avalonia.Services
                     started = false;
                 }
 
-                if (token.IsCancellationRequested || !IsCurrentBackend(session, backend))
+                if (token.IsCancellationRequested
+                    || !IsCurrentBackend(session, backend)
+                    || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                 {
                     return AudioPreviewResult.Cancelled;
                 }
@@ -1122,6 +1174,26 @@ namespace AssetStudio.Avalonia.Services
         private bool IsCurrent(long session, CancellationToken token)
         {
             return !token.IsCancellationRequested && session == Interlocked.Read(ref _sessionId);
+        }
+
+        private static bool IsExecutionContextCurrent(
+            ExecutionContextToken executionContext,
+            Func<ExecutionContextToken>? readCurrentContext,
+            CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            if (readCurrentContext == null || executionContext.IsEmpty)
+            {
+                return true;
+            }
+
+            return executionContext.HasTab
+                ? ExecutionContextValidator.IsTabCurrent(executionContext, readCurrentContext, cancellationToken)
+                : ExecutionContextValidator.IsSessionCurrent(executionContext, readCurrentContext, cancellationToken);
         }
 
         private bool IsCurrentBackend(long session, IAudioPreviewBackend backend)
@@ -1646,8 +1718,12 @@ namespace AssetStudio.Avalonia.Services
                         ok = player.Open(path) && player.AudioPlayer != null;
                     }
                 }
-                catch
+                catch (Exception ex)
                 {
+                    if (Volatile.Read(ref handle.State) == 0 && !cancellationToken.IsCancellationRequested)
+                    {
+                        Logger.Debug($"FFmpeg audio backend failed to open '{path}': {ex.Message}");
+                    }
                     ok = false;
                 }
 
@@ -1701,7 +1777,7 @@ namespace AssetStudio.Avalonia.Services
             var previousState = Interlocked.Exchange(ref handle.State, 2);
             if (previousState == 1)
             {
-                ThreadPool.QueueUserWorkItem(static state => DisposePlayerQuietly((FFmpegMediaPlayer)state!), handle.Player);
+                DisposePlayerInBackground(handle.Player);
             }
         }
 
@@ -1712,7 +1788,17 @@ namespace AssetStudio.Avalonia.Services
                 return;
             }
 
-            ThreadPool.QueueUserWorkItem(static state => DisposePlayerQuietly((FFmpegMediaPlayer)state!), player);
+            ThreadPool.QueueUserWorkItem(static state =>
+            {
+                try
+                {
+                    DisposePlayerQuietly((FFmpegMediaPlayer)state!);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Unexpected fault during background FFmpeg audio disposal: {ex.Message}");
+                }
+            }, player);
         }
 
         private static void DisposePlayerQuietly(FFmpegMediaPlayer player)

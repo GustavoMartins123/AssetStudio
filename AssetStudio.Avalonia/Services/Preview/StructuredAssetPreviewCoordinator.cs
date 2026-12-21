@@ -111,8 +111,81 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
     private readonly ScriptViewerService _scriptViewerService = new();
     private readonly AssemblyExplorerService _assemblyExplorerService = new();
     private readonly CSharpProjectExporterService _csharpProjectExporter = new();
+    private sealed class InspectorCtsHolder
+    {
+        private readonly CancellationTokenSource _cts = new();
+        private int _refCount;
+
+        public InspectorCtsHolder(int initialRefCount)
+        {
+            _refCount = initialRefCount;
+        }
+
+        public CancellationTokenSource Cts => _cts;
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                var current = Volatile.Read(ref _refCount);
+                if (current <= 0)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref _refCount, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public void Cancel()
+        {
+            try
+            {
+                _cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public void Release()
+        {
+            if (Interlocked.Decrement(ref _refCount) == 0)
+            {
+                try
+                {
+                    _cts.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+    }
+
+    private readonly struct InspectorTokenLease : IDisposable
+    {
+        private readonly InspectorCtsHolder? _holder;
+
+        public InspectorTokenLease(InspectorCtsHolder? holder, CancellationToken token)
+        {
+            _holder = holder;
+            Token = token;
+        }
+
+        public CancellationToken Token { get; }
+
+        public void Dispose()
+        {
+            _holder?.Release();
+        }
+    }
+
     private readonly object _structuredInspectorCtsLock = new();
-    private CancellationTokenSource? _structuredInspectorLoadCts;
+    private InspectorCtsHolder? _structuredInspectorLoadHolder;
     private string? _customScriptsDirectory;
     private string? _lastLoadedAssemblyDirectory;
     private string? _assemblyExplorerLoadedSourceKey;
@@ -1449,23 +1522,74 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
 
     public CancellationToken BeginStructuredInspectorLoad()
     {
-        var nextCts = new CancellationTokenSource();
-        CancellationTokenSource? previousCts;
+        var nextHolder = new InspectorCtsHolder(initialRefCount: 1);
+        InspectorCtsHolder? previousHolder;
         lock (_structuredInspectorCtsLock)
         {
-            previousCts = _structuredInspectorLoadCts;
-            _structuredInspectorLoadCts = nextCts;
+            previousHolder = _structuredInspectorLoadHolder;
+            _structuredInspectorLoadHolder = nextHolder;
         }
 
-        CancelAndDisposeCts(previousCts);
-        return nextCts.Token;
+        if (previousHolder != null)
+        {
+            previousHolder.Cancel();
+            previousHolder.Release();
+        }
+
+        return nextHolder.Cts.Token;
     }
 
     public CancellationToken GetCurrentStructuredInspectorToken()
     {
         lock (_structuredInspectorCtsLock)
         {
-            return _structuredInspectorLoadCts?.Token ?? CancellationToken.None;
+            var holder = _structuredInspectorLoadHolder;
+            if (holder == null)
+            {
+                return CancellationToken.None;
+            }
+
+            return holder.Cts.IsCancellationRequested
+                ? new CancellationToken(canceled: true)
+                : holder.Cts.Token;
+        }
+    }
+
+    private InspectorTokenLease BeginStructuredInspectorLoadLease()
+    {
+        var nextHolder = new InspectorCtsHolder(initialRefCount: 2);
+        InspectorCtsHolder? previousHolder;
+        lock (_structuredInspectorCtsLock)
+        {
+            previousHolder = _structuredInspectorLoadHolder;
+            _structuredInspectorLoadHolder = nextHolder;
+        }
+
+        if (previousHolder != null)
+        {
+            previousHolder.Cancel();
+            previousHolder.Release();
+        }
+
+        return new InspectorTokenLease(nextHolder, nextHolder.Cts.Token);
+    }
+
+    private InspectorTokenLease AcquireStructuredInspectorTokenLease()
+    {
+        lock (_structuredInspectorCtsLock)
+        {
+            var holder = _structuredInspectorLoadHolder;
+            if (holder == null)
+            {
+                return new InspectorTokenLease(null, CancellationToken.None);
+            }
+
+            if (holder.Cts.IsCancellationRequested || !holder.TryAddRef())
+            {
+                return new InspectorTokenLease(null, new CancellationToken(canceled: true));
+            }
+
+            return new InspectorTokenLease(holder, holder.Cts.Token);
         }
     }
 
@@ -1483,7 +1607,8 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
             return null;
         }
 
-        var token = BeginStructuredInspectorLoad();
+        using var tokenLease = BeginStructuredInspectorLoadLease();
+        var token = tokenLease.Token;
         _host.PrioritizeUserInteraction();
         var scanResultSnapshot = _host.GetCurrentScanResult();
         var folderPath = _host.GetCurrentCacheFolderPath();
@@ -1616,7 +1741,12 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
             return null;
         }
 
-        var token = GetCurrentStructuredInspectorToken();
+        using var tokenLease = AcquireStructuredInspectorTokenLease();
+        var token = tokenLease.Token;
+        if (token.IsCancellationRequested)
+        {
+            return null;
+        }
         var targetObj = await ResolveReferenceItemForInspectorAsync(referenceItem, token);
         if (targetObj == null || token.IsCancellationRequested || _host.IsClosingOrClosed())
         {
@@ -1920,34 +2050,19 @@ public sealed class StructuredAssetPreviewCoordinator : IDisposable
         previewSession.AssemblyExplorerCoordinator.CancelCurrent();
         previewSession.ScriptUsageCoordinator.CancelCurrent();
 
-        CancellationTokenSource? inspectorCts;
+        InspectorCtsHolder? inspectorHolder;
         lock (_structuredInspectorCtsLock)
         {
-            inspectorCts = _structuredInspectorLoadCts;
-            _structuredInspectorLoadCts = null;
+            inspectorHolder = _structuredInspectorLoadHolder;
+            _structuredInspectorLoadHolder = null;
         }
 
-        CancelAndDisposeCts(inspectorCts);
+        if (inspectorHolder != null)
+        {
+            inspectorHolder.Cancel();
+            inspectorHolder.Release();
+        }
+
         _scriptViewerService.Dispose();
-    }
-
-    private static void CancelAndDisposeCts(CancellationTokenSource? cts)
-    {
-        if (cts == null)
-        {
-            return;
-        }
-
-        try
-        {
-            cts.Cancel();
-        }
-        catch
-        {
-        }
-        finally
-        {
-            cts.Dispose();
-        }
     }
 }

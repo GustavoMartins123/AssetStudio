@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -36,8 +37,24 @@ namespace AssetStudio.Avalonia.Controls
             public volatile bool IsPlayTransitionPending;
             public volatile bool IsPauseTransitionPending;
             public volatile bool IsStopTransitionPending;
+            public long LatestPlayCommandSeq;
+            public long LatestPauseCommandSeq;
             public Task? PendingStopTask;
         }
+
+        private enum PlayerCommandKind
+        {
+            Play,
+            Pause,
+            Stop,
+            Seek
+        }
+
+        private readonly record struct PlayerCommand(
+            PlayerCommandKind Kind,
+            PlayerHandle Handle,
+            long Sequence,
+            TaskCompletionSource? Completion);
 
         internal sealed class HandleGenerationSlot<THandle> where THandle : class
         {
@@ -50,24 +67,30 @@ namespace AssetStudio.Avalonia.Controls
 
             public long BeginNextGeneration(out THandle? previousHandle, Action? onReset = null)
             {
+                long nextGeneration;
                 lock (_gate)
                 {
                     previousHandle = _activeHandle;
                     _activeHandle = null;
-                    onReset?.Invoke();
-                    return ++_generation;
+                    nextGeneration = ++_generation;
                 }
+
+                onReset?.Invoke();
+                return nextGeneration;
             }
 
             public long AdvanceGenerationAndDetach(out THandle? previousHandle, Action? onDetached = null)
             {
+                long nextGeneration;
                 lock (_gate)
                 {
                     previousHandle = _activeHandle;
                     _activeHandle = null;
-                    onDetached?.Invoke();
-                    return ++_generation;
+                    nextGeneration = ++_generation;
                 }
+
+                onDetached?.Invoke();
+                return nextGeneration;
             }
 
             public bool TryInstallOpeningHandle(
@@ -97,6 +120,7 @@ namespace AssetStudio.Avalonia.Controls
                 Func<THandle, bool> tryMarkOpen,
                 Action? onCommitted = null)
             {
+                bool committed;
                 lock (_gate)
                 {
                     if (cancellationToken.IsCancellationRequested
@@ -108,12 +132,20 @@ namespace AssetStudio.Avalonia.Controls
                         {
                             _activeHandle = null;
                         }
-                        return false;
+                        committed = false;
                     }
-
-                    onCommitted?.Invoke();
-                    return true;
+                    else
+                    {
+                        committed = true;
+                    }
                 }
+
+                if (committed)
+                {
+                    onCommitted?.Invoke();
+                }
+
+                return committed;
             }
 
             public bool DetachIfActive(THandle handle)
@@ -132,6 +164,15 @@ namespace AssetStudio.Avalonia.Controls
 
         private readonly VideoPlaybackTimelineTracker _timeline = new();
         private readonly HandleGenerationSlot<PlayerHandle> _handleSlot = new();
+        private readonly object _mediaStateLock = new();
+        private readonly object _commandLock = new();
+        private readonly Queue<PlayerCommand> _commandQueue = new();
+        private readonly object _openCtsLock = new();
+        private CancellationTokenSource? _openCts;
+        private long _commandSequence;
+        private int _commandPumpRunning;
+        private bool _lastEnqueuedWasSeek;
+        private PlayerHandle? _lastEnqueuedSeekHandle;
         private IVideoRenderer? _videoRenderer;
         private Border? _videoBorder;
         private string? _currentMediaPath;
@@ -144,7 +185,6 @@ namespace AssetStudio.Avalonia.Controls
         private bool _frameRenderErrorLogged;
         private float _pendingSeekPercent = float.NaN;
         private long _pendingSeekGeneration;
-        private int _seekWorkerRunning;
 
         public static readonly StyledProperty<int> VolumeProperty =
             AvaloniaProperty.Register<VideoPlayerControl, int>(nameof(Volume), defaultValue: 100);
@@ -735,16 +775,33 @@ namespace AssetStudio.Avalonia.Controls
             }
         }
 
-        private long BeginOpenGeneration()
+        private long BeginOpenGeneration(CancellationToken externalToken, out CancellationTokenSource ownedOpenCts)
         {
             _frameRenderErrorLogged = false;
             Volatile.Write(ref _pendingSeekPercent, float.NaN);
             _timeline.Reset(0L);
+            ClearQueuedCommands();
+
+            ownedOpenCts = externalToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(externalToken)
+                : new CancellationTokenSource();
+
+            CancellationTokenSource? previousOpenCts;
+            lock (_openCtsLock)
+            {
+                previousOpenCts = _openCts;
+                _openCts = ownedOpenCts;
+            }
+
+            CancelCtsOnly(previousOpenCts);
 
             var expectedGeneration = _handleSlot.BeginNextGeneration(out var oldHandle, onReset: () =>
             {
-                _hasMediaLoaded = false;
-                _currentMediaPath = null;
+                lock (_mediaStateLock)
+                {
+                    _hasMediaLoaded = false;
+                    _currentMediaPath = null;
+                }
             });
             if (oldHandle != null)
             {
@@ -754,15 +811,70 @@ namespace AssetStudio.Avalonia.Controls
             return expectedGeneration;
         }
 
-        public Task<bool> OpenAsync(string path, CancellationToken cancellationToken = default)
+        private void CancelOpenGeneration()
+        {
+            CancellationTokenSource? previousOpenCts;
+            lock (_openCtsLock)
+            {
+                previousOpenCts = _openCts;
+                _openCts = null;
+            }
+
+            CancelCtsOnly(previousOpenCts);
+        }
+
+        private void ReleaseOpenCts(CancellationTokenSource openCts)
+        {
+            lock (_openCtsLock)
+            {
+                if (ReferenceEquals(_openCts, openCts))
+                {
+                    _openCts = null;
+                }
+            }
+
+            try
+            {
+                openCts.Dispose();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private static void CancelCtsOnly(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+            {
+                return;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public async Task<bool> OpenAsync(string path, CancellationToken cancellationToken = default)
         {
             if (string.IsNullOrWhiteSpace(path) || cancellationToken.IsCancellationRequested)
             {
-                return Task.FromResult(false);
+                return false;
             }
 
-            var expectedGeneration = BeginOpenGeneration();
-            return Task.Run(() => OpenCore(path, expectedGeneration, cancellationToken), cancellationToken);
+            var expectedGeneration = BeginOpenGeneration(cancellationToken, out var openCts);
+            try
+            {
+                var openToken = openCts.Token;
+                return await Task.Run(() => OpenCore(path, expectedGeneration, openToken), openToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                ReleaseOpenCts(openCts);
+            }
         }
 
         public void Open(string path)
@@ -772,8 +884,21 @@ namespace AssetStudio.Avalonia.Controls
                 return;
             }
 
-            var expectedGeneration = BeginOpenGeneration();
-            _ = OpenCore(path, expectedGeneration, CancellationToken.None);
+            var expectedGeneration = BeginOpenGeneration(CancellationToken.None, out var openCts);
+            var openToken = openCts.Token;
+            AsyncTaskObserver.Observe(
+                Task.Run(() =>
+                {
+                    try
+                    {
+                        OpenCore(path, expectedGeneration, openToken);
+                    }
+                    finally
+                    {
+                        ReleaseOpenCts(openCts);
+                    }
+                }),
+                "VideoPlayerControl.Open");
         }
 
         private bool OpenCore(string path, long expectedGeneration, CancellationToken cancellationToken)
@@ -850,8 +975,16 @@ namespace AssetStudio.Avalonia.Controls
                 static h => Interlocked.CompareExchange(ref h.State, 1, 0) == 0,
                 onCommitted: () =>
                 {
-                    _currentMediaPath = path;
-                    _hasMediaLoaded = true;
+                    lock (_mediaStateLock)
+                    {
+                        if (_handleSlot.CurrentGeneration == expectedGeneration
+                            && ReferenceEquals(_handleSlot.ActiveHandle, handle)
+                            && Volatile.Read(ref handle.State) == 1)
+                        {
+                            _currentMediaPath = path;
+                            _hasMediaLoaded = true;
+                        }
+                    }
                 });
             if (!committed)
             {
@@ -898,40 +1031,11 @@ namespace AssetStudio.Avalonia.Controls
                 return;
             }
 
+            var seq = Interlocked.Increment(ref _commandSequence);
+            Volatile.Write(ref handle.LatestPlayCommandSeq, seq);
             handle.IsPauseTransitionPending = false;
             handle.IsPlayTransitionPending = true;
-            var pendingStop = Volatile.Read(ref handle.PendingStopTask);
-
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    if (pendingStop != null && !pendingStop.IsCompleted)
-                    {
-                        try
-                        {
-                            pendingStop.Wait(500);
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    if (Volatile.Read(ref handle.State) == 1)
-                    {
-                        handle.IsStopTransitionPending = false;
-                        handle.Player.Play();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Debug($"Error starting video playback: {ex.Message}");
-                }
-                finally
-                {
-                    handle.IsPlayTransitionPending = false;
-                }
-            });
+            EnqueueCommand(new PlayerCommand(PlayerCommandKind.Play, handle, seq, Completion: null));
         }
 
         public void Pause()
@@ -942,27 +1046,11 @@ namespace AssetStudio.Avalonia.Controls
                 return;
             }
 
+            var seq = Interlocked.Increment(ref _commandSequence);
+            Volatile.Write(ref handle.LatestPauseCommandSeq, seq);
             handle.IsPlayTransitionPending = false;
             handle.IsPauseTransitionPending = true;
-
-            _ = Task.Run(() =>
-            {
-                try
-                {
-                    if (Volatile.Read(ref handle.State) == 1)
-                    {
-                        handle.Player.Pause();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Logger.Debug($"Error pausing video playback: {ex.Message}");
-                }
-                finally
-                {
-                    handle.IsPauseTransitionPending = false;
-                }
-            });
+            EnqueueCommand(new PlayerCommand(PlayerCommandKind.Pause, handle, seq, Completion: null));
         }
 
         public void Stop()
@@ -971,25 +1059,14 @@ namespace AssetStudio.Avalonia.Controls
             var handle = _handleSlot.ActiveHandle;
             if (handle != null && Volatile.Read(ref handle.State) == 1)
             {
+                var seq = Interlocked.Increment(ref _commandSequence);
                 handle.IsPlayTransitionPending = false;
                 handle.IsPauseTransitionPending = false;
                 handle.IsStopTransitionPending = true;
                 _timeline.OnMediaOpened(handle.Player.Length);
-                var stopTask = SharedTeardownQueue.EnqueueTeardownAsync(() =>
-                {
-                    try
-                    {
-                        if (Volatile.Read(ref handle.State) == 1)
-                        {
-                            VideoPreviewService.SafeStopPlayer(handle.Player);
-                        }
-                    }
-                    finally
-                    {
-                        handle.IsStopTransitionPending = false;
-                    }
-                });
-                Volatile.Write(ref handle.PendingStopTask, stopTask);
+                var stopCompletion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref handle.PendingStopTask, stopCompletion.Task);
+                EnqueueCommand(new PlayerCommand(PlayerCommandKind.Stop, handle, seq, stopCompletion));
             }
             else
             {
@@ -1015,11 +1092,16 @@ namespace AssetStudio.Avalonia.Controls
         {
             Volatile.Write(ref _pendingSeekPercent, float.NaN);
             _timeline.Reset(0L);
+            CancelOpenGeneration();
+            ClearQueuedCommands();
 
             _handleSlot.AdvanceGenerationAndDetach(out var oldHandle, onDetached: () =>
             {
-                _hasMediaLoaded = false;
-                _currentMediaPath = null;
+                lock (_mediaStateLock)
+                {
+                    _hasMediaLoaded = false;
+                    _currentMediaPath = null;
+                }
             });
             ReleaseHandle(oldHandle, onTeardownCompleted);
 
@@ -1069,82 +1151,274 @@ namespace AssetStudio.Avalonia.Controls
 
             Volatile.Write(ref _pendingSeekGeneration, seekGen);
             Volatile.Write(ref _pendingSeekPercent, clamped);
-            if (Interlocked.CompareExchange(ref _seekWorkerRunning, 1, 0) != 0)
+            var seq = Interlocked.Increment(ref _commandSequence);
+            EnqueueCommand(new PlayerCommand(PlayerCommandKind.Seek, handle, seq, Completion: null));
+        }
+
+        private void ClearQueuedCommands()
+        {
+            List<TaskCompletionSource>? completions = null;
+            lock (_commandLock)
+            {
+                while (_commandQueue.Count > 0)
+                {
+                    var cmd = _commandQueue.Dequeue();
+                    if (cmd.Completion != null)
+                    {
+                        (completions ??= new List<TaskCompletionSource>()).Add(cmd.Completion);
+                    }
+                }
+
+                _lastEnqueuedWasSeek = false;
+                _lastEnqueuedSeekHandle = null;
+            }
+
+            if (completions != null)
+            {
+                for (var i = 0; i < completions.Count; i++)
+                {
+                    completions[i].TrySetResult();
+                }
+            }
+        }
+
+        private void EnqueueCommand(PlayerCommand command)
+        {
+            var shouldStart = false;
+            lock (_commandLock)
+            {
+                if (command.Kind == PlayerCommandKind.Seek
+                    && _lastEnqueuedWasSeek
+                    && ReferenceEquals(_lastEnqueuedSeekHandle, command.Handle))
+                {
+                    return;
+                }
+
+                _commandQueue.Enqueue(command);
+                _lastEnqueuedWasSeek = command.Kind == PlayerCommandKind.Seek;
+                _lastEnqueuedSeekHandle = command.Kind == PlayerCommandKind.Seek ? command.Handle : null;
+
+                if (Interlocked.CompareExchange(ref _commandPumpRunning, 1, 0) == 0)
+                {
+                    shouldStart = true;
+                }
+            }
+
+            if (shouldStart)
+            {
+                AsyncTaskObserver.Observe(
+                    Task.Run(ProcessPlayerCommandsAsync),
+                    "VideoPlayerControl.CommandQueue");
+            }
+        }
+
+        private async Task ProcessPlayerCommandsAsync()
+        {
+            try
+            {
+                while (true)
+                {
+                    PlayerCommand command;
+                    lock (_commandLock)
+                    {
+                        if (_commandQueue.Count == 0)
+                        {
+                            _lastEnqueuedWasSeek = false;
+                            _lastEnqueuedSeekHandle = null;
+                            Interlocked.Exchange(ref _commandPumpRunning, 0);
+                            return;
+                        }
+
+                        command = _commandQueue.Dequeue();
+                        if (_commandQueue.Count == 0)
+                        {
+                            _lastEnqueuedWasSeek = false;
+                            _lastEnqueuedSeekHandle = null;
+                        }
+                    }
+
+                    await ExecutePlayerCommandAsync(command).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _commandPumpRunning, 0);
+                var restart = false;
+                lock (_commandLock)
+                {
+                    if (_commandQueue.Count > 0 && Interlocked.CompareExchange(ref _commandPumpRunning, 1, 0) == 0)
+                    {
+                        restart = true;
+                    }
+                }
+
+                if (restart)
+                {
+                    AsyncTaskObserver.Observe(
+                        Task.Run(ProcessPlayerCommandsAsync),
+                        "VideoPlayerControl.CommandQueue");
+                }
+
+                throw;
+            }
+        }
+
+        private async Task ExecutePlayerCommandAsync(PlayerCommand command)
+        {
+            var handle = command.Handle;
+            switch (command.Kind)
+            {
+                case PlayerCommandKind.Play:
+                    try
+                    {
+                        await WaitForPendingStopAsync(handle).ConfigureAwait(false);
+                        if (Volatile.Read(ref handle.State) == 1 && ReferenceEquals(_handleSlot.ActiveHandle, handle))
+                        {
+                            handle.IsStopTransitionPending = false;
+                            handle.Player.Play();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Debug($"Error starting video playback: {ex.Message}");
+                    }
+                    finally
+                    {
+                        if (Volatile.Read(ref handle.LatestPlayCommandSeq) == command.Sequence)
+                        {
+                            handle.IsPlayTransitionPending = false;
+                        }
+                    }
+                    break;
+
+                case PlayerCommandKind.Pause:
+                    try
+                    {
+                        if (Volatile.Read(ref handle.State) == 1 && ReferenceEquals(_handleSlot.ActiveHandle, handle))
+                        {
+                            handle.Player.Pause();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Debug($"Error pausing video playback: {ex.Message}");
+                    }
+                    finally
+                    {
+                        if (Volatile.Read(ref handle.LatestPauseCommandSeq) == command.Sequence)
+                        {
+                            handle.IsPauseTransitionPending = false;
+                        }
+                    }
+                    break;
+
+                case PlayerCommandKind.Stop:
+                    try
+                    {
+                        var stopTask = SharedTeardownQueue.EnqueueTeardownAsync(() =>
+                        {
+                            try
+                            {
+                                if (Volatile.Read(ref handle.State) == 1)
+                                {
+                                    VideoPreviewService.SafeStopPlayer(handle.Player);
+                                }
+                            }
+                            finally
+                            {
+                                handle.IsStopTransitionPending = false;
+                            }
+                        });
+                        try
+                        {
+                            await stopTask.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                    }
+                    finally
+                    {
+                        command.Completion?.TrySetResult();
+                    }
+                    break;
+
+                case PlayerCommandKind.Seek:
+                    var target = Interlocked.Exchange(ref _pendingSeekPercent, float.NaN);
+                    if (float.IsNaN(target))
+                    {
+                        break;
+                    }
+
+                    var currentSeekGen = Volatile.Read(ref _pendingSeekGeneration);
+                    if (!ReferenceEquals(_handleSlot.ActiveHandle, handle) || Volatile.Read(ref handle.State) != 1)
+                    {
+                        break;
+                    }
+
+                    await WaitForPendingStopAsync(handle).ConfigureAwait(false);
+                    if (!ReferenceEquals(_handleSlot.ActiveHandle, handle) || Volatile.Read(ref handle.State) != 1)
+                    {
+                        break;
+                    }
+
+                    try
+                    {
+                        handle.IsStopTransitionPending = false;
+                        VideoPreviewService.SafeSeekPlayer(handle.Player, target);
+
+                        // Post FIFO seek barrier BEFORE ShowFrameAtCurrentPosition so all stale pre-seek frames
+                        // already queued on the UI dispatcher are drained before the barrier opens, while the
+                        // seeked paused frame (or first post-seek playback frame) arrives after the barrier.
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            _timeline.MarkSeekBarrierReached(currentSeekGen, Environment.TickCount64);
+                        });
+
+                        if (!handle.Player.IsPlaying
+                            && !handle.IsPlayTransitionPending
+                            && Volatile.Read(ref handle.State) == 1)
+                        {
+                            handle.Player.ShowFrameAtCurrentPosition();
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Debug($"Error seeking video player: {ex.Message}");
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            _timeline.MarkSeekBarrierReached(currentSeekGen, Environment.TickCount64);
+                        });
+                    }
+                    break;
+            }
+        }
+
+        private static async Task WaitForPendingStopAsync(PlayerHandle handle)
+        {
+            var pendingStop = Volatile.Read(ref handle.PendingStopTask);
+            if (pendingStop == null || pendingStop.IsCompleted)
             {
                 return;
             }
 
-            _ = Task.Run(() =>
+            try
             {
-                try
-                {
-                    while (true)
-                    {
-                        var target = Interlocked.Exchange(ref _pendingSeekPercent, float.NaN);
-                        if (float.IsNaN(target))
-                        {
-                            break;
-                        }
-
-                        var currentSeekGen = Volatile.Read(ref _pendingSeekGeneration);
-                        var currentHandle = _handleSlot.ActiveHandle;
-                        if (currentHandle == null || Volatile.Read(ref currentHandle.State) != 1)
-                        {
-                            break;
-                        }
-
-                        var pendingStop = Volatile.Read(ref currentHandle.PendingStopTask);
-                        if (pendingStop != null && !pendingStop.IsCompleted)
-                        {
-                            try
-                            {
-                                pendingStop.Wait(500);
-                            }
-                            catch
-                            {
-                            }
-                        }
-
-                        if (Volatile.Read(ref currentHandle.State) != 1)
-                        {
-                            break;
-                        }
-
-                        try
-                        {
-                            currentHandle.IsStopTransitionPending = false;
-                            VideoPreviewService.SafeSeekPlayer(currentHandle.Player, target);
-
-                            // Post FIFO seek barrier BEFORE ShowFrameAtCurrentPosition so all stale pre-seek frames
-                            // already queued on the UI dispatcher are drained before the barrier opens, while the
-                            // seeked paused frame (or first post-seek playback frame) arrives after the barrier.
-                            Dispatcher.UIThread.Post(() =>
-                            {
-                                _timeline.MarkSeekBarrierReached(currentSeekGen, Environment.TickCount64);
-                            });
-
-                            if (!currentHandle.Player.IsPlaying
-                                && !currentHandle.IsPlayTransitionPending
-                                && Volatile.Read(ref currentHandle.State) == 1)
-                            {
-                                currentHandle.Player.ShowFrameAtCurrentPosition();
-                            }
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Debug($"Error seeking video player: {ex.Message}");
-                            Dispatcher.UIThread.Post(() =>
-                            {
-                                _timeline.MarkSeekBarrierReached(currentSeekGen, Environment.TickCount64);
-                            });
-                        }
-                    }
-                }
-                finally
-                {
-                    Interlocked.Exchange(ref _seekWorkerRunning, 0);
-                }
-            });
+                await pendingStop.WaitAsync(TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception ex)
+            {
+                Logger.Debug($"Error awaiting pending video stop transition: {ex.Message}");
+            }
         }
 
         public void ToggleMute()

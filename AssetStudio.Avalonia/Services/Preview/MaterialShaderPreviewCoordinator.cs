@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.ViewModels;
@@ -116,11 +117,42 @@ internal sealed class MaterialShaderPreviewCoordinator
         Action<string, string, bool> showErrorOnUi,
         CancellationToken token)
     {
-        _ = Task.Run(() =>
+        StartMaterialPreview(
+            material,
+            forceInteractivePbrForLiveEdit,
+            host,
+            isRequestCurrent,
+            isAssetSelected,
+            dispatchToUi,
+            openShaderPreviewOnUi,
+            applyFallbackOnUi,
+            showErrorOnUi,
+            ExecutionContextToken.Empty,
+            readCurrentExecutionContext: null,
+            token);
+    }
+
+    internal void StartMaterialPreview(
+        Material material,
+        bool forceInteractivePbrForLiveEdit,
+        MaterialPreviewHostCallbacks host,
+        Func<bool> isRequestCurrent,
+        Func<bool> isAssetSelected,
+        Action<Action> dispatchToUi,
+        Action<MaterialPreparationResult> openShaderPreviewOnUi,
+        Action<MaterialFallbackPreviewResult> applyFallbackOnUi,
+        Action<string, string, bool> showErrorOnUi,
+        ExecutionContextToken executionContext,
+        Func<ExecutionContextToken>? readCurrentExecutionContext,
+        CancellationToken token)
+    {
+        bool IsStillCurrent() => isRequestCurrent() && IsExecutionContextCurrent(executionContext, readCurrentExecutionContext, token);
+
+        AsyncTaskObserver.Observe(Task.Run(() =>
         {
             try
             {
-                var prepared = PrepareMaterialPreview(material, forceInteractivePbrForLiveEdit, host, isRequestCurrent, token);
+                var prepared = PrepareMaterialPreview(material, forceInteractivePbrForLiveEdit, host, IsStillCurrent, token);
                 if (prepared == null)
                 {
                     return;
@@ -130,7 +162,7 @@ internal sealed class MaterialShaderPreviewCoordinator
                 {
                     dispatchToUi(() =>
                     {
-                        if (isRequestCurrent() && isAssetSelected())
+                        if (IsStillCurrent() && isAssetSelected())
                         {
                             openShaderPreviewOnUi(prepared);
                         }
@@ -144,7 +176,7 @@ internal sealed class MaterialShaderPreviewCoordinator
                     prepared.CachedEntry,
                     d3d11FailureReason: null,
                     host,
-                    isErrorTargetCurrent: () => isRequestCurrent() && isAssetSelected(),
+                    isErrorTargetCurrent: () => IsStillCurrent() && isAssetSelected(),
                     dispatchToUi,
                     applyFallbackOnUi,
                     showErrorOnUi,
@@ -155,9 +187,10 @@ internal sealed class MaterialShaderPreviewCoordinator
             }
             catch (Exception ex)
             {
+                Logger.Warning($"Material preview failed for {material.m_Name}: {ex.Message}");
                 dispatchToUi(() =>
                 {
-                    if (isRequestCurrent() && isAssetSelected())
+                    if (IsStillCurrent() && isAssetSelected())
                     {
                         showErrorOnUi(
                             $"Material: {material.m_Name}\n\n[Error loading material preview: {ex.Message}]",
@@ -166,7 +199,27 @@ internal sealed class MaterialShaderPreviewCoordinator
                     }
                 });
             }
-        }, token);
+        }, token), "MaterialShaderPreviewCoordinator.StartMaterialPreview");
+    }
+
+    private static bool IsExecutionContextCurrent(
+        ExecutionContextToken executionContext,
+        Func<ExecutionContextToken>? readCurrentExecutionContext,
+        CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        if (readCurrentExecutionContext == null || executionContext.IsEmpty)
+        {
+            return true;
+        }
+
+        return executionContext.HasTab
+            ? ExecutionContextValidator.IsTabCurrent(executionContext, readCurrentExecutionContext, cancellationToken)
+            : ExecutionContextValidator.IsSessionCurrent(executionContext, readCurrentExecutionContext, cancellationToken);
     }
 
     internal Action<string>? CreateD3D11MaterialFallbackHandler(
@@ -298,7 +351,7 @@ internal sealed class MaterialShaderPreviewCoordinator
         Action<string, string, bool> showErrorOnUi,
         CancellationToken token)
     {
-        _ = Task.Run(() => ExecuteMaterialFallbackPreview(
+        AsyncTaskObserver.Observe(Task.Run(() => ExecuteMaterialFallbackPreview(
             material,
             previewData,
             cachedEntry,
@@ -308,7 +361,7 @@ internal sealed class MaterialShaderPreviewCoordinator
             dispatchToUi,
             applyFallbackOnUi,
             showErrorOnUi,
-            token), token);
+            token), token), "MaterialShaderPreviewCoordinator.MaterialFallbackPreview");
     }
 
     internal MaterialPreparationResult? PrepareMaterialPreview(
@@ -547,7 +600,7 @@ internal sealed class MaterialShaderPreviewCoordinator
         Action<string, string> applyTextOnUi,
         CancellationToken token)
     {
-        _ = Task.Run(() =>
+        AsyncTaskObserver.Observe(Task.Run(() =>
         {
             try
             {
@@ -576,7 +629,11 @@ internal sealed class MaterialShaderPreviewCoordinator
             catch (OperationCanceledException)
             {
             }
-        }, token);
+            catch (Exception ex)
+            {
+                Logger.Warning($"ShaderLab fallback text preview failed for {shaderName}: {ex.Message}");
+            }
+        }, token), "MaterialShaderPreviewCoordinator.ShaderLabTextFallback");
     }
 
     internal static string BuildShaderLabFallbackReport(
@@ -756,7 +813,7 @@ internal sealed class MaterialShaderPreviewCoordinator
         Action<string> logError,
         CancellationToken token)
     {
-        _ = Task.Run(() =>
+        AsyncTaskObserver.Observe(Task.Run(() =>
         {
             try
             {
@@ -780,7 +837,11 @@ internal sealed class MaterialShaderPreviewCoordinator
             catch (OperationCanceledException)
             {
             }
-        }, token);
+            catch (Exception ex)
+            {
+                logError($"ComputeShader preview dispatch failed for {assetItem.Name}: {ex}");
+            }
+        }, token), "MaterialShaderPreviewCoordinator.ComputeShaderInspection");
     }
 
     internal static async Task CopyComputeShaderTextAsync(
@@ -901,7 +962,18 @@ internal sealed class MaterialShaderPreviewCoordinator
     }
 
     internal static Task WriteComputeShaderFileAsync(string savePath, string content)
-        => File.WriteAllTextAsync(savePath, content, ComputeExportUtf8NoBom);
+        => WriteComputeShaderFileAsync(savePath, content, CancellationToken.None);
+
+    internal static async Task WriteComputeShaderFileAsync(
+        string savePath,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        using var writeLease = await ResourceAccessCoordinator.Shared
+            .AcquireWriteAsync(ResourceAccessCoordinator.ExportFileKey(savePath), cancellationToken)
+            .ConfigureAwait(false);
+        await File.WriteAllTextAsync(savePath, content, ComputeExportUtf8NoBom, cancellationToken).ConfigureAwait(false);
+    }
 
     private void ExecuteMaterialFallbackPreview(
         Material material,
@@ -973,8 +1045,17 @@ internal sealed class MaterialShaderPreviewCoordinator
         MaterialPreviewHostCallbacks host,
         CancellationToken token)
     {
+        IDisposable? readLease = null;
         try
         {
+            var sourcePath = !string.IsNullOrWhiteSpace(material.assetsFile?.originalPath)
+                ? material.assetsFile!.originalPath
+                : material.assetsFile?.fullName;
+            if (!string.IsNullOrWhiteSpace(sourcePath) && File.Exists(sourcePath))
+            {
+                readLease = ResourceAccessCoordinator.Shared.AcquireRead(ResourceAccessCoordinator.FileKey(sourcePath), token);
+            }
+
             host.EnsureDependenciesLoaded(material, token);
         }
         catch (OperationCanceledException)
@@ -984,6 +1065,10 @@ internal sealed class MaterialShaderPreviewCoordinator
         catch (Exception ex)
         {
             Logger.Warning($"Failed to prepare material preview dependencies for {material.m_Name}: {ex.Message}");
+        }
+        finally
+        {
+            readLease?.Dispose();
         }
     }
 
@@ -1209,8 +1294,13 @@ internal sealed class MaterialShaderPreviewCoordinator
             using var result = host.LoadTexturePreviewThumbnail(texture, MaxPbrSecondaryTextureDimension);
             return MaterialPbrTexturePayload.FromSkBitmap(result?.Image);
         }
-        catch
+        catch (OperationCanceledException)
         {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"Failed to decode secondary PBR texture '{texture.m_Name}': {ex.Message}");
             return null;
         }
     }

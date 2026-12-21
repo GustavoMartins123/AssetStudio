@@ -2,8 +2,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using AssetStudio.Avalonia.ViewModels;
 
 namespace AssetStudio.Avalonia.Services.Preview.Pipeline
@@ -367,7 +370,12 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
 
                 try
                 {
-                    // Stage 3: Dependency Loading
+                    // Stage 3: Dependency Loading (shared read leases keep concurrent tabs/projects parallel while blocking writers).
+                    using var dependencyReadLease = await AcquireDependencyReadLeaseAsync(
+                        request,
+                        capabilityContext,
+                        session.CancellationToken).ConfigureAwait(false);
+
                     session.TryTransitionState(PreviewSessionState.LoadingDependencies);
                     session.ReportProgress(3, TotalPipelineSteps, "LoadingDependencies", provider.Descriptor.DisplayName);
                     dependencies = await provider.LoadDependenciesAsync(pipelineContext, session.CancellationToken).ConfigureAwait(false)
@@ -644,7 +652,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
                 FailureMessage: lastFailureMessage ?? "Preview execution failed.");
         }
 
-        private static async Task<PreviewExecutionResult?> TryInProviderRecoveryAsync(
+        private async Task<PreviewExecutionResult?> TryInProviderRecoveryAsync(
             PreviewSession session,
             PreviewPipelineContext pipelineContext,
             IPreviewProvider provider,
@@ -756,7 +764,7 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
         }
 
-        private static async Task RunIncrementalUpdatesStageAsync(
+        private async Task RunIncrementalUpdatesStageAsync(
             PreviewSession session,
             PreviewPipelineContext pipelineContext,
             IIncrementalPreviewProvider provider,
@@ -835,15 +843,70 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             }
         }
 
-        private static bool IsUsable(PreviewSession session, IPreviewSurfaceHost surfaceHost) =>
-            !surfaceHost.IsClosingOrClosed && session.IsCurrentAndUsable;
-
-        private static void ClearLoadingIfUsable(IPreviewSurfaceHost surfaceHost, PreviewSession session)
+        private bool IsUsable(PreviewSession session, IPreviewSurfaceHost surfaceHost)
         {
-            if (!surfaceHost.IsClosingOrClosed && session.IsCurrentAndUsable)
+            if (surfaceHost.IsClosingOrClosed || !session.IsCurrentAndUsable)
+            {
+                return false;
+            }
+
+            var reader = _lifecycle.ExecutionContextReader;
+            var scopeToken = session.AttachedPreviewScope?.ExecutionContext;
+            if (reader != null && scopeToken is { IsEmpty: false } execToken)
+            {
+                return execToken.HasTab
+                    ? ExecutionContextValidator.IsTabCurrent(execToken, reader, session.CancellationToken)
+                    : ExecutionContextValidator.IsSessionCurrent(execToken, reader, session.CancellationToken);
+            }
+
+            return true;
+        }
+
+        private void ClearLoadingIfUsable(IPreviewSurfaceHost surfaceHost, PreviewSession session)
+        {
+            if (IsUsable(session, surfaceHost))
             {
                 surfaceHost.UpdateLoadingState(session, isLoading: false);
             }
+        }
+
+        private static async ValueTask<IDisposable?> AcquireDependencyReadLeaseAsync(
+            PreviewResolutionRequest request,
+            PreviewCapabilityContext capabilityContext,
+            CancellationToken cancellationToken)
+        {
+            List<(string Key, bool Exclusive)>? keys = null;
+
+            void TryAddSourcePath(string? candidatePath)
+            {
+                if (string.IsNullOrWhiteSpace(candidatePath) || !File.Exists(candidatePath))
+                {
+                    return;
+                }
+
+                var fileKey = ResourceAccessCoordinator.FileKey(candidatePath);
+                keys ??= new List<(string Key, bool Exclusive)>(2);
+                for (var i = 0; i < keys.Count; i++)
+                {
+                    if (ResourceAccessCoordinator.KeyComparer.Equals(keys[i].Key, fileKey))
+                    {
+                        return;
+                    }
+                }
+
+                keys.Add((fileKey, false));
+            }
+
+            TryAddSourcePath(capabilityContext.ExternalSourcePath);
+            TryAddSourcePath(request.AssetItem?.SourceFile?.originalPath);
+            TryAddSourcePath(request.AssetItem?.SourceFile?.fullName);
+
+            if (keys == null || keys.Count == 0)
+            {
+                return null;
+            }
+
+            return await ResourceAccessCoordinator.Shared.AcquireManyAsync(keys, cancellationToken).ConfigureAwait(false);
         }
 
         private static PreviewExecutionResult BuildCancelledResult(PreviewSession session, TimeSpan elapsed) =>
@@ -900,8 +963,9 @@ namespace AssetStudio.Avalonia.Services.Preview.Pipeline
             {
                 disposable.Dispose();
             }
-            catch
+            catch (Exception ex) when (ex is not ObjectDisposedException and not OperationCanceledException)
             {
+                Logger.Warning($"Failed to dispose preview pipeline resource '{disposable.GetType().Name}': {ex.Message}");
             }
         }
     }

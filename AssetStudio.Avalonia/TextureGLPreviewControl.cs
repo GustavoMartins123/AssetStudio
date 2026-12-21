@@ -197,9 +197,9 @@ void main()
         private TexturePreviewRenderer? _renderer;
         private PreparedGpuTexturePayload? _payload;
         private bool _uploadPending;
-        private bool _scheduled;
-        private bool _pending;
-        private bool _attached;
+        private int _scheduled;
+        private int _pending;
+        private volatile bool _attached;
         private bool _explicitReleaseRequested;
         private int _disposed;
         private bool currentNeedsYFlip;
@@ -339,9 +339,8 @@ void main()
             }
             if (_renderer == null && _surface == null && _nativeWork.CurrentCount != 0 && (_payload == null || !_attached || !IsEffectivelyVisible))
                 return;
-            _pending = true;
-            if (_scheduled) return;
-            _scheduled = true;
+            Volatile.Write(ref _pending, 1);
+            if (Interlocked.CompareExchange(ref _scheduled, 1, 0) != 0) return;
             Dispatcher.UIThread.Post(RenderPending, DispatcherPriority.Render);
         }
 
@@ -363,13 +362,15 @@ void main()
                 return;
             }
 
-            _pending = false;
+            Volatile.Write(ref _pending, 0);
             _attached = false;
             _payload = null;
             PropertyChanged -= OnVisibilityChanged;
             _glReady.TrySetCanceled();
 
-            _ = DisposeGpuResourcesAfterInFlightWorkAsync();
+            AsyncTaskObserver.Observe(
+                DisposeGpuResourcesAfterInFlightWorkAsync(),
+                "TextureGLPreviewControl.DisposeGpuResources");
         }
 
         private async Task DisposeGpuResourcesAfterInFlightWorkAsync()
@@ -400,14 +401,19 @@ void main()
                         await surface.DisposeAsync().ConfigureAwait(true);
                     }
                 }
-                catch
+                catch (Exception ex) when (ex is not ObjectDisposedException)
                 {
+                    Logger.Debug($"TextureGLPreviewControl surface disposal failed: {ex.Message}");
                 }
                 finally
                 {
                     if (renderer != null)
                     {
-                        try { renderer.Dispose(); } catch { }
+                        try { renderer.Dispose(); }
+                        catch (Exception ex) when (ex is not ObjectDisposedException)
+                        {
+                            Logger.Debug($"TextureGLPreviewControl renderer disposal failed: {ex.Message}");
+                        }
                     }
                 }
             }
@@ -426,8 +432,8 @@ void main()
         {
             if (IsDisposed)
             {
-                _scheduled = false;
-                _pending = false;
+                Volatile.Write(ref _pending, 0);
+                Interlocked.Exchange(ref _scheduled, 0);
                 return;
             }
 
@@ -439,16 +445,15 @@ void main()
             }
             catch (ObjectDisposedException)
             {
-                _scheduled = false;
-                _pending = false;
+                Volatile.Write(ref _pending, 0);
+                Interlocked.Exchange(ref _scheduled, 0);
                 return;
             }
 
             try
             {
-                while (_pending)
+                while (Interlocked.Exchange(ref _pending, 0) != 0)
                 {
-                    _pending = false;
                     if (IsDisposed || !_attached)
                     {
                         await ReleaseResourcesAsync(explicitClear: true);
@@ -480,9 +485,14 @@ void main()
                     {
                         continue;
                     }
+                    var topLevel = TopLevel.GetTopLevel(this);
+                    if (topLevel == null)
+                    {
+                        continue;
+                    }
                     var surface = _surface!;
                     var renderer = _renderer!;
-                    var size = PixelSize.FromSize(Bounds.Size, TopLevel.GetTopLevel(this)!.RenderScaling);
+                    var size = PixelSize.FromSize(Bounds.Size, topLevel.RenderScaling);
                     if (renderer.TargetWidth > 0 && (renderer.TargetWidth != size.Width || renderer.TargetHeight != size.Height))
                     {
                         await surface.ResetAsync();
@@ -494,7 +504,7 @@ void main()
                     {
                         _uploadPending = false;
                         await Task.Run(() => renderer.SetImage(upload));
-                        if (_pending || IsDisposed || !_attached || !IsEffectivelyVisible) continue;
+                        if (Volatile.Read(ref _pending) != 0 || IsDisposed || !_attached || !IsEffectivelyVisible) continue;
                     }
                     var handle = renderer.Render(size.Width, size.Height, panOffset.X, panOffset.Y, zoomLevel, channelMask);
                     await surface.PresentAsync(renderer.Device, handle, size.Width, size.Height);
@@ -502,11 +512,12 @@ void main()
             }
             catch (ObjectDisposedException)
             {
-                _pending = false;
+                Volatile.Write(ref _pending, 0);
             }
             catch (Exception ex)
             {
-                _pending = false;
+                Volatile.Write(ref _pending, 0);
+                Logger.Warning($"TextureGLPreviewControl render failed: {ex.Message}");
                 if (!IsDisposed)
                 {
                     GpuErrorOccurred?.Invoke(ex.Message);
@@ -514,12 +525,12 @@ void main()
             }
             finally
             {
-                _scheduled = false;
+                Interlocked.Exchange(ref _scheduled, 0);
                 if (acquired)
                 {
                     try { _nativeWork.Release(); } catch (ObjectDisposedException) { }
                 }
-                if (_pending && !IsDisposed) RequestNextFrameRendering();
+                if (Volatile.Read(ref _pending) != 0 && !IsDisposed) RequestNextFrameRendering();
             }
         }
 

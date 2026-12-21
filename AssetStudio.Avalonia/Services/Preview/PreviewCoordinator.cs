@@ -5,6 +5,7 @@ using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -101,6 +102,14 @@ public sealed record Prefab3DPreviewPrepareResult(
 /// </summary>
 public sealed class PreviewCoordinator
 {
+    private sealed class AssemblyPromptFlight
+    {
+        public readonly object Sync = new();
+        public Task<string?>? ActivePromptTask;
+    }
+
+    private static readonly ConditionalWeakTable<AssemblyLoader, AssemblyPromptFlight> AssemblyPromptFlights = new();
+
     private sealed record RawPrefabMeshPart(
         GameObject GameObject,
         Mesh Mesh,
@@ -542,6 +551,50 @@ public sealed class PreviewCoordinator
             return;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Discover or prompt outside _assemblyLoaderGate so interactive OS dialogs never block other waiters or shutdown.
+        string? selectedFolder = TryAutoDiscoverManagedAssemblyDirectory(
+            backupManagedDirectory,
+            cacheFolderPath,
+            projectRoot);
+        bool wasAutoDiscovered = !string.IsNullOrEmpty(selectedFolder);
+
+        if (!wasAutoDiscovered)
+        {
+            var flight = AssemblyPromptFlights.GetValue(assemblyLoader, static _ => new AssemblyPromptFlight());
+            Task<string?> promptTask;
+            lock (flight.Sync)
+            {
+                if (assemblyLoader.Loaded)
+                {
+                    return;
+                }
+
+                if (flight.ActivePromptTask == null || flight.ActivePromptTask.IsCompleted)
+                {
+                    flight.ActivePromptTask = RunFolderPromptSingleFlightAsync(flight, pickFolderAsync);
+                }
+
+                promptTask = flight.ActivePromptTask;
+            }
+
+            try
+            {
+                selectedFolder = await promptTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                AsyncTaskObserver.Observe(promptTask, "PreviewCoordinator.AssemblyFolderPicker");
+                throw;
+            }
+        }
+
+        if (assemblyLoader.Loaded)
+        {
+            return;
+        }
+
         await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -550,16 +603,7 @@ public sealed class PreviewCoordinator
                 return;
             }
 
-            string? selectedFolder = TryAutoDiscoverManagedAssemblyDirectory(
-                backupManagedDirectory,
-                cacheFolderPath,
-                projectRoot);
-
-            if (string.IsNullOrEmpty(selectedFolder))
-            {
-                selectedFolder = await pickFolderAsync().ConfigureAwait(false);
-            }
-            else
+            if (wasAutoDiscovered && !string.IsNullOrEmpty(selectedFolder))
             {
                 onAutoDiscoveredDirectory(selectedFolder);
             }
@@ -588,6 +632,23 @@ public sealed class PreviewCoordinator
         finally
         {
             gate.Release();
+        }
+    }
+
+    private static async Task<string?> RunFolderPromptSingleFlightAsync(
+        AssemblyPromptFlight flight,
+        Func<Task<string?>> pickFolderAsync)
+    {
+        try
+        {
+            return await pickFolderAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (flight.Sync)
+            {
+                flight.ActivePromptTask = null;
+            }
         }
     }
 
@@ -765,7 +826,7 @@ public sealed class PreviewCoordinator
         string kindLabel = isPrefab ? "prefab" : "GameObject";
         var fallbackKind = isPrefab ? PreviewSurfaceKind.Prefab : PreviewSurfaceKind.Text;
 
-        return Task.Run(() =>
+        return Task.Run(async () =>
         {
             try
             {
@@ -777,22 +838,16 @@ public sealed class PreviewCoordinator
 
                 if (result.HasRenderableMeshes && result.Snapshot != null)
                 {
-                    using var loadedReady = new ManualResetEventSlim(false);
-                    onRenderableReady(result, () =>
-                    {
-                        try
-                        {
-                            loadedReady.Set();
-                        }
-                        catch (ObjectDisposedException)
-                        {
-                        }
-                    });
+                    var loadedReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    onRenderableReady(result, () => loadedReady.TrySetResult());
                     if (result.Snapshot.UniqueTextureCount > 0)
                     {
                         try
                         {
-                            loadedReady.Wait(TimeSpan.FromSeconds(5), token);
+                            await loadedReady.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+                        }
+                        catch (TimeoutException)
+                        {
                         }
                         catch (OperationCanceledException)
                         {

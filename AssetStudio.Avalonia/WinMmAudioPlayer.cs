@@ -325,8 +325,9 @@ namespace AssetStudio.Avalonia
 
                     _streamingBuffers.Enqueue(item);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    Logger.Warning($"WinMM failed to queue streaming audio buffer: {ex.Message}");
                     ReleaseStreamingBufferLocked(item, headerSize);
                 }
             }

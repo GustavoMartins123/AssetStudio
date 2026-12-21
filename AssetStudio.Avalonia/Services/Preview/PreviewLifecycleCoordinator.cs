@@ -94,6 +94,8 @@ namespace AssetStudio.Avalonia.Services.Preview
 
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+        public Func<ExecutionContextToken>? ExecutionContextReader { get; set; }
+
         public string? LastPreviewedAssetUniqueId { get; set; }
 
         public bool SuppressNextRightTabSelectionPreview { get; set; }
@@ -545,8 +547,9 @@ namespace AssetStudio.Avalonia.Services.Preview
                     previousSession.Cancel();
                     await previousSession.DisposeAsync().ConfigureAwait(false);
                 }
-                catch
+                catch (Exception ex) when (ex is not ObjectDisposedException and not OperationCanceledException)
                 {
+                    Logger.Warning($"Failed to dispose preview session asynchronously: {ex.Message}");
                 }
             }
 
@@ -557,8 +560,9 @@ namespace AssetStudio.Avalonia.Services.Preview
                     previousScope.Cancel();
                     await previousScope.DisposeAsync().ConfigureAwait(false);
                 }
-                catch
+                catch (Exception ex) when (ex is not ObjectDisposedException and not OperationCanceledException)
                 {
+                    Logger.Warning($"Failed to dispose preview scope asynchronously: {ex.Message}");
                 }
             }
 
@@ -574,8 +578,9 @@ namespace AssetStudio.Avalonia.Services.Preview
                     session.Cancel();
                     session.Dispose();
                 }
-                catch
+                catch (Exception ex) when (ex is not ObjectDisposedException and not OperationCanceledException)
                 {
+                    Logger.Warning($"Failed to dispose preview session: {ex.Message}");
                 }
             }
 
@@ -597,8 +602,9 @@ namespace AssetStudio.Avalonia.Services.Preview
                 scope.Cancel();
                 scope.Dispose();
             }
-            catch
+            catch (Exception ex) when (ex is not ObjectDisposedException and not OperationCanceledException)
             {
+                Logger.Warning($"Failed to dispose preview scope: {ex.Message}");
             }
         }
     }

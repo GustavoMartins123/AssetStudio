@@ -216,7 +216,11 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
-                try { pa_simple_flush(_handle, out _); } catch { }
+                try { pa_simple_flush(_handle, out _); }
+                catch (Exception ex) when (ex is not ObjectDisposedException)
+                {
+                    Logger.Warning($"PulseAudio flush failed: {ex.Message}");
+                }
                 Volatile.Write(ref _lastLatencyMs, 0);
             }
         }
@@ -235,7 +239,11 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
-                try { pa_simple_drain(_handle, out _); } catch { }
+                try { pa_simple_drain(_handle, out _); }
+                catch (Exception ex) when (ex is not ObjectDisposedException)
+                {
+                    Logger.Warning($"PulseAudio drain failed: {ex.Message}");
+                }
                 Volatile.Write(ref _lastLatencyMs, 0);
             }
         }
@@ -512,8 +520,16 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
-                try { snd_pcm_drop(_handle); } catch { }
-                try { snd_pcm_prepare(_handle); } catch { }
+                try { snd_pcm_drop(_handle); }
+                catch (Exception ex) when (ex is not ObjectDisposedException)
+                {
+                    Logger.Warning($"ALSA flush drop failed: {ex.Message}");
+                }
+                try { snd_pcm_prepare(_handle); }
+                catch (Exception ex) when (ex is not ObjectDisposedException)
+                {
+                    Logger.Warning($"ALSA flush prepare failed: {ex.Message}");
+                }
                 Volatile.Write(ref _lastLatencyMs, 0);
             }
         }
@@ -532,8 +548,16 @@ namespace AssetStudio.Avalonia.Services.Audio
                     return;
                 }
 
-                try { snd_pcm_drain(_handle); } catch { }
-                try { snd_pcm_prepare(_handle); } catch { }
+                try { snd_pcm_drain(_handle); }
+                catch (Exception ex) when (ex is not ObjectDisposedException)
+                {
+                    Logger.Warning($"ALSA drain failed: {ex.Message}");
+                }
+                try { snd_pcm_prepare(_handle); }
+                catch (Exception ex) when (ex is not ObjectDisposedException)
+                {
+                    Logger.Warning($"ALSA post-drain prepare failed: {ex.Message}");
+                }
                 Volatile.Write(ref _lastLatencyMs, 0);
             }
         }

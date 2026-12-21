@@ -10,6 +10,7 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
+using AssetStudio.Avalonia.Composition;
 using FFmpegVideoPlayer.Core;
 
 namespace AssetStudio.Avalonia.Services
@@ -123,8 +124,98 @@ namespace AssetStudio.Avalonia.Services
         public const int DefaultPlaybackThreadJoinTimeoutMs = 250;
         public const int DefaultTeardownTimeoutMs = 1500;
 
+        private sealed class ReusableTeardownExecutor
+        {
+            private readonly object _sync = new();
+            private readonly Thread _thread;
+            private Action? _pendingAction;
+            private ManualResetEventSlim? _pendingDoneGate;
+            private bool _hasWork;
+            private bool _abandoned;
+
+            public ReusableTeardownExecutor()
+            {
+                _thread = new Thread(RunLoop)
+                {
+                    Name = "AssetStudio.VideoTeardownAction",
+                    IsBackground = true
+                };
+                _thread.Start();
+            }
+
+            public void Dispatch(Action action, ManualResetEventSlim doneGate)
+            {
+                lock (_sync)
+                {
+                    _pendingAction = action;
+                    _pendingDoneGate = doneGate;
+                    _hasWork = true;
+                    Monitor.Pulse(_sync);
+                }
+            }
+
+            public void Abandon()
+            {
+                lock (_sync)
+                {
+                    _abandoned = true;
+                    _pendingAction = null;
+                    _pendingDoneGate = null;
+                    Monitor.PulseAll(_sync);
+                }
+            }
+
+            private void RunLoop()
+            {
+                while (true)
+                {
+                    Action? action;
+                    ManualResetEventSlim? doneGate;
+                    lock (_sync)
+                    {
+                        while (!_hasWork && !_abandoned)
+                        {
+                            Monitor.Wait(_sync);
+                        }
+
+                        if (_abandoned)
+                        {
+                            return;
+                        }
+
+                        action = _pendingAction;
+                        doneGate = _pendingDoneGate;
+                        _pendingAction = null;
+                        _pendingDoneGate = null;
+                        _hasWork = false;
+                    }
+
+                    try
+                    {
+                        action?.Invoke();
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger.Debug($"Suppressed exception in video teardown action: {ex.Message}");
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            doneGate?.Set();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    }
+                }
+            }
+        }
+
         private readonly BlockingCollection<Action> _queue = new(new ConcurrentQueue<Action>());
+        private readonly object _executorLock = new();
         private readonly Thread _workerThread;
+        private ReusableTeardownExecutor? _executor;
         private int _pendingCount;
         private int _completedCount;
         private int _disposed;
@@ -152,7 +243,7 @@ namespace AssetStudio.Avalonia.Services
             var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             if (Volatile.Read(ref _disposed) != 0 || _queue.IsAddingCompleted)
             {
-                _ = Task.Run(() => ExecuteIsolated(teardownAction, onCompleted, timeoutMs, tcs));
+                SchedulePostDisposeFallback(teardownAction, onCompleted, timeoutMs, tcs);
                 return tcs.Task;
             }
 
@@ -175,13 +266,24 @@ namespace AssetStudio.Avalonia.Services
             catch (InvalidOperationException)
             {
                 Interlocked.Decrement(ref _pendingCount);
-                _ = Task.Run(() => ExecuteIsolated(teardownAction, onCompleted, timeoutMs, tcs));
+                SchedulePostDisposeFallback(teardownAction, onCompleted, timeoutMs, tcs);
             }
 
             return tcs.Task;
         }
 
-        private static void ExecuteIsolated(
+        private void SchedulePostDisposeFallback(
+            Action teardownAction,
+            Action? onCompleted,
+            int timeoutMs,
+            TaskCompletionSource tcs)
+        {
+            AsyncTaskObserver.Observe(
+                Task.Run(() => ExecuteIsolated(teardownAction, onCompleted, timeoutMs, tcs)),
+                "VideoPlayerTeardownQueue.PostDisposeTeardown");
+        }
+
+        private void ExecuteIsolated(
             Action teardownAction,
             Action? onCompleted,
             int timeoutMs,
@@ -191,34 +293,27 @@ namespace AssetStudio.Avalonia.Services
             {
                 if (timeoutMs > 0)
                 {
+                    ReusableTeardownExecutor executor;
+                    lock (_executorLock)
+                    {
+                        executor = _executor ??= new ReusableTeardownExecutor();
+                    }
+
                     using var doneGate = new ManualResetEventSlim(false);
-                    var dedicatedThread = new Thread(() =>
+                    executor.Dispatch(teardownAction, doneGate);
+                    if (!doneGate.Wait(timeoutMs))
                     {
-                        try
+                        Logger.Warning($"Video teardown action exceeded {timeoutMs}ms timeout; abandoning hung executor thread.");
+                        lock (_executorLock)
                         {
-                            teardownAction();
-                        }
-                        catch (Exception ex)
-                        {
-                            Logger.Debug($"Suppressed exception in video teardown action: {ex.Message}");
-                        }
-                        finally
-                        {
-                            try
+                            if (ReferenceEquals(_executor, executor))
                             {
-                                doneGate.Set();
-                            }
-                            catch (ObjectDisposedException)
-                            {
+                                _executor = null;
                             }
                         }
-                    })
-                    {
-                        Name = "AssetStudio.VideoTeardownAction",
-                        IsBackground = true
-                    };
-                    dedicatedThread.Start();
-                    doneGate.Wait(timeoutMs);
+
+                        executor.Abandon();
+                    }
                 }
                 else
                 {
@@ -227,7 +322,7 @@ namespace AssetStudio.Avalonia.Services
             }
             catch (Exception ex)
             {
-                Logger.Debug($"Suppressed exception in video teardown wrapper: {ex.Message}");
+                Logger.Warning($"Unexpected exception in video teardown wrapper: {ex.Message}");
             }
             finally
             {
@@ -237,7 +332,7 @@ namespace AssetStudio.Avalonia.Services
                 }
                 catch (Exception ex)
                 {
-                    Logger.Debug($"Suppressed exception in video teardown completion callback: {ex.Message}");
+                    Logger.Warning($"Unexpected exception in video teardown completion callback: {ex.Message}");
                 }
 
                 tcs.TrySetResult();
@@ -254,13 +349,26 @@ namespace AssetStudio.Avalonia.Services
                     {
                         workItem();
                     }
-                    catch
+                    catch (Exception ex)
                     {
+                        Logger.Warning($"Unexpected exception in video teardown queue item: {ex.Message}");
                     }
                 }
             }
-            catch
+            catch (Exception ex) when (ex is not ObjectDisposedException and not InvalidOperationException)
             {
+                Logger.Warning($"Video teardown queue loop exited unexpectedly: {ex.Message}");
+            }
+            finally
+            {
+                ReusableTeardownExecutor? executor;
+                lock (_executorLock)
+                {
+                    executor = _executor;
+                    _executor = null;
+                }
+
+                executor?.Abandon();
             }
         }
 
@@ -275,7 +383,7 @@ namespace AssetStudio.Avalonia.Services
             {
                 _queue.CompleteAdding();
             }
-            catch
+            catch (ObjectDisposedException)
             {
             }
         }
@@ -320,7 +428,7 @@ namespace AssetStudio.Avalonia.Services
         private long _sessionId;
         private long _cancelledSessionCount;
         private long _accessCounter;
-        private bool _disposed;
+        private int _disposed;
 
         public VideoPreviewSessionCoordinator(
             string? tempDirectory = null,
@@ -410,46 +518,105 @@ namespace AssetStudio.Avalonia.Services
         /// Concurrent callers for the SAME <c>(assetIdKey, sessionId)</c> coalesce onto the single in-flight task
         /// instead of cancelling and restarting the extraction.
         /// </summary>
-        public async Task<VideoPreviewPreparedFile?> PrepareOrReuseFileAsync(
+        public Task<VideoPreviewPreparedFile?> PrepareOrReuseFileAsync(
             string assetIdKey,
             long sessionId,
             Func<CancellationToken, VideoPreviewPreparedFile?> prepareWorker)
         {
+            return PrepareOrReuseFileAsync(
+                assetIdKey,
+                sessionId,
+                prepareWorker,
+                ExecutionContextToken.Empty,
+                readCurrentContext: null,
+                sourceFilePath: null,
+                operationScope: null,
+                externalCancellationToken: default);
+        }
+
+        public async Task<VideoPreviewPreparedFile?> PrepareOrReuseFileAsync(
+            string assetIdKey,
+            long sessionId,
+            Func<CancellationToken, VideoPreviewPreparedFile?> prepareWorker,
+            ExecutionContextToken executionContext,
+            Func<ExecutionContextToken>? readCurrentContext = null,
+            string? sourceFilePath = null,
+            OperationScope? operationScope = null,
+            CancellationToken externalCancellationToken = default)
+        {
             ArgumentNullException.ThrowIfNull(prepareWorker);
-            if (string.IsNullOrEmpty(assetIdKey) || _disposed)
+            if (string.IsNullOrEmpty(assetIdKey) || Volatile.Read(ref _disposed) != 0)
             {
                 return null;
             }
 
-            Task<VideoPreviewPreparedFile?> taskToAwait;
-            CancellationTokenSource? ownedCts = null;
+            if (!IsExecutionContextCurrent(executionContext, readCurrentContext, externalCancellationToken))
+            {
+                return null;
+            }
 
+            // 1) Snapshot cached entry metadata under lock, then validate on disk OUTSIDE _gate.
+            CachedTempEntry? cachedSnapshot;
             lock (_gate)
             {
-                if (_disposed || sessionId != Interlocked.Read(ref _sessionId))
+                if (Volatile.Read(ref _disposed) != 0 || sessionId != Interlocked.Read(ref _sessionId))
                 {
                     return null;
                 }
 
-                // 1) Check if an existing prepared file for this assetIdKey is already in cache and valid on disk.
-                if (_cachedFiles.TryGetValue(assetIdKey, out var cached))
-                {
-                    if (IsPreparedFileValidOnDisk(cached.FilePath, cached.ByteSize))
-                    {
-                        cached.LastAccessOrder = ++_accessCounter;
-                        cached.IsInUse = true;
-                        return new VideoPreviewPreparedFile(
-                            cached.AssetIdKey,
-                            cached.FilePath,
-                            cached.ByteSize,
-                            cached.IsOwnedTempFile,
-                            fromCache: true);
-                    }
+                _cachedFiles.TryGetValue(assetIdKey, out cachedSnapshot);
+            }
 
-                    _cachedFiles.Remove(assetIdKey);
+            if (cachedSnapshot != null)
+            {
+                var isValidOnDisk = IsPreparedFileValidOnDisk(cachedSnapshot.FilePath, cachedSnapshot.ByteSize);
+                if (!IsExecutionContextCurrent(executionContext, readCurrentContext, externalCancellationToken))
+                {
+                    return null;
                 }
 
-                // 2) If an in-flight preparation is already running for the exact same (assetIdKey, sessionId), coalesce onto it!
+                lock (_gate)
+                {
+                    if (Volatile.Read(ref _disposed) != 0 || sessionId != Interlocked.Read(ref _sessionId))
+                    {
+                        return null;
+                    }
+
+                    if (_cachedFiles.TryGetValue(assetIdKey, out var currentCached)
+                        && ReferenceEquals(currentCached, cachedSnapshot))
+                    {
+                        if (isValidOnDisk)
+                        {
+                            currentCached.LastAccessOrder = ++_accessCounter;
+                            currentCached.IsInUse = true;
+                            return new VideoPreviewPreparedFile(
+                                currentCached.AssetIdKey,
+                                currentCached.FilePath,
+                                currentCached.ByteSize,
+                                currentCached.IsOwnedTempFile,
+                                fromCache: true);
+                        }
+
+                        _cachedFiles.Remove(assetIdKey);
+                    }
+                }
+            }
+
+            // 2) Coalesce onto matching in-flight preparation, or install a new TCS slot and launch Task.Run OUTSIDE _gate.
+            Task<VideoPreviewPreparedFile?> taskToAwait;
+            CancellationTokenSource? ownedCts = null;
+            CancellationTokenSource? supersededInFlightCts = null;
+            TaskCompletionSource<VideoPreviewPreparedFile?>? ownedTcs = null;
+
+            lock (_gate)
+            {
+                if (Volatile.Read(ref _disposed) != 0
+                    || sessionId != Interlocked.Read(ref _sessionId)
+                    || !IsExecutionContextCurrent(executionContext, readCurrentContext, externalCancellationToken))
+                {
+                    return null;
+                }
+
                 if (_inFlight != null
                     && _inFlight.SessionId == sessionId
                     && string.Equals(_inFlight.AssetIdKey, assetIdKey, StringComparison.Ordinal)
@@ -461,14 +628,16 @@ namespace AssetStudio.Avalonia.Services
                 {
                     if (_inFlight != null)
                     {
-                        TryCancelQuietly(_inFlight.Cts);
+                        supersededInFlightCts = _inFlight.Cts;
                         Interlocked.Increment(ref _cancelledSessionCount);
                         _inFlight = null;
                     }
 
-                    ownedCts = new CancellationTokenSource();
-                    var token = ownedCts.Token;
-                    taskToAwait = Task.Run(() => RunPreparationWorker(assetIdKey, sessionId, prepareWorker, token), token);
+                    ownedCts = externalCancellationToken.CanBeCanceled
+                        ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken)
+                        : new CancellationTokenSource();
+                    ownedTcs = new TaskCompletionSource<VideoPreviewPreparedFile?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    taskToAwait = ownedTcs.Task;
                     _inFlight = new InFlightPreparation
                     {
                         AssetIdKey = assetIdKey,
@@ -479,26 +648,75 @@ namespace AssetStudio.Avalonia.Services
                 }
             }
 
+            TryCancelQuietly(supersededInFlightCts);
+
+            if (ownedCts != null && ownedTcs != null)
+            {
+                var runCts = ownedCts;
+                var runTcs = ownedTcs;
+                var runToken = runCts.Token;
+                var launchTask = Task.Run(async () =>
+                {
+                    IDisposable? readLease = null;
+                    try
+                    {
+                        if (!string.IsNullOrWhiteSpace(sourceFilePath))
+                        {
+                            readLease = await ResourceAccessCoordinator.Shared
+                                .AcquireReadAsync(ResourceAccessCoordinator.FileKey(sourceFilePath), runToken)
+                                .ConfigureAwait(false);
+                        }
+
+                        var prepared = RunPreparationWorker(
+                            assetIdKey,
+                            sessionId,
+                            prepareWorker,
+                            runToken,
+                            executionContext,
+                            readCurrentContext,
+                            operationScope);
+                        runTcs.TrySetResult(prepared);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        runTcs.TrySetResult(null);
+                    }
+                    catch (Exception ex)
+                    {
+                        runTcs.TrySetException(ex);
+                    }
+                    finally
+                    {
+                        readLease?.Dispose();
+                        lock (_gate)
+                        {
+                            if (_inFlight != null && ReferenceEquals(_inFlight.Cts, runCts))
+                            {
+                                _inFlight = null;
+                            }
+                        }
+
+                        try
+                        {
+                            runCts.Dispose();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    }
+                });
+                AsyncTaskObserver.Observe(launchTask, "VideoPreviewSessionCoordinator.PrepareOrReuseFile");
+            }
+
             try
             {
-                return await taskToAwait.ConfigureAwait(false);
+                return externalCancellationToken.CanBeCanceled
+                    ? await taskToAwait.WaitAsync(externalCancellationToken).ConfigureAwait(false)
+                    : await taskToAwait.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
                 return null;
-            }
-            finally
-            {
-                if (ownedCts != null)
-                {
-                    lock (_gate)
-                    {
-                        if (_inFlight != null && ReferenceEquals(_inFlight.Cts, ownedCts))
-                        {
-                            _inFlight = null;
-                        }
-                    }
-                }
             }
         }
 
@@ -506,13 +724,16 @@ namespace AssetStudio.Avalonia.Services
             string assetIdKey,
             long sessionId,
             Func<CancellationToken, VideoPreviewPreparedFile?> prepareWorker,
-            CancellationToken token)
+            CancellationToken token,
+            ExecutionContextToken executionContext,
+            Func<ExecutionContextToken>? readCurrentContext,
+            OperationScope? operationScope)
         {
             VideoPreviewPreparedFile? prepared = null;
             try
             {
                 token.ThrowIfCancellationRequested();
-                if (!IsSessionCurrent(sessionId))
+                if (!IsSessionCurrent(sessionId) || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                 {
                     return null;
                 }
@@ -523,7 +744,9 @@ namespace AssetStudio.Avalonia.Services
                     return null;
                 }
 
-                if (token.IsCancellationRequested || !IsSessionCurrent(sessionId))
+                if (token.IsCancellationRequested
+                    || !IsSessionCurrent(sessionId)
+                    || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                 {
                     if (prepared.IsOwnedTempFile)
                     {
@@ -533,9 +756,13 @@ namespace AssetStudio.Avalonia.Services
                 }
 
                 List<string>? evictedPaths = null;
+                var committedToCache = false;
                 lock (_gate)
                 {
-                    if (_disposed || token.IsCancellationRequested || sessionId != Interlocked.Read(ref _sessionId))
+                    if (Volatile.Read(ref _disposed) != 0
+                        || token.IsCancellationRequested
+                        || sessionId != Interlocked.Read(ref _sessionId)
+                        || !IsExecutionContextCurrent(executionContext, readCurrentContext, token))
                     {
                         if (prepared.IsOwnedTempFile)
                         {
@@ -555,8 +782,27 @@ namespace AssetStudio.Avalonia.Services
                             LastAccessOrder = ++_accessCounter,
                             IsInUse = true
                         };
+                        committedToCache = true;
 
                         evictedPaths = CollectEvictedTempFilesLocked(protectedAssetIdKey: assetIdKey);
+                    }
+                }
+
+                if (operationScope != null && prepared.IsOwnedTempFile && !operationScope.IsDisposed)
+                {
+                    var ownedPath = prepared.FilePath;
+                    try
+                    {
+                        operationScope.TrackCleanup(() =>
+                        {
+                            if (!committedToCache || !IsTempPathStillInUse(assetIdKey, ownedPath))
+                            {
+                                MediaTempFiles.DeleteInBackground(ownedPath, DefaultTempDeleteAttempts, DefaultTempDeleteRetryDelayMs);
+                            }
+                        });
+                    }
+                    catch (ObjectDisposedException)
+                    {
                     }
                 }
 
@@ -588,6 +834,36 @@ namespace AssetStudio.Avalonia.Services
             }
         }
 
+        private bool IsTempPathStillInUse(string assetIdKey, string filePath)
+        {
+            lock (_gate)
+            {
+                return _cachedFiles.TryGetValue(assetIdKey, out var entry)
+                    && entry.IsInUse
+                    && string.Equals(entry.FilePath, filePath, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        private static bool IsExecutionContextCurrent(
+            ExecutionContextToken executionContext,
+            Func<ExecutionContextToken>? readCurrentContext,
+            CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            if (readCurrentContext == null || executionContext.IsEmpty)
+            {
+                return true;
+            }
+
+            return executionContext.HasTab
+                ? ExecutionContextValidator.IsTabCurrent(executionContext, readCurrentContext, cancellationToken)
+                : ExecutionContextValidator.IsSessionCurrent(executionContext, readCurrentContext, cancellationToken);
+        }
+
         /// <summary>
         /// Marks the file for <paramref name="assetIdKey"/> as no longer actively open by the player.
         /// Call this from the background teardown completion callback AFTER the player has closed its file handle.
@@ -601,7 +877,7 @@ namespace AssetStudio.Avalonia.Services
                 if (!string.IsNullOrEmpty(assetIdKey) && _cachedFiles.TryGetValue(assetIdKey, out var entry))
                 {
                     entry.IsInUse = false;
-                    if (deleteImmediately || _maxCachedTempFiles <= 0 || _disposed)
+                    if (deleteImmediately || _maxCachedTempFiles <= 0 || Volatile.Read(ref _disposed) != 0)
                     {
                         _cachedFiles.Remove(assetIdKey);
                         if (entry.IsOwnedTempFile && !string.IsNullOrEmpty(entry.FilePath))
@@ -614,7 +890,7 @@ namespace AssetStudio.Avalonia.Services
                         pathsToDelete = CollectEvictedTempFilesLocked(protectedAssetIdKey: null);
                     }
                 }
-                else if (!string.IsNullOrEmpty(filePath) && (deleteImmediately || _maxCachedTempFiles <= 0 || _disposed))
+                else if (!string.IsNullOrEmpty(filePath) && (deleteImmediately || _maxCachedTempFiles <= 0 || Volatile.Read(ref _disposed) != 0))
                 {
                     (pathsToDelete ??= new List<string>(1)).Add(filePath);
                 }
@@ -749,12 +1025,11 @@ namespace AssetStudio.Avalonia.Services
 
         public void Dispose()
         {
-            if (_disposed)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
                 return;
             }
 
-            _disposed = true;
             ResetAndClearCache();
             if (_ownsTeardownQueue)
             {

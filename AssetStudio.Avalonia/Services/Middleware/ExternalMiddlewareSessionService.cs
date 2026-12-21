@@ -150,7 +150,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
 
         private IExternalMiddlewarePlaybackHost? _playbackHost;
         private ExternalMiddlewareViewModel? _attachedViewModel;
-        private SemaphoreSlim? _pcmLoadGate;
+        private readonly SemaphoreSlim _pcmLoadGate = new(1, 1);
         private AudioPlaybackService? _audioPlaybackService;
         private IPcmAudioPlayer? _pcmWavePreviewPlayer;
         private CancellationTokenSource? _audioLoadCts;
@@ -162,7 +162,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
         private bool _isVideoDragging;
         private long _audioGeneration;
         private long _videoGeneration;
-        private bool _disposed;
+        private int _disposed;
 
         public ExternalMiddlewareSessionService(ExternalMiddlewareRegistry? registry = null)
         {
@@ -1622,10 +1622,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
 
             long gen = Interlocked.Increment(ref _videoGeneration);
-            CancelCts(ref _videoLoadCts);
-            var loadCts = new CancellationTokenSource();
-            _videoLoadCts = loadCts;
-            var token = loadCts.Token;
+            var loadCts = ReplaceCts(ref _videoLoadCts, out var token);
 
             viewModel.IsVideoLoading = true;
             try
@@ -1701,6 +1698,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
             finally
             {
+                ReleaseCtsIfCurrent(ref _videoLoadCts, loadCts);
                 if (!host.IsClosed)
                 {
                     viewModel.IsVideoLoading = false;
@@ -1798,9 +1796,6 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 }
             }
 
-            var loadGate = Interlocked.Exchange(ref _pcmLoadGate, null);
-            loadGate?.Dispose();
-
             string? tempDirToRemove = Interlocked.Exchange(ref _sessionTempDirectory, null);
 
             if (host != null && host.HasVideoPlayer)
@@ -1822,14 +1817,14 @@ namespace AssetStudio.Avalonia.Services.Middleware
 
         public void Dispose()
         {
-            if (_disposed)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
             {
                 return;
             }
 
-            _disposed = true;
             CleanupPlaybackAndTempFiles();
             CleanupTempVideoPreviews();
+            _pcmLoadGate.Dispose();
         }
 
         public static string BuildSummaryBadge(ExternalDiscoveryReport report, int shownCount)
@@ -1947,11 +1942,10 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 return _audioPlaybackService;
             }
 
-            var loadGate = _pcmLoadGate ??= new SemaphoreSlim(1, 1);
             var factories = AudioPlaybackService.CreateDefaultFactories(
                 getOrCreatePcmPlayer: () => _pcmWavePreviewPlayer ??= PlatformAudioBackendFactory.Default.TryCreatePcmPlayer(
                     msg => Logger.Warning($"External middleware audio preview: {msg}")),
-                pcmLoadGate: loadGate,
+                pcmLoadGate: _pcmLoadGate,
                 createFFmpegPlayer: () => CreateAudioMediaPlayer(host),
                 log: msg => Logger.Warning($"External middleware audio preview: {msg}"));
 
@@ -2007,10 +2001,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
 
             long gen = Interlocked.Increment(ref _audioGeneration);
-            CancelCts(ref _audioLoadCts);
-            var loadCts = new CancellationTokenSource();
-            _audioLoadCts = loadCts;
-            var token = loadCts.Token;
+            var loadCts = ReplaceCts(ref _audioLoadCts, out var token);
 
             viewModel.IsAudioLoading = true;
             try
@@ -2037,23 +2028,28 @@ namespace AssetStudio.Avalonia.Services.Middleware
                     string desc = prepared.SummaryText;
                     bool isLinux = RuntimeInformation.IsOSPlatform(OSPlatform.Linux);
 
-                    var loadResult = await service.LoadAsync(streamKey, ct =>
-                    {
-                        if (string.Equals(suggestedExt, ".wav", StringComparison.OrdinalIgnoreCase))
+                    var loadResult = await service.LoadAsync(
+                        streamKey,
+                        ct =>
                         {
-                            long wavDur = AudioPreviewPreparer.TryGetWaveDurationMs(payloadBytes);
-                            long finalDur = wavDur > 0 ? wavDur : durationMs;
-                            return new AudioPreviewSource(payloadBytes, ".wav", finalDur, desc);
-                        }
+                            if (string.Equals(suggestedExt, ".wav", StringComparison.OrdinalIgnoreCase))
+                            {
+                                long wavDur = AudioPreviewPreparer.TryGetWaveDurationMs(payloadBytes);
+                                long finalDur = wavDur > 0 ? wavDur : durationMs;
+                                return new AudioPreviewSource(payloadBytes, ".wav", finalDur, desc);
+                            }
 
-                        return AudioPreviewPreparer.PrepareRawAudioData(
-                            payloadBytes,
-                            suggestedExt,
-                            durationMs,
-                            isLinux,
-                            preferTranscode: false,
-                            cancellationToken: ct);
-                    });
+                            return AudioPreviewPreparer.PrepareRawAudioData(
+                                payloadBytes,
+                                suggestedExt,
+                                durationMs,
+                                isLinux,
+                                preferTranscode: false,
+                                cancellationToken: ct);
+                        },
+                        Composition.ExecutionContextToken.Empty,
+                        readCurrentContext: null,
+                        externalCancellationToken: token);
 
                     if (host.IsClosed || token.IsCancellationRequested || gen != Volatile.Read(ref _audioGeneration) || loadResult.Status == AudioPreviewResultStatus.Cancelled)
                     {
@@ -2072,7 +2068,10 @@ namespace AssetStudio.Avalonia.Services.Middleware
                 }
 
                 service.SetVolume(viewModel.AudioVolume);
-                var playResult = await service.PlayFromStartAsync();
+                var playResult = await service.PlayFromStartAsync(
+                    Composition.ExecutionContextToken.Empty,
+                    readCurrentContext: null,
+                    externalCancellationToken: token);
                 if (host.IsClosed || token.IsCancellationRequested || gen != Volatile.Read(ref _audioGeneration) || playResult.Status == AudioPreviewResultStatus.Cancelled)
                 {
                     return;
@@ -2098,6 +2097,7 @@ namespace AssetStudio.Avalonia.Services.Middleware
             }
             finally
             {
+                ReleaseCtsIfCurrent(ref _audioLoadCts, loadCts);
                 if (!host.IsClosed)
                 {
                     viewModel.IsAudioLoading = false;
@@ -2675,24 +2675,64 @@ namespace AssetStudio.Avalonia.Services.Middleware
             return false;
         }
 
+        private CancellationTokenSource ReplaceCts(ref CancellationTokenSource? slot, out CancellationToken token)
+        {
+            var next = new CancellationTokenSource();
+            var previous = Interlocked.Exchange(ref slot, next);
+            DisposeCtsQuietly(previous);
+
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                if (Interlocked.CompareExchange(ref slot, null, next) == next)
+                {
+                    DisposeCtsQuietly(next);
+                }
+
+                token = new CancellationToken(canceled: true);
+                return next;
+            }
+
+            token = next.Token;
+            return next;
+        }
+
+        private static void ReleaseCtsIfCurrent(ref CancellationTokenSource? slot, CancellationTokenSource expected)
+        {
+            if (Interlocked.CompareExchange(ref slot, null, expected) == expected)
+            {
+                DisposeCtsQuietly(expected);
+            }
+        }
+
         private static void CancelCts(ref CancellationTokenSource? cts)
         {
             var previous = Interlocked.Exchange(ref cts, null);
-            if (previous == null)
+            DisposeCtsQuietly(previous);
+        }
+
+        private static void DisposeCtsQuietly(CancellationTokenSource? cts)
+        {
+            if (cts == null)
             {
                 return;
             }
 
             try
             {
-                previous.Cancel();
+                cts.Cancel();
             }
             catch (ObjectDisposedException)
             {
             }
             finally
             {
-                previous.Dispose();
+                try
+                {
+                    cts.Dispose();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
 
