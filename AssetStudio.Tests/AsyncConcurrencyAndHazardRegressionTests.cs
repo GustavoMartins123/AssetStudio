@@ -24,11 +24,18 @@ using AssetStudio.Editing;
 using AssetStudio.Indexing;
 using AssetStudio.Modding;
 using AssetStudio.ProjectStorage;
+using AssetStudio.Updates;
 using FFmpegVideoPlayer.Core;
 using Xunit;
 
 namespace AssetStudio.Tests;
 
+[CollectionDefinition("GlobalLoggerMutation", DisableParallelization = true)]
+public sealed class GlobalLoggerMutationCollection
+{
+}
+
+[Collection("GlobalLoggerMutation")]
 public sealed class AsyncConcurrencyAndHazardRegressionTests
 {
     private sealed class TempTestDir : IDisposable
@@ -59,10 +66,12 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
     private sealed class CapturingLogger : ILogger
     {
         public ConcurrentQueue<(LoggerEvent Level, string Message)> Entries { get; } = new();
+        public Action<LoggerEvent, string>? OnEntry { get; set; }
 
         public void Log(LoggerEvent loggerEvent, string message)
         {
             Entries.Enqueue((loggerEvent, message));
+            OnEntry?.Invoke(loggerEvent, message);
         }
     }
 
@@ -482,14 +491,96 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         }
     }
 
+    private static int GetPreloadWindowActiveWorkerCount(object preloaderLock)
+    {
+        var statesField = typeof(ProjectPreloadWindow).GetField("States", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(statesField);
+        var states = statesField!.GetValue(null)!;
+        var tryGet = states.GetType().GetMethod("TryGetValue", BindingFlags.Instance | BindingFlags.Public);
+        Assert.NotNull(tryGet);
+        var args = new object?[] { preloaderLock, null };
+        if (!(bool)tryGet!.Invoke(states, args)! || args[1] == null)
+        {
+            return 0;
+        }
+
+        var workersField = args[1]!.GetType().GetField("ActiveWorkers", BindingFlags.Instance | BindingFlags.Public);
+        Assert.NotNull(workersField);
+        var workers = workersField!.GetValue(args[1]) as System.Collections.ICollection;
+        Assert.NotNull(workers);
+        lock (preloaderLock)
+        {
+            return workers!.Count;
+        }
+    }
+
+    private sealed class GatedReleaseClient : IGitHubReleaseClient
+    {
+        private readonly GitHubReleaseInfo _release;
+        private Func<CancellationToken, Task>? _onGetLatest;
+        private int _downloadTextCallCount;
+        private int _downloadFileCallCount;
+
+        public GatedReleaseClient(GitHubReleaseInfo release)
+        {
+            _release = release;
+        }
+
+        public int DownloadTextCallCount => Volatile.Read(ref _downloadTextCallCount);
+        public int DownloadFileCallCount => Volatile.Read(ref _downloadFileCallCount);
+
+        public void SetGetLatestHook(Func<CancellationToken, Task>? hook)
+        {
+            _onGetLatest = hook;
+        }
+
+        public async Task<GitHubReleaseInfo?> GetLatestReleaseAsync(bool includePrereleases, CancellationToken cancellationToken = default)
+        {
+            var hook = _onGetLatest;
+            if (hook != null)
+            {
+                await hook(cancellationToken);
+            }
+
+            return _release;
+        }
+
+        public Task<GitHubReleaseInfo?> GetReleaseByTagAsync(string tagOrVersion, CancellationToken cancellationToken = default)
+            => Task.FromResult<GitHubReleaseInfo?>(null);
+
+        public Task<string> DownloadTextAsync(string url, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _downloadTextCallCount);
+            return Task.FromResult(string.Empty);
+        }
+
+        public Task DownloadFileAsync(
+            string url,
+            string destinationFilePath,
+            IProgress<AppUpdateDownloadProgress>? progress = null,
+            CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _downloadFileCallCount);
+            return Task.CompletedTask;
+        }
+    }
+
     [Fact]
     public async Task AnimationTargetPreviewCache_DisposesSharedCtsObservesAbandonedFaultsAndInvokesOnEvict()
     {
         var evicted = new ConcurrentBag<string>();
+        var evictedKey3 = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var cache = new AnimationTargetPreviewCache<string>(
             maxEntries: 8,
             maxEstimatedBytes: 1024 * 1024,
-            onEvict: value => evicted.Add(value));
+            onEvict: value =>
+            {
+                evicted.Add(value);
+                if (value == "orphaned-entry-3")
+                {
+                    evictedKey3.TrySetResult(value);
+                }
+            });
 
         var key1 = new AnimationTargetCacheKey("clip-1", "cand-1", false, AnimationTargetScopeMode.SingleRootAllParts);
         var key2 = new AnimationTargetCacheKey("clip-2", "cand-2", false, AnimationTargetScopeMode.SingleRootAllParts);
@@ -555,24 +646,27 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
             TaskScheduler.UnobservedTaskException -= OnUnobserved;
         }
 
-        // Clearing while an in-flight factory succeeds evicts the orphaned result.
+        // Clearing while an in-flight factory succeeds cancels the shared token and evicts the orphaned result.
         var inflightStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var completeInflight = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        CancellationToken key3FactoryToken = default;
         using var key3Cts = new CancellationTokenSource();
         var key3Task = cache.GetOrAddAsync(
             key3,
-            async (_, _) =>
+            async (_, ct) =>
             {
+                key3FactoryToken = ct;
                 inflightStarted.TrySetResult();
                 return await completeInflight.Task;
             },
             key3Cts.Token);
-        await inflightStarted.Task;
-        key3Cts.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => key3Task);
+        await inflightStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cache.Clear();
+        Assert.True(key3FactoryToken.IsCancellationRequested);
+        key3Cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => key3Task.WaitAsync(TimeSpan.FromSeconds(5)));
         completeInflight.TrySetResult("orphaned-entry-3");
-        await Task.Delay(50);
+        Assert.Equal("orphaned-entry-3", await evictedKey3.Task.WaitAsync(TimeSpan.FromSeconds(5)));
         Assert.Contains("orphaned-entry-3", evicted);
     }
 
@@ -644,6 +738,61 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
             shouldPausePreload: static () => true);
         await ProjectPreloadWindow.WaitForIdleAsync(preloaderLock).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Null(preloaderCts);
+        Assert.Equal(0, GetPreloadWindowActiveWorkerCount(preloaderLock));
+    }
+
+    [Fact]
+    public async Task ProjectPreloadWindow_FastCompletionsDrainActiveWorkersToZeroWithoutLeaks()
+    {
+        using var am = new AssetsManager { LazyLoading = true };
+        var preloaderLock = new object();
+        var preloadedIds = new HashSet<string>(StringComparer.Ordinal);
+        CancellationTokenSource? preloaderCts = null;
+
+        var items = Enumerable.Range(0, 6).Select(i =>
+        {
+            var handle = new AssetHandle
+            {
+                UniqueID = $"fast-uid-{i}",
+                Name = $"FastTex_{i}",
+                Type = ClassIDType.Texture2D,
+                PathID = i + 1
+            };
+            return new AssetItem(handle) { TypeString = "Texture2D" };
+        }).ToList();
+
+        for (var round = 0; round < 200; round++)
+        {
+            ProjectPreloadWindow.UpdatePreloadWindow(
+                assetsManager: am,
+                isProgressiveIndexingActive: false,
+                visibleAssetItems: items,
+                currentItem: items[round % items.Count],
+                preloaderLock: preloaderLock,
+                preloadedUniqueIds: preloadedIds,
+                preloaderCts: ref preloaderCts,
+                ensureLazyAssetReadyForPreview: static _ => { },
+                maxWindowSize: 3,
+                delayMilliseconds: 0);
+            await ProjectPreloadWindow.WaitForIdleAsync(preloaderLock).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        Assert.Equal(0, GetPreloadWindowActiveWorkerCount(preloaderLock));
+        ProjectPreloadWindow.UpdatePreloadWindow(
+            assetsManager: am,
+            isProgressiveIndexingActive: false,
+            visibleAssetItems: items,
+            currentItem: items[0],
+            preloaderLock: preloaderLock,
+            preloadedUniqueIds: preloadedIds,
+            preloaderCts: ref preloaderCts,
+            ensureLazyAssetReadyForPreview: static _ => { },
+            maxWindowSize: 3,
+            delayMilliseconds: 0,
+            shouldPausePreload: static () => true);
+        await ProjectPreloadWindow.WaitForIdleAsync(preloaderLock).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Null(preloaderCts);
+        Assert.Equal(0, GetPreloadWindowActiveWorkerCount(preloaderLock));
     }
 
     [Fact]
@@ -772,7 +921,16 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         Logger.Default = logger;
         try
         {
-            var loggedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var errorLoggedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var notRunningTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            logger.OnEntry = (_, msg) =>
+            {
+                if (msg.Contains("Command unhandled error", StringComparison.Ordinal))
+                {
+                    errorLoggedTcs.TrySetResult();
+                }
+            };
+
             var cmd = new AsyncRelayCommand(async () =>
             {
                 await Task.Yield();
@@ -786,6 +944,10 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
                     // Calling CanExecute and Cancel inside PropertyChanged must never deadlock on _syncRoot.
                     _ = cmd.CanExecute();
                     cmd.Cancel();
+                    if (!cmd.IsRunning)
+                    {
+                        notRunningTcs.TrySetResult();
+                    }
                 }
             };
 
@@ -795,13 +957,8 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
             };
 
             cmd.Execute();
-            var deadline = DateTime.UtcNow.AddSeconds(5);
-            while (DateTime.UtcNow < deadline && !logger.Entries.Any(e => e.Message.Contains("Command unhandled error", StringComparison.Ordinal)))
-            {
-                await Task.Delay(10);
-            }
-            loggedTcs.TrySetResult();
-            await loggedTcs.Task;
+            await errorLoggedTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await notRunningTcs.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.Contains(logger.Entries, e => e.Level == LoggerEvent.Error && e.Message.Contains("AsyncRelayCommand.Execute", StringComparison.Ordinal));
             Assert.False(cmd.IsRunning);
@@ -1136,7 +1293,7 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
 
             var tempVideoPath = Path.Combine(temp.Root, "fresh.mp4");
             await File.WriteAllBytesAsync(tempVideoPath, new byte[] { 1, 2, 3, 4, 5 });
-            var validResult = await videoCoordinator.PrepareOrReuseFileAsync(
+            var supersededResult = await videoCoordinator.PrepareOrReuseFileAsync(
                 "vid-1",
                 sessionId,
                 _ =>
@@ -1146,7 +1303,7 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
                 },
                 new ExecutionContextToken("sess-1", 1, "tab-1", 1, 1, "op-1"),
                 () => currentContext);
-            Assert.Null(validResult);
+            Assert.Null(supersededResult);
         }
 
         // AudioPlaybackService rejects stale execution context token before invoking backend.
@@ -1258,9 +1415,11 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         var buildLocksMethod = typeof(ExportCoordinator).GetMethod("BuildExportResourceLocks", BindingFlags.Static | BindingFlags.NonPublic);
         Assert.NotNull(buildLocksMethod);
         var sourceItem = new AssetItem(new AssetHandle { OriginalPath = pathA, Name = "Hero", PathID = 1, Type = ClassIDType.TextAsset });
+        var buildLocksArgs = new object?[] { pathB, temp.Root, new[] { sourceItem }, false, null };
         var builtLocks = (List<(string Key, bool Exclusive)>)buildLocksMethod!.Invoke(
             null,
-            new object?[] { pathB, temp.Root, new[] { sourceItem } })!;
+            buildLocksArgs)!;
+        Assert.True((bool)buildLocksArgs[3]!);
         Assert.Contains(builtLocks, l => l.Exclusive && ResourceAccessCoordinator.KeyComparer.Equals(l.Key, ResourceAccessCoordinator.ExportFileKey(pathB)));
         Assert.Contains(builtLocks, l => l.Exclusive && ResourceAccessCoordinator.KeyComparer.Equals(l.Key, ResourceAccessCoordinator.ExportDirectoryKey(temp.Root)));
         Assert.Contains(builtLocks, l => !l.Exclusive && ResourceAccessCoordinator.KeyComparer.Equals(l.Key, ResourceAccessCoordinator.FileKey(pathA)));
@@ -1543,19 +1702,28 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         queue.Dispose();
 
         const int concurrentCount = 4;
-        using var allEntered = new CountdownEvent(concurrentCount);
         var executed = 0;
         var completed = 0;
-        var threads = new ConcurrentBag<Thread>();
+        var active = 0;
+        var maxConcurrency = 0;
 
         var tasks = Enumerable.Range(0, concurrentCount).Select(_ =>
             queue.EnqueueTeardownAsync(
                 () =>
                 {
-                    threads.Add(Thread.CurrentThread);
-                    allEntered.Signal();
-                    Assert.True(allEntered.Wait(TimeSpan.FromSeconds(5)));
+                    var nowActive = Interlocked.Increment(ref active);
+                    while (true)
+                    {
+                        var observedMax = Volatile.Read(ref maxConcurrency);
+                        if (nowActive <= observedMax || Interlocked.CompareExchange(ref maxConcurrency, nowActive, observedMax) == observedMax)
+                        {
+                            break;
+                        }
+                    }
+
+                    Thread.Sleep(15);
                     Interlocked.Increment(ref executed);
+                    Interlocked.Decrement(ref active);
                 },
                 () => Interlocked.Increment(ref completed),
                 timeoutMs: 3000)).ToArray();
@@ -1563,39 +1731,21 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(concurrentCount, executed);
         Assert.Equal(concurrentCount, completed);
-        Assert.Equal(concurrentCount, threads.Count);
-        foreach (var thread in threads)
-        {
-            Assert.True(thread.Join(TimeSpan.FromSeconds(2)), "Post-dispose teardown thread leaked instead of exiting.");
-        }
+        Assert.Equal(1, maxConcurrency);
 
-        // A slow post-dispose action timing out must not interrupt a concurrent healthy post-dispose action.
+        // A slow post-dispose action timing out must not interrupt or stall a queued healthy post-dispose action.
         using var releaseSlow = new ManualResetEventSlim(false);
         var healthyRan = 0;
-        var slowThreadBox = new ConcurrentBag<Thread>();
-        var healthyThreadBox = new ConcurrentBag<Thread>();
         var slowTask = queue.EnqueueTeardownAsync(
-            () =>
-            {
-                slowThreadBox.Add(Thread.CurrentThread);
-                releaseSlow.Wait(TimeSpan.FromSeconds(5));
-            },
+            () => releaseSlow.Wait(TimeSpan.FromSeconds(5)),
             timeoutMs: 120);
         var healthyTask = queue.EnqueueTeardownAsync(
-            () =>
-            {
-                healthyThreadBox.Add(Thread.CurrentThread);
-                Interlocked.Increment(ref healthyRan);
-            },
+            () => Interlocked.Increment(ref healthyRan),
             timeoutMs: 2000);
 
         await Task.WhenAll(slowTask, healthyTask).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(1, healthyRan);
         releaseSlow.Set();
-        foreach (var t in slowThreadBox.Concat(healthyThreadBox))
-        {
-            Assert.True(t.Join(TimeSpan.FromSeconds(2)));
-        }
     }
 
     [Fact]
@@ -1691,5 +1841,197 @@ public sealed class AsyncConcurrencyAndHazardRegressionTests
         Assert.True(result);
         Assert.True(sessionScope.IsDisposed);
         Assert.True(coordinator.IsTornDown);
+    }
+
+    [Fact]
+    public async Task ResourceAccessCoordinator_TryAcquireAndSQLiteZeroTimeout_RespectFairnessAndNeverAbandonLock()
+    {
+        var local = new ResourceAccessCoordinator();
+        const string key = "file:try-acquire-fairness";
+
+        Assert.True(local.TryAcquireRead(key, out var read1));
+        Assert.True(local.TryAcquireRead(key, out var read2));
+        Assert.False(local.TryAcquireWrite(key, out var blockedWrite));
+        Assert.Null(blockedWrite);
+
+        var queuedWriter = local.AcquireWriteAsync(key).AsTask();
+        Assert.False(queuedWriter.IsCompleted);
+        // Queued writer must block non-blocking readers from cutting in line.
+        Assert.False(local.TryAcquireRead(key, out var bargingRead));
+        Assert.Null(bargingRead);
+        Assert.False(local.TryAcquireWrite(key, out var bargingWrite));
+        Assert.Null(bargingWrite);
+
+        read1!.Dispose();
+        read2!.Dispose();
+        using (var grantedWriter = await queuedWriter.WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.False(local.TryAcquireRead(key, out var readDuringWrite));
+            Assert.Null(readDuringWrite);
+            Assert.False(local.TryAcquireWrite(key, out var writeDuringWrite));
+            Assert.Null(writeDuringWrite);
+        }
+
+        Assert.True(local.TryAcquireWrite(key, out var finalWrite));
+        finalWrite!.Dispose();
+        Assert.Equal(0, local.TrackedKeyCount);
+
+        using var temp = new TempTestDir("sqlite-try-acquire-zero");
+        var dbPath = Path.Combine(temp.Root, "index.db");
+        var tryAcquireMethod = typeof(SQLiteProjectIndexCache).GetMethod("TryAcquireDbWriteLock", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(tryAcquireMethod);
+
+        var shared = ResourceAccessCoordinator.Shared;
+        var dbKey = ResourceAccessCoordinator.ProjectIndexKey(dbPath);
+        using (await shared.AcquireWriteAsync(dbKey))
+        {
+            var probe = (IDisposable?)tryAcquireMethod!.Invoke(null, new object[] { dbPath, TimeSpan.Zero });
+            Assert.Null(probe);
+        }
+
+        // Uncontended zero-timeout probe succeeds and holds the exclusive lock until disposed.
+        using (var acquired = (IDisposable?)tryAcquireMethod!.Invoke(null, new object[] { dbPath, TimeSpan.Zero }))
+        {
+            Assert.NotNull(acquired);
+            Assert.False(shared.TryAcquireWrite(dbKey, out var concurrentWrite));
+            Assert.Null(concurrentWrite);
+        }
+
+        // Contended reader with a queued writer must also cause zero-timeout probe to return null without stealing the lock.
+        using (var reader = await shared.AcquireReadAsync(dbKey))
+        {
+            var pendingWriter = shared.AcquireWriteAsync(dbKey).AsTask();
+            var probe = (IDisposable?)tryAcquireMethod!.Invoke(null, new object[] { dbPath, TimeSpan.Zero });
+            Assert.Null(probe);
+            Assert.False(pendingWriter.IsCompleted);
+            reader.Dispose();
+            using (await pendingWriter.WaitAsync(TimeSpan.FromSeconds(5))) { }
+        }
+
+        Assert.Equal(0, shared.TrackedKeyCount);
+    }
+
+    [Fact]
+    public async Task AppUpdateCoordinator_DisposeRacingWithDownload_NeverStartsDownloadOrSetsError()
+    {
+        using var temp = new TempTestDir("update-dispose-race");
+        var installDir = Path.Combine(temp.Root, "app");
+        Directory.CreateDirectory(installDir);
+        var liveExe = Path.Combine(installDir, "AssetStudio.Avalonia.exe");
+        await File.WriteAllTextAsync(liveExe, "stub");
+
+        var env = AppUpdateEnvironmentDetector.Detect(
+            SemanticVersion.Parse("0.24.0"),
+            installDir,
+            liveExe,
+            appImagePath: null,
+            Path.Combine(temp.Root, "Updates"),
+            isWindows: true,
+            isLinux: false,
+            isDevelopmentBuildOverride: false,
+            isWritableOverride: true);
+
+        var release = new GitHubReleaseInfo(
+            TagName: "v0.25.0",
+            Version: SemanticVersion.Parse("0.25.0"),
+            Name: "AssetStudio v0.25.0",
+            Body: "notes",
+            HtmlUrl: "https://github.com/GustavoMartins123/AssetStudio/releases/tag/v0.25.0",
+            IsPrerelease: false,
+            IsDraft: false,
+            PublishedAtUtc: DateTimeOffset.UtcNow,
+            Assets: new[]
+            {
+                new GitHubReleaseAsset(
+                    "AssetStudio-win-x64-0.25.0.zip",
+                    "https://github.com/GustavoMartins123/AssetStudio/releases/download/v0.25.0/AssetStudio-win-x64-0.25.0.zip",
+                    1024,
+                    "application/zip"),
+                new GitHubReleaseAsset(
+                    "SHA256SUMS.txt",
+                    "https://github.com/GustavoMartins123/AssetStudio/releases/download/v0.25.0/SHA256SUMS.txt",
+                    128,
+                    "text/plain")
+            });
+
+        var client = new GatedReleaseClient(release);
+        var settings = new AppSettings();
+        var coordinator = new AppUpdateCoordinator(client, env, () => settings, s => settings = s);
+
+        // Prime _latestRelease so DownloadAndStageCurrentUpdateAsync proceeds past the null-release check.
+        var initialCheck = await coordinator.CheckManuallyAsync();
+        Assert.Equal(AppUpdateCheckStatus.UpdateAvailable, initialCheck.Status);
+
+        var secondCheckStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecondCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.SetGetLatestHook(async _ =>
+        {
+            secondCheckStarted.TrySetResult();
+            await releaseSecondCheck.Task;
+        });
+
+        var secondCheckTask = coordinator.CheckManuallyAsync();
+        await secondCheckStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // DownloadAndStageCurrentUpdateAsync passes TryEnterOperation and waits on _operationGate synchronously.
+        var downloadTask = coordinator.DownloadAndStageCurrentUpdateAsync();
+        coordinator.Dispose();
+        releaseSecondCheck.TrySetResult();
+
+        await secondCheckTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => downloadTask.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(0, client.DownloadTextCallCount);
+        Assert.Equal(0, client.DownloadFileCallCount);
+        Assert.NotEqual(AppUpdateSessionStage.Error, coordinator.GetSnapshot().Stage);
+
+        var downloadCtsField = typeof(AppUpdateCoordinator).GetField("_downloadCts", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(downloadCtsField);
+        Assert.Null(downloadCtsField!.GetValue(coordinator));
+    }
+
+    [Fact]
+    public async Task AssetExportService_PhysicalPathWithBangAcquiresReadLock_AndVirtualArchivePathDoesNot()
+    {
+        using var temp = new TempTestDir("export-bang-path");
+        var bangDir = Path.Combine(temp.Root, "MyGame!");
+        Directory.CreateDirectory(bangDir);
+        var sourcePath = Path.Combine(bangDir, "sharedassets0.assets");
+        File.Copy(FixtureAssetsPath, sourcePath);
+
+        var isPhysicalMethod = typeof(AssetExportService).GetMethod("IsPhysicalFilePath", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(isPhysicalMethod);
+        Assert.True((bool)isPhysicalMethod!.Invoke(null, new object?[] { sourcePath })!);
+        Assert.False((bool)isPhysicalMethod.Invoke(null, new object?[] { Path.Combine(temp.Root, "pack.zip") + "!assets/sharedassets0.assets" })!);
+        Assert.False((bool)isPhysicalMethod.Invoke(null, new object?[] { "archive:/CAB-123/sharedassets0.assets" })!);
+
+        using var manager = new AssetsManager();
+        manager.LoadFiles(sourcePath);
+        var sf = Assert.Single(manager.assetsFileList);
+        var item = new AssetItem(sf.Objects.First());
+        var exportService = new AssetExportService();
+        var coordinator = ResourceAccessCoordinator.Shared;
+        var fileKey = ResourceAccessCoordinator.FileKey(sourcePath);
+
+        using (await coordinator.AcquireWriteAsync(fileKey))
+        {
+            using var blockedCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+            var outDir = Path.Combine(temp.Root, "out-blocked");
+            var ex = await Task.Run(() => Record.Exception(() => exportService.ExportAssetsBatch(
+                new[] { item },
+                ExportMode.Raw,
+                outDir,
+                new AssetBatchExportOptions
+                {
+                    AssetsFiles = manager.assetsFileList,
+                    MaxDegreeOfParallelism = 1,
+                    SourceFilesLocked = false,
+                    ThrowOnCancellation = true
+                },
+                blockedCts.Token)));
+            Assert.IsAssignableFrom<OperationCanceledException>(ex);
+        }
+
+        Assert.Equal(0, coordinator.TrackedKeyCount);
     }
 }

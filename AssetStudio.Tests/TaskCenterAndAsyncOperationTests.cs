@@ -17,6 +17,7 @@ using Xunit;
 
 namespace AssetStudio.Tests;
 
+[Collection("GlobalLoggerMutation")]
 public sealed class TaskCenterAndAsyncOperationTests
 {
     private sealed class TempTestDir : IDisposable

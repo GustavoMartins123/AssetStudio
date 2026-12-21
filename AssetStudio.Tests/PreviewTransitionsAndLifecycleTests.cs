@@ -360,7 +360,7 @@ namespace AssetStudio.Tests
                 "PreviewSceneHierarchyNodeParticlesAsync",
                 requireClearGameObjectInspector: true);
 
-            var nonMeshBody = ExtractMethodBody(uiParticle, "private bool TryOpenUiOrParticlePreviewForNonMeshGameObjectBackground(");
+            var nonMeshBody = ExtractMethodBody(uiParticle, "private async Task<bool> TryOpenUiOrParticlePreviewForNonMeshGameObjectBackgroundAsync(");
             Assert.Equal(2, CountOccurrences(nonMeshBody, "VideoReset()"));
             Assert.Equal(2, CountOccurrences(nonMeshBody, "AudioReset()"));
             Assert.Equal(2, CountOccurrences(nonMeshBody, "CancelPendingPreview()"));

@@ -230,6 +230,99 @@ public sealed class UnityNativeTerrainPrefabAndComponentsTests : IDisposable
         Assert.Equal(2, manifestEntry.TreeInstanceCount);
     }
 
+    [Theory]
+    [InlineData(0, true, false)]
+    [InlineData(1, true, true)]
+    [InlineData(1, false, true)]
+    [InlineData(2, true, false)]
+    public void MeshCollider_UnresolvedPointerCannotBorrowAnotherFilesMeshByPathId(int fileId, bool exportMeshes, bool auxiliary)
+    {
+        using var manager = new AssetsManager();
+        var file = CreateSyntheticSerializedFile(manager, "CAB-level", "2022.3.62f3");
+        var unrelated = CreateSyntheticSerializedFile(manager, "CAB-unrelated", "2022.3.62f3");
+        var mesh = CreateSyntheticQuadMesh(unrelated, 88, "WrongMesh");
+        var referenced = CreateSyntheticSerializedFile(manager, "CAB-referenced", "2022.3.62f3");
+        file.m_Externals.Add(new FileIdentifier { fileName = referenced.fileName, pathName = referenced.fileName });
+        var go = CreateSyntheticGameObject(file, 100, "Collider", true, 0);
+        var tr = CreateSyntheticTransform(file, 101, go, null, Vector3.Zero);
+        var component = CreateSyntheticObject<AssetStudio.Object>(file, 102, ClassIDType.MeshCollider);
+        AttachComponents(go, tr, component);
+
+        var outDir = Path.Combine(_tempRoot, "unresolved");
+        var result = new UnityProjectExporterService().ExportSceneToUnityProject([go], new UnityProjectExportOptions
+        {
+            OutputDirectory = outDir,
+            ExportMeshes = exportMeshes,
+            ExportColliderAuxiliaryMeshes = auxiliary,
+            ColliderFieldProvider = _ => new OrderedDictionary
+            {
+                ["m_IsTrigger"] = false,
+                ["m_Mesh"] = new OrderedDictionary { ["m_FileID"] = fileId, ["m_PathID"] = mesh.m_PathID }
+            }
+        });
+
+        Assert.True(result.Success, result.ErrorMessage);
+        Assert.True(result.IsPartial);
+        Assert.True(File.Exists(result.SceneFilePath));
+        Assert.NotNull(result.Manifest);
+        Assert.Contains(result.Manifest.MissingAssets, m => m.AssetType == "Mesh" && m.PathId == 88);
+        Assert.Contains(result.Manifest.Diagnostics, d =>
+            d.Severity == ExportDiagnosticSeverity.Warning
+            && d.Message.Contains($"FileID {fileId}, PathID 88", StringComparison.Ordinal));
+
+        var sceneYaml = File.ReadAllText(result.SceneFilePath);
+        Assert.DoesNotContain("WrongMesh", sceneYaml, StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            UnityProjectExporterService.ComputeUnityAssetGuid("mesh", unrelated.fileName, mesh.m_PathID, "WrongMesh"),
+            sceneYaml,
+            StringComparison.Ordinal);
+
+        var meshesDir = Path.Combine(outDir, "Assets", "Meshes");
+        if (Directory.Exists(meshesDir))
+        {
+            Assert.Empty(Directory.GetFiles(meshesDir, "*", SearchOption.AllDirectories));
+        }
+
+        var collidersDir = Path.Combine(outDir, "Assets", "Colliders");
+        if (Directory.Exists(collidersDir))
+        {
+            Assert.Empty(Directory.GetFiles(collidersDir, "*", SearchOption.AllDirectories));
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void MeshCollider_ResolvesOnlyTheNamedFileWhenPathIdsCollide(int fileId)
+    {
+        using var manager = new AssetsManager();
+        var owner = CreateSyntheticSerializedFile(manager, "CAB-owner", "2022.3.62f3");
+        var unrelated = CreateSyntheticSerializedFile(manager, "CAB-other", "2022.3.62f3");
+        var referenced = CreateSyntheticSerializedFile(manager, "CAB-reference", "2022.3.62f3");
+        owner.m_Externals.Add(new FileIdentifier { fileName = referenced.fileName, pathName = referenced.fileName });
+        var local = CreateSyntheticQuadMesh(owner, 88, "LocalMesh");
+        CreateSyntheticQuadMesh(unrelated, 88, "WrongMesh");
+        var external = CreateSyntheticQuadMesh(referenced, 88, "ExternalMesh");
+
+        var pointer = CreatePPtr<Mesh>(owner, fileId, 88);
+        Assert.Same(fileId == 0 ? local : external, ColliderMeshConverter.ResolveReferencedMesh(pointer));
+    }
+
+    [Fact]
+    public void MeshCollider_OutOfRangeFileIdReturnsNull()
+    {
+        using var manager = new AssetsManager();
+        var owner = CreateSyntheticSerializedFile(manager, "CAB-owner", "2022.3.62f3");
+        var unrelated = CreateSyntheticSerializedFile(manager, "CAB-other", "2022.3.62f3");
+        var referenced = CreateSyntheticSerializedFile(manager, "CAB-reference", "2022.3.62f3");
+        owner.m_Externals.Add(new FileIdentifier { fileName = referenced.fileName, pathName = referenced.fileName });
+        CreateSyntheticQuadMesh(unrelated, 88, "WrongMesh");
+        CreateSyntheticQuadMesh(referenced, 88, "ExternalMesh");
+
+        var pointer = CreatePPtr<Mesh>(owner, 2, 88);
+        Assert.Null(ColliderMeshConverter.ResolveReferencedMesh(pointer));
+    }
+
     [Fact]
     public void NativeTerrainDataExport_CorruptOrMissingHeightmap_FallsBackExplicitlyToMeshAndDocumentsManifest()
     {

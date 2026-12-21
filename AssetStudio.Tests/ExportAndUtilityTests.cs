@@ -13,10 +13,6 @@ namespace AssetStudio.Tests
 {
     public class ExportAndUtilityTests
     {
-        private static readonly MethodInfo YamlStringMethod =
-            typeof(AssetExportHelper).GetMethod("YamlString", BindingFlags.Static | BindingFlags.NonPublic)
-            ?? throw new InvalidOperationException("AssetExportHelper.YamlString method not found.");
-
         private static readonly MethodInfo GetMinimumDataSizeMethod =
             typeof(Texture2DConverter).GetMethod("GetMinimumDataSize", BindingFlags.Static | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException("Texture2DConverter.GetMinimumDataSize method not found.");
@@ -82,13 +78,13 @@ namespace AssetStudio.Tests
         [Fact]
         public void YamlString_EscapesControlAndQuoteCharactersToPreventInjection_RegressionSEC11()
         {
-            Assert.Equal(string.Empty, InvokeYamlString(null!));
-            Assert.Equal(string.Empty, InvokeYamlString(string.Empty));
-            Assert.Equal("StandardMaterial", InvokeYamlString("StandardMaterial"));
+            Assert.Equal(string.Empty, UnityYamlText.YamlString(null));
+            Assert.Equal(string.Empty, UnityYamlText.YamlString(string.Empty));
+            Assert.Equal("StandardMaterial", UnityYamlText.YamlString("StandardMaterial"));
 
             // Attempted YAML key injection via CR/LF, tab, backslash, and quotes
             var payload = "Evil\r\n  m_Shader: {fileID: 999}\t\"quoted\"\\slash";
-            var escaped = InvokeYamlString(payload);
+            var escaped = UnityYamlText.YamlString(payload);
 
             Assert.StartsWith("\"", escaped);
             Assert.EndsWith("\"", escaped);
@@ -296,11 +292,6 @@ namespace AssetStudio.Tests
         {
             long actual = (long)GetMinimumDataSizeMethod.Invoke(null, new object[] { format, width, height })!;
             Assert.Equal(expectedBytes, actual);
-        }
-
-        private static string InvokeYamlString(string value)
-        {
-            return (string)YamlStringMethod.Invoke(null, new object?[] { value })!;
         }
 
         private static uint ComputeAdler32(byte[] data)
