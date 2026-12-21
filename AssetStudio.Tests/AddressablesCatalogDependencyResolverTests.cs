@@ -571,7 +571,7 @@ namespace AssetStudio.Tests
             return fullBytes;
         }
 
-        private static string BuildAddressablesV1CatalogJson(
+        internal static string BuildAddressablesV1CatalogJson(
             string[] internalIds,
             string[] prefixes,
             int[][] buckets,
