@@ -220,9 +220,23 @@ public partial class MainWindow
                 requestGeneration: _projectSessionScope?.ExportState.ExportGeneration ?? 0L,
                 operationId: string.Empty,
                 includeActiveTab: false),
-            BeginOperationScope = descriptor => _projectSessionScope != null && !_projectSessionScope.IsTearingDownOrDisposed
-                ? _projectSessionScope.CreateOperationScope(descriptor)
-                : null,
+            BeginOperationScope = descriptor =>
+            {
+                var sessionScope = _projectSessionScope;
+                if (sessionScope == null || sessionScope.IsTearingDownOrDisposed)
+                {
+                    return null;
+                }
+
+                try
+                {
+                    return sessionScope.CreateOperationScope(descriptor);
+                }
+                catch (ObjectDisposedException)
+                {
+                    return null;
+                }
+            },
             SessionCancellationTokenProvider = () => _projectSessionScope?.CancellationToken ?? CancellationToken.None
         };
         return createdCoordinator;

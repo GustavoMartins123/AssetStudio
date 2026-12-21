@@ -390,11 +390,12 @@ public sealed class SessionRecoveryCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(registry);
         ArgumentNullException.ThrowIfNull(snapshot);
 
-        return RestoreSessionsIntoRegistryAsync(
-            registry,
-            snapshot,
-            optionsFactory,
-            closeExistingFirst: clearExistingFirst).GetAwaiter().GetResult();
+        if (clearExistingFirst)
+        {
+            Task.Run(() => registry.CloseAllSessionsAsync()).GetAwaiter().GetResult();
+        }
+
+        return RestoreSessionsIntoRegistryCore(registry, snapshot, optionsFactory);
     }
 
     public async Task<IReadOnlyList<ManagedProjectSession>> RestoreSessionsIntoRegistryAsync(

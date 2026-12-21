@@ -88,18 +88,20 @@ public sealed class SessionRecoveryService : IDisposable
 
     public SessionRecoveryState? DetectPendingRecovery()
     {
-        lock (_syncRoot)
+        SessionRecoveryState? persisted;
+        lock (_ioLock)
         {
-            var persisted = ReadStateUnsafe();
-            if (persisted == null || persisted.IsCleanShutdown)
-            {
-                return null;
-            }
-
-            return persisted.HasMeaningfulSessionData()
-                ? persisted.Clone()
-                : null;
+            persisted = ReadStateUnsafe();
         }
+
+        if (persisted == null || persisted.IsCleanShutdown)
+        {
+            return null;
+        }
+
+        return persisted.HasMeaningfulSessionData()
+            ? persisted.Clone()
+            : null;
     }
 
     public SessionRecoveryState BeginSession(
@@ -112,6 +114,10 @@ public sealed class SessionRecoveryService : IDisposable
         WorkspaceRightTab rightTab = WorkspaceRightTab.Preview)
     {
         var now = DateTime.UtcNow;
+        SessionRecoveryState toWrite;
+        SessionRecoveryState snapshot;
+        CancellationTokenSource? debounceToCancel;
+        long version;
         lock (_syncRoot)
         {
             _activeSession = new SessionRecoveryState
@@ -134,21 +140,37 @@ public sealed class SessionRecoveryService : IDisposable
                 UncommittedEdits = new UncommittedEditsSummary()
             };
 
+            debounceToCancel = _debounceCts;
+            _debounceCts = null;
             _hasPendingScheduledWrite = false;
-            _scheduledWriteVersion++;
-            WriteStateAtomicallyUnsafe(_activeSession);
-            return _activeSession.Clone();
+            version = Interlocked.Increment(ref _scheduledWriteVersion);
+            toWrite = _activeSession.Clone();
+            snapshot = _activeSession.Clone();
         }
+
+        CancelAndDisposeDebounceCts(debounceToCancel);
+        WriteStateAtomicallySerialized(toWrite, version);
+        return snapshot;
     }
 
     public SessionRecoveryState ScheduleCheckpoint(Action<SessionRecoveryState> updateAction, int debounceMilliseconds = 150)
     {
         ArgumentNullException.ThrowIfNull(updateAction);
 
+        int delayMs = Math.Clamp(debounceMilliseconds, 0, 2000);
         SessionRecoveryState snapshot;
         long version;
+        CancellationTokenSource? previousDebounce;
+        CancellationTokenSource? nextDebounce = null;
+        CancellationToken delayToken = default;
+
         lock (_syncRoot)
         {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return _activeSession?.Clone() ?? new SessionRecoveryState();
+            }
+
             _activeSession ??= new SessionRecoveryState
             {
                 SchemaVersion = 1,
@@ -164,26 +186,35 @@ public sealed class SessionRecoveryService : IDisposable
             _activeSession.UncommittedEdits ??= new UncommittedEditsSummary();
             _activeSession.OpenLoadPaths ??= new List<string>();
             _hasPendingScheduledWrite = true;
-            version = ++_scheduledWriteVersion;
+            version = Interlocked.Increment(ref _scheduledWriteVersion);
             snapshot = _activeSession.Clone();
-        }
 
-        int delayMs = Math.Clamp(debounceMilliseconds, 0, 2000);
-        CancellationTokenSource? previousDebounce;
-        CancellationTokenSource nextDebounce;
-        CancellationToken delayToken;
-        lock (_syncRoot)
-        {
             previousDebounce = _debounceCts;
-            nextDebounce = new CancellationTokenSource();
-            _debounceCts = nextDebounce;
-            delayToken = nextDebounce.Token;
+            if (delayMs > 0)
+            {
+                nextDebounce = new CancellationTokenSource();
+                _debounceCts = nextDebounce;
+                delayToken = nextDebounce.Token;
+            }
+            else
+            {
+                _debounceCts = null;
+            }
         }
 
         CancelAndDisposeDebounceCts(previousDebounce);
-        AsyncTaskObserver.Observe(
-            FlushScheduledWriteAfterDelayAsync(delayMs, version, nextDebounce, delayToken),
-            "session-recovery-checkpoint-flush");
+        if (delayMs == 0)
+        {
+            AsyncTaskObserver.Observe(
+                Task.Run(() => FlushScheduledWriteIfVersionMatches(version)),
+                "session-recovery-checkpoint-flush");
+        }
+        else
+        {
+            AsyncTaskObserver.Observe(
+                FlushScheduledWriteAfterDelayAsync(delayMs, version, nextDebounce!, delayToken),
+                "session-recovery-checkpoint-flush");
+        }
 
         return snapshot;
     }
@@ -242,6 +273,7 @@ public sealed class SessionRecoveryService : IDisposable
     {
         SessionRecoveryState? toWrite = null;
         CancellationTokenSource? debounceToCancel;
+        long version = 0;
         lock (_syncRoot)
         {
             debounceToCancel = _debounceCts;
@@ -253,7 +285,7 @@ public sealed class SessionRecoveryService : IDisposable
             else
             {
                 _hasPendingScheduledWrite = false;
-                _scheduledWriteVersion++;
+                version = Interlocked.Increment(ref _scheduledWriteVersion);
                 toWrite = _activeSession.Clone();
             }
         }
@@ -261,7 +293,13 @@ public sealed class SessionRecoveryService : IDisposable
         CancelAndDisposeDebounceCts(debounceToCancel);
         if (toWrite != null)
         {
-            WriteStateAtomicallySerialized(toWrite);
+            WriteStateAtomicallySerialized(toWrite, version);
+        }
+        else
+        {
+            lock (_ioLock)
+            {
+            }
         }
     }
 
@@ -270,7 +308,10 @@ public sealed class SessionRecoveryService : IDisposable
         SessionRecoveryState? toWrite = null;
         lock (_syncRoot)
         {
-            if (!_hasPendingScheduledWrite || _scheduledWriteVersion != version || _activeSession == null)
+            if (Volatile.Read(ref _disposed) != 0
+                || !_hasPendingScheduledWrite
+                || Interlocked.Read(ref _scheduledWriteVersion) != version
+                || _activeSession == null)
             {
                 return;
             }
@@ -279,7 +320,7 @@ public sealed class SessionRecoveryService : IDisposable
             toWrite = _activeSession.Clone();
         }
 
-        WriteStateAtomicallySerialized(toWrite);
+        WriteStateAtomicallySerialized(toWrite, version);
     }
 
     public SessionRecoveryState UpdateCheckpoint(Action<SessionRecoveryState> updateAction)
@@ -288,6 +329,7 @@ public sealed class SessionRecoveryService : IDisposable
 
         SessionRecoveryState toWrite;
         CancellationTokenSource? debounceToCancel;
+        long version;
         lock (_syncRoot)
         {
             _activeSession ??= new SessionRecoveryState
@@ -305,14 +347,14 @@ public sealed class SessionRecoveryService : IDisposable
             _activeSession.UncommittedEdits ??= new UncommittedEditsSummary();
             _activeSession.OpenLoadPaths ??= new List<string>();
             _hasPendingScheduledWrite = false;
-            _scheduledWriteVersion++;
+            version = Interlocked.Increment(ref _scheduledWriteVersion);
             debounceToCancel = _debounceCts;
             _debounceCts = null;
             toWrite = _activeSession.Clone();
         }
 
         CancelAndDisposeDebounceCts(debounceToCancel);
-        WriteStateAtomicallySerialized(toWrite);
+        WriteStateAtomicallySerialized(toWrite, version);
         return toWrite.Clone();
     }
 
@@ -335,35 +377,19 @@ public sealed class SessionRecoveryService : IDisposable
 
     public void MarkCleanShutdown()
     {
-        SessionRecoveryState? toWrite;
+        SessionRecoveryState? toWrite = null;
         CancellationTokenSource? debounceToCancel;
+        long version = 0;
         lock (_syncRoot)
         {
             debounceToCancel = _debounceCts;
             _debounceCts = null;
-            if (_activeSession == null)
-            {
-                var existing = ReadStateUnsafe();
-                if (existing == null)
-                {
-                    toWrite = null;
-                }
-                else
-                {
-                    _activeSession = existing;
-                    _activeSession.IsCleanShutdown = true;
-                    _activeSession.LastCheckpointUtc = DateTime.UtcNow;
-                    _hasPendingScheduledWrite = false;
-                    _scheduledWriteVersion++;
-                    toWrite = _activeSession.Clone();
-                }
-            }
-            else
+            if (_activeSession != null)
             {
                 _activeSession.IsCleanShutdown = true;
                 _activeSession.LastCheckpointUtc = DateTime.UtcNow;
                 _hasPendingScheduledWrite = false;
-                _scheduledWriteVersion++;
+                version = Interlocked.Increment(ref _scheduledWriteVersion);
                 toWrite = _activeSession.Clone();
             }
         }
@@ -371,17 +397,57 @@ public sealed class SessionRecoveryService : IDisposable
         CancelAndDisposeDebounceCts(debounceToCancel);
         if (toWrite != null)
         {
-            WriteStateAtomicallySerialized(toWrite);
+            WriteStateAtomicallySerialized(toWrite, version);
+            return;
+        }
+
+        lock (_ioLock)
+        {
+            var existing = ReadStateUnsafe();
+            if (existing == null)
+            {
+                return;
+            }
+
+            lock (_syncRoot)
+            {
+                if (_activeSession != null)
+                {
+                    return;
+                }
+
+                _activeSession = existing;
+                _activeSession.IsCleanShutdown = true;
+                _activeSession.LastCheckpointUtc = DateTime.UtcNow;
+                _hasPendingScheduledWrite = false;
+                version = Interlocked.Increment(ref _scheduledWriteVersion);
+                toWrite = _activeSession.Clone();
+            }
+
+            if (Interlocked.Read(ref _scheduledWriteVersion) != version)
+            {
+                return;
+            }
+
+            try
+            {
+                WriteStateAtomicallyUnsafe(toWrite);
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to persist session recovery checkpoint '{_checkpointPath}': {ex.Message}");
+            }
         }
     }
 
     public void ClearPersistedRecovery()
     {
         CancellationTokenSource? debounceToCancel;
+        long version;
         lock (_syncRoot)
         {
             _hasPendingScheduledWrite = false;
-            _scheduledWriteVersion++;
+            version = Interlocked.Increment(ref _scheduledWriteVersion);
             debounceToCancel = _debounceCts;
             _debounceCts = null;
         }
@@ -389,6 +455,11 @@ public sealed class SessionRecoveryService : IDisposable
         CancelAndDisposeDebounceCts(debounceToCancel);
         lock (_ioLock)
         {
+            if (Interlocked.Read(ref _scheduledWriteVersion) != version)
+            {
+                return;
+            }
+
             try
             {
                 if (File.Exists(_checkpointPath))
@@ -403,10 +474,15 @@ public sealed class SessionRecoveryService : IDisposable
         }
     }
 
-    private void WriteStateAtomicallySerialized(SessionRecoveryState state)
+    private void WriteStateAtomicallySerialized(SessionRecoveryState state, long snapshotVersion)
     {
         lock (_ioLock)
         {
+            if (Interlocked.Read(ref _scheduledWriteVersion) != snapshotVersion)
+            {
+                return;
+            }
+
             try
             {
                 WriteStateAtomicallyUnsafe(state);

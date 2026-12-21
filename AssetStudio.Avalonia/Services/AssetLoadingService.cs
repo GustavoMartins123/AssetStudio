@@ -39,9 +39,25 @@ namespace AssetStudio.Avalonia.Services
         private string _currentIndexingFile = string.Empty;
         private string _lastReadIndexingFile = string.Empty;
 
-        public bool IsIndexingActive => _indexingTask != null && !_indexingTask.IsCompleted;
+        public bool IsIndexingActive
+        {
+            get
+            {
+                var task = ActiveIndexingTask;
+                return task != null && !task.IsCompleted;
+            }
+        }
         public bool IsIndexingPaused => _isIndexingPaused;
-        public Task? ActiveIndexingTask => _indexingTask;
+        public Task? ActiveIndexingTask
+        {
+            get
+            {
+                lock (_indexingCtsLock)
+                {
+                    return _indexingTask;
+                }
+            }
+        }
 
         public int PendingCount
         {
@@ -346,21 +362,34 @@ namespace AssetStudio.Avalonia.Services
             EmitIndexingProgress("running");
 
             var sceneMetadataCollector = ProjectLoadingService.ResetSceneMetadataCollector(assetsManager);
-            var previousLazyCallback = assetsManager.OnLazySerializedFileIndexed;
-            Action<SerializedFile, AssetBundle?, BuildSettings?, bool> wrappedLazyCallback = (sf, bundle, buildSettings, hasGameObjects) =>
+            Action<SerializedFile, AssetBundle?, BuildSettings?, bool>? previousLazyCallback = null;
+            Action<SerializedFile, AssetBundle?, BuildSettings?, bool>? wrappedLazyCallback = null;
+            lock (_indexingCtsLock)
             {
-                ProjectLoadingService.RecordFromLazyIndexedSerializedFile(
-                    sf,
-                    bundle,
-                    buildSettings,
-                    hasGameObjects,
-                    sceneMetadataCollector);
-                previousLazyCallback?.Invoke(sf, bundle, buildSettings, hasGameObjects);
-            };
-            assetsManager.OnLazySerializedFileIndexed = wrappedLazyCallback;
+                if (ReferenceEquals(_indexingCts, newCts))
+                {
+                    previousLazyCallback = assetsManager.OnLazySerializedFileIndexed;
+                    wrappedLazyCallback = (sf, bundle, buildSettings, hasGameObjects) =>
+                    {
+                        ProjectLoadingService.RecordFromLazyIndexedSerializedFile(
+                            sf,
+                            bundle,
+                            buildSettings,
+                            hasGameObjects,
+                            sceneMetadataCollector);
+                        previousLazyCallback?.Invoke(sf, bundle, buildSettings, hasGameObjects);
+                    };
+                    assetsManager.OnLazySerializedFileIndexed = wrappedLazyCallback;
+                }
+            }
 
             void RestoreLazyCallback()
             {
+                if (wrappedLazyCallback == null)
+                {
+                    return;
+                }
+
                 lock (_indexingCtsLock)
                 {
                     if (ReferenceEquals(assetsManager.OnLazySerializedFileIndexed, wrappedLazyCallback))
@@ -705,7 +734,13 @@ namespace AssetStudio.Avalonia.Services
                     try { newCts.Dispose(); } catch (ObjectDisposedException) { }
                 }
             });
-            _indexingTask = indexingTask;
+            lock (_indexingCtsLock)
+            {
+                if (ReferenceEquals(_indexingCts, newCts))
+                {
+                    _indexingTask = indexingTask;
+                }
+            }
             AsyncTaskObserver.Observe(indexingTask, "progressive-indexing");
         }
 

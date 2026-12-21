@@ -63,10 +63,10 @@ namespace AssetStudio.Avalonia
                     break;
                 case LoggerEvent.Warning:
                     AddMessage(loggerEvent, message);
-                    action(message);
+                    InvokeActionSafely(message);
                     break;
                 default:
-                    action(message);
+                    InvokeActionSafely(message);
                     break;
             }
         }
@@ -79,6 +79,16 @@ namespace AssetStudio.Avalonia
             }
 
             Interlocked.Increment(ref _pendingErrorCount);
+            TryStartErrorStatusFlush();
+        }
+
+        private void TryStartErrorStatusFlush()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
             if (Interlocked.CompareExchange(ref _errorStatusPending, 1, 0) == 0)
             {
                 if (errorBatchDelay == TimeSpan.Zero)
@@ -124,26 +134,41 @@ namespace AssetStudio.Avalonia
 
         private void FlushErrorStatusUpdate()
         {
+            Interlocked.Exchange(ref _errorStatusPending, 0);
             if (Volatile.Read(ref _disposed) != 0)
             {
-                Interlocked.Exchange(ref _errorStatusPending, 0);
                 return;
             }
 
             var count = Interlocked.Exchange(ref _pendingErrorCount, 0);
-            Interlocked.Exchange(ref _errorStatusPending, 0);
-            if (count <= 0 || Volatile.Read(ref _disposed) != 0)
+            if (count > 0 && Volatile.Read(ref _disposed) == 0)
             {
-                return;
+                try
+                {
+                    InvokeActionSafely($"Error logged ({count} new). Export errors.txt to inspect details.");
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"GUILogger status callback failed: {ex.Message}");
+                }
             }
 
-            try
+            if (Volatile.Read(ref _pendingErrorCount) > 0 && Volatile.Read(ref _disposed) == 0)
             {
-                action($"Error logged ({count} new). Export errors.txt to inspect details.");
+                TryStartErrorStatusFlush();
             }
-            catch (Exception ex)
+        }
+
+        private void InvokeActionSafely(string message)
+        {
+            lock (_disposeLock)
             {
-                System.Diagnostics.Debug.WriteLine($"GUILogger status callback failed: {ex.Message}");
+                if (Volatile.Read(ref _disposed) != 0)
+                {
+                    return;
+                }
+
+                action(message);
             }
         }
 

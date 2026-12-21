@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio;
@@ -57,7 +58,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
     private readonly IUiDispatcher _uiDispatcher;
     private readonly Action<string>? _onTeardownStage;
     private readonly object _promptCtsLock = new();
-    private readonly CancellationTokenSource _promptShutdownCts = new();
+    private CancellationTokenSource _promptShutdownCts = new();
     private int _promptShutdownDisposed;
     private int _teardownExecuted;
     private Task<bool>? _activeTeardownTask;
@@ -96,6 +97,29 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
             catch (ObjectDisposedException)
             {
             }
+        }
+    }
+
+    internal void ResetPendingPrompts()
+    {
+        CancellationTokenSource? previous = null;
+        lock (_promptCtsLock)
+        {
+            if (_promptShutdownDisposed != 0 || IsTornDown || !_promptShutdownCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            previous = _promptShutdownCts;
+            _promptShutdownCts = new CancellationTokenSource();
+        }
+
+        try
+        {
+            previous.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 
@@ -139,7 +163,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
     {
         ArgumentNullException.ThrowIfNull(host);
 
-        // Stage 1: Block new operations and guarantee idempotent single teardown execution.
+        // Block new operations and guarantee idempotent single teardown execution.
         if (Interlocked.Exchange(ref _teardownExecuted, 1) != 0)
         {
             return Volatile.Read(ref _activeTeardownTask) ?? Task.FromResult(false);
@@ -160,8 +184,9 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
     {
         BeginTeardownCancellationStages(host);
 
-        // Stage 3: Await bounded cancellation boundary for active background indexing before releasing resources.
+        // Await bounded cancellation boundary for active background indexing before releasing resources.
         _onTeardownStage?.Invoke("await");
+        var awaitStopwatch = Stopwatch.StartNew();
         var activeIndexingTask = host.LoadingService.ActiveIndexingTask;
         if (activeIndexingTask != null && !activeIndexingTask.IsCompleted)
         {
@@ -169,21 +194,30 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
                 .ConfigureAwait(false);
         }
 
-        host.FlushAvatarPreviewSettingsSave();
-
         bool deferFinalDispose;
         if (_uiDispatcher.CheckAccess())
         {
+            host.FlushAvatarPreviewSettingsSave();
             deferFinalDispose = CompleteTeardownStages4To6(host, useAsyncSessionDispose: true);
         }
         else
         {
             deferFinalDispose = await _uiDispatcher.InvokeAsync(() =>
-                CompleteTeardownStages4To6(host, useAsyncSessionDispose: true)).ConfigureAwait(false);
+            {
+                host.FlushAvatarPreviewSettingsSave();
+                return CompleteTeardownStages4To6(host, useAsyncSessionDispose: true);
+            }).ConfigureAwait(false);
         }
 
         if (deferFinalDispose && host.ProjectSessionScope != null)
         {
+            var remainingTimeout = indexingAwaitTimeout - awaitStopwatch.Elapsed;
+            if (remainingTimeout < TimeSpan.Zero)
+            {
+                remainingTimeout = TimeSpan.Zero;
+            }
+
+            await host.ProjectSessionScope.TeardownAsync(remainingTimeout).ConfigureAwait(false);
             await host.ProjectSessionScope.DisposeAsync().ConfigureAwait(false);
             host.OwnedCompositionRoot?.Dispose();
             AsyncTaskObserver.Observe(
@@ -199,7 +233,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
     {
         ArgumentNullException.ThrowIfNull(host);
 
-        // Stage 1: Block new operations and guarantee idempotent single teardown execution.
+        // Block new operations and guarantee idempotent single teardown execution.
         if (Interlocked.Exchange(ref _teardownExecuted, 1) != 0)
         {
             return false;
@@ -207,7 +241,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
         BeginTeardownCancellationStages(host);
 
-        // Stage 3: Wait briefly off the UI thread for active background indexing before releasing resources.
+        // Wait briefly off the UI thread for active background indexing before releasing resources.
         _onTeardownStage?.Invoke("await");
         var activeIndexingTask = host.LoadingService.ActiveIndexingTask;
         if (activeIndexingTask != null && !activeIndexingTask.IsCompleted)
@@ -242,7 +276,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         CancelPendingPrompts();
         _onTeardownStage?.Invoke("block-new-ops");
 
-        // Stage 2: Cancel active session, indexing, scans, analysis, preview/request coordinators, and preloaders.
+        // Cancel active session, indexing, scans, analysis, preview/request coordinators, and preloaders.
         _onTeardownStage?.Invoke("cancel");
         host.TeardownActiveProjectSession();
         host.CancelLazySceneHierarchyOperations();
@@ -257,14 +291,14 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
 
     private bool CompleteTeardownStages4To6(IResourceLifetimeTeardownHost host, bool useAsyncSessionDispose)
     {
-        // Stage 4: Dispose previews, workspace tabs/UX, native GPU renderers, timers, audio/video, and docked editors.
+        // Dispose previews, workspace tabs/UX, native GPU renderers, timers, audio/video, and docked editors.
         _onTeardownStage?.Invoke("dispose-previews");
         host.ClearPreviewAndAnimationCaches();
         host.TeardownWorkspaceAndPreviews();
         host.DetachUiEventHandlersAndTimers();
         host.DisposeMediaAndAudioServices();
 
-        // Stage 5: Clear per-project caches, collections, static auxiliary caches, assembly loader, and runtimes.
+        // Clear per-project caches, collections, static auxiliary caches, assembly loader, and runtimes.
         _onTeardownStage?.Invoke("clear-caches");
         host.ClearUiCollectionsAndSessionState();
         host.RestoreStaticHooks();
@@ -290,7 +324,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         }
         host.DisposeAuxiliaryRuntimes();
 
-        // Stage 6: Release file handles, ViewModels, OwnedResourceScope, and composition scopes, then schedule reclaim.
+        // Release file handles, ViewModels, OwnedResourceScope, and composition scopes, then schedule reclaim.
         _onTeardownStage?.Invoke("release-handles");
         host.ViewModel.ResetSession();
         host.ViewModel.Dispose();
@@ -396,13 +430,14 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
             return MemoryPressureResult.StopAndKeep;
         }
 
+        var linkedToken = linkedCts.Token;
         var message = BuildMemoryPressurePromptMessage(operation, loadPercent, limitPercent);
         Task<MemoryPressureResult> dialogTask;
         try
         {
             dialogTask = _uiDispatcher.InvokeAsync(async () =>
             {
-                if (isWindowClosingOrClosed() || linkedCts.IsCancellationRequested)
+                if (isWindowClosingOrClosed() || linkedToken.IsCancellationRequested)
                 {
                     return MemoryPressureResult.StopAndKeep;
                 }
@@ -423,7 +458,7 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         return WaitForDialogResultOrCancellation(
             dialogTask,
             () => isWindowClosingOrClosed() || IsTornDown,
-            linkedCts.Token,
+            linkedToken,
             MemoryPressureResult.StopAndKeep,
             $"memory-pressure-dialog:{operation}");
     }
@@ -435,31 +470,35 @@ public sealed class ResourceLifetimeCoordinator : IDisposable
         T fallbackResult,
         string operationName)
     {
-        while (!dialogTask.IsCompleted)
+        if (dialogTask.IsCompleted)
         {
-            if (isClosing() || cancellationToken.IsCancellationRequested)
+            return UnwrapDialogTask(dialogTask, operationName, fallbackResult);
+        }
+
+        if (isClosing() || cancellationToken.IsCancellationRequested)
+        {
+            AsyncTaskObserver.Observe(dialogTask, operationName);
+            return fallbackResult;
+        }
+
+        var cancelTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (cancellationToken.CanBeCanceled
+            ? cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), cancelTcs)
+            : default)
+        {
+            var completed = Task.WhenAny(dialogTask, cancelTcs.Task).GetAwaiter().GetResult();
+            if (!ReferenceEquals(completed, dialogTask) || isClosing() || cancellationToken.IsCancellationRequested)
             {
                 AsyncTaskObserver.Observe(dialogTask, operationName);
                 return fallbackResult;
             }
-
-            using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var delayTask = Task.Delay(TimeSpan.FromMilliseconds(200), delayCts.Token);
-            var completed = Task.WhenAny(dialogTask, delayTask).GetAwaiter().GetResult();
-            try
-            {
-                delayCts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-
-            if (ReferenceEquals(completed, dialogTask))
-            {
-                break;
-            }
         }
 
+        return UnwrapDialogTask(dialogTask, operationName, fallbackResult);
+    }
+
+    private static T UnwrapDialogTask<T>(Task<T> dialogTask, string operationName, T fallbackResult)
+    {
         try
         {
             return dialogTask.GetAwaiter().GetResult();

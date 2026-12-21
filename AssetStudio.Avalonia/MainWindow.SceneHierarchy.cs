@@ -231,18 +231,25 @@ public partial class MainWindow
     private Task ExportSelectedSubtreeGlbWithLazySupportAsync() =>
         AssetNavigation.ExportSelectedSubtreeGlbWithLazySupportAsync();
 
-    private void TreeSearch_TextChanged(object? sender, TextChangedEventArgs e) =>
-        AssetSearch.HandleSearchTextChanged(treeSearch.Text);
+    private void TreeSearch_TextChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (IsWindowClosingOrClosed)
+        {
+            return;
+        }
+
+        AssetSearch.HandleSearchTextChanged(treeSearch?.Text);
+    }
 
     private async void TreeSearch_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Enter)
+        if (IsWindowClosingOrClosed || e.Key != Key.Enter)
         {
             return;
         }
 
         e.Handled = true;
-        var query = treeSearch.Text;
+        var query = treeSearch?.Text;
         await AsyncTaskObserver.RunGuardedUiEventAsync(
             () => AssetSearch.ExecuteSearchAsync(query),
             "MainWindow.TreeSearch_KeyDown");

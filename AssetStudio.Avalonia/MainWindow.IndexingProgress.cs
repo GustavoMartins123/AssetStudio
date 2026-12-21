@@ -26,7 +26,22 @@ public partial class MainWindow
             (paths, prefix) => BeginProgressiveLoadAsync(paths, prefix));
 
     private void StatusStripUpdate(string text)
-        => GetSessionLifecycleCoordinator().PostStatusUpdate(text, s => ViewModel.StatusText = s);
+    {
+        if (IsWindowClosingOrClosed || (_projectSessionScope?.IsTearingDownOrDisposed ?? false))
+        {
+            return;
+        }
+
+        GetSessionLifecycleCoordinator().PostStatusUpdate(text, s =>
+        {
+            if (IsWindowClosingOrClosed || (_projectSessionScope?.IsTearingDownOrDisposed ?? false))
+            {
+                return;
+            }
+
+            ViewModel.StatusText = s;
+        });
+    }
 
     private void SetProgressBarValue(int value)
         => GetSessionLifecycleCoordinator().PostProgressBarValue(

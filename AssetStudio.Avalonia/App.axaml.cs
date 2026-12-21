@@ -286,7 +286,8 @@ public partial class App : Application
     private async Task PrepareForUpdateShutdownAsync()
     {
         var root = EnsureCompositionRoot();
-        var presentationShutdowns = new List<Task>();
+        var mainWindows = new List<MainWindow>();
+        var teardownTasks = new List<Task>();
         await root.UiDispatcher.InvokeAsync(() =>
         {
             if (_activeUpdateDialog != null)
@@ -307,30 +308,62 @@ public partial class App : Application
                     if (window is MainWindow mainWindow)
                     {
                         mainWindow.TeardownProjectSession();
-                        presentationShutdowns.Add(mainWindow.ProjectSessionTeardown);
-                        presentationShutdowns.Add(mainWindow.GpuPresentationShutdown);
+                        mainWindows.Add(mainWindow);
+                        teardownTasks.Add(mainWindow.ProjectSessionTeardown);
                     }
                 }
             }
         }).ConfigureAwait(false);
 
-        if (presentationShutdowns.Count > 0)
+        if (teardownTasks.Count > 0)
         {
-            var allShutdowns = Task.WhenAll(presentationShutdowns);
+            var allTeardowns = Task.WhenAll(teardownTasks);
             try
             {
-                await allShutdowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
+                await allTeardowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
             }
             catch (TimeoutException)
             {
-                AsyncTaskObserver.Observe(allShutdowns, "update-shutdown-drain");
-                Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown before update exit.");
+                AsyncTaskObserver.Observe(allTeardowns, "update-shutdown-teardown-drain");
+                Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for project session teardown before update exit.");
             }
             catch (Exception ex)
             {
-                Logger.Warning($"Error while waiting for shutdown before update exit: {ex.Message}");
+                Logger.Warning($"Error while waiting for project session teardown before update exit: {ex.Message}");
             }
         }
+
+        if (mainWindows.Count > 0)
+        {
+            var gpuShutdowns = new List<Task>(mainWindows.Count);
+            foreach (var mainWindow in mainWindows)
+            {
+                var gpuTask = mainWindow.GpuPresentationShutdown;
+                if (!gpuTask.IsCompleted)
+                {
+                    gpuShutdowns.Add(gpuTask);
+                }
+            }
+
+            if (gpuShutdowns.Count > 0)
+            {
+                var allGpuShutdowns = Task.WhenAll(gpuShutdowns);
+                try
+                {
+                    await allGpuShutdowns.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    AsyncTaskObserver.Observe(allGpuShutdowns, "update-shutdown-gpu-drain");
+                    Logger.Warning($"Timed out waiting {MainWindow.GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for GPU presentation shutdown before update exit.");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Error while waiting for GPU presentation shutdown before update exit: {ex.Message}");
+                }
+            }
+        }
+
         await Task.Run(root.Settings.PrepareForApplicationShutdown).ConfigureAwait(false);
     }
 
@@ -436,9 +469,46 @@ public partial class App : Application
             {
                 nextWindow.BeginRefreshProjects(selectedProjectId);
                 AsyncTaskObserver.Observe(
-                    ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync(),
+                    ReclaimAfterWindowTeardownAsync(currentWindow),
                     "post-close-memory-reclaim");
             });
+    }
+
+    private static async Task ReclaimAfterWindowTeardownAsync(MainWindow window)
+    {
+        var teardown = window.ProjectSessionTeardown;
+        if (!teardown.IsCompleted)
+        {
+            try
+            {
+                await teardown.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                AsyncTaskObserver.Observe(teardown, "navigate-pm-teardown-drain");
+            }
+            catch
+            {
+            }
+        }
+
+        var gpuShutdown = window.GpuPresentationShutdown;
+        if (!gpuShutdown.IsCompleted)
+        {
+            try
+            {
+                await gpuShutdown.WaitAsync(MainWindow.GpuPresentationShutdownTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                AsyncTaskObserver.Observe(gpuShutdown, "navigate-pm-gpu-drain");
+            }
+            catch
+            {
+            }
+        }
+
+        await ProjectSessionMemoryReclaimer.SchedulePostCloseReclaimAsync().ConfigureAwait(false);
     }
 
     private void AssignDesktopMainWindow(Window nextWindow)

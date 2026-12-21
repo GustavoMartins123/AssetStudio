@@ -22,7 +22,9 @@ public partial class MainWindow
         projectAnalysisService: CompositionRoot?.ProjectAnalysis,
         externalMiddlewareRegistry: CompositionRoot?.ExternalMiddleware)
     {
-        ProjectSessionScope = _projectSessionScope
+        ProjectSessionScope = _projectSessionScope,
+        DescriptorOperationScopeFactory = (descriptor, cancellationToken) =>
+            BeginScopedOperation(descriptor, cancellationToken)
     };
 
     internal ExternalMiddlewareRegistry PluginMiddlewareRegistry

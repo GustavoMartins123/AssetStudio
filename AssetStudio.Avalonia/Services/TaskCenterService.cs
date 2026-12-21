@@ -285,11 +285,16 @@ public sealed class TaskCenterService : IDisposable
     private readonly object _notifyLock = new();
     private readonly Dictionary<string, TaskRecord> _recordsById = new(StringComparer.Ordinal);
     private readonly List<TaskRecord> _orderedRecords = new();
-    private readonly Queue<QueuedWorkItem> _interactiveQueue = new();
-    private readonly Queue<QueuedWorkItem> _batchQueue = new();
-    private readonly Queue<TaskCompletionSource<QueuedWorkItem?>> _idleWorkerWaiters = new();
+    private readonly LinkedList<QueuedWorkItem> _interactiveQueue = new();
+    private readonly LinkedList<QueuedWorkItem> _batchQueue = new();
+    private readonly Queue<ReadyWorkItem> _readyQueue = new();
+    private readonly Queue<TaskCompletionSource<ReadyWorkItem?>> _idleWorkerWaiters = new();
     private readonly Queue<TaskCenterChangeEvent> _pendingNotifications = new();
     private readonly CancellationTokenSource _disposeCts = new();
+    private CancellationTokenSource? _ioInteractiveWatcherCts;
+    private CancellationTokenSource? _ioBatchWatcherCts;
+    private CancellationTokenSource? _cpuInteractiveWatcherCts;
+    private CancellationTokenSource? _cpuBatchWatcherCts;
     private readonly int _maxConcurrency;
     private readonly int _interactiveBurstFairnessLimit;
 
@@ -502,25 +507,29 @@ public sealed class TaskCenterService : IDisposable
 
         var workItem = new QueuedWorkItem(
             record,
+            lane,
             priority,
-            async () =>
+            async preAcquiredLease =>
             {
-                if (!TryTransitionQueuedToRunning(record))
-                {
-                    tcs.TrySetCanceled(token);
-                    return;
-                }
-
-                ConcurrencyLease? laneLease = null;
+                ConcurrencyLease? laneLease = preAcquiredLease;
                 try
                 {
-                    token.ThrowIfCancellationRequested();
-                    var tracker = _budgetTracker;
-                    if (tracker != null)
+                    if (!TryTransitionQueuedToRunning(record))
                     {
-                        laneLease = lane == ConcurrencyLane.Io
-                            ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
-                            : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
+                        tcs.TrySetCanceled(token);
+                        return;
+                    }
+
+                    token.ThrowIfCancellationRequested();
+                    if (laneLease == null)
+                    {
+                        var tracker = _budgetTracker;
+                        if (tracker != null)
+                        {
+                            laneLease = lane == ConcurrencyLane.Io
+                                ? await tracker.AcquireIoSlotAsync(priority, token).ConfigureAwait(false)
+                                : await tracker.AcquireCpuSlotAsync(priority, token).ConfigureAwait(false);
+                        }
                     }
 
                     token.ThrowIfCancellationRequested();
@@ -549,6 +558,7 @@ public sealed class TaskCenterService : IDisposable
                 finally
                 {
                     laneLease?.Dispose();
+                    DispatchAvailableWork();
                 }
             });
 
@@ -698,6 +708,7 @@ public sealed class TaskCenterService : IDisposable
         finally
         {
             laneLease?.Dispose();
+            DispatchAvailableWork();
         }
     }
 
@@ -1636,8 +1647,9 @@ public sealed class TaskCenterService : IDisposable
     public void Dispose()
     {
         List<CancellationTokenSource> ctsToDispose;
+        List<ConcurrencyLease> readyLeasesToDispose;
         List<Action> cancelQueuedCallbacks;
-        List<TaskCompletionSource<QueuedWorkItem?>> idleWaiters;
+        List<TaskCompletionSource<ReadyWorkItem?>> idleWaiters;
         Task[]? workers;
 
         lock (_syncRoot)
@@ -1682,7 +1694,22 @@ public sealed class TaskCenterService : IDisposable
 
             _interactiveQueue.Clear();
             _batchQueue.Clear();
-            idleWaiters = new List<TaskCompletionSource<QueuedWorkItem?>>(_idleWorkerWaiters.Count);
+            readyLeasesToDispose = new List<ConcurrencyLease>(_readyQueue.Count);
+            while (_readyQueue.Count > 0)
+            {
+                var ready = _readyQueue.Dequeue();
+                if (ready.LaneLease != null)
+                {
+                    readyLeasesToDispose.Add(ready.LaneLease);
+                }
+            }
+
+            CancelWatcherSlotLocked(ref _ioInteractiveWatcherCts);
+            CancelWatcherSlotLocked(ref _ioBatchWatcherCts);
+            CancelWatcherSlotLocked(ref _cpuInteractiveWatcherCts);
+            CancelWatcherSlotLocked(ref _cpuBatchWatcherCts);
+
+            idleWaiters = new List<TaskCompletionSource<ReadyWorkItem?>>(_idleWorkerWaiters.Count);
             while (_idleWorkerWaiters.Count > 0)
             {
                 idleWaiters.Add(_idleWorkerWaiters.Dequeue());
@@ -1690,6 +1717,11 @@ public sealed class TaskCenterService : IDisposable
 
             workers = _workerTasks;
             _workerTasks = null;
+        }
+
+        for (var i = 0; i < readyLeasesToDispose.Count; i++)
+        {
+            readyLeasesToDispose[i].Dispose();
         }
 
         lock (_notifyLock)
@@ -1830,6 +1862,11 @@ public sealed class TaskCenterService : IDisposable
             DrainNotifications();
         }
 
+        if (ctsToDispose != null)
+        {
+            DispatchAvailableWork();
+        }
+
         return true;
     }
 
@@ -1887,9 +1924,18 @@ public sealed class TaskCenterService : IDisposable
 
     private CancellationTokenSource CreateLinkedCts(CancellationToken externalCancellationToken)
     {
-        return externalCancellationToken.CanBeCanceled
-            ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken, _disposeCts.Token)
-            : CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        lock (_syncRoot)
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(TaskCenterService));
+            }
+
+            var disposeToken = _disposeCts.Token;
+            return externalCancellationToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(externalCancellationToken, disposeToken)
+                : CancellationTokenSource.CreateLinkedTokenSource(disposeToken);
+        }
     }
 
     private static TaskRecord CreateRecord(
@@ -1960,7 +2006,9 @@ public sealed class TaskCenterService : IDisposable
     {
         EnsureWorkersStarted();
 
-        TaskCompletionSource<QueuedWorkItem?>? idleWaiter = null;
+        List<(TaskCompletionSource<ReadyWorkItem?> Waiter, ReadyWorkItem Item)>? dispatches = null;
+        List<PendingWatcher>? watchers = null;
+
         lock (_syncRoot)
         {
             if (_disposed)
@@ -1968,70 +2016,466 @@ public sealed class TaskCenterService : IDisposable
                 return false;
             }
 
-            if (_idleWorkerWaiters.Count > 0)
+            if (item.Priority == WorkPriority.Interactive)
             {
-                idleWaiter = _idleWorkerWaiters.Dequeue();
-            }
-            else if (item.Priority == WorkPriority.Interactive)
-            {
-                _interactiveQueue.Enqueue(item);
+                _interactiveQueue.AddLast(item);
             }
             else
             {
-                _batchQueue.Enqueue(item);
+                _batchQueue.AddLast(item);
             }
+
+            CollectDispatchesLocked(ref dispatches);
+            watchers = CollectNeededLaneWatchersLocked();
         }
 
-        if (idleWaiter != null)
-        {
-            if (!idleWaiter.TrySetResult(item))
-            {
-                return TryEnqueueWorkItem(item);
-            }
-        }
-
+        CompleteDispatches(dispatches);
+        StartLaneWatchers(watchers);
         return true;
     }
 
-    private Task<QueuedWorkItem?> DequeueWorkItemAsync()
+    private void DispatchAvailableWork()
     {
+        List<(TaskCompletionSource<ReadyWorkItem?> Waiter, ReadyWorkItem Item)>? dispatches = null;
+        List<PendingWatcher>? watchers = null;
+
         lock (_syncRoot)
         {
-            if (TryDequeueReadyItemLocked(out var readyItem))
-            {
-                return Task.FromResult<QueuedWorkItem?>(readyItem);
-            }
-
             if (_disposed)
             {
-                return Task.FromResult<QueuedWorkItem?>(null);
+                return;
             }
 
-            var waiter = new TaskCompletionSource<QueuedWorkItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _idleWorkerWaiters.Enqueue(waiter);
-            return waiter.Task;
+            CollectDispatchesLocked(ref dispatches);
+            watchers = CollectNeededLaneWatchersLocked();
+        }
+
+        CompleteDispatches(dispatches);
+        StartLaneWatchers(watchers);
+    }
+
+    private void CollectDispatchesLocked(ref List<(TaskCompletionSource<ReadyWorkItem?> Waiter, ReadyWorkItem Item)>? dispatches)
+    {
+        while (_idleWorkerWaiters.Count > 0)
+        {
+            ReadyWorkItem ready;
+            if (_readyQueue.Count > 0)
+            {
+                ready = _readyQueue.Dequeue();
+            }
+            else if (!TryDequeueReadyItemLocked(out ready))
+            {
+                break;
+            }
+
+            dispatches ??= new List<(TaskCompletionSource<ReadyWorkItem?>, ReadyWorkItem)>();
+            dispatches.Add((_idleWorkerWaiters.Dequeue(), ready));
         }
     }
 
-    private bool TryDequeueReadyItemLocked(out QueuedWorkItem item)
+    private void CompleteDispatches(List<(TaskCompletionSource<ReadyWorkItem?> Waiter, ReadyWorkItem Item)>? dispatches)
     {
-        if (_interactiveQueue.Count > 0
-            && (_batchQueue.Count == 0 || _consecutiveInteractiveDequeues < _interactiveBurstFairnessLimit))
+        if (dispatches == null)
         {
-            item = _interactiveQueue.Dequeue();
-            _consecutiveInteractiveDequeues++;
-            return true;
+            return;
         }
 
-        if (_batchQueue.Count > 0)
+        for (var i = 0; i < dispatches.Count; i++)
         {
-            item = _batchQueue.Dequeue();
-            _consecutiveInteractiveDequeues = 0;
+            var (waiter, ready) = dispatches[i];
+            if (!waiter.TrySetResult(ready))
+            {
+                ConcurrencyLease? leaseToDispose = null;
+                lock (_syncRoot)
+                {
+                    if (_disposed)
+                    {
+                        leaseToDispose = ready.LaneLease;
+                    }
+                    else
+                    {
+                        _readyQueue.Enqueue(ready);
+                    }
+                }
+
+                leaseToDispose?.Dispose();
+            }
+        }
+    }
+
+    private Task<ReadyWorkItem?> DequeueWorkItemAsync()
+    {
+        List<PendingWatcher>? watchers = null;
+        ReadyWorkItem? immediate = null;
+        TaskCompletionSource<ReadyWorkItem?>? waiter = null;
+
+        lock (_syncRoot)
+        {
+            if (_disposed)
+            {
+                return Task.FromResult<ReadyWorkItem?>(null);
+            }
+
+            if (_readyQueue.Count > 0)
+            {
+                immediate = _readyQueue.Dequeue();
+            }
+            else if (TryDequeueReadyItemLocked(out var readyItem))
+            {
+                immediate = readyItem;
+            }
+            else
+            {
+                waiter = new TaskCompletionSource<ReadyWorkItem?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _idleWorkerWaiters.Enqueue(waiter);
+            }
+
+            watchers = CollectNeededLaneWatchersLocked();
+        }
+
+        StartLaneWatchers(watchers);
+        return immediate.HasValue ? Task.FromResult<ReadyWorkItem?>(immediate) : waiter!.Task;
+    }
+
+    private bool TryDequeueReadyItemLocked(out ReadyWorkItem readyItem)
+    {
+        var tracker = _budgetTracker;
+        var preferInteractive = _interactiveQueue.Count > 0
+            && (_batchQueue.Count == 0 || _consecutiveInteractiveDequeues < _interactiveBurstFairnessLimit);
+
+        if (preferInteractive)
+        {
+            if (TryDequeueEligibleFromQueueLocked(_interactiveQueue, tracker, out readyItem))
+            {
+                _consecutiveInteractiveDequeues++;
+                return true;
+            }
+
+            if (TryDequeueEligibleFromQueueLocked(_batchQueue, tracker, out readyItem))
+            {
+                _consecutiveInteractiveDequeues = 0;
+                return true;
+            }
+        }
+        else
+        {
+            if (TryDequeueEligibleFromQueueLocked(_batchQueue, tracker, out readyItem))
+            {
+                _consecutiveInteractiveDequeues = 0;
+                return true;
+            }
+
+            if (TryDequeueEligibleFromQueueLocked(_interactiveQueue, tracker, out readyItem))
+            {
+                _consecutiveInteractiveDequeues++;
+                return true;
+            }
+        }
+
+        readyItem = default;
+        return false;
+    }
+
+    private static bool TryDequeueEligibleFromQueueLocked(
+        LinkedList<QueuedWorkItem> queue,
+        MemoryBudgetTracker? tracker,
+        out ReadyWorkItem readyItem)
+    {
+        var node = queue.First;
+        while (node != null)
+        {
+            var next = node.Next;
+            var candidate = node.Value;
+
+            if (tracker == null
+                || candidate.Record.State != TaskCenterState.Queued
+                || candidate.Record.Cts == null
+                || candidate.Record.Cts.IsCancellationRequested)
+            {
+                queue.Remove(node);
+                readyItem = new ReadyWorkItem(candidate, laneLease: null);
+                return true;
+            }
+
+            ConcurrencyLease? lease = null;
+            bool acquired;
+            try
+            {
+                acquired = candidate.Lane == ConcurrencyLane.Io
+                    ? tracker.TryAcquireIoSlot(out lease, candidate.Priority)
+                    : tracker.TryAcquireCpuSlot(out lease, candidate.Priority);
+            }
+            catch (ObjectDisposedException)
+            {
+                queue.Remove(node);
+                readyItem = new ReadyWorkItem(candidate, laneLease: null);
+                return true;
+            }
+
+            if (acquired)
+            {
+                queue.Remove(node);
+                readyItem = new ReadyWorkItem(candidate, lease);
+                return true;
+            }
+
+            node = next;
+        }
+
+        readyItem = default;
+        return false;
+    }
+
+    private bool TryDequeueItemForLaneLocked(ConcurrencyLane lane, out QueuedWorkItem item)
+    {
+        var preferInteractive = _interactiveQueue.Count > 0
+            && (_batchQueue.Count == 0 || _consecutiveInteractiveDequeues < _interactiveBurstFairnessLimit);
+
+        if (preferInteractive)
+        {
+            if (TryRemoveFirstLiveForLaneLocked(_interactiveQueue, lane, out item))
+            {
+                _consecutiveInteractiveDequeues++;
+                return true;
+            }
+
+            if (TryRemoveFirstLiveForLaneLocked(_batchQueue, lane, out item))
+            {
+                _consecutiveInteractiveDequeues = 0;
+                return true;
+            }
+        }
+        else
+        {
+            if (TryRemoveFirstLiveForLaneLocked(_batchQueue, lane, out item))
+            {
+                _consecutiveInteractiveDequeues = 0;
+                return true;
+            }
+
+            if (TryRemoveFirstLiveForLaneLocked(_interactiveQueue, lane, out item))
+            {
+                _consecutiveInteractiveDequeues++;
+                return true;
+            }
+        }
+
+        item = default;
+        return false;
+    }
+
+    private static bool TryRemoveFirstLiveForLaneLocked(LinkedList<QueuedWorkItem> queue, ConcurrencyLane lane, out QueuedWorkItem item)
+    {
+        for (var node = queue.First; node != null; node = node.Next)
+        {
+            var candidate = node.Value;
+            if (candidate.Lane != lane)
+            {
+                continue;
+            }
+
+            if (candidate.Record.State != TaskCenterState.Queued || candidate.Record.Cts == null || candidate.Record.Cts.IsCancellationRequested)
+            {
+                continue;
+            }
+
+            queue.Remove(node);
+            item = candidate;
             return true;
         }
 
         item = default;
         return false;
+    }
+
+    private List<PendingWatcher>? CollectNeededLaneWatchersLocked()
+    {
+        var tracker = _budgetTracker;
+        if (_disposed || tracker == null || _idleWorkerWaiters.Count == 0)
+        {
+            CancelWatcherSlotLocked(ref _ioInteractiveWatcherCts);
+            CancelWatcherSlotLocked(ref _ioBatchWatcherCts);
+            CancelWatcherSlotLocked(ref _cpuInteractiveWatcherCts);
+            CancelWatcherSlotLocked(ref _cpuBatchWatcherCts);
+            return null;
+        }
+
+        bool needIoInteractive = false, needIoBatch = false;
+        bool needCpuInteractive = false, needCpuBatch = false;
+
+        ScanQueueForBlockedLanes(_interactiveQueue, ref needIoInteractive, ref needIoBatch, ref needCpuInteractive, ref needCpuBatch);
+        ScanQueueForBlockedLanes(_batchQueue, ref needIoInteractive, ref needIoBatch, ref needCpuInteractive, ref needCpuBatch);
+
+        if (!needIoInteractive) CancelWatcherSlotLocked(ref _ioInteractiveWatcherCts);
+        if (!needIoBatch) CancelWatcherSlotLocked(ref _ioBatchWatcherCts);
+        if (!needCpuInteractive) CancelWatcherSlotLocked(ref _cpuInteractiveWatcherCts);
+        if (!needCpuBatch) CancelWatcherSlotLocked(ref _cpuBatchWatcherCts);
+
+        List<PendingWatcher>? toStart = null;
+        MaybeCreateWatcherLocked(tracker, ConcurrencyLane.Io, WorkPriority.Interactive, needIoInteractive, ref _ioInteractiveWatcherCts, ref toStart);
+        MaybeCreateWatcherLocked(tracker, ConcurrencyLane.Io, WorkPriority.Batch, needIoBatch, ref _ioBatchWatcherCts, ref toStart);
+        MaybeCreateWatcherLocked(tracker, ConcurrencyLane.Cpu, WorkPriority.Interactive, needCpuInteractive, ref _cpuInteractiveWatcherCts, ref toStart);
+        MaybeCreateWatcherLocked(tracker, ConcurrencyLane.Cpu, WorkPriority.Batch, needCpuBatch, ref _cpuBatchWatcherCts, ref toStart);
+        return toStart;
+    }
+
+    private static void ScanQueueForBlockedLanes(
+        LinkedList<QueuedWorkItem> queue,
+        ref bool needIoInteractive,
+        ref bool needIoBatch,
+        ref bool needCpuInteractive,
+        ref bool needCpuBatch)
+    {
+        for (var node = queue.First; node != null; node = node.Next)
+        {
+            var item = node.Value;
+            if (item.Record.State != TaskCenterState.Queued || item.Record.Cts == null || item.Record.Cts.IsCancellationRequested)
+            {
+                continue;
+            }
+
+            if (item.Lane == ConcurrencyLane.Io)
+            {
+                if (item.Priority == WorkPriority.Interactive) needIoInteractive = true;
+                else needIoBatch = true;
+            }
+            else
+            {
+                if (item.Priority == WorkPriority.Interactive) needCpuInteractive = true;
+                else needCpuBatch = true;
+            }
+        }
+    }
+
+    private void MaybeCreateWatcherLocked(
+        MemoryBudgetTracker tracker,
+        ConcurrencyLane lane,
+        WorkPriority priority,
+        bool needed,
+        ref CancellationTokenSource? slot,
+        ref List<PendingWatcher>? toStart)
+    {
+        if (!needed || slot != null)
+        {
+            return;
+        }
+
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+        slot = cts;
+        toStart ??= new List<PendingWatcher>(2);
+        toStart.Add(new PendingWatcher(tracker, lane, priority, cts, cts.Token));
+    }
+
+    private static void CancelWatcherSlotLocked(ref CancellationTokenSource? slot)
+    {
+        var existing = slot;
+        if (existing != null)
+        {
+            slot = null;
+            CancelSafely(existing);
+        }
+    }
+
+    private void ClearWatcherSlotIfMatchLocked(ConcurrencyLane lane, WorkPriority priority, CancellationTokenSource cts)
+    {
+        if (lane == ConcurrencyLane.Io)
+        {
+            if (priority == WorkPriority.Interactive)
+            {
+                if (ReferenceEquals(_ioInteractiveWatcherCts, cts)) _ioInteractiveWatcherCts = null;
+            }
+            else
+            {
+                if (ReferenceEquals(_ioBatchWatcherCts, cts)) _ioBatchWatcherCts = null;
+            }
+        }
+        else
+        {
+            if (priority == WorkPriority.Interactive)
+            {
+                if (ReferenceEquals(_cpuInteractiveWatcherCts, cts)) _cpuInteractiveWatcherCts = null;
+            }
+            else
+            {
+                if (ReferenceEquals(_cpuBatchWatcherCts, cts)) _cpuBatchWatcherCts = null;
+            }
+        }
+    }
+
+    private void StartLaneWatchers(List<PendingWatcher>? watchers)
+    {
+        if (watchers == null)
+        {
+            return;
+        }
+
+        for (var i = 0; i < watchers.Count; i++)
+        {
+            var watcher = watchers[i];
+            AsyncTaskObserver.Observe(WatchLaneSlotAsync(watcher), "TaskCenterService.LaneWatcher");
+        }
+    }
+
+    private async Task WatchLaneSlotAsync(PendingWatcher watcher)
+    {
+        ConcurrencyLease? lease = null;
+        var leaseTransferred = false;
+        try
+        {
+            lease = watcher.Lane == ConcurrencyLane.Io
+                ? await watcher.Tracker.AcquireIoSlotAsync(watcher.Priority, watcher.Token).ConfigureAwait(false)
+                : await watcher.Tracker.AcquireCpuSlotAsync(watcher.Priority, watcher.Token).ConfigureAwait(false);
+
+            List<(TaskCompletionSource<ReadyWorkItem?> Waiter, ReadyWorkItem Item)>? dispatches = null;
+            List<PendingWatcher>? nextWatchers = null;
+
+            lock (_syncRoot)
+            {
+                ClearWatcherSlotIfMatchLocked(watcher.Lane, watcher.Priority, watcher.Cts);
+                if (!_disposed
+                    && ReferenceEquals(_budgetTracker, watcher.Tracker)
+                    && _idleWorkerWaiters.Count > 0
+                    && TryDequeueItemForLaneLocked(watcher.Lane, out var item))
+                {
+                    var ready = new ReadyWorkItem(item, lease);
+                    leaseTransferred = true;
+                    dispatches = new List<(TaskCompletionSource<ReadyWorkItem?>, ReadyWorkItem)>(1)
+                    {
+                        (_idleWorkerWaiters.Dequeue(), ready)
+                    };
+                }
+
+                CollectDispatchesLocked(ref dispatches);
+                nextWatchers = CollectNeededLaneWatchersLocked();
+            }
+
+            CompleteDispatches(dispatches);
+            StartLaneWatchers(nextWatchers);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        catch (Exception ex)
+        {
+            LogWarningSafe("TaskCenterService lane watcher failed unexpectedly.", ex);
+        }
+        finally
+        {
+            if (!leaseTransferred)
+            {
+                lease?.Dispose();
+            }
+
+            lock (_syncRoot)
+            {
+                ClearWatcherSlotIfMatchLocked(watcher.Lane, watcher.Priority, watcher.Cts);
+            }
+
+            DisposeQuietly(watcher.Cts);
+        }
     }
 
     private void EnsureWorkersStarted()
@@ -2072,7 +2516,7 @@ public sealed class TaskCenterService : IDisposable
 
                 try
                 {
-                    await next.Value.ExecuteAsync().ConfigureAwait(false);
+                    await next.Value.Item.ExecuteAsync(next.Value.LaneLease).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -2283,7 +2727,10 @@ public sealed class TaskCenterService : IDisposable
 
     private void ThrowIfDisposed()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (Volatile.Read(ref _disposed))
+        {
+            throw new ObjectDisposedException(nameof(TaskCenterService));
+        }
     }
 
     private static double ClampProgress(double value)
@@ -2414,15 +2861,47 @@ public sealed class TaskCenterService : IDisposable
 
     private readonly struct QueuedWorkItem
     {
-        public QueuedWorkItem(TaskRecord record, WorkPriority priority, Func<Task> executeAsync)
+        public QueuedWorkItem(TaskRecord record, ConcurrencyLane lane, WorkPriority priority, Func<ConcurrencyLease?, Task> executeAsync)
         {
             Record = record;
+            Lane = lane;
             Priority = priority;
             ExecuteAsync = executeAsync;
         }
 
         public TaskRecord Record { get; }
+        public ConcurrencyLane Lane { get; }
         public WorkPriority Priority { get; }
-        public Func<Task> ExecuteAsync { get; }
+        public Func<ConcurrencyLease?, Task> ExecuteAsync { get; }
+    }
+
+    private readonly struct ReadyWorkItem
+    {
+        public ReadyWorkItem(QueuedWorkItem item, ConcurrencyLease? laneLease)
+        {
+            Item = item;
+            LaneLease = laneLease;
+        }
+
+        public QueuedWorkItem Item { get; }
+        public ConcurrencyLease? LaneLease { get; }
+    }
+
+    private readonly struct PendingWatcher
+    {
+        public PendingWatcher(MemoryBudgetTracker tracker, ConcurrencyLane lane, WorkPriority priority, CancellationTokenSource cts, CancellationToken token)
+        {
+            Tracker = tracker;
+            Lane = lane;
+            Priority = priority;
+            Cts = cts;
+            Token = token;
+        }
+
+        public MemoryBudgetTracker Tracker { get; }
+        public ConcurrencyLane Lane { get; }
+        public WorkPriority Priority { get; }
+        public CancellationTokenSource Cts { get; }
+        public CancellationToken Token { get; }
     }
 }

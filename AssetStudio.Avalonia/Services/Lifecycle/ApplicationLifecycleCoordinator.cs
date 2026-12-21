@@ -21,7 +21,7 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
     private readonly Func<AppUpdateCoordinator?>? _updateCoordinatorProvider;
     private readonly RenderDeviceScope? _renderDeviceScope;
     private readonly object _promptCtsLock = new();
-    private readonly CancellationTokenSource _promptShutdownCts = new();
+    private CancellationTokenSource _promptShutdownCts = new();
     private int _startupUpdateCheckScheduled;
     private int _isReturningToProjectManager;
     private int _disposed;
@@ -187,6 +187,10 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
             if (!navigated)
             {
                 Volatile.Write(ref _isReturningToProjectManager, 0);
+                if (!isWindowClosingOrClosed())
+                {
+                    ResetPromptShutdownCts();
+                }
             }
 
             return navigated;
@@ -194,6 +198,10 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
         catch
         {
             Volatile.Write(ref _isReturningToProjectManager, 0);
+            if (!isWindowClosingOrClosed())
+            {
+                ResetPromptShutdownCts();
+            }
             throw;
         }
     }
@@ -416,12 +424,13 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
             return false;
         }
 
+        var linkedToken = linkedCts.Token;
         Task<bool> dialogTask;
         try
         {
             dialogTask = _uiDispatcher.InvokeAsync(async () =>
             {
-                if (isClosingOrReturning() || linkedCts.IsCancellationRequested)
+                if (isClosingOrReturning() || linkedToken.IsCancellationRequested)
                 {
                     return false;
                 }
@@ -442,12 +451,12 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
         return ResourceLifetimeCoordinator.WaitForDialogResultOrCancellation(
             dialogTask,
             () => isClosingOrReturning() || Volatile.Read(ref _disposed) != 0,
-            linkedCts.Token,
+            linkedToken,
             fallbackResult: false,
             operationName: "external-cascade-confirm-dialog");
     }
 
-    private void CancelPendingPrompts()
+    internal void CancelPendingPrompts()
     {
         lock (_promptCtsLock)
         {
@@ -463,6 +472,29 @@ public sealed class ApplicationLifecycleCoordinator : IDisposable
             catch (ObjectDisposedException)
             {
             }
+        }
+    }
+
+    private void ResetPromptShutdownCts()
+    {
+        CancellationTokenSource? previous = null;
+        lock (_promptCtsLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0 || !_promptShutdownCts.IsCancellationRequested)
+            {
+                return;
+            }
+
+            previous = _promptShutdownCts;
+            _promptShutdownCts = new CancellationTokenSource();
+        }
+
+        try
+        {
+            previous.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
         }
     }
 

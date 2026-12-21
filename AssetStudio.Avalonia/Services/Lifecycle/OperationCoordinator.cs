@@ -54,6 +54,8 @@ public sealed partial class OperationCoordinator : IDisposable
 
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+    internal Func<OperationDescriptor, CancellationToken, OperationScope?>? DescriptorOperationScopeFactory { get; set; }
+
     public int ActiveScopedOperationCount
     {
         get
@@ -94,9 +96,27 @@ public sealed partial class OperationCoordinator : IDisposable
             return null;
         }
 
-        var effectiveToken = externalCancellationToken.CanBeCanceled
-            ? externalCancellationToken
-            : descriptor.ExternalCancellationToken;
+        var descriptorExternalToken = descriptor.ExternalCancellationToken;
+        var hasCallerExternal = externalCancellationToken.CanBeCanceled;
+        var hasDescriptorExternal = descriptorExternalToken.CanBeCanceled;
+        var usesDescriptorPath = DescriptorOperationScopeFactory is not null
+            || (_operationScopeFactory is null && _taskCenter is not null);
+        CancellationTokenSource? linkedExternalCts = null;
+        CancellationToken effectiveToken;
+        if (usesDescriptorPath)
+        {
+            effectiveToken = descriptorExternalToken;
+        }
+        else if (hasCallerExternal && hasDescriptorExternal && externalCancellationToken != descriptorExternalToken)
+        {
+            linkedExternalCts = CancellationTokenSource.CreateLinkedTokenSource(descriptorExternalToken, externalCancellationToken);
+            effectiveToken = linkedExternalCts.Token;
+        }
+        else
+        {
+            effectiveToken = hasCallerExternal ? externalCancellationToken : descriptorExternalToken;
+        }
+
         var sessionScope = ProjectSessionScope;
         var capturedExecutionToken = ExecutionContextProvider?.Invoke() ?? ExecutionContextToken.Empty;
         var mergedDescriptor = descriptor with
@@ -130,7 +150,18 @@ public sealed partial class OperationCoordinator : IDisposable
         };
 
         OperationScope? scope = null;
-        if (_operationScopeFactory is not null)
+        if (DescriptorOperationScopeFactory is not null)
+        {
+            try
+            {
+                scope = DescriptorOperationScopeFactory(mergedDescriptor, externalCancellationToken);
+            }
+            catch (ObjectDisposedException)
+            {
+                return null;
+            }
+        }
+        else if (_operationScopeFactory is not null)
         {
             try
             {
@@ -143,7 +174,25 @@ public sealed partial class OperationCoordinator : IDisposable
             }
             catch (ObjectDisposedException)
             {
+                linkedExternalCts?.Dispose();
                 return null;
+            }
+            catch
+            {
+                linkedExternalCts?.Dispose();
+                throw;
+            }
+
+            if (linkedExternalCts is not null)
+            {
+                if (scope is not null)
+                {
+                    scope.TrackResource(linkedExternalCts);
+                }
+                else
+                {
+                    linkedExternalCts.Dispose();
+                }
             }
         }
         else if (_taskCenter is not null)
@@ -159,7 +208,7 @@ public sealed partial class OperationCoordinator : IDisposable
                 detail: mergedDescriptor.Detail,
                 canCancel: mergedDescriptor.CanCancel,
                 parentCancellationToken: sessionScope?.CancellationToken ?? CancellationToken.None,
-                externalCancellationToken: effectiveToken,
+                externalCancellationToken: externalCancellationToken,
                 onDisposed: null,
                 onDisposalError: null,
                 descriptor: mergedDescriptor,

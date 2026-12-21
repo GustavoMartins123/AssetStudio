@@ -199,10 +199,21 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     private int foregroundLazyLoadCount;
     private int _projectSessionTornDown;
     internal static readonly TimeSpan GpuPresentationShutdownTimeout = TimeSpan.FromSeconds(5);
-    internal Task GpuPresentationShutdown { get; private set; } = Task.CompletedTask;
-    internal Task ProjectSessionTeardown { get; private set; } = Task.CompletedTask;
+    private Task _gpuPresentationShutdown = Task.CompletedTask;
+    private Task _projectSessionTeardown = Task.CompletedTask;
+    internal Task GpuPresentationShutdown
+    {
+        get => Volatile.Read(ref _gpuPresentationShutdown);
+        private set => Volatile.Write(ref _gpuPresentationShutdown, value);
+    }
+    internal Task ProjectSessionTeardown
+    {
+        get => Volatile.Read(ref _projectSessionTeardown);
+        private set => Volatile.Write(ref _projectSessionTeardown, value);
+    }
     private bool _waitingForGpuShutdown;
     private bool _gpuShutdownTimedOut;
+    private bool _projectSessionTeardownTimedOut;
     private int _deferredGpuScopesReleased;
     private bool _scene3DCloseConfirmed;
     private bool _isReturningToProjectManager => _applicationLifecycleCoordinator?.IsReturningToProjectManager == true;
@@ -268,6 +279,68 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         bool canCancel = true,
         CancellationToken externalCancellationToken = default)
         => _sessionLifecycleCoordinator?.BeginScopedOperation(category, title, detail, canCancel, externalCancellationToken);
+
+    internal OperationScope? BeginScopedOperation(
+        OperationDescriptor descriptor,
+        CancellationToken externalCancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(descriptor);
+        var sessionScope = _projectSessionScope;
+        if (sessionScope != null && !sessionScope.IsTearingDownOrDisposed)
+        {
+            return sessionScope.CreateOperationScope(descriptor, externalCancellationToken);
+        }
+
+        var compositionRoot = _compositionRoot;
+        if (compositionRoot != null && !compositionRoot.IsDisposed)
+        {
+            CancellationTokenSource? linkedExternalCts = null;
+            var effectiveDescriptor = descriptor;
+            var effectiveToken = externalCancellationToken;
+            if (externalCancellationToken.CanBeCanceled
+                && descriptor.ExternalCancellationToken.CanBeCanceled
+                && externalCancellationToken != descriptor.ExternalCancellationToken)
+            {
+                linkedExternalCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    descriptor.ExternalCancellationToken,
+                    externalCancellationToken);
+                effectiveToken = linkedExternalCts.Token;
+                effectiveDescriptor = descriptor with { ExternalCancellationToken = effectiveToken };
+            }
+
+            OperationScope? scope = null;
+            try
+            {
+                scope = compositionRoot.CreateOperationScope(effectiveDescriptor, sessionScope, effectiveToken);
+            }
+            catch (ObjectDisposedException)
+            {
+                linkedExternalCts?.Dispose();
+                return null;
+            }
+            catch
+            {
+                linkedExternalCts?.Dispose();
+                throw;
+            }
+
+            if (linkedExternalCts != null)
+            {
+                if (scope != null)
+                {
+                    scope.TrackResource(linkedExternalCts);
+                }
+                else
+                {
+                    linkedExternalCts.Dispose();
+                }
+            }
+
+            return scope;
+        }
+
+        return null;
+    }
 
     internal PreviewScope? BeginScopedPreview(
         string previewIdentity,
@@ -834,13 +907,36 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             "MainWindow.Window_Drop");
     }
 
-    private Task ReturnToProjectManagerCommandHandlerAsync()
-        => _applicationLifecycleCoordinator?.ExecuteReturnToProjectManagerAsync(
-            () => IsWindowClosingOrClosed,
-            ConfirmLeaveScene3DSessionAsync,
-            () => GetResourceLifetimeCoordinator().StopActiveBackgroundWorkForNavigationAsync(this),
-            () => projectContext?.Project.Id ?? ViewModel.ProjectSession.SelectedProjectRecord?.Id,
-            NavigateHostToProjectManager) ?? Task.CompletedTask;
+    private async Task ReturnToProjectManagerCommandHandlerAsync()
+    {
+        var coordinator = _applicationLifecycleCoordinator;
+        if (coordinator == null)
+        {
+            return;
+        }
+
+        try
+        {
+            var navigated = await coordinator.ExecuteReturnToProjectManagerAsync(
+                () => IsWindowClosingOrClosed,
+                ConfirmLeaveScene3DSessionAsync,
+                () => GetResourceLifetimeCoordinator().StopActiveBackgroundWorkForNavigationAsync(this),
+                () => projectContext?.Project.Id ?? ViewModel.ProjectSession.SelectedProjectRecord?.Id,
+                NavigateHostToProjectManager);
+            if (!navigated && !IsWindowClosingOrClosed)
+            {
+                _resourceLifetimeCoordinator?.ResetPendingPrompts();
+            }
+        }
+        catch
+        {
+            if (!IsWindowClosingOrClosed)
+            {
+                _resourceLifetimeCoordinator?.ResetPendingPrompts();
+            }
+            throw;
+        }
+    }
 
     private bool NavigateHostToProjectManager(string? currentProjectId)
     {
@@ -871,10 +967,21 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             return;
         }
 
+        _applicationLifecycleCoordinator?.CancelPendingPrompts();
+
         var lifetime = GetResourceLifetimeCoordinator();
         var activeIndexing = ViewModel.LoadingService.ActiveIndexingTask;
         if (activeIndexing != null && !activeIndexing.IsCompleted && Dispatcher.UIThread.CheckAccess())
         {
+            try
+            {
+                ((IResourceLifetimeNavigationHost)this).StopMediaAndTimersForNavigation();
+            }
+            catch (Exception ex)
+            {
+                Logger.Warning($"Failed to stop media and timers during deferred close: {ex.Message}");
+            }
+
             ProjectSessionTeardown = TeardownProjectSessionAfterIndexingAsync(lifetime);
             return;
         }
@@ -925,7 +1032,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
 
         TeardownProjectSession();
-        if (!_gpuShutdownTimedOut && (!GpuPresentationShutdown.IsCompleted || !ProjectSessionTeardown.IsCompleted))
+        if (!_gpuShutdownTimedOut && !_projectSessionTeardownTimedOut && (!GpuPresentationShutdown.IsCompleted || !ProjectSessionTeardown.IsCompleted))
         {
             // Keep the dispatcher alive for the compositor's in-flight update and active teardown drain.
             // Blocking here would prevent the producer from learning which
@@ -952,6 +1059,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
             catch (TimeoutException)
             {
                 AsyncTaskObserver.Observe(teardown, "MainWindow.ProjectSessionTeardown");
+                _projectSessionTeardownTimedOut = true;
                 Logger.Warning($"Timed out waiting {GpuPresentationShutdownTimeout.TotalSeconds:0.#}s for project session teardown; proceeding with window close.");
             }
             catch (Exception ex)
@@ -1268,6 +1376,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     {
         _assetSelectionCoordinator?.CancelAndDisposeSearchDebounce();
         _previewControlsCoordinator?.CancelCandidateSelection();
+        (_previewControlsCoordinator as IDisposable)?.Dispose();
+        _previewControlsCoordinator = null;
         _audioVideoPreviewCoordinator?.CancelVideoPreviewLoad();
     }
     void IResourceLifetimeTeardownHost.ClearPreviewAndAnimationCaches()

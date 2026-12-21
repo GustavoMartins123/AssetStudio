@@ -428,7 +428,7 @@ internal sealed class ProjectLoadingCoordinator
         var loadToken = loadScope?.CancellationToken ?? sessionCancellationToken;
         try
         {
-            await host.AssetsManager.LoadFolderAsync(folderPath, loadToken);
+            await Task.Run(() => host.AssetsManager.LoadFolderAsync(folderPath, loadToken), loadToken);
             loadScope?.Complete($"Loaded folder: {folderPath}");
         }
         catch (OperationCanceledException) when (loadToken.IsCancellationRequested)

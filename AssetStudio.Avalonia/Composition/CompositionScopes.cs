@@ -987,16 +987,12 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         {
             ThrowIfBlockingNewWork();
             var generation = Interlocked.Increment(ref _operationGenerationCounter);
-            var effectiveToken = externalCancellationToken.CanBeCanceled
-                ? externalCancellationToken
-                : descriptor.ExternalCancellationToken;
             var mergedDescriptor = descriptor with
             {
                 ProjectKey = !string.IsNullOrWhiteSpace(descriptor.ProjectKey) ? descriptor.ProjectKey : ProjectKey,
                 ProjectRootPath = !string.IsNullOrWhiteSpace(descriptor.ProjectRootPath) ? descriptor.ProjectRootPath : ProjectRootPath,
                 SessionId = !string.IsNullOrWhiteSpace(descriptor.SessionId) ? descriptor.SessionId : SessionId,
-                SessionGeneration = descriptor.SessionGeneration > 0 ? descriptor.SessionGeneration : SessionGeneration,
-                ExternalCancellationToken = effectiveToken
+                SessionGeneration = descriptor.SessionGeneration > 0 ? descriptor.SessionGeneration : SessionGeneration
             };
             var executionContext = CreateExecutionToken(
                 tabId: mergedDescriptor.TabId,
@@ -1012,7 +1008,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
                 detail: mergedDescriptor.Detail,
                 canCancel: mergedDescriptor.CanCancel,
                 parentCancellationToken: CancellationToken,
-                externalCancellationToken: effectiveToken,
+                externalCancellationToken: externalCancellationToken,
                 onDisposed: UnregisterOperationScope,
                 onDisposalError: null,
                 descriptor: mergedDescriptor,
@@ -1044,7 +1040,9 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         }
     }
 
-    public Task TeardownAsync()
+    public Task TeardownAsync() => TeardownAsync(awaitTimeoutOverride: null);
+
+    internal Task TeardownAsync(TimeSpan? awaitTimeoutOverride)
     {
         lock (_lifecycleLock)
         {
@@ -1054,7 +1052,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
             }
 
             Interlocked.Exchange(ref _teardownStarted, 1);
-            _teardownTask = ExecuteTeardownCoreAsync();
+            _teardownTask = ExecuteTeardownCoreAsync(awaitTimeoutOverride);
             return _teardownTask;
         }
     }
@@ -1086,13 +1084,13 @@ public sealed class ProjectSessionScope : CompositionScopeBase
         await base.DisposeAsync().ConfigureAwait(false);
     }
 
-    private async Task ExecuteTeardownCoreAsync()
+    private async Task ExecuteTeardownCoreAsync(TimeSpan? awaitTimeoutOverride)
     {
-        // Stage 1: Block new operations, previews, and cache allocations.
+        // Block new operations, previews, and cache allocations.
         AdvanceSessionGeneration();
         _onTeardownStage?.Invoke("block-new-ops");
 
-        // Stage 2: Cancel session token, active operations, indexing, and active previews.
+        // Cancel session token, active operations, indexing, and active previews.
         _onTeardownStage?.Invoke("cancel");
         CancelScopeToken();
         try
@@ -1145,28 +1143,49 @@ public sealed class ProjectSessionScope : CompositionScopeBase
             previews[i].Cancel();
         }
 
-        // Stage 3: Await in-flight tasks with bounded graceful timeout.
+        // Await in-flight tasks with bounded graceful timeout.
         _onTeardownStage?.Invoke("await");
         if (tasksToAwait.Count > 0)
         {
-            try
+            var effectiveTimeout = awaitTimeoutOverride ?? _teardownAwaitTimeout;
+            var allTasks = Task.WhenAll(tasksToAwait);
+            if (awaitTimeoutOverride.HasValue && effectiveTimeout <= TimeSpan.Zero)
             {
-                var allTasks = Task.WhenAll(tasksToAwait);
-                if (_teardownAwaitTimeout > TimeSpan.Zero)
+                AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
+            }
+            else if (effectiveTimeout > TimeSpan.Zero)
+            {
+                using var delayCts = new CancellationTokenSource();
+                try
                 {
-                    await Task.WhenAny(allTasks, Task.Delay(_teardownAwaitTimeout)).ConfigureAwait(false);
+                    var delayTask = Task.Delay(effectiveTimeout, delayCts.Token);
+                    var completed = await Task.WhenAny(allTasks, delayTask).ConfigureAwait(false);
+                    if (!ReferenceEquals(completed, allTasks))
+                    {
+                        AsyncTaskObserver.Observe(allTasks, "ProjectSessionScope.TeardownTasks");
+                    }
                 }
-                else
+                catch
+                {
+                }
+                finally
+                {
+                    try { delayCts.Cancel(); } catch (ObjectDisposedException) { }
+                }
+            }
+            else
+            {
+                try
                 {
                     await allTasks.ConfigureAwait(false);
                 }
-            }
-            catch
-            {
+                catch
+                {
+                }
             }
         }
 
-        // Stage 4: Dispose previews, active operations, and attached workspaces.
+        // Dispose previews, active operations, and attached workspaces.
         _onTeardownStage?.Invoke("dispose-previews");
         for (var i = previews.Count - 1; i >= 0; i--)
         {
@@ -1185,7 +1204,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
 
         try { PreviewCoordinator.ClearActivePreview(); } catch (Exception ex) { ReportDisposalError(ex); }
 
-        // Stage 5: Clear per-project caches & navigation/selection state.
+        // Clear per-project caches & navigation/selection state.
         _onTeardownStage?.Invoke("clear-caches");
         LazySourcePathBySerializedFile.Clear();
         LazySourceFileSearchCache.Clear();
@@ -1203,7 +1222,7 @@ public sealed class ProjectSessionScope : CompositionScopeBase
             try { AssemblyLoader.Clear(); } catch (Exception ex) { ReportDisposalError(ex); }
         }
 
-        // Stage 6: Release file handles & dispose coordinators, SQLite index, and AssetsManager.
+        // Release file handles & dispose coordinators, SQLite index, and AssetsManager.
         _onTeardownStage?.Invoke("release-handles");
         _applicationScope.ActiveSessionRegistry.Unregister(this);
         var canResetGlobalState = !ActiveSessionRegistry.HasActiveSessions;
@@ -1512,7 +1531,6 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
 
     public bool Suspend()
     {
-        TabLifecycleState previous;
         lock (_lifecycleLock)
         {
             if (IsDisposed || _lifecycleState == TabLifecycleState.Suspended || _lifecycleState == TabLifecycleState.Disposed)
@@ -1520,14 +1538,10 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
                 return false;
             }
 
-            previous = _lifecycleState;
+            var previous = _lifecycleState;
             _lifecycleState = TabLifecycleState.Suspending;
-        }
+            LifecycleStateChanged?.Invoke(previous, TabLifecycleState.Suspending);
 
-        LifecycleStateChanged?.Invoke(previous, TabLifecycleState.Suspending);
-
-        lock (_lifecycleLock)
-        {
             if (IsDisposed)
             {
                 _lifecycleState = TabLifecycleState.Disposed;
@@ -1536,15 +1550,13 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
 
             Interlocked.Increment(ref _tabGeneration);
             _lifecycleState = TabLifecycleState.Suspended;
+            LifecycleStateChanged?.Invoke(TabLifecycleState.Suspending, TabLifecycleState.Suspended);
+            return true;
         }
-
-        LifecycleStateChanged?.Invoke(TabLifecycleState.Suspending, TabLifecycleState.Suspended);
-        return true;
     }
 
     public bool Resume()
     {
-        TabLifecycleState previous;
         lock (_lifecycleLock)
         {
             if (IsDisposed || _lifecycleState == TabLifecycleState.Active || _lifecycleState == TabLifecycleState.Disposed)
@@ -1552,14 +1564,10 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
                 return false;
             }
 
-            previous = _lifecycleState;
+            var previous = _lifecycleState;
             _lifecycleState = TabLifecycleState.Resuming;
-        }
+            LifecycleStateChanged?.Invoke(previous, TabLifecycleState.Resuming);
 
-        LifecycleStateChanged?.Invoke(previous, TabLifecycleState.Resuming);
-
-        lock (_lifecycleLock)
-        {
             if (IsDisposed)
             {
                 _lifecycleState = TabLifecycleState.Disposed;
@@ -1567,10 +1575,9 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
             }
 
             _lifecycleState = TabLifecycleState.Active;
+            LifecycleStateChanged?.Invoke(TabLifecycleState.Resuming, TabLifecycleState.Active);
+            return true;
         }
-
-        LifecycleStateChanged?.Invoke(TabLifecycleState.Resuming, TabLifecycleState.Active);
-        return true;
     }
 
     public ExecutionContextToken CreateExecutionToken(long requestGeneration = 0L, string operationId = "")
@@ -1685,17 +1692,15 @@ public sealed class WorkspaceTabScope : CompositionScopeBase
 
     protected override void OnBeforeDispose()
     {
-        TabLifecycleState previousState;
         lock (_lifecycleLock)
         {
-            previousState = _lifecycleState;
+            var previousState = _lifecycleState;
             _lifecycleState = TabLifecycleState.Disposed;
             Interlocked.Increment(ref _tabGeneration);
-        }
-
-        if (previousState != TabLifecycleState.Disposed)
-        {
-            LifecycleStateChanged?.Invoke(previousState, TabLifecycleState.Disposed);
+            if (previousState != TabLifecycleState.Disposed)
+            {
+                LifecycleStateChanged?.Invoke(previousState, TabLifecycleState.Disposed);
+            }
         }
 
         List<IDisposable> leasesToRelease;
@@ -2341,6 +2346,7 @@ public sealed class OperationScope : CompositionScopeBase
     private readonly Action<OperationScope>? _onDisposed;
     private readonly object _tempCleanupsLock = new();
     private readonly List<TempCleanupEntry> _tempCleanups = new();
+    private readonly CancellationTokenSource? _linkedExternalCts;
     private readonly CancellationTokenSource _linkedOperationCts;
     private readonly CancellationToken _linkedOperationToken;
     private int _scopeCancelled;
@@ -2416,9 +2422,23 @@ public sealed class OperationScope : CompositionScopeBase
             : Array.Empty<string>();
         ResourceAccess = resourceAccess ?? ResourceAccessCoordinator.Shared;
 
-        var effectiveExternalToken = externalCancellationToken.CanBeCanceled
-            ? externalCancellationToken
-            : (descriptor?.ExternalCancellationToken ?? default);
+        var descriptorExternalToken = descriptor?.ExternalCancellationToken ?? default;
+        CancellationToken effectiveExternalToken;
+        if (externalCancellationToken.CanBeCanceled
+            && descriptorExternalToken.CanBeCanceled
+            && externalCancellationToken != descriptorExternalToken)
+        {
+            _linkedExternalCts = CancellationTokenSource.CreateLinkedTokenSource(
+                descriptorExternalToken,
+                externalCancellationToken);
+            effectiveExternalToken = _linkedExternalCts.Token;
+        }
+        else
+        {
+            effectiveExternalToken = externalCancellationToken.CanBeCanceled
+                ? externalCancellationToken
+                : descriptorExternalToken;
+        }
         var callerCancelCallback = descriptor?.OnCancelRequested;
         Action combinedCancelCallback = callerCancelCallback == null
             ? CancelScopeTokenOnce
@@ -2728,6 +2748,7 @@ public sealed class OperationScope : CompositionScopeBase
     protected override void OnAfterDispose()
     {
         DisposeSafely(_linkedOperationCts);
+        DisposeSafely(_linkedExternalCts);
         DisposeSafely(TaskHandle);
         _onDisposed?.Invoke(this);
     }

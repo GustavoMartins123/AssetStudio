@@ -485,12 +485,9 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        var effectiveToken = externalCancellationToken.CanBeCanceled
-            ? externalCancellationToken
-            : descriptor.ExternalCancellationToken;
         if (projectSession != null)
         {
-            return projectSession.CreateOperationScope(descriptor, effectiveToken);
+            return projectSession.CreateOperationScope(descriptor, externalCancellationToken);
         }
 
         var generation = Interlocked.Increment(ref _appOperationGenerationCounter);
@@ -504,7 +501,7 @@ public sealed class ApplicationCompositionRoot : IDisposable, IAsyncDisposable
             detail: descriptor.Detail,
             canCancel: descriptor.CanCancel,
             parentCancellationToken: Scope.CancellationToken,
-            externalCancellationToken: effectiveToken,
+            externalCancellationToken: externalCancellationToken,
             onDisposed: Scope.UnregisterChildScope,
             onDisposalError: null,
             descriptor: descriptor,
