@@ -6,6 +6,9 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using AssetStudio.Models;
+using AssetStudio.Avalonia.Services.Shaders.Keywords;
+using AssetStudio.Avalonia.Services.Shaders.Reflection;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -808,21 +811,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
             SpecCube1Rotation: new NumericsVector4(q1.X, q1.Y, q1.Z, q1.W));
     }
 
-    private static bool IsPassDisabledByMaterial(Material? material, ShaderPreviewPassDefinition pass)
-    {
-        var disabled = material?.disabledShaderPasses;
-        if (disabled is null or { Length: 0 })
-            return false;
-        for (int i = 0; i < disabled.Length; i++)
-        {
-            if (string.Equals(disabled[i], pass.Name, StringComparison.OrdinalIgnoreCase)
-                || (!string.IsNullOrEmpty(pass.LightMode) && string.Equals(disabled[i], pass.LightMode, StringComparison.OrdinalIgnoreCase)))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+    private static bool IsPassDisabledByMaterial(Material? material, ShaderPreviewPassDefinition pass) =>
+        ShaderPassFilter.IsPassDisabledByMaterial(material, pass);
 
     public void ConfigureInitialValues(
         ShaderPreviewReader reader,
@@ -863,7 +853,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
     {
         // Strip runtime/scene-incompatible keywords (instancing, lightmaps, APV, shadows, Forward+ clusters,
         // light layers, DBuffer, debug modes) so URP never actively requests broken preview variants.
-        enabledKeywords.ExceptWith(ShaderPreviewService.UnsupportedUniversalKeywordSet);
+        enabledKeywords.ExceptWith(UrpPipelineRules.UnsupportedUniversalKeywordSet);
         enabledKeywords.Remove("LIGHTMAP_ON");
         enabledKeywords.Remove("DYNAMICLIGHTMAP_ON");
         enabledKeywords.Remove("DIRLIGHTMAP_COMBINED");
@@ -921,79 +911,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         ShaderPreviewSubShader subShader,
         Material? material,
         HashSet<string> enabledKeywords,
-        IReadOnlyDictionary<string, NumericsVector4> values)
-    {
-        bool wantsAlphaTest =
-            (values.TryGetValue("_AlphaClip", out var alphaClip) && alphaClip.X >= 0.5f)
-            || IsCutoutRenderType(subShader, material);
-        if (wantsAlphaTest
-            && !HasInvalidKeyword(material, "_ALPHATEST_ON")
-            && !enabledKeywords.Contains("_ALPHATEST_ON")
-            && SubShaderDeclaresKeyword(reader, subShader, "_ALPHATEST_ON"))
-        {
-            enabledKeywords.Add("_ALPHATEST_ON");
-        }
-
-        bool wantsTransparent = values.TryGetValue("_Surface", out var surface) && surface.X >= 0.5f;
-        if (wantsTransparent
-            && !HasInvalidKeyword(material, "_SURFACE_TYPE_TRANSPARENT")
-            && !enabledKeywords.Contains("_SURFACE_TYPE_TRANSPARENT")
-            && SubShaderDeclaresKeyword(reader, subShader, "_SURFACE_TYPE_TRANSPARENT"))
-        {
-            enabledKeywords.Add("_SURFACE_TYPE_TRANSPARENT");
-        }
-    }
-
-    private static bool HasInvalidKeyword(Material? material, string keyword)
-    {
-        var invalid = material?.m_InvalidKeywords;
-        if (invalid is null or { Length: 0 })
-        {
-            return false;
-        }
-        for (int i = 0; i < invalid.Length; i++)
-        {
-            if (string.Equals(invalid[i], keyword, StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static bool IsCutoutRenderType(ShaderPreviewSubShader subShader, Material? material)
-    {
-        if (material?.stringTagMap is { Length: > 0 } tagMap)
-        {
-            for (int i = 0; i < tagMap.Length; i++)
-            {
-                if (string.Equals(tagMap[i].Key, "RenderType", StringComparison.OrdinalIgnoreCase) &&
-                    !string.IsNullOrWhiteSpace(tagMap[i].Value))
-                {
-                    return string.Equals(tagMap[i].Value.Trim(), "TransparentCutout", StringComparison.OrdinalIgnoreCase);
-                }
-            }
-        }
-
-        return subShader.Tags.TryGetValue("RenderType", out string? renderType) &&
-            string.Equals(renderType.Trim(), "TransparentCutout", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool SubShaderDeclaresKeyword(ShaderPreviewReader reader, ShaderPreviewSubShader subShader, string keyword)
-    {
-        foreach (var pass in subShader.Passes)
-        {
-            if (pass.Type != PassType.Normal || !pass.HasGraphicsProgram)
-            {
-                continue;
-            }
-            if (reader.GetDeclaredKeywords(pass).Contains(keyword))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+        IReadOnlyDictionary<string, NumericsVector4> values) =>
+        ShaderGraphRules.InferStructuralSurfaceKeywords(reader, subShader, material, enabledKeywords, values);
 
     public ShaderPreviewTexture? TryProvideDefaultTexture(
         string name,
@@ -1888,86 +1807,8 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         return false;
     }
 
-    private static bool TryReadDxbcStructuredStride(byte[] bytecode, int targetSlot, out int stride)
-    {
-        stride = 0;
-        ReadOnlySpan<byte> span = bytecode;
-        if (span.Length < 32 || !span[..4].SequenceEqual("DXBC"u8))
-        {
-            return false;
-        }
-
-        uint totalSize = BinaryPrimitives.ReadUInt32LittleEndian(span[24..]);
-        if (totalSize != (uint)span.Length)
-        {
-            return false;
-        }
-
-        uint chunkCount = BinaryPrimitives.ReadUInt32LittleEndian(span[28..]);
-        if (chunkCount > 64 || chunkCount * 4 > (uint)(span.Length - 32))
-        {
-            return false;
-        }
-
-        ReadOnlySpan<byte> program = default;
-        for (uint i = 0; i < chunkCount; i++)
-        {
-            uint offset = BinaryPrimitives.ReadUInt32LittleEndian(span[(int)(32 + i * 4)..]);
-            if (offset < 32 + chunkCount * 4 || offset > (uint)(span.Length - 8))
-            {
-                return false;
-            }
-            var chunk = span[(int)offset..];
-            uint len = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
-            if (len > (uint)(chunk.Length - 8))
-            {
-                return false;
-            }
-            if (chunk[..4].SequenceEqual("SHDR"u8) || chunk[..4].SequenceEqual("SHEX"u8))
-            {
-                program = chunk.Slice(8, (int)len);
-                break;
-            }
-        }
-
-        if (program.Length < 8 || (program.Length & 3) != 0)
-        {
-            return false;
-        }
-
-        int pos = 8;
-        while (pos + 4 <= program.Length)
-        {
-            uint token = BinaryPrimitives.ReadUInt32LittleEndian(program[pos..]);
-            uint opcode = token & 0x7FFu;
-            uint words = opcode == 53u
-                ? (pos + 8 <= program.Length ? BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]) : 0u)
-                : (token >> 24) & 0x7Fu;
-            if (words == 0 || words > (uint)((program.Length - pos) / 4))
-            {
-                break;
-            }
-
-            if (opcode == 162u && words == 4u && (token & 0x80000000u) == 0)
-            {
-                uint operand = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]);
-                if (((operand >> 20) & 3u) == 1u && (operand & 0x9FC00000u) == 0)
-                {
-                    uint slot = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 8)..]);
-                    uint declared = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 12)..]);
-                    if ((int)slot == targetSlot && declared is >= 4u and <= 4096u && (declared & 3u) == 0)
-                    {
-                        stride = (int)declared;
-                        return true;
-                    }
-                }
-            }
-
-            pos += (int)words * 4;
-        }
-
-        return false;
-    }
+    private static bool TryReadDxbcStructuredStride(byte[] bytecode, int targetSlot, out int stride) =>
+        DxbcBytecodeInspector.TryReadStructuredBufferStride(bytecode, targetSlot, out stride);
 
     private static ShaderPreviewTexture CreateApvL0FallbackTexture(NumericsVector3 ambientLinear)
     {
@@ -3247,7 +3088,7 @@ internal sealed class UrpRenderPipelineProvider : IRenderPipelineProvider
         ReadOnlySpan<byte> body,
         string? typeHashHex,
         out LightweightPipelineAssetData result) =>
-        LegacySrpStrippedDecoders.TryDecodeLwrpPipelineAsset(body, typeHashHex, out result);
+        LwrpPipelineRules.TryDecodeLegacyLwrpPipeline(body, typeHashHex, out result);
 
     internal static bool TryDecodeLegacyUrpPipeline(
         ReadOnlySpan<byte> body,

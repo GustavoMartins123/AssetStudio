@@ -5,6 +5,8 @@ using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.Shaders.Reflection;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 using Matrix = System.Numerics.Matrix4x4;
 using NumericsVector2 = System.Numerics.Vector2;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -125,20 +127,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
     internal const int HdShadowDataStride = 208;
     internal const int HdShadowDataStrideHdrp17 = 240;
 
-    internal static int DetectGenerationFromUnityVersion(int[]? unityVersion)
-    {
-        if (unityVersion is not { Length: > 0 } || unityVersion[0] <= 0)
-        {
-            return 14;
-        }
-        int major = unityVersion[0];
-        int minor = unityVersion.Length > 1 ? unityVersion[1] : 0;
-        if (major >= 6000) return 17;
-        if (major >= 2022) return major == 2022 && minor < 2 ? 13 : 14;
-        if (major == 2021) return 12;
-        if (major == 2020) return minor < 2 ? 8 : 10;
-        return 7;
-    }
+    internal static int DetectGenerationFromUnityVersion(int[]? unityVersion) =>
+        HdrpPipelineRules.DetectGenerationFromUnityVersion(unityVersion);
 
     internal static (int Major, int Minor) DetectDetailedGenerationFromUnityVersion(int[]? unityVersion) =>
         LegacySrpStrippedDecoders.DetectDetailedHdrpGeneration(unityVersion);
@@ -154,26 +144,9 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         int directionalLightStride,
         int envLightStride = 0,
         int directionalShadowStride = 0,
-        int hdShadowStride = 0)
-    {
-        if (directionalLightStride == DirectionalLightDataStrideHdrp10 || envLightStride == EnvLightDataStrideHdrp10)
-        {
-            return 10;
-        }
-        if (directionalLightStride == DirectionalLightDataStrideHdrp17 || hdShadowStride == HdShadowDataStrideHdrp17)
-        {
-            return 17;
-        }
-        if (directionalShadowStride == DirectionalShadowDataStrideHdrp14)
-        {
-            return 14;
-        }
-        if (directionalLightStride == DirectionalLightDataStride)
-        {
-            return 12;
-        }
-        return 0;
-    }
+        int hdShadowStride = 0) =>
+        HdrpPipelineRules.DetectGenerationFromStructuredStrides(
+            directionalLightStride, envLightStride, directionalShadowStride, hdShadowStride);
     internal const int HdrpLightTypeDirectional = 0;
     internal const int HdrpLightTypePoint = 1;
     internal const int HdrpLightTypeSpot = 2;
@@ -462,21 +435,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         }
 
         // Default-off multi_compile HDRP keywords baked into custom/Shader Graph variants when no active mode is saved on the material.
-        if (declared.Contains("_BLENDMODE_OFF")
-            && !active.Contains("_BLENDMODE_ALPHA")
-            && !active.Contains("_BLENDMODE_ADD")
-            && !active.Contains("_BLENDMODE_PRE_MULTIPLY"))
-        {
-            active.Add("_BLENDMODE_OFF");
-        }
-        if (declared.Contains("_REFRACTION_OFF")
-            && !active.Contains("_REFRACTION_PLANE")
-            && !active.Contains("_REFRACTION_SPHERE")
-            && !active.Contains("_REFRACTION_THIN"))
-        {
-            active.Add("_REFRACTION_OFF");
-        }
-        AddStageInvariantCustomKeywords(reader, pass, active);
+        ShaderGraphRules.ApplyDefaultOffBlendAndRefractionKeywords(declared, active);
+        ShaderGraphRules.AddStageInvariantCustomKeywords(reader, pass, active, HdrpPipelineRules.IsStrictControlledKeyword);
 
         string?[] probeVolumeCandidates = BuildProbeVolumeCandidates(declared, active);
         string?[] lightListCandidates = BuildLightListCandidates(declared, isForward, isForwardOnly, transparent);
@@ -592,60 +552,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         throw firstError ?? new NotSupportedException($"HDRP pass '{pass.DisplayName}' has no matching D3D11 variant.");
     }
 
-    private static void AddStageInvariantCustomKeywords(
-        ShaderPreviewReader reader,
-        ShaderPreviewPassDefinition pass,
-        HashSet<string> active)
-    {
-        var index = PassVariantIndex.GetOrCreate(reader, pass);
-        int kwCount = index.Keywords.Length;
-        if (kwCount == 0) return;
-
-        Span<int> vsCounts = kwCount <= 256 ? stackalloc int[kwCount] : new int[kwCount];
-        Span<int> psCounts = kwCount <= 256 ? stackalloc int[kwCount] : new int[kwCount];
-        vsCounts.Clear();
-        psCounts.Clear();
-
-        for (int i = 0; i < index.VertexVariants.Length; i++)
-        {
-            var ids = index.VertexVariants[i].KeywordIds;
-            for (int j = 0; j < ids.Length; j++) vsCounts[ids[j]]++;
-        }
-        for (int i = 0; i < index.PixelVariants.Length; i++)
-        {
-            var ids = index.PixelVariants[i].KeywordIds;
-            for (int j = 0; j < ids.Length; j++) psCounts[ids[j]]++;
-        }
-
-        int vsTotal = index.VertexVariants.Length;
-        int psTotal = index.PixelVariants.Length;
-        for (int id = 0; id < kwCount; id++)
-        {
-            bool invariantVs = vsTotal > 0 && vsCounts[id] == vsTotal;
-            bool invariantPs = psTotal > 0 && psCounts[id] == psTotal;
-            if (!invariantVs && !invariantPs) continue;
-            string kw = index.Keywords[id];
-            if (!IsStrictHdrpControlledKeyword(kw) && !RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains(kw))
-            {
-                active.Add(kw);
-            }
-        }
-    }
-
     private static bool IsStrictHdrpControlledKeyword(string kw) =>
-        kw is "DECALS_OFF" or "DECALS_3RT" or "DECALS_4RT" or "DECAL_SURFACE_GRADIENT"
-            or "LIGHT_LAYERS" or "RENDERING_LAYERS"
-            or "WRITE_DECAL_BUFFER" or "WRITE_NORMAL_BUFFER" or "WRITE_RENDERING_LAYER" or "WRITE_DECAL_BUFFER_AND_RENDERING_LAYER"
-            or "PROBE_VOLUMES_OFF" or "PROBE_VOLUMES_L1" or "PROBE_VOLUMES_L2"
-            or "USE_CLUSTERED_LIGHTLIST" or "USE_FPTL_LIGHTLIST"
-            or "SCREEN_SPACE_SHADOWS_OFF" or "SCREEN_SPACE_SHADOWS_ON" or "CONTACT_SHADOWS_OFF"
-            or "SHADOW_LOW" or "SHADOW_MEDIUM" or "SHADOW_HIGH" or "SHADOW_VERY_HIGH"
-            or "DIRECTIONAL_SHADOW_LOW" or "DIRECTIONAL_SHADOW_MEDIUM" or "DIRECTIONAL_SHADOW_HIGH"
-            or "PUNCTUAL_SHADOW_LOW" or "PUNCTUAL_SHADOW_MEDIUM" or "PUNCTUAL_SHADOW_HIGH"
-            or "AREA_SHADOW_MEDIUM" or "AREA_SHADOW_HIGH"
-            or "LIGHTMAP_ON" or "DIRLIGHTMAP_COMBINED" or "DYNAMICLIGHTMAP_ON" or "SHADOWS_SHADOWMASK"
-            or "INSTANCING_ON" or "LOD_FADE_CROSSFADE" or "DEBUG_DISPLAY"
-            or "_SURFACE_TYPE_TRANSPARENT" or "_ALPHATEST_ON";
+        HdrpPipelineRules.IsStrictControlledKeyword(kw);
 
     private static bool TryPrepareStrictHdrpFallback(
         ShaderPreviewReader reader,
@@ -903,21 +811,8 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         active.ExceptWith(HdrpInstancingStripKeywords);
         active.ExceptWith(HdrpShadowCasterStripKeywords);
 
-        if (declared.Contains("_BLENDMODE_OFF")
-            && !active.Contains("_BLENDMODE_ALPHA")
-            && !active.Contains("_BLENDMODE_ADD")
-            && !active.Contains("_BLENDMODE_PRE_MULTIPLY"))
-        {
-            active.Add("_BLENDMODE_OFF");
-        }
-        if (declared.Contains("_REFRACTION_OFF")
-            && !active.Contains("_REFRACTION_PLANE")
-            && !active.Contains("_REFRACTION_SPHERE")
-            && !active.Contains("_REFRACTION_THIN"))
-        {
-            active.Add("_REFRACTION_OFF");
-        }
-        AddStageInvariantCustomKeywords(reader, pass, active);
+        ShaderGraphRules.ApplyDefaultOffBlendAndRefractionKeywords(declared, active);
+        ShaderGraphRules.AddStageInvariantCustomKeywords(reader, pass, active, HdrpPipelineRules.IsStrictControlledKeyword);
 
         string?[] trailingCandidates = declared.Contains("SHADOWS_SHADOWMASK")
             ? [null, "SHADOWS_SHADOWMASK"]
@@ -2157,85 +2052,6 @@ internal sealed class HdrpRenderPipelineProvider : IRenderPipelineProvider
         return false;
     }
 
-    internal static bool TryReadDxbcStructuredStride(byte[] bytecode, int targetSlot, out int stride)
-    {
-        stride = 0;
-        ReadOnlySpan<byte> span = bytecode;
-        if (span.Length < 32 || !span[..4].SequenceEqual("DXBC"u8))
-        {
-            return false;
-        }
-
-        uint totalSize = BinaryPrimitives.ReadUInt32LittleEndian(span[24..]);
-        if (totalSize != (uint)span.Length)
-        {
-            return false;
-        }
-
-        uint chunkCount = BinaryPrimitives.ReadUInt32LittleEndian(span[28..]);
-        if (chunkCount > 64 || chunkCount * 4 > (uint)(span.Length - 32))
-        {
-            return false;
-        }
-
-        ReadOnlySpan<byte> program = default;
-        for (uint i = 0; i < chunkCount; i++)
-        {
-            uint offset = BinaryPrimitives.ReadUInt32LittleEndian(span[(int)(32 + i * 4)..]);
-            if (offset < 32 + chunkCount * 4 || offset > (uint)(span.Length - 8))
-            {
-                return false;
-            }
-            var chunk = span[(int)offset..];
-            uint len = BinaryPrimitives.ReadUInt32LittleEndian(chunk[4..]);
-            if (len > (uint)(chunk.Length - 8))
-            {
-                return false;
-            }
-            if (chunk[..4].SequenceEqual("SHEX"u8) || chunk[..4].SequenceEqual("SHDR"u8))
-            {
-                program = chunk.Slice(8, (int)len);
-                break;
-            }
-        }
-
-        if (program.Length < 8 || (program.Length & 3) != 0)
-        {
-            return false;
-        }
-
-        int pos = 8;
-        while (pos + 4 <= program.Length)
-        {
-            uint token = BinaryPrimitives.ReadUInt32LittleEndian(program[pos..]);
-            uint opcode = token & 0x7FFu;
-            uint words = opcode == 53u
-                ? (pos + 8 <= program.Length ? BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]) : 0u)
-                : (token >> 24) & 0x7Fu;
-            if (words == 0 || words > (uint)((program.Length - pos) / 4))
-            {
-                break;
-            }
-
-            // DclResourceStructured (opcode 162): [opcode, operandToken, slotIndex, byteStride]
-            if (opcode == 162u && words == 4u && (token & 0x80000000u) == 0)
-            {
-                uint operand = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 4)..]);
-                if (((operand >> 20) & 3u) == 1u && (operand & 0x9FC00000u) == 0)
-                {
-                    int slot = (int)BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 8)..]);
-                    uint declared = BinaryPrimitives.ReadUInt32LittleEndian(program[(pos + 12)..]);
-                    if (slot == targetSlot && declared is >= 4u and <= 4096u && (declared & 3u) == 0)
-                    {
-                        stride = (int)declared;
-                        return true;
-                    }
-                }
-            }
-
-            pos += (int)words * 4;
-        }
-
-        return false;
-    }
+    internal static bool TryReadDxbcStructuredStride(byte[] bytecode, int targetSlot, out int stride) =>
+        DxbcBytecodeInspector.TryReadStructuredBufferStride(bytecode, targetSlot, out stride);
 }

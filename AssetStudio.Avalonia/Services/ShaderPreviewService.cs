@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading;
-using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.Dxil;
 using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Preparation;
+using AssetStudio.Avalonia.Services.Shaders.Reflection;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 using AssetStudio.Avalonia.Services.Vulkan;
 using NumericsVector4 = System.Numerics.Vector4;
 using NumericsVector3 = System.Numerics.Vector3;
@@ -231,6 +233,7 @@ internal sealed record ShaderPreviewScene(
     internal int? OutputSizeOverride { get; init; }
     internal ShaderPreviewFallbackKind FallbackKind { get; init; } = ShaderPreviewFallbackKind.NativeCompiled;
     internal IReadOnlyList<string> FallbackNotes { get; init; } = Array.Empty<string>();
+    internal IReadOnlyList<ShaderPreparationDiagnostic> PreparationDiagnostics { get; init; } = Array.Empty<ShaderPreparationDiagnostic>();
 }
 
 internal enum UrpDynamicTextureKind : byte
@@ -283,31 +286,21 @@ internal static partial class ShaderPreviewService
     internal const int RenderSize = 384;
     internal const int MaxDrawTargetSize = 2048;
     internal const int FramesPerSecond = 30;
-    private static readonly ShaderPreviewLight[] PreviewLights =
-    [
-        new(NumericsVector3.Normalize(new NumericsVector3(-0.45f, 0.7f, 0.65f)), new NumericsVector3(0.82f))
-    ];
-    private static readonly NumericsVector3 PreviewAmbientLinear = new(0.045f, 0.05f, 0.06f);
 
     internal static bool UsesShaderPreview(int[] version) =>
         ShaderPreviewRendererFactory.Default.IsAvailable && ShaderPreviewReader.SupportsVersion(version);
 
     internal static PreviewShaderIrFormat DetectStageIrFormat(ReadOnlySpan<byte> bytecode) =>
-        VulkanShaderTranslator.Detect(bytecode);
+        DxilStageReflector.DetectStageIrFormat(bytecode);
 
     internal static bool IsDxilBytecode(ReadOnlySpan<byte> bytecode) =>
-        MultiIrShaderExtractor.DetectDxContainerFormat(bytecode) == ShaderIrFormat.Dxil
-        && DxilContainerParser.TryPeekProgramHeader(bytecode, out _);
+        DxilStageReflector.IsDxilBytecode(bytecode);
 
     internal static DxilReflectionInfo ReflectDxilStage(ReadOnlySpan<byte> dxilBytecode) =>
-        DxilProgramParser.Reflect(dxilBytecode);
+        DxilStageReflector.ReflectDxilStage(dxilBytecode);
 
-    internal static ShaderPreviewStage BuildDxilPreviewStage(byte[] dxilBytecode)
-    {
-        ArgumentNullException.ThrowIfNull(dxilBytecode);
-        var reflection = DxilProgramParser.Reflect(dxilBytecode);
-        return reflection.ToShaderPreviewStage(dxilBytecode, "main");
-    }
+    internal static ShaderPreviewStage BuildDxilPreviewStage(byte[] dxilBytecode) =>
+        DxilStageReflector.BuildDxilPreviewStage(dxilBytecode);
 
     internal static LegacyShaderPreviewPass PrepareDxilGraphicsPass(
         string passName,
@@ -315,60 +308,11 @@ internal static partial class ShaderPreviewService
         byte[] fragmentDxil,
         ShaderPreviewState? state = null,
         string lightMode = "Always",
-        IReadOnlyList<string>? keywords = null)
-    {
-        ArgumentNullException.ThrowIfNull(vertexDxil);
-        ArgumentNullException.ThrowIfNull(fragmentDxil);
-        var vsProgram = DxilProgramParser.Parse(vertexDxil);
-        if (vsProgram.Reflection.Stage != DxbcShaderStage.Vertex)
-        {
-            throw new InvalidDataException($"Expected DXIL Vertex stage for pass '{passName}', got {vsProgram.Reflection.Stage}.");
-        }
-        var psProgram = DxilProgramParser.Parse(fragmentDxil);
-        if (psProgram.Reflection.Stage != DxbcShaderStage.Pixel)
-        {
-            throw new InvalidDataException($"Expected DXIL Pixel stage for pass '{passName}', got {psProgram.Reflection.Stage}.");
-        }
-        return new LegacyShaderPreviewPass(
-            passName ?? string.Empty,
-            passName ?? string.Empty,
-            lightMode ?? "Always",
-            keywords ?? [],
-            state ?? new ShaderPreviewState(),
-            vsProgram.Reflection.ToShaderPreviewStage(vertexDxil, "main"),
-            psProgram.Reflection.ToShaderPreviewStage(fragmentDxil, "main"));
-    }
+        IReadOnlyList<string>? keywords = null) =>
+        DxilStageReflector.PrepareDxilGraphicsPass(passName, vertexDxil, fragmentDxil, state, lightMode, keywords);
 
-    internal static ShaderPreviewComputeKernel PrepareDxilComputeKernel(string shaderName, string kernelName, byte[] computeDxil)
-    {
-        ArgumentNullException.ThrowIfNull(computeDxil);
-        var csProgram = DxilProgramParser.Parse(computeDxil);
-        if (csProgram.Reflection.Stage != DxbcShaderStage.Compute)
-        {
-            throw new InvalidDataException($"Expected DXIL Compute stage for kernel '{shaderName}/{kernelName}', got {csProgram.Reflection.Stage}.");
-        }
-        var refl = csProgram.Reflection;
-        var outputs = new ShaderPreviewComputeOutput[refl.UnorderedAccessViews.Count];
-        for (int i = 0; i < refl.UnorderedAccessViews.Count; i++)
-        {
-            var uav = refl.UnorderedAccessViews[i];
-            ShaderPreviewTextureDimension? dim = DxilReflectionInfo.TryMapTextureDimension(uav.Kind, out var texDim, out _)
-                ? texDim
-                : null;
-            outputs[i] = new ShaderPreviewComputeOutput(
-                string.IsNullOrEmpty(uav.Name) ? $"u{uav.LowerBound}" : uav.Name,
-                checked((int)uav.LowerBound),
-                dim);
-        }
-        return new ShaderPreviewComputeKernel(
-            shaderName ?? string.Empty,
-            string.IsNullOrWhiteSpace(kernelName) ? refl.EntryPoint : kernelName,
-            refl.ToShaderPreviewStage(computeDxil, "main"),
-            Math.Max(1u, refl.ThreadsX),
-            Math.Max(1u, refl.ThreadsY),
-            Math.Max(1u, refl.ThreadsZ),
-            outputs);
-    }
+    internal static ShaderPreviewComputeKernel PrepareDxilComputeKernel(string shaderName, string kernelName, byte[] computeDxil) =>
+        ComputeShaderRules.PrepareDxilComputeKernel(shaderName, kernelName, computeDxil);
 
     internal static ShaderPreviewScene PrepareDxilForVulkan(
         Shader shader,
@@ -710,17 +654,5 @@ internal static partial class ShaderPreviewService
         {
             throw new InvalidOperationException("The selected material does not reference this shader.");
         }
-    }
-
-    private static T WithReaderLock<T>(ShaderPreviewReader reader, Func<T> func)
-    {
-        if (reader is LegacyShaderPreview)
-        {
-            lock (reader)
-            {
-                return func();
-            }
-        }
-        return func();
     }
 }

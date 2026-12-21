@@ -4,6 +4,8 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using AssetStudio.Models;
+using AssetStudio.Avalonia.Services.Shaders.Keywords;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -29,11 +31,6 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
     internal const string DeferredResolvePassName = "Built-in Deferred Resolve";
 
     private static readonly Lazy<(byte[] Vertex, byte[] Pixel)> DeferredResolveBytecode = new(BuildDeferredResolveDxbc);
-
-    private static readonly string[] BuiltInPreviewKeywords =
-    [
-        "DIRECTIONAL", "SHADOWS_OFF", "LIGHTMAP_OFF", "DIRLIGHTMAP_OFF", "DYNAMICLIGHTMAP_OFF", "SOFTPARTICLES_OFF"
-    ];
 
     internal static BuiltInRenderPipelineProvider Instance { get; } = new();
 
@@ -135,7 +132,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         IReadOnlyDictionary<string, NumericsVector4> values,
         IReadOnlyDictionary<string, UnityTexEnv> textureSlots)
     {
-        enabledKeywords.UnionWith(BuiltInPreviewKeywords);
+        enabledKeywords.UnionWith(BuiltInPipelineRules.DefaultPreviewKeywords);
         if (reader is not LegacyShaderPreview)
         {
             enabledKeywords.Add("UNITY_COLORSPACE_GAMMA");
@@ -151,10 +148,7 @@ internal sealed class BuiltInRenderPipelineProvider : IRenderPipelineProvider
         }
         // Deferred-only Built-in shaders write linear emission/GI directly to RT3 when UNITY_HDR_ON is enabled
         // instead of exp2(-emission) LDR log encoding.
-        bool hasStandardColor = subShader.Passes.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram &&
-            (IsMode(p, "ForwardBase") || IsMode(p, "Always") || IsMode(p, "Vertex") ||
-             IsMode(p, "PrepassFinal") || IsMode(p, "VertexLMRGBM") || IsMode(p, "VertexLM")));
-        if (!hasStandardColor && subShader.Passes.Any(p => p.Type == PassType.Normal && p.HasGraphicsProgram && IsMode(p, "Deferred")))
+        if (BuiltInPipelineRules.IsDeferredOnlySubShader(subShader))
         {
             enabledKeywords.Add("UNITY_HDR_ON");
         }

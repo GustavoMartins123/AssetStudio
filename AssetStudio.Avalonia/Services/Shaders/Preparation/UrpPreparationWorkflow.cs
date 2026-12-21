@@ -1,0 +1,325 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using AssetStudio.Avalonia.Services.Pipelines;
+using AssetStudio.Avalonia.Services.Shaders.Keywords;
+using AssetStudio.Avalonia.Services.Shaders.Reflection;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
+using AssetStudio.Avalonia.Services.Shaders.Textures;
+using NumericsVector4 = System.Numerics.Vector4;
+
+namespace AssetStudio.Avalonia.Services.Shaders.Preparation;
+
+/// <summary>
+/// Standalone Universal Render Pipeline preview preparation workflow delegating to the
+/// shared property resolution, pass filtering, unified variant matcher, and texture decoders.
+/// </summary>
+internal static class UrpPreparationWorkflow
+{
+    internal static bool HasUniversalSubShader(Shader shader)
+    {
+        try
+        {
+            return ShaderPreviewReader.SupportsVersion(shader.version)
+                && ShaderPreviewSceneCache.Shared.GetOrAddReader(shader).SubShaders.Any(IsUniversal);
+        }
+        catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    internal static ShaderPreviewScene PrepareUniversal(
+        Shader shader,
+        Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        bool sceneCameraTextures,
+        ShaderPreviewSceneCache? cache = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        if (reader is LegacyShaderPreview)
+        {
+            throw new NotSupportedException($"'{reader.Name}' is not a Scriptable Render Pipeline shader.");
+        }
+
+        var subShader = reader.SubShaders.FirstOrDefault(sub => IsUniversal(sub) && sub.Passes.Any(pass => pass.HasGraphicsProgram))
+            ?? throw new NotSupportedException($"'{reader.Name}' has no D3D11 Universal Render Pipeline SubShader.");
+
+        var values = new Dictionary<string, NumericsVector4>(reader.Values, StringComparer.Ordinal);
+        var textureSlots = new Dictionary<string, UnityTexEnv>(StringComparer.Ordinal);
+        PropertyResolutionStage.ApplyMaterialSavedProperties(material, values, textureSlots);
+        PropertyResolutionStage.ConvertMaterialColorsToLinear(shader, values);
+        PropertyResolutionStage.PopulateTextureTransforms(reader.Name, serialized: true, reader.TextureDefaults.Keys, textureSlots, values);
+
+        UrpRenderPipelineProvider.Instance.ConfigureInitialValues(reader, subShader, material, values);
+
+        var materialKeywords = new HashSet<string>(material?.m_ValidKeywords ?? [], StringComparer.Ordinal);
+        if (material == null)
+        {
+            materialKeywords.UnionWith(reader.DefaultKeywords);
+        }
+        UrpRenderPipelineProvider.InferStructuralSurfaceKeywords(reader, subShader, material, materialKeywords, values);
+
+        var light = ShaderIdentificationStage.DefaultPreviewLights[0];
+        var operations = new List<ShaderPreviewOperation>();
+        var errors = new List<string>();
+        bool primaryUniversalForwardFailed = false;
+
+        foreach (var mode in UrpPipelineRules.UniversalColorModes)
+        {
+            foreach (var definition in subShader.Passes.Where(pass =>
+                pass.Type == PassType.Normal && pass.HasGraphicsProgram && ShaderPassFilter.IsMode(pass, mode)
+                && UrpRenderPipelineProvider.Instance.IsColorPass(reader, pass, subShader.Passes, BuiltInLightingPass.None, 1)
+                && !ShaderPassFilter.IsShaderPassDisabled(material, pass.Name)
+                && !ShaderPassFilter.IsShaderPassDisabled(material, pass.LightMode)))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    operations.Add(new ShaderPreviewDraw(
+                        VariantPairMatcher.PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values),
+                        light));
+                }
+                catch (Exception error) when (error is NotSupportedException or InvalidDataException)
+                {
+                    errors.Add($"{definition.DisplayName}: {error.Message}");
+                    if (ShaderPassFilter.IsPrimaryUniversalForwardMode(definition.LightMode))
+                    {
+                        primaryUniversalForwardFailed = true;
+                    }
+                }
+            }
+        }
+
+        if (operations.Count == 0)
+        {
+            foreach (var definition in subShader.Passes.Where(pass =>
+                pass.Type == PassType.Normal && pass.HasGraphicsProgram
+                && UrpRenderPipelineProvider.Instance.IsColorPass(reader, pass, subShader.Passes, BuiltInLightingPass.None, 1)
+                && !ShaderPassFilter.IsShaderPassDisabled(material, pass.Name)
+                && !ShaderPassFilter.IsShaderPassDisabled(material, pass.LightMode)))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                try
+                {
+                    operations.Add(new ShaderPreviewDraw(
+                        VariantPairMatcher.PrepareUniversalPassBestMatch(reader, subShader, definition, materialKeywords, values),
+                        light));
+                }
+                catch (Exception error) when (error is NotSupportedException or InvalidDataException)
+                {
+                    errors.Add($"{definition.DisplayName}: {error.Message}");
+                }
+            }
+        }
+
+        var draws = operations.OfType<ShaderPreviewDraw>().ToArray();
+        if (draws.Length == 0
+            || (primaryUniversalForwardFailed && errors.Count > 0 && draws.All(ShaderPassFilter.IsSecondarySrpDefaultUnlit)))
+        {
+            var classification = UrpRenderPipelineProvider.ClassifyMaterialPasses(subShader.Passes, material);
+            if (classification.IsDeferredOnly && errors.Count > 0)
+            {
+                throw new NotSupportedException(
+                    $"[{UrpDeferredPipelineCoordinator.DiagnosticDeferredPassRequired}] '{reader.Name}' exposes only a UniversalGBuffer pass and cannot silently fall back to UniversalForward. {string.Join(" ", errors)}");
+            }
+            throw new NotSupportedException(errors.Count == 0
+                ? $"'{reader.Name}' has no Universal Render Pipeline color pass."
+                : $"'{reader.Name}' has no usable Universal color pass. {string.Join(" ", errors)}");
+        }
+
+        var textures = new Dictionary<string, ShaderPreviewTexture>(StringComparer.Ordinal);
+        var cameraTextures = new HashSet<string>(StringComparer.Ordinal);
+        var diagnostics = new ShaderPreparationDiagnostics();
+
+        foreach (var draw in operations.OfType<ShaderPreviewDraw>())
+        {
+            foreach (var binding in draw.Pass.Stages.SelectMany(stage => stage.Textures))
+            {
+                string name = draw.TextureSource(binding.Name);
+                if (textures.ContainsKey(name) || cameraTextures.Contains(name))
+                {
+                    continue;
+                }
+
+                bool depthInput = UrpPipelineRules.IsCameraDepthInput(name);
+                if ((depthInput || UrpPipelineRules.IsCameraColorInput(name, textureSlots, reader))
+                    && binding.Dimension == ShaderPreviewTextureDimension.Texture2D)
+                {
+                    if (sceneCameraTextures)
+                    {
+                        cameraTextures.Add(name);
+                        continue;
+                    }
+
+                    textures.Add(name, depthInput
+                        ? ShaderDefaultTextureResolver.CreateFarDepthTexture(reversedZ: false)
+                        : ShaderDefaultTextureResolver.CreateSolidTexture([46, 46, 46, 255], 1));
+                    continue;
+                }
+
+                textures.Add(name, CreateUniversalTexture(
+                    name, binding.Dimension, material, textureSlots, reader,
+                    loadExternalSources, resolveAsset, effectiveCache, sceneCameraTextures,
+                    cancellationToken, diagnostics));
+            }
+        }
+
+        var finalOperations = sceneCameraTextures
+            ? operations
+            : UrpRenderPipelineProvider.Instance.PostProcessOperations(
+                reader,
+                subShader,
+                operations,
+                ShaderIdentificationStage.DefaultPreviewLights,
+                values,
+                textures,
+                ShaderPreviewService.RenderSize);
+
+        bool animated = DxbcBytecodeInspector.HasAnimatedOperations(finalOperations);
+        var structuredBuffers = UrpRenderPipelineProvider.Instance.CreateStructuredBuffers(
+            ShaderIdentificationStage.DefaultPreviewLights,
+            ShaderPreviewService.RenderSize);
+
+        return new ShaderPreviewScene(
+            reader.Name,
+            ShaderPreviewGeometry.Sphere,
+            animated,
+            finalOperations,
+            ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear,
+            ShaderIdentificationStage.DefaultPreviewLights,
+            values,
+            textures,
+            Array.Empty<string>(),
+            BuiltInLightingPass.None,
+            null,
+            cameraTextures)
+        {
+            SerializedShader = true,
+            UniversalPipeline = true,
+            LinearColorSpace = true,
+            PipelineKind = RenderPipelineKind.Urp,
+            StructuredBuffers = structuredBuffers.Count > 0 ? structuredBuffers : null,
+            RenderQueue = ShaderPassFilter.ResolveRenderQueue(material, subShader),
+            FallbackKind = diagnostics.HasFallbackNotes
+                ? ShaderPreviewFallbackKind.NativeCompiledWithRelaxedFallback
+                : ShaderPreviewFallbackKind.NativeCompiled,
+            FallbackNotes = diagnostics.ToFallbackNotesArray(),
+            PreparationDiagnostics = diagnostics.ToDiagnosticsArray()
+        };
+    }
+
+    internal static (ShaderPreviewScene? Scene, UrpDeferredDiagnostic? Diagnostic) PrepareUniversalWithDeferredDiagnostics(
+        Shader shader,
+        Material? material,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        CancellationToken cancellationToken,
+        bool sceneCameraTextures,
+        Scene3DUrpRendererSettings? urpSettings,
+        bool deferredResolveAvailable,
+        ShaderPreviewSceneCache? cache = null)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var effectiveCache = cache ?? ShaderPreviewSceneCache.Shared;
+        var reader = effectiveCache.GetOrAddReader(shader);
+        if (reader is not LegacyShaderPreview)
+        {
+            var subShader = reader.SubShaders.FirstOrDefault(sub => IsUniversal(sub) && sub.Passes.Any(pass => pass.HasGraphicsProgram));
+            if (subShader != null)
+            {
+                bool isTransparent = UrpRenderPipelineProvider.IsTransparentSurface(
+                    subShader, material, null, ShaderPassFilter.ResolveRenderQueue(material, subShader));
+                var decision = UrpRenderPipelineProvider.RouteMaterialPass(
+                    material?.m_Name ?? string.Empty,
+                    reader.Name,
+                    subShader.Passes,
+                    urpSettings,
+                    isTransparent,
+                    material,
+                    deferredResolveAvailable);
+                if (decision.Route == UrpDeferredRouteKind.DeferredPassRequiredDiagnostic && decision.Diagnostic != null)
+                {
+                    return (null, decision.Diagnostic);
+                }
+            }
+        }
+
+        return (PrepareUniversal(shader, material, loadExternalSources, resolveAsset, cancellationToken, sceneCameraTextures, cache), null);
+    }
+
+    private static bool IsUniversal(ShaderPreviewSubShader subShader) =>
+        subShader.Tags.TryGetValue("RenderPipeline", out string? pipeline)
+        && pipeline.Contains("Universal", StringComparison.OrdinalIgnoreCase);
+
+    private static ShaderPreviewTexture CreateUniversalTexture(
+        string name,
+        ShaderPreviewTextureDimension dimension,
+        Material? material,
+        IReadOnlyDictionary<string, UnityTexEnv> textureSlots,
+        ShaderPreviewReader reader,
+        Action<SerializedFile, CancellationToken> loadExternalSources,
+        Func<AssetHandle, AssetStudio.Object?> resolveAsset,
+        ShaderPreviewSceneCache cache,
+        bool reversedZ,
+        CancellationToken cancellationToken,
+        ShaderPreparationDiagnostics diagnostics)
+    {
+        if (material != null && textureSlots.TryGetValue(name, out var slot) && !slot.m_Texture.IsNull)
+        {
+            if (ShaderDefaultTextureResolver.IsRuntimeRenderTextureReference(slot.m_Texture, material.assetsFile, loadExternalSources, cancellationToken))
+            {
+                diagnostics.RecordFallbackNote($"Substituted neutral fallback texture for runtime RenderTexture slot '{name}'");
+                if (dimension == ShaderPreviewTextureDimension.Texture2D)
+                {
+                    return ShaderDefaultTextureResolver.CreateSolidTexture([0, 0, 0, 255], 1);
+                }
+            }
+            else
+            {
+                try
+                {
+                    var asset = ShaderPreviewService.ResolveReference(slot.m_Texture, material.assetsFile, loadExternalSources, resolveAsset, cancellationToken);
+                    return ShaderTextureDecoder.ReadTexture(asset, dimension, linearColorSpace: true, cache: cache);
+                }
+                catch (Exception ex) when (ex is NotSupportedException or InvalidDataException)
+                {
+                    Logger.Warning($"Material texture '{name}' could not be read for the shader view: {ex.Message}");
+                    diagnostics.RecordFallbackNote($"Texture slot '{name}' could not be decoded; bound fallback default");
+                }
+            }
+        }
+
+        if (reader.TextureDefaults.TryGetValue(name, out string? declared))
+        {
+            return ShaderDefaultTextureResolver.CreateDeclaredTexture(name, declared, dimension, linearColorSpace: true, UrpRenderPipelineProvider.Instance, reversedZ);
+        }
+
+        if (UrpRenderPipelineProvider.Instance.TryProvideDefaultTexture(
+            name, dimension, ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, reversedZ) is { } providerTexture)
+        {
+            return providerTexture;
+        }
+
+        if (dimension == ShaderPreviewTextureDimension.Texture2D && name.Contains("Shadowmap", StringComparison.OrdinalIgnoreCase))
+        {
+            return ShaderDefaultTextureResolver.CreateFarDepthTexture(reversedZ) with { Comparison = true };
+        }
+
+        return dimension switch
+        {
+            ShaderPreviewTextureDimension.Cube => ShaderDefaultTextureResolver.CreateReflectionProbe(ShaderDefaultTextureResolver.DefaultPreviewAmbientLinear, srgb: true),
+            ShaderPreviewTextureDimension.Texture3D => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255], 1, 1, 1, 0,
+                VolumeDepth: 1, Dimension: ShaderPreviewTextureDimension.Texture3D),
+            ShaderPreviewTextureDimension.Texture2DArray => new ShaderPreviewTexture(1, 1, 1, PreviewTextureFormat.Rgba8Unorm, 4, false, [255, 255, 255, 255, 255, 255, 255, 255], 1, 1, 1, 0,
+                ArraySize: 2, Dimension: ShaderPreviewTextureDimension.Texture2DArray),
+            _ => ShaderDefaultTextureResolver.CreateSolidTexture(ShaderDefaultTextureResolver.ResolveNeutralUniversalFallbackColor(name), 1)
+        };
+    }
+}

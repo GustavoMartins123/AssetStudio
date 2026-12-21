@@ -6,6 +6,8 @@ using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using AssetStudio.Avalonia.Services.Shaders.Keywords;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -177,39 +179,25 @@ internal static class RenderPipelineDetector
         }
 
         string trimmed = pipelineLabel.Trim();
-        if (trimmed.Equals("URP", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("URP ", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("URP\u00B7", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("Universal", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("UniversalPipeline", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("LWRP", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("LWRP ", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("LWRP\u00B7", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("LightweightPipeline", StringComparison.OrdinalIgnoreCase))
+        if (UrpPipelineRules.IsUrpProjectHint(trimmed))
         {
             kind = RenderPipelineKind.Urp;
             return true;
         }
 
-        if (trimmed.Equals("HDRP", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("HDRP ", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.StartsWith("HDRP\u00B7", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("HDRenderPipeline", StringComparison.OrdinalIgnoreCase))
+        if (HdrpPipelineRules.IsHdrpProjectHint(trimmed))
         {
             kind = RenderPipelineKind.Hdrp;
             return true;
         }
 
-        if (trimmed.Equals("Built-in", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("BuiltIn", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("BuiltInPipeline", StringComparison.OrdinalIgnoreCase) ||
-            trimmed.Equals("BuiltInRenderPipeline", StringComparison.OrdinalIgnoreCase))
+        if (BuiltInPipelineRules.IsBuiltInProjectHint(trimmed))
         {
             kind = RenderPipelineKind.BuiltIn;
             return true;
         }
 
-        if (trimmed.StartsWith("Custom SRP", StringComparison.OrdinalIgnoreCase))
+        if (CustomShaderRules.IsCustomSrpProjectHint(trimmed))
         {
             kind = RenderPipelineKind.CustomSrp;
             return true;
@@ -226,18 +214,15 @@ internal static class RenderPipelineDetector
         if (subShader.Tags.TryGetValue("RenderPipeline", out string? tag) && !string.IsNullOrWhiteSpace(tag))
         {
             string trimmed = tag.Trim();
-            if (trimmed.Equals("UniversalPipeline", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.Equals("LightweightPipeline", StringComparison.OrdinalIgnoreCase))
+            if (UrpPipelineRules.IsUrpPipelineTag(trimmed))
             {
                 return RenderPipelineKind.Urp;
             }
-            if (trimmed.Equals("HDRenderPipeline", StringComparison.OrdinalIgnoreCase))
+            if (HdrpPipelineRules.IsHdrpPipelineTag(trimmed))
             {
                 return RenderPipelineKind.Hdrp;
             }
-            if (trimmed.Equals("BuiltIn", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.Equals("BuiltInPipeline", StringComparison.OrdinalIgnoreCase) ||
-                trimmed.Equals("BuiltInRenderPipeline", StringComparison.OrdinalIgnoreCase))
+            if (BuiltInPipelineRules.IsBuiltInPipelineTag(trimmed))
             {
                 return RenderPipelineKind.BuiltIn;
             }
@@ -251,17 +236,11 @@ internal static class RenderPipelineDetector
             {
                 continue;
             }
-            if (pass.LightMode.Equals("UniversalForward", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("UniversalForwardOnly", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("UniversalGBuffer", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("LightweightForward", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("Universal2D", StringComparison.OrdinalIgnoreCase))
+            if (UrpPipelineRules.IsUrpLightMode(pass.LightMode))
             {
                 return RenderPipelineKind.Urp;
             }
-            if (pass.LightMode.Equals("ForwardOnly", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("DepthForwardOnly", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("TransparentBackface", StringComparison.OrdinalIgnoreCase))
+            if (HdrpPipelineRules.IsHdrpLightMode(pass.LightMode))
             {
                 return RenderPipelineKind.Hdrp;
             }
@@ -269,15 +248,11 @@ internal static class RenderPipelineDetector
 
         if (!string.IsNullOrWhiteSpace(shaderName))
         {
-            if (ShaderConversionClassifier.IsUrpShader(shaderName) ||
-                shaderName.StartsWith("Hidden/Universal Render Pipeline/", StringComparison.OrdinalIgnoreCase) ||
-                shaderName.StartsWith("Hidden/Lightweight Render Pipeline/", StringComparison.OrdinalIgnoreCase))
+            if (UrpPipelineRules.IsUrpShaderName(shaderName))
             {
                 return RenderPipelineKind.Urp;
             }
-            if (ShaderConversionClassifier.IsHdrpShader(shaderName) ||
-                shaderName.StartsWith("Hidden/HDRP/", StringComparison.OrdinalIgnoreCase) ||
-                shaderName.StartsWith("Hidden/High Definition Render Pipeline/", StringComparison.OrdinalIgnoreCase))
+            if (HdrpPipelineRules.IsHdrpShaderName(shaderName))
             {
                 return RenderPipelineKind.Hdrp;
             }
@@ -470,74 +445,20 @@ internal static class RenderPipelineDetector
         }
     }
 
-    private static bool HasBuiltInLightingLightMode(ShaderPreviewSubShader subShader)
-    {
-        foreach (var pass in subShader.Passes)
-        {
-            if (pass.Type != PassType.Normal || !pass.HasLightModeTag)
-            {
-                continue;
-            }
-            if (pass.LightMode.Equals("ForwardBase", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("ForwardAdd", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("Deferred", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("PrepassBase", StringComparison.OrdinalIgnoreCase) ||
-                pass.LightMode.Equals("PrepassFinal", StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
+    private static bool HasBuiltInLightingLightMode(ShaderPreviewSubShader subShader) =>
+        BuiltInPipelineRules.HasBuiltInLightingLightMode(subShader);
 
-    private static bool IsHdrpBufferName(string name) => name is
-        "ShaderVariablesGlobal" or
-        "ShaderVariablesXR" or
-        "ShaderVariablesLightList" or
-        "ShaderVariablesDebugDisplay" or
-        "ShaderVariablesMatrixDefsHDCamera" or
-        "ShaderVariablesAtmosphericScattering";
+    private static bool IsHdrpBufferName(string name) =>
+        HdrpPipelineRules.IsHdrpBufferName(name);
 
-    private static bool IsHdrpParameterName(string name) => name is
-        "_WorldSpaceCameraPos_Internal" or
-        "_DeExposureMultiplier" or
-        "_IndirectDiffuseMode" or
-        "_EnableRecursiveRayTracing" or
-        "_DirectionalLightCount" or
-        "_PunctualLightCount" or
-        "_EnvLightCount";
+    private static bool IsHdrpParameterName(string name) =>
+        HdrpPipelineRules.IsHdrpParameterName(name);
 
-    private static bool IsExclusiveUrpBufferName(string name) => name is
-        "MainLightShadows" or
-        "LightShadows" or
-        "AdditionalLights" or
-        "ForwardPlus";
+    private static bool IsExclusiveUrpBufferName(string name) =>
+        UrpPipelineRules.IsExclusiveUrpBufferName(name);
 
-    private static bool IsExclusiveUrpParameterName(string name) => name is
-        "_MainLightPosition" or
-        "_MainLightColor" or
-        "_MainLightShadowParams" or
-        "_MainLightShadowmapSize" or
-        "_MainLightWorldToShadow" or
-        "_MainLightOcclusionProbes" or
-        "_MainLightOcclusionProbesChannel" or
-        "_MainLightLayerMask" or
-        "_AdditionalLightsCount" or
-        "_AdditionalLightsPosition" or
-        "_AdditionalLightsColor" or
-        "_AdditionalLightsAttenuation" or
-        "_AdditionalLightsSpotDir" or
-        "_AdditionalLightsOcclusionProbes" or
-        "_AdditionalLightsLayerMasks" or
-        "_AdditionalShadowParams" or
-        "_ScaledScreenParams" or
-        "_FPParams0" or
-        "_FPParams1" or
-        "_FPParams2" or
-        "urp_ZBins" or
-        "URP_ZBins" or
-        "urp_Tiles" or
-        "LightShadows";
+    private static bool IsExclusiveUrpParameterName(string name) =>
+        UrpPipelineRules.IsExclusiveUrpParameterName(name);
 }
 
 internal sealed class RenderPipelineRegistry
@@ -731,390 +652,16 @@ internal static class RenderPipelineKeywordMatcher
         IReadOnlyDictionary<string, NumericsVector4> values,
         IReadOnlySet<string>? allowedRuntimeKeywords,
         Func<LegacyShaderPreviewPass, bool>? isPassCompatible,
-        LegacyShaderPreviewPass? initialFallback)
-    {
-        var index = PassVariantIndex.GetOrCreate(reader, pass);
-        var vertexVariants = index.VertexVariants;
-        var pixelVariants = index.PixelVariants;
-
-        if (vertexVariants.Length == 0 || pixelVariants.Length == 0)
-        {
-            return initialFallback ?? reader.PreparePass(subShader, pass, desiredKeywords, values);
-        }
-
-        int k = index.Keywords.Length;
-        Span<bool> isDesired = k <= 256 ? stackalloc bool[k] : new bool[k];
-        Span<bool> isAllowed = k <= 256 ? stackalloc bool[k] : new bool[k];
-        foreach (string kw in desiredKeywords)
-        {
-            if (index.KeywordToId.TryGetValue(kw, out int id))
-            {
-                isDesired[id] = true;
-            }
-        }
-        if (allowedRuntimeKeywords != null)
-        {
-            foreach (string kw in allowedRuntimeKeywords)
-            {
-                if (index.KeywordToId.TryGetValue(kw, out int id))
-                {
-                    isAllowed[id] = true;
-                }
-            }
-        }
-
-        Span<int> vertexPresentAdd = k <= 256 ? stackalloc int[k] : new int[k];
-        Span<int> pixelPresentAdd = k <= 256 ? stackalloc int[k] : new int[k];
-        int baseVertexScore = 0;
-        int basePixelScore = 0;
-
-        for (int id = 0; id < k; id++)
-        {
-            bool wanted = isDesired[id];
-            bool allowed = isAllowed[id];
-
-            int presentDelta;
-            if (index.IsSevereIncompatible[id])
-            {
-                presentDelta = -50000;
-            }
-            else if (index.IsSoftInstancingOrProbe[id])
-            {
-                presentDelta = allowed ? -2 : -750;
-            }
-            else if (wanted && allowed)
-            {
-                presentDelta = 30;
-            }
-            else if (index.IsLightmap[id])
-            {
-                presentDelta = allowed ? -2 : -500;
-            }
-            else if (index.IsEmulatedRuntime[id])
-            {
-                presentDelta = allowed ? -2 : -20;
-            }
-            else if (wanted)
-            {
-                presentDelta = 25;
-            }
-            else if (index.IsStructural[id])
-            {
-                presentDelta = -200;
-            }
-            else
-            {
-                presentDelta = -3;
-            }
-
-            int missingPen = 0;
-            if (wanted && (allowed || !index.IsDisfavoredRuntime[id]))
-            {
-                missingPen = index.IsStructural[id] ? 10000 : (allowed ? 60 : 100);
-            }
-
-            if (missingPen != 0 && index.InVertex[id])
-            {
-                baseVertexScore -= missingPen;
-                vertexPresentAdd[id] = presentDelta + missingPen;
-            }
-            else
-            {
-                vertexPresentAdd[id] = presentDelta;
-            }
-
-            if (missingPen != 0 && index.InPixel[id])
-            {
-                basePixelScore -= missingPen;
-                pixelPresentAdd[id] = presentDelta + missingPen;
-            }
-            else
-            {
-                pixelPresentAdd[id] = presentDelta;
-            }
-        }
-
-        int bucketCount = index.BucketCount;
-        var bestVertexIdx = new int[bucketCount];
-        var bestVertexScore = new int[bucketCount];
-        Array.Fill(bestVertexIdx, -1);
-
-        for (int v = 0; v < vertexVariants.Length; v++)
-        {
-            var variant = vertexVariants[v];
-            int score = baseVertexScore;
-            var ids = variant.KeywordIds;
-            for (int i = 0; i < ids.Length; i++)
-            {
-                score += vertexPresentAdd[ids[i]];
-            }
-            int b = variant.SharedBucketId;
-            if (bestVertexIdx[b] < 0 || score > bestVertexScore[b])
-            {
-                bestVertexIdx[b] = v;
-                bestVertexScore[b] = score;
-            }
-        }
-
-        bool foundBest = false;
-        int globalBestScore = int.MinValue;
-        int globalBestP = -1;
-        int globalBestV = -1;
-
-        for (int p = 0; p < pixelVariants.Length; p++)
-        {
-            var variant = pixelVariants[p];
-            int b = variant.SharedBucketId;
-            if ((uint)b >= (uint)bucketCount)
-            {
-                continue;
-            }
-            int v = bestVertexIdx[b];
-            if (v < 0)
-            {
-                continue;
-            }
-
-            int score = basePixelScore;
-            var ids = variant.KeywordIds;
-            for (int i = 0; i < ids.Length; i++)
-            {
-                score += pixelPresentAdd[ids[i]];
-            }
-            int total = score + bestVertexScore[b];
-            if (!foundBest || total > globalBestScore)
-            {
-                foundBest = true;
-                globalBestScore = total;
-                globalBestP = p;
-                globalBestV = v;
-            }
-        }
-
-        Exception? lastError = null;
-        LegacyShaderPreviewPass? compiledFallback = initialFallback;
-
-        // Fast path: try the globally highest-scoring compatible (pixel, vertex) pair first.
-        if (foundBest)
-        {
-            try
-            {
-                var bestSet = index.MaterializeUnion(globalBestP, globalBestV);
-                var prepared = reader.PreparePass(subShader, pass, bestSet, values);
-                if (isPassCompatible == null || isPassCompatible(prepared))
-                {
-                    return prepared;
-                }
-                compiledFallback ??= prepared;
-            }
-            catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
-            {
-                // Fatal program-blob / segment corruption is keyword-independent: abort immediately
-                // instead of spinning through thousands of relaxed keyword pairs.
-                throw new NotSupportedException(
-                    $"Pass '{pass.DisplayName}' cannot decode its D3D11 program blob. {ex.Message}",
-                    ex);
-            }
-            catch (NotSupportedException ex)
-            {
-                lastError = ex;
-            }
-            catch (InvalidDataException ex)
-            {
-                lastError = ex;
-            }
-        }
-
-        // Slow fallback: rank top-4 vertices per shared bucket x all compatible pixels by descending score.
-        const int maxVertexPerBucket = 4;
-        var topVIdx = new int[bucketCount * maxVertexPerBucket];
-        var topVScore = new int[bucketCount * maxVertexPerBucket];
-        var topVCount = new int[bucketCount];
-
-        for (int v = 0; v < vertexVariants.Length; v++)
-        {
-            var variant = vertexVariants[v];
-            int score = baseVertexScore;
-            var ids = variant.KeywordIds;
-            for (int i = 0; i < ids.Length; i++)
-            {
-                score += vertexPresentAdd[ids[i]];
-            }
-
-            int b = variant.SharedBucketId;
-            int baseSlot = b * maxVertexPerBucket;
-            int curCount = topVCount[b];
-            int insertPos = curCount;
-            while (insertPos > 0 && score > topVScore[baseSlot + insertPos - 1])
-            {
-                if (insertPos < maxVertexPerBucket)
-                {
-                    topVIdx[baseSlot + insertPos] = topVIdx[baseSlot + insertPos - 1];
-                    topVScore[baseSlot + insertPos] = topVScore[baseSlot + insertPos - 1];
-                }
-                insertPos--;
-            }
-            if (insertPos < maxVertexPerBucket)
-            {
-                topVIdx[baseSlot + insertPos] = v;
-                topVScore[baseSlot + insertPos] = score;
-                if (curCount < maxVertexPerBucket)
-                {
-                    topVCount[b] = curCount + 1;
-                }
-            }
-        }
-
-        var ranked = new List<(int Score, int PixelIdx, int VertexIdx)>(Math.Min(pixelVariants.Length * 2, 1024));
-        for (int p = 0; p < pixelVariants.Length; p++)
-        {
-            var variant = pixelVariants[p];
-            int b = variant.SharedBucketId;
-            if ((uint)b >= (uint)bucketCount)
-            {
-                continue;
-            }
-            int vCount = topVCount[b];
-            if (vCount == 0)
-            {
-                continue;
-            }
-
-            int pScore = basePixelScore;
-            var ids = variant.KeywordIds;
-            for (int i = 0; i < ids.Length; i++)
-            {
-                pScore += pixelPresentAdd[ids[i]];
-            }
-
-            int baseSlot = b * maxVertexPerBucket;
-            for (int j = 0; j < vCount; j++)
-            {
-                int vIdx = topVIdx[baseSlot + j];
-                if (p == globalBestP && vIdx == globalBestV)
-                {
-                    continue;
-                }
-                ranked.Add((pScore + topVScore[baseSlot + j], p, vIdx));
-            }
-        }
-
-        ranked.Sort(static (a, b) => b.Score.CompareTo(a.Score));
-
-        for (int i = 0; i < ranked.Count; i++)
-        {
-            var candidate = ranked[i];
-            try
-            {
-                var candidateSet = index.MaterializeUnion(candidate.PixelIdx, candidate.VertexIdx);
-                var prepared = reader.PreparePass(subShader, pass, candidateSet, values);
-                if (isPassCompatible == null || isPassCompatible(prepared))
-                {
-                    return prepared;
-                }
-                compiledFallback ??= prepared;
-            }
-            catch (InvalidDataException ex) when (ShaderPreviewReader.IsFatalProgramBlobException(ex))
-            {
-                // Fatal program-blob / segment corruption is keyword-independent: abort immediately
-                // instead of spinning through thousands of relaxed keyword pairs.
-                throw new NotSupportedException(
-                    $"Pass '{pass.DisplayName}' cannot decode its D3D11 program blob. {ex.Message}",
-                    ex);
-            }
-            catch (NotSupportedException ex)
-            {
-                lastError = ex;
-            }
-            catch (InvalidDataException ex)
-            {
-                lastError = ex;
-            }
-        }
-
-        if (compiledFallback != null)
-        {
-            return compiledFallback;
-        }
-
-        if (lastError != null)
-        {
-            throw new NotSupportedException(
-                $"Pass '{pass.DisplayName}' has no compatible D3D11 variant after relaxed keyword matching. {lastError.Message}",
-                lastError);
-        }
-
-        return reader.PreparePass(subShader, pass, desiredKeywords, values);
-    }
+        LegacyShaderPreviewPass? initialFallback) =>
+        VariantPairMatcher.PrepareStandardRelaxed(
+            reader, subShader, pass, desiredKeywords, values, allowedRuntimeKeywords, isPassCompatible, initialFallback);
 
     internal static int ScoreVariant(
         IReadOnlySet<string> variant,
         IReadOnlySet<string> desired,
         IReadOnlySet<string>? stageKnown = null,
-        IReadOnlySet<string>? allowedRuntimeKeywords = null)
-    {
-        int score = 0;
-
-        // Tiered penalties for missing desired material keywords:
-        // Structural surface keywords (_ALPHATEST_ON, _SURFACE_TYPE_TRANSPARENT, etc.) must NEVER
-        // be dropped to dodge safely-emulated runtime keywords (FOG_*, shadows, Forward+, etc.).
-        foreach (string kw in desired)
-        {
-            bool isAllowedRuntime = allowedRuntimeKeywords != null && allowedRuntimeKeywords.Contains(kw);
-            if (!isAllowedRuntime && IsDisfavoredRuntimeKeyword(kw))
-            {
-                continue;
-            }
-            if (stageKnown != null && !stageKnown.Contains(kw))
-            {
-                continue;
-            }
-            if (!variant.Contains(kw))
-            {
-                score -= StructuralSurfaceKeywords.Contains(kw) ? 10000 : (isAllowedRuntime ? 60 : 100);
-            }
-        }
-
-        foreach (string kw in variant)
-        {
-            bool isWanted = desired.Contains(kw);
-            bool isAllowedRuntime = allowedRuntimeKeywords != null && allowedRuntimeKeywords.Contains(kw);
-            if (SevereIncompatibleKeywords.Contains(kw))
-            {
-                score -= 50000;
-            }
-            else if (SoftInstancingOrProbeKeywords.Contains(kw))
-            {
-                score -= isAllowedRuntime ? 2 : 750;
-            }
-            else if (isWanted && isAllowedRuntime)
-            {
-                score += 30;
-            }
-            else if (LightmapKeywords.Contains(kw))
-            {
-                score -= isAllowedRuntime ? 2 : 500;
-            }
-            else if (EmulatedRuntimeKeywords.Contains(kw))
-            {
-                score -= isAllowedRuntime ? 2 : 20;
-            }
-            else if (isWanted)
-            {
-                score += 25;
-            }
-            else if (StructuralSurfaceKeywords.Contains(kw))
-            {
-                score -= 200;
-            }
-            else
-            {
-                score -= 3;
-            }
-        }
-
-        return score;
-    }
+        IReadOnlySet<string>? allowedRuntimeKeywords = null) =>
+        VariantPairMatcher.ScoreStandardVariant(variant, desired, stageKnown, allowedRuntimeKeywords);
 }
 
 internal static class SoftUniformDefaults

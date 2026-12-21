@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 
 namespace AssetStudio.Avalonia.Services.Pipelines;
 
@@ -85,14 +86,14 @@ internal sealed class PassVariantIndex
             IsStructural[i] = RenderPipelineKeywordMatcher.StructuralSurfaceKeywords.Contains(kw);
             bool severeIncompat = RenderPipelineKeywordMatcher.SevereIncompatibleKeywords.Contains(kw);
             IsSevereIncompatible[i] = severeIncompat;
-            IsSevereUniversal[i] = severeIncompat || ShaderPreviewService.IsSevereUnsupportedUniversalKeyword(kw);
+            IsSevereUniversal[i] = severeIncompat || UrpPipelineRules.IsSevereUnsupportedUniversalKeyword(kw);
             bool soft = RenderPipelineKeywordMatcher.SoftInstancingOrProbeKeywords.Contains(kw);
             IsSoftInstancingOrProbe[i] = soft;
             bool lm = RenderPipelineKeywordMatcher.LightmapKeywords.Contains(kw);
             IsLightmap[i] = lm;
             bool emulated = RenderPipelineKeywordMatcher.EmulatedRuntimeKeywords.Contains(kw);
             IsEmulatedRuntime[i] = emulated;
-            bool unsupUniversal = ShaderPreviewService.UnsupportedUniversalKeywordSet.Contains(kw);
+            bool unsupUniversal = UrpPipelineRules.UnsupportedUniversalKeywordSet.Contains(kw);
             IsUnsupportedUniversal[i] = unsupUniversal;
             bool disfavoredRuntime = severeIncompat || soft || lm || emulated;
             IsDisfavoredRuntime[i] = disfavoredRuntime;

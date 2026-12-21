@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AssetStudio.Avalonia.Services.Shaders.Rules;
 using NumericsMatrix4x4 = System.Numerics.Matrix4x4;
 using NumericsVector3 = System.Numerics.Vector3;
 using NumericsVector4 = System.Numerics.Vector4;
@@ -92,13 +93,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
         if (RenderPipelineDetector.Detect(subShader, reader.Name) == RenderPipelineKind.Hdrp) return false;
         if (!_isCatchAll)
         {
-            bool tagMatch = !string.IsNullOrWhiteSpace(_profile.RenderPipelineTag) &&
-                subShader.Tags.TryGetValue("RenderPipeline", out string? tag) &&
-                tag.Equals(_profile.RenderPipelineTag, StringComparison.OrdinalIgnoreCase);
-            bool prefixMatch = _profile.ShaderNamePrefixes.Any(prefix =>
-                !string.IsNullOrWhiteSpace(prefix) &&
-                reader.Name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-            return tagMatch || prefixMatch;
+            return CustomShaderRules.MatchesCustomProfile(_profile, reader, subShader);
         }
         return true;
     }
@@ -120,7 +115,7 @@ internal sealed class CustomSrpFallbackProvider : IRenderPipelineProvider
             return false;
         }
 
-        if (_profile.IgnoredLightModes.Any(mode => pass.LightMode.Equals(mode, StringComparison.OrdinalIgnoreCase)))
+        if (CustomShaderRules.IsIgnoredCustomSrpPass(_profile, pass))
         {
             return false;
         }
