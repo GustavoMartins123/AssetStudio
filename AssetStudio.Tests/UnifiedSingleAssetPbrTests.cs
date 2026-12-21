@@ -219,6 +219,34 @@ public sealed class UnifiedSingleAssetPbrTests
         Assert.True(MaterialLivePreviewService.MatchesSceneItem(item, liveOverride));
     }
 
+    [Theory]
+    [InlineData(383)]
+    [InlineData(384)]
+    [InlineData(385)]
+    [InlineData(1025)]
+    public void SceneSecondaryMaps_AllRetainTheirIndicesAcrossParts(int count)
+    {
+        using var manager = new AssetsManager();
+        var mesh = CreateTwoSubMeshCube(CreateSyntheticSerializedFile(manager, "CAB-maps"), 12, "Box");
+        var parts = new List<UnifiedMeshPartInput>();
+        for (int i = 0; i < count; i++)
+        {
+            var surface = UnifiedSingleAssetSceneBuilder.BuildResolvedSurfaceFromPbr(
+                new MaterialPbrSurface { CanRenderVisualPreview = true }, "Mat", "CAB-maps", i + 1,
+                baseTexAssetId: "shared", normalTexAssetId: $"normal-{i}");
+            parts.Add(new UnifiedMeshPartInput { Mesh = mesh, SubMeshSurfaces = [surface, surface] });
+        }
+
+        var scene = UnifiedSingleAssetSceneBuilder.BuildMeshOrGroupSnapshot(parts, "many maps");
+        Assert.Equal(count + 1, scene.UniqueTextures.Count);
+        for (int i = 0; i < count; i++)
+        {
+            Assert.Equal(i + 1, scene.Items[2 * i].NormalTextureIndex);
+            Assert.Equal(i + 1, scene.Items[2 * i + 1].NormalTextureIndex);
+            Assert.Equal($"normal-{i}", scene.UniqueTextures[i + 1].AssetUniqueId);
+        }
+    }
+
     [Fact]
     public void BuildMeshOrGroupSnapshot_MultiSubMeshAndMultiPartGroup_DeduplicatesTexturesTransformsBoundsAndMatchesLiveOverride()
     {

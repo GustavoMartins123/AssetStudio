@@ -540,8 +540,9 @@ public sealed class Scene3DLightsAndDiagnosticsTests
     [Fact]
     public void MeshPreviewControl_DisplayModeSettersAndHiddenTabSuspend_PreserveScene3DState()
     {
-        // Construct uninitialized instance to verify pure state logic without requiring a live native OpenGL window.
-        var control = (MeshPreviewControl)RuntimeHelpers.GetUninitializedObject(typeof(MeshPreviewControl));
+        // The control initializes its picking and upload owners without opening a native window.
+        var control = new MeshPreviewControl();
+        var displayPick = control.PickSession.Begin();
         var pressedKeys = new HashSet<Key> { Key.W, Key.D };
         var dummySnapshot = new Scene3DPreviewSnapshot { SceneTitle = "PersistentStage" };
 
@@ -554,6 +555,7 @@ public sealed class Scene3DLightsAndDiagnosticsTests
         Assert.Equal(Scene3DDisplayMode.LitPbr, control.Scene3DDisplayMode);
         Assert.True(control.Scene3DUseSceneLights);
         control.SetScene3DDisplayMode(Scene3DDisplayMode.ShadingHeatmap);
+        Assert.True(displayPick.Token.IsCancellationRequested);
         control.SetScene3DUseSceneLights(false);
         Assert.Equal(Scene3DDisplayMode.ShadingHeatmap, control.Scene3DDisplayMode);
         Assert.False(control.Scene3DUseSceneLights);
@@ -564,8 +566,10 @@ public sealed class Scene3DLightsAndDiagnosticsTests
         typeof(MeshPreviewControl).GetField("scene3DSelectedItemIndex", flags)!.SetValue(control, 7);
         typeof(MeshPreviewControl).GetField("scene3DPointerDownLeft", flags)!.SetValue(control, true);
 
+        var hidePick = control.PickSession.Begin();
         control.SuspendScene3DForHiddenTab();
 
+        Assert.True(hidePick.Token.IsCancellationRequested);
         Assert.True(control.IsScene3DSuspendedByHiddenTab);
         Assert.Empty(pressedKeys);
         Assert.False((bool)typeof(MeshPreviewControl).GetField("flyShiftHeld", flags)!.GetValue(control)!);

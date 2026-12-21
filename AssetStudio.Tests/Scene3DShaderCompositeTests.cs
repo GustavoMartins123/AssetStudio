@@ -1,3 +1,4 @@
+using AssetStudio.Avalonia.Services.Scene3D;
 #nullable enable
 using System;
 using System.Collections.Generic;
@@ -256,7 +257,8 @@ public sealed class Scene3DShaderCompositeTests
         _ = control.TrySelectScene3DShaderFrameForComposite(view, proj, eye);
 
         // Give the control an occluder mesh so any accidental UI-thread rasterization would be detected.
-        var culler = (Scene3DOcclusionCuller)GetPrivateField(control, "sceneOcclusionCuller")!;
+        var visibility = GetPrivateField(control, "_visibility");
+        var culler = Assert.IsType<Scene3DOcclusionCuller>(GetPrivateField(visibility!, "_culler"));
         var wallMesh = new Scene3DOccluderMesh(
             new[] { -2f, -2f, 0f, 2f, -2f, 0f, 2f, 2f, 0f, -2f, 2f, 0f },
             new[] { 0, 1, 2, 0, 2, 3 });
@@ -310,12 +312,12 @@ public sealed class Scene3DShaderCompositeTests
         vm.EnableShadows = false;
         var culled = control.CaptureScene3DShaderViewRequest()!;
         Assert.Equal(33, culled.Items.Count);
-        var preparationOrder = MainWindow.BuildSceneShaderPreparationOrder(snapshot, culled.Items);
+        var preparationOrder = Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, culled.Items);
         Assert.Equal(snapshot.Items.Count, preparationOrder.Count);
         Assert.Equal(culled.Items.Select(entry => entry.Item.Index).Order(),
             preparationOrder.Take(33).Select(item => item.Index).Order());
         Assert.Equal(snapshot.Items.Select(item => item.Index).Order(), preparationOrder.Select(item => item.Index).Order());
-        Assert.Equal(snapshot.Items, MainWindow.BuildSceneShaderPreparationOrder(snapshot, []));
+        Assert.Equal(snapshot.Items, Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, []));
         vm.EnableShadows = true;
         Assert.Equal(0, culler.RasterizedTriangleCount);
 

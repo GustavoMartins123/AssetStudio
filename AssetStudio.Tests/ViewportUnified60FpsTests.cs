@@ -1095,18 +1095,18 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     public void PrepWavePriority_FastMeshSkip_StreamingThrottle_AndStatusBarFormat_WorkCleanly()
     {
         // Missing meshes load; FastUploaded meshes are NOT re-read from disk unless a ready real shader needs extra attributes.
-        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.None, itemHasReadyMaterialRequiringFullMesh: false));
-        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: false));
-        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: true));
-        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FullReady, itemHasReadyMaterialRequiringFullMesh: true));
-        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.Unsupported, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.True(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.None, itemHasReadyMaterialRequiringFullMesh: false));
+        Assert.False(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: false));
+        Assert.True(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FastUploaded, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.False(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.FullReady, itemHasReadyMaterialRequiringFullMesh: true));
+        Assert.False(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier.Unsupported, itemHasReadyMaterialRequiringFullMesh: true));
 
         // Background shader prep scales to half-cores [2..8] while streaming and up to 8 once streaming finishes.
-        Assert.Equal(8, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 16));
-        Assert.Equal(4, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 8));
-        Assert.Equal(2, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: true, processorCount: 2));
-        Assert.Equal(8, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: false, processorCount: 16));
-        Assert.Equal(2, MainWindow.ResolveScene3DShaderPrepConcurrency(isAssetStreamingActive: false, processorCount: 2));
+        Assert.Equal(8, Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: true, processorCount: 16));
+        Assert.Equal(4, Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: true, processorCount: 8));
+        Assert.Equal(2, Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: true, processorCount: 2));
+        Assert.Equal(8, Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: false, processorCount: 16));
+        Assert.Equal(2, Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: false, processorCount: 2));
 
         // Status bar reports visible real draw count alongside unique ready materials and fallback count consistently.
         string status = MainWindow.FormatScene3DShaderStatusText(
@@ -1278,15 +1278,13 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
         control.ApplyScene3DTextureBatch(snapshot, [(0, new byte[4 * 4 * 4], 4, 4, false)]);
 
         // OpenGL upload queues stayed empty while unified shader view is active, and occluder mesh was still populated.
-        var pendingMeshes = (System.Collections.ICollection)typeof(MeshPreviewControl)
-            .GetField("pendingScene3DMeshUploads", PrivateInstance)!.GetValue(control)!;
-        var pendingTextures = (System.Collections.ICollection)typeof(MeshPreviewControl)
-            .GetField("pendingScene3DTextureUploads", PrivateInstance)!.GetValue(control)!;
+        var uploadStatus = control.SceneUploadStatus;
         var occluders = (Scene3DOccluderMesh?[]?)typeof(MeshPreviewControl)
             .GetField("sceneOccluderMeshes", PrivateInstance)!.GetValue(control);
 
-        Assert.Empty(pendingMeshes);
-        Assert.Empty(pendingTextures);
+        Assert.Equal(0, uploadStatus.Meshes);
+        Assert.Equal(0, uploadStatus.Textures);
+        Assert.Equal(0L, control.GetPendingScene3DMeshUploadBytes());
         Assert.NotNull(occluders);
         Assert.NotNull(occluders![0]);
         Assert.Equal(0, syncCalls);
@@ -1511,9 +1509,10 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
 
         Assert.True(control.IsScene3DStreamingLoadActive);
         Assert.True(control.ShouldDeferOpenGlStreamingUploads());
-        Assert.Null(typeof(MeshPreviewControl).GetField("sceneUniqueGpuMeshes", PrivateInstance)!.GetValue(control));
-        Assert.False((bool)typeof(MeshPreviewControl).GetField("hasPendingScene3DUpload", PrivateInstance)!.GetValue(control)!);
-        Assert.False((bool)typeof(MeshPreviewControl).GetField("hasPendingScene3DMeshBatches", PrivateInstance)!.GetValue(control)!);
+        var status = control.SceneUploadStatus;
+        Assert.False(status.HasMeshTable);
+        Assert.False(status.Full);
+        Assert.Equal(0, status.Meshes);
 
         // Even with 0 inline/collider meshes and deferred GL uploads, OnOpenGlRender MUST enter the Scene 3D pass
         // so unified D3D11 frames present progressively instead of clearing to a solid blue-gray background.
@@ -1563,15 +1562,15 @@ public sealed class ViewportUnified60FpsTests(ITestOutputHelper output)
     public void StreamingMeshPrep_DefersDuplicateDiskReadsWhileStreamingAndRampsBatchSizes()
     {
         // While Stage 1 mesh streaming is actively feeding fast meshes, prep waves must not re-open bundles for None meshes.
-        Assert.False(MainWindow.ShouldUpgradeMeshInPrepWave(
+        Assert.False(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(
             Scene3DShaderMeshTier.None,
             itemHasReadyMaterialRequiringFullMesh: false,
             isMeshStreamingActive: true));
-        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(
+        Assert.True(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(
             Scene3DShaderMeshTier.FastUploaded,
             itemHasReadyMaterialRequiringFullMesh: true,
             isMeshStreamingActive: true));
-        Assert.True(MainWindow.ShouldUpgradeMeshInPrepWave(
+        Assert.True(Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(
             Scene3DShaderMeshTier.None,
             itemHasReadyMaterialRequiringFullMesh: false,
             isMeshStreamingActive: false));

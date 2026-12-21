@@ -1147,6 +1147,145 @@ public sealed class MainWindowRefactoringCharacterizationTests
     }
 
     [Fact]
+    public void EagerMaterialSlots_ResolvePerRendererAfterSharedPointerMissAndRejectMissingSlots()
+    {
+        using var temp = new TempTestDir("mat-slots-");
+        using var cache = new SQLiteProjectIndexCache(temp.Root);
+        using var manager = new AssetsManager { LazyLoading = true };
+        var host = new FakeScene3DTextureProgressHost(manager, cache)
+        {
+            ReadSlots = id => [new ResolvedMeshSubMeshMaterial("mesh", 1, "scene#21", id!, "Renderer",
+                "material-" + id, "map-" + id, "_MainTex", 1, 1, 1, 1, "test")]
+        };
+        var mesh = (Mesh)RuntimeHelpers.GetUninitializedObject(typeof(Mesh));
+        mesh.assetsFile = (SerializedFile)RuntimeHelpers.GetUninitializedObject(typeof(SerializedFile));
+        mesh.assetsFile.fileName = "scene";
+        var missing = new PPtr<Material>(1, 21, null!);
+        MeshRenderer MakeRenderer(long id)
+        {
+            var renderer = (MeshRenderer)RuntimeHelpers.GetUninitializedObject(typeof(MeshRenderer));
+            renderer.assetsFile = mesh.assetsFile;
+            renderer.m_PathID = id;
+            renderer.m_Materials = [missing, missing];
+            return renderer;
+        }
+
+        var first = MakeRenderer(11);
+        var second = MakeRenderer(22);
+        var resolver = new EagerSceneSurfaceResolver(host, null, null);
+        Assert.Equal("map-11", resolver.ResolveForRendererSlot(first, mesh, 1)?.TextureAssetId);
+        Assert.Equal("map-22", resolver.ResolveForRendererSlot(second, mesh, 1)?.TextureAssetId);
+        Assert.Equal("map-11", resolver.ResolveForRendererSlot(first, mesh, 1)?.TextureAssetId);
+        Assert.Null(resolver.ResolveForRendererSlot(first, mesh, 0));
+        Assert.Null(resolver.ResolveForRendererSlot(second, mesh, -1));
+    }
+
+    [Fact]
+    public async Task StreamGeneration_OldMeshWorkerCannotHoldNewCompletionOpen()
+    {
+        using var temp = new TempTestDir("mesh-generation-");
+        using var cache = new SQLiteProjectIndexCache(temp.Root);
+        using var manager = new AssetsManager();
+        using var state = new Scene3DSessionState();
+        using var release = new ManualResetEventSlim();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completions = new List<(string Scene, bool Busy)>();
+        var host = new FakeScene3DTextureProgressHost(manager, cache)
+        {
+            OnResolveDiskPath = name =>
+            {
+                if (name != "old") return;
+                started.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(15));
+            },
+            OnMeshComplete = scene => completions.Add((scene.SceneTitle, state.Streams.IsMeshStreamingActive))
+        };
+        using var coordinator = new Scene3DCoordinator(state, host);
+        Task Load(string name)
+        {
+            var scene = new Scene3DPreviewSnapshot
+            {
+                SceneTitle = name,
+                UniqueMeshes = [new Scene3DUniqueMesh { MeshIndex = 0, MeshPathId = 12, MeshSourceFileName = name }]
+            };
+            var cts = state.Streams.ReplacePreviewCts(new CancellationTokenSource())!;
+            return coordinator.Streaming.StreamScenePreviewAssetsAsync(scene, name, "", true, cts.Token, cts);
+        }
+
+        var first = Load("old");
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(state.Streams.IsAssetStreamingActive);
+            Assert.True(state.Streams.IsMeshStreamingActive);
+            await Load("new").WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.False(state.Streams.IsMeshStreamingActive);
+            Assert.False(state.Streams.IsAssetStreamingActive);
+            Assert.Equal(("new", false), Assert.Single(completions));
+        }
+        finally
+        {
+            release.Set();
+            await first.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Single(completions);
+        Assert.False(state.Streams.IsMeshStreamingActive);
+    }
+
+    [Fact]
+    public async Task DeferredGlSync_CancelDuringDecodeAndRetrySameSnapshot_OneTerminalNotificationPerRequest()
+    {
+        using var temp = new TempTestDir("gl-deferred-");
+        using var cache = new SQLiteProjectIndexCache(temp.Root);
+        using var manager = new AssetsManager();
+        using var state = new Scene3DSessionState();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var history = new System.Collections.Concurrent.ConcurrentQueue<bool>();
+        int attempts = 0;
+        var host = new FakeScene3DTextureProgressHost(manager, cache)
+        {
+            OnConvert = () =>
+            {
+                if (Interlocked.Increment(ref attempts) != 1) return;
+                started.TrySetResult();
+                release.Wait(TimeSpan.FromSeconds(15));
+            },
+            OnGlCompleted = (_, meshes, textures, success) =>
+            {
+                if (textures && !meshes) history.Enqueue(success);
+                if (success) resumed.TrySetResult();
+            }
+        };
+        using var coordinator = new Scene3DCoordinator(state, host);
+        var snapshot = new Scene3DPreviewSnapshot
+        {
+            SceneTitle = "same scene",
+            UniqueTextures = [new Scene3DTextureRef(0, "scene#1", false)],
+            DirectTexturesByIndex = new Dictionary<int, Texture2D>
+            {
+                [0] = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D))
+            }
+        };
+
+        coordinator.Streaming.RequestGlFallbackSync(snapshot, false, true);
+        try
+        {
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            coordinator.CancelPendingPreview();
+            Assert.Equal(new[] { false }, history);
+            coordinator.Streaming.RequestGlFallbackSync(snapshot, false, true);
+            await resumed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            release.Set();
+        }
+        Assert.Equal(new[] { false, true }, history);
+    }
+
+    [Fact]
     public void Regression5_Scene3DStreamSnapshotTexturesToGpu_ReportsCumulativeBatchProgress()
     {
         using var temp = new TempTestDir("reg5-tex3d-progress-");
@@ -1179,7 +1318,7 @@ public sealed class MainWindowRefactoringCharacterizationTests
         var progressReports = new List<(int Loaded, int Total)>();
         var batchSizes = new List<int>();
 
-        int loadedCount = coordinator.StreamSnapshotTexturesToGpu(
+        int loadedCount = coordinator.Textures.StreamSnapshotTexturesToGpu(
             snapshot,
             shouldCancel: static () => false,
             onProgress: (loaded, total) => progressReports.Add((loaded, total)),
@@ -1505,6 +1644,11 @@ public sealed class MainWindowRefactoringCharacterizationTests
             Scene3DPreview = new Scene3DPreviewViewModel(isShaderViewAvailable: static () => false);
         }
 
+        public Func<string?, List<ResolvedMeshSubMeshMaterial>>? ReadSlots { get; init; }
+        public Action? OnConvert { get; init; }
+        public Action<string>? OnResolveDiskPath { get; init; }
+        public Action<Scene3DPreviewSnapshot>? OnMeshComplete { get; init; }
+        public Action<Scene3DPreviewSnapshot, bool, bool, bool>? OnGlCompleted { get; init; }
         public bool IsClosingOrClosed => false;
         public bool IsWindowVisible => true;
         public bool IsViewportAvailable => true;
@@ -1523,18 +1667,22 @@ public sealed class MainWindowRefactoringCharacterizationTests
         public Task<Scene3DLeavePromptChoice> ShowLeaveSceneSessionPromptAsync(int pendingCount) => Task.FromResult(Scene3DLeavePromptChoice.Discard);
         public Task<bool> ShowOpenModdingHubAfterQueuePromptAsync(int stagedCount, int totalQueued, int distinctFiles) => Task.FromResult(false);
         public Task OpenModdingHubAsync(int initialTabIndex) => Task.CompletedTask;
-        public string? ResolveDiskPath(string serializedFileName) => null;
+        public string? ResolveDiskPath(string serializedFileName)
+        {
+            OnResolveDiskPath?.Invoke(serializedFileName);
+            return null;
+        }
         public void RemovePendingFileFromProgressiveQueue(string diskPath) { }
         public Task ExpandLazySceneNodeAsync(GameObjectNode sceneRoot) => Task.CompletedTask;
         public Func<Renderer, Mesh?> CreateSceneMeshResolver() => static _ => null;
         public AssetHandle? FindMaterialHandleForPPtr(AssetStudio.Object owner, PPtr<Material> pptr) => null;
         public AssetHandle? FindTextureHandleForPPtr(Material owner, PPtr<Texture> pptr) => null;
         public AssetStudio.Object? ResolveSemanticRelationHandleForPreview(AssetHandle handle) => null;
-        public string GetPreviewObjectKey(AssetStudio.Object obj) => string.Empty;
+        public string GetPreviewObjectKey(AssetStudio.Object obj) => obj.m_PathID.ToString(System.Globalization.CultureInfo.InvariantCulture);
         public Texture2D? ResolveTexturePPtrForPreview(Material owner, PPtr<Texture> pptr) => null;
         public bool ShouldPreserveMaterialTextureAlpha(Material? material, string? shaderName = null) => false;
         public bool ShouldPreserveResolvedSlotTextureAlphaForPreview(ResolvedMeshSubMeshMaterial slot, string? meshOrObjectNameHint) => false;
-        public List<ResolvedMeshSubMeshMaterial> TryLoadResolvedMeshMaterialsForPreview(Mesh mesh, string? rendererObjectKey) => new();
+        public List<ResolvedMeshSubMeshMaterial> TryLoadResolvedMeshMaterialsForPreview(Mesh mesh, string? rendererObjectKey) => ReadSlots?.Invoke(rendererObjectKey) ?? new();
         public AssetHandle? ResolveMaterialHandleByAssetIdForPreview(string materialAssetId) => null;
         public Material? ResolveMaterialForPreview(Material rootMat) => rootMat;
         public Texture2D? FindTextureForMaterial(Material mat) => null;
@@ -1547,6 +1695,7 @@ public sealed class MainWindowRefactoringCharacterizationTests
 
         public byte[]? ConvertPreviewImageToRgbaBytes(TexturePreviewImageResult? image, out int width, out int height, bool preserveAlpha, bool preserveRawAlpha)
         {
+            OnConvert?.Invoke();
             width = 1;
             height = 1;
             return new byte[] { 255, 128, 64, 255 };
@@ -1558,8 +1707,9 @@ public sealed class MainWindowRefactoringCharacterizationTests
         public long GetPendingScene3DMeshUploadBytes() => 0;
         public int GetPendingScene3DTextureUploadCount() => 0;
         public void ApplyScene3DTextureBatch(Scene3DPreviewSnapshot snapshot, IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch, bool forceGlUpload = false) { }
-        public void NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully) { }
-        public void OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot) { }
+        public void NotifyDeferredGlFallbackSyncCompleted(Scene3DPreviewSnapshot snapshot, bool syncedMeshes, bool syncedTextures, bool completedSuccessfully) =>
+            OnGlCompleted?.Invoke(snapshot, syncedMeshes, syncedTextures, completedSuccessfully);
+        public void OnScene3DMeshStreamingCompleted(Scene3DPreviewSnapshot snapshot) => OnMeshComplete?.Invoke(snapshot);
         public void SetScene3DAnimationFrame(Scene3DAnimationFrame frame) { }
         public void ClearScene3DAnimationFrame() { }
         public void SetAnimationScrubberSmallChange(double smallChange) { }

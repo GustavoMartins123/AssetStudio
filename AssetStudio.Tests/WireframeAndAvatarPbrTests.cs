@@ -51,7 +51,7 @@ public sealed class WireframeAndAvatarPbrTests
         var repoRoot = SyntheticSerializedFile.LocateRepositoryRoot();
         var openGlSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MeshPreviewControl.OpenGL.cs"));
         var renderingSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MeshPreviewControl.Rendering.cs"));
-        var scene3DSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "MeshPreviewControl.Scene3D.cs"));
+        var scene3DSrc = File.ReadAllText(Path.Combine(repoRoot, "AssetStudio.Avalonia", "Services", "Viewport", "SceneGlMeshStore.cs"));
 
         // Regression guard against reintroducing obsolete duplicate sphere PBR shader
         Assert.DoesNotContain("pgmPbrID", openGlSrc, StringComparison.Ordinal);

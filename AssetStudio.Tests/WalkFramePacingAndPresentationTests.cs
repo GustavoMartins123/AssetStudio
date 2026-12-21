@@ -223,6 +223,86 @@ public sealed class WalkFramePacingAndPresentationTests
         public void DisposeSurface() => IsReady = false;
     }
 
+    [Fact]
+    public async Task RetiringSharedImage_OnlyLastBackendCanInitializeAfterDelayedRetirement()
+    {
+        var transitions = new SceneSurfaceTransition();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = transitions.Retire(gate.Task);
+        var first = transitions.WaitAsync(ShaderPreviewBackendKind.Direct3D11).AsTask();
+        var intervening = transitions.WaitAsync(ShaderPreviewBackendKind.Vulkan).AsTask();
+        var final = transitions.WaitAsync(ShaderPreviewBackendKind.Direct3D11).AsTask();
+        var duplicate = transitions.WaitAsync(ShaderPreviewBackendKind.Direct3D11).AsTask();
+        Assert.False(final.IsCompleted);
+        gate.SetResult();
+        await release;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => intervening);
+        await Task.WhenAll(final, duplicate);
+        var failed = transitions.Retire(Task.FromException(new InvalidOperationException()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failed);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => transitions.WaitAsync(ShaderPreviewBackendKind.Vulkan).AsTask());
+        await transitions.WaitAsync(ShaderPreviewBackendKind.Direct3D11);
+    }
+
+    [Fact]
+    public async Task RetiringSharedImage_SubmittedFrameRemainsVisibleWhenNewerFramesAreQueued()
+    {
+        var backend = new FakeD3D11PreviewBackend();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.NextUpdateGate = gate;
+        await using var surface = new PreviewGpuSurface(backend, () => (640, 480));
+        bool superseded = false;
+        var submitted = surface.PresentSharedHandleAsync((nint)123, 640, 480, isSuperseded: () => superseded);
+        Assert.Equal(1, backend.UpdateCalls);
+        superseded = true;
+        gate.SetResult();
+        Assert.True(await submitted);
+        Assert.Equal(1f, backend.LastOpacity);
+        Assert.False(await surface.PresentSharedHandleAsync((nint)123, 640, 480, isSuperseded: () => superseded));
+        Assert.Equal(1, backend.UpdateCalls);
+    }
+
+    [Fact]
+    public async Task RetiringSharedImage_DrainsInFlightPresentsBeforeDetachingDevice()
+    {
+        var backend = new FakeD3D11PreviewBackend();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        backend.NextUpdateGate = gate;
+        var surface = new PreviewGpuSurface(backend, () => (640, 480));
+        var pending = surface.PresentSharedHandleAsync((nint)123, 640, 480);
+        var release = surface.DisposeAsync().AsTask();
+        Assert.False(release.IsCompleted);
+        Assert.False(Assert.Single(backend.ImportedImages).DisposeStarted);
+        gate.SetResult();
+        Assert.False(await pending);
+        await release;
+        Assert.Equal(1, Assert.Single(backend.ImportedImages).DisposeCount);
+        Assert.False(backend.IsReady);
+        Assert.Equal(0, surface.CachedSlotCount);
+    }
+
+    [Fact]
+    public async Task RetiringSharedImages_ObservesFailureAndStillDrainsEveryImport()
+    {
+        var owner = new CompositionResourceRetirement();
+        var fail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var wait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new FakeImportedImage(fail);
+        var second = new FakeImportedImage(wait);
+        owner.Retire(first);
+        owner.Retire(second);
+        var drain = owner.DrainAsync();
+        fail.SetException(new InvalidOperationException("import lost"));
+        Assert.False(drain.IsCompleted);
+        wait.SetResult();
+        var failure = await Assert.ThrowsAsync<AggregateException>(() => drain);
+        Assert.IsType<InvalidOperationException>(Assert.Single(failure.InnerExceptions));
+        await owner.DrainAsync();
+        Assert.Equal(1, first.DisposeCount);
+        Assert.Equal(1, second.DisposeCount);
+    }
+
     private static PreviewZeroCopyExportInfo MakeFakeExportInfo(long generationId, int width, int height, int slot) =>
         new(
             HandleType: PreviewZeroCopyHandleType.VulkanOpaqueWin32,

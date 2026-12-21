@@ -16,6 +16,59 @@ namespace AssetStudio.Tests;
 
 public sealed class Scene3DComputeRenderGraphTests
 {
+    [Fact]
+    public void PersistentResize_RetainsOwnershipWhenDeviceWaitAndRollbackFail()
+    {
+        using var device = new RecordingComputePreviewDevice(ShaderPreviewBackendKind.Vulkan, true);
+        using var graph = new Scene3DRenderGraph(device);
+        var desc = new RenderGraphTextureDesc(64, 64, PreviewTextureFormat.Rgba16Float, PreviewTextureUsage.RenderTarget);
+        graph.BeginFrame();
+        graph.GetOrCreatePersistentTexture("history", desc, out _);
+        Assert.True(graph.TryGetPersistentTextureHandle("history", out var original));
+        graph.BeginFrame();
+        device.TextureRetirementBlocked = true;
+        Assert.Throws<AggregateException>(() =>
+            graph.GetOrCreatePersistentTexture("history", desc with { Width = 128 }, out _));
+        Assert.True(graph.TryGetPersistentTextureHandle("history", out var retained));
+        Assert.Equal(original, retained);
+        graph.GetOrCreatePersistentBuffer("append", new RenderGraphBufferDesc(64, 16, Scene3DGraphBufferKind.AppendConsume), out _);
+        Assert.Throws<AggregateException>(() => graph.Dispose());
+        Assert.Single(device.DestroyedAppendBuffers);
+        device.TextureRetirementBlocked = false;
+        graph.Dispose();
+        Assert.Single(device.DestroyedAppendBuffers);
+        Assert.Equal(2, device.DestroyedTextures.Distinct().Count());
+        Assert.Contains(original, device.DestroyedTextures);
+    }
+
+    [Fact]
+    public void AppendResources_ReusedAcrossFrames_RetireOnceAndNeverReleaseImports()
+    {
+        using var device = new RecordingComputePreviewDevice(ShaderPreviewBackendKind.Direct3D11, supportsAsyncCompute: false);
+        using var graph = new Scene3DRenderGraph(device);
+        var desc = new RenderGraphBufferDesc(64, 16, Scene3DGraphBufferKind.AppendConsume);
+        graph.BeginFrame();
+        var external = new GpuAppendBufferHandle(777);
+        graph.ImportAppendBuffer("external", external, desc);
+        var first = graph.GetOrCreatePersistentBuffer("visible", desc, out var created);
+        Assert.True(created);
+        var original = graph.ResolveAppendBuffer(first);
+        graph.BeginFrame();
+        var next = graph.GetOrCreatePersistentBuffer("visible", desc, out created);
+        Assert.False(created);
+        Assert.Equal(original, graph.ResolveAppendBuffer(next));
+        Assert.Empty(device.DestroyedAppendBuffers);
+        graph.BeginFrame();
+        var resized = graph.GetOrCreatePersistentBuffer("visible", desc with { ElementCount = 128 }, out created);
+        Assert.True(created);
+        var replacement = graph.ResolveAppendBuffer(resized);
+        Assert.NotEqual(original, replacement);
+        Assert.Equal(original, Assert.Single(device.DestroyedAppendBuffers));
+        graph.Dispose();
+        graph.Dispose();
+        Assert.Equal(new[] { original, replacement }, device.DestroyedAppendBuffers);
+    }
+
     // =========================================================================
     // 1. Multi-Pass Compute -> Copy -> Graphics DAG (D3D11 + Vulkan Barriers)
     // =========================================================================
@@ -1304,12 +1357,20 @@ public sealed class Scene3DComputeRenderGraphTests
         public GpuComputeBufferHandle CreateComputeBuffer(int elementCount, int elementStride) => new(_nextId++);
         public void DestroyComputeBuffer(GpuComputeBufferHandle buffer) { }
         public GpuAppendBufferHandle CreateAppendBuffer(int capacity, int elementStride) => new(_nextId++);
+        public readonly List<GpuAppendBufferHandle> DestroyedAppendBuffers = new();
+        public void DestroyAppendBuffer(GpuAppendBufferHandle handle) => DestroyedAppendBuffers.Add(handle);
         public GpuIndirectBufferHandle CreateIndirectArgumentsBuffer(int drawCount) => new(_nextId++);
         public void UpdateIndirectArgumentsBuffer(GpuIndirectBufferHandle argsBuffer, ReadOnlySpan<uint> data) { }
         public void DestroyIndirectArgumentsBuffer(GpuIndirectBufferHandle handle) { }
         public GpuTextureHandle CreateTexture(PreviewTextureDesc desc, ReadOnlySpan<byte> initialData = default, ReadOnlySpan<PreviewTextureSubresource> subresources = default) => new(_nextId++);
         public void UpdateTexture2D(GpuTextureHandle texture, ReadOnlySpan<byte> pixels, int rowPitch, int arraySlice = 0, int mipLevel = 0) { }
-        public void DestroyTexture(GpuTextureHandle texture) { }
+        public bool TextureRetirementBlocked { get; set; }
+        public List<GpuTextureHandle> DestroyedTextures { get; } = [];
+        public void DestroyTexture(GpuTextureHandle texture)
+        {
+            if (TextureRetirementBlocked) throw new InvalidOperationException("Device wait failed.");
+            DestroyedTextures.Add(texture);
+        }
         public GpuSamplerHandle CreateSampler(PreviewSamplerDesc desc) => new(_nextId++);
         public void DestroySampler(GpuSamplerHandle sampler) { }
         public GpuGraphicsPipelineHandle CreateGraphicsPipeline(PreviewGraphicsPipelineDesc desc) => new(_nextId++);

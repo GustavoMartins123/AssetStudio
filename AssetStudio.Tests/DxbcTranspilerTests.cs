@@ -323,6 +323,34 @@ public sealed class DxbcTranspilerTests(ITestOutputHelper output)
         Assert.DoesNotContain("ps_t0_fetch", program.Fragment.GlslSource, StringComparison.Ordinal);
     }
 
+    internal static byte[] CreateTextureAverageShader(int count) => SyntheticDxbcBuilder.BuildTextureSumShader(count);
+
+    [Theory]
+    [InlineData(8, 48)]
+    [InlineData(16, 80)]
+    [InlineData(32, 160)]
+    [InlineData(48, 192)]
+    [InlineData(64, 320)]
+    [InlineData(96, 72)]
+    public void ReportedTextureUnits_ControlBothStageAndCombinedLimits(int pixel, int combined)
+    {
+        int capacity = Math.Min(pixel, combined);
+        var limits = new GlslTextureLimits(pixel, 16, 16, 16, 16, combined, Bindless: false);
+        var profile = GlslTargetProfile.OpenGl45Core with { TextureLimits = limits };
+        var request = new DxbcGraphicsTranslationRequest(SyntheticDxbcBuilder.BuildStandardUvVertexShader(),
+            CreateTextureAverageShader(capacity), profile);
+        var program = DxbcToGlslTranslator.TranslateGraphics(request);
+        Assert.Equal(Enumerable.Range(0, capacity), program.CombinedSamplers.Select(s => s.TextureUnit));
+        var overflow = request with { FragmentBytecode = CreateTextureAverageShader(capacity + 1) };
+        Assert.Throws<NotSupportedException>(() => DxbcToGlslTranslator.TranslateGraphics(overflow));
+        var bindless = DxbcToGlslTranslator.TranslateGraphics(overflow with
+        {
+            Profile = profile with { TextureLimits = limits with { Bindless = true } }
+        });
+        Assert.Single(bindless.CombinedSamplers, s => s.IsBindless);
+        Assert.Equal(capacity + 1, bindless.CombinedSamplers.Count);
+    }
+
     [Fact]
     public void TranslateGraphics_UsesBindlessOnlyForTextureUnitsOverTheStageLimit()
     {
