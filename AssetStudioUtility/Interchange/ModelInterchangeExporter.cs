@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using NumMat4 = System.Numerics.Matrix4x4;
 using NumQuat = System.Numerics.Quaternion;
 using NumVec3 = System.Numerics.Vector3;
@@ -135,166 +134,138 @@ namespace AssetStudio.Interchange
                 throw new ArgumentException("Output path cannot be empty.", nameof(outputPath));
             }
 
+            if (!Enum.IsDefined(profile.Format))
+                throw new ArgumentOutOfRangeException(nameof(profile), profile.Format, "Unsupported model format.");
+
             var effectiveConvention = profile.CoordinateConvention.WithScale(profile.ScaleFactor);
             var sourceSummary = Summarize(imported);
             var losses = new List<InterchangeLossEntry>();
-
-            bool isUsd = profile.Format == ModelExportFormat.Usda || profile.Format == ModelExportFormat.Usdz;
-            UsdCapabilityAssessment? usdAssessment = null;
-            IImported exportSource;
-            InterchangeAssetSummary exportedSummary;
-
-            if (isUsd && (selectedFramePaths == null || selectedFramePaths.Count == 0) && selectedClipIndices == null)
-            {
-                // Avoid materializing or cloning flat mesh buffers when exporting full scene directly to USDA/USDZ.
-                exportSource = imported;
-                exportedSummary = sourceSummary;
-                usdAssessment = UsdCapabilityEvaluator.Evaluate(imported, profile.Format == ModelExportFormat.Usdz ? "USDZ" : "USDA");
-                losses.AddRange(usdAssessment.ExpectedLosses);
-            }
-            else
-            {
-                var adapted = BuildAdaptedView(
-                    imported,
-                    profile,
-                    effectiveConvention,
-                    selectedFramePaths,
-                    selectedClipIndices,
-                    losses);
-
-                exportedSummary = Summarize(adapted);
-                if (isUsd)
-                {
-                    usdAssessment = UsdCapabilityEvaluator.Evaluate(adapted, profile.Format == ModelExportFormat.Usdz ? "USDZ" : "USDA");
-                    losses.AddRange(usdAssessment.ExpectedLosses);
-                }
-                else
-                {
-                    CollectPreExportLosses(imported, profile, effectiveConvention, losses);
-                }
-
-                exportSource = adapted;
-                if (profile.CombineMeshes && adapted.MeshList.Count > 1)
-                {
-                    exportSource = ModelConverter.CreateCombinedView(adapted) ?? adapted;
-                }
-            }
+            var plan = PrepareExport(imported, profile, selectedFramePaths, selectedClipIndices,
+                effectiveConvention, sourceSummary, losses);
 
             var dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrEmpty(dir))
-            {
                 Directory.CreateDirectory(dir);
-            }
-
-            GltfExportStatistics? gltfStats = null;
-            GltfValidationResult? gltfValidation = null;
-            FbxValidationResult? fbxValidation = null;
-            UsdValidationResult? usdValidation = null;
-
-            if (profile.Format == ModelExportFormat.Glb || profile.Format == ModelExportFormat.Gltf)
-            {
-                bool binary = profile.Format == ModelExportFormat.Glb;
-                var exporter = new GltfExporter(
-                    binary: binary,
-                    scaleFactor: effectiveConvention.EffectivePositionScale,
-                    exportSkins: profile.IncludeSkins,
-                    exportAnimations: profile.IncludeAnimations,
-                    exportBlendShape: profile.IncludeBlendShapes,
-                    exportVertexColors: profile.IncludeVertexColors,
-                    enableInstancing: profile.EnableInstancing);
-                exporter.Export(exportSource, outputPath);
-                gltfStats = exporter.LastExportStats;
-
+            var gltfStats = WriteModel(plan.Source, outputPath, profile, effectiveConvention);
+            if (gltfStats != null)
                 CollectGltfPostExportLosses(gltfStats, losses);
 
-                if (profile.ValidateOutput)
-                {
-                    gltfValidation = binary
-                        ? Gltf2StructuralValidator.ValidateGlbFile(outputPath)
-                        : Gltf2StructuralValidator.ValidateGltfFile(outputPath);
-                }
-            }
-            else if (isUsd)
-            {
-                var usdOpts = profile.UsdOptions?.Clone() ?? new UsdExportOptions();
-                usdOpts.UpAxis = effectiveConvention.UpAxis;
-                usdOpts.ScaleFactor = effectiveConvention.EffectivePositionScale;
-                usdOpts.IncludeVertexColors = profile.IncludeVertexColors && usdOpts.IncludeVertexColors;
-                usdOpts.MaxUvChannels = Math.Clamp(profile.MaxUvChannels, 0, 8);
-
-                if (profile.Format == ModelExportFormat.Usdz)
-                {
-                    UsdzPackageWriter.ExportFile(exportSource, outputPath, usdOpts);
-                }
-                else
-                {
-                    UsdaWriter.ExportFile(exportSource, outputPath, usdOpts);
-                }
-
-                if (profile.ValidateOutput)
-                {
-                    usdValidation = profile.Format == ModelExportFormat.Usdz
-                        ? UsdFormatValidator.ValidateUsdzFile(outputPath)
-                        : UsdFormatValidator.ValidateUsdaFile(outputPath);
-                }
-            }
-            else
-            {
-                bool is60Fps = profile.AnimationSampling == AnimationSamplingMode.Resample60Fps;
-                var fbxMeta = effectiveConvention.GetFbxAxisMetadata();
-                var exporter = new FbxSharpieExporter(
-                    fileName: outputPath,
-                    scaleFactor: profile.ScaleFactor,
-                    versionIndex: profile.FbxVersionIndex,
-                    isAscii: profile.FbxAscii,
-                    is60Fps: is60Fps,
-                    exportSkins: profile.IncludeSkins,
-                    exportAnimations: profile.IncludeAnimations,
-                    exportBlendShape: profile.IncludeBlendShapes,
-                    castToBone: profile.CastToBone,
-                    boneSize: profile.BoneSize,
-                    exportMeshes: true,
-                    writeExportReport: profile.WriteCompanionReport,
-                    axisMetadata: fbxMeta,
-                    deterministicTimestamps: true);
-                exporter.Export(exportSource, outputPath);
-
-                if (profile.ValidateOutput)
-                {
-                    fbxValidation = FbxFormatValidator.ValidateFile(outputPath);
-                }
-            }
-
-            long outputBytes = 0;
-            string sha256Hex = string.Empty;
-            if (File.Exists(outputPath))
-            {
-                outputBytes = new FileInfo(outputPath).Length;
-                using var hashStream = new FileStream(outputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 64 * 1024);
-                sha256Hex = Convert.ToHexString(SHA256.HashData(hashStream));
-            }
-            else
-            {
-                sha256Hex = Convert.ToHexString(SHA256.HashData(ReadOnlySpan<byte>.Empty));
-            }
-
+            var validation = profile.ValidateOutput
+                ? ModelOutputValidation.Inspect(outputPath, profile.Format)
+                : default;
+            var file = ExportFileIntegrity.Read(outputPath);
             return new InterchangeExportReport
             {
                 ProfileName = profile.Name,
                 Format = profile.Format,
                 OutputPath = outputPath,
-                OutputBytes = outputBytes,
-                Sha256Hex = sha256Hex,
+                OutputBytes = file.Length,
+                Sha256Hex = Convert.ToHexString(file.Digest),
                 CoordinateConvention = effectiveConvention,
                 SourceSummary = sourceSummary,
-                ExportedSummary = exportedSummary,
+                ExportedSummary = plan.Summary,
                 Losses = losses,
                 GltfStats = gltfStats,
-                GltfValidation = gltfValidation,
-                FbxValidation = fbxValidation,
-                UsdValidation = usdValidation,
-                UsdAssessment = usdAssessment
+                GltfValidation = validation.Gltf,
+                FbxValidation = validation.Fbx,
+                UsdValidation = validation.Usd,
+                UsdAssessment = plan.UsdAssessment
             };
+        }
+
+        private readonly record struct PreparedModel(IImported Source, InterchangeAssetSummary Summary,
+            UsdCapabilityAssessment? UsdAssessment);
+
+        private static PreparedModel PrepareExport(IImported imported, ModelExportProfile profile,
+            IReadOnlyCollection<string>? selectedFramePaths, HashSet<int>? selectedClipIndices,
+            ExportCoordinateConvention effectiveConvention, InterchangeAssetSummary sourceSummary,
+            List<InterchangeLossEntry> losses)
+        {
+            bool isUsd = profile.Format is ModelExportFormat.Usda or ModelExportFormat.Usdz;
+            bool directUsd = isUsd && selectedFramePaths is not { Count: > 0 } && selectedClipIndices == null;
+            IImported source = directUsd ? imported : BuildAdaptedView(imported, profile, effectiveConvention,
+                selectedFramePaths, selectedClipIndices, losses);
+            var summary = directUsd ? sourceSummary : Summarize(source);
+            UsdCapabilityAssessment? assessment = null;
+            if (isUsd)
+            {
+                assessment = UsdCapabilityEvaluator.Evaluate(source, profile.Format == ModelExportFormat.Usdz ? "USDZ" : "USDA");
+                losses.AddRange(assessment.ExpectedLosses);
+            }
+            else
+            {
+                CollectPreExportLosses(imported, profile, effectiveConvention, losses);
+            }
+
+            if (!directUsd)
+                source = ModelExporter.PrepareMeshView(source, profile.CombineMeshes);
+            return new PreparedModel(source, summary, assessment);
+        }
+
+        private static GltfExportStatistics? WriteModel(IImported exportSource, string outputPath,
+            ModelExportProfile profile, ExportCoordinateConvention effectiveConvention)
+        {
+            switch (profile.Format)
+            {
+                case ModelExportFormat.Glb:
+                case ModelExportFormat.Gltf:
+                {
+                    bool binary = profile.Format == ModelExportFormat.Glb;
+                    var exporter = new GltfExporter(
+                        binary: binary,
+                        scaleFactor: effectiveConvention.EffectivePositionScale,
+                        exportSkins: profile.IncludeSkins,
+                        exportAnimations: profile.IncludeAnimations,
+                        exportBlendShape: profile.IncludeBlendShapes,
+                        exportVertexColors: profile.IncludeVertexColors,
+                        enableInstancing: profile.EnableInstancing);
+                    exporter.Export(exportSource, outputPath);
+                    return exporter.LastExportStats;
+                }
+                case ModelExportFormat.Usda:
+                case ModelExportFormat.Usdz:
+                {
+                    var usdOpts = profile.UsdOptions?.Clone() ?? new UsdExportOptions();
+                    usdOpts.UpAxis = effectiveConvention.UpAxis;
+                    usdOpts.ScaleFactor = effectiveConvention.EffectivePositionScale;
+                    usdOpts.IncludeVertexColors = profile.IncludeVertexColors && usdOpts.IncludeVertexColors;
+                    usdOpts.MaxUvChannels = Math.Clamp(profile.MaxUvChannels, 0, 8);
+
+                    if (profile.Format == ModelExportFormat.Usdz)
+                    {
+                        UsdzPackageWriter.ExportFile(exportSource, outputPath, usdOpts);
+                    }
+                    else
+                    {
+                        UsdaWriter.ExportFile(exportSource, outputPath, usdOpts);
+                    }
+                    return null;
+                }
+                case ModelExportFormat.Fbx:
+                {
+                    bool is60Fps = profile.AnimationSampling == AnimationSamplingMode.Resample60Fps;
+                    var fbxMeta = effectiveConvention.GetFbxAxisMetadata();
+                    var exporter = new FbxSharpieExporter(
+                        fileName: outputPath,
+                        scaleFactor: profile.ScaleFactor,
+                        versionIndex: profile.FbxVersionIndex,
+                        isAscii: profile.FbxAscii,
+                        is60Fps: is60Fps,
+                        exportSkins: profile.IncludeSkins,
+                        exportAnimations: profile.IncludeAnimations,
+                        exportBlendShape: profile.IncludeBlendShapes,
+                        castToBone: profile.CastToBone,
+                        boneSize: profile.BoneSize,
+                        exportMeshes: true,
+                        writeExportReport: profile.WriteCompanionReport,
+                        axisMetadata: fbxMeta,
+                        deterministicTimestamps: true);
+                    exporter.Export(exportSource, outputPath);
+                    return null;
+                }
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(profile), profile.Format, "Unsupported model format.");
+            }
         }
 
         public static InterchangeAssetSummary Summarize(IImported imported)

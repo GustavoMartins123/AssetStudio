@@ -19,71 +19,6 @@ namespace AssetStudio
         // Internal Model Types & Binary Buffer Builder
         // ------------------------------------------------------------------
 
-        private void EnsureVertexColorAccessorsForGeometry(
-            ImportedMesh mesh,
-            ImportedFlatMeshData? flatData,
-            int vertexCount,
-            List<(List<int>? Indices, ReadOnlyMemory<int> FlatIndices, int MaxIndex, int? MaterialIndex)> primitivePayloads,
-            SharedGeometryEntry cachedGeometry)
-        {
-            bool needsOpaque = false;
-            bool needsBlend = false;
-            for (int p = 0; p < primitivePayloads.Count; p++)
-            {
-                var matIdx = primitivePayloads[p].MaterialIndex;
-                bool isBlend = matIdx.HasValue
-                    && matIdx.Value >= 0
-                    && matIdx.Value < _materials.Count
-                    && string.Equals(_materials[matIdx.Value].AlphaMode, "BLEND", StringComparison.Ordinal);
-                if (isBlend) needsBlend = true;
-                else needsOpaque = true;
-            }
-
-            if (flatData != null && flatData.Colors != null)
-            {
-                if (needsOpaque && !cachedGeometry.OpaqueVertexColorAccessor.HasValue)
-                {
-                    cachedGeometry.OpaqueVertexColorAccessor = _buffer.AddColorsAccessorFromFlat(flatData.Colors, vertexCount, forceOpaqueAlpha: true, target: TargetArrayBuffer);
-                }
-
-                if (needsBlend && !cachedGeometry.BlendVertexColorAccessor.HasValue)
-                {
-                    cachedGeometry.BlendVertexColorAccessor = _buffer.AddColorsAccessorFromFlat(flatData.Colors, vertexCount, forceOpaqueAlpha: false, target: TargetArrayBuffer);
-                }
-                return;
-            }
-
-            if (needsOpaque && !cachedGeometry.OpaqueVertexColorAccessor.HasValue)
-            {
-                var opaqueColors = new System.Numerics.Vector4[vertexCount];
-                for (int i = 0; i < vertexCount; i++)
-                {
-                    var c = mesh.VertexList[i].Color;
-                    opaqueColors[i] = new System.Numerics.Vector4(
-                        Clamp01(SanitizeFloat(c.R, 1f)),
-                        Clamp01(SanitizeFloat(c.G, 1f)),
-                        Clamp01(SanitizeFloat(c.B, 1f)),
-                        1f);
-                }
-                cachedGeometry.OpaqueVertexColorAccessor = _buffer.AddVec4Accessor(opaqueColors, target: TargetArrayBuffer);
-            }
-
-            if (needsBlend && !cachedGeometry.BlendVertexColorAccessor.HasValue)
-            {
-                var blendColors = new System.Numerics.Vector4[vertexCount];
-                for (int i = 0; i < vertexCount; i++)
-                {
-                    var c = mesh.VertexList[i].Color;
-                    blendColors[i] = new System.Numerics.Vector4(
-                        Clamp01(SanitizeFloat(c.R, 1f)),
-                        Clamp01(SanitizeFloat(c.G, 1f)),
-                        Clamp01(SanitizeFloat(c.B, 1f)),
-                        Clamp01(SanitizeFloat(c.A, 1f)));
-                }
-                cachedGeometry.BlendVertexColorAccessor = _buffer.AddVec4Accessor(blendColors, target: TargetArrayBuffer);
-            }
-        }
-
         private string ComputeAssetGeometryCacheKeyFromCounts(
             string geometryKey,
             int vertexCount,
@@ -132,7 +67,7 @@ namespace AssetStudio
         private string ComputeGeometryCacheKey(
             ImportedMesh mesh,
             ImportedFlatMeshData? flatData,
-            List<(List<int>? Indices, ReadOnlyMemory<int> FlatIndices, int MaxIndex, int? MaterialIndex)> primitivePayloads)
+            List<GltfPrimitivePayload> primitivePayloads)
         {
             var exportColors = _exportVertexColors || ExportVertexColors;
             int vertexCount = flatData != null ? flatData.VertexCount : mesh.VertexList.Count;
@@ -150,7 +85,7 @@ namespace AssetStudio
                 {
                     if (p > 0) sb.Append(',');
                     var payload = primitivePayloads[p];
-                    sb.Append(payload.Indices != null ? payload.Indices.Count : payload.FlatIndices.Length);
+                    sb.Append(payload.Count);
                 }
                 return sb.ToString();
             }
@@ -190,6 +125,9 @@ namespace AssetStudio
                 var tans = flatData.Tangents;
                 var cols = flatData.Colors;
                 var uvs = flatData.Uvs;
+                bool hasNormals = mesh.hasNormal && norms != null && norms.Length >= (long)vertexCount * 3;
+                bool hasTangents = mesh.hasTangent && tans != null && tans.Length >= (long)vertexCount * 4;
+                bool hasColors = exportColors && mesh.hasColor && cols != null && cols.Length >= (long)vertexCount * 4;
                 for (int i = 0; i < vertexCount; i++)
                 {
                     int i3 = i * 3;
@@ -198,9 +136,9 @@ namespace AssetStudio
                     AppendFloat(pos[i3]);
                     AppendFloat(pos[i3 + 1]);
                     AppendFloat(pos[i3 + 2]);
-                    if (mesh.hasNormal && norms != null)
+                    if (hasNormals)
                     {
-                        AppendFloat(norms[i3]);
+                        AppendFloat(norms![i3]);
                         AppendFloat(norms[i3 + 1]);
                         AppendFloat(norms[i3 + 2]);
                     }
@@ -208,9 +146,9 @@ namespace AssetStudio
                     {
                         AppendFloat(0f); AppendFloat(0f); AppendFloat(0f);
                     }
-                    if (mesh.hasTangent && tans != null)
+                    if (hasTangents)
                     {
-                        AppendFloat(tans[i4]);
+                        AppendFloat(tans![i4]);
                         AppendFloat(tans[i4 + 1]);
                         AppendFloat(tans[i4 + 2]);
                         AppendFloat(tans[i4 + 3]);
@@ -231,9 +169,9 @@ namespace AssetStudio
                             }
                         }
                     }
-                    if (exportColors && mesh.hasColor && cols != null)
+                    if (hasColors)
                     {
-                        AppendFloat(cols[i4]);
+                        AppendFloat(cols![i4]);
                         AppendFloat(cols[i4 + 1]);
                         AppendFloat(cols[i4 + 2]);
                         AppendFloat(cols[i4 + 3]);
@@ -315,7 +253,7 @@ namespace AssetStudio
 
         private static string BuildMeshInstanceCacheKey(
             string geometryKey,
-            List<(List<int>? Indices, ReadOnlyMemory<int> FlatIndices, int MaxIndex, int? MaterialIndex)> primitivePayloads)
+            List<GltfPrimitivePayload> primitivePayloads)
         {
             var sb = new StringBuilder(geometryKey.Length + primitivePayloads.Count * 6 + 8);
             sb.Append(geometryKey);
@@ -334,8 +272,7 @@ namespace AssetStudio
         private sealed class SharedGeometryEntry
         {
             public required Dictionary<string, int> SharedAttributes { get; init; }
-            public int? OpaqueVertexColorAccessor { get; set; }
-            public int? BlendVertexColorAccessor { get; set; }
+            public VertexColors Colors { get; set; }
             public required List<int> PrimitiveIndicesAccessors { get; init; }
         }
 
@@ -1180,10 +1117,20 @@ namespace AssetStudio
                         {
                             int s4 = (idx + i) * 4;
                             int off = i * 16;
-                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), Clamp01(SanitizeFloat(colors[s4], 1f)));
-                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), Clamp01(SanitizeFloat(colors[s4 + 1], 1f)));
-                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), Clamp01(SanitizeFloat(colors[s4 + 2], 1f)));
-                            BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 12, 4), forceOpaqueAlpha ? 1f : Clamp01(SanitizeFloat(colors[s4 + 3], 1f)));
+                            if (s4 + 3 < colors.Length)
+                            {
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), Clamp01(SanitizeFloat(colors[s4], 1f)));
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), Clamp01(SanitizeFloat(colors[s4 + 1], 1f)));
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), Clamp01(SanitizeFloat(colors[s4 + 2], 1f)));
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 12, 4), forceOpaqueAlpha ? 1f : Clamp01(SanitizeFloat(colors[s4 + 3], 1f)));
+                            }
+                            else
+                            {
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off, 4), 1f);
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 4, 4), 1f);
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 8, 4), 1f);
+                                BinaryPrimitives.WriteSingleLittleEndian(span.Slice(off + 12, 4), 1f);
+                            }
                         }
                         stream.Write(span);
                         idx += count;

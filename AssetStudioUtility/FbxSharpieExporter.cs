@@ -1,13 +1,12 @@
 using SkiaSharp;
 using System;
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Runtime;
 using System.Text;
+using static AssetStudio.FbxStreamWriter;
 
 namespace AssetStudio
 {
@@ -18,23 +17,11 @@ namespace AssetStudio
         internal bool LastExportUsedStreamingWriter { get; private set; }
         internal string? LastTempObjectsPathForTests { get; private set; }
 
-        private const int StreamBufferSize = 65536;
-        private const int ArrayChunkSize = 65536;
-        private const int ZlibOutputChunkSize = 8192;
-        private const int AsciiArrayMaxLineLength = 260;
-        private const int BinaryCompressionThreshold = 1024;
         private const long Max32BitSafePayloadBytes = AutodeskBinaryWriter.Max32BitSafePayloadBytes;
         private const int SmoothKeyAttrFlag = 24840;
         private const int SteppedKeyAttrFlag = 2; // FBX eInterpolationConstant | eConstantStandard
 
-        private static readonly byte[] BinaryHeadMagic = Encoding.ASCII.GetBytes("Kaydara FBX Binary  \0\u001a\0");
-        private static readonly byte[] BinaryFootId = { 0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e };
-        private static readonly byte[] BinaryExtMagic = { 0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b };
-        private static readonly byte[] BinaryNullSentinel32 = new byte[13];
-        private static readonly byte[] BinaryNullSentinel64 = new byte[25];
-        private static readonly byte[] BinaryFooterZeros120 = new byte[120];
         private static readonly byte[] StandardFileId = { 0x28, 0xb3, 0x2a, 0xeb, 0xb6, 0x24, 0xcc, 0xc2, 0xbf, 0xc8, 0xb0, 0x2a, 0xa9, 0x2b, 0xfc, 0xf1 };
-        private static readonly byte[] TabBytes = { (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t', (byte)'\t' };
         private static readonly int[] DefaultKeyAttrFlags = { SmoothKeyAttrFlag };
         private static readonly float[] DefaultKeyAttrDataFloat = { 0f, 0f, 9.419963E-30f, 0f };
 
@@ -238,15 +225,9 @@ namespace AssetStudio
 
             var currentCulture = System.Threading.Thread.CurrentThread.CurrentCulture;
             var currentUICulture = System.Threading.Thread.CurrentThread.CurrentUICulture;
-            FileStream? asciiTempObjectsStream = null;
-            string? asciiTempObjectsPath = null;
-            FbxStreamWriter? binaryWriter = null;
-            FbxStreamWriter? asciiObjectsWriter = null;
-            string? createdOutputPath = null;
-            bool exportSucceeded = false;
-
             try
             {
+                using var output = new FbxDocumentOutput(exportPath, StageOutputPath);
                 System.Threading.Thread.CurrentThread.CurrentCulture = CultureInfo.InvariantCulture;
                 System.Threading.Thread.CurrentThread.CurrentUICulture = CultureInfo.InvariantCulture;
 
@@ -274,130 +255,22 @@ namespace AssetStudio
                 if (_isAscii)
                 {
                     fbxVersion = _versionIndex >= 5 ? 7500 : 7400;
-                    string tempDir = Path.GetTempPath();
-                    Directory.CreateDirectory(tempDir);
-                    asciiTempObjectsPath = Path.Combine(tempDir, $"as_fbx_objects_{Guid.NewGuid():N}.tmp");
-                    LastTempObjectsPathForTests = asciiTempObjectsPath;
-                    asciiTempObjectsStream = new FileStream(
-                        asciiTempObjectsPath,
-                        FileMode.CreateNew,
-                        FileAccess.ReadWrite,
-                        FileShare.None,
-                        StreamBufferSize,
-                        FileOptions.DeleteOnClose);
-                    asciiObjectsWriter = FbxStreamWriter.CreateAscii(asciiTempObjectsStream, fbxVersion, baseIndent: 1, leaveOpen: true);
-                    _objectsWriter = asciiObjectsWriter;
+                    _objectsWriter = output.OpenAsciiObjects(fbxVersion);
+                    LastTempObjectsPathForTests = output.TempObjectsPath;
                 }
                 else
                 {
                     long estimatedBytes = EstimateExportBinaryBytes(convert);
                     bool use64Bit = _versionIndex >= 5 || estimatedBytes > Max32BitSafePayloadBytes;
                     fbxVersion = use64Bit ? 7500 : 7400;
-
-                    var outputPath = StageOutputPath?.Invoke(exportPath) ?? exportPath;
-                    var outDir = Path.GetDirectoryName(outputPath);
-                    if (!string.IsNullOrEmpty(outDir))
-                        Directory.CreateDirectory(outDir);
-
-                    var outFs = new FileStream(
-                        outputPath,
-                        FileMode.Create,
-                        FileAccess.Write,
-                        FileShare.Read,
-                        bufferSize: 4096,
-                        FileOptions.SequentialScan);
-                    createdOutputPath = outputPath;
-                    binaryWriter = FbxStreamWriter.CreateBinary(outFs, fbxVersion, use64Bit, leaveOpen: false);
+                    var binaryWriter = output.OpenBinary(fbxVersion, use64Bit);
                     binaryWriter.WriteFileHeader();
                     WriteHeaderNodes(binaryWriter, fbxVersion, now);
                     binaryPatchSlots = WriteBinaryPreambleWithPlaceholders(binaryWriter);
                     binaryWriter.BeginNode("Objects");
                     _objectsWriter = binaryWriter;
                 }
-
-                // Stream all Objects directly to disk (final FileStream in binary mode, temp FileStream in ASCII mode).
-                if (convert.RootFrame != null)
-                {
-                    ExportFrame(convert.RootFrame, 0, System.Numerics.Matrix4x4.Identity);
-                }
-
-                if (_exportMeshes && convert.MaterialList != null)
-                {
-                    for (int i = 0; i < convert.MaterialList.Count; i++)
-                        ExportMaterial(convert.MaterialList[i]);
-                }
-
-                if (ReleaseImportedBuffersAfterEncode)
-                {
-                    if (convert.TextureList != null)
-                    {
-                        for (int i = 0; i < convert.TextureList.Count; i++)
-                            convert.TextureList[i]?.ReleaseData();
-                    }
-                    _sourceTextureMap.Clear();
-                    SKGraphics.PurgeAllCaches();
-                }
-
-                if (_exportMeshes && convert.MeshList != null)
-                {
-                    long decodedSpilledBytesSinceGc = 0;
-                    for (int i = 0; i < convert.MeshList.Count; i++)
-                    {
-                        var mesh = convert.MeshList[i];
-                        long estSpilledBytes = mesh?.SpilledFlatData != null
-                            ? (long)mesh.EffectiveVertexCount * 48L
-                            : 0L;
-
-                        ExportMesh(mesh, convert);
-
-                        if (ReleaseImportedBuffersAfterEncode && mesh != null)
-                        {
-                            var normPath = NormalizeFramePath(mesh.Path);
-                            bool neededForMorph = morphTargetPaths != null
-                                && ((!string.IsNullOrEmpty(mesh.Path) && morphTargetPaths.Contains(mesh.Path))
-                                    || (!string.IsNullOrEmpty(normPath) && morphTargetPaths.Contains(normPath)));
-                            if (!neededForMorph)
-                            {
-                                mesh.ReleaseMeshPayload();
-                            }
-                        }
-
-                        if (ReleaseImportedBuffersAfterEncode && estSpilledBytes > 0)
-                        {
-                            decodedSpilledBytesSinceGc += estSpilledBytes;
-                            if (decodedSpilledBytesSinceGc >= 128L * 1024 * 1024)
-                            {
-                                decodedSpilledBytesSinceGc = 0;
-                                GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-                                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-                            }
-                        }
-                    }
-                }
-
-                if (convert.RootFrame != null || _extraMeshModelIds.Count > 0)
-                {
-                    ExportBindPose();
-                }
-
-                if (_exportBlendShape && convert.MorphList != null)
-                {
-                    for (int i = 0; i < convert.MorphList.Count; i++)
-                        ExportMorph(convert.MorphList[i], convert);
-
-                    if (ReleaseImportedBuffersAfterEncode && morphTargetPaths != null && convert.MeshList != null)
-                    {
-                        for (int i = 0; i < convert.MeshList.Count; i++)
-                            convert.MeshList[i]?.ReleaseMeshPayload();
-                    }
-                }
-
-                if (_exportAnimations && convert.AnimationList != null)
-                {
-                    for (int i = 0; i < convert.AnimationList.Count; i++)
-                        ExportAnimation(convert.AnimationList[i]);
-                }
-
+                WriteSceneObjects(convert, morphTargetPaths);
                 var (timeMode, fps, maxStop) = ComputeGlobalSettingsTiming(convert);
 
                 if (_writeExportReport)
@@ -405,115 +278,163 @@ namespace AssetStudio
 
                 if (_isAscii)
                 {
-                    asciiObjectsWriter!.Flush();
-                    asciiObjectsWriter.Dispose();
-                    asciiObjectsWriter = null;
+                    var objects = output.FinishAsciiObjects();
                     _objectsWriter = null;
-
-                    var outputPath = StageOutputPath?.Invoke(exportPath) ?? exportPath;
-                    var outDir = Path.GetDirectoryName(outputPath);
-                    if (!string.IsNullOrEmpty(outDir))
-                        Directory.CreateDirectory(outDir);
-
-                    using var outFs = new FileStream(
-                        outputPath,
-                        FileMode.Create,
-                        FileAccess.Write,
-                        FileShare.Read,
-                        bufferSize: 4096,
-                        FileOptions.SequentialScan);
-                    createdOutputPath = outputPath;
-                    using var finalWriter = FbxStreamWriter.CreateAscii(outFs, fbxVersion, baseIndent: 0, leaveOpen: true);
-                    finalWriter.WriteFileHeader();
-                    WriteHeaderNodes(finalWriter, fbxVersion, now);
-                    WriteGlobalSettingsAscii(finalWriter, timeMode, fps, maxStop);
-                    WriteDocumentsAndReferences(finalWriter);
-                    WriteDefinitionsAscii(finalWriter);
-
-                    if (_totalObjectCount == 0)
-                    {
-                        finalWriter.WriteEmptyNode("Objects");
-                    }
-                    else
-                    {
-                        finalWriter.WriteAsciiRaw("Objects: {\n");
-                        finalWriter.Flush();
-                        CopyStreamWithRentedBuffer(asciiTempObjectsStream!, outFs);
-                        finalWriter.WriteAsciiRaw("}\n\n");
-                    }
-
-                    WriteConnectionsSection(finalWriter);
-                    WriteTakesSection(finalWriter);
-                    finalWriter.Flush();
+                    WriteAsciiDocument(output, objects, fbxVersion, now, timeMode, fps, maxStop);
                 }
                 else
                 {
-                    // Close Objects node and patch fixed-size GlobalSettings & Definitions slots.
-                    binaryWriter!.EndNode();
-                    _objectsWriter = null;
-
-                    binaryWriter.PatchInt32(binaryPatchSlots.TimeModePos, timeMode);
-                    binaryWriter.PatchDouble(binaryPatchSlots.CustomFrameRatePos, SanitizeDouble(fps));
-                    binaryWriter.PatchInt64(binaryPatchSlots.TimeSpanStopPos, maxStop);
-
-                    int totalDefCount = 1 + _totalObjectCount;
-                    binaryWriter.PatchInt32(binaryPatchSlots.DefinitionsTotalPos, totalDefCount);
-                    foreach (var kv in binaryPatchSlots.DefinitionTypePositions!)
-                    {
-                        int typeCount = string.Equals(kv.Key, "GlobalSettings", StringComparison.Ordinal)
-                            ? 1
-                            : _objectTypeCounts.GetValueOrDefault(kv.Key);
-                        binaryWriter.PatchInt32(kv.Value, typeCount);
-                    }
-
-                    WriteConnectionsSection(binaryWriter);
-                    WriteTakesSection(binaryWriter);
-                    binaryWriter.WriteBinaryFooter();
-                    binaryWriter.Flush();
+                    FinalizeBinaryDocument(_objectsWriter!, binaryPatchSlots, timeMode, fps, maxStop);
                 }
-
-                exportSucceeded = true;
+                output.Complete();
             }
             finally
             {
                 _objectsWriter = null;
-
-                if (asciiObjectsWriter != null)
-                {
-                    try { asciiObjectsWriter.Dispose(); } catch { }
-                }
-
-                if (asciiTempObjectsStream != null)
-                {
-                    try { asciiTempObjectsStream.Dispose(); } catch { }
-                }
-
-                if (!string.IsNullOrEmpty(asciiTempObjectsPath))
-                {
-                    try
-                    {
-                        if (File.Exists(asciiTempObjectsPath))
-                            File.Delete(asciiTempObjectsPath);
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                if (binaryWriter != null)
-                {
-                    try { binaryWriter.Dispose(); } catch { }
-                }
-
-                if (!exportSucceeded && StageOutputPath == null && !string.IsNullOrEmpty(createdOutputPath))
-                {
-                    AssetExportHelper.TryDeletePartialExport(createdOutputPath);
-                }
-
                 ClearTransientState();
                 System.Threading.Thread.CurrentThread.CurrentCulture = currentCulture;
                 System.Threading.Thread.CurrentThread.CurrentUICulture = currentUICulture;
             }
+        }
+
+        private void WriteSceneObjects(IImported convert, HashSet<string>? morphTargetPaths)
+        {
+            if (convert.RootFrame != null)
+            {
+                ExportFrame(convert.RootFrame, 0, System.Numerics.Matrix4x4.Identity);
+            }
+
+            if (_exportMeshes && convert.MaterialList != null)
+            {
+                for (int i = 0; i < convert.MaterialList.Count; i++)
+                    ExportMaterial(convert.MaterialList[i]);
+            }
+
+            if (ReleaseImportedBuffersAfterEncode)
+            {
+                if (convert.TextureList != null)
+                {
+                    for (int i = 0; i < convert.TextureList.Count; i++)
+                        convert.TextureList[i]?.ReleaseData();
+                }
+                _sourceTextureMap.Clear();
+                SKGraphics.PurgeAllCaches();
+            }
+
+            if (_exportMeshes && convert.MeshList != null)
+            {
+                long decodedSpilledBytesSinceGc = 0;
+                for (int i = 0; i < convert.MeshList.Count; i++)
+                {
+                    var mesh = convert.MeshList[i];
+                    long estSpilledBytes = mesh?.SpilledFlatData != null
+                        ? (long)mesh.EffectiveVertexCount * 48L
+                        : 0L;
+
+                    ExportMesh(mesh, convert);
+
+                    if (ReleaseImportedBuffersAfterEncode && mesh != null)
+                    {
+                        var normPath = NormalizeFramePath(mesh.Path);
+                        bool neededForMorph = morphTargetPaths != null
+                            && ((!string.IsNullOrEmpty(mesh.Path) && morphTargetPaths.Contains(mesh.Path))
+                                || (!string.IsNullOrEmpty(normPath) && morphTargetPaths.Contains(normPath)));
+                        if (!neededForMorph)
+                        {
+                            mesh.ReleaseMeshPayload();
+                        }
+                    }
+
+                    if (ReleaseImportedBuffersAfterEncode && estSpilledBytes > 0)
+                    {
+                        decodedSpilledBytesSinceGc += estSpilledBytes;
+                        if (decodedSpilledBytesSinceGc >= 128L * 1024 * 1024)
+                        {
+                            decodedSpilledBytesSinceGc = 0;
+                            GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
+                            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                        }
+                    }
+                }
+            }
+
+            if (convert.RootFrame != null || _extraMeshModelIds.Count > 0)
+            {
+                ExportBindPose();
+            }
+
+            if (_exportBlendShape && convert.MorphList != null)
+            {
+                for (int i = 0; i < convert.MorphList.Count; i++)
+                    ExportMorph(convert.MorphList[i], convert);
+
+                if (ReleaseImportedBuffersAfterEncode && morphTargetPaths != null && convert.MeshList != null)
+                {
+                    for (int i = 0; i < convert.MeshList.Count; i++)
+                        convert.MeshList[i]?.ReleaseMeshPayload();
+                }
+            }
+
+            if (_exportAnimations && convert.AnimationList != null)
+            {
+                for (int i = 0; i < convert.AnimationList.Count; i++)
+                    ExportAnimation(convert.AnimationList[i]);
+            }
+        }
+
+        private void WriteAsciiDocument(FbxDocumentOutput output, FileStream objects, int fbxVersion,
+            DateTime now, int timeMode, double fps, long maxStop)
+        {
+            using var outFs = output.CreateDocument();
+            using var finalWriter = FbxStreamWriter.CreateAscii(outFs, fbxVersion, baseIndent: 0, leaveOpen: true);
+            finalWriter.WriteFileHeader();
+            WriteHeaderNodes(finalWriter, fbxVersion, now);
+            WriteGlobalSettingsAscii(finalWriter, timeMode, fps, maxStop);
+            WriteDocumentsAndReferences(finalWriter);
+            WriteDefinitionsAscii(finalWriter);
+
+            if (_totalObjectCount == 0)
+            {
+                finalWriter.WriteEmptyNode("Objects");
+            }
+            else
+            {
+                finalWriter.WriteAsciiRaw("Objects: {\n");
+                finalWriter.Flush();
+                CopyStreamWithRentedBuffer(objects, outFs);
+                finalWriter.WriteAsciiRaw("}\n\n");
+            }
+
+            WriteConnectionsSection(finalWriter);
+            WriteTakesSection(finalWriter);
+            finalWriter.Flush();
+        }
+
+        private void FinalizeBinaryDocument(FbxStreamWriter binaryWriter, BinaryPatchSlots binaryPatchSlots,
+            int timeMode, double fps, long maxStop)
+        {
+            // Close Objects node and patch fixed-size GlobalSettings & Definitions slots.
+            binaryWriter.EndNode();
+            _objectsWriter = null;
+
+            binaryWriter.PatchInt32(binaryPatchSlots.TimeModePos, timeMode);
+            binaryWriter.PatchDouble(binaryPatchSlots.CustomFrameRatePos, SanitizeDouble(fps));
+            binaryWriter.PatchInt64(binaryPatchSlots.TimeSpanStopPos, maxStop);
+
+            int totalDefCount = 1 + _totalObjectCount;
+            binaryWriter.PatchInt32(binaryPatchSlots.DefinitionsTotalPos, totalDefCount);
+            foreach (var kv in binaryPatchSlots.DefinitionTypePositions!)
+            {
+                int typeCount = string.Equals(kv.Key, "GlobalSettings", StringComparison.Ordinal)
+                    ? 1
+                    : _objectTypeCounts.GetValueOrDefault(kv.Key);
+                binaryWriter.PatchInt32(kv.Value, typeCount);
+            }
+
+            WriteConnectionsSection(binaryWriter);
+            WriteTakesSection(binaryWriter);
+            binaryWriter.WriteBinaryFooter();
+            binaryWriter.Flush();
         }
 
         private void ResetExportState()
@@ -911,46 +832,12 @@ namespace AssetStudio
             // create a dedicated child Model node of type "Mesh" so the FBX hierarchy stays acyclic and no Geometry overwrites another.
             if (modelId != 0 && ((isSkinned && IsAncestorOfAnyBone(normalizedMeshPath)) || _attachedGeometryModelIds.Contains(modelId)))
             {
-                long parentModelId = modelId;
-                modelId = GenId();
-                _exportedFrameCount++;
                 var meshName = string.IsNullOrEmpty(mesh.Path) ? "CombinedMesh" : $"{mesh.Path}_Mesh";
-                var lastSlash = meshName.LastIndexOf('/');
-                if (lastSlash >= 0) meshName = meshName.Substring(lastSlash + 1);
-                var fbxName = GetUniqueFbxName(meshName);
-
-                BeginObjectNode("Model", modelId, FormatObjectName(fbxName, "Model"), "Mesh");
-                w.BeginNode("Properties70");
-                w.WriteP("Lcl Translation", "Lcl Translation", "", "A+", 0.0, 0.0, 0.0);
-                w.WriteP("Lcl Rotation", "Lcl Rotation", "", "A+", 0.0, 0.0, 0.0);
-                w.WriteP("Lcl Scaling", "Lcl Scaling", "", "A+", 1.0, 1.0, 1.0);
-                w.EndNode();
-                w.EndNode();
-
-                Connect(modelId, parentModelId);
-                _extraMeshModelIds.Add(modelId);
-                _bindPoseMatrixByModelId[modelId] = meshGlobalMatrix;
+                modelId = CreateMeshModel(w, meshName, modelId, meshGlobalMatrix);
             }
             else if (modelId == 0)
             {
-                modelId = GenId();
-                _exportedFrameCount++;
-                var meshName = mesh.Path ?? "UnnamedMesh";
-                var lastSlash = meshName.LastIndexOf('/');
-                if (lastSlash >= 0) meshName = meshName.Substring(lastSlash + 1);
-                var fbxName = GetUniqueFbxName(meshName);
-
-                BeginObjectNode("Model", modelId, FormatObjectName(fbxName, "Model"), "Mesh");
-                w.BeginNode("Properties70");
-                w.WriteP("Lcl Translation", "Lcl Translation", "", "A+", 0.0, 0.0, 0.0);
-                w.WriteP("Lcl Rotation", "Lcl Rotation", "", "A+", 0.0, 0.0, 0.0);
-                w.WriteP("Lcl Scaling", "Lcl Scaling", "", "A+", 1.0, 1.0, 1.0);
-                w.EndNode();
-                w.EndNode();
-
-                Connect(modelId, 0); // connect to root
-                _extraMeshModelIds.Add(modelId);
-                _bindPoseMatrixByModelId[modelId] = System.Numerics.Matrix4x4.Identity;
+                modelId = CreateMeshModel(w, mesh.Path ?? "UnnamedMesh", 0, System.Numerics.Matrix4x4.Identity);
             }
 
             _attachedGeometryModelIds.Add(modelId);
@@ -962,41 +849,10 @@ namespace AssetStudio
 
             BeginObjectNode("Geometry", geoId, FormatObjectName(mesh.Path, "Geometry"), "Mesh");
 
-            StreamVertices(w, flatData, legacyVerts, vertexCount);
-
-            var faceSummary = AnalyzeMeshFaces(mesh, flatData, vertexCount);
-            StreamPolygonVertexIndex(w, mesh, flatData, vertexCount, faceSummary.ValidFaceCount);
-
-            if (mesh.hasNormal)
-                StreamLayerElementNormal(w, mesh, flatData, legacyVerts, vertexCount, faceSummary.ValidFaceCount);
-
-            if (mesh.hasUV != null)
-            {
-                for (int uvIndex = 0; uvIndex < mesh.hasUV.Length; uvIndex++)
-                {
-                    if (mesh.hasUV[uvIndex])
-                        StreamLayerElementUV(w, mesh, flatData, legacyVerts, uvIndex, vertexCount, faceSummary.ValidFaceCount);
-                }
-            }
-
-            if (mesh.hasTangent)
-            {
-                StreamLayerElementTangent(w, mesh, flatData, legacyVerts, vertexCount, faceSummary.ValidFaceCount);
-                StreamLayerElementBinormal(w, mesh, flatData, legacyVerts, vertexCount, faceSummary.ValidFaceCount);
-            }
-
-            if (mesh.hasColor)
-                StreamLayerElementColor(w, mesh, flatData, legacyVerts, vertexCount, faceSummary.ValidFaceCount);
-
-            List<string>? materialOrder = null;
-            bool hasSubmeshes = faceSummary.SubmeshCount > 0;
-            if (hasSubmeshes)
-            {
-                materialOrder = GetMeshMaterialOrder(mesh, flatData);
-                StreamLayerElementMaterial(w, mesh, flatData, materialOrder, faceSummary.ValidFacesPerSubmesh, faceSummary.ValidFaceCount);
-            }
-
-            StreamLayer(w, mesh, hasSubmeshes);
+            var geometry = new FbxGeometryWriter(mesh, flatData, legacyVerts, vertexCount);
+            geometry.StreamVertices(w);
+            var (validFacesPerSubmesh, validFaceCount) = AnalyzeMeshFaces(mesh, geometry, vertexCount);
+            var materialOrder = geometry.WriteLayers(w, validFacesPerSubmesh, validFaceCount);
             w.EndNode(); // Geometry
 
             Connect(geoId, modelId);
@@ -1006,161 +862,69 @@ namespace AssetStudio
                 ExportSkin(mesh, flatData, legacyVerts, vertexCount, geoId, modelId, meshGlobalMatrix);
         }
 
-        private readonly struct MeshFaceSummary
+        private long CreateMeshModel(FbxStreamWriter w, string meshName, long parentModelId,
+            System.Numerics.Matrix4x4 globalMatrix)
         {
-            public readonly int SubmeshCount;
-            public readonly int[] ValidFacesPerSubmesh;
-            public readonly int ValidFaceCount;
+            long modelId = GenId();
+            _exportedFrameCount++;
+            var lastSlash = meshName.LastIndexOf('/');
+            if (lastSlash >= 0) meshName = meshName.Substring(lastSlash + 1);
+            var fbxName = GetUniqueFbxName(meshName);
 
-            public MeshFaceSummary(int submeshCount, int[] validFacesPerSubmesh, int validFaceCount)
-            {
-                SubmeshCount = submeshCount;
-                ValidFacesPerSubmesh = validFacesPerSubmesh;
-                ValidFaceCount = validFaceCount;
-            }
+            BeginObjectNode("Model", modelId, FormatObjectName(fbxName, "Model"), "Mesh");
+            w.BeginNode("Properties70");
+            w.WriteP("Lcl Translation", "Lcl Translation", "", "A+", 0.0, 0.0, 0.0);
+            w.WriteP("Lcl Rotation", "Lcl Rotation", "", "A+", 0.0, 0.0, 0.0);
+            w.WriteP("Lcl Scaling", "Lcl Scaling", "", "A+", 1.0, 1.0, 1.0);
+            w.EndNode();
+            w.EndNode();
+
+            Connect(modelId, parentModelId);
+            _extraMeshModelIds.Add(modelId);
+            _bindPoseMatrixByModelId[modelId] = globalMatrix;
+            return modelId;
         }
 
-        private static void StreamVertices(FbxStreamWriter w, ImportedFlatMeshData? flatData, List<ImportedVertex>? legacyVerts, int vertexCount)
+        private (int[] ValidFacesPerSubmesh, int ValidFaceCount) AnalyzeMeshFaces(
+            ImportedMesh mesh, in FbxGeometryWriter geometry, int vertexCount)
         {
-            using var arr = w.BeginArrayNode("Vertices", 'd', 8, vertexCount * 3);
-            if (flatData != null)
-            {
-                var positions = flatData.Positions;
-                for (int i = 0; i < vertexCount; i++)
-                {
-                    int off = i * 3;
-                    arr.WriteDouble(SanitizeFinite(positions[off]));
-                    arr.WriteDouble(SanitizeFinite(positions[off + 1]));
-                    arr.WriteDouble(SanitizeFinite(positions[off + 2]));
-                }
-            }
-            else
-            {
-                var verts = legacyVerts!;
-                for (int i = 0; i < vertexCount; i++)
-                {
-                    var v = verts[i].Vertex;
-                    arr.WriteDouble(SanitizeFinite(v.X));
-                    arr.WriteDouble(SanitizeFinite(v.Y));
-                    arr.WriteDouble(SanitizeFinite(v.Z));
-                }
-            }
-        }
-
-        private MeshFaceSummary AnalyzeMeshFaces(ImportedMesh mesh, ImportedFlatMeshData? flatData, int vertexCount)
-        {
-            int skippedFaces = 0;
-            int totalValidFaces = 0;
-
+            int submeshCount = geometry.SubmeshCount;
+            var validFaces = submeshCount > 0 ? new int[submeshCount] : Array.Empty<int>();
             var meshDiag = new MeshDiagnosticInfo
             {
                 Path = mesh.Path ?? "<no path>",
                 VertexCount = vertexCount,
-                PolygonCount = 0
+                Submeshes = new List<SubmeshDiagnosticInfo>(submeshCount)
             };
 
-            if (flatData != null)
+            for (int s = 0; s < submeshCount; s++)
             {
-                var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                var flatIndices = flatData.Indices ?? Array.Empty<int>();
-                int submeshCount = flatSubs.Length;
-                var validFacesPerSubmesh = submeshCount > 0 ? new int[submeshCount] : Array.Empty<int>();
-                meshDiag.Submeshes = new List<SubmeshDiagnosticInfo>(submeshCount);
-
-                for (int subIdx = 0; subIdx < submeshCount; subIdx++)
+                var triangles = geometry.Triangles(s);
+                var subDiag = new SubmeshDiagnosticInfo
                 {
-                    var fs = flatSubs[subIdx];
-                    int rawFaceCount = fs.IndexCount / 3;
-                    int end = Math.Min(fs.IndexOffset + rawFaceCount * 3, flatIndices.Length);
-                    int actualRawFaces = end > fs.IndexOffset ? (end - fs.IndexOffset) / 3 : 0;
-                    int baseVertex = fs.BaseVertex;
-                    int validSubFaces = 0;
-
-                    var subDiag = new SubmeshDiagnosticInfo
-                    {
-                        Index = subIdx,
-                        BaseVertex = baseVertex,
-                        Material = fs.Material ?? "<none>",
-                        IndexCount = actualRawFaces * 3,
-                        RawFaceCount = actualRawFaces
-                    };
-
-                    for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
-                    {
-                        if (!TryResolveTriangleIndices(flatIndices[idx], flatIndices[idx + 1], flatIndices[idx + 2], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                        {
-                            skippedFaces++;
-                            continue;
-                        }
-
-                        validSubFaces++;
-                        totalValidFaces++;
-                        meshDiag.PolygonCount++;
-                        UpdateDiagnosticBounds(subDiag, meshDiag, i0, i1, i2);
-                    }
-
-                    validFacesPerSubmesh[subIdx] = validSubFaces;
-                    FinalizeSubmeshDiagnostic(subDiag);
-                    meshDiag.Submeshes.Add(subDiag);
-                }
-
-                meshDiag.SkippedFaces = skippedFaces;
-                _meshDiagnostics.Add(meshDiag);
-                if (skippedFaces > 0)
-                    Logger.Warning($"Mesh '{mesh.Path}' skipped {skippedFaces} FBX faces because their vertex indices were outside the exported vertex buffer.");
-
-                return new MeshFaceSummary(submeshCount, validFacesPerSubmesh, totalValidFaces);
-            }
-            else
-            {
-                var submeshList = mesh.SubmeshList;
-                int submeshCount = submeshList?.Count ?? 0;
-                var validFacesPerSubmesh = submeshCount > 0 ? new int[submeshCount] : Array.Empty<int>();
-                meshDiag.Submeshes = new List<SubmeshDiagnosticInfo>(submeshCount);
-
-                for (int subIdx = 0; submeshList != null && subIdx < submeshCount; subIdx++)
+                    Index = s,
+                    BaseVertex = triangles.BaseVertex,
+                    Material = geometry.Material(s) ?? "<none>",
+                    IndexCount = triangles.RawFaceCount * 3,
+                    RawFaceCount = triangles.RawFaceCount
+                };
+                int count = 0;
+                foreach (var (i0, i1, i2) in triangles)
                 {
-                    var sub = submeshList[subIdx];
-                    var faceList = sub.FaceList;
-                    int subFaceCount = faceList?.Count ?? 0;
-                    int baseVertex = sub.BaseVertex;
-                    int validSubFaces = 0;
-
-                    var subDiag = new SubmeshDiagnosticInfo
-                    {
-                        Index = subIdx,
-                        BaseVertex = baseVertex,
-                        Material = sub.Material ?? "<none>",
-                        IndexCount = subFaceCount * 3,
-                        RawFaceCount = subFaceCount
-                    };
-
-                    for (int f = 0; faceList != null && f < subFaceCount; f++)
-                    {
-                        if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                        {
-                            skippedFaces++;
-                            continue;
-                        }
-
-                        validSubFaces++;
-                        totalValidFaces++;
-                        meshDiag.PolygonCount++;
-                        UpdateDiagnosticBounds(subDiag, meshDiag, i0, i1, i2);
-                    }
-
-                    validFacesPerSubmesh[subIdx] = validSubFaces;
-                    FinalizeSubmeshDiagnostic(subDiag);
-                    meshDiag.Submeshes.Add(subDiag);
+                    count++;
+                    UpdateDiagnosticBounds(subDiag, meshDiag, i0, i1, i2);
                 }
-
-                meshDiag.SkippedFaces = skippedFaces;
-                _meshDiagnostics.Add(meshDiag);
-                if (skippedFaces > 0)
-                    Logger.Warning($"Mesh '{mesh.Path}' skipped {skippedFaces} FBX faces because their vertex indices were outside the exported vertex buffer.");
-
-                return new MeshFaceSummary(submeshCount, validFacesPerSubmesh, totalValidFaces);
+                validFaces[s] = count;
+                meshDiag.PolygonCount += count;
+                meshDiag.SkippedFaces += triangles.RawFaceCount - count;
+                FinalizeSubmeshDiagnostic(subDiag);
+                meshDiag.Submeshes.Add(subDiag);
             }
+
+            _meshDiagnostics.Add(meshDiag);
+            if (meshDiag.SkippedFaces > 0)
+                Logger.Warning($"Mesh '{mesh.Path}' skipped {meshDiag.SkippedFaces} FBX faces because their vertex indices were outside the exported vertex buffer.");
+            return (validFaces, meshDiag.PolygonCount);
         }
 
         private static void UpdateDiagnosticBounds(SubmeshDiagnosticInfo subDiag, MeshDiagnosticInfo meshDiag, int i0, int i1, int i2)
@@ -1196,514 +960,6 @@ namespace AssetStudio
             }
         }
 
-        private static void StreamPolygonVertexIndex(FbxStreamWriter w, ImportedMesh mesh, ImportedFlatMeshData? flatData, int vertexCount, int validFaceCount)
-        {
-            using var arr = w.BeginArrayNode("PolygonVertexIndex", 'i', 4, validFaceCount * 3);
-            if (validFaceCount == 0)
-                return;
-
-            if (flatData != null)
-            {
-                var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                var flatIndices = flatData.Indices ?? Array.Empty<int>();
-                for (int s = 0; s < flatSubs.Length; s++)
-                {
-                    var fs = flatSubs[s];
-                    int rawFaces = fs.IndexCount / 3;
-                    int end = Math.Min(fs.IndexOffset + rawFaces * 3, flatIndices.Length);
-                    int baseVertex = fs.BaseVertex;
-                    for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
-                    {
-                        if (!TryResolveTriangleIndices(flatIndices[idx], flatIndices[idx + 1], flatIndices[idx + 2], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                            continue;
-
-                        arr.WriteInt(i0);
-                        arr.WriteInt(i1);
-                        arr.WriteInt(~i2);
-                    }
-                }
-            }
-            else
-            {
-                var submeshList = mesh.SubmeshList;
-                for (int s = 0; submeshList != null && s < submeshList.Count; s++)
-                {
-                    var sub = submeshList[s];
-                    var faceList = sub.FaceList;
-                    int baseVertex = sub.BaseVertex;
-                    for (int f = 0; faceList != null && f < faceList.Count; f++)
-                    {
-                        if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                            continue;
-
-                        arr.WriteInt(i0);
-                        arr.WriteInt(i1);
-                        arr.WriteInt(~i2);
-                    }
-                }
-            }
-        }
-
-        private static bool TryResolveFaceIndices(ImportedFace? face, int baseVertex, int vertexCount, out int index0, out int index1, out int index2)
-        {
-            index0 = index1 = index2 = 0;
-            if (face?.VertexIndices == null || face.VertexIndices.Length < 3)
-                return false;
-
-            return TryResolveTriangleIndices(face.VertexIndices[0], face.VertexIndices[1], face.VertexIndices[2], baseVertex, vertexCount, out index0, out index1, out index2);
-        }
-
-        private static bool TryResolveTriangleIndices(int raw0, int raw1, int raw2, int baseVertex, int vertexCount, out int index0, out int index1, out int index2)
-        {
-            index0 = raw0 + baseVertex;
-            index1 = raw1 + baseVertex;
-            index2 = raw2 + baseVertex;
-            if (IsValidIndex(index0, vertexCount) && IsValidIndex(index1, vertexCount) && IsValidIndex(index2, vertexCount))
-                return true;
-
-            index0 = raw0;
-            index1 = raw1;
-            index2 = raw2;
-            return IsValidIndex(index0, vertexCount) && IsValidIndex(index1, vertexCount) && IsValidIndex(index2, vertexCount);
-        }
-
-        private static bool IsValidIndex(int index, int vertexCount)
-        {
-            return (uint)index < (uint)vertexCount;
-        }
-
-        private static void StreamLayerElementNormal(FbxStreamWriter w, ImportedMesh mesh, ImportedFlatMeshData? flatData, List<ImportedVertex>? legacyVerts, int vertexCount, int validFaceCount)
-        {
-            w.BeginNode("LayerElementNormal", 0);
-            w.WriteLeafNode("Version", 101);
-            w.WriteLeafNode("Name", "");
-            w.WriteLeafNode("MappingInformationType", "ByPolygonVertex");
-            w.WriteLeafNode("ReferenceInformationType", "Direct");
-
-            using (var arr = w.BeginArrayNode("Normals", 'd', 8, validFaceCount * 9))
-            {
-                if (validFaceCount > 0)
-                {
-                    if (flatData != null)
-                    {
-                        var normals = flatData.Normals;
-                        int normalLen = normals?.Length ?? 0;
-                        var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                        var flatIndices = flatData.Indices ?? Array.Empty<int>();
-                        for (int s = 0; s < flatSubs.Length; s++)
-                        {
-                            var fs = flatSubs[s];
-                            int rawFaces = fs.IndexCount / 3;
-                            int end = Math.Min(fs.IndexOffset + rawFaces * 3, flatIndices.Length);
-                            int baseVertex = fs.BaseVertex;
-                            for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
-                            {
-                                if (!TryResolveTriangleIndices(flatIndices[idx], flatIndices[idx + 1], flatIndices[idx + 2], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteFlatVec3(normals, normalLen, i0);
-                                arr.WriteFlatVec3(normals, normalLen, i1);
-                                arr.WriteFlatVec3(normals, normalLen, i2);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        var verts = legacyVerts!;
-                        var submeshList = mesh.SubmeshList;
-                        for (int s = 0; submeshList != null && s < submeshList.Count; s++)
-                        {
-                            var sub = submeshList[s];
-                            var faceList = sub.FaceList;
-                            int baseVertex = sub.BaseVertex;
-                            for (int f = 0; faceList != null && f < faceList.Count; f++)
-                            {
-                                if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteLegacyVec3(verts[i0].Normal);
-                                arr.WriteLegacyVec3(verts[i1].Normal);
-                                arr.WriteLegacyVec3(verts[i2].Normal);
-                            }
-                        }
-                    }
-                }
-            }
-
-            w.EndNode(); // LayerElementNormal
-        }
-
-        private static void StreamLayerElementUV(FbxStreamWriter w, ImportedMesh mesh, ImportedFlatMeshData? flatData, List<ImportedVertex>? legacyVerts, int uvIndex, int vertexCount, int validFaceCount)
-        {
-            w.BeginNode("LayerElementUV", uvIndex);
-            w.WriteLeafNode("Version", 101);
-            w.WriteLeafNode("Name", uvIndex == 0 ? "UVMap" : $"UVMap_{uvIndex}");
-            w.WriteLeafNode("MappingInformationType", "ByPolygonVertex");
-            w.WriteLeafNode("ReferenceInformationType", "IndexToDirect");
-
-            using (var uvArr = w.BeginArrayNode("UV", 'd', 8, vertexCount * 2))
-            {
-                if (flatData != null)
-                {
-                    float[]? ch = (flatData.Uvs != null && uvIndex < flatData.Uvs.Length) ? flatData.Uvs[uvIndex] : null;
-                    int chLen = ch?.Length ?? 0;
-                    for (int i = 0; i < vertexCount; i++)
-                    {
-                        int off = i * 2;
-                        if (ch != null && off + 1 < chLen)
-                        {
-                            uvArr.WriteDouble(SanitizeFinite(ch[off]));
-                            uvArr.WriteDouble(SanitizeFinite(ch[off + 1]));
-                        }
-                        else
-                        {
-                            uvArr.WriteDouble(0.0);
-                            uvArr.WriteDouble(0.0);
-                        }
-                    }
-                }
-                else
-                {
-                    var verts = legacyVerts!;
-                    for (int i = 0; i < vertexCount; i++)
-                    {
-                        var uvChannels = verts[i].UV;
-                        if (uvChannels != null && uvIndex < uvChannels.Length && uvChannels[uvIndex] != null && uvChannels[uvIndex].Length >= 2)
-                        {
-                            uvArr.WriteDouble(SanitizeFinite(uvChannels[uvIndex][0]));
-                            uvArr.WriteDouble(SanitizeFinite(uvChannels[uvIndex][1]));
-                        }
-                        else
-                        {
-                            uvArr.WriteDouble(0.0);
-                            uvArr.WriteDouble(0.0);
-                        }
-                    }
-                }
-            }
-
-            using (var idxArr = w.BeginArrayNode("UVIndex", 'i', 4, validFaceCount * 3))
-            {
-                if (validFaceCount > 0)
-                {
-                    if (flatData != null)
-                    {
-                        var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                        var flatIndices = flatData.Indices ?? Array.Empty<int>();
-                        for (int s = 0; s < flatSubs.Length; s++)
-                        {
-                            var fs = flatSubs[s];
-                            int rawFaces = fs.IndexCount / 3;
-                            int end = Math.Min(fs.IndexOffset + rawFaces * 3, flatIndices.Length);
-                            int baseVertex = fs.BaseVertex;
-                            for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
-                            {
-                                if (!TryResolveTriangleIndices(flatIndices[idx], flatIndices[idx + 1], flatIndices[idx + 2], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                idxArr.WriteInt(i0);
-                                idxArr.WriteInt(i1);
-                                idxArr.WriteInt(i2);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        var submeshList = mesh.SubmeshList;
-                        for (int s = 0; submeshList != null && s < submeshList.Count; s++)
-                        {
-                            var sub = submeshList[s];
-                            var faceList = sub.FaceList;
-                            int baseVertex = sub.BaseVertex;
-                            for (int f = 0; faceList != null && f < faceList.Count; f++)
-                            {
-                                if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                idxArr.WriteInt(i0);
-                                idxArr.WriteInt(i1);
-                                idxArr.WriteInt(i2);
-                            }
-                        }
-                    }
-                }
-            }
-
-            w.EndNode(); // LayerElementUV
-        }
-
-        private static void StreamLayerElementTangent(FbxStreamWriter w, ImportedMesh mesh, ImportedFlatMeshData? flatData, List<ImportedVertex>? legacyVerts, int vertexCount, int validFaceCount)
-        {
-            w.BeginNode("LayerElementTangent", 0);
-            w.WriteLeafNode("Version", 101);
-            w.WriteLeafNode("Name", "");
-            w.WriteLeafNode("MappingInformationType", "ByPolygonVertex");
-            w.WriteLeafNode("ReferenceInformationType", "Direct");
-
-            using (var arr = w.BeginArrayNode("Tangents", 'd', 8, validFaceCount * 9))
-            {
-                if (validFaceCount > 0)
-                {
-                    if (flatData != null)
-                    {
-                        var tangents = flatData.Tangents;
-                        int tanLen = tangents?.Length ?? 0;
-                        var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                        var flatIndices = flatData.Indices ?? Array.Empty<int>();
-                        for (int s = 0; s < flatSubs.Length; s++)
-                        {
-                            var fs = flatSubs[s];
-                            int rawFaces = fs.IndexCount / 3;
-                            int end = Math.Min(fs.IndexOffset + rawFaces * 3, flatIndices.Length);
-                            int baseVertex = fs.BaseVertex;
-                            for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
-                            {
-                                if (!TryResolveTriangleIndices(flatIndices[idx], flatIndices[idx + 1], flatIndices[idx + 2], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteFlatTangentXyz(tangents, tanLen, i0);
-                                arr.WriteFlatTangentXyz(tangents, tanLen, i1);
-                                arr.WriteFlatTangentXyz(tangents, tanLen, i2);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        var verts = legacyVerts!;
-                        var submeshList = mesh.SubmeshList;
-                        for (int s = 0; submeshList != null && s < submeshList.Count; s++)
-                        {
-                            var sub = submeshList[s];
-                            var faceList = sub.FaceList;
-                            int baseVertex = sub.BaseVertex;
-                            for (int f = 0; faceList != null && f < faceList.Count; f++)
-                            {
-                                if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteLegacyTangentXyz(verts[i0].Tangent);
-                                arr.WriteLegacyTangentXyz(verts[i1].Tangent);
-                                arr.WriteLegacyTangentXyz(verts[i2].Tangent);
-                            }
-                        }
-                    }
-                }
-            }
-
-            w.EndNode(); // LayerElementTangent
-        }
-
-        private static void StreamLayerElementBinormal(FbxStreamWriter w, ImportedMesh mesh, ImportedFlatMeshData? flatData, List<ImportedVertex>? legacyVerts, int vertexCount, int validFaceCount)
-        {
-            w.BeginNode("LayerElementBinormal", 0);
-            w.WriteLeafNode("Version", 101);
-            w.WriteLeafNode("Name", "");
-            w.WriteLeafNode("MappingInformationType", "ByPolygonVertex");
-            w.WriteLeafNode("ReferenceInformationType", "Direct");
-
-            using (var arr = w.BeginArrayNode("Binormals", 'd', 8, validFaceCount * 9))
-            {
-                if (validFaceCount > 0)
-                {
-                    if (flatData != null)
-                    {
-                        var normals = flatData.Normals;
-                        int normLen = normals?.Length ?? 0;
-                        var tangents = flatData.Tangents;
-                        int tanLen = tangents?.Length ?? 0;
-                        var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                        var flatIndices = flatData.Indices ?? Array.Empty<int>();
-                        for (int s = 0; s < flatSubs.Length; s++)
-                        {
-                            var fs = flatSubs[s];
-                            int rawFaces = fs.IndexCount / 3;
-                            int end = Math.Min(fs.IndexOffset + rawFaces * 3, flatIndices.Length);
-                            int baseVertex = fs.BaseVertex;
-                            for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
-                            {
-                                if (!TryResolveTriangleIndices(flatIndices[idx], flatIndices[idx + 1], flatIndices[idx + 2], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteFlatBinormal(normals, normLen, tangents, tanLen, i0);
-                                arr.WriteFlatBinormal(normals, normLen, tangents, tanLen, i1);
-                                arr.WriteFlatBinormal(normals, normLen, tangents, tanLen, i2);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        var verts = legacyVerts!;
-                        var submeshList = mesh.SubmeshList;
-                        for (int s = 0; submeshList != null && s < submeshList.Count; s++)
-                        {
-                            var sub = submeshList[s];
-                            var faceList = sub.FaceList;
-                            int baseVertex = sub.BaseVertex;
-                            for (int f = 0; faceList != null && f < faceList.Count; f++)
-                            {
-                                if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteLegacyBinormal(verts[i0]);
-                                arr.WriteLegacyBinormal(verts[i1]);
-                                arr.WriteLegacyBinormal(verts[i2]);
-                            }
-                        }
-                    }
-                }
-            }
-
-            w.EndNode(); // LayerElementBinormal
-        }
-
-        private static void StreamLayerElementColor(FbxStreamWriter w, ImportedMesh mesh, ImportedFlatMeshData? flatData, List<ImportedVertex>? legacyVerts, int vertexCount, int validFaceCount)
-        {
-            w.BeginNode("LayerElementColor", 0);
-            w.WriteLeafNode("Version", 101);
-            w.WriteLeafNode("Name", "");
-            w.WriteLeafNode("MappingInformationType", "ByPolygonVertex");
-            w.WriteLeafNode("ReferenceInformationType", "Direct");
-
-            using (var arr = w.BeginArrayNode("Colors", 'd', 8, validFaceCount * 12))
-            {
-                if (validFaceCount > 0)
-                {
-                    if (flatData != null)
-                    {
-                        var colors = flatData.Colors;
-                        int colLen = colors?.Length ?? 0;
-                        var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                        var flatIndices = flatData.Indices ?? Array.Empty<int>();
-                        for (int s = 0; s < flatSubs.Length; s++)
-                        {
-                            var fs = flatSubs[s];
-                            int rawFaces = fs.IndexCount / 3;
-                            int end = Math.Min(fs.IndexOffset + rawFaces * 3, flatIndices.Length);
-                            int baseVertex = fs.BaseVertex;
-                            for (int idx = fs.IndexOffset; idx + 2 < end; idx += 3)
-                            {
-                                if (!TryResolveTriangleIndices(flatIndices[idx], flatIndices[idx + 1], flatIndices[idx + 2], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteFlatColor(colors, colLen, i0);
-                                arr.WriteFlatColor(colors, colLen, i1);
-                                arr.WriteFlatColor(colors, colLen, i2);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        var verts = legacyVerts!;
-                        var submeshList = mesh.SubmeshList;
-                        for (int s = 0; submeshList != null && s < submeshList.Count; s++)
-                        {
-                            var sub = submeshList[s];
-                            var faceList = sub.FaceList;
-                            int baseVertex = sub.BaseVertex;
-                            for (int f = 0; faceList != null && f < faceList.Count; f++)
-                            {
-                                if (!TryResolveFaceIndices(faceList[f], baseVertex, vertexCount, out int i0, out int i1, out int i2))
-                                    continue;
-
-                                arr.WriteLegacyColor(verts[i0].Color);
-                                arr.WriteLegacyColor(verts[i1].Color);
-                                arr.WriteLegacyColor(verts[i2].Color);
-                            }
-                        }
-                    }
-                }
-            }
-
-            w.EndNode(); // LayerElementColor
-        }
-
-        private static void StreamLayerElementMaterial(FbxStreamWriter w, ImportedMesh mesh, ImportedFlatMeshData? flatData, List<string> materialOrder, int[] validFacesPerSubmesh, int validFaceCount)
-        {
-            w.BeginNode("LayerElementMaterial", 0);
-            w.WriteLeafNode("Version", 101);
-            w.WriteLeafNode("Name", "");
-            w.WriteLeafNode("MappingInformationType", "ByPolygon");
-            w.WriteLeafNode("ReferenceInformationType", "IndexToDirect");
-
-            var materialIndexByName = new Dictionary<string, int>(materialOrder.Count);
-            for (var i = 0; i < materialOrder.Count; i++)
-                materialIndexByName[materialOrder[i]] = i;
-
-            using (var arr = w.BeginArrayNode("Materials", 'i', 4, validFaceCount))
-            {
-                if (flatData != null)
-                {
-                    var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                    for (int subIdx = 0; subIdx < flatSubs.Length; subIdx++)
-                    {
-                        var matName = flatSubs[subIdx].Material;
-                        int materialIndex = (!string.IsNullOrEmpty(matName) && materialIndexByName.TryGetValue(matName, out int idx)) ? idx : 0;
-                        int subValidFaces = validFacesPerSubmesh[subIdx];
-                        for (int f = 0; f < subValidFaces; f++)
-                            arr.WriteInt(materialIndex);
-                    }
-                }
-                else
-                {
-                    var submeshList = mesh.SubmeshList;
-                    for (int subIdx = 0; subIdx < submeshList.Count; subIdx++)
-                    {
-                        var matName = submeshList[subIdx].Material;
-                        int materialIndex = (!string.IsNullOrEmpty(matName) && materialIndexByName.TryGetValue(matName, out int idx)) ? idx : 0;
-                        int subValidFaces = validFacesPerSubmesh[subIdx];
-                        for (int f = 0; f < subValidFaces; f++)
-                            arr.WriteInt(materialIndex);
-                    }
-                }
-            }
-
-            w.EndNode(); // LayerElementMaterial
-        }
-
-        private static void StreamLayer(FbxStreamWriter w, ImportedMesh mesh, bool hasSubmeshes)
-        {
-            w.BeginNode("Layer", 0);
-            w.WriteLeafNode("Version", 100);
-
-            if (mesh.hasNormal)
-                WriteLayerRef(w, "LayerElementNormal");
-            if (mesh.hasUV != null && mesh.hasUV.Length > 0 && mesh.hasUV[0])
-                WriteLayerRef(w, "LayerElementUV", 0);
-            if (mesh.hasTangent)
-            {
-                WriteLayerRef(w, "LayerElementTangent");
-                WriteLayerRef(w, "LayerElementBinormal");
-            }
-            if (mesh.hasColor)
-                WriteLayerRef(w, "LayerElementColor");
-            if (hasSubmeshes)
-                WriteLayerRef(w, "LayerElementMaterial");
-
-            w.EndNode(); // Layer 0
-
-            if (mesh.hasUV != null)
-            {
-                for (int uvIndex = 1; uvIndex < mesh.hasUV.Length; uvIndex++)
-                {
-                    if (mesh.hasUV[uvIndex])
-                    {
-                        w.BeginNode("Layer", uvIndex);
-                        w.WriteLeafNode("Version", 100);
-                        WriteLayerRef(w, "LayerElementUV", uvIndex);
-                        w.EndNode();
-                    }
-                }
-            }
-        }
-
-        private static void WriteLayerRef(FbxStreamWriter w, string typeName, int index = 0)
-        {
-            w.BeginNode("LayerElement");
-            w.WriteLeafNode("Type", typeName);
-            w.WriteLeafNode("TypedIndex", index);
-            w.EndNode();
-        }
-
         private void ConnectMaterialsToModel(List<string>? materialOrder, long modelId, IImported convert)
         {
             if (modelId == 0 || convert.MaterialList == null || materialOrder == null)
@@ -1714,38 +970,6 @@ namespace AssetStudio
                 if (_materialIdMap.TryGetValue(materialOrder[i], out var matId))
                     Connect(matId, modelId);
             }
-        }
-
-        private static List<string> GetMeshMaterialOrder(ImportedMesh mesh, ImportedFlatMeshData? flatData)
-        {
-            if (flatData != null)
-            {
-                var flatSubs = flatData.Submeshes ?? Array.Empty<ImportedFlatSubmesh>();
-                var materials = new List<string>(flatSubs.Length);
-                var seen = new HashSet<string>();
-                for (int i = 0; i < flatSubs.Length; i++)
-                {
-                    var matName = flatSubs[i].Material;
-                    if (string.IsNullOrEmpty(matName) || !seen.Add(matName))
-                        continue;
-
-                    materials.Add(matName);
-                }
-                return materials;
-            }
-
-            var submeshList = mesh.SubmeshList;
-            var legacyMaterials = new List<string>(submeshList.Count);
-            var legacySeen = new HashSet<string>();
-            for (int i = 0; i < submeshList.Count; i++)
-            {
-                var matName = submeshList[i].Material;
-                if (string.IsNullOrEmpty(matName) || !legacySeen.Add(matName))
-                    continue;
-
-                legacyMaterials.Add(matName);
-            }
-            return legacyMaterials;
         }
 
         /// <summary>
@@ -3552,14 +2776,6 @@ namespace AssetStudio
             w.WriteP(name, "Color", "", "A", SanitizeFinite(color.R), SanitizeFinite(color.G), SanitizeFinite(color.B));
         }
 
-        private static double SanitizeFinite(double value)
-        {
-            if (double.IsNaN(value) || double.IsInfinity(value))
-                return 0;
-
-            return value;
-        }
-
         private static double SanitizeDouble(double value)
         {
             if (double.IsNaN(value) || double.IsInfinity(value))
@@ -3569,1769 +2785,6 @@ namespace AssetStudio
                 return 0;
 
             return value;
-        }
-
-        private static string NormalizeBinaryObjectName(string strValue)
-        {
-            if (string.IsNullOrEmpty(strValue) || strValue.IndexOf('\0') >= 0)
-                return strValue;
-
-            int sep = strValue.IndexOf("::", StringComparison.Ordinal);
-            if (sep > 0)
-            {
-                var prefix = strValue.AsSpan(0, sep);
-                if (IsFbxObjectClassPrefix(prefix))
-                {
-                    return string.Concat(strValue.AsSpan(sep + 2), "\0\u0001", prefix);
-                }
-            }
-
-            return strValue;
-        }
-
-        private static bool IsFbxObjectClassPrefix(ReadOnlySpan<char> prefix)
-        {
-            return prefix.SequenceEqual("Model")
-                || prefix.SequenceEqual("Geometry")
-                || prefix.SequenceEqual("Material")
-                || prefix.SequenceEqual("Texture")
-                || prefix.SequenceEqual("Video")
-                || prefix.SequenceEqual("Deformer")
-                || prefix.SequenceEqual("SubDeformer")
-                || prefix.SequenceEqual("Pose")
-                || prefix.SequenceEqual("AnimStack")
-                || prefix.SequenceEqual("AnimationStack")
-                || prefix.SequenceEqual("AnimLayer")
-                || prefix.SequenceEqual("AnimationLayer")
-                || prefix.SequenceEqual("AnimCurveNode")
-                || prefix.SequenceEqual("AnimationCurveNode")
-                || prefix.SequenceEqual("AnimCurve")
-                || prefix.SequenceEqual("AnimationCurve")
-                || prefix.SequenceEqual("NodeAttribute")
-                || prefix.SequenceEqual("SceneInfo")
-                || prefix.SequenceEqual("Document");
-        }
-
-        // ------------------------------------------------------------------
-        // Streaming SOH-Buffered Binary & ASCII FBX Writers
-        // ------------------------------------------------------------------
-
-        private sealed class BufferedBinaryFbxStream : Stream
-        {
-            private FileStream? _inner;
-            private readonly bool _leaveOpen;
-            private byte[]? _buf;
-            private long _bufFileOffset;
-            private int _bufCount;
-
-            public BufferedBinaryFbxStream(FileStream inner, bool leaveOpen)
-            {
-                _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-                _leaveOpen = leaveOpen;
-                _buf = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
-                _bufFileOffset = inner.Position;
-                _bufCount = 0;
-            }
-
-            public override bool CanRead => false;
-            public override bool CanSeek => false;
-            public override bool CanWrite => _inner != null;
-            public override long Length => _bufFileOffset + _bufCount;
-
-            public override long Position
-            {
-                get => _bufFileOffset + _bufCount;
-                set => throw new NotSupportedException();
-            }
-
-            public override void WriteByte(byte value)
-            {
-                if (_bufCount == StreamBufferSize)
-                    FlushBuffer();
-
-                _buf![_bufCount++] = value;
-            }
-
-            public override void Write(byte[] buffer, int offset, int count)
-            {
-                Write(buffer.AsSpan(offset, count));
-            }
-
-            public override void Write(ReadOnlySpan<byte> buffer)
-            {
-                int offset = 0;
-                while (offset < buffer.Length)
-                {
-                    int space = StreamBufferSize - _bufCount;
-                    if (space == 0)
-                    {
-                        FlushBuffer();
-                        space = StreamBufferSize;
-                    }
-
-                    int remaining = buffer.Length - offset;
-                    if (_bufCount == 0 && remaining >= StreamBufferSize)
-                    {
-                        _inner!.Write(buffer.Slice(offset));
-                        _bufFileOffset += remaining;
-                        return;
-                    }
-
-                    int toCopy = remaining < space ? remaining : space;
-                    buffer.Slice(offset, toCopy).CopyTo(_buf.AsSpan(_bufCount));
-                    _bufCount += toCopy;
-                    offset += toCopy;
-                }
-            }
-
-            public void PatchBytes(long fileOffset, ReadOnlySpan<byte> data)
-            {
-                if (fileOffset >= _bufFileOffset && fileOffset + data.Length <= _bufFileOffset + _bufCount)
-                {
-                    data.CopyTo(_buf.AsSpan((int)(fileOffset - _bufFileOffset), data.Length));
-                    return;
-                }
-
-                FlushBuffer();
-                long endPos = _bufFileOffset;
-                _inner!.Position = fileOffset;
-                _inner.Write(data);
-                _inner.Position = endPos;
-            }
-
-            private void FlushBuffer()
-            {
-                if (_bufCount > 0)
-                {
-                    _inner!.Write(_buf!, 0, _bufCount);
-                    _bufFileOffset += _bufCount;
-                    _bufCount = 0;
-                }
-            }
-
-            public override void Flush()
-            {
-                FlushBuffer();
-                _inner?.Flush();
-            }
-
-            public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-            public override void SetLength(long value) => throw new NotSupportedException();
-
-            protected override void Dispose(bool disposing)
-            {
-                if (disposing)
-                {
-                    var inner = _inner;
-                    var buf = _buf;
-                    if (inner != null && buf != null)
-                    {
-                        try
-                        {
-                            FlushBuffer();
-                            inner.Flush();
-                        }
-                        catch
-                        {
-                        }
-                    }
-
-                    _buf = null;
-                    if (buf != null)
-                    {
-                        ArrayPool<byte>.Shared.Return(buf);
-                    }
-
-                    _inner = null;
-                    if (inner != null && !_leaveOpen)
-                    {
-                        inner.Dispose();
-                    }
-                }
-                base.Dispose(disposing);
-            }
-        }
-
-        private sealed class BufferedAsciiFbxStream : IDisposable
-        {
-            private Stream? _inner;
-            private readonly bool _leaveOpen;
-            private byte[]? _buf;
-            private int _bufCount;
-
-            public BufferedAsciiFbxStream(Stream inner, bool leaveOpen)
-            {
-                _inner = inner ?? throw new ArgumentNullException(nameof(inner));
-                _leaveOpen = leaveOpen;
-                _buf = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
-                _bufCount = 0;
-            }
-
-            public void WriteByte(byte value)
-            {
-                if (_bufCount == StreamBufferSize)
-                    FlushBuffer();
-
-                _buf![_bufCount++] = value;
-            }
-
-            public void WriteBytes(ReadOnlySpan<byte> bytes)
-            {
-                int offset = 0;
-                while (offset < bytes.Length)
-                {
-                    int space = StreamBufferSize - _bufCount;
-                    if (space == 0)
-                    {
-                        FlushBuffer();
-                        space = StreamBufferSize;
-                    }
-
-                    int remaining = bytes.Length - offset;
-                    if (_bufCount == 0 && remaining >= StreamBufferSize)
-                    {
-                        _inner!.Write(bytes.Slice(offset));
-                        return;
-                    }
-
-                    int toCopy = remaining < space ? remaining : space;
-                    bytes.Slice(offset, toCopy).CopyTo(_buf.AsSpan(_bufCount));
-                    _bufCount += toCopy;
-                    offset += toCopy;
-                }
-            }
-
-            public void WriteAscii(ReadOnlySpan<char> text)
-            {
-                int offset = 0;
-                while (offset < text.Length)
-                {
-                    int space = StreamBufferSize - _bufCount;
-                    if (space == 0)
-                    {
-                        FlushBuffer();
-                        space = StreamBufferSize;
-                    }
-
-                    int count = text.Length - offset;
-                    if (count > space) count = space;
-
-                    var dst = _buf!;
-                    int dstPos = _bufCount;
-                    for (int i = 0; i < count; i++)
-                    {
-                        dst[dstPos + i] = (byte)text[offset + i];
-                    }
-                    _bufCount = dstPos + count;
-                    offset += count;
-                }
-            }
-
-            public void WriteUtf8(string? text)
-            {
-                if (string.IsNullOrEmpty(text))
-                    return;
-
-                int maxBytes = Encoding.UTF8.GetMaxByteCount(text.Length);
-                if (maxBytes <= 512)
-                {
-                    Span<byte> tmp = stackalloc byte[512];
-                    int written = Encoding.UTF8.GetBytes(text.AsSpan(), tmp);
-                    WriteBytes(tmp.Slice(0, written));
-                }
-                else
-                {
-                    byte[] rented = ArrayPool<byte>.Shared.Rent(maxBytes);
-                    try
-                    {
-                        int written = Encoding.UTF8.GetBytes(text.AsSpan(), rented);
-                        WriteBytes(rented.AsSpan(0, written));
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(rented);
-                    }
-                }
-            }
-
-            public void WriteTabs(int count)
-            {
-                while (count > 0)
-                {
-                    int chunk = count < TabBytes.Length ? count : TabBytes.Length;
-                    WriteBytes(TabBytes.AsSpan(0, chunk));
-                    count -= chunk;
-                }
-            }
-
-            public int WriteInt(int value)
-            {
-                Span<char> chars = stackalloc char[16];
-                value.TryFormat(chars, out int written, default, CultureInfo.InvariantCulture);
-                WriteAscii(chars.Slice(0, written));
-                return written;
-            }
-
-            public int WriteLong(long value)
-            {
-                Span<char> chars = stackalloc char[24];
-                value.TryFormat(chars, out int written, default, CultureInfo.InvariantCulture);
-                WriteAscii(chars.Slice(0, written));
-                return written;
-            }
-
-            public int WriteDouble(double value)
-            {
-                Span<char> chars = stackalloc char[32];
-                value.TryFormat(chars, out int written, default, CultureInfo.InvariantCulture);
-                WriteAscii(chars.Slice(0, written));
-                return written;
-            }
-
-            public int WriteFloat(float value)
-            {
-                Span<char> chars = stackalloc char[32];
-                value.TryFormat(chars, out int written, default, CultureInfo.InvariantCulture);
-                WriteAscii(chars.Slice(0, written));
-                return written;
-            }
-
-            public int WriteByteNumber(byte value)
-            {
-                Span<char> chars = stackalloc char[4];
-                value.TryFormat(chars, out int written, default, CultureInfo.InvariantCulture);
-                WriteAscii(chars.Slice(0, written));
-                return written;
-            }
-
-            public void Flush()
-            {
-                FlushBuffer();
-                _inner?.Flush();
-            }
-
-            private void FlushBuffer()
-            {
-                if (_bufCount > 0)
-                {
-                    _inner!.Write(_buf!, 0, _bufCount);
-                    _bufCount = 0;
-                }
-            }
-
-            public void Dispose()
-            {
-                var inner = _inner;
-                var buf = _buf;
-                if (inner != null && buf != null)
-                {
-                    try
-                    {
-                        FlushBuffer();
-                        inner.Flush();
-                    }
-                    catch
-                    {
-                    }
-                }
-
-                _buf = null;
-                if (buf != null)
-                {
-                    ArrayPool<byte>.Shared.Return(buf);
-                }
-
-                _inner = null;
-                if (inner != null && !_leaveOpen)
-                {
-                    inner.Dispose();
-                }
-            }
-        }
-
-        private struct OpenBinaryNode
-        {
-            public long StartPos;
-            public long PropStartPos;
-            public long PropEndPos;
-            public bool HasChildren;
-            public bool AlwaysSentinel;
-        }
-
-        private sealed class FbxStreamWriter : IDisposable
-        {
-            public readonly bool IsAscii;
-            private readonly bool _use64Bit;
-            private readonly int _versionNumber;
-            private readonly int _baseIndent;
-            internal BufferedBinaryFbxStream? BinaryStream;
-            internal BufferedAsciiFbxStream? AsciiStream;
-            private readonly OpenBinaryNode[] _binStack = new OpenBinaryNode[16];
-            private int _depth;
-            private ZLibEncoder? _zlibEncoder;
-            private byte[]? _zlibOutputBuf;
-
-            public int CurrentIndent => _baseIndent + _depth;
-            public bool IsTopLevel => _depth == 0 && _baseIndent == 0;
-
-            private FbxStreamWriter(bool isAscii, int versionNumber, bool use64Bit, int baseIndent, BufferedBinaryFbxStream? bin, BufferedAsciiFbxStream? ascii)
-            {
-                IsAscii = isAscii;
-                _versionNumber = versionNumber;
-                _use64Bit = use64Bit;
-                _baseIndent = baseIndent;
-                BinaryStream = bin;
-                AsciiStream = ascii;
-            }
-
-            public static FbxStreamWriter CreateBinary(FileStream stream, int versionNumber, bool use64Bit, bool leaveOpen)
-            {
-                return new FbxStreamWriter(false, versionNumber, use64Bit, 0, new BufferedBinaryFbxStream(stream, leaveOpen), null);
-            }
-
-            public static FbxStreamWriter CreateAscii(Stream stream, int versionNumber, int baseIndent, bool leaveOpen)
-            {
-                return new FbxStreamWriter(true, versionNumber, false, baseIndent, null, new BufferedAsciiFbxStream(stream, leaveOpen));
-            }
-
-            public void WriteFileHeader()
-            {
-                if (IsAscii)
-                {
-                    int major = _versionNumber / 1000;
-                    int minor = (_versionNumber / 100) % 10;
-                    AsciiStream!.WriteAscii("; FBX ");
-                    AsciiStream.WriteInt(major);
-                    AsciiStream.WriteByte((byte)'.');
-                    AsciiStream.WriteInt(minor);
-                    AsciiStream.WriteAscii(".0 project file\n\n");
-                }
-                else
-                {
-                    BinaryStream!.Write(BinaryHeadMagic);
-                    WriteRawInt32(_versionNumber);
-                }
-            }
-
-            public void WriteBinaryFooter()
-            {
-                var bin = BinaryStream!;
-                bin.Write(_use64Bit ? BinaryNullSentinel64 : BinaryNullSentinel32);
-                bin.Write(BinaryFootId);
-                WriteRawInt32(0);
-
-                long pos = bin.Position;
-                int pad = (int)(((pos + 15) & ~15) - pos);
-                if (pad == 0) pad = 16;
-                Span<byte> padBytes = stackalloc byte[16];
-                padBytes.Clear();
-                bin.Write(padBytes.Slice(0, pad));
-
-                WriteRawInt32(_versionNumber);
-                bin.Write(BinaryFooterZeros120);
-                bin.Write(BinaryExtMagic);
-            }
-
-            public void WriteAsciiRaw(ReadOnlySpan<char> raw)
-            {
-                AsciiStream!.WriteAscii(raw);
-            }
-
-            public void Flush()
-            {
-                BinaryStream?.Flush();
-                AsciiStream?.Flush();
-            }
-
-            internal ZLibEncoder AcquireZLibEncoder()
-            {
-                if (_zlibEncoder == null)
-                {
-                    _zlibEncoder = new ZLibEncoder(quality: 1);
-                }
-                else
-                {
-                    _zlibEncoder.Reset();
-                }
-
-                return _zlibEncoder;
-            }
-
-            internal byte[] GetZLibOutputBuffer()
-            {
-                return _zlibOutputBuf ??= ArrayPool<byte>.Shared.Rent(ZlibOutputChunkSize);
-            }
-
-            public void Dispose()
-            {
-                _zlibEncoder?.Dispose();
-                _zlibEncoder = null;
-                if (_zlibOutputBuf != null)
-                {
-                    ArrayPool<byte>.Shared.Return(_zlibOutputBuf);
-                    _zlibOutputBuf = null;
-                }
-                BinaryStream?.Dispose();
-                BinaryStream = null;
-                AsciiStream?.Dispose();
-                AsciiStream = null;
-            }
-
-            private void MarkParentHasChild()
-            {
-                if (!IsAscii && _depth > 0)
-                    _binStack[_depth - 1].HasChildren = true;
-            }
-
-            public void BeginNode(string name)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": {\n");
-                    _depth++;
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 0, out long propStart);
-                    _binStack[_depth++] = new OpenBinaryNode
-                    {
-                        StartPos = startPos,
-                        PropStartPos = propStart,
-                        PropEndPos = propStart,
-                        HasChildren = false,
-                        AlwaysSentinel = false
-                    };
-                }
-            }
-
-            public void BeginNode(string name, int p0)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    a.WriteInt(p0);
-                    a.WriteAscii(" {\n");
-                    _depth++;
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                    WriteBinaryIntProp(p0);
-                    _binStack[_depth++] = new OpenBinaryNode
-                    {
-                        StartPos = startPos,
-                        PropStartPos = propStart,
-                        PropEndPos = BinaryStream!.Position,
-                        HasChildren = false,
-                        AlwaysSentinel = false
-                    };
-                }
-            }
-
-            public void BeginNode(string name, string p0)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    WriteAsciiString(p0);
-                    a.WriteAscii(" {\n");
-                    _depth++;
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                    WriteBinaryStringProp(p0);
-                    _binStack[_depth++] = new OpenBinaryNode
-                    {
-                        StartPos = startPos,
-                        PropStartPos = propStart,
-                        PropEndPos = BinaryStream!.Position,
-                        HasChildren = false,
-                        AlwaysSentinel = false
-                    };
-                }
-            }
-
-            public void BeginNode(string name, string p0, string p1)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    WriteAsciiString(p0);
-                    a.WriteAscii(", ");
-                    WriteAsciiString(p1);
-                    a.WriteAscii(" {\n");
-                    _depth++;
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 2, out long propStart);
-                    WriteBinaryStringProp(p0);
-                    WriteBinaryStringProp(p1);
-                    _binStack[_depth++] = new OpenBinaryNode
-                    {
-                        StartPos = startPos,
-                        PropStartPos = propStart,
-                        PropEndPos = BinaryStream!.Position,
-                        HasChildren = false,
-                        AlwaysSentinel = false
-                    };
-                }
-            }
-
-            public void BeginNode(string name, long p0, string p1, string p2, bool alwaysSentinel = false)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    a.WriteLong(p0);
-                    a.WriteAscii(", ");
-                    WriteAsciiString(p1);
-                    a.WriteAscii(", ");
-                    WriteAsciiString(p2);
-                    a.WriteAscii(" {\n");
-                    _depth++;
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 3, out long propStart);
-                    WriteBinaryLongProp(p0);
-                    WriteBinaryStringProp(p1);
-                    WriteBinaryStringProp(p2);
-                    _binStack[_depth++] = new OpenBinaryNode
-                    {
-                        StartPos = startPos,
-                        PropStartPos = propStart,
-                        PropEndPos = BinaryStream!.Position,
-                        HasChildren = false,
-                        AlwaysSentinel = alwaysSentinel
-                    };
-                }
-            }
-
-            public void EndNode()
-            {
-                if (IsAscii)
-                {
-                    _depth--;
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii("}\n");
-                    if (IsTopLevel)
-                        a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    var frame = _binStack[--_depth];
-                    var bin = BinaryStream!;
-                    if (frame.HasChildren || frame.AlwaysSentinel)
-                    {
-                        bin.Write(_use64Bit ? BinaryNullSentinel64 : BinaryNullSentinel32);
-                    }
-                    long endPos = bin.Position;
-                    PatchBinaryNodeHeader(frame.StartPos, endPos, frame.PropEndPos - frame.PropStartPos);
-                }
-            }
-
-            public void WriteEmptyNode(string name)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(":\n");
-                    if (IsTopLevel)
-                        a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 0, out _);
-                    PatchBinaryNodeHeader(startPos, BinaryStream!.Position, propLen: 0);
-                }
-            }
-
-            public void WriteAnimationLayerNode(long id, string formattedName)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii("AnimationLayer: ");
-                    a.WriteLong(id);
-                    a.WriteAscii(", ");
-                    WriteAsciiString(formattedName);
-                    a.WriteAscii(", \"\"\n");
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("AnimationLayer", propCount: 3, out long propStart);
-                    WriteBinaryLongProp(id);
-                    WriteBinaryStringProp(formattedName);
-                    WriteBinaryStringProp("");
-                    long propEnd = BinaryStream!.Position;
-                    BinaryStream.Write(_use64Bit ? BinaryNullSentinel64 : BinaryNullSentinel32);
-                    PatchBinaryNodeHeader(startPos, BinaryStream.Position, propEnd - propStart);
-                }
-            }
-
-            public void WriteLeafNode(string name, int value)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    a.WriteInt(value);
-                    a.WriteByte((byte)'\n');
-                    if (IsTopLevel) a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                    WriteBinaryIntProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WritePatchableIntLeafNode(string name, int placeholder, out long valuePatchPos)
-            {
-                MarkParentHasChild();
-                long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                BinaryStream!.WriteByte((byte)'I');
-                valuePatchPos = BinaryStream.Position;
-                WriteRawInt32(placeholder);
-                long endPos = BinaryStream.Position;
-                PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-            }
-
-            public void WriteLeafNode(string name, long value)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    a.WriteLong(value);
-                    a.WriteByte((byte)'\n');
-                    if (IsTopLevel) a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                    WriteBinaryLongProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteLeafNode(string name, long v0, long v1)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    a.WriteLong(v0);
-                    a.WriteAscii(", ");
-                    a.WriteLong(v1);
-                    a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 2, out long propStart);
-                    WriteBinaryLongProp(v0);
-                    WriteBinaryLongProp(v1);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteLeafNode(string name, double value)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    a.WriteDouble(value);
-                    a.WriteByte((byte)'\n');
-                    if (IsTopLevel) a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                    WriteBinaryDoubleProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteLeafNode(string name, string value)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": ");
-                    WriteAsciiString(value);
-                    a.WriteByte((byte)'\n');
-                    if (IsTopLevel) a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                    WriteBinaryStringProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteByteArrayNode(string name, ReadOnlySpan<byte> bytes)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": *");
-                    a.WriteInt(bytes.Length);
-                    a.WriteAscii(" {\n");
-                    a.WriteTabs(CurrentIndent + 1);
-                    a.WriteAscii("a: ");
-                    int lineLen = CurrentIndent + 1 + 3;
-                    for (int i = 0; i < bytes.Length; i++)
-                    {
-                        if (i > 0)
-                        {
-                            a.WriteByte((byte)',');
-                            lineLen++;
-                            if (lineLen >= AsciiArrayMaxLineLength)
-                            {
-                                a.WriteByte((byte)'\n');
-                                lineLen = 0;
-                            }
-                        }
-                        lineLen += a.WriteByteNumber(bytes[i]);
-                    }
-                    a.WriteByte((byte)'\n');
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii("}\n");
-                    if (IsTopLevel) a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStart);
-                    BinaryStream!.WriteByte((byte)'R');
-                    WriteRawInt32(bytes.Length);
-                    BinaryStream.Write(bytes);
-                    long endPos = BinaryStream.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteConnectionOO(long childId, long parentId)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii("C: \"OO\", ");
-                    a.WriteLong(childId);
-                    a.WriteAscii(", ");
-                    a.WriteLong(parentId);
-                    a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("C", propCount: 3, out long propStart);
-                    WriteBinaryStringProp("OO");
-                    WriteBinaryLongProp(childId);
-                    WriteBinaryLongProp(parentId);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteConnectionOP(long childId, long parentId, string propertyName)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii("C: \"OP\", ");
-                    a.WriteLong(childId);
-                    a.WriteAscii(", ");
-                    a.WriteLong(parentId);
-                    a.WriteAscii(", ");
-                    WriteAsciiString(propertyName);
-                    a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("C", propCount: 4, out long propStart);
-                    WriteBinaryStringProp("OP");
-                    WriteBinaryLongProp(childId);
-                    WriteBinaryLongProp(parentId);
-                    WriteBinaryStringProp(propertyName);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteP(string name, string type1, string type2, string flags)
-            {
-                if (IsAscii)
-                {
-                    WriteAsciiPHeader(name, type1, type2, flags);
-                    AsciiStream!.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("P", propCount: 4, out long propStart);
-                    WriteBinaryStringProp(name);
-                    WriteBinaryStringProp(type1);
-                    WriteBinaryStringProp(type2);
-                    WriteBinaryStringProp(flags);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteP(string name, string type1, string type2, string flags, int value)
-            {
-                if (IsAscii)
-                {
-                    WriteAsciiPHeader(name, type1, type2, flags);
-                    AsciiStream!.WriteAscii(", ");
-                    AsciiStream.WriteInt(value);
-                    AsciiStream.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("P", propCount: 5, out long propStart);
-                    WriteBinaryStringProp(name);
-                    WriteBinaryStringProp(type1);
-                    WriteBinaryStringProp(type2);
-                    WriteBinaryStringProp(flags);
-                    WriteBinaryIntProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WritePatchableIntP(string name, string type1, string type2, string flags, int placeholder, out long valuePatchPos)
-            {
-                MarkParentHasChild();
-                long startPos = BeginBinaryNodeHeader("P", propCount: 5, out long propStart);
-                WriteBinaryStringProp(name);
-                WriteBinaryStringProp(type1);
-                WriteBinaryStringProp(type2);
-                WriteBinaryStringProp(flags);
-                BinaryStream!.WriteByte((byte)'I');
-                valuePatchPos = BinaryStream.Position;
-                WriteRawInt32(placeholder);
-                long endPos = BinaryStream.Position;
-                PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-            }
-
-            public void WriteP(string name, string type1, string type2, string flags, long value)
-            {
-                if (IsAscii)
-                {
-                    WriteAsciiPHeader(name, type1, type2, flags);
-                    AsciiStream!.WriteAscii(", ");
-                    AsciiStream.WriteLong(value);
-                    AsciiStream.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("P", propCount: 5, out long propStart);
-                    WriteBinaryStringProp(name);
-                    WriteBinaryStringProp(type1);
-                    WriteBinaryStringProp(type2);
-                    WriteBinaryStringProp(flags);
-                    WriteBinaryLongProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WritePatchableLongP(string name, string type1, string type2, string flags, long placeholder, out long valuePatchPos)
-            {
-                MarkParentHasChild();
-                long startPos = BeginBinaryNodeHeader("P", propCount: 5, out long propStart);
-                WriteBinaryStringProp(name);
-                WriteBinaryStringProp(type1);
-                WriteBinaryStringProp(type2);
-                WriteBinaryStringProp(flags);
-                BinaryStream!.WriteByte((byte)'L');
-                valuePatchPos = BinaryStream.Position;
-                WriteRawInt64(placeholder);
-                long endPos = BinaryStream.Position;
-                PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-            }
-
-            public void WriteP(string name, string type1, string type2, string flags, double value)
-            {
-                if (IsAscii)
-                {
-                    WriteAsciiPHeader(name, type1, type2, flags);
-                    AsciiStream!.WriteAscii(", ");
-                    AsciiStream.WriteDouble(value);
-                    AsciiStream.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("P", propCount: 5, out long propStart);
-                    WriteBinaryStringProp(name);
-                    WriteBinaryStringProp(type1);
-                    WriteBinaryStringProp(type2);
-                    WriteBinaryStringProp(flags);
-                    WriteBinaryDoubleProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WritePatchableDoubleP(string name, string type1, string type2, string flags, double placeholder, out long valuePatchPos)
-            {
-                MarkParentHasChild();
-                long startPos = BeginBinaryNodeHeader("P", propCount: 5, out long propStart);
-                WriteBinaryStringProp(name);
-                WriteBinaryStringProp(type1);
-                WriteBinaryStringProp(type2);
-                WriteBinaryStringProp(flags);
-                BinaryStream!.WriteByte((byte)'D');
-                valuePatchPos = BinaryStream.Position;
-                WriteRawDouble(placeholder);
-                long endPos = BinaryStream.Position;
-                PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-            }
-
-            public void WriteP(string name, string type1, string type2, string flags, string value)
-            {
-                if (IsAscii)
-                {
-                    WriteAsciiPHeader(name, type1, type2, flags);
-                    AsciiStream!.WriteAscii(", ");
-                    WriteAsciiString(value);
-                    AsciiStream.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("P", propCount: 5, out long propStart);
-                    WriteBinaryStringProp(name);
-                    WriteBinaryStringProp(type1);
-                    WriteBinaryStringProp(type2);
-                    WriteBinaryStringProp(flags);
-                    WriteBinaryStringProp(value);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public void WriteP(string name, string type1, string type2, string flags, double x, double y, double z)
-            {
-                if (IsAscii)
-                {
-                    WriteAsciiPHeader(name, type1, type2, flags);
-                    var a = AsciiStream!;
-                    a.WriteAscii(", ");
-                    a.WriteDouble(x);
-                    a.WriteAscii(", ");
-                    a.WriteDouble(y);
-                    a.WriteAscii(", ");
-                    a.WriteDouble(z);
-                    a.WriteByte((byte)'\n');
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long startPos = BeginBinaryNodeHeader("P", propCount: 7, out long propStart);
-                    WriteBinaryStringProp(name);
-                    WriteBinaryStringProp(type1);
-                    WriteBinaryStringProp(type2);
-                    WriteBinaryStringProp(flags);
-                    WriteBinaryDoubleProp(x);
-                    WriteBinaryDoubleProp(y);
-                    WriteBinaryDoubleProp(z);
-                    long endPos = BinaryStream!.Position;
-                    PatchBinaryNodeHeader(startPos, endPos, endPos - propStart);
-                }
-            }
-
-            public FbxArrayScope BeginArrayNode(string name, char typeChar, int elemSize, int totalCount)
-            {
-                if (IsAscii)
-                {
-                    var a = AsciiStream!;
-                    a.WriteTabs(CurrentIndent);
-                    a.WriteAscii(name);
-                    a.WriteAscii(": *");
-                    a.WriteInt(totalCount);
-                    a.WriteAscii(" {\n");
-                    a.WriteTabs(CurrentIndent + 1);
-                    a.WriteAscii("a: ");
-                    return new FbxArrayScope(this, isAscii: true, 0, 0, 0, 0, false, null, null, CurrentIndent + 1 + 3);
-                }
-                else
-                {
-                    MarkParentHasChild();
-                    long nodeStartPos = BeginBinaryNodeHeader(name, propCount: 1, out long propStartPos);
-                    var bin = BinaryStream!;
-                    bin.WriteByte((byte)typeChar);
-                    WriteRawInt32(totalCount);
-
-                    long uncompressedBytes = (long)totalCount * elemSize;
-                    if (uncompressedBytes < BinaryCompressionThreshold)
-                    {
-                        WriteRawInt32(0); // encoding = 0 (uncompressed)
-                        WriteRawInt32((int)uncompressedBytes);
-                        byte[]? chunkBuf = totalCount > 0 ? ArrayPool<byte>.Shared.Rent(4096) : null;
-                        return new FbxArrayScope(this, isAscii: false, nodeStartPos, propStartPos, 0, 0, false, null, chunkBuf, 0);
-                    }
-                    else
-                    {
-                        WriteRawInt32(1); // encoding = 1 (zlib compressed)
-                        long compLenPatchPos = bin.Position;
-                        WriteRawInt32(0); // compressed length placeholder
-                        long payloadStartPos = bin.Position;
-
-                        var encoder = AcquireZLibEncoder();
-                        byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(ArrayChunkSize);
-                        return new FbxArrayScope(this, isAscii: false, nodeStartPos, propStartPos, compLenPatchPos, payloadStartPos, true, encoder, chunkBuf, 0);
-                    }
-                }
-            }
-
-            public void WriteDoubleArrayNode(string name, ReadOnlySpan<double> values)
-            {
-                using var arr = BeginArrayNode(name, 'd', 8, values.Length);
-                for (int i = 0; i < values.Length; i++)
-                    arr.WriteDouble(values[i]);
-            }
-
-            public void WriteFloatArrayNode(string name, ReadOnlySpan<float> values)
-            {
-                using var arr = BeginArrayNode(name, 'f', 4, values.Length);
-                for (int i = 0; i < values.Length; i++)
-                    arr.WriteFloat(values[i]);
-            }
-
-            public void WriteIntArrayNode(string name, ReadOnlySpan<int> values)
-            {
-                using var arr = BeginArrayNode(name, 'i', 4, values.Length);
-                for (int i = 0; i < values.Length; i++)
-                    arr.WriteInt(values[i]);
-            }
-
-            public void WriteLongArrayNode(string name, ReadOnlySpan<long> values)
-            {
-                using var arr = BeginArrayNode(name, 'l', 8, values.Length);
-                for (int i = 0; i < values.Length; i++)
-                    arr.WriteLong(values[i]);
-            }
-
-            public void PatchInt32(long pos, int value)
-            {
-                Span<byte> b = stackalloc byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(b, value);
-                BinaryStream!.PatchBytes(pos, b);
-            }
-
-            public void PatchInt64(long pos, long value)
-            {
-                Span<byte> b = stackalloc byte[8];
-                BinaryPrimitives.WriteInt64LittleEndian(b, value);
-                BinaryStream!.PatchBytes(pos, b);
-            }
-
-            public void PatchDouble(long pos, double value)
-            {
-                Span<byte> b = stackalloc byte[8];
-                BinaryPrimitives.WriteInt64LittleEndian(b, BitConverter.DoubleToInt64Bits(value));
-                BinaryStream!.PatchBytes(pos, b);
-            }
-
-            internal void PatchBinaryNodeHeader(long startPos, long endOffset, long propLen)
-            {
-                var bin = BinaryStream!;
-                if (_use64Bit)
-                {
-                    Span<byte> endBytes = stackalloc byte[8];
-                    BinaryPrimitives.WriteUInt64LittleEndian(endBytes, (ulong)endOffset);
-                    bin.PatchBytes(startPos, endBytes);
-
-                    Span<byte> propBytes = stackalloc byte[8];
-                    BinaryPrimitives.WriteUInt64LittleEndian(propBytes, (ulong)propLen);
-                    bin.PatchBytes(startPos + 16, propBytes);
-                }
-                else
-                {
-                    if ((ulong)endOffset > uint.MaxValue)
-                        throw new InvalidOperationException($"Binary FBX 7400 node offset ({endOffset}) exceeded 32-bit limit; use FBX 7500 (versionIndex >= 5).");
-
-                    Span<byte> endBytes = stackalloc byte[4];
-                    BinaryPrimitives.WriteUInt32LittleEndian(endBytes, (uint)endOffset);
-                    bin.PatchBytes(startPos, endBytes);
-
-                    Span<byte> propBytes = stackalloc byte[4];
-                    BinaryPrimitives.WriteUInt32LittleEndian(propBytes, (uint)propLen);
-                    bin.PatchBytes(startPos + 8, propBytes);
-                }
-            }
-
-            private void WriteAsciiPHeader(string name, string type1, string type2, string flags)
-            {
-                var a = AsciiStream!;
-                a.WriteTabs(CurrentIndent);
-                a.WriteAscii("P: ");
-                WriteAsciiString(name);
-                a.WriteAscii(", ");
-                WriteAsciiString(type1);
-                a.WriteAscii(", ");
-                WriteAsciiString(type2);
-                a.WriteAscii(", ");
-                WriteAsciiString(flags);
-            }
-
-            private void WriteAsciiString(string? value)
-            {
-                var a = AsciiStream!;
-                a.WriteByte((byte)'"');
-                a.WriteUtf8(value);
-                a.WriteByte((byte)'"');
-            }
-
-            private long BeginBinaryNodeHeader(string name, int propCount, out long propStartPos)
-            {
-                var bin = BinaryStream!;
-                long startPos = bin.Position;
-
-                if (_use64Bit)
-                {
-                    Span<byte> hdr = stackalloc byte[24];
-                    hdr.Clear();
-                    BinaryPrimitives.WriteUInt64LittleEndian(hdr.Slice(8, 8), (ulong)propCount);
-                    bin.Write(hdr);
-                }
-                else
-                {
-                    Span<byte> hdr = stackalloc byte[12];
-                    hdr.Clear();
-                    BinaryPrimitives.WriteUInt32LittleEndian(hdr.Slice(4, 4), (uint)propCount);
-                    bin.Write(hdr);
-                }
-
-                if (string.IsNullOrEmpty(name))
-                {
-                    bin.WriteByte(0);
-                }
-                else
-                {
-                    int maxBytes = Encoding.UTF8.GetMaxByteCount(name.Length);
-                    if (maxBytes <= 512)
-                    {
-                        Span<byte> nameBuf = stackalloc byte[512];
-                        int encoded = Encoding.UTF8.GetBytes(name.AsSpan(), nameBuf);
-                        int nameLen = encoded < 255 ? encoded : 255;
-                        bin.WriteByte((byte)nameLen);
-                        bin.Write(nameBuf.Slice(0, nameLen));
-                    }
-                    else
-                    {
-                        byte[] rented = ArrayPool<byte>.Shared.Rent(maxBytes);
-                        try
-                        {
-                            int encoded = Encoding.UTF8.GetBytes(name.AsSpan(), rented);
-                            int nameLen = encoded < 255 ? encoded : 255;
-                            bin.WriteByte((byte)nameLen);
-                            bin.Write(rented.AsSpan(0, nameLen));
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(rented);
-                        }
-                    }
-                }
-
-                propStartPos = bin.Position;
-                return startPos;
-            }
-
-            private void WriteRawInt32(int value)
-            {
-                Span<byte> b = stackalloc byte[4];
-                BinaryPrimitives.WriteInt32LittleEndian(b, value);
-                BinaryStream!.Write(b);
-            }
-
-            private void WriteRawInt64(long value)
-            {
-                Span<byte> b = stackalloc byte[8];
-                BinaryPrimitives.WriteInt64LittleEndian(b, value);
-                BinaryStream!.Write(b);
-            }
-
-            private void WriteRawDouble(double value)
-            {
-                Span<byte> b = stackalloc byte[8];
-                BinaryPrimitives.WriteInt64LittleEndian(b, BitConverter.DoubleToInt64Bits(value));
-                BinaryStream!.Write(b);
-            }
-
-            private void WriteBinaryIntProp(int value)
-            {
-                Span<byte> b = stackalloc byte[5];
-                b[0] = (byte)'I';
-                BinaryPrimitives.WriteInt32LittleEndian(b.Slice(1, 4), value);
-                BinaryStream!.Write(b);
-            }
-
-            private void WriteBinaryLongProp(long value)
-            {
-                Span<byte> b = stackalloc byte[9];
-                b[0] = (byte)'L';
-                BinaryPrimitives.WriteInt64LittleEndian(b.Slice(1, 8), value);
-                BinaryStream!.Write(b);
-            }
-
-            private void WriteBinaryDoubleProp(double value)
-            {
-                Span<byte> b = stackalloc byte[9];
-                b[0] = (byte)'D';
-                BinaryPrimitives.WriteInt64LittleEndian(b.Slice(1, 8), BitConverter.DoubleToInt64Bits(value));
-                BinaryStream!.Write(b);
-            }
-
-            private void WriteBinaryStringProp(string? raw)
-            {
-                var strValue = NormalizeBinaryObjectName(raw ?? string.Empty);
-                int byteLen = Encoding.UTF8.GetByteCount(strValue);
-                var bin = BinaryStream!;
-                Span<byte> hdr = stackalloc byte[5];
-                hdr[0] = (byte)'S';
-                BinaryPrimitives.WriteInt32LittleEndian(hdr.Slice(1, 4), byteLen);
-                bin.Write(hdr);
-
-                if (byteLen > 0)
-                {
-                    if (byteLen <= 512)
-                    {
-                        Span<byte> strBuf = stackalloc byte[byteLen];
-                        Encoding.UTF8.GetBytes(strValue.AsSpan(), strBuf);
-                        bin.Write(strBuf);
-                    }
-                    else
-                    {
-                        byte[] rented = ArrayPool<byte>.Shared.Rent(byteLen);
-                        try
-                        {
-                            Encoding.UTF8.GetBytes(strValue.AsSpan(), rented);
-                            bin.Write(rented.AsSpan(0, byteLen));
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(rented);
-                        }
-                    }
-                }
-            }
-        }
-
-        private ref struct FbxArrayScope
-        {
-            private readonly FbxStreamWriter _owner;
-            private readonly bool _isAscii;
-            private readonly long _nodeStartPos;
-            private readonly long _propStartPos;
-            private readonly long _compLenPatchPos;
-            private readonly long _payloadStartPos;
-            private readonly bool _compressed;
-            private ZLibEncoder? _zlibEncoder;
-            private byte[]? _chunkBuf;
-            private readonly int _chunkCapacity;
-            private int _chunkPos;
-            private int _lineLen;
-            private bool _first;
-            private bool _disposed;
-
-            public FbxArrayScope(
-                FbxStreamWriter owner,
-                bool isAscii,
-                long nodeStartPos,
-                long propStartPos,
-                long compLenPatchPos,
-                long payloadStartPos,
-                bool compressed,
-                ZLibEncoder? zlibEncoder,
-                byte[]? chunkBuf,
-                int initialLineLen)
-            {
-                _owner = owner;
-                _isAscii = isAscii;
-                _nodeStartPos = nodeStartPos;
-                _propStartPos = propStartPos;
-                _compLenPatchPos = compLenPatchPos;
-                _payloadStartPos = payloadStartPos;
-                _compressed = compressed;
-                _zlibEncoder = zlibEncoder;
-                _chunkBuf = chunkBuf;
-                _chunkCapacity = chunkBuf != null ? Math.Min(chunkBuf.Length, ArrayChunkSize) : 0;
-                _chunkPos = 0;
-                _lineLen = initialLineLen;
-                _first = true;
-                _disposed = false;
-            }
-
-            public void WriteDouble(double value)
-            {
-                if (_isAscii)
-                {
-                    WriteAsciiSeparator();
-                    _lineLen += _owner.AsciiStream!.WriteDouble(value);
-                    return;
-                }
-
-                if (_chunkPos + 8 > _chunkCapacity)
-                    FlushBinaryChunk();
-
-                BinaryPrimitives.WriteInt64LittleEndian(_chunkBuf.AsSpan(_chunkPos, 8), BitConverter.DoubleToInt64Bits(value));
-                _chunkPos += 8;
-            }
-
-            public void WriteFloat(float value)
-            {
-                if (_isAscii)
-                {
-                    WriteAsciiSeparator();
-                    _lineLen += _owner.AsciiStream!.WriteFloat(value);
-                    return;
-                }
-
-                if (_chunkPos + 4 > _chunkCapacity)
-                    FlushBinaryChunk();
-
-                BinaryPrimitives.WriteInt32LittleEndian(_chunkBuf.AsSpan(_chunkPos, 4), BitConverter.SingleToInt32Bits(value));
-                _chunkPos += 4;
-            }
-
-            public void WriteInt(int value)
-            {
-                if (_isAscii)
-                {
-                    WriteAsciiSeparator();
-                    _lineLen += _owner.AsciiStream!.WriteInt(value);
-                    return;
-                }
-
-                if (_chunkPos + 4 > _chunkCapacity)
-                    FlushBinaryChunk();
-
-                BinaryPrimitives.WriteInt32LittleEndian(_chunkBuf.AsSpan(_chunkPos, 4), value);
-                _chunkPos += 4;
-            }
-
-            public void WriteLong(long value)
-            {
-                if (_isAscii)
-                {
-                    WriteAsciiSeparator();
-                    _lineLen += _owner.AsciiStream!.WriteLong(value);
-                    return;
-                }
-
-                if (_chunkPos + 8 > _chunkCapacity)
-                    FlushBinaryChunk();
-
-                BinaryPrimitives.WriteInt64LittleEndian(_chunkBuf.AsSpan(_chunkPos, 8), value);
-                _chunkPos += 8;
-            }
-
-            public void WriteFlatVec3(float[]? data, int dataLen, int vertexIndex)
-            {
-                int off = vertexIndex * 3;
-                if (data != null && off + 2 < dataLen)
-                {
-                    WriteDouble(SanitizeFinite(data[off]));
-                    WriteDouble(SanitizeFinite(data[off + 1]));
-                    WriteDouble(SanitizeFinite(data[off + 2]));
-                }
-                else
-                {
-                    WriteDouble(0.0);
-                    WriteDouble(0.0);
-                    WriteDouble(0.0);
-                }
-            }
-
-            public void WriteLegacyVec3(Vector3 v)
-            {
-                WriteDouble(SanitizeFinite(v.X));
-                WriteDouble(SanitizeFinite(v.Y));
-                WriteDouble(SanitizeFinite(v.Z));
-            }
-
-            public void WriteFlatTangentXyz(float[]? tangents, int tanLen, int vertexIndex)
-            {
-                int off = vertexIndex * 4;
-                if (tangents != null && off + 2 < tanLen)
-                {
-                    WriteDouble(SanitizeFinite(tangents[off]));
-                    WriteDouble(SanitizeFinite(tangents[off + 1]));
-                    WriteDouble(SanitizeFinite(tangents[off + 2]));
-                }
-                else
-                {
-                    WriteDouble(0.0);
-                    WriteDouble(0.0);
-                    WriteDouble(0.0);
-                }
-            }
-
-            public void WriteLegacyTangentXyz(Vector4 t)
-            {
-                WriteDouble(SanitizeFinite(t.X));
-                WriteDouble(SanitizeFinite(t.Y));
-                WriteDouble(SanitizeFinite(t.Z));
-            }
-
-            public void WriteFlatBinormal(float[]? normals, int normLen, float[]? tangents, int tanLen, int vertexIndex)
-            {
-                int nOff = vertexIndex * 3;
-                int tOff = vertexIndex * 4;
-                float nx = 0f, ny = 0f, nz = 0f;
-                if (normals != null && nOff + 2 < normLen)
-                {
-                    nx = normals[nOff];
-                    ny = normals[nOff + 1];
-                    nz = normals[nOff + 2];
-                }
-                float tx = 0f, ty = 0f, tz = 0f, twf = 0f;
-                if (tangents != null && tOff + 3 < tanLen)
-                {
-                    tx = tangents[tOff];
-                    ty = tangents[tOff + 1];
-                    tz = tangents[tOff + 2];
-                    twf = tangents[tOff + 3];
-                }
-                WriteBinormalComponents(nx, ny, nz, tx, ty, tz, twf);
-            }
-
-            public void WriteLegacyBinormal(ImportedVertex v)
-            {
-                var n = v.Normal;
-                var t = v.Tangent;
-                WriteBinormalComponents(n.X, n.Y, n.Z, t.X, t.Y, t.Z, t.W);
-            }
-
-            private void WriteBinormalComponents(float nx, float ny, float nz, float tx, float ty, float tz, float twf)
-            {
-                double tw = SanitizeFinite(twf);
-                if (Math.Abs(tw) < 1e-6) tw = 1.0;
-                double bx = ((double)ny * tz - (double)nz * ty) * tw;
-                double by = ((double)nz * tx - (double)nx * tz) * tw;
-                double bz = ((double)nx * ty - (double)ny * tx) * tw;
-                WriteDouble(SanitizeFinite(bx));
-                WriteDouble(SanitizeFinite(by));
-                WriteDouble(SanitizeFinite(bz));
-            }
-
-            public void WriteFlatColor(float[]? colors, int colLen, int vertexIndex)
-            {
-                int off = vertexIndex * 4;
-                if (colors != null && off + 3 < colLen)
-                {
-                    WriteDouble(SanitizeFinite(colors[off]));
-                    WriteDouble(SanitizeFinite(colors[off + 1]));
-                    WriteDouble(SanitizeFinite(colors[off + 2]));
-                    WriteDouble(SanitizeFinite(colors[off + 3]));
-                }
-                else
-                {
-                    WriteDouble(0.0);
-                    WriteDouble(0.0);
-                    WriteDouble(0.0);
-                    WriteDouble(0.0);
-                }
-            }
-
-            public void WriteLegacyColor(Color c)
-            {
-                WriteDouble(SanitizeFinite(c.R));
-                WriteDouble(SanitizeFinite(c.G));
-                WriteDouble(SanitizeFinite(c.B));
-                WriteDouble(SanitizeFinite(c.A));
-            }
-
-            private void WriteAsciiSeparator()
-            {
-                if (!_first)
-                {
-                    var a = _owner.AsciiStream!;
-                    a.WriteByte((byte)',');
-                    _lineLen++;
-                    if (_lineLen >= AsciiArrayMaxLineLength)
-                    {
-                        a.WriteByte((byte)'\n');
-                        _lineLen = 0;
-                    }
-                }
-                _first = false;
-            }
-
-            private void FlushBinaryChunk()
-            {
-                if (_chunkPos <= 0)
-                    return;
-
-                var span = _chunkBuf.AsSpan(0, _chunkPos);
-                if (_compressed)
-                {
-                    CompressChunk(span);
-                }
-                else
-                {
-                    _owner.BinaryStream!.Write(span);
-                }
-                _chunkPos = 0;
-            }
-
-            private void CompressChunk(ReadOnlySpan<byte> source)
-            {
-                var encoder = _zlibEncoder!;
-                var bin = _owner.BinaryStream!;
-                Span<byte> outSpan = _owner.GetZLibOutputBuffer().AsSpan(0, ZlibOutputChunkSize);
-
-                ReadOnlySpan<byte> remaining = source;
-                OperationStatus status;
-                do
-                {
-                    status = encoder.Compress(remaining, outSpan, out int consumed, out int written, isFinalBlock: false);
-                    if (written > 0)
-                    {
-                        bin.Write(outSpan.Slice(0, written));
-                    }
-                    remaining = remaining.Slice(consumed);
-                    if (status == OperationStatus.InvalidData)
-                    {
-                        throw new InvalidDataException("ZLibEncoder returned InvalidData while compressing FBX array.");
-                    }
-                }
-                while (!remaining.IsEmpty || status == OperationStatus.DestinationTooSmall);
-            }
-
-            private void FinishZLibStream()
-            {
-                var encoder = _zlibEncoder!;
-                var bin = _owner.BinaryStream!;
-                Span<byte> outSpan = _owner.GetZLibOutputBuffer().AsSpan(0, ZlibOutputChunkSize);
-
-                while (true)
-                {
-                    OperationStatus status = encoder.Compress(ReadOnlySpan<byte>.Empty, outSpan, out _, out int written, isFinalBlock: true);
-                    if (written > 0)
-                    {
-                        bin.Write(outSpan.Slice(0, written));
-                    }
-                    if (status == OperationStatus.Done)
-                    {
-                        break;
-                    }
-                    if (status != OperationStatus.DestinationTooSmall)
-                    {
-                        throw new InvalidDataException($"Unexpected ZLibEncoder finalization status: {status}.");
-                    }
-                }
-            }
-
-            public void Dispose()
-            {
-                if (_disposed)
-                    return;
-                _disposed = true;
-
-                if (_isAscii)
-                {
-                    var a = _owner.AsciiStream!;
-                    a.WriteByte((byte)'\n');
-                    a.WriteTabs(_owner.CurrentIndent);
-                    a.WriteAscii("}\n");
-                    if (_owner.IsTopLevel)
-                        a.WriteByte((byte)'\n');
-                    return;
-                }
-
-                try
-                {
-                    if (_chunkPos > 0)
-                        FlushBinaryChunk();
-                    if (_compressed && _zlibEncoder != null)
-                        FinishZLibStream();
-                }
-                finally
-                {
-                    if (_chunkBuf != null)
-                    {
-                        ArrayPool<byte>.Shared.Return(_chunkBuf);
-                        _chunkBuf = null;
-                    }
-                    _zlibEncoder = null;
-                }
-
-                if (_compressed)
-                {
-                    long payloadEnd = _owner.BinaryStream!.Position;
-                    int compressedLen = checked((int)(payloadEnd - _payloadStartPos));
-                    _owner.PatchInt32(_compLenPatchPos, compressedLen);
-                }
-
-                long endPos = _owner.BinaryStream!.Position;
-                _owner.PatchBinaryNodeHeader(_nodeStartPos, endPos, endPos - _propStartPos);
-            }
         }
     }
 }
