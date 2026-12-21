@@ -728,7 +728,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         byte[] spv = VulkanDxbcToSpirVTranslator.Translate(prog, VulkanShaderTargetProfile.DefaultVulkan11);
         AssertValidSpirV(spv, expectedExecutionModel: 5u);
         AssertContainsSpirVOpcode(spv, 234u); // OpAtomicIAdd
-        AssertContainsSpirVOpcode(spv, 268u); // OpArrayLength (bufinfo)
+        AssertContainsSpirVOpcode(spv, 68u); // OpArrayLength (bufinfo)
         VerifyVulkanShaderModuleCompilesIfAvailable(spv);
 
         // GLSL
@@ -747,7 +747,7 @@ public sealed class SceneRendererVulkanMdiAndTranslatorTests(ITestOutputHelper o
         // SPIR-V
         byte[] spv = VulkanDxbcToSpirVTranslator.Translate(prog, VulkanShaderTargetProfile.DefaultVulkan11);
         AssertValidSpirV(spv, expectedExecutionModel: 5u);
-        AssertContainsSpirVOpcode(spv, 67u);  // OpImageTexelPointer
+        AssertContainsSpirVOpcode(spv, 60u);  // OpImageTexelPointer
         AssertContainsSpirVOpcode(spv, 234u); // OpAtomicIAdd
         AssertContainsSpirVOpcode(spv, 104u); // OpImageQuerySize
         VerifyVulkanShaderModuleCompilesIfAvailable(spv);

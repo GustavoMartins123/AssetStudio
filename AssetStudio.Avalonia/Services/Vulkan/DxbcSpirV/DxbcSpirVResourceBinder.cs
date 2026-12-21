@@ -133,21 +133,27 @@ internal static class DxbcSpirVResourceBinder
             else
             {
                 (uint dim, uint arrayed, uint ms) = MapImageDimension(ctx, uav.Dimension, isStorage: true);
-                ctx.AddCapability(SpirVCapability.StorageImageExtendedFormats);
-                uint sampledScalar = uav.ReturnType switch
+                bool isAtomicImage = ctx.AtomicUavSlots.Contains(uav.Slot);
+                DxbcReturnType effectiveReturnType = isAtomicImage && uav.ReturnType != DxbcReturnType.SInt
+                    ? DxbcReturnType.UInt
+                    : uav.ReturnType;
+                uint sampledScalar = effectiveReturnType switch
                 {
                     DxbcReturnType.UInt => ctx.TUint,
                     DxbcReturnType.SInt => ctx.TInt,
                     _ => ctx.TFloat
                 };
-                uint imgType = ctx.GetImageType(sampledScalar, dim, depth: 0u, arrayed, ms, sampled: 2u, format: SpirVImageFormat.Unknown);
+                uint format = isAtomicImage
+                    ? (effectiveReturnType == DxbcReturnType.SInt ? SpirVImageFormat.R32i : SpirVImageFormat.R32ui)
+                    : SpirVImageFormat.Unknown;
+                uint imgType = ctx.GetImageType(sampledScalar, dim, depth: 0u, arrayed, ms, sampled: 2u, format: format);
                 uint ptrImg = ctx.GetPointerType(SpirVStorageClass.UniformConstant, imgType);
                 uint varId = ctx.AllocId();
                 SpirVModuleBuilder.Emit(ctx.Types, SpirVOp.Variable, ptrImg, varId, SpirVStorageClass.UniformConstant);
                 ctx.EmitName(varId, $"u{uav.Slot}");
                 ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
                 ctx.Decorate(varId, SpirVDecoration.Binding, binding);
-                ctx.UavResources[uav.Slot] = new DxbcSpirVUavResource(uav.Slot, uav.Dimension, uav.ReturnType, uav.Stride, false, varId, imgType);
+                ctx.UavResources[uav.Slot] = new DxbcSpirVUavResource(uav.Slot, uav.Dimension, effectiveReturnType, uav.Stride, false, varId, imgType);
             }
         }
 
@@ -194,15 +200,16 @@ internal static class DxbcSpirVResourceBinder
         ctx.Decorate(rtArr, SpirVDecoration.ArrayStride, 4u);
         uint ssboStruct = ctx.AllocId();
         SpirVModuleBuilder.Emit(ctx.Types, SpirVOp.TypeStruct, ssboStruct, rtArr);
-        ctx.Decorate(ssboStruct, SpirVDecoration.BufferBlock);
+        ctx.Decorate(ssboStruct, ctx.SsboBlockDecoration);
         ctx.MemberDecorate(ssboStruct, 0u, SpirVDecoration.Offset, 0u);
         if (nonWritable)
         {
             ctx.MemberDecorate(ssboStruct, 0u, SpirVDecoration.NonWritable);
         }
-        uint ptrSsbo = ctx.GetPointerType(SpirVStorageClass.Uniform, ssboStruct);
+        uint storageClass = ctx.SsboStorageClass;
+        uint ptrSsbo = ctx.GetPointerType(storageClass, ssboStruct);
         uint varId = ctx.AllocId();
-        SpirVModuleBuilder.Emit(ctx.Types, SpirVOp.Variable, ptrSsbo, varId, SpirVStorageClass.Uniform);
+        SpirVModuleBuilder.Emit(ctx.Types, SpirVOp.Variable, ptrSsbo, varId, storageClass);
         ctx.EmitName(varId, name);
         ctx.Decorate(varId, SpirVDecoration.DescriptorSet, 0u);
         ctx.Decorate(varId, SpirVDecoration.Binding, binding);

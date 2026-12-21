@@ -13,12 +13,6 @@ internal sealed class DxbcSpirVBufferEmitter(
     DxbcSpirVTranslationContext ctx,
     DxbcSpirVOperandCodec codec)
 {
-    /// <summary>
-    /// Preserves the exact SPIR-V opcode value (268) emitted for buffer length queries
-    /// (<c>bufinfo</c> / SSBO <c>resinfo</c>) for strict binary compatibility with existing baselines and tests.
-    /// </summary>
-    internal const uint LegacyOpArrayLength = 268u;
-
     private readonly DxbcSpirVTranslationContext _ctx = ctx;
     private readonly DxbcSpirVOperandCodec _codec = codec;
 
@@ -44,7 +38,7 @@ internal sealed class DxbcSpirVBufferEmitter(
             if (c > 0) SpirVModuleBuilder.Emit(body, SpirVOp.IAdd, ctx.TUint, wIdx, wordBase, ctx.ConstU32(c));
             uint ptr = ctx.AllocId();
             if (isWorkgroup) SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, ctx.TPtrWgUint, ptr, varId, wIdx);
-            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, ctx.TPtrUnifUint, ptr, varId, ctx.CInt0, wIdx);
+            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, ctx.TPtrSsboUint, ptr, varId, ctx.CInt0, wIdx);
             uint v = ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.Load, ctx.TUint, v, ptr);
             words[(int)c] = v;
@@ -132,7 +126,7 @@ internal sealed class DxbcSpirVBufferEmitter(
         }
 
         uint wordLen = _ctx.AllocId();
-        SpirVModuleBuilder.Emit(body, LegacyOpArrayLength, _ctx.TUint, wordLen, varId, 0u);
+        SpirVModuleBuilder.Emit(body, SpirVOp.ArrayLength, _ctx.TUint, wordLen, varId, 0u);
         uint x, y = _ctx.CUint0;
         if (dim == DxbcResourceDimension.StructuredBuffer)
         {
@@ -174,7 +168,7 @@ internal sealed class DxbcSpirVBufferEmitter(
             if (srcComp > 0) SpirVModuleBuilder.Emit(body, SpirVOp.IAdd, _ctx.TUint, wIdx, wordBase, _ctx.ConstU32(srcComp));
             uint ptr = _ctx.AllocId();
             if (isWg) SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrWgUint, ptr, varId, wIdx);
-            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, varId, _ctx.CInt0, wIdx);
+            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, varId, _ctx.CInt0, wIdx);
             uint v = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, ptr);
             words[(int)c] = v;
@@ -201,7 +195,7 @@ internal sealed class DxbcSpirVBufferEmitter(
             if (outIdx > 0) SpirVModuleBuilder.Emit(body, SpirVOp.IAdd, _ctx.TUint, wIdx, wordBase, _ctx.ConstU32(outIdx));
             uint ptr = _ctx.AllocId();
             if (isWg) SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrWgUint, ptr, varId, wIdx);
-            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, varId, _ctx.CInt0, wIdx);
+            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, varId, _ctx.CInt0, wIdx);
             uint elem = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, elem, valU, c);
             SpirVModuleBuilder.Emit(body, SpirVOp.Store, ptr, elem);
@@ -225,7 +219,7 @@ internal sealed class DxbcSpirVBufferEmitter(
             if (srcComp > 0) SpirVModuleBuilder.Emit(body, SpirVOp.IAdd, _ctx.TUint, wIdx, wordBase, _ctx.ConstU32(srcComp));
             uint ptr = _ctx.AllocId();
             if (isWg) SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrWgUint, ptr, varId, wIdx);
-            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, varId, _ctx.CInt0, wIdx);
+            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, varId, _ctx.CInt0, wIdx);
             uint v = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, ptr);
             words[(int)c] = v;
@@ -251,7 +245,7 @@ internal sealed class DxbcSpirVBufferEmitter(
             if (outIdx > 0) SpirVModuleBuilder.Emit(body, SpirVOp.IAdd, _ctx.TUint, wIdx, wordBase, _ctx.ConstU32(outIdx));
             uint ptr = _ctx.AllocId();
             if (isWg) SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrWgUint, ptr, varId, wIdx);
-            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, varId, _ctx.CInt0, wIdx);
+            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, varId, _ctx.CInt0, wIdx);
             uint elem = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.CompositeExtract, _ctx.TUint, elem, valU, c);
             SpirVModuleBuilder.Emit(body, SpirVOp.Store, ptr, elem);
@@ -271,7 +265,7 @@ internal sealed class DxbcSpirVBufferEmitter(
         {
             uint elemIdx = _codec.LoadScalarUint(inst.Operands[1]);
             uint ptr = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
+            SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
             uint word = _ctx.AllocId();
             SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, word, ptr);
             uint uv4 = _ctx.AllocId();
@@ -308,7 +302,7 @@ internal sealed class DxbcSpirVBufferEmitter(
             uint elemIdx = _codec.LoadScalarUint(inst.Operands[1]);
             uint valU = _codec.LoadScalarUint(inst.Operands[2]);
             uint ptr = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
+            SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, uav.VarId, _ctx.CInt0, elemIdx);
             SpirVModuleBuilder.Emit(body, SpirVOp.Store, ptr, valU);
             return;
         }

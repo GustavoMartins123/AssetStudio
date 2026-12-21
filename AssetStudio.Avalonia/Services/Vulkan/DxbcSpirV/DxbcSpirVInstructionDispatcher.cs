@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using AssetStudio.Avalonia.Services.Dxbc;
 using AssetStudio.Avalonia.Services.SpirV;
 
@@ -57,10 +58,142 @@ internal sealed class DxbcSpirVInstructionDispatcher
         _controlFlow.EmitSubroutinesAndMainBody(tFn, EmitInstruction);
 
         uint execModel = DxbcSpirVStageIoEmitter.GetExecutionModel(_ctx.Program.Stage);
-        _ctx.Builder.EmitEntryPoint(execModel, mainFn, "main", _ctx.InterfaceVars);
+        var entryPointInterfaces = BuildEntryPointInterfaces();
+        _ctx.Builder.EmitEntryPoint(execModel, mainFn, "main", entryPointInterfaces);
         DxbcSpirVStageIoEmitter.EmitStageExecutionModes(_ctx, mainFn);
 
         return _ctx.Builder.BuildBytes(_ctx.TVoid, mainFn, tFn);
+    }
+
+    private List<uint> BuildEntryPointInterfaces()
+    {
+        var seen = new HashSet<uint>();
+        var interfaces = new List<uint>(_ctx.InterfaceVars.Count);
+        foreach (uint varId in _ctx.InterfaceVars)
+        {
+            if (seen.Add(varId))
+            {
+                interfaces.Add(varId);
+            }
+        }
+
+        if (_ctx.Builder.Version < SpirVConstants.Version14)
+        {
+            return interfaces;
+        }
+
+        var globalVarOrder = new List<uint>();
+        var globalVarSet = new HashSet<uint>();
+        var types = _ctx.Types;
+        int cursor = 0;
+        while (cursor < types.Count)
+        {
+            uint header = types[cursor];
+            int len = (int)(header >> 16);
+            uint opcode = header & 0xFFFFu;
+            if (opcode == SpirVOp.Variable && len >= 4 && types[cursor + 3] != SpirVStorageClass.Function)
+            {
+                uint varId = types[cursor + 2];
+                if (globalVarSet.Add(varId))
+                {
+                    globalVarOrder.Add(varId);
+                }
+            }
+            cursor += len;
+        }
+
+        var usedGlobals = new HashSet<uint>();
+        ScanUsedGlobalVariables(_ctx.FuncBody, globalVarSet, usedGlobals);
+        ScanUsedGlobalVariables(_ctx.SubroutineWords, globalVarSet, usedGlobals);
+
+        foreach (uint varId in globalVarOrder)
+        {
+            if (usedGlobals.Contains(varId) && seen.Add(varId))
+            {
+                interfaces.Add(varId);
+            }
+        }
+
+        return interfaces;
+    }
+
+    private static void ScanUsedGlobalVariables(List<uint> words, HashSet<uint> globalVarSet, HashSet<uint> usedGlobals)
+    {
+        int cursor = 0;
+        while (cursor < words.Count)
+        {
+            uint header = words[cursor];
+            int len = (int)(header >> 16);
+            uint opcode = header & 0xFFFFu;
+            switch (opcode)
+            {
+                case SpirVOp.Load:
+                case SpirVOp.AccessChain:
+                case SpirVOp.InBoundsAccessChain:
+                case SpirVOp.PtrAccessChain:
+                case SpirVOp.InBoundsPtrAccessChain:
+                case SpirVOp.ArrayLength:
+                case SpirVOp.ImageTexelPointer:
+                case SpirVOp.CopyObject:
+                case SpirVOp.AtomicLoad:
+                case SpirVOp.AtomicExchange:
+                case SpirVOp.AtomicCompareExchange:
+                case SpirVOp.AtomicCompareExchangeWeak:
+                case SpirVOp.AtomicIIncrement:
+                case SpirVOp.AtomicIDecrement:
+                case SpirVOp.AtomicIAdd:
+                case SpirVOp.AtomicISub:
+                case SpirVOp.AtomicSMin:
+                case SpirVOp.AtomicUMin:
+                case SpirVOp.AtomicSMax:
+                case SpirVOp.AtomicUMax:
+                case SpirVOp.AtomicAnd:
+                case SpirVOp.AtomicOr:
+                case SpirVOp.AtomicXor:
+                    if (len > 3 && globalVarSet.Contains(words[cursor + 3]))
+                    {
+                        usedGlobals.Add(words[cursor + 3]);
+                    }
+                    break;
+                case SpirVOp.Store:
+                case SpirVOp.AtomicStore:
+                case SpirVOp.LifetimeStart:
+                case SpirVOp.LifetimeStop:
+                    if (len > 1 && globalVarSet.Contains(words[cursor + 1]))
+                    {
+                        usedGlobals.Add(words[cursor + 1]);
+                    }
+                    break;
+                case SpirVOp.CopyMemory:
+                case SpirVOp.CopyMemorySized:
+                    if (len > 1 && globalVarSet.Contains(words[cursor + 1])) usedGlobals.Add(words[cursor + 1]);
+                    if (len > 2 && globalVarSet.Contains(words[cursor + 2])) usedGlobals.Add(words[cursor + 2]);
+                    break;
+                case SpirVOp.ExtInst:
+                    for (int i = cursor + 5; i < cursor + len; i++)
+                    {
+                        if (globalVarSet.Contains(words[i])) usedGlobals.Add(words[i]);
+                    }
+                    break;
+                case SpirVOp.FunctionCall:
+                    for (int i = cursor + 4; i < cursor + len; i++)
+                    {
+                        if (globalVarSet.Contains(words[i])) usedGlobals.Add(words[i]);
+                    }
+                    break;
+                case SpirVOp.Select:
+                    if (len > 4 && globalVarSet.Contains(words[cursor + 4])) usedGlobals.Add(words[cursor + 4]);
+                    if (len > 5 && globalVarSet.Contains(words[cursor + 5])) usedGlobals.Add(words[cursor + 5]);
+                    break;
+                case SpirVOp.Phi:
+                    for (int i = cursor + 3; i < cursor + len; i += 2)
+                    {
+                        if (globalVarSet.Contains(words[i])) usedGlobals.Add(words[i]);
+                    }
+                    break;
+            }
+            cursor += len;
+        }
     }
 
     private void EmitInstruction(DxbcInstruction inst)

@@ -375,6 +375,10 @@ internal static class DxbcSpirVStageIoEmitter
                             ctx.AddCapability(SpirVCapability.ShaderViewportIndexLayerEXT);
                         }
                     }
+                    else
+                    {
+                        ctx.AddCapability(SpirVCapability.MultiViewport);
+                    }
                     uint ptrOutInt = ctx.GetPointerType(SpirVStorageClass.Output, ctx.TInt);
                     ctx.OutViewportVar = ctx.AllocId();
                     SpirVModuleBuilder.Emit(ctx.Types, SpirVOp.Variable, ptrOutInt, ctx.OutViewportVar, SpirVStorageClass.Output);
@@ -604,6 +608,7 @@ internal static class DxbcSpirVStageIoEmitter
                     ctx.HsOutPerVertexArrayVar = ctx.AllocId();
                     SpirVModuleBuilder.Emit(ctx.Types, SpirVOp.Variable, pvOutPtrArr, ctx.HsOutPerVertexArrayVar, SpirVStorageClass.Output);
                     ctx.InterfaceVars.Add(ctx.HsOutPerVertexArrayVar);
+                    ctx.VsPositionShadowVar = ctx.AllocShadowVec4();
                 }
                 ctx.HsOutPositionReg = elem.Register;
                 continue;
@@ -714,7 +719,9 @@ internal static class DxbcSpirVStageIoEmitter
             {
                 if (ctx.PsSampleIdVar == 0)
                 {
+                    ctx.AddCapability(SpirVCapability.SampleRateShading);
                     ctx.PsSampleIdVar = DeclareBuiltInInput(ctx, ctx.TUint, SpirVBuiltIn.SampleId);
+                    ctx.Decorate(ctx.PsSampleIdVar, SpirVDecoration.Flat);
                 }
                 ctx.PsSampleIdReg = elem.Register;
                 continue;
@@ -723,7 +730,9 @@ internal static class DxbcSpirVStageIoEmitter
             {
                 if (ctx.PsPrimIdVar == 0)
                 {
+                    ctx.AddCapability(SpirVCapability.Geometry);
                     ctx.PsPrimIdVar = DeclareBuiltInInput(ctx, ctx.TUint, SpirVBuiltIn.PrimitiveId);
+                    ctx.Decorate(ctx.PsPrimIdVar, SpirVDecoration.Flat);
                 }
                 ctx.PsPrimIdReg = elem.Register;
                 continue;
@@ -767,6 +776,7 @@ internal static class DxbcSpirVStageIoEmitter
                 }
                 if (interp is DxbcInterpolationMode.LinearSample or DxbcInterpolationMode.LinearNoPerspectiveSample)
                 {
+                    ctx.AddCapability(SpirVCapability.SampleRateShading);
                     ctx.Decorate(varId, SpirVDecoration.Sample);
                 }
             }

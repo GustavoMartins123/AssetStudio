@@ -73,7 +73,7 @@ internal sealed class DxbcSpirVTranslationContext
     internal uint TBvec4, TIvec2, TIvec3, TIvec4, TUvec2, TUvec3, TUvec4;
     internal uint TVec2, TVec3, TVec4;
     internal uint TPtrFuncVec4;
-    internal uint TPtrPrivVec4, TPtrUnifVec4, TPtrUnifUint, TPtrWgUint;
+    internal uint TPtrPrivVec4, TPtrUnifVec4, TPtrWgUint;
     internal uint TSampler, TPtrUnifSampler;
 
     internal uint CFloat0, CFloat1, CVec4Zero, CVec4One;
@@ -89,6 +89,7 @@ internal sealed class DxbcSpirVTranslationContext
     internal Dictionary<int, DxbcSpirVUavResource> UavResources { get; } = new();
     internal Dictionary<int, uint> UavCounterVars { get; } = new();
     internal HashSet<int> CounterUavSlots { get; } = new();
+    internal HashSet<int> AtomicUavSlots { get; } = new();
     internal Dictionary<int, DxbcSpirVTgsmInfo> TgsmVars { get; } = new();
     internal uint IcbVar;
     internal uint SamplePosTableVar;
@@ -169,6 +170,13 @@ internal sealed class DxbcSpirVTranslationContext
     internal uint TempStorageClass => HasSubroutines ? SpirVStorageClass.Private : SpirVStorageClass.Function;
     internal uint TempPtrVec4Type => HasSubroutines ? TPtrPrivVec4 : TPtrFuncVec4;
     internal List<uint> TempVarTarget => HasSubroutines ? Builder.Types : Builder.FunctionVars;
+    internal uint SsboStorageClass => Builder.Version >= SpirVConstants.Version14
+        ? SpirVStorageClass.StorageBuffer
+        : SpirVStorageClass.Uniform;
+    internal uint SsboBlockDecoration => Builder.Version >= SpirVConstants.Version14
+        ? SpirVDecoration.Block
+        : SpirVDecoration.BufferBlock;
+    internal uint TPtrSsboUint => GetPointerType(SsboStorageClass, TUint);
 
     internal uint AllocId() => Builder.AllocId();
     internal void AddCapability(uint cap) => Builder.AddCapability(cap);
@@ -218,7 +226,6 @@ internal sealed class DxbcSpirVTranslationContext
         TPtrFuncVec4 = GetPointerType(SpirVStorageClass.Function, TVec4);
         TPtrPrivVec4 = GetPointerType(SpirVStorageClass.Private, TVec4);
         TPtrUnifVec4 = GetPointerType(SpirVStorageClass.Uniform, TVec4);
-        TPtrUnifUint = GetPointerType(SpirVStorageClass.Uniform, TUint);
         TPtrWgUint = GetPointerType(SpirVStorageClass.Workgroup, TUint);
 
         TSampler = Builder.GetSamplerType();

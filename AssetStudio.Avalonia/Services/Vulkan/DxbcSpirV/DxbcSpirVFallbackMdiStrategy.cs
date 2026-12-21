@@ -157,7 +157,7 @@ internal sealed class DxbcSpirVFallbackMdiStrategy(bool bindless)
             uint wordAddr = ctx.AllocId();
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.IAdd, ctx.TUint, wordAddr, drawBase, ctx.ConstU32(texWordOff));
             uint idxPtr = ctx.AllocId();
-            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.AccessChain, ctx.TPtrUnifUint, idxPtr, MdiDrawDataSsboVar, ctx.CInt0, wordAddr);
+            SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.AccessChain, ctx.TPtrSsboUint, idxPtr, MdiDrawDataSsboVar, ctx.CInt0, wordAddr);
             uint texIdx = ctx.AllocId();
             SpirVModuleBuilder.Emit(ctx.FuncBody, SpirVOp.Load, ctx.TUint, texIdx, idxPtr);
             ctx.Decorate(texIdx, SpirVDecoration.NonUniform);

@@ -12,22 +12,6 @@ internal sealed class DxbcSpirVComputeEmitter(
     DxbcSpirVOperandCodec codec,
     DxbcSpirVBufferEmitter bufferEmitter)
 {
-    /// <summary>
-    /// Preserves the exact SPIR-V opcode value (67) emitted for typed storage image atomic pointers
-    /// for strict binary compatibility with existing baselines and tests.
-    /// </summary>
-    internal const uint LegacyOpImageTexelPointer = 67u;
-
-    // Preserve exact pre-refactor atomic opcode numbers emitted for DXBC atomics to maintain
-    // strict binary equivalence against recorded baselines.
-    private const uint LegacyAtomicIMin = 237u;
-    private const uint LegacyAtomicUMin = 238u;
-    private const uint LegacyAtomicIMax = 239u;
-    private const uint LegacyAtomicUMax = 240u;
-    private const uint LegacyAtomicAnd = 241u;
-    private const uint LegacyAtomicOr = 242u;
-    private const uint LegacyAtomicXor = 243u;
-
     private readonly DxbcSpirVTranslationContext _ctx = ctx;
     private readonly DxbcSpirVOperandCodec _codec = codec;
     private readonly DxbcSpirVBufferEmitter _bufferEmitter = bufferEmitter;
@@ -35,16 +19,21 @@ internal sealed class DxbcSpirVComputeEmitter(
     internal void EmitSync(DxbcInstruction inst)
     {
         bool groupSync = (inst.Controls & 1u) != 0;
-        uint memSemantics = SpirVMemorySemantics.AcquireRelease;
+        uint memSemantics = SpirVMemorySemantics.None;
         if ((inst.Controls & 2u) != 0) memSemantics |= SpirVMemorySemantics.WorkgroupMemory;
         if ((inst.Controls & 0xCu) != 0) memSemantics |= SpirVMemorySemantics.UniformMemory | SpirVMemorySemantics.ImageMemory;
+        if (memSemantics != SpirVMemorySemantics.None)
+        {
+            memSemantics |= SpirVMemorySemantics.AcquireRelease;
+        }
+        uint memScope = (inst.Controls & 8u) != 0 ? SpirVScope.Device : SpirVScope.Workgroup;
         if (groupSync)
         {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ControlBarrier, _ctx.ConstU32(SpirVScope.Workgroup), _ctx.ConstU32(SpirVScope.Workgroup), _ctx.ConstU32(memSemantics));
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ControlBarrier, _ctx.ConstU32(SpirVScope.Workgroup), _ctx.ConstU32(memScope), _ctx.ConstU32(memSemantics));
         }
-        else
+        else if (memSemantics != SpirVMemorySemantics.None)
         {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.MemoryBarrier, _ctx.ConstU32(SpirVScope.Device), _ctx.ConstU32(memSemantics));
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.MemoryBarrier, _ctx.ConstU32(memScope), _ctx.ConstU32(memSemantics));
         }
     }
 
@@ -59,7 +48,7 @@ internal sealed class DxbcSpirVComputeEmitter(
                 $"DXBC {(isAlloc ? "imm_atomic_alloc" : "imm_atomic_consume")} references UAV u{slot} without counter binding.");
         }
         uint ptr = _ctx.AllocId();
-        SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, cntVar, _ctx.CInt0, _ctx.CUint0);
+        SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, cntVar, _ctx.CInt0, _ctx.CUint0);
         uint scope = _ctx.ConstU32(SpirVScope.Device);
         uint semantics = _ctx.ConstU32(SpirVMemorySemantics.None);
         uint res = _ctx.AllocId();
@@ -110,7 +99,7 @@ internal sealed class DxbcSpirVComputeEmitter(
             scalarType = imgUav.ReturnType == DxbcReturnType.SInt ? _ctx.TInt : _ctx.TUint;
             uint ptrImgScalar = _ctx.GetPointerType(SpirVStorageClass.Image, scalarType);
             ptr = _ctx.AllocId();
-            SpirVModuleBuilder.Emit(body, LegacyOpImageTexelPointer, ptrImgScalar, ptr, imgUav.VarId, c, _ctx.CInt0);
+            SpirVModuleBuilder.Emit(body, SpirVOp.ImageTexelPointer, ptrImgScalar, ptr, imgUav.VarId, c, _ctx.CInt0);
             scope = _ctx.ConstU32(SpirVScope.Device);
         }
         else
@@ -159,7 +148,7 @@ internal sealed class DxbcSpirVComputeEmitter(
 
             ptr = _ctx.AllocId();
             if (isWg) SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrWgUint, ptr, varId, wordAddr);
-            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, varId, _ctx.CInt0, wordAddr);
+            else SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, varId, _ctx.CInt0, wordAddr);
             scope = _ctx.ConstU32(isWg ? SpirVScope.Workgroup : SpirVScope.Device);
         }
 
@@ -177,13 +166,13 @@ internal sealed class DxbcSpirVComputeEmitter(
             uint spirvOp = inst.Opcode switch
             {
                 DxbcOpcode.AtomicIAdd or DxbcOpcode.ImmAtomicIAdd => SpirVOp.AtomicIAdd,
-                DxbcOpcode.AtomicAnd or DxbcOpcode.ImmAtomicAnd => LegacyAtomicAnd,
-                DxbcOpcode.AtomicOr or DxbcOpcode.ImmAtomicOr => LegacyAtomicOr,
-                DxbcOpcode.AtomicXor or DxbcOpcode.ImmAtomicXor => LegacyAtomicXor,
-                DxbcOpcode.AtomicUMin or DxbcOpcode.ImmAtomicUMin => LegacyAtomicUMin,
-                DxbcOpcode.AtomicUMax or DxbcOpcode.ImmAtomicUMax => LegacyAtomicUMax,
-                DxbcOpcode.AtomicIMin or DxbcOpcode.ImmAtomicIMin => LegacyAtomicIMin,
-                DxbcOpcode.AtomicIMax or DxbcOpcode.ImmAtomicIMax => LegacyAtomicIMax,
+                DxbcOpcode.AtomicAnd or DxbcOpcode.ImmAtomicAnd => SpirVOp.AtomicAnd,
+                DxbcOpcode.AtomicOr or DxbcOpcode.ImmAtomicOr => SpirVOp.AtomicOr,
+                DxbcOpcode.AtomicXor or DxbcOpcode.ImmAtomicXor => SpirVOp.AtomicXor,
+                DxbcOpcode.AtomicUMin or DxbcOpcode.ImmAtomicUMin => SpirVOp.AtomicUMin,
+                DxbcOpcode.AtomicUMax or DxbcOpcode.ImmAtomicUMax => SpirVOp.AtomicUMax,
+                DxbcOpcode.AtomicIMin or DxbcOpcode.ImmAtomicIMin => SpirVOp.AtomicSMin,
+                DxbcOpcode.AtomicIMax or DxbcOpcode.ImmAtomicIMax => SpirVOp.AtomicSMax,
                 DxbcOpcode.ImmAtomicExch => SpirVOp.AtomicExchange,
                 _ => throw SpirVTranslationDiagnostics.UnsupportedOpcode(_ctx.StageName, "DXBC", inst.Opcode.ToString())
             };

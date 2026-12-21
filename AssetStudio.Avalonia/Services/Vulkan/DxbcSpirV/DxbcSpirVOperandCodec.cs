@@ -188,7 +188,23 @@ internal sealed class DxbcSpirVOperandCodec(DxbcSpirVTranslationContext ctx)
             case DxbcOperandType.InputPrimitiveId:
             {
                 uint primVar = _ctx.StagePrimIdVar != 0 ? _ctx.StagePrimIdVar : _ctx.PsPrimIdVar;
-                if (primVar == 0) primVar = DxbcSpirVStageIoEmitter.DeclareBuiltInInput(_ctx, _ctx.TUint, SpirVBuiltIn.PrimitiveId);
+                if (primVar == 0)
+                {
+                    if (_ctx.Program.Stage == DxbcShaderStage.Pixel)
+                    {
+                        _ctx.AddCapability(SpirVCapability.Geometry);
+                    }
+                    primVar = DxbcSpirVStageIoEmitter.DeclareBuiltInInput(_ctx, _ctx.TUint, SpirVBuiltIn.PrimitiveId);
+                    if (_ctx.Program.Stage == DxbcShaderStage.Pixel)
+                    {
+                        _ctx.Decorate(primVar, SpirVDecoration.Flat);
+                        _ctx.PsPrimIdVar = primVar;
+                    }
+                    else
+                    {
+                        _ctx.StagePrimIdVar = primVar;
+                    }
+                }
                 uint v = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, v, primVar);
                 return PlaceScalarUintAtComponent(v, 0u);

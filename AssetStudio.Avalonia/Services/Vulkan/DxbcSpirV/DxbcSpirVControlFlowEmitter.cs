@@ -501,7 +501,7 @@ internal sealed class DxbcSpirVControlFlowEmitter(
 
         if (patchPhases.Count > 0)
         {
-            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ControlBarrier, _ctx.ConstU32(SpirVScope.Workgroup), _ctx.ConstU32(SpirVScope.Workgroup), _ctx.ConstU32(SpirVMemorySemantics.None));
+            SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.ControlBarrier, _ctx.ConstU32(SpirVScope.Workgroup), _ctx.ConstU32(SpirVScope.Invocation), _ctx.ConstU32(SpirVMemorySemantics.None));
             uint invId = _ctx.AllocId();
             SpirVModuleBuilder.Emit(_ctx.FuncBody, SpirVOp.Load, _ctx.TUint, invId, _ctx.HsInvocationIdVar);
             uint isZero = _ctx.AllocId();

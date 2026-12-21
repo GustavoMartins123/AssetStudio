@@ -110,7 +110,7 @@ internal sealed unsafe class VulkanSpirVReflector(
                 case SpirVOp.ExecutionMode when wordCount >= 4:
                 {
                     uint mode = words[pos + 2];
-                    if (mode == 1u)
+                    if (mode == SpirVExecutionMode.OutputVertices)
                     {
                         outputVertices = (int)words[pos + 3];
                     }

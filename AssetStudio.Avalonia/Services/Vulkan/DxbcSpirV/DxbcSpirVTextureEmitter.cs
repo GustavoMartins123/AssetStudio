@@ -135,9 +135,14 @@ internal sealed class DxbcSpirVTextureEmitter(
         uint combined = _ctx.AllocId();
         SpirVModuleBuilder.Emit(body, SpirVOp.SampledImage, srv.SampledImageTypeId, combined, img, samp);
 
+        if (hasPo)
+        {
+            _ctx.AddCapability(SpirVCapability.ImageGatherExtended);
+        }
         uint coordFull = _codec.LoadFloat4(inst.Operands[1]);
         uint coord = ExtractCoordVector(coordFull, srv.Dimension);
         uint res = _ctx.AllocId();
+        uint finalRes;
         if (isCmp)
         {
             uint drefVec = _codec.LoadFloat4(inst.Operands[sampIdx + 1]);
@@ -153,23 +158,26 @@ internal sealed class DxbcSpirVTextureEmitter(
             {
                 SpirVModuleBuilder.Emit(body, SpirVOp.ImageDrefGather, _ctx.TVec4, res, combined, coord, dref);
             }
+            finalRes = res;
         }
         else
         {
+            uint gatherType = _codec.GetImageVec4Type(srv.ReturnType);
             uint comp = _ctx.ConstU32(inst.Operands[resIdx].SwizzleX);
             if (hasPo)
             {
                 uint off = _codec.LoadInt4(inst.Operands[2]);
                 uint off2 = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(body, SpirVOp.VectorShuffle, _ctx.TIvec2, off2, off, off, 0u, 1u);
-                SpirVModuleBuilder.Emit(body, SpirVOp.ImageGather, _ctx.TVec4, res, combined, coord, comp, SpirVImageOperands.Offset, off2);
+                SpirVModuleBuilder.Emit(body, SpirVOp.ImageGather, gatherType, res, combined, coord, comp, SpirVImageOperands.Offset, off2);
             }
             else
             {
-                SpirVModuleBuilder.Emit(body, SpirVOp.ImageGather, _ctx.TVec4, res, combined, coord, comp);
+                SpirVModuleBuilder.Emit(body, SpirVOp.ImageGather, gatherType, res, combined, coord, comp);
             }
+            finalRes = _codec.NormalizeImageResultToFloat4(res, srv.ReturnType);
         }
-        _codec.StoreFloat4(inst.Operands[0], res, inst.Saturate);
+        _codec.StoreFloat4(inst.Operands[0], finalRes, inst.Saturate);
     }
 
     internal void EmitLd(DxbcInstruction inst)
@@ -186,7 +194,7 @@ internal sealed class DxbcSpirVTextureEmitter(
             {
                 // Scalar typed Buffer<uint> / Buffer<int>: 1 32-bit word per element.
                 uint ptr = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrUnifUint, ptr, srv.VarId, _ctx.CInt0, idx);
+                SpirVModuleBuilder.Emit(body, SpirVOp.AccessChain, _ctx.TPtrSsboUint, ptr, srv.VarId, _ctx.CInt0, idx);
                 uint word = _ctx.AllocId();
                 SpirVModuleBuilder.Emit(body, SpirVOp.Load, _ctx.TUint, word, ptr);
                 uint uv4 = _ctx.AllocId();
@@ -254,7 +262,7 @@ internal sealed class DxbcSpirVTextureEmitter(
             if (uav.IsBufferSsbo)
             {
                 uint wordLen = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, DxbcSpirVBufferEmitter.LegacyOpArrayLength, _ctx.TUint, wordLen, uav.VarId, 0u);
+                SpirVModuleBuilder.Emit(body, SpirVOp.ArrayLength, _ctx.TUint, wordLen, uav.VarId, 0u);
                 uint strideWords = Math.Max(1u, uav.Stride / 4u);
                 w = strideWords > 1u ? DxbcSpirVBufferEmitter.EmitUDivConst(_ctx, wordLen, strideWords) : wordLen;
                 levels = _ctx.CUint0;
@@ -273,7 +281,7 @@ internal sealed class DxbcSpirVTextureEmitter(
             if (srv.IsBufferSsbo)
             {
                 uint wordLen = _ctx.AllocId();
-                SpirVModuleBuilder.Emit(body, DxbcSpirVBufferEmitter.LegacyOpArrayLength, _ctx.TUint, wordLen, srv.VarId, 0u);
+                SpirVModuleBuilder.Emit(body, SpirVOp.ArrayLength, _ctx.TUint, wordLen, srv.VarId, 0u);
                 uint strideWords = Math.Max(1u, srv.Stride / 4u);
                 w = strideWords > 1u ? DxbcSpirVBufferEmitter.EmitUDivConst(_ctx, wordLen, strideWords) : wordLen;
                 levels = _ctx.CUint0;

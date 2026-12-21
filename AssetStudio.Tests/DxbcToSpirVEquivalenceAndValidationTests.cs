@@ -11,6 +11,7 @@ using System.Text;
 using AssetStudio;
 using AssetStudio.Avalonia.Services;
 using AssetStudio.Avalonia.Services.Dxbc;
+using AssetStudio.Avalonia.Services.Pipelines;
 using AssetStudio.Avalonia.Services.SpirV;
 using AssetStudio.Avalonia.Services.Vulkan;
 using Xunit;
@@ -93,6 +94,71 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         byte[] compact2 = VulkanDxbcToSpirVTranslator.BuildCompactVisibleIndirectDrawsSpirV();
         Assert.True(compact1.AsSpan().SequenceEqual(compact2));
         ValidateAndReflectSpirV(compact1, DxbcShaderStage.Compute, defaultProfile.MaxSpirVVersion, reflector, "BuildCompactVisibleIndirectDrawsSpirV");
+
+        // All 11 precompiled SM5 DXBC blobs from SceneRendererVulkanMdiAndTranslatorTests.
+        var precompiledProfile11 = defaultProfile with
+        {
+            SupportsGeometryShader = true,
+            SupportsTessellationShader = true,
+            SupportsFragmentStoresAndAtomics = true,
+            SupportsShaderOutputLayer = true
+        };
+        var precompiledProfile12 = precompiledProfile11 with
+        {
+            TargetApiVersion = VulkanApi.VK_API_VERSION_1_2,
+            MaxSpirVVersion = SpirVConstants.Version15
+        };
+        var precompiledFields = typeof(SceneRendererVulkanMdiAndTranslatorTests)
+            .GetFields(BindingFlags.NonPublic | BindingFlags.Static)
+            .Where(static f => f.FieldType == typeof(byte[]) && f.Name.EndsWith("Dxbc", StringComparison.Ordinal))
+            .OrderBy(static f => f.Name, StringComparer.Ordinal)
+            .ToArray();
+        Assert.Equal(11, precompiledFields.Length);
+
+        foreach (var field in precompiledFields)
+        {
+            byte[] dxbcBytes = Assert.IsType<byte[]>(field.GetValue(null));
+            var prog = DxbcParser.Parse(dxbcBytes);
+            byte[] spv11 = VulkanDxbcToSpirVTranslator.Translate(prog, precompiledProfile11);
+            var refl11 = ValidateAndReflectSpirV(spv11, prog.Stage, precompiledProfile11.MaxSpirVVersion, reflector, $"Precompiled/{field.Name}/v11");
+            if (field.Name is "GsTriangleDxbc" or "HsTriangleDxbc")
+            {
+                Assert.Equal(3, refl11.OutputVertices);
+            }
+
+            byte[] spv12 = VulkanDxbcToSpirVTranslator.Translate(prog, precompiledProfile12);
+            ValidateAndReflectSpirV(spv12, prog.Stage, precompiledProfile12.MaxSpirVVersion, reflector, $"Precompiled/{field.Name}/v12");
+        }
+
+        // All additional embedded production DXBC shaders (WalkAvatar, AdvancedPostFx, HdrpDeferredLighting, UrpDeferredLighting).
+        Type[] additionalShaderHolders =
+        [
+            typeof(WalkAvatarBuiltinShaders),
+            typeof(AdvancedPostFxShaders),
+            typeof(HdrpDeferredLighting),
+            typeof(UrpDeferredLighting)
+        ];
+        int additionalValidated = 0;
+        foreach (var holder in additionalShaderHolders)
+        {
+            var byteFields = holder
+                .GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                .Where(static f => f.FieldType == typeof(byte[]))
+                .OrderBy(static f => f.Name, StringComparer.Ordinal);
+            foreach (var field in byteFields)
+            {
+                byte[] dxbcBytes = Assert.IsType<byte[]>(field.GetValue(null));
+                if (dxbcBytes.Length < 4 || dxbcBytes[0] != (byte)'D' || dxbcBytes[1] != (byte)'X' || dxbcBytes[2] != (byte)'B' || dxbcBytes[3] != (byte)'C')
+                {
+                    continue;
+                }
+                var prog = DxbcParser.Parse(dxbcBytes);
+                byte[] spv = VulkanDxbcToSpirVTranslator.Translate(prog, defaultProfile);
+                ValidateAndReflectSpirV(spv, prog.Stage, defaultProfile.MaxSpirVVersion, reflector, $"{holder.Name}/{field.Name}");
+                additionalValidated++;
+            }
+        }
+        Assert.Equal(25, additionalValidated);
     }
 
     [Fact]
@@ -258,9 +324,9 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         // Pixel shader: Texture ops (Sample, SampleL, SampleB, SampleD, SampleC, SampleCLz, Gather4, Gather4C, Gather4Po, Gather4PoC, Ld, LdMs, ResInfo, SampleInfo, SamplePos, EvalCentroid, EvalSampleIndex, EvalSnapped, Lod).
         byte[] psTexDxbc = BuildComprehensiveTextureOpsPixelDxbc();
         byte[] psTexSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(psTexDxbc), profile);
-        // Exercises preserved legacy Gather4Po/Gather4PoC without ImageGatherExtended capability.
-        ValidateAndReflectSpirV(psTexSpv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "SyntheticPsTextureOps", expectExternalSpirVVal: false);
+        ValidateAndReflectSpirV(psTexSpv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "SyntheticPsTextureOps");
         var texOps = DecodeSpirVInstructions(psTexSpv);
+        Assert.Contains(texOps, static i => i.Opcode == SpirVOp.Capability && i.Words.Length >= 2 && i.Words[1] == SpirVCapability.ImageGatherExtended);
         Assert.Contains(texOps, static i => i.Opcode == SpirVOp.ImageSampleImplicitLod);
         Assert.Contains(texOps, static i => i.Opcode == SpirVOp.ImageSampleExplicitLod);
         Assert.Contains(texOps, static i => i.Opcode == SpirVOp.ImageSampleDrefImplicitLod);
@@ -275,16 +341,19 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         // Compute shader: Buffer ops (LdRaw/StoreRaw/LdStructured/StoreStructured/LdUavTyped/StoreUavTyped/BufInfo) + Sync + Atomics + TGSM + Append/Consume counters.
         byte[] csAllDxbc = BuildComprehensiveBuffersAtomicsTgsmComputeDxbc();
         byte[] csAllSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(csAllDxbc), profile);
-        // Exercises preserved legacy DXBC opcodes (LegacyOpArrayLength=268u, LegacyOpImageTexelPointer=67u, LegacyAtomic* 237..243).
-        var csRefl = ValidateAndReflectSpirV(csAllSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticCsBuffersAtomics", expectExternalSpirVVal: false);
+        var csRefl = ValidateAndReflectSpirV(csAllSpv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "SyntheticCsBuffersAtomics");
         var csOps = DecodeSpirVInstructions(csAllSpv);
-        Assert.Contains(csOps, static i => i.Opcode == AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV.DxbcSpirVBufferEmitter.LegacyOpArrayLength || i.Opcode == SpirVOp.ArrayLength);
+        Assert.Contains(csOps, static i => i.Opcode == SpirVOp.ArrayLength);
+        Assert.Contains(csOps, static i => i.Opcode == SpirVOp.ImageTexelPointer);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.ImageRead);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.ImageWrite);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.ControlBarrier);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.MemoryBarrier);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.AtomicIAdd);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.AtomicISub);
+        Assert.Contains(csOps, static i => i.Opcode == SpirVOp.AtomicAnd);
+        Assert.Contains(csOps, static i => i.Opcode == SpirVOp.AtomicOr);
+        Assert.Contains(csOps, static i => i.Opcode == SpirVOp.AtomicXor);
         Assert.Contains(csOps, static i => i.Opcode == SpirVOp.AtomicCompareExchange);
         Assert.Contains(csRefl.DescriptorBindings, static b => b.Name == "u2_counter");
 
@@ -295,7 +364,8 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
 
         byte[] gsDxbc = BuildGeometryTriangleDxbc();
         byte[] gsSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(gsDxbc), profile);
-        ValidateAndReflectSpirV(gsSpv, DxbcShaderStage.Geometry, profile.MaxSpirVVersion, reflector, "SyntheticGsTriangle");
+        var gsRefl = ValidateAndReflectSpirV(gsSpv, DxbcShaderStage.Geometry, profile.MaxSpirVVersion, reflector, "SyntheticGsTriangle");
+        Assert.Equal(3, gsRefl.OutputVertices);
         var gsOps = DecodeSpirVInstructions(gsSpv);
         Assert.Contains(gsOps, static i => i.Opcode == SpirVOp.ExecutionMode && i.Words.Length >= 4 && i.Words[2] == SpirVExecutionMode.OutputVertices && i.Words[3] == 3u);
         Assert.Contains(gsOps, static i => i.Opcode == SpirVOp.EmitVertex);
@@ -303,13 +373,335 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
 
         byte[] hsDxbc = BuildHullTriangleDxbc();
         byte[] hsSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(hsDxbc), profile);
-        ValidateAndReflectSpirV(hsSpv, DxbcShaderStage.Hull, profile.MaxSpirVVersion, reflector, "SyntheticHsTriangle");
+        var hsRefl = ValidateAndReflectSpirV(hsSpv, DxbcShaderStage.Hull, profile.MaxSpirVVersion, reflector, "SyntheticHsTriangle");
+        Assert.Equal(3, hsRefl.OutputVertices);
         var hsOps = DecodeSpirVInstructions(hsSpv);
         Assert.Contains(hsOps, static i => i.Opcode == SpirVOp.ExecutionMode && i.Words.Length >= 4 && i.Words[2] == SpirVExecutionMode.OutputVertices && i.Words[3] == 3u);
 
         byte[] dsDxbc = BuildDomainTriangleDxbc();
         byte[] dsSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(dsDxbc), profile);
         ValidateAndReflectSpirV(dsSpv, DxbcShaderStage.Domain, profile.MaxSpirVVersion, reflector, "SyntheticDsTriangle");
+    }
+
+    [Fact]
+    public void DxbcSpecFixes_AllAtomicOpcodesArrayLengthAndTypedImageTexelPointer_PassRealSpirVVal()
+    {
+        var reflector = CreatePermissiveReflector();
+        var profile = VulkanShaderTargetProfile.DefaultVulkan11;
+
+        var body = new List<uint>();
+        EmitInst(body, DxbcOpcode.DclTemps, 0, 4u);
+        EmitInst(body, DxbcOpcode.DclThreadGroup, 0, 8u, 1u, 1u);
+        EmitInst(body, DxbcOpcode.DclResourceStructured, 0, OpSimple(DxbcOperandType.Resource, 0), 16u);
+        EmitInst(body, DxbcOpcode.DclUavRaw, 0, OpSimple(DxbcOperandType.UnorderedAccessView, 0));
+        EmitInst(body, DxbcOpcode.DclUavTyped, (uint)DxbcResourceDimension.Texture2D, OpSimple(DxbcOperandType.UnorderedAccessView, 1), 0x4444u); // uint -> R32ui
+        EmitInst(body, DxbcOpcode.DclUavTyped, (uint)DxbcResourceDimension.Texture2D, OpSimple(DxbcOperandType.UnorderedAccessView, 2), 0x3333u); // sint -> R32i
+        EmitInst(body, DxbcOpcode.DclUavTyped, (uint)DxbcResourceDimension.Texture2D, OpSimple(DxbcOperandType.UnorderedAccessView, 3), 0x5555u); // float -> Unknown
+        EmitInst(body, DxbcOpcode.DclTgsmRaw, 0, OpSimple(DxbcOperandType.ThreadGroupSharedMemory, 0), 64u);
+
+        // OpArrayLength (68) via both BufInfo and SSBO ResInfo.
+        EmitInst(body, DxbcOpcode.BufInfo, 0, OpReg(DxbcOperandType.Temp, 0, 0x1), OpSrc(DxbcOperandType.Resource, 0));
+        EmitInst(body, DxbcOpcode.ResInfo, 2u, OpReg(DxbcOperandType.Temp, 0, 0x2), OpImm1(0u), OpSrc(DxbcOperandType.UnorderedAccessView, 0));
+
+        // All 7 corrected atomic opcodes + IAdd + Exch + CmpExch across SSBO, TGSM, R32ui, and R32i.
+        EmitInst(body, DxbcOpcode.AtomicIAdd, 0, OpSimple(DxbcOperandType.UnorderedAccessView, 0), OpImm4(0, 0, 0, 0), OpImm1(1u));
+        EmitInst(body, DxbcOpcode.AtomicIMin, 0, OpSimple(DxbcOperandType.UnorderedAccessView, 0), OpImm4(4, 0, 0, 0), OpImm1(2u));
+        EmitInst(body, DxbcOpcode.AtomicUMin, 0, OpSimple(DxbcOperandType.UnorderedAccessView, 0), OpImm4(8, 0, 0, 0), OpImm1(3u));
+        EmitInst(body, DxbcOpcode.AtomicIMax, 0, OpSimple(DxbcOperandType.UnorderedAccessView, 0), OpImm4(12, 0, 0, 0), OpImm1(4u));
+        EmitInst(body, DxbcOpcode.AtomicUMax, 0, OpSimple(DxbcOperandType.UnorderedAccessView, 0), OpImm4(16, 0, 0, 0), OpImm1(5u));
+        EmitInst(body, DxbcOpcode.AtomicAnd, 0, OpSimple(DxbcOperandType.ThreadGroupSharedMemory, 0), OpImm4(0, 0, 0, 0), OpImm1(0xFFu));
+        EmitInst(body, DxbcOpcode.AtomicOr, 0, OpSimple(DxbcOperandType.ThreadGroupSharedMemory, 0), OpImm4(4, 0, 0, 0), OpImm1(0x10u));
+        EmitInst(body, DxbcOpcode.AtomicXor, 0, OpSimple(DxbcOperandType.ThreadGroupSharedMemory, 0), OpImm4(8, 0, 0, 0), OpImm1(0x0Fu));
+        EmitInst(body, DxbcOpcode.ImmAtomicIMin, 0, OpReg(DxbcOperandType.Temp, 1, 0x1), OpSimple(DxbcOperandType.UnorderedAccessView, 2), OpImm4(0, 0, 0, 0), OpImm1(unchecked((uint)-5)));
+        EmitInst(body, DxbcOpcode.ImmAtomicIMax, 0, OpReg(DxbcOperandType.Temp, 1, 0x2), OpSimple(DxbcOperandType.UnorderedAccessView, 2), OpImm4(1, 0, 0, 0), OpImm1(7u));
+        EmitInst(body, DxbcOpcode.ImmAtomicUMin, 0, OpReg(DxbcOperandType.Temp, 1, 0x4), OpSimple(DxbcOperandType.UnorderedAccessView, 1), OpImm4(0, 0, 0, 0), OpImm1(9u));
+        EmitInst(body, DxbcOpcode.ImmAtomicUMax, 0, OpReg(DxbcOperandType.Temp, 1, 0x8), OpSimple(DxbcOperandType.UnorderedAccessView, 1), OpImm4(1, 0, 0, 0), OpImm1(11u));
+        EmitInst(body, DxbcOpcode.ImmAtomicAnd, 0, OpReg(DxbcOperandType.Temp, 2, 0x1), OpSimple(DxbcOperandType.UnorderedAccessView, 1), OpImm4(2, 0, 0, 0), OpImm1(0xFFu));
+        EmitInst(body, DxbcOpcode.ImmAtomicOr, 0, OpReg(DxbcOperandType.Temp, 2, 0x2), OpSimple(DxbcOperandType.UnorderedAccessView, 1), OpImm4(3, 0, 0, 0), OpImm1(1u));
+        EmitInst(body, DxbcOpcode.ImmAtomicXor, 0, OpReg(DxbcOperandType.Temp, 2, 0x4), OpSimple(DxbcOperandType.UnorderedAccessView, 1), OpImm4(4, 0, 0, 0), OpImm1(2u));
+        EmitInst(body, DxbcOpcode.ImmAtomicExch, 0, OpReg(DxbcOperandType.Temp, 2, 0x8), OpSimple(DxbcOperandType.UnorderedAccessView, 1), OpImm4(5, 0, 0, 0), OpImm1(3u));
+        EmitInst(body, DxbcOpcode.ImmAtomicCmpExch, 0, OpReg(DxbcOperandType.Temp, 3, 0x1), OpSimple(DxbcOperandType.UnorderedAccessView, 1), OpImm4(6, 0, 0, 0), OpImm1(0u), OpImm1(1u));
+
+        // Non-atomic storage image u3 read + write keeps Unknown format with WithoutFormat capabilities.
+        EmitInst(body, DxbcOpcode.LdUavTyped, 0, OpReg(DxbcOperandType.Temp, 3, 0xF), OpImm4(0, 0, 0, 0), OpSrc(DxbcOperandType.UnorderedAccessView, 3));
+        EmitInst(body, DxbcOpcode.StoreUavTyped, 0, OpReg(DxbcOperandType.UnorderedAccessView, 3, 0xF), OpImm4(0, 0, 0, 0), OpSrc(DxbcOperandType.Temp, 3));
+
+        // Exercise all DXBC sync control combinations (t, g, g_t, ugroup, uglobal, uglobal_t, g_t_uglobal).
+        foreach (uint syncFlags in new uint[] { 1u, 2u, 3u, 4u, 8u, 9u, 11u })
+        {
+            EmitInst(body, DxbcOpcode.Sync, syncFlags);
+        }
+        EmitInst(body, DxbcOpcode.Ret, 0);
+
+        byte[] dxbc = Assemble(DxbcShaderStage.Compute, 5, 0, [], [], body);
+        byte[] spv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(dxbc), profile);
+        ValidateAndReflectSpirV(spv, DxbcShaderStage.Compute, profile.MaxSpirVVersion, reflector, "AllAtomicsAndTypedImagesCs");
+
+        var ops = DecodeSpirVInstructions(spv);
+        Assert.Equal(2, ops.Count(static i => i.Opcode == SpirVOp.ArrayLength));
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.ImageTexelPointer);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicSMin);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicUMin);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicSMax);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicUMax);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicAnd);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicOr);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicXor);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicExchange);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.AtomicCompareExchange);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.TypeImage && i.Words.Length >= 9 && i.Words[7] == 2u && i.Words[8] == SpirVImageFormat.R32ui);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.TypeImage && i.Words.Length >= 9 && i.Words[7] == 2u && i.Words[8] == SpirVImageFormat.R32i);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.TypeImage && i.Words.Length >= 9 && i.Words[7] == 2u && i.Words[8] == SpirVImageFormat.Unknown);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.Capability && i.Words[1] == SpirVCapability.StorageImageReadWithoutFormat);
+        Assert.Contains(ops, static i => i.Opcode == SpirVOp.Capability && i.Words[1] == SpirVCapability.StorageImageWriteWithoutFormat);
+        Assert.DoesNotContain(ops, static i => i.Opcode == SpirVOp.Capability && i.Words[1] == SpirVCapability.StorageImageExtendedFormats);
+    }
+
+    [Fact]
+    public void DxbcSpecFixes_HullSvPositionWriteFlushPassthroughAndReflectorOutputVertices_PassRealSpirVVal()
+    {
+        var reflector = CreatePermissiveReflector();
+        var profile = VulkanShaderTargetProfile.DefaultVulkan11 with { SupportsTessellationShader = true };
+
+        // 1) Passthrough Hull shader (no HsControlPointPhase): verifies SV_Position is actually copied and stored to HsOutPerVertexArrayVar.
+        byte[] passthroughHs = BuildHullTriangleDxbc();
+        byte[] passthroughSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(passthroughHs), profile);
+        var ptRefl = ValidateAndReflectSpirV(passthroughSpv, DxbcShaderStage.Hull, profile.MaxSpirVVersion, reflector, "HullPassthroughSvPosition");
+        Assert.Equal(3, ptRefl.OutputVertices);
+        AssertStoresToOutputPositionPerVertexArray(passthroughSpv);
+
+        // 2) Explicit HsControlPointPhase writing SV_Position + TEXCOORD0, plus HsForkPhase reading vocp and emitting tess factors + patch constant.
+        var inputs = new List<SigSpec>
+        {
+            new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+            new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0xF)
+        };
+        var outputs = new List<SigSpec>
+        {
+            new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+            new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0xF)
+        };
+        var patchConstants = new List<SigSpec>
+        {
+            new("SV_TessFactor", 0, DxbcSystemValue.FinalTriEdgeTessFactor, DxbcComponentType.Float32, 0, 0x1),
+            new("SV_TessFactor", 1, DxbcSystemValue.FinalTriEdgeTessFactor, DxbcComponentType.Float32, 1, 0x1),
+            new("SV_TessFactor", 2, DxbcSystemValue.FinalTriEdgeTessFactor, DxbcComponentType.Float32, 2, 0x1),
+            new("SV_InsideTessFactor", 0, DxbcSystemValue.FinalTriInsideTessFactor, DxbcComponentType.Float32, 3, 0x1),
+            new("TEXCOORD", 1, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 4, 0xF)
+        };
+        var body = new List<uint>();
+        EmitInst(body, DxbcOpcode.HsDecls, 0);
+        EmitInst(body, DxbcOpcode.DclInputControlPointCount, 3u);
+        EmitInst(body, DxbcOpcode.DclOutputControlPointCount, 3u);
+        EmitInst(body, DxbcOpcode.DclTessDomain, (uint)DxbcTessellatorDomain.Triangle);
+        EmitInst(body, DxbcOpcode.DclTessPartitioning, (uint)DxbcTessellatorPartitioning.Integer);
+        EmitInst(body, DxbcOpcode.DclTessOutputPrimitive, (uint)DxbcTessellatorOutputPrimitive.TriangleCw);
+        EmitInst(body, DxbcOpcode.HsControlPointPhase, 0);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 0, 0xF), (uint)DxbcSystemValue.Position);
+        EmitInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 1, 0xF));
+        EmitInst(body, DxbcOpcode.Add, 0, OpReg(DxbcOperandType.Output, 0, 0xF), OpInputCp(0, 0), OpImm4(0, 0, 0, BitConverter.SingleToUInt32Bits(1.0f)));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 1, 0xF), OpInputCp(0, 1));
+        EmitInst(body, DxbcOpcode.Ret, 0);
+        EmitInst(body, DxbcOpcode.HsForkPhase, 0);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 0, 0x1), (uint)DxbcSystemValue.FinalTriEdgeTessFactor);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 1, 0x1), (uint)DxbcSystemValue.FinalTriEdgeTessFactor);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 2, 0x1), (uint)DxbcSystemValue.FinalTriEdgeTessFactor);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 3, 0x1), (uint)DxbcSystemValue.FinalTriInsideTessFactor);
+        EmitInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 4, 0xF));
+        uint twoF = BitConverter.SingleToUInt32Bits(2.0f);
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0x1), OpImm1(twoF));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 1, 0x1), OpImm1(twoF));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 2, 0x1), OpImm1(twoF));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 3, 0x1), OpImm1(twoF));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 4, 0xF), OpOutputCp(0, 0));
+        EmitInst(body, DxbcOpcode.Ret, 0);
+
+        byte[] explicitHs = Assemble(DxbcShaderStage.Hull, 5, 0, inputs, outputs, body, patchConstants);
+        byte[] explicitSpv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(explicitHs), profile);
+        var expRefl = ValidateAndReflectSpirV(explicitSpv, DxbcShaderStage.Hull, profile.MaxSpirVVersion, reflector, "HullExplicitCpSvPosition");
+        Assert.Equal(3, expRefl.OutputVertices);
+        AssertStoresToOutputPositionPerVertexArray(explicitSpv);
+    }
+
+    [Fact]
+    public void DxbcSpecFixes_Gather4PoCDepthTextureAndSampleRateShadingCapabilities_PassRealSpirVVal()
+    {
+        var reflector = CreatePermissiveReflector();
+        var profile = VulkanShaderTargetProfile.DefaultVulkan11;
+
+        // 1) Pixel shader using ONLY Gather4PoC on t0 (must inspect inst.Operands[3], mark t0 as depth=2, and emit ImageGatherExtended).
+        {
+            var inputs = new List<SigSpec>
+            {
+                new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+                new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0xF)
+            };
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.Texture2D, OpSimple(DxbcOperandType.Resource, 0), 0x5555u);
+            EmitInst(body, DxbcOpcode.DclSampler, 1u, OpSimple(DxbcOperandType.Sampler, 0));
+            EmitInst(body, DxbcOpcode.DclInputPs, (uint)DxbcInterpolationMode.Linear, OpReg(DxbcOperandType.Input, 1, 0xF));
+            EmitInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 0, 0xF));
+            EmitInst(body, DxbcOpcode.Gather4PoC, 0, OpReg(DxbcOperandType.Output, 0, 0xF), OpSrc(DxbcOperandType.Input, 1), OpImm4(1u, unchecked((uint)-1), 0u, 0u), OpSrc(DxbcOperandType.Resource, 0), OpSimple(DxbcOperandType.Sampler, 0), OpImm1(BitConverter.SingleToUInt32Bits(0.5f)));
+            EmitInst(body, DxbcOpcode.Ret, 0);
+
+            byte[] spv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body)), profile);
+            ValidateAndReflectSpirV(spv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "Gather4PoCOnlyPs");
+            var ops = DecodeSpirVInstructions(spv);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.Capability && i.Words[1] == SpirVCapability.ImageGatherExtended);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.TypeImage && i.Words.Length >= 9 && i.Words[4] == 2u);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.ImageDrefGather);
+        }
+
+        // 2) Pixel shader reading SV_SampleIndex (BuiltIn SampleId -> SampleRateShading capability).
+        {
+            var inputs = new List<SigSpec>
+            {
+                new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+                new("SV_SampleIndex", 0, DxbcSystemValue.SampleIndex, DxbcComponentType.UInt32, 1, 0x1)
+            };
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclTemps, 0, 1u);
+            EmitInst(body, DxbcOpcode.DclInputPsSgv, 0, OpReg(DxbcOperandType.Input, 1, 0x1), (uint)DxbcSystemValue.SampleIndex);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 0, 0xF));
+            EmitInst(body, DxbcOpcode.UtoF, 0, OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Input, 1, 0));
+            EmitInst(body, DxbcOpcode.Ret, 0);
+
+            byte[] spv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body)), profile);
+            ValidateAndReflectSpirV(spv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "SampleIdPs");
+            var ops = DecodeSpirVInstructions(spv);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.Capability && i.Words[1] == SpirVCapability.SampleRateShading);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.Decorate && i.Words.Length >= 4 && i.Words[2] == SpirVDecoration.BuiltIn && i.Words[3] == SpirVBuiltIn.SampleId);
+        }
+
+        // 3) Pixel shader with LinearSample interpolation (Decoration Sample -> SampleRateShading capability).
+        {
+            var inputs = new List<SigSpec>
+            {
+                new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+                new("TEXCOORD", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 1, 0xF)
+            };
+            var outputs = new List<SigSpec> { new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF) };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclInputPs, (uint)DxbcInterpolationMode.LinearSample, OpReg(DxbcOperandType.Input, 1, 0xF));
+            EmitInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 0, 0xF));
+            EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0xF), OpSrc(DxbcOperandType.Input, 1));
+            EmitInst(body, DxbcOpcode.Ret, 0);
+
+            byte[] spv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body)), profile);
+            ValidateAndReflectSpirV(spv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "LinearSampleInterpPs");
+            var ops = DecodeSpirVInstructions(spv);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.Capability && i.Words[1] == SpirVCapability.SampleRateShading);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.Decorate && i.Words.Length >= 3 && i.Words[2] == SpirVDecoration.Sample);
+        }
+
+        // 4) Pixel shader reading SV_PrimitiveID (BuiltIn PrimitiveId -> Flat + Geometry capability), SV_IsFrontFace, and writing SV_Depth.
+        {
+            var inputs = new List<SigSpec>
+            {
+                new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+                new("SV_PrimitiveID", 0, DxbcSystemValue.PrimitiveId, DxbcComponentType.UInt32, 1, 0x1),
+                new("SV_IsFrontFace", 0, DxbcSystemValue.IsFrontFace, DxbcComponentType.UInt32, 2, 0x1)
+            };
+            var outputs = new List<SigSpec>
+            {
+                new("SV_Target", 0, DxbcSystemValue.Target, DxbcComponentType.Float32, 0, 0xF),
+                new("SV_Depth", 0, DxbcSystemValue.Depth, DxbcComponentType.Float32, 1, 0x1)
+            };
+            var body = new List<uint>();
+            EmitInst(body, DxbcOpcode.DclTemps, 0, 2u);
+            EmitInst(body, DxbcOpcode.DclInputPsSgv, 0, OpReg(DxbcOperandType.Input, 1, 0x1), (uint)DxbcSystemValue.PrimitiveId);
+            EmitInst(body, DxbcOpcode.DclInputPsSgv, 0, OpReg(DxbcOperandType.Input, 2, 0x1), (uint)DxbcSystemValue.IsFrontFace);
+            EmitInst(body, DxbcOpcode.DclOutput, 0, OpReg(DxbcOperandType.Output, 0, 0xF));
+            uint[] outDepthOp = [0u | ((uint)DxbcOperandType.OutputDepth << 12)];
+            EmitInst(body, DxbcOpcode.DclOutput, 0, outDepthOp);
+            EmitInst(body, DxbcOpcode.UtoF, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrcSelect(DxbcOperandType.Input, 1, 0));
+            EmitInst(body, DxbcOpcode.MovC, 0, OpReg(DxbcOperandType.Output, 0, 0xF), OpSrcSelect(DxbcOperandType.Input, 2, 0), OpSrc(DxbcOperandType.Temp, 0), OpImm4(0u, 0u, 0u, 0u));
+            EmitInst(body, DxbcOpcode.Mov, 0, outDepthOp, OpImm1(BitConverter.SingleToUInt32Bits(0.5f)));
+            EmitInst(body, DxbcOpcode.Ret, 0);
+
+            byte[] spv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(Assemble(DxbcShaderStage.Pixel, 5, 0, inputs, outputs, body)), profile);
+            ValidateAndReflectSpirV(spv, DxbcShaderStage.Pixel, profile.MaxSpirVVersion, reflector, "PrimitiveIdFrontFaceDepthPs");
+            var ops = DecodeSpirVInstructions(spv);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.Capability && i.Words[1] == SpirVCapability.Geometry);
+            Assert.Contains(ops, static i => i.Opcode == SpirVOp.ExecutionMode && i.Words.Length >= 3 && i.Words[2] == SpirVExecutionMode.DepthReplacing);
+        }
+    }
+
+    [Fact]
+    public void DxbcSpecFixes_SpirV15EntryPointIncludesAllStaticallyUsedGlobalVariables_PassesRealSpirVVal()
+    {
+        var reflector = CreatePermissiveReflector();
+        var profile12 = VulkanShaderTargetProfile.DefaultVulkan11 with
+        {
+            TargetApiVersion = VulkanApi.VK_API_VERSION_1_2,
+            MaxSpirVVersion = SpirVConstants.Version15,
+            SupportsShaderOutputLayer = true
+        };
+
+        var inputs = new List<SigSpec>
+        {
+            new("POSITION", 0, DxbcSystemValue.Undefined, DxbcComponentType.Float32, 0, 0xF),
+            new("SV_InstanceID", 0, DxbcSystemValue.InstanceId, DxbcComponentType.UInt32, 1, 0x1)
+        };
+        var outputs = new List<SigSpec>
+        {
+            new("SV_Position", 0, DxbcSystemValue.Position, DxbcComponentType.Float32, 0, 0xF),
+            new("SV_RenderTargetArrayIndex", 0, DxbcSystemValue.RenderTargetArrayIndex, DxbcComponentType.UInt32, 1, 0x1),
+            new("SV_ViewportArrayIndex", 0, DxbcSystemValue.ViewportArrayIndex, DxbcComponentType.UInt32, 2, 0x1)
+        };
+
+        var body = new List<uint>();
+        EmitInst(body, DxbcOpcode.DclTemps, 0, 2u);
+        EmitInst(body, DxbcOpcode.DclConstantBuffer, 0, OpCbSrc(0, 1));
+        EmitInst(body, DxbcOpcode.DclResourceRaw, 0, OpSimple(DxbcOperandType.Resource, 0));
+        EmitInst(body, DxbcOpcode.DclResource, (uint)DxbcResourceDimension.Texture2D, OpSimple(DxbcOperandType.Resource, 1), 0x5555u);
+        EmitInst(body, DxbcOpcode.DclSampler, 0u, OpSimple(DxbcOperandType.Sampler, 0));
+        EmitInst(body, DxbcOpcode.DclInput, 0, OpReg(DxbcOperandType.Input, 0, 0xF));
+        EmitInst(body, DxbcOpcode.DclInputSgv, 0, OpReg(DxbcOperandType.Input, 1, 0x1), (uint)DxbcSystemValue.InstanceId);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 0, 0xF), (uint)DxbcSystemValue.Position);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 1, 0x1), (uint)DxbcSystemValue.RenderTargetArrayIndex);
+        EmitInst(body, DxbcOpcode.DclOutputSiv, 0, OpReg(DxbcOperandType.Output, 2, 0x1), (uint)DxbcSystemValue.ViewportArrayIndex);
+
+        // Read CB (Uniform), SRV raw buffer (Uniform), SRV texture + sampler (UniformConstant), and call subroutine (Private temps).
+        EmitInst(body, DxbcOpcode.Add, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrc(DxbcOperandType.Input, 0), OpCbSrc(0, 0));
+        EmitInst(body, DxbcOpcode.LdRaw, 0, OpReg(DxbcOperandType.Temp, 1, 0xF), OpImm1(0u), OpSrc(DxbcOperandType.Resource, 0));
+        EmitInst(body, DxbcOpcode.Add, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrc(DxbcOperandType.Temp, 0), OpSrc(DxbcOperandType.Temp, 1));
+        EmitInst(body, DxbcOpcode.SampleL, 0, OpReg(DxbcOperandType.Temp, 1, 0xF), OpSrc(DxbcOperandType.Temp, 0), OpSrc(DxbcOperandType.Resource, 1), OpSimple(DxbcOperandType.Sampler, 0), OpImm1(0u));
+        EmitInst(body, DxbcOpcode.Add, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrc(DxbcOperandType.Temp, 0), OpSrc(DxbcOperandType.Temp, 1));
+        EmitInst(body, DxbcOpcode.Call, 0, OpSimple(DxbcOperandType.Label, 0));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 0, 0xF), OpSrc(DxbcOperandType.Temp, 0));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 1, 0x1), OpSrcSelect(DxbcOperandType.Input, 1, 0));
+        EmitInst(body, DxbcOpcode.Mov, 0, OpReg(DxbcOperandType.Output, 2, 0x1), OpSrcSelect(DxbcOperandType.Input, 1, 0));
+        EmitInst(body, DxbcOpcode.Ret, 0);
+
+        EmitInst(body, DxbcOpcode.Label, 0, OpSimple(DxbcOperandType.Label, 0));
+        EmitInst(body, DxbcOpcode.Add, 0, OpReg(DxbcOperandType.Temp, 0, 0xF), OpSrc(DxbcOperandType.Temp, 0), OpImm4(BitConverter.SingleToUInt32Bits(1.0f), 0, 0, 0));
+        EmitInst(body, DxbcOpcode.Ret, 0);
+
+        byte[] spv = VulkanDxbcToSpirVTranslator.Translate(DxbcParser.Parse(Assemble(DxbcShaderStage.Vertex, 5, 0, inputs, outputs, body)), profile12);
+        ValidateAndReflectSpirV(spv, DxbcShaderStage.Vertex, profile12.MaxSpirVVersion, reflector, "SpirV15GlobalInterfacesVs");
+
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(spv.AsSpan(4, 4));
+        Assert.Equal(SpirVConstants.Version15, version);
+
+        var ops = DecodeSpirVInstructions(spv);
+        var varStorageClass = ops
+            .Where(static i => i.Opcode == SpirVOp.Variable && i.Words.Length >= 4)
+            .ToDictionary(static i => i.Words[2], static i => i.Words[3]);
+        var ep = ops.Single(static i => i.Opcode == SpirVOp.EntryPoint);
+        SpirVBinaryValidator.TryDecodeSpirVString(ep.Words.AsSpan(3), requireNulTermination: true, out _, out int nameWords);
+        uint[] epInterfaceIds = ep.Words.AsSpan(3 + nameWords).ToArray();
+        Assert.Equal(epInterfaceIds.Length, epInterfaceIds.Distinct().Count());
+
+        var epClasses = epInterfaceIds.Select(id => varStorageClass[id]).ToHashSet();
+        Assert.Contains(SpirVStorageClass.Input, epClasses);
+        Assert.Contains(SpirVStorageClass.Output, epClasses);
+        Assert.Contains(SpirVStorageClass.Uniform, epClasses);
+        Assert.Contains(SpirVStorageClass.StorageBuffer, epClasses);
+        Assert.Contains(SpirVStorageClass.UniformConstant, epClasses);
+        Assert.Contains(SpirVStorageClass.Private, epClasses);
     }
 
     [Fact]
@@ -440,8 +832,7 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         DxbcShaderStage stage,
         uint maxSpirVVersion,
         VulkanSpirVReflector reflector,
-        string label,
-        bool expectExternalSpirVVal = true)
+        string label)
     {
         uint execModel = stage switch
         {
@@ -468,33 +859,26 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
         var refl = reflector.ReflectSpirV(spirv, programKind, runtimeTextureCount: 1024);
         Assert.Contains(refl.EntryPoints, ep => ep.Name == "main" && ep.ExecutionModel == execModel);
 
-        if (expectExternalSpirVVal)
+        // Verify emitted SPIR-V never contains legacy corrupt opcodes (268u, 67u, 243u) or unguarded gather offsets.
+        var emittedOps = DecodeSpirVInstructions(spirv);
+        bool hasImageGatherExtended = validation.Capabilities.Contains(SpirVCapability.ImageGatherExtended);
+        foreach (var (op, words) in emittedOps)
         {
-            // Verify spec-clean shaders do not emit known preserved legacy DXBC SPIR-V quirks.
-            var emittedOps = DecodeSpirVInstructions(spirv);
-            bool hasImageGatherExtended = validation.Capabilities.Contains(SpirVCapability.ImageGatherExtended);
-            foreach (var (op, words) in emittedOps)
+            Assert.True(
+                op != 268u && op != SpirVOp.PtrAccessChain && op != 243u,
+                $"{label}: DXBC shader unexpectedly emitted invalid opcode {op}.");
+            if (!hasImageGatherExtended && (op == SpirVOp.ImageGather || op == SpirVOp.ImageDrefGather) && words.Length >= 7)
             {
                 Assert.True(
-                    op != AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV.DxbcSpirVBufferEmitter.LegacyOpArrayLength
-                    && op != AssetStudio.Avalonia.Services.Vulkan.DxbcSpirV.DxbcSpirVComputeEmitter.LegacyOpImageTexelPointer
-                    && op != 243u,
-                    $"{label}: spec-clean DXBC shader unexpectedly emitted legacy opcode {op}.");
-                if (!hasImageGatherExtended && (op == SpirVOp.ImageGather || op == SpirVOp.ImageDrefGather) && words.Length >= 7)
-                {
-                    Assert.True(
-                        (words[6] & SpirVImageOperands.Offset) == 0u,
-                        $"{label}: spec-clean DXBC shader emitted ImageGather/ImageDrefGather with Offset without ImageGatherExtended.");
-                }
-            }
-
-            string targetEnv = maxSpirVVersion >= SpirVConstants.Version15 ? "vulkan1.2" : "vulkan1.1";
-            bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
-            if (toolAvailable)
-            {
-                Assert.True(extOk, $"spirv-val failed for {label}: {diag}");
+                    (words[6] & SpirVImageOperands.Offset) == 0u,
+                    $"{label}: DXBC shader emitted ImageGather/ImageDrefGather with Offset without ImageGatherExtended.");
             }
         }
+
+        string targetEnv = validation.Version >= SpirVConstants.Version15 ? "vulkan1.2" : "vulkan1.1";
+        bool extOk = SpirVExternalValidator.TryValidateWithSpirVVal(spirv, targetEnv, out string? diag, out bool toolAvailable);
+        Assert.True(toolAvailable, "spirv-val must be installed and available on PATH.");
+        Assert.True(extOk, $"spirv-val ({targetEnv}) failed for {label}: {diag}");
 
         return refl;
     }
@@ -909,8 +1293,40 @@ public sealed class DxbcToSpirVEquivalenceAndValidationTests
     private static uint[] OpInput2D(uint vertexIdx, uint reg) =>
         [2u | (1u << 2) | (0xE4u << 4) | ((uint)DxbcOperandType.Input << 12) | (2u << 20), vertexIdx, reg];
 
+    private static void AssertStoresToOutputPositionPerVertexArray(byte[] spirv)
+    {
+        var ops = DecodeSpirVInstructions(spirv);
+        var positionStructs = ops
+            .Where(static i => i.Opcode == SpirVOp.MemberDecorate && i.Words.Length >= 5 && i.Words[3] == SpirVDecoration.BuiltIn && i.Words[4] == SpirVBuiltIn.Position)
+            .Select(static i => i.Words[1])
+            .ToHashSet();
+        var arrayTypesOfPosStruct = ops
+            .Where(i => i.Opcode == SpirVOp.TypeArray && i.Words.Length >= 4 && positionStructs.Contains(i.Words[2]))
+            .Select(static i => i.Words[1])
+            .ToHashSet();
+        var outPtrTypes = ops
+            .Where(i => i.Opcode == SpirVOp.TypePointer && i.Words.Length >= 4 && i.Words[2] == SpirVStorageClass.Output && arrayTypesOfPosStruct.Contains(i.Words[3]))
+            .Select(static i => i.Words[1])
+            .ToHashSet();
+        var outPosArrayVars = ops
+            .Where(i => i.Opcode == SpirVOp.Variable && i.Words.Length >= 4 && i.Words[3] == SpirVStorageClass.Output && outPtrTypes.Contains(i.Words[1]))
+            .Select(static i => i.Words[2])
+            .ToHashSet();
+        Assert.NotEmpty(outPosArrayVars);
+
+        var accessChainPtrs = ops
+            .Where(i => i.Opcode == SpirVOp.AccessChain && i.Words.Length >= 4 && outPosArrayVars.Contains(i.Words[3]))
+            .Select(static i => i.Words[2])
+            .ToHashSet();
+        Assert.NotEmpty(accessChainPtrs);
+        Assert.Contains(ops, i => i.Opcode == SpirVOp.Store && i.Words.Length >= 3 && accessChainPtrs.Contains(i.Words[1]));
+    }
+
     private static uint[] OpInputCp(uint cpIdx, uint reg) =>
         [2u | (1u << 2) | (0xE4u << 4) | ((uint)DxbcOperandType.InputControlPoint << 12) | (2u << 20), cpIdx, reg];
+
+    private static uint[] OpOutputCp(uint cpIdx, uint reg) =>
+        [2u | (1u << 2) | (0xE4u << 4) | ((uint)DxbcOperandType.OutputControlPoint << 12) | (2u << 20), cpIdx, reg];
 
     private static uint[] OpSystemVecSelect(DxbcOperandType type, uint lane) =>
         [2u | (2u << 2) | (lane << 4) | ((uint)type << 12)];
