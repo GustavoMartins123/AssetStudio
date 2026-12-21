@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Composition;
@@ -276,6 +277,7 @@ public partial class App : Application
     private async Task PrepareForUpdateShutdownAsync()
     {
         var root = EnsureCompositionRoot();
+        var presentationShutdowns = new List<Task>();
         await root.UiDispatcher.InvokeAsync(() =>
         {
             if (_activeUpdateDialog != null)
@@ -296,11 +298,13 @@ public partial class App : Application
                     if (window is MainWindow mainWindow)
                     {
                         mainWindow.TeardownProjectSession();
+                        presentationShutdowns.Add(mainWindow.GpuPresentationShutdown);
                     }
                 }
             }
         }).ConfigureAwait(false);
 
+        await Task.WhenAll(presentationShutdowns).ConfigureAwait(false);
         await Task.Run(root.Settings.PrepareForApplicationShutdown).ConfigureAwait(false);
     }
 

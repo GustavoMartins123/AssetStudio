@@ -621,13 +621,11 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
             _disposed = true;
             _workEpoch++;
 
-            if (_presentLifecycleQueue.Count > 0 || _interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
+            // The compositor may have consumed a binary semaphore already. Its acknowledgement
+            // must reach the ring before the worker releases pending slots.
+            if (_interactiveQueue.Count > 0 || _uploadQueue.Count > 0)
             {
-                canceledUploads = new List<UploadWorkItem>(_presentLifecycleQueue.Count + _interactiveQueue.Count + _uploadQueue.Count);
-                while (_presentLifecycleQueue.Count > 0)
-                {
-                    canceledUploads.Add(_presentLifecycleQueue.Dequeue());
-                }
+                canceledUploads = new List<UploadWorkItem>(_interactiveQueue.Count + _uploadQueue.Count);
                 while (_interactiveQueue.Count > 0)
                 {
                     canceledUploads.Add(_interactiveQueue.Dequeue());
@@ -670,7 +668,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                         Monitor.Wait(_sync);
                     }
 
-                    if (_disposed)
+                    if (_disposed && _presentLifecycleQueue.Count == 0)
                     {
                         break;
                     }
@@ -802,8 +800,7 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
         bool canceled;
         lock (_sync)
         {
-            canceled = _disposed
-                || (item.CancelableByClearPending && item.Epoch != _workEpoch)
+            canceled = (item.CancelableByClearPending && (_disposed || item.Epoch != _workEpoch))
                 || item.CallerToken.IsCancellationRequested;
         }
 

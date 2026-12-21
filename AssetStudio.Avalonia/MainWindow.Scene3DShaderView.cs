@@ -24,9 +24,7 @@ public partial class MainWindow : ISceneRenderingHost
     internal static readonly DispatcherPriority Scene3DShaderWaveCompletionPriority = DispatcherPriority.Normal;
 
     private SceneRenderingCoordinator? _sceneRenderingCoordinator;
-    private PreviewGpuSurface? _sceneGpuSurface;
-    private Task? _sceneGpuSurfaceInitialization;
-    private ShaderPreviewBackendKind? _sceneGpuSurfaceBackend;
+    private readonly SceneSurfaceOwner _sceneSurfaces = new();
     private DispatcherTimer? _scene3DShaderTimer;
     private bool _scene3DShaderHooksAttached;
     private bool _scene3DShaderGlHooksAttached;
@@ -135,18 +133,27 @@ public partial class MainWindow : ISceneRenderingHost
         SceneRendering.Start();
     }
 
-    private void StopScene3DShaderView(bool synchronousDispose = false)
+    private void StopScene3DShaderView() => _sceneRenderingCoordinator?.Stop();
+
+    private async Task CloseSceneGpuPresentationAsync()
     {
-        if (_sceneRenderingCoordinator == null)
+        var coordinator = _sceneRenderingCoordinator;
+        if (coordinator == null)
         {
+            // The native mesh viewer can be the only user of the shared surface.
+            await ResetSceneGpuSurfaceAsync().ConfigureAwait(true);
             return;
         }
 
-        _sceneRenderingCoordinator.Stop(synchronousDispose);
-        if (synchronousDispose)
+        coordinator.Stop(synchronousDispose: true);
+        _sceneRenderingCoordinator = null;
+        try
         {
-            _sceneRenderingCoordinator.Dispose();
-            _sceneRenderingCoordinator = null;
+            await coordinator.State.TransitionGate.CurrentTeardownTask.ConfigureAwait(true);
+        }
+        finally
+        {
+            coordinator.Dispose();
         }
     }
 
@@ -307,10 +314,7 @@ public partial class MainWindow : ISceneRenderingHost
     }
 
     private bool IsSceneGpuSurfaceReadyForBackend(ShaderPreviewBackendKind backend) =>
-        _sceneGpuSurface is { Ready: true } surface
-        && surface.BackendKind == backend
-        && _sceneGpuSurfaceBackend == backend
-        && _sceneGpuSurfaceInitialization is { IsCompletedSuccessfully: true };
+        _sceneSurfaces.IsReady(backend);
 
     private async Task<bool> TryPrepareSceneGpuSurfaceAsync(ShaderPreviewBackendKind backend)
     {
@@ -329,53 +333,9 @@ public partial class MainWindow : ISceneRenderingHost
         }
     }
 
-    private async Task<PreviewGpuSurface> EnsureSceneGpuSurfaceAsync(ShaderPreviewBackendKind backend)
-    {
-        var host = SceneGpuPreviewHost;
-        if (host == null)
-            throw new InvalidOperationException("Native preview host is unavailable.");
-
-        var surface = _sceneGpuSurface;
-        var initialization = _sceneGpuSurfaceInitialization;
-        bool needsReset = surface != null
-            && (_sceneGpuSurfaceBackend != backend
-                || initialization is { IsFaulted: true } or { IsCanceled: true }
-                || (initialization is { IsCompletedSuccessfully: true } && !surface.Ready));
-        if (needsReset)
-        {
-            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
-            surface = null;
-            initialization = null;
-        }
-
-        surface = _sceneGpuSurface;
-        if (surface == null)
-        {
-            surface = new PreviewGpuSurface(host);
-            _sceneGpuSurface = surface;
-            _sceneGpuSurfaceBackend = backend;
-            initialization = surface.InitializeAsync(backend);
-            _sceneGpuSurfaceInitialization = initialization;
-        }
-        else if (initialization == null)
-        {
-            initialization = surface.InitializeAsync(backend);
-            _sceneGpuSurfaceInitialization = initialization;
-        }
-
-        try
-        {
-            await initialization.ConfigureAwait(true);
-            if (!ReferenceEquals(_sceneGpuSurface, surface) || !surface.Ready)
-                throw new InvalidOperationException("The native preview surface was reset during initialization.");
-            return surface;
-        }
-        catch
-        {
-            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
-            throw;
-        }
-    }
+    private Task<PreviewGpuSurface> EnsureSceneGpuSurfaceAsync(ShaderPreviewBackendKind backend) =>
+        _sceneSurfaces.AcquireAsync(SceneGpuPreviewHost ??
+            throw new InvalidOperationException("Native preview host is unavailable."), backend);
 
     private async Task PresentSceneD3D11FrameAsync(
         Scene3DShaderFrame frame,
@@ -437,7 +397,7 @@ public partial class MainWindow : ISceneRenderingHost
             GLPreviewControl?.InvalidateSceneOverlay();
             host.IsVisible = false;
             if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = false;
-            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
+            if (surface != null) await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
         }
     }
 
@@ -502,40 +462,16 @@ public partial class MainWindow : ISceneRenderingHost
             GLPreviewControl?.InvalidateSceneOverlay();
             host.IsVisible = false;
             if (SceneOverlayHost != null) SceneOverlayHost.IsVisible = false;
-            await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
+            if (surface != null) await ResetSceneGpuSurfaceAsync(surface).ConfigureAwait(true);
         }
     }
 
-    private async Task ResetSceneGpuSurfaceImportsAsync()
+    private Task ResetSceneGpuSurfaceAsync(PreviewGpuSurface? expectedSurface = null)
     {
-        var surface = _sceneGpuSurface;
-        if (surface == null) return;
-        if (surface.CachedSlotCount == 0)
-        {
-            surface.SetVisible(false);
-            return;
-        }
-        try
-        {
-            await surface.ResetAsync().ConfigureAwait(true);
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-    }
-
-    private async Task ResetSceneGpuSurfaceAsync(PreviewGpuSurface? expectedSurface = null)
-    {
-        var surface = _sceneGpuSurface;
-        if (expectedSurface != null && !ReferenceEquals(surface, expectedSurface)) return;
-        _sceneGpuSurface = null;
-        _sceneGpuSurfaceInitialization = null;
-        _sceneGpuSurfaceBackend = null;
+        if (expectedSurface != null && !ReferenceEquals(_sceneSurfaces.Current, expectedSurface))
+            return Task.CompletedTask;
         if (SceneGpuPreviewHost != null) SceneGpuPreviewHost.IsVisible = false;
-        if (surface != null)
-        {
-            await surface.DisposeAsync().ConfigureAwait(true);
-        }
+        return _sceneSurfaces.RetireAsync(expectedSurface);
     }
 
     private Task<PreviewGpuSurface> GetNativeMeshSurfaceAsync()
@@ -628,10 +564,10 @@ public partial class MainWindow : ISceneRenderingHost
         SceneGpuPreviewHost is { } gpuHost && gpuHost.IsAttachedToVisualTree();
     bool ISceneRenderingHost.IsGpuSurfaceReadyForBackend(ShaderPreviewBackendKind backend) => IsSceneGpuSurfaceReadyForBackend(backend);
     long? ISceneRenderingHost.GetGpuSurfaceAdapterLuid(ShaderPreviewBackendKind backend) =>
-        _sceneGpuSurface is { AdapterLuid: > 0 } readySurface && readySurface.BackendKind == backend ? readySurface.AdapterLuid : null;
+        _sceneSurfaces.Current is { AdapterLuid: > 0 } readySurface && readySurface.BackendKind == backend ? readySurface.AdapterLuid : null;
     Task<bool> ISceneRenderingHost.TryPrepareGpuSurfaceAsync(ShaderPreviewBackendKind backend) => TryPrepareSceneGpuSurfaceAsync(backend);
-    void ISceneRenderingHost.InvalidatePendingSurfacePresents() => _sceneGpuSurface?.InvalidatePendingPresents();
-    Task ISceneRenderingHost.ResetGpuSurfaceImportsAsync() => ResetSceneGpuSurfaceImportsAsync();
+    void ISceneRenderingHost.InvalidatePendingSurfacePresents() => _sceneSurfaces.Current?.InvalidatePendingPresents();
+    Task ISceneRenderingHost.ResetGpuSurfaceImportsAsync() => _sceneSurfaces.ResetImportsAsync();
     Task ISceneRenderingHost.ResetGpuSurfaceAsync() => ResetSceneGpuSurfaceAsync();
     Task ISceneRenderingHost.PresentD3D11FrameAsync(Scene3DShaderFrame frame, long? rendererAdapterLuid, int generation, long presentSeq) =>
         PresentSceneD3D11FrameAsync(frame, rendererAdapterLuid, generation, presentSeq);
@@ -645,12 +581,10 @@ public partial class MainWindow : ISceneRenderingHost
         CancellationToken cancellationToken) =>
         StreamSnapshotTexturesToGpu(snapshot, shouldCancel, textureIndexFilter: textureIndexFilter, onTextureBatch: onTextureBatch, cancellationToken: cancellationToken);
 
-    internal static int ResolveScene3DShaderPrepConcurrency(bool isAssetStreamingActive, int processorCount) =>
-        Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive, processorCount);
     internal static bool ShouldDeferLiveUpdateToArmedRaf(bool rafActive, bool rafScheduled, bool workerRenderBusy) =>
         SceneRenderingCoordinator.ShouldDeferLiveUpdateToArmedRaf(rafActive, rafScheduled, workerRenderBusy);
     internal static bool IsSpriteFallbackRenderItem(Scene3DRenderItem item) =>
-        SceneRenderingCoordinator.IsSpriteFallbackRenderItem(item);
+        SceneMaterialVariants.IsSpriteFallbackRenderItem(item);
     internal static bool CanRecycleScene3DShaderWorker(
         bool hasWorker, bool workerExited, bool deviceFailed, ShaderPreviewBackendKind? workerBackendKind,
         ShaderPreviewBackendKind? preferredBackend, bool workerOpenGlViewportMatches, bool workerUsesVulkanZeroCopy,
@@ -663,81 +597,35 @@ public partial class MainWindow : ISceneRenderingHost
     internal static bool TryConsumeScene3DShaderRafCallback(bool rafActive, long callbackGeneration, long currentGeneration, ref long scheduledGeneration) =>
         SceneRenderingCoordinator.TryConsumeRafCallback(rafActive, callbackGeneration, currentGeneration, ref scheduledGeneration);
     internal static PreparedScene3DShaderMesh BuildPrepackedFromPayload(Scene3DMeshGeometryPayload payload) =>
-        SceneRenderingCoordinator.BuildPrepackedFromPayload(payload);
+        SceneMeshPacking.BuildPrepackedFromPayload(payload);
     internal static int ComputeScene3DShaderRenderSignature(Scene3DShaderViewRequest request, Scene3DDisplayMode displayMode, IReadOnlyList<Scene3DShaderDraw> draws) =>
-        SceneRenderingCoordinator.ComputeRenderSignature(request, displayMode, draws);
+        SceneFrameBuilder.ComputeRenderSignature(request, displayMode, draws);
     internal static int ComputeScene3DShaderRenderSignature(Scene3DShaderViewRequest request, Scene3DDisplayMode displayMode, IReadOnlyList<Scene3DShaderDraw> draws, Scene3DShaderRenderOptions renderOptions) =>
-        SceneRenderingCoordinator.ComputeRenderSignature(request, displayMode, draws, renderOptions);
+        SceneFrameBuilder.ComputeRenderSignature(request, displayMode, draws, renderOptions);
     internal static HashSet<int> CollectReferencedLightmapIndices(Scene3DPreviewSnapshot snapshot, bool includeInactive) =>
-        Scene3DEnvironmentCoordinator.CollectReferencedLightmapIndices(snapshot, includeInactive);
-    internal static bool ShouldUpgradeMeshInPrepWave(Scene3DShaderMeshTier currentTier, bool itemHasReadyMaterialRequiringFullMesh, bool isMeshStreamingActive = false) =>
-        Scene3DShaderWavePlanner.ShouldUpgradeMeshInPrepWave(currentTier, itemHasReadyMaterialRequiringFullMesh, isMeshStreamingActive);
-    internal static bool ShouldDeferDrawForFullMeshUpgrade(int meshKey, int itemMeshIndex, bool materialRequiresFullMesh, Scene3DShaderMeshTier meshTier) =>
-        Scene3DShaderWavePlanner.ShouldDeferDrawForFullMeshUpgrade(meshKey, itemMeshIndex, materialRequiresFullMesh, meshTier);
-    internal static bool ShouldDeferDrawForPendingLightmap(
-        bool isFallbackPbr, int itemLightmapIndex, IReadOnlySet<int> validLightmaps,
-        IReadOnlyDictionary<int, Scene3DLightmapEntry> declaredLightmaps, IReadOnlySet<int> failedLightmaps, bool environmentLoadCompleted) =>
-        Scene3DShaderWavePlanner.ShouldDeferDrawForPendingLightmap(
-            isFallbackPbr, itemLightmapIndex, validLightmaps, declaredLightmaps, failedLightmaps, environmentLoadCompleted);
-    internal static bool ShouldScheduleScene3DShaderRender(
-        bool isStreamingActive, bool isImmediateUserOrCameraInput, bool hasRenderedUnifiedFrame,
-        bool workerRenderBusy, double elapsedSinceLastStreamingRenderMs,
-        int streamingRedrawIntervalMs = Scene3DShaderViewSessionState.StreamingRedrawIntervalMs) =>
-        Scene3DShaderWavePlanner.ShouldScheduleRender(
-            isStreamingActive, isImmediateUserOrCameraInput, hasRenderedUnifiedFrame,
-            workerRenderBusy, elapsedSinceLastStreamingRenderMs, streamingRedrawIntervalMs);
-    internal static List<List<T>> PartitionBundleWorkGroups<T>(IReadOnlyList<List<T>> bundleGroups, int maxParallelTasks, int minSliceSize = 2) =>
-        Scene3DShaderWavePlanner.PartitionBundleWorkGroups(bundleGroups, maxParallelTasks, minSliceSize);
-    internal static T[] FlattenBundleWorkGroups<T>(IReadOnlyList<List<T>> bundleGroups) =>
-        Scene3DShaderWavePlanner.FlattenBundleWorkGroups(bundleGroups);
-    internal static IReadOnlyList<Scene3DRenderItem> BuildSceneShaderPreparationOrder(Scene3DPreviewSnapshot snapshot, IReadOnlyList<Scene3DShaderViewItem> initialView, bool includeInactive = true) =>
-        Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, initialView, includeInactive);
-    internal static Scene3DShaderMaterialMeshIndex BuildSceneShaderMaterialMeshIndex(
-        IReadOnlyList<Scene3DRenderItem> orderedItems, int uniqueMeshCount,
-        Func<Scene3DRenderItem, (bool HasKey, int MaterialKey)> resolveMaterialKey, Scene3DPreviewSnapshot? snapshot = null) =>
-        Scene3DShaderWavePlanner.BuildMaterialMeshIndex(orderedItems, uniqueMeshCount, resolveMaterialKey, snapshot);
-    internal static int QueueUrgentFullMeshUpgradesForMaterials(
-        IEnumerable<int> materialKeysRequiringFullMesh, Scene3DShaderMaterialMeshIndex? materialMeshIndex,
-        IReadOnlyDictionary<int, Scene3DShaderMeshTier> meshTiers, HashSet<int> urgentFullMeshUpgrades, bool includeInactive) =>
-        Scene3DShaderWavePlanner.QueueUrgentFullMeshUpgradesForMaterials(
-            materialKeysRequiringFullMesh, materialMeshIndex, meshTiers, urgentFullMeshUpgrades, includeInactive);
-    internal static Scene3DShaderWaveSelectionResult SelectScene3DShaderPrepWave(
-        Scene3DPreviewSnapshot snapshot, IReadOnlyList<Scene3DRenderItem> orderedItems, IReadOnlyList<Scene3DShaderViewItem>? currentVisibleItems,
-        int startIndex, bool includeInactive, bool meshStreamingActive, HashSet<int> knownMaterialKeys, HashSet<int> readyMaterialKeys,
-        HashSet<int> materialsRequiringFullMesh, IReadOnlyDictionary<int, Scene3DShaderMeshTier> meshTiers, IReadOnlySet<int> urgentFullMeshUpgrades,
-        Func<Scene3DRenderItem, (bool HasKey, int MaterialKey, bool IsLightmapped, bool HasDirLightmap, bool HasShadowMask)> resolveMaterialKey,
-        Func<int, Scene3DMeshGeometryPayload?> resolveFallbackPayload, int effectiveFogMode, bool uses2DRenderer,
-        int materialWaveLimit = Scene3DShaderViewSessionState.PrepWaveLimit, int meshWaveLimit = Scene3DShaderViewSessionState.MeshWaveLimit,
-        CancellationToken prepToken = default, Scene3DShaderMaterialMeshIndex? materialMeshIndex = null) =>
-        Scene3DShaderWavePlanner.SelectPrepWave(
-            snapshot, orderedItems, currentVisibleItems, startIndex, includeInactive, meshStreamingActive,
-            knownMaterialKeys, readyMaterialKeys, materialsRequiringFullMesh, meshTiers, urgentFullMeshUpgrades,
-            resolveMaterialKey, resolveFallbackPayload, effectiveFogMode, uses2DRenderer,
-            materialWaveLimit, meshWaveLimit, prepToken, materialMeshIndex);
-    internal static Task RunScene3DShaderPrepWaveWithGuaranteedCompletionAsync(Func<Task> waveWork, Action<bool, Exception?> postCompletion) =>
-        Scene3DShaderWavePlanner.RunPrepWaveWithGuaranteedCompletionAsync(waveWork, postCompletion);
+        SceneLightmapPlanner.CollectReferencedLightmapIndices(snapshot, includeInactive);
     internal static Scene3DReflectionProbeGpuEntry ConvertReflectionProbeToGpuEntry(
         Scene3DReflectionProbeInfo probe, ShaderPreviewTexture cubemap, TextureFormat sourceFormat, out Scene3DReflectionProbeBounds bounds) =>
-        Scene3DEnvironmentCoordinator.ConvertReflectionProbeToGpuEntry(probe, cubemap, sourceFormat, out bounds);
+        SceneReflectionProbes.ConvertReflectionProbeToGpuEntry(probe, cubemap, sourceFormat, out bounds);
     internal static bool HasHdrpVolumeSky(Scene3DEnvironmentInfo? environment) =>
         Scene3DEnvironmentCoordinator.HasHdrpVolumeSky(environment);
     internal static int SelectReflectionProbeIndex(Vector3 worldCenterUnity, IReadOnlyList<Scene3DReflectionProbeBounds>? probes, bool useProbeRotation = false) =>
-        Scene3DEnvironmentCoordinator.SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation);
+        SceneReflectionProbes.SelectReflectionProbeIndex(worldCenterUnity, probes, useProbeRotation);
     internal static Scene3DDualReflectionProbeSelection SelectDualReflectionProbes(Vector3 worldCenterUnity, IReadOnlyList<Scene3DReflectionProbeBounds>? probes, bool useProbeRotation = false) =>
-        Scene3DEnvironmentCoordinator.SelectDualReflectionProbes(worldCenterUnity, probes, useProbeRotation);
+        SceneReflectionProbes.SelectDualReflectionProbes(worldCenterUnity, probes, useProbeRotation);
     internal static FallbackPbrMaterialData BuildFallbackPbrMaterialData(
         Scene3DRenderItem item, MaterialLivePreviewOverride? liveOverride,
         IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta,
         IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides) =>
-        Scene3DEnvironmentCoordinator.BuildFallbackPbrMaterialData(item, liveOverride, textureMeta, sessionTextureOverrides);
+        ScenePbrMaterials.BuildFallbackPbrMaterialData(item, liveOverride, textureMeta, sessionTextureOverrides);
     internal static FallbackPbrMaterialData BuildFallbackPbrMaterialDataForTest(
         Scene3DRenderItem item, MaterialLivePreviewOverride? liveOverride = null,
         IReadOnlyDictionary<int, MaterialLiveTexturePayload>? sessionTextureOverrides = null,
         IReadOnlyDictionary<int, Scene3DFallbackTextureMetadata>? textureMeta = null) =>
-        Scene3DEnvironmentCoordinator.BuildFallbackPbrMaterialDataForTest(item, liveOverride, sessionTextureOverrides, textureMeta);
+        ScenePbrMaterials.BuildFallbackPbrMaterialDataForTest(item, liveOverride, sessionTextureOverrides, textureMeta);
     internal static ShaderPreviewTexture CreateBottomUpShaderPreviewTexture(
         byte[] topDownRgba, int width, int height, bool srgb, string assetCacheKey) =>
-        Scene3DEnvironmentCoordinator.CreateBottomUpShaderPreviewTexture(topDownRgba, width, height, srgb, assetCacheKey);
+        ScenePbrMaterials.CreateBottomUpShaderPreviewTexture(topDownRgba, width, height, srgb, assetCacheKey);
     internal static bool AreShadowsSupportedForEnvironment(Scene3DEnvironmentInfo? environment) =>
         Scene3DEnvironmentCoordinator.AreShadowsSupportedForEnvironment(environment);
     internal static bool ShouldSkipHeightFogItem(Scene3DEnvironmentInfo? environment, Scene3DRenderItem item, bool enableFog, out Scene3DHeightFog? heightFog) =>

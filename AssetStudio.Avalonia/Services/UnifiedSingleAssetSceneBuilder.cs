@@ -309,9 +309,8 @@ public static class UnifiedSingleAssetSceneBuilder
         var sceneMin = new System.Numerics.Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
         var sceneMax = new System.Numerics.Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
         bool hasBounds = false;
-        int secondaryTextureCount = 0;
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTex, bool isSecondary = false)
+        int InternTexture(string? assetUniqueId, bool preserveAlpha, Texture2D? directTex)
         {
             if (string.IsNullOrWhiteSpace(assetUniqueId))
             {
@@ -321,18 +320,9 @@ public static class UnifiedSingleAssetSceneBuilder
             var key = (assetUniqueId!, preserveAlpha);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
-                if (isSecondary && secondaryTextureCount >= Scene3DSceneBuilder.MaxSecondarySceneTextures)
-                {
-                    return -1;
-                }
-
                 texIdx = uniqueTextures.Count;
                 uniqueTextures.Add(new Scene3DTextureRef(texIdx, assetUniqueId!, preserveAlpha));
                 textureKeyToIndex[key] = texIdx;
-                if (isSecondary)
-                {
-                    secondaryTextureCount++;
-                }
             }
 
             if (directTex != null)
@@ -413,10 +403,10 @@ public static class UnifiedSingleAssetSceneBuilder
                     }
                 }
 
-                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, isSecondary: false);
-                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture, isSecondary: true);
-                int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture, isSecondary: true);
-                int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture, isSecondary: true);
+                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture);
+                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, surface.DirectNormalTexture);
+                int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, surface.DirectMaskTexture);
+                int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, surface.DirectEmissionTexture);
 
                 var tint = surface.BaseColor;
                 if (texIdx >= 0 && tint.X < 0.08f && tint.Y < 0.08f && tint.Z < 0.08f)
@@ -440,7 +430,7 @@ public static class UnifiedSingleAssetSceneBuilder
                     MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                     HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
                     {
-                        TextureIndex = InternTexture(map.AssetId, true, map.Texture, isSecondary: true),
+                        TextureIndex = InternTexture(map.AssetId, true, map.Texture),
                         Texture = null
                     }),
                     EmissionTextureIndex = emissionTexIdx,

@@ -171,7 +171,7 @@ public partial class MainWindow : Window
             if (!loading) GLPreviewControl.ResumeAfterHiddenTab();
             bool showNativeScene = !loading && GLPreviewControl.NativeScenePresentationActive && ViewModel.Scene3DPreview.IsShaderViewEnabled
                 && MeshPreviewControl.IsSceneShaderCompositeAllowed(GetActiveScene3DDisplayMode()) && !ViewModel.Scene3DPreview.IsMeshDebugModeActive;
-            if (SceneGpuPreviewHost != null) { SceneGpuPreviewHost.IsVisible = showNativeScene; if (showNativeScene) _sceneGpuSurface?.Resize(); }
+            if (SceneGpuPreviewHost != null) { SceneGpuPreviewHost.IsVisible = showNativeScene; if (showNativeScene) _sceneSurfaces.Current?.Resize(); }
             SyncSceneOverlayHostVisibility(allowOverlay: showNativeScene);
         }
         if (_scene3DShaderWorker != null && !ViewModel.Scene3DPreview.IsLoading && !_deferScene3DShaderViewStartDuringSceneLoad) { EnsureScene3DShaderFrameLoopRunning(); TickScene3DShaderView(); }

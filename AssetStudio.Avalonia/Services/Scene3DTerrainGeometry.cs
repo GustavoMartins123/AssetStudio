@@ -70,7 +70,7 @@ internal sealed class Scene3DTerrainGeometry
 
     internal int Append(Scene3DTerrainPlacement tile, TerrainData data, Scene3DResolvedSurface? surface,
         bool retainSource, List<Scene3DUniqueMesh> meshes, List<Scene3DRenderItem> items, List<Scene3DTextureRef> textures,
-        Func<string, bool, Texture2D?, bool, bool, int> internTexture, ref Vec3 sceneMin, ref Vec3 sceneMax,
+        Func<string, bool, Texture2D?, bool, int> internTexture, ref Vec3 sceneMin, ref Vec3 sceneMax,
         ref bool hasBounds, CancellationToken token)
     {
         if (!data.HasValidHeightmap || data.IsTruncated)
@@ -90,15 +90,15 @@ internal sealed class Scene3DTerrainGeometry
         int albedo = -1, normal = -1, mask = -1, emission = -1;
         if (painted)
         {
-            albedo = internTexture(first.TerrainDataId, false, null, false, false);
+            albedo = internTexture(first.TerrainDataId, false, null, false);
             textures[albedo] = textures[albedo] with { TerrainMeshIndex = range.Start };
         }
         else if (surface != null)
         {
-            albedo = internTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, false, false);
-            normal = internTexture(surface.NormalTextureAssetId, true, surface.DirectNormalTexture, true, true);
-            mask = internTexture(surface.MaskTextureAssetId, true, surface.DirectMaskTexture, true, false);
-            emission = internTexture(surface.EmissionTextureAssetId, false, surface.DirectEmissionTexture, true, false);
+            albedo = internTexture(surface.TextureAssetId, surface.PreserveAlpha, surface.DirectTexture, false);
+            normal = internTexture(surface.NormalTextureAssetId, true, surface.DirectNormalTexture, true);
+            mask = internTexture(surface.MaskTextureAssetId, true, surface.DirectMaskTexture, false);
+            emission = internTexture(surface.EmissionTextureAssetId, false, surface.DirectEmissionTexture, false);
         }
         for (int i = range.Start; i < range.End; i++)
         {

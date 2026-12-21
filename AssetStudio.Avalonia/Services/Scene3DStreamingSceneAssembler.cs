@@ -27,7 +27,7 @@ public sealed record Scene3DMeshStreamStats(
 /// 1) Pass 1 opens only the scene's own serialized file(s) with <c>serializedFilesOnly: true</c> (zero .resS I/O),
 ///    extracts flat lightweight renderer/collider descriptors, and immediately disposes the scene file.
 /// 2) Pass 2 opens only referenced Material and Shader bundles one at a time with <c>serializedFilesOnly: true</c>
-///    (resolving cross-bundle Material Variant chains up to depth 8) and disposes each bundle immediately.
+///    (following each distinct cross-bundle Material Variant parent once) and disposes each bundle immediately.
 /// 3) Pass 3 opens only referenced Mesh bundles one at a time (reading header SubMesh AABBs with zero .resS I/O
 ///    when available, or lazy 128 KB blocks via <see cref="UnityFsBlockStream"/> for MeshColliders/missing AABBs)
 ///    and disposes each bundle immediately.
@@ -1651,41 +1651,41 @@ public static class Scene3DStreamingSceneAssembler
                         : null;
                     try
                     {
-                        // 1) Materials + same-bundle variant parents (depth <= 8) + same-bundle shaders (offset-ordered)
+                        // 1) Materials + same-bundle variant parents + same-bundle shaders (offset-ordered)
                         if (work.MaterialKeys.Count > 0)
                         {
                             slot.Materials = new List<(AssetRefKey, RawMaterialData)>(work.MaterialKeys.Count);
                             var localAttemptedMats = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
                             var localReadShaders = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
                             List<AssetRefKey>? localPendingShaders = null;
-                            var matQueue = new Queue<(AssetRefKey Key, int Depth)>(work.MaterialKeys.Count);
+                            var matQueue = new Queue<AssetRefKey>(work.MaterialKeys.Count);
                             var orderedMaterialKeys = OrderKeysByScopeOffset(scope, work.MaterialKeys);
                             for (int i = 0; i < orderedMaterialKeys.Count; i++)
                             {
                                 var mk = orderedMaterialKeys[i];
                                 if (localAttemptedMats.Add(mk))
                                 {
-                                    matQueue.Enqueue((mk, 0));
+                                    matQueue.Enqueue(mk);
                                 }
                             }
 
                             while (matQueue.Count > 0)
                             {
                                 cancellationToken.ThrowIfCancellationRequested();
-                                var (key, depth) = matQueue.Dequeue();
+                                var key = matQueue.Dequeue();
                                 var mat = scope.MaterializeObject<Material>(key.FileName, key.PathId, cacheInSerializedFile: false);
                                 if (mat == null) continue;
 
                                 var raw = ExtractRawMaterialData(mat, mainAssetsManager, SafeShouldPreserveAlpha);
                                 slot.Materials.Add((key, raw));
 
-                                if (raw.ParentRef.IsValid && depth < 7)
+                                if (raw.ParentRef.IsValid)
                                 {
                                     if (IsRefInOpenScope(scope, work.NormalizedPath, raw.ParentRef, ClassIDType.Material))
                                     {
                                         if (localAttemptedMats.Add(raw.ParentRef))
                                         {
-                                            matQueue.Enqueue((raw.ParentRef, depth + 1));
+                                            matQueue.Enqueue(raw.ParentRef);
                                         }
                                     }
                                     else
@@ -1990,8 +1990,8 @@ public static class Scene3DStreamingSceneAssembler
             }
         }
 
-        // Wave A (cross-bundle continuations): resolve remaining Material Variant parent chains (depths 1..7) in parallel
-        for (int depth = 1; depth < 8 && nextMaterialFrontier.Count > 0; depth++)
+        // Wave A (cross-bundle continuations): resolve remaining Material Variant parent chains in parallel until no unseen parents remain
+        while (nextMaterialFrontier.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var frontierList = new List<AssetRefKey>(nextMaterialFrontier.Count);
@@ -2040,7 +2040,6 @@ public static class Scene3DStreamingSceneAssembler
                 orderedGroups.Sort((a, b) => pathComparer.Compare(a.NormPath, b.NormPath));
 
                 var waveResults = new CombinedBundleWaveResult[orderedGroups.Count];
-                int currentDepth = depth;
 
                 void ProcessVariantGroup(int idx)
                 {
@@ -2072,33 +2071,33 @@ public static class Scene3DStreamingSceneAssembler
                         var localAttempted = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
                         var localShaders = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
                         List<AssetRefKey>? localPendingShaders = null;
-                        var queue = new Queue<(AssetRefKey Key, int Depth)>(keys.Count);
+                        var queue = new Queue<AssetRefKey>(keys.Count);
                         var orderedVariantKeys = OrderKeysByScopeOffset(scope, keys);
                         for (int i = 0; i < orderedVariantKeys.Count; i++)
                         {
                             if (localAttempted.Add(orderedVariantKeys[i]))
                             {
-                                queue.Enqueue((orderedVariantKeys[i], currentDepth));
+                                queue.Enqueue(orderedVariantKeys[i]);
                             }
                         }
 
                         while (queue.Count > 0)
                         {
                             cancellationToken.ThrowIfCancellationRequested();
-                            var (key, d) = queue.Dequeue();
+                            var key = queue.Dequeue();
                             var mat = scope.MaterializeObject<Material>(key.FileName, key.PathId, cacheInSerializedFile: false);
                             if (mat == null) continue;
 
                             var raw = ExtractRawMaterialData(mat, mainAssetsManager, SafeShouldPreserveAlpha);
                             slot.Materials.Add((key, raw));
 
-                            if (raw.ParentRef.IsValid && d < 7)
+                            if (raw.ParentRef.IsValid)
                             {
                                 if (IsRefInOpenScope(scope, normPath, raw.ParentRef, ClassIDType.Material))
                                 {
                                     if (localAttempted.Add(raw.ParentRef))
                                     {
-                                        queue.Enqueue((raw.ParentRef, d + 1));
+                                        queue.Enqueue(raw.ParentRef);
                                     }
                                 }
                                 else
@@ -2610,7 +2609,7 @@ public static class Scene3DStreamingSceneAssembler
         var chain = new List<RawMaterialData>(4);
         var visited = new HashSet<AssetRefKey>(AssetRefKeyComparer.Instance);
         var cursorKey = rootKey;
-        for (int depth = 0; depth < 8 && cursorKey.IsValid && visited.Add(cursorKey); depth++)
+        while (cursorKey.IsValid && visited.Add(cursorKey))
         {
             if (!rawMaterials.TryGetValue(cursorKey, out var node)) break;
             chain.Add(node);
@@ -3480,25 +3479,16 @@ public static class Scene3DStreamingSceneAssembler
         int rendererCount = 0;
         int colliderCount = 0;
 
-        int secondaryTextureCount = 0;
 
-        int InternTexture(string? assetUniqueId, bool preserveAlpha, bool isSecondary = false, bool isNormalMap = false)
+        int InternTexture(string? assetUniqueId, bool preserveAlpha, bool isNormalMap = false)
         {
             if (string.IsNullOrWhiteSpace(assetUniqueId)) return -1;
             var key = (assetUniqueId!, preserveAlpha, isNormalMap);
             if (!textureKeyToIndex.TryGetValue(key, out int texIdx))
             {
-                if (isSecondary && secondaryTextureCount >= Scene3DSceneBuilder.MaxSecondarySceneTextures)
-                {
-                    return -1;
-                }
                 texIdx = uniqueTextures.Count;
                 uniqueTextures.Add(new Scene3DTextureRef(texIdx, assetUniqueId!, preserveAlpha, isNormalMap));
                 textureKeyToIndex[key] = texIdx;
-                if (isSecondary)
-                {
-                    secondaryTextureCount++;
-                }
             }
             return texIdx;
         }
@@ -3762,10 +3752,10 @@ public static class Scene3DStreamingSceneAssembler
                 if ((isAuxiliary || isShadowsOnly) && !rendererCounted) skippedAuxCount++;
 
                 bool itemActive = rec.EffectiveActive && !isAuxiliary;
-                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha, isSecondary: false);
-                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, isSecondary: true, isNormalMap: true);
-                int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true, isSecondary: true);
-                int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false, isSecondary: true);
+                int texIdx = InternTexture(surface.TextureAssetId, surface.PreserveAlpha);
+                int normalTexIdx = InternTexture(surface.NormalTextureAssetId, preserveAlpha: true, isNormalMap: true);
+                int maskTexIdx = InternTexture(surface.MaskTextureAssetId, preserveAlpha: true);
+                int emissionTexIdx = InternTexture(surface.EmissionTextureAssetId, preserveAlpha: false);
                 var tint = itemActive
                     ? surface.BaseColor
                     : new System.Numerics.Vector4(0.55f, 0.62f, 0.78f, 0.40f);
@@ -3789,7 +3779,7 @@ public static class Scene3DStreamingSceneAssembler
                     MaskPackingKind = maskTexIdx >= 0 ? surface.MaskPackingKind : 0,
                     HdrpLit = surface.HdrpLit?.ResolveMaps(map => map with
                     {
-                        TextureIndex = InternTexture(map.AssetId, preserveAlpha: true, isSecondary: true)
+                        TextureIndex = InternTexture(map.AssetId, preserveAlpha: true)
                     }),
                     EmissionTextureIndex = emissionTexIdx,
                     Name = string.IsNullOrWhiteSpace(rec.Name) ? stringPool.Intern(meta.Name) : rec.Name,
@@ -3856,7 +3846,7 @@ public static class Scene3DStreamingSceneAssembler
                 var data = assets.ReadTerrainData(tile.Data.FileName, tile.Data.OriginalPath, tile.Data.PathId, cancellationToken);
                 var surface = tile.Material.IsValid ? resolvedSurfaces.GetValueOrDefault(tile.Material) : null;
                 int added = terrainGeometry.Append(tile, data, surface, false, uniqueMeshes, items, uniqueTextures,
-                    (id, alpha, _, secondary, normal) => InternTexture(id, alpha, secondary, normal),
+                    (id, alpha, _, normal) => InternTexture(id, alpha, normal),
                     ref sceneMin, ref sceneMax, ref hasBounds, cancellationToken);
                 layerCounts[tile.Layer] += added;
                 rendererCount += added;

@@ -23,6 +23,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     private readonly Scene3DShaderViewSessionState _state;
     private readonly ISceneRenderingHost _host;
     private readonly Scene3DEnvironmentCoordinator _environment;
+    private readonly SceneShaderWaveExecution _waves;
+    private readonly SceneDynamicMeshUploader _dynamicMeshes;
+    private readonly SceneIncrementalUploads _uploads;
+    private readonly SceneFrameBuilder _frames;
 
     public SceneRenderingCoordinator(Scene3DShaderViewSessionState state, ISceneRenderingHost host)
     {
@@ -30,6 +34,10 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         ArgumentNullException.ThrowIfNull(host);
         _state = state;
         _host = host;
+        _frames = new SceneFrameBuilder(state);
+        _waves = new SceneShaderWaveExecution(state, LogWarningOnce);
+        _uploads = new SceneIncrementalUploads(state, host, HandleFatalDeviceFailure, LogWarningOnce, Tick);
+        _dynamicMeshes = new SceneDynamicMeshUploader(state, host, LogWarningOnce, Tick);
         _environment = new Scene3DEnvironmentCoordinator(
             state,
             host,
@@ -41,9 +49,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
     }
 
     public Scene3DShaderViewSessionState State => _state;
-
-    public static int MaxPrepConcurrency =>
-        Scene3DShaderWavePlanner.ResolvePrepConcurrency(isAssetStreamingActive: false, Environment.ProcessorCount);
 
     public static bool ShouldDeferLiveUpdateToArmedRaf(bool rafActive, bool rafScheduled, bool workerRenderBusy) =>
         rafActive && rafScheduled && workerRenderBusy;
@@ -121,14 +126,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             && workerAdapterLuid == desiredAdapterLuid;
     }
 
-    public static bool IsSpriteFallbackRenderItem(Scene3DRenderItem item) =>
-        item != null
-        && item.MaterialPathId == 0
-        && string.IsNullOrEmpty(item.MaterialSourceFileName)
-        && string.Equals(item.MaterialName, "Sprite", StringComparison.Ordinal)
-        && item.IsUnlit
-        && item.IsDoubleSided;
-
     public static bool TryReclaimStreamingWaveLohGarbage(
         ref long lastTrimAllocatedBytes,
         long allocationIntervalBytes = Scene3DShaderViewSessionState.WaveLohTrimAllocationIntervalBytes)
@@ -149,242 +146,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         Volatile.Write(ref lastTrimAllocatedBytes, allocatedNow);
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false, compacting: false);
         return true;
-    }
-
-    public static void UploadPreparedMesh(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
-        int meshKey,
-        PreparedScene3DShaderMesh preparedMesh)
-    {
-        ArgumentNullException.ThrowIfNull(renderer);
-        ArgumentNullException.ThrowIfNull(preparedMesh);
-
-        if (preparedMesh.PrepackedSplit is { } prepacked)
-        {
-            renderer.AddPrepackedMesh(
-                meshKey,
-                prepacked.Stream0,
-                prepacked.Stream1,
-                prepacked.Stream2,
-                prepacked.Indices,
-                prepacked.LocalMin,
-                prepacked.LocalMax);
-        }
-        else
-        {
-            renderer.AddMesh(meshKey, preparedMesh.Vertices, preparedMesh.Indices);
-        }
-    }
-
-    public static PreparedScene3DShaderMesh BuildPrepackedFromPayload(Scene3DMeshGeometryPayload payload)
-    {
-        ArgumentNullException.ThrowIfNull(payload);
-        try
-        {
-            if (payload.SourceMesh != null)
-            {
-                var fromSource = ShaderPreviewRenderer.BuildDirectSplitSceneMesh(
-                    payload.SourceMesh,
-                    payload.FirstSubMesh,
-                    payload.SubMeshCount);
-                return new PreparedScene3DShaderMesh(Array.Empty<ShaderPreviewRenderer.Vertex>(), fromSource.Indices)
-                {
-                    HasFullVertexData = true,
-                    Occluder = payload.OccluderMesh,
-                    PrepackedSplit = fromSource
-                };
-            }
-
-            var prepacked = ShaderPreviewRenderer.BuildDirectSplitSceneMeshFromInterleaved(
-                payload.InterleavedPosNormUv,
-                payload.Indices,
-                payload.Uv1);
-            return new PreparedScene3DShaderMesh(Array.Empty<ShaderPreviewRenderer.Vertex>(), prepacked.Indices)
-            {
-                HasFullVertexData = false,
-                Occluder = payload.OccluderMesh,
-                PrepackedSplit = prepacked
-            };
-        }
-        catch
-        {
-            return Scene3DShaderAssetSession.ConvertPayloadToVertices(payload);
-        }
-    }
-
-    public static PreparedScene3DShaderMesh BuildPrepackedFromAnimatedFrame(Scene3DAnimatedMeshFrame frame)
-    {
-        try
-        {
-            if (frame.SourceMesh != null && frame.UnityPositions != null)
-            {
-                var prepacked = ShaderPreviewRenderer.BuildDirectSplitSceneMesh(
-                    frame.SourceMesh,
-                    frame.FirstSubMesh,
-                    frame.SubMeshCount,
-                    frame.UnityPositions,
-                    frame.UnityNormals);
-                return new PreparedScene3DShaderMesh(Array.Empty<ShaderPreviewRenderer.Vertex>(), prepacked.Indices)
-                {
-                    HasFullVertexData = true,
-                    PrepackedSplit = prepacked
-                };
-            }
-
-            if (frame.SourceMesh != null && (frame.Vertices == null || frame.Vertices.Length == 0))
-            {
-                var prepacked = ShaderPreviewRenderer.BuildDirectSplitSceneMesh(
-                    frame.SourceMesh,
-                    frame.FirstSubMesh,
-                    frame.SubMeshCount);
-                return new PreparedScene3DShaderMesh(Array.Empty<ShaderPreviewRenderer.Vertex>(), prepacked.Indices)
-                {
-                    HasFullVertexData = true,
-                    PrepackedSplit = prepacked
-                };
-            }
-
-            if (frame.Vertices != null && frame.Indices != null)
-            {
-                var prepacked = ShaderPreviewRenderer.BuildDirectSplitSceneMeshFromInterleaved(frame.Vertices, frame.Indices);
-                return new PreparedScene3DShaderMesh(Array.Empty<ShaderPreviewRenderer.Vertex>(), prepacked.Indices)
-                {
-                    HasFullVertexData = false,
-                    PrepackedSplit = prepacked
-                };
-            }
-        }
-        catch
-        {
-        }
-
-        return Scene3DShaderAssetSession.BuildAnimatedMeshVertices(frame);
-    }
-
-    public static int ComputeRenderSignature(
-        Scene3DShaderViewRequest request,
-        Scene3DDisplayMode displayMode,
-        IReadOnlyList<Scene3DShaderDraw> draws) =>
-        ComputeRenderSignature(request, displayMode, draws, Scene3DShaderRenderOptions.LegacyDefault);
-
-    public static int ComputeRenderSignature(
-        Scene3DShaderViewRequest request,
-        Scene3DDisplayMode displayMode,
-        IReadOnlyList<Scene3DShaderDraw> draws,
-        Scene3DShaderRenderOptions renderOptions)
-    {
-        ArgumentNullException.ThrowIfNull(request);
-        ArgumentNullException.ThrowIfNull(draws);
-
-        var hash = new HashCode();
-        hash.Add(request.ViewRightHanded);
-        hash.Add(request.ProjectionOpenGl);
-        hash.Add(request.PixelWidth);
-        hash.Add(request.PixelHeight);
-        hash.Add(request.OverrideVersion);
-        hash.Add(displayMode);
-        hash.Add(request.NearPlane);
-        hash.Add(request.FarPlane);
-        hash.Add(renderOptions.EnableShadows);
-        hash.Add(renderOptions.EnableSkybox);
-        hash.Add(renderOptions.EnableFog);
-        hash.Add(renderOptions.UseSharedPresent);
-        hash.Add(renderOptions.UnifiedMode);
-        hash.Add(renderOptions.EnableGpuOcclusionCulling);
-
-        HashLighting(ref hash, request.EffectiveLighting);
-        HashWalkAvatar(ref hash, request.WalkAvatar);
-        HashDraws(ref hash, draws);
-        return hash.ToHashCode();
-    }
-
-    private static void HashLighting(ref HashCode hash, Scene3DEffectiveLighting? lighting)
-    {
-        if (lighting == null)
-        {
-            hash.Add(0);
-            return;
-        }
-
-        hash.Add(1);
-        hash.Add(lighting.UsingSceneLights);
-        hash.Add(lighting.UseSceneLights);
-        hash.Add(lighting.KeyLightDirection);
-        hash.Add(lighting.KeyLightColor);
-        hash.Add(lighting.FillLightDirection);
-        hash.Add(lighting.FillLightColor);
-        hash.Add(lighting.AmbientColor);
-        hash.Add(lighting.AdditionalLights.Count);
-    }
-
-    private static void HashWalkAvatar(ref HashCode hash, Scene3DWalkAvatarGpuPayload? walkAvatarSig)
-    {
-        if (walkAvatarSig is not { } avatar)
-        {
-            hash.Add(0);
-            return;
-        }
-
-        hash.Add(1);
-        hash.Add(avatar.GeometryVersion);
-        hash.Add(avatar.WorldUnity);
-        hash.Add((int)avatar.ShadingMode);
-        hash.Add(avatar.OutlineWidthMeters);
-        hash.Add(avatar.SkinPoseHash);
-        hash.Add(avatar.HasExplicitLighting);
-        if (avatar.HasExplicitLighting)
-        {
-            hash.Add(avatar.LightDirUnity);
-            hash.Add(avatar.LightColor);
-            hash.Add(avatar.AmbientSky);
-            hash.Add(avatar.AmbientGround);
-            hash.Add(avatar.LocalLightCount);
-            if (avatar.LocalLights is { } localLightsSig)
-            {
-                int sigCount = Math.Min(Math.Min(avatar.LocalLightCount, localLightsSig.Length), 4);
-                for (int li = 0; li < sigCount; li++)
-                {
-                    hash.Add(localLightsSig[li].PositionLH);
-                    hash.Add(localLightsSig[li].Range);
-                    hash.Add(localLightsSig[li].Color);
-                }
-            }
-        }
-        if (avatar.ContactShadow is { } contactShadowSig)
-        {
-            hash.Add(1);
-            hash.Add(contactShadowSig.WorldUnity);
-            hash.Add(contactShadowSig.Opacity);
-            hash.Add(contactShadowSig.LeftFootLocalXZ);
-            hash.Add(contactShadowSig.RightFootLocalXZ);
-            hash.Add(contactShadowSig.LeftFootStrength);
-            hash.Add(contactShadowSig.RightFootStrength);
-        }
-        else
-        {
-            hash.Add(0);
-        }
-    }
-
-    private static void HashDraws(ref HashCode hash, IReadOnlyList<Scene3DShaderDraw> draws)
-    {
-        for (int i = 0; i < draws.Count; i++)
-        {
-            var draw = draws[i];
-            hash.Add(draw.ItemIndex);
-            hash.Add(draw.MaterialKey);
-            hash.Add(draw.MeshKey);
-            hash.Add(draw.IsFallbackPbr);
-            hash.Add(draw.CastShadows);
-            hash.Add(draw.ReceiveShadows);
-            hash.Add(draw.LightmapIndex);
-            hash.Add(draw.ReflectionProbeIndex);
-            hash.Add(draw.SecondaryReflectionProbeIndex);
-            hash.Add(draw.ReflectionProbeBlendWeight);
-            hash.Add(draw.ShadowPassOnly);
-            hash.Add(draw.RenderingLayerMask);
-            hash.Add(draw.WorldUnity);
-        }
     }
 
     public static void ReleaseUnpresentedFrame(Scene3DShaderViewWorker worker, Scene3DShaderFrame? frame)
@@ -637,7 +398,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _host.NativeScenePresentationActive = false;
         _host.IsGpuPreviewHostVisible = false;
         _host.SetOverlayHostVisible(false);
-        _ = synchronousDispose ? _host.ResetGpuSurfaceAsync() : _host.ResetGpuSurfaceImportsAsync();
+        Task surfaceReset = synchronousDispose ? _host.ResetGpuSurfaceAsync() : _host.ResetGpuSurfaceImportsAsync();
         _host.ClearVulkanZeroCopyCallbacks();
         _host.SetGpuHiZActive(false);
         if (_host.IsSceneModeActive && !_host.IsShaderViewEnabled)
@@ -645,48 +406,59 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             _host.RequestDeferredGlFallbackSyncIfNeeded();
         }
 
-        TeardownWorkerAndSession(worker, session, synchronousDispose, shouldCompactLoh);
+        _ = TeardownWorkerAndSession(worker, session, surfaceReset, shouldCompactLoh && !synchronousDispose);
         _state.ClearSceneState(clearStreamCaches: !_host.IsSceneModeActive);
         _state.Clock.Reset();
         _host.SetShaderViewStatusText(string.Empty);
     }
 
-    private void TeardownWorkerAndSession(
+    private Task TeardownWorkerAndSession(
         Scene3DShaderViewWorker? worker,
         Scene3DShaderAssetSession? session,
-        bool synchronousDispose,
+        Task surfaceReset,
         bool shouldCompactLoh)
     {
-        worker?.ClearPendingWork();
+        if (worker == null && session == null && surfaceReset.IsCompletedSuccessfully)
+            return _state.TransitionGate.CurrentTeardownTask;
 
-        if (synchronousDispose)
+        // Invalidate ordinary work immediately, but leave the presentation lane alive
+        // until every update accepted by the compositor has queued its acknowledgement.
+        return _state.TransitionGate.EnqueueTeardown(
+            clearPending: worker != null ? worker.ClearPendingWork : null,
+            disposeResources: null,
+            awaitCompletion: () => RetirePresentationProducerAsync(surfaceReset, worker, session),
+            requestLohCompaction: shouldCompactLoh);
+    }
+
+    internal static async Task RetirePresentationProducerAsync(
+        Task surfaceReset,
+        Scene3DShaderViewWorker? worker,
+        Scene3DShaderAssetSession? session)
+    {
+        try
         {
-            _state.TransitionGate.DrainSynchronous(TimeSpan.FromSeconds(5));
-            try { worker?.Dispose(); } catch { }
-            try { session?.Dispose(); } catch { }
-            return;
+            await surfaceReset.ConfigureAwait(false);
         }
-
-        if (worker == null && session == null)
+        catch (Exception ex)
         {
-            return;
+            // A failed release cannot leave the worker detached from its owner.
+            Logger.Warning($"Scene surface retirement failed: {ex.Message}");
         }
-
-        _ = _state.TransitionGate.EnqueueTeardown(
-            clearPending: null,
-            disposeResources: () =>
-            {
-                try { worker?.Dispose(); } catch { }
-            },
-            awaitCompletion: async () =>
+        finally
+        {
+            try
             {
                 if (worker != null)
                 {
-                    try { await worker.Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+                    worker.Dispose();
+                    await worker.Completion.ConfigureAwait(false);
                 }
-                try { session?.Dispose(); } catch { }
-            },
-            requestLohCompaction: shouldCompactLoh);
+            }
+            finally
+            {
+                session?.Dispose();
+            }
+        }
     }
 
     private bool ShouldRequestLohCompactionOnTeardown(
@@ -766,6 +538,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
+        if (!ReferenceEquals(snapshot, _host.CurrentSnapshot)) return;
         bool workerReadyForSnapshot = _state.Worker != null && ReferenceEquals(_state.Snapshot, snapshot);
         if (!_state.TryFilterAndStageStreamedMeshBatch(snapshot, batch, workerReadyForSnapshot, out var toUpload))
         {
@@ -774,7 +547,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _host.PostToUi(() =>
         {
-            if (_host.IsClosingOrClosed || !ReferenceEquals(snapshot, _state.StreamUsageMap?.Snapshot))
+            if (_host.IsClosingOrClosed || !ReferenceEquals(snapshot, _host.CurrentSnapshot) || !ReferenceEquals(snapshot, _state.StreamUsageMap?.Snapshot))
             {
                 return;
             }
@@ -798,7 +571,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 }
             }
 
-            DispatchFastFallbackMeshUploads(
+            _uploads.DispatchFastFallbackMeshUploads(
                 _state.Worker,
                 toUpload,
                 _state.Generation,
@@ -866,6 +639,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         var drawState = GetOrBuildDrawStateSnapshot();
+        int generation = _state.Generation;
         var (gpuCandidates, itemsByIndex, unresolvedIndices) = BuildGpuPickCandidates(request, drawState);
         if (gpuCandidates.Count == 0)
         {
@@ -889,6 +663,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                     cancellationToken),
                 cancellationToken).ConfigureAwait(false);
 
+            if (!_state.AcceptsWave(generation, request.Snapshot, cancellationToken) ||
+                !ReferenceEquals(worker, _state.Worker)) return null;
             Scene3DPickHit? hit = null;
             if (pickResult.HasValue && itemsByIndex.TryGetValue(pickResult.Value.ItemIndex, out var hitItem))
             {
@@ -941,7 +717,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 materialKey = liveKey;
                 isFallbackPbr = true;
             }
-            else if (TryGetRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out int realMatKey, out _, out _, out _))
+            else if (_state.Variants.TryGetRealMaterialKey(item, drawState.DeclaredLightmaps, request.Uses2DRenderer, out int realMatKey, out _, out _, out _))
             {
                 materialKey = realMatKey;
                 isFallbackPbr = false;
@@ -1006,9 +782,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var prepToken = _state.PrepCts?.Token ?? CancellationToken.None;
         int generation = _state.Generation;
 
-        SyncLiveOverrideFallbackMaterials(worker, request, generation, prepToken);
+        _uploads.SyncLiveOverrideFallbackMaterials(worker, request, generation, prepToken);
         TriggerNextPrepWaveIfNeeded(worker, session, request, showInactiveObjects, generation, prepToken);
-        SyncDynamicMeshes(worker, request, generation, prepToken);
+        _dynamicMeshes.SyncDynamicMeshes(worker, request, generation, prepToken);
 
         if (!dirtyChanged && !_state.AssetsChanged && !_state.NeedsFrameRefresh && !needsAnimatedRefresh)
         {
@@ -1278,13 +1054,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             ? worker.ScheduleVulkanSceneRenderAsync(
                 request.PixelWidth,
                 request.PixelHeight,
-                (renderer, renderToken) => BuildAndRenderFrame(
+                (renderer, renderToken) => _frames.BuildAndRenderFrame(
                     renderer, request, drawState, activeDisplayMode,
                     enableShadows, enableSkybox, enableFog, allowSharedPresent,
                     forceRender, time, renderToken, requireVulkanPresent),
                 prepToken)
             : worker.ScheduleRender(
-                (renderer, renderToken) => BuildAndRenderFrame(
+                (renderer, renderToken) => _frames.BuildAndRenderFrame(
                     renderer, request, drawState, activeDisplayMode,
                     enableShadows, enableSkybox, enableFog, allowSharedPresent,
                     forceRender, time, renderToken, requireVulkanPresent),
@@ -1479,306 +1255,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
     }
 
-    private Scene3DShaderRenderOutcome BuildAndRenderFrame(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
-        Scene3DShaderViewRequest request,
-        Scene3DShaderDrawStateSnapshot drawState,
-        Scene3DDisplayMode displayMode,
-        bool enableShadows,
-        bool enableSkybox,
-        bool enableFog,
-        bool allowSharedPresent,
-        bool forceRender,
-        float time,
-        CancellationToken renderToken,
-        bool requireVulkanPresent = false)
-    {
-        renderToken.ThrowIfCancellationRequested();
-
-        var items = request.Items;
-        var draws = Interlocked.Exchange(ref _state.DrawsPool, null) ?? new List<Scene3DShaderDraw>(items.Count);
-        draws.Clear();
-        if (draws.Capacity < items.Count)
-        {
-            draws.Capacity = items.Count;
-        }
-
-        try
-        {
-            renderer.SetWalkAvatar(request.WalkAvatar);
-            bool shadowsSupported = Scene3DEnvironmentCoordinator.AreShadowsSupportedForEnvironment(request.Snapshot.Environment);
-            var (hasAnimatedDraw, realDrawCount, fallbackDrawCount) = PopulateFrameDraws(
-                renderer, request, drawState, enableFog, shadowsSupported, draws);
-
-            bool useSharedPresent = requireVulkanPresent || (allowSharedPresent && renderer.SupportsSharedPresent);
-            var renderOptions = new Scene3DShaderRenderOptions(
-                EnableShadows: enableShadows && shadowsSupported,
-                EnableSkybox: enableSkybox,
-                EnableFog: enableFog,
-                UseSharedPresent: useSharedPresent,
-                RequireCpuReadback: !useSharedPresent,
-                UnifiedMode: true,
-                ReuseReadbackBuffer: !useSharedPresent,
-                EnableGpuOcclusionCulling: request.EnableGpuOcclusionCulling);
-
-            int signature = ComputeRenderSignature(request, displayMode, draws, renderOptions);
-            if (draws.Count == 0 && !renderer.HasSkyboxMaterial && !_state.HasRenderedUnifiedFrame)
-            {
-                Volatile.Write(ref _state.LastRenderedSignature, signature);
-                return new Scene3DShaderRenderOutcome(false, null, false, signature, 0, 0);
-            }
-
-            if (!forceRender && signature == Volatile.Read(ref _state.LastRenderedSignature))
-            {
-                return new Scene3DShaderRenderOutcome(true, null, hasAnimatedDraw, signature, realDrawCount, fallbackDrawCount);
-            }
-
-            renderToken.ThrowIfCancellationRequested();
-            var (view, projection, eye) = D3D11ShaderPreviewRenderer.ConvertSceneCamera(
-                request.ViewRightHanded,
-                request.ProjectionOpenGl,
-                request.EyeRightHanded);
-            var frame = renderer.Render(
-                draws, view, projection, eye,
-                request.PixelWidth, request.PixelHeight, time, renderToken, renderOptions,
-                sceneLighting: request.EffectiveLighting,
-                cameraNear: request.NearPlane,
-                cameraFar: request.FarPlane);
-            Volatile.Write(ref _state.LastRenderedSignature, signature);
-            return new Scene3DShaderRenderOutcome(false, frame, hasAnimatedDraw, signature, realDrawCount, fallbackDrawCount);
-        }
-        finally
-        {
-            draws.Clear();
-            Interlocked.Exchange(ref _state.DrawsPool, draws);
-        }
-    }
-
-    private (bool HasAnimatedDraw, int RealDrawCount, int FallbackDrawCount) PopulateFrameDraws(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
-        Scene3DShaderViewRequest request,
-        Scene3DShaderDrawStateSnapshot drawState,
-        bool enableFog,
-        bool shadowsSupported,
-        List<Scene3DShaderDraw> draws)
-    {
-        bool hasAnimatedDraw = false;
-        int realDrawCount = 0;
-        int fallbackDrawCount = 0;
-        var items = request.Items;
-        var probes = drawState.ReflectionProbes;
-        var environment = request.Snapshot.Environment;
-        var denseCache = GetOrCreateItemDenseCache(request.Snapshot, drawState.DeclaredLightmaps, request.Uses2DRenderer, probes);
-        var liveEdited = request.LiveEditedItemIndices;
-        bool hasLiveEdited = liveEdited != null && liveEdited.Count > 0;
-        bool hasProbes = probes.Length > 0;
-
-        for (int i = 0; i < items.Count; i++)
-        {
-            var visible = items[i];
-            var item = visible.Item;
-            if (Scene3DEnvironmentCoordinator.ShouldSkipHeightFogItem(environment, item, enableFog, out var itemHeightFog))
-            {
-                continue;
-            }
-            if (!drawState.TryResolveMeshKey(item.Index, item.MeshIndex, out int meshKey))
-            {
-                continue;
-            }
-
-            bool isShadowOnly = item.IsShadowsOnly || visible.IsShadowOnlyCapture;
-            if (!shadowsSupported && isShadowOnly)
-            {
-                continue;
-            }
-
-            if (!TryResolveDrawMaterial(
-                item, isShadowOnly, hasLiveEdited, liveEdited, drawState, denseCache, request.Uses2DRenderer, meshKey,
-                out int selectedMaterialKey, out bool isFallbackPbr, out byte matFlags))
-            {
-                continue;
-            }
-
-            int lightmapIdx = drawState.IsValidLightmap(item.LightmapIndex) ? item.LightmapIndex : -1;
-            if (item.LightmapIndex >= 0
-                && lightmapIdx < 0
-                && Scene3DShaderWavePlanner.ShouldDeferDrawForPendingLightmap(
-                    isFallbackPbr, item.LightmapIndex, drawState.ValidLightmaps,
-                    drawState.DeclaredLightmaps, drawState.FailedLightmaps, drawState.EnvironmentLoadCompleted))
-            {
-                continue;
-            }
-
-            var worldUnity = Scene3DSceneBuilder.ConvertLeftHandedMatrixToRightHanded(visible.WorldRightHanded);
-            bool hasEffectiveBounds = (visible.EffectiveWorldMaxRH - visible.EffectiveWorldMinRH).LengthSquared() > 1e-10f;
-            var minRh = hasEffectiveBounds ? visible.EffectiveWorldMinRH : item.WorldMin;
-            var maxRh = hasEffectiveBounds ? visible.EffectiveWorldMaxRH : item.WorldMax;
-            var centerRh = (minRh + maxRh) * 0.5f;
-            var worldCenterUnity = new Vector3(-centerRh.X, centerRh.Y, centerRh.Z);
-            var worldBoundsExtentUnity = Vector3.Abs(maxRh - minRh) * 0.5f;
-
-            var probeSel = ResolveDrawReflectionProbes(
-                renderer, item, selectedMaterialKey, isFallbackPbr, hasProbes, hasEffectiveBounds, worldCenterUnity, probes, denseCache);
-
-            draws.Add(new Scene3DShaderDraw(
-                ItemIndex: item.Index,
-                MaterialKey: selectedMaterialKey,
-                MeshKey: meshKey,
-                WorldUnity: worldUnity,
-                ViewDepth: visible.ViewDepth,
-                IsFallbackPbr: isFallbackPbr,
-                CastShadows: item.CastShadows,
-                ReceiveShadows: item.ReceiveShadows,
-                LightmapIndex: lightmapIdx,
-                LightmapScaleOffset: item.LightmapScaleOffset,
-                ReflectionProbeIndex: probeSel.PrimaryIndex,
-                WorldCenterUnity: worldCenterUnity,
-                WorldBoundsExtentUnity: worldBoundsExtentUnity,
-                ShadowPassOnly: visible.IsShadowOnlyCapture,
-                RenderingLayerMask: item.RenderingLayerMask,
-                HeightFog: itemHeightFog,
-                SecondaryReflectionProbeIndex: probeSel.SecondaryIndex,
-                ReflectionProbeBlendWeight: probeSel.BlendWeight,
-                UseHdrpProbeVolumes: isFallbackPbr && environment?.ActiveRenderPipeline == PlayerRenderPipelineSettings.HighDefinition));
-
-            if (!isShadowOnly)
-            {
-                if (isFallbackPbr)
-                {
-                    fallbackDrawCount++;
-                }
-                else
-                {
-                    realDrawCount++;
-                    if ((matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagAnimated) != 0)
-                    {
-                        hasAnimatedDraw = true;
-                    }
-                }
-            }
-        }
-
-        return (hasAnimatedDraw, realDrawCount, fallbackDrawCount);
-    }
-
-    private bool TryResolveDrawMaterial(
-        Scene3DRenderItem item,
-        bool isShadowOnly,
-        bool hasLiveEdited,
-        IReadOnlySet<int>? liveEdited,
-        Scene3DShaderDrawStateSnapshot drawState,
-        Scene3DShaderItemDenseCache denseCache,
-        bool uses2DRenderer,
-        int meshKey,
-        out int selectedMaterialKey,
-        out bool isFallbackPbr,
-        out byte matFlags)
-    {
-        selectedMaterialKey = 0;
-        isFallbackPbr = false;
-        matFlags = 0;
-
-        bool isLiveEdited = !isShadowOnly && hasLiveEdited && liveEdited!.Contains(item.Index);
-        bool isSpriteFallback = !isShadowOnly && IsSpriteFallbackRenderItem(item);
-        if (isLiveEdited || isSpriteFallback)
-        {
-            int liveKey = Scene3DShaderKeyCodec.LiveOverrideFallbackMaterialKey(item.Index);
-            if (!drawState.ReadyLiveOverrideMaterials.Contains(liveKey))
-            {
-                return false;
-            }
-            selectedMaterialKey = liveKey;
-            isFallbackPbr = true;
-            return true;
-        }
-
-        if (!TryGetCachedRealMaterialKey(item, drawState.DeclaredLightmaps, uses2DRenderer, denseCache.RealMaterialKeys, out int realMatKey))
-        {
-            return false;
-        }
-
-        matFlags = drawState.GetMaterialFlags(realMatKey);
-        if ((matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagReady) == 0)
-        {
-            return false;
-        }
-
-        var meshTier = drawState.IsFastUploadedMesh(meshKey)
-            ? Scene3DShaderMeshTier.FastUploaded
-            : Scene3DShaderMeshTier.FullReady;
-        if (Scene3DShaderWavePlanner.ShouldDeferDrawForFullMeshUpgrade(
-                meshKey, item.MeshIndex, (matFlags & Scene3DShaderDrawStateSnapshot.MaterialFlagFullMesh) != 0, meshTier))
-        {
-            return false;
-        }
-
-        selectedMaterialKey = realMatKey;
-        return true;
-    }
-
-    private bool TryGetCachedRealMaterialKey(
-        Scene3DRenderItem item,
-        FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
-        bool uses2DRenderer,
-        int[] denseMatKeys,
-        out int realMatKey)
-    {
-        if ((uint)item.Index < (uint)denseMatKeys.Length)
-        {
-            int cachedKey = denseMatKeys[item.Index];
-            if (cachedKey > 0)
-            {
-                realMatKey = cachedKey;
-                return true;
-            }
-            if (cachedKey < 0)
-            {
-                realMatKey = 0;
-                return false;
-            }
-
-            bool resolved = TryGetRealMaterialKey(item, declaredLightmaps, uses2DRenderer, out realMatKey, out _, out _, out _);
-            denseMatKeys[item.Index] = resolved ? realMatKey : -1;
-            return resolved;
-        }
-
-        return TryGetRealMaterialKey(item, declaredLightmaps, uses2DRenderer, out realMatKey, out _, out _, out _);
-    }
-
-    private static Scene3DDualReflectionProbeSelection ResolveDrawReflectionProbes(
-        D3D11ShaderPreviewRenderer.SceneRenderer renderer,
-        Scene3DRenderItem item,
-        int selectedMaterialKey,
-        bool isFallbackPbr,
-        bool hasProbes,
-        bool hasEffectiveBounds,
-        Vector3 worldCenterUnity,
-        Scene3DReflectionProbeBounds[] probes,
-        Scene3DShaderItemDenseCache denseCache)
-    {
-        if (item.ReflectionProbeUsage == 0 || !hasProbes)
-        {
-            return new Scene3DDualReflectionProbeSelection(-1, -1, 1f);
-        }
-
-        bool useProbeRotation = !isFallbackPbr && renderer.UsesProbeRotation(selectedMaterialKey);
-        if (!hasEffectiveBounds && (uint)item.Index < (uint)denseCache.StaticDualProbesNoRot.Length)
-        {
-            var probeArr = useProbeRotation ? denseCache.StaticDualProbesWithRot : denseCache.StaticDualProbesNoRot;
-            var cachedProbe = probeArr[item.Index];
-            if (cachedProbe.PrimaryIndex != Scene3DShaderItemDenseCache.UncachedProbe)
-            {
-                return cachedProbe;
-            }
-
-            var computed = Scene3DEnvironmentCoordinator.SelectDualReflectionProbes(worldCenterUnity, probes, useProbeRotation);
-            probeArr[item.Index] = computed;
-            return computed;
-        }
-
-        return Scene3DEnvironmentCoordinator.SelectDualReflectionProbes(worldCenterUnity, probes, useProbeRotation);
-    }
-
     private void ResetWorkerForNewSnapshot(Scene3DShaderViewRequest request)
     {
         var snapshot = request.Snapshot;
@@ -1829,7 +1305,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                 workerAdapterLuid: _state.WorkerAdapterLuid,
                 desiredAdapterLuid: desiredPreferredLuid);
 
-        var (teardownTask, recycleResetState, surfaceResetTask) = ScheduleTransitionTeardownOrRecycle(
+        var (teardownTask, recycleResetState) = ScheduleTransitionTeardownOrRecycle(
             oldWorker, oldSession, canRecycleWorker);
 
         bool preserveStreamCache = ReferenceEquals(_state.StreamUsageMap?.Snapshot, snapshot);
@@ -1838,7 +1314,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         if (teardownTask.IsCompleted
             && surfaceInitTask == null
-            && (surfaceResetTask == null || surfaceResetTask.IsCompleted)
             && recycleResetState == null)
         {
             _state.PendingTransitionSnapshot = null;
@@ -1851,11 +1326,11 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.PendingTransitionGeneration = generation;
         _host.SetShaderViewStatusText("Switching scene...");
 
-        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, surfaceResetTask, snapshot, request, generation, prepToken, recycleResetState)
+        _ = CompleteSceneTransitionAsync(teardownTask, surfaceInitTask, snapshot, request, generation, prepToken, recycleResetState)
             .ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
     }
 
-    private (Task TeardownTask, Scene3DShaderRecycleResetState? RecycleState, Task? SurfaceResetTask)
+    private (Task TeardownTask, Scene3DShaderRecycleResetState? RecycleState)
         ScheduleTransitionTeardownOrRecycle(
             Scene3DShaderViewWorker? oldWorker,
             Scene3DShaderAssetSession? oldSession,
@@ -1885,7 +1360,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
                     try { oldSession?.Dispose(); } catch { }
                 },
                 requestLohCompaction: false);
-            return (task, recycleState, null);
+            return (task, recycleState);
         }
 
         _host.ClearVulkanZeroCopyCallbacks();
@@ -1895,34 +1370,14 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.WorkerBackendKind = null;
         _state.WorkerAdapterLuid = null;
 
-        Task? surfaceResetTask = oldWorker != null ? _host.ResetGpuSurfaceImportsAsync() : null;
-        if (oldWorker == null && oldSession == null)
-        {
-            return (_state.TransitionGate.CurrentTeardownTask, null, surfaceResetTask);
-        }
-
-        var teardownTask = _state.TransitionGate.EnqueueTeardown(
-            clearPending: oldWorker != null ? oldWorker.ClearPendingWork : null,
-            disposeResources: () =>
-            {
-                try { oldWorker?.Dispose(); } catch { }
-            },
-            awaitCompletion: async () =>
-            {
-                if (oldWorker != null)
-                {
-                    try { await oldWorker.Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
-                }
-                try { oldSession?.Dispose(); } catch { }
-            },
-            requestLohCompaction: false);
-        return (teardownTask, null, surfaceResetTask);
+        Task surfaceReset = oldWorker != null ? _host.ResetGpuSurfaceImportsAsync() : Task.CompletedTask;
+        var teardownTask = TeardownWorkerAndSession(oldWorker, oldSession, surfaceReset, shouldCompactLoh: false);
+        return (teardownTask, null);
     }
 
     private async Task CompleteSceneTransitionAsync(
         Task teardownTask,
         Task<bool>? surfaceInitTask,
-        Task? surfaceResetTask,
         Scene3DPreviewSnapshot snapshot,
         Scene3DShaderViewRequest request,
         int generation,
@@ -1932,10 +1387,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         if (!teardownTask.IsCompleted)
         {
             try { await teardownTask.ConfigureAwait(true); } catch { }
-        }
-        if (surfaceResetTask != null && !surfaceResetTask.IsCompleted)
-        {
-            try { await surfaceResetTask.ConfigureAwait(true); } catch { }
         }
         if (surfaceInitTask != null)
         {
@@ -2025,18 +1476,8 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         _state.WorkerUsesVulkanZeroCopy = false;
         _state.WorkerBackendKind = null;
         _state.WorkerAdapterLuid = null;
-        await _host.ResetGpuSurfaceImportsAsync().ConfigureAwait(true);
-        if (!worker.Completion.IsCompleted)
-        {
-            _ = _state.TransitionGate.EnqueueTeardown(
-                clearPending: worker.ClearPendingWork,
-                disposeResources: () => { try { worker.Dispose(); } catch { } },
-                awaitCompletion: async () =>
-                {
-                    try { await worker.Completion.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
-                },
-                requestLohCompaction: false);
-        }
+        await TeardownWorkerAndSession(worker, null, _host.ResetGpuSurfaceImportsAsync(), shouldCompactLoh: false)
+            .ConfigureAwait(true);
     }
 
     private void CompleteWorkerInitializationForSnapshot(
@@ -2065,7 +1506,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var initialView = request.Items;
         _state.PreparationOrder = new(() => Scene3DShaderWavePlanner.BuildPreparationOrder(snapshot, initialView));
 
-        var allReferencedLightmaps = Scene3DEnvironmentCoordinator.CollectReferencedLightmapIndices(snapshot, includeInactive: true);
+        var allReferencedLightmaps = SceneLightmapPlanner.CollectReferencedLightmapIndices(snapshot, includeInactive: true);
         _state.Lightmaps = snapshot.Lightmaps
             .Where(lm => lm != null && lm.Index >= 0 && lm.ColorLightmap.IsValid && allReferencedLightmaps.Contains(lm.Index))
             .ToFrozenDictionary(lm => lm.Index);
@@ -2073,7 +1514,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         var initialFastBatch = _state.SnapshotPendingFastMeshes(snapshot);
         if (initialFastBatch.Count > 0)
         {
-            DispatchFastFallbackMeshUploads(_state.Worker!, initialFastBatch, generation, prepToken);
+            _uploads.DispatchFastFallbackMeshUploads(_state.Worker!, initialFastBatch, generation, prepToken);
         }
 
         _environment.StartEnvironmentLoadAsync(_state.Worker!, _state.AssetSession, request, generation, prepToken);
@@ -2145,516 +1586,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
     }
 
-    private void DispatchFallbackTextureGpuUploads(
-        Scene3DShaderViewWorker worker,
-        Scene3DPreviewSnapshot snapshot,
-        Scene3DStreamTextureUsageMap usageMap,
-        IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch,
-        int generation,
-        CancellationToken prepToken)
-    {
-        if (batch == null || batch.Count == 0)
-        {
-            return;
-        }
-
-        int snapshotHash = RuntimeHelpers.GetHashCode(snapshot);
-        _ = Task.Run(async () =>
-        {
-            var prepared = PrepareFallbackTextureUploads(batch, usageMap, snapshotHash, prepToken);
-            if (prepared.Count == 0)
-            {
-                return;
-            }
-
-            try
-            {
-                await worker.EnqueueUploadAsync(renderer =>
-                {
-                    for (int i = 0; i < prepared.Count; i++)
-                    {
-                        var item = prepared[i];
-                        if (item.SrgbTex != null) renderer.UploadFallbackSceneTexture(item.TextureIndex, item.SrgbTex, srgb: true);
-                        if (item.LinearTex != null) renderer.UploadFallbackSceneTexture(item.TextureIndex, item.LinearTex, srgb: false);
-                    }
-                }, prepToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
-            {
-                _host.PostToUi(() => HandleFatalDeviceFailure(generation, ex.Message), Scene3DUiDispatchPriority.Normal);
-                return;
-            }
-            catch (Exception ex)
-            {
-                LogWarningOnce("fallback-tex-upload", ex.Message, $"Fallback PBR texture upload skipped: {ex.Message}");
-                return;
-            }
-
-            var uploadedMeta = BuildUploadedFallbackTextureMetadata(prepared);
-            _host.PostToUi(() =>
-            {
-                if (generation != _state.Generation || _host.IsClosingOrClosed) return;
-                for (int i = 0; i < uploadedMeta.Length; i++)
-                {
-                    _state.FallbackTextureMeta[uploadedMeta[i].TextureIndex] = uploadedMeta[i].Meta;
-                }
-                _state.AssetsChanged = true;
-                Tick();
-            }, Scene3DUiDispatchPriority.Normal);
-        }, prepToken);
-    }
-
-    private List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)>
-        PrepareFallbackTextureUploads(
-            IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch,
-            Scene3DStreamTextureUsageMap usageMap,
-            int snapshotHash,
-            CancellationToken prepToken)
-    {
-        var prepared = new List<(int, int, int, bool, bool, ShaderPreviewTexture?, ShaderPreviewTexture?)>(batch.Count);
-        for (int i = 0; i < batch.Count; i++)
-        {
-            if (prepToken.IsCancellationRequested)
-            {
-                prepared.Clear();
-                return prepared;
-            }
-
-            var entry = batch[i];
-            bool isBaseMap = usageMap.BaseMapIndices.Contains(entry.TextureIndex);
-            bool needSrgb = usageMap.SrgbIndices.Contains(entry.TextureIndex);
-            bool needLinear = usageMap.LinearIndices.Contains(entry.TextureIndex);
-            if (!needSrgb && !needLinear) needSrgb = true;
-
-            bool hasTransparent = (entry.PreserveAlpha || isBaseMap)
-                && Scene3DEnvironmentCoordinator.HasTransparentPixels(entry.Rgba);
-
-            string baseKey = $"scene-fb-tex:{snapshotHash}:{entry.TextureIndex}";
-            byte[] bottomUp = Scene3DEnvironmentCoordinator.FlipRgbaRowsVertically(entry.Rgba, entry.Width, entry.Height);
-            var srgbTex = needSrgb
-                ? Scene3DEnvironmentCoordinator.CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: true, $"{baseKey}:srgb")
-                : null;
-            var linTex = needLinear
-                ? Scene3DEnvironmentCoordinator.CreateShaderPreviewTextureFromBottomUpRgba(bottomUp, entry.Width, entry.Height, srgb: false, $"{baseKey}:lin")
-                : null;
-            prepared.Add((entry.TextureIndex, entry.Width, entry.Height, hasTransparent, entry.PreserveAlpha, srgbTex, linTex));
-        }
-
-        return prepared;
-    }
-
-    private (int TextureIndex, Scene3DFallbackTextureMetadata Meta)[] BuildUploadedFallbackTextureMetadata(
-        List<(int TextureIndex, int Width, int Height, bool HasTransparentPixels, bool PreserveAlpha, ShaderPreviewTexture? SrgbTex, ShaderPreviewTexture? LinearTex)> prepared)
-    {
-        var uploadedMeta = new (int TextureIndex, Scene3DFallbackTextureMetadata Meta)[prepared.Count];
-        for (int i = 0; i < prepared.Count; i++)
-        {
-            var item = prepared[i];
-            int version = Interlocked.Increment(ref _state.FallbackTextureSeq);
-            uploadedMeta[i] = (
-                item.TextureIndex,
-                new Scene3DFallbackTextureMetadata(
-                    item.Width, item.Height, item.HasTransparentPixels, item.PreserveAlpha,
-                    item.SrgbTex != null, item.LinearTex != null, version));
-        }
-        return uploadedMeta;
-    }
-
-    private void DispatchFastFallbackMeshUploads(
-        Scene3DShaderViewWorker worker,
-        IReadOnlyList<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> batch,
-        int generation,
-        CancellationToken prepToken)
-    {
-        if (_state.Snapshot is not { } activeSnap) return;
-        List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)>? eligible = null;
-        for (int i = 0; i < batch.Count; i++)
-        {
-            var item = batch[i];
-            if ((!_state.MeshTiers.TryGetValue(item.MeshIndex, out var tier) || tier == Scene3DShaderMeshTier.None)
-                && _state.DispatchedFastMeshIndices.Add(item.MeshIndex))
-            {
-                eligible ??= new List<(int, Scene3DMeshGeometryPayload)>(batch.Count);
-                eligible.Add(item);
-            }
-        }
-
-        if (eligible == null || eligible.Count == 0)
-        {
-            _state.RemovePendingFastMeshes(activeSnap, batch);
-            return;
-        }
-
-        _ = Task.Run(async () =>
-        {
-            List<int>? uploadedIndices = null;
-            try
-            {
-                prepToken.ThrowIfCancellationRequested();
-                var builtBatch = await BuildFastMeshBatchAsync(eligible, prepToken).ConfigureAwait(false);
-                if (builtBatch.Count == 0) return;
-
-                uploadedIndices = await worker.EnqueueUploadAsync(renderer =>
-                {
-                    var applied = new List<int>(builtBatch.Count);
-                    for (int i = 0; i < builtBatch.Count; i++)
-                    {
-                        var (meshIndex, built) = builtBatch[i];
-                        if (!renderer.HasMesh(meshIndex))
-                        {
-                            UploadPreparedMesh(renderer, meshIndex, built);
-                            applied.Add(meshIndex);
-                        }
-                    }
-                    return applied;
-                }, prepToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch
-            {
-            }
-            finally
-            {
-                _state.RemovePendingFastMeshes(activeSnap, eligible);
-                var capturedUploaded = uploadedIndices;
-                _host.PostToUi(
-                    () => CompleteFastFallbackMeshUploadOnUi(activeSnap, eligible, capturedUploaded, generation),
-                    Scene3DUiDispatchPriority.Render);
-            }
-        });
-    }
-
-    private async Task<List<(int MeshIndex, PreparedScene3DShaderMesh Built)>> BuildFastMeshBatchAsync(
-        List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> eligible,
-        CancellationToken prepToken)
-    {
-        var builtBatch = new List<(int MeshIndex, PreparedScene3DShaderMesh Built)>(eligible.Count);
-        await _state.FastMeshConvertGate.WaitAsync(prepToken).ConfigureAwait(false);
-        try
-        {
-            for (int i = 0; i < eligible.Count; i++)
-            {
-                if (prepToken.IsCancellationRequested)
-                {
-                    builtBatch.Clear();
-                    return builtBatch;
-                }
-
-                var (meshIndex, payload) = eligible[i];
-                try
-                {
-                    builtBatch.Add((meshIndex, BuildPrepackedFromPayload(payload)));
-                }
-                catch (OperationCanceledException)
-                {
-                    builtBatch.Clear();
-                    return builtBatch;
-                }
-                catch
-                {
-                }
-            }
-        }
-        finally
-        {
-            _state.FastMeshConvertGate.Release();
-        }
-        return builtBatch;
-    }
-
-    private void CompleteFastFallbackMeshUploadOnUi(
-        Scene3DPreviewSnapshot activeSnap,
-        List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> eligible,
-        List<int>? capturedUploaded,
-        int generation)
-    {
-        if (generation != _state.Generation || _host.IsClosingOrClosed)
-        {
-            return;
-        }
-
-        for (int i = 0; i < eligible.Count; i++)
-        {
-            _state.DispatchedFastMeshIndices.Remove(eligible[i].MeshIndex);
-        }
-
-        if (capturedUploaded == null || capturedUploaded.Count == 0)
-        {
-            return;
-        }
-
-        bool anyAdded = false;
-        bool showInactive = _host.ShowInactiveObjects;
-        var matMeshIndex = _state.MaterialMeshIndex;
-        for (int i = 0; i < capturedUploaded.Count; i++)
-        {
-            int idx = capturedUploaded[i];
-            _state.FastUploadedMeshIndices[idx] = 0;
-            if (!_state.MeshTiers.TryGetValue(idx, out var tier) || tier == Scene3DShaderMeshTier.None)
-            {
-                var assignedTier = activeSnap.UniqueMeshes[idx].TerrainPatch.HasValue
-                    ? Scene3DShaderMeshTier.FullReady : Scene3DShaderMeshTier.FastUploaded;
-                _state.MeshTiers[idx] = assignedTier;
-                anyAdded = true;
-
-                if (assignedTier == Scene3DShaderMeshTier.FastUploaded
-                    && matMeshIndex != null
-                    && (showInactive || matMeshIndex.ActiveMeshIndices.Contains(idx))
-                    && matMeshIndex.MaterialsByMeshIndex.TryGetValue(idx, out var matKeys))
-                {
-                    for (int m = 0; m < matKeys.Length; m++)
-                    {
-                        if (_state.MaterialsRequiringFullMesh.Contains(matKeys[m]))
-                        {
-                            _state.UrgentFullMeshUpgrades.Add(idx);
-                            _state.HasMoreToPrepare = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (anyAdded)
-        {
-            _state.DrawStateDirty = true;
-            _state.AssetsChanged = true;
-            Tick();
-        }
-    }
-
-    private void SyncLiveOverrideFallbackMaterials(
-        Scene3DShaderViewWorker worker,
-        Scene3DShaderViewRequest request,
-        int generation,
-        CancellationToken prepToken)
-    {
-        var liveIndices = request.LiveEditedItemIndices;
-        var items = request.Items;
-        if (!HasAnyFallbackMaterialTarget(liveIndices, items))
-        {
-            ClearAllLiveOverrideFallbackMaterials(worker, prepToken);
-            return;
-        }
-
-        var (updates, activeKeys, neededTextures) = CollectLiveOverrideMaterialUpdates(request, liveIndices, items);
-        if (neededTextures.Count > 0)
-        {
-            var usage = _state.EnsureStreamCacheBoundToSnapshot(request.Snapshot);
-            _ = Task.Run(() => _host.StreamTexturesForFallbackEdits(
-                request.Snapshot,
-                () => prepToken.IsCancellationRequested,
-                neededTextures.Contains,
-                batch => DispatchFallbackTextureGpuUploads(worker, request.Snapshot, usage, batch, generation, prepToken),
-                prepToken), prepToken);
-        }
-
-        RemoveStaleLiveOverrideFallbackMaterials(worker, activeKeys, prepToken);
-        if (updates is { Count: > 0 })
-        {
-            UploadLiveOverrideFallbackMaterialsAsync(worker, request, updates, generation, prepToken);
-        }
-    }
-
-    private static bool HasAnyFallbackMaterialTarget(
-        IReadOnlySet<int>? liveIndices,
-        IReadOnlyList<Scene3DShaderViewItem> items)
-    {
-        if (liveIndices != null && liveIndices.Count > 0) return true;
-        for (int i = 0; i < items.Count; i++)
-        {
-            if (IsSpriteFallbackRenderItem(items[i].Item)) return true;
-        }
-        return false;
-    }
-
-    private void ClearAllLiveOverrideFallbackMaterials(Scene3DShaderViewWorker worker, CancellationToken prepToken)
-    {
-        if (_state.DispatchedLiveOverrideVersions.Count == 0) return;
-
-        var keysToRemove = _state.DispatchedLiveOverrideVersions.Keys.ToArray();
-        _state.DispatchedLiveOverrideVersions.Clear();
-        _state.ReadyLiveOverrideMaterials.Clear();
-        _state.DrawStateDirty = true;
-        _state.AssetsChanged = true;
-        _ = worker.EnqueueUploadAsync(renderer =>
-        {
-            for (int i = 0; i < keysToRemove.Length; i++)
-            {
-                renderer.RemoveFallbackMaterial(keysToRemove[i]);
-            }
-        }, prepToken);
-    }
-
-    private (List<(int LiveKey, Scene3DRenderItem Item, MaterialLivePreviewOverride? MaterialOverride)>? Updates, HashSet<int> ActiveKeys, HashSet<int> NeededTextures)
-        CollectLiveOverrideMaterialUpdates(
-            Scene3DShaderViewRequest request,
-            IReadOnlySet<int>? liveIndices,
-            IReadOnlyList<Scene3DShaderViewItem> items)
-    {
-        List<(int, Scene3DRenderItem, MaterialLivePreviewOverride?)>? updates = null;
-        var activeKeys = new HashSet<int>(liveIndices?.Count ?? 16);
-        var neededTextures = new HashSet<int>();
-
-        void RequestTexture(int index)
-        {
-            if (index >= 0 && _state.EditTextureRequests.Add(index))
-            {
-                neededTextures.Add(index);
-            }
-        }
-
-        for (int i = 0; i < items.Count; i++)
-        {
-            var item = items[i].Item;
-            bool isLiveItem = liveIndices != null && liveIndices.Contains(item.Index);
-            bool isSpriteItem = IsSpriteFallbackRenderItem(item);
-            if (!isLiveItem && !isSpriteItem) continue;
-
-            RequestTexture(item.TextureIndex);
-            RequestTexture(item.NormalTextureIndex);
-            RequestTexture(item.MaskTextureIndex);
-            RequestTexture(item.EmissionTextureIndex);
-            if (item.HdrpLit is { } lit)
-            {
-                foreach (var map in lit.Maps) RequestTexture(map.TextureIndex);
-            }
-
-            int liveKey = Scene3DShaderKeyCodec.LiveOverrideFallbackMaterialKey(item.Index);
-            activeKeys.Add(liveKey);
-            var texSig = Scene3DEnvironmentCoordinator.ComputeFallbackMaterialTextureSignature(item, _state.FallbackTextureMeta);
-            int combinedVersion = HashCode.Combine(isLiveItem ? request.OverrideVersion : 0, texSig);
-            if (_state.DispatchedLiveOverrideVersions.TryGetValue(liveKey, out int prevVer) && prevVer == combinedVersion)
-            {
-                continue;
-            }
-
-            _state.DispatchedLiveOverrideVersions[liveKey] = combinedVersion;
-            var matOverride = isLiveItem
-                ? ResolveLiveMaterialOverrideForItem(item, request.LiveMaterialOverride, request.SessionMaterialOverrides)
-                : null;
-            updates ??= new List<(int, Scene3DRenderItem, MaterialLivePreviewOverride?)>(liveIndices?.Count ?? 16);
-            updates.Add((liveKey, item, matOverride));
-        }
-
-        return (updates, activeKeys, neededTextures);
-    }
-
-    private void RemoveStaleLiveOverrideFallbackMaterials(
-        Scene3DShaderViewWorker worker,
-        HashSet<int> activeKeys,
-        CancellationToken prepToken)
-    {
-        List<int>? removals = null;
-        foreach (int existingKey in _state.DispatchedLiveOverrideVersions.Keys.ToArray())
-        {
-            if (!activeKeys.Contains(existingKey))
-            {
-                _state.DispatchedLiveOverrideVersions.Remove(existingKey);
-                _state.ReadyLiveOverrideMaterials.Remove(existingKey);
-                removals ??= new List<int>();
-                removals.Add(existingKey);
-            }
-        }
-
-        if (removals == null || removals.Count == 0) return;
-
-        _state.DrawStateDirty = true;
-        _state.AssetsChanged = true;
-        var removedCopy = removals;
-        _ = worker.EnqueueUploadAsync(renderer =>
-        {
-            for (int i = 0; i < removedCopy.Count; i++)
-            {
-                renderer.RemoveFallbackMaterial(removedCopy[i]);
-            }
-        }, prepToken);
-    }
-
-    private void UploadLiveOverrideFallbackMaterialsAsync(
-        Scene3DShaderViewWorker worker,
-        Scene3DShaderViewRequest request,
-        List<(int LiveKey, Scene3DRenderItem Item, MaterialLivePreviewOverride? MaterialOverride)> updatesCopy,
-        int generation,
-        CancellationToken prepToken)
-    {
-        var metaSnapshot = _state.FallbackTextureMeta;
-        var sessionTexOverrides = request.SessionTextureOverrides;
-        _ = Task.Run(async () =>
-        {
-            var prepared = new List<(int Key, FallbackPbrMaterialData Data)>(updatesCopy.Count);
-            for (int i = 0; i < updatesCopy.Count; i++)
-            {
-                if (prepToken.IsCancellationRequested) return;
-                var (liveKey, item, matOverride) = updatesCopy[i];
-                var data = Scene3DEnvironmentCoordinator.BuildFallbackPbrMaterialData(item, matOverride, metaSnapshot, sessionTexOverrides);
-                prepared.Add((liveKey, data));
-            }
-
-            try
-            {
-                await worker.EnqueueUploadAsync(renderer =>
-                {
-                    for (int i = 0; i < prepared.Count; i++)
-                    {
-                        renderer.SetFallbackMaterial(prepared[i].Key, prepared[i].Data);
-                    }
-                }, prepToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch
-            {
-                return;
-            }
-
-            _host.PostToUi(() =>
-            {
-                if (generation != _state.Generation || _host.IsClosingOrClosed) return;
-                for (int i = 0; i < prepared.Count; i++)
-                {
-                    if (_state.DispatchedLiveOverrideVersions.ContainsKey(prepared[i].Key))
-                    {
-                        _state.ReadyLiveOverrideMaterials.Add(prepared[i].Key);
-                    }
-                }
-                _state.DrawStateDirty = true;
-                _state.AssetsChanged = true;
-                Tick();
-            }, Scene3DUiDispatchPriority.Render);
-        }, prepToken);
-    }
-
-    private static MaterialLivePreviewOverride? ResolveLiveMaterialOverrideForItem(
-        Scene3DRenderItem item,
-        MaterialLivePreviewOverride? activeLive,
-        IReadOnlyDictionary<Scene3DEditKey, MaterialLivePreviewOverride>? sessionOverrides)
-    {
-        if (activeLive != null && MaterialLivePreviewService.MatchesSceneItem(item, activeLive))
-        {
-            return activeLive;
-        }
-
-        if (sessionOverrides != null && item.MaterialPathId != 0)
-        {
-            var key = Scene3DEditKey.Create(item.MaterialSourceFileName, item.MaterialPathId);
-            if (sessionOverrides.TryGetValue(key, out var found))
-            {
-                return found;
-            }
-        }
-
-        return null;
-    }
-
     private bool HasUnpreparedVisibleItem(Scene3DShaderViewRequest request)
     {
         var items = request.Items;
@@ -2665,7 +1596,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             var item = items[i].Item;
             if (item == null || item.IsCollider) continue;
 
-            bool hasKey = TryGetRealMaterialKey(item, _state.Lightmaps, request.Uses2DRenderer, out int matKey, out _, out _, out _);
+            bool hasKey = _state.Variants.TryGetRealMaterialKey(item, _state.Lightmaps, request.Uses2DRenderer, out int matKey, out _, out _, out _);
             if (hasKey && !_state.MaterialStates.ContainsKey(matKey))
             {
                 return true;
@@ -2721,13 +1652,13 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             return;
         }
 
-        var waveInput = CapturePrepWaveInput(request, showInactiveObjects);
+        var waveInput = CaptureSceneShaderWaveInput(request, showInactiveObjects);
         _state.Preparing = true;
         UpdateStatus(_state.LastRenderedCount, force: false);
         _ = RunPrepWaveAsync(worker, session, waveInput, generation, prepToken);
     }
 
-    private PrepWaveInput CapturePrepWaveInput(Scene3DShaderViewRequest request, bool showInactiveObjects)
+    private SceneShaderWaveInput CaptureSceneShaderWaveInput(Scene3DShaderViewRequest request, bool showInactiveObjects)
     {
         var knownMaterialKeys = new HashSet<int>(_state.MaterialStates.Keys);
         var readyMaterialKeys = new HashSet<int>();
@@ -2743,7 +1674,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             ? request.Snapshot.Environment.FogMode
             : 0;
 
-        return new PrepWaveInput(
+        return new SceneShaderWaveInput(
             Snapshot: request.Snapshot,
             PreparationOrder: _state.PreparationOrder!,
             CurrentVisibleItems: request.Items.Count > 0 ? request.Items.ToArray() : Array.Empty<Scene3DShaderViewItem>(),
@@ -2754,55 +1685,29 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             ReadyMaterialKeys: readyMaterialKeys,
             MaterialsRequiringFullMesh: new HashSet<int>(_state.MaterialsRequiringFullMesh),
             MeshTiersSnapshot: new Dictionary<int, Scene3DShaderMeshTier>(_state.MeshTiers),
-            UrgentFullMeshUpgrades: new HashSet<int>(_state.UrgentFullMeshUpgrades),
+            UrgentFullMeshUpgrades: _state.UrgentFullMeshUpgrades.ToImmutable(),
             DeclaredLightmaps: _state.Lightmaps,
             Uses2DRenderer: request.Uses2DRenderer,
             EffectiveFogMode: effectiveFogMode,
-            RetainCpuOccluders: _host.ShouldRetainCpuOccluderMeshes());
-    }
-
-    private sealed record PrepWaveInput(
-        Scene3DPreviewSnapshot Snapshot,
-        Lazy<IReadOnlyList<Scene3DRenderItem>> PreparationOrder,
-        IReadOnlyList<Scene3DShaderViewItem> CurrentVisibleItems,
-        Scene3DShaderMaterialMeshIndex? ExistingMaterialMeshIndex,
-        int StartIndex,
-        bool ShowInactiveObjects,
-        HashSet<int> KnownMaterialKeys,
-        HashSet<int> ReadyMaterialKeys,
-        HashSet<int> MaterialsRequiringFullMesh,
-        Dictionary<int, Scene3DShaderMeshTier> MeshTiersSnapshot,
-        HashSet<int> UrgentFullMeshUpgrades,
-        FrozenDictionary<int, Scene3DLightmapEntry> DeclaredLightmaps,
-        bool Uses2DRenderer,
-        int EffectiveFogMode,
-        bool RetainCpuOccluders);
-
-    private sealed class PrepWaveAccumulator(Scene3DShaderMaterialMeshIndex? initialIndex, int startIndex)
-    {
-        public ConcurrentBag<Scene3DShaderMaterialPrepOutcome> MaterialOutcomes { get; } = new();
-        public ConcurrentBag<(int MeshIndex, Scene3DShaderMeshTier Tier)> MeshOutcomes { get; } = new();
-        public ConcurrentBag<(int MeshIndex, Scene3DOccluderMesh Occluder)> Occluders { get; } = new();
-        public ConcurrentBag<int> UnavailableMeshes { get; } = new();
-        public List<int>? ConsumedUrgentUpgrades { get; set; }
-        public Scene3DShaderMaterialMeshIndex? BuiltMaterialMeshIndex { get; set; } = initialIndex;
-        public int HasMoreAfterWave;
-        public int NextIndex { get; set; } = startIndex;
-        public string? FatalDeviceError;
+            RetainCpuOccluders: _host.ShouldRetainCpuOccluderMeshes(),
+            Generation: _state.Generation,
+            MeshStreamingActive: _host.IsMeshStreamingActive,
+            AssetStreamingActive: _host.IsAssetStreamingActive,
+            Variants: _state.Variants);
     }
 
     private async Task RunPrepWaveAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
-        PrepWaveInput input,
+        SceneShaderWaveInput input,
         int generation,
         CancellationToken prepToken)
     {
-        var acc = new PrepWaveAccumulator(input.ExistingMaterialMeshIndex, input.StartIndex);
+        var acc = new SceneShaderWaveResults(input.ExistingMaterialMeshIndex, input.StartIndex);
 
         await Scene3DShaderWavePlanner.RunPrepWaveWithGuaranteedCompletionAsync(
             waveWork: () => Task.Run(
-                () => ExecutePrepWaveWorkAsync(worker, session, input, acc, prepToken),
+                () => _waves.ExecuteAsync(worker, session, input, acc, prepToken),
                 prepToken),
             postCompletion: (wasCanceled, unhandledError) =>
             {
@@ -2825,702 +1730,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             }).ConfigureAwait(false);
     }
 
-    private async Task ExecutePrepWaveWorkAsync(
-        Scene3DShaderViewWorker worker,
-        Scene3DShaderAssetSession session,
-        PrepWaveInput input,
-        PrepWaveAccumulator acc,
-        CancellationToken prepToken)
-    {
-        prepToken.ThrowIfCancellationRequested();
-
-        var selection = SelectWaveForExecution(input, acc, prepToken);
-        if (selection.WaveMaterials.Count == 0 && selection.WaveMeshes.Count == 0)
-        {
-            return;
-        }
-
-        int prepConcurrency = Scene3DShaderWavePlanner.ResolvePrepConcurrency(_host.IsAssetStreamingActive, Environment.ProcessorCount);
-        var cache = ShaderPreviewSceneCache.Shared.CreateScopedView(worker.TryGetUploadedTextureStub);
-        var orderedMaterials = OrderWaveMaterialsByBundle(session, selection.WaveMaterials);
-        var orderedMeshes = OrderWaveMeshesByBundle(session, selection.WaveMeshes);
-
-        var (meshWorkByIndex, meshBatchRequests) = FilterWaveMeshRequests(orderedMeshes);
-        bool hasMaterials = orderedMaterials.Length > 0;
-        bool hasMeshes = meshBatchRequests.Count > 0;
-        int matConcurrency = hasMaterials ? (hasMeshes ? Math.Max(1, prepConcurrency / 2) : prepConcurrency) : 0;
-        int meshConcurrency = hasMeshes ? (hasMaterials ? Math.Max(1, prepConcurrency - matConcurrency) : prepConcurrency) : 0;
-
-        using var uploadHub = new PrepWaveUploadHub(this, worker, input.Snapshot, input.RetainCpuOccluders, acc, prepToken);
-        var stageTasks = new List<Task>(2);
-
-        if (hasMaterials)
-        {
-            stageTasks.Add(Task.Run(
-                () => RunMaterialPrepStage(session, input.Snapshot, orderedMaterials, cache, matConcurrency, uploadHub, acc, prepToken),
-                prepToken));
-        }
-
-        if (hasMeshes)
-        {
-            stageTasks.Add(Task.Run(
-                () => RunMeshPrepStage(session, input.Snapshot, meshWorkByIndex, meshBatchRequests, meshConcurrency, uploadHub, acc, prepToken),
-                prepToken));
-        }
-
-        if (stageTasks.Count > 0)
-        {
-            await Task.WhenAll(stageTasks).ConfigureAwait(false);
-        }
-
-        await uploadHub.FlushAndAwaitAllAsync().ConfigureAwait(false);
-        session.TrimToCapacity();
-        TryReclaimStreamingWaveLohGarbage(ref _state.LastWaveLohTrimAllocatedBytes);
-    }
-
-    private Scene3DShaderWaveSelectionResult SelectWaveForExecution(
-        PrepWaveInput input,
-        PrepWaveAccumulator acc,
-        CancellationToken prepToken)
-    {
-        var items = input.PreparationOrder.Value;
-        acc.BuiltMaterialMeshIndex ??= Scene3DShaderWavePlanner.BuildMaterialMeshIndex(
-            items,
-            input.Snapshot.UniqueMeshes.Count,
-            item =>
-            {
-                bool ok = TryGetRealMaterialKey(item, input.DeclaredLightmaps, input.Uses2DRenderer, out int key, out _, out _, out _);
-                return (ok, key);
-            },
-            input.Snapshot);
-
-        var selection = Scene3DShaderWavePlanner.SelectPrepWave(
-            input.Snapshot,
-            items,
-            input.CurrentVisibleItems,
-            input.StartIndex,
-            includeInactive: input.ShowInactiveObjects,
-            _host.IsMeshStreamingActive,
-            input.KnownMaterialKeys,
-            input.ReadyMaterialKeys,
-            input.MaterialsRequiringFullMesh,
-            input.MeshTiersSnapshot,
-            input.UrgentFullMeshUpgrades,
-            item =>
-            {
-                bool ok = TryGetRealMaterialKey(
-                    item, input.DeclaredLightmaps, input.Uses2DRenderer,
-                    out int key, out bool isLm, out bool hasDir, out bool hasMask);
-                return (ok, key, isLm, hasDir, hasMask);
-            },
-            meshIndex => _state.TryGetPendingFastMesh(input.Snapshot, meshIndex, out var cachedFast) ? cachedFast : null,
-            input.EffectiveFogMode,
-            input.Uses2DRenderer,
-            prepToken: prepToken,
-            materialMeshIndex: acc.BuiltMaterialMeshIndex);
-
-        acc.NextIndex = selection.NextIndex;
-        acc.ConsumedUrgentUpgrades = selection.ConsumedUrgentMeshUpgrades;
-        if (selection.HasMore)
-        {
-            Volatile.Write(ref acc.HasMoreAfterWave, 1);
-        }
-
-        return selection;
-    }
-
-    private static Scene3DShaderMaterialPrepWork[] OrderWaveMaterialsByBundle(
-        Scene3DShaderAssetSession session,
-        List<Scene3DShaderMaterialPrepWork> waveMaterials)
-    {
-        if (waveMaterials.Count == 0) return Array.Empty<Scene3DShaderMaterialPrepWork>();
-        return Scene3DShaderWavePlanner.FlattenBundleWorkGroups(Scene3DShaderAssetSession.GroupWorkByBundle(
-            waveMaterials,
-            work => $"{Scene3DShaderWavePlanner.ResolveMaterialWaveBundleKey(session, work.Item)}|{work.Item.ShaderName ?? string.Empty}"));
-    }
-
-    private static Scene3DShaderMeshPrepWork[] OrderWaveMeshesByBundle(
-        Scene3DShaderAssetSession session,
-        List<Scene3DShaderMeshPrepWork> waveMeshes)
-    {
-        if (waveMeshes.Count == 0) return Array.Empty<Scene3DShaderMeshPrepWork>();
-        return Scene3DShaderWavePlanner.FlattenBundleWorkGroups(Scene3DShaderAssetSession.GroupWorkByBundle(
-            waveMeshes,
-            work => Scene3DShaderWavePlanner.ResolveMeshWaveBundleKey(session, work.MeshSourceFileName)));
-    }
-
-    private (Dictionary<int, Scene3DShaderMeshPrepWork> WorkByIndex, List<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)> BatchRequests)
-        FilterWaveMeshRequests(Scene3DShaderMeshPrepWork[] orderedMeshes)
-    {
-        var meshWorkByIndex = new Dictionary<int, Scene3DShaderMeshPrepWork>(orderedMeshes.Length);
-        var meshBatchRequests = new List<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)>(orderedMeshes.Length);
-        for (int i = 0; i < orderedMeshes.Length; i++)
-        {
-            var work = orderedMeshes[i];
-            if (!work.RequiresFullAttributes && _state.FastUploadedMeshIndices.ContainsKey(work.MeshIndex))
-            {
-                continue;
-            }
-
-            if (meshWorkByIndex.TryAdd(work.MeshIndex, work))
-            {
-                meshBatchRequests.Add((work.MeshIndex, work.FallbackPayload));
-            }
-        }
-        return (meshWorkByIndex, meshBatchRequests);
-    }
-
-    private void RunMaterialPrepStage(
-        Scene3DShaderAssetSession session,
-        Scene3DPreviewSnapshot snapshot,
-        Scene3DShaderMaterialPrepWork[] orderedMaterials,
-        ShaderPreviewSceneCache cache,
-        int matConcurrency,
-        PrepWaveUploadHub uploadHub,
-        PrepWaveAccumulator acc,
-        CancellationToken prepToken)
-    {
-        var batchRequests = new Scene3DShaderMaterialBatchRequest[orderedMaterials.Length];
-        for (int mIdx = 0; mIdx < orderedMaterials.Length; mIdx++)
-        {
-            var work = orderedMaterials[mIdx];
-            batchRequests[mIdx] = new Scene3DShaderMaterialBatchRequest(mIdx, work.Item, work.PrepareOptions);
-        }
-
-        session.TryPrepareMaterialBatch(
-            snapshot,
-            batchRequests,
-            cache,
-            onMaterialCompleted: (reqIdx, prepared, error) =>
-            {
-                var work = orderedMaterials[reqIdx];
-                if (error != null)
-                {
-                    if (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(error))
-                    {
-                        Volatile.Write(ref acc.FatalDeviceError, error.Message);
-                        acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
-                        return;
-                    }
-
-                    LogWarningOnce(
-                        $"mat:{work.MaterialKey}",
-                        error.Message,
-                        $"Real shader unavailable for material '{work.Item.MaterialName}': {error.Message}");
-                    var state = error is Scene3DMaterialTextureException
-                        ? Scene3DShaderAssetState.InvalidTexture
-                        : Scene3DShaderAssetState.Unsupported;
-                    acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
-                    return;
-                }
-
-                if (prepared == null)
-                {
-                    acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
-                    return;
-                }
-
-                uploadHub.StagePreparedMaterial(work, prepared);
-            },
-            cancellationToken: prepToken,
-            maxDegreeOfParallelism: matConcurrency,
-            shouldStop: () => Volatile.Read(ref acc.FatalDeviceError) != null);
-    }
-
-    private void RunMeshPrepStage(
-        Scene3DShaderAssetSession session,
-        Scene3DPreviewSnapshot snapshot,
-        Dictionary<int, Scene3DShaderMeshPrepWork> meshWorkByIndex,
-        List<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)> meshBatchRequests,
-        int meshConcurrency,
-        PrepWaveUploadHub uploadHub,
-        PrepWaveAccumulator acc,
-        CancellationToken prepToken)
-    {
-        using var terrainCacheScope = session.BeginTerrainDataCacheScope();
-        var stagedMeshIndices = new ConcurrentDictionary<int, byte>();
-        try
-        {
-            _ = session.PrepareSplitMeshesBatch(
-                snapshot,
-                meshBatchRequests,
-                prepToken,
-                maxDegreeOfParallelism: meshConcurrency,
-                onMeshPrepared: (meshIndex, preparedMesh) =>
-                {
-                    if (Volatile.Read(ref acc.FatalDeviceError) != null) return;
-                    if (stagedMeshIndices.TryAdd(meshIndex, 0) && meshWorkByIndex.TryGetValue(meshIndex, out var work))
-                    {
-                        uploadHub.StagePreparedMesh(work, preparedMesh);
-                    }
-                },
-                onSharedGroupPrepared: sharedGroup =>
-                {
-                    if (Volatile.Read(ref acc.FatalDeviceError) != null)
-                    {
-                        sharedGroup.Dispose();
-                        return;
-                    }
-                    for (int s = 0; s < sharedGroup.Slices.Length; s++)
-                    {
-                        stagedMeshIndices.TryAdd(sharedGroup.Slices[s].MeshKey, 0);
-                    }
-                    uploadHub.RegisterSharedMeshGroup(sharedGroup);
-                },
-                retainResultMap: false);
-
-            if (Volatile.Read(ref acc.FatalDeviceError) == null)
-            {
-                MarkUnstagedMeshesUnavailable(meshBatchRequests, stagedMeshIndices, acc);
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
-        {
-            Volatile.Write(ref acc.FatalDeviceError, ex.Message);
-            MarkUnstagedMeshesUnavailable(meshBatchRequests, stagedMeshIndices, acc);
-        }
-        catch (Exception batchEx)
-        {
-            LogWarningOnce("mesh-batch-fallback", batchEx.Message,
-                $"Split mesh batch prep fell back to per-mesh recovery: {batchEx.Message}");
-            RecoverSplitMeshesIndividually(session, snapshot, meshWorkByIndex, meshBatchRequests, stagedMeshIndices, uploadHub, acc, prepToken);
-        }
-    }
-
-    private static void MarkUnstagedMeshesUnavailable(
-        List<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)> meshBatchRequests,
-        ConcurrentDictionary<int, byte> stagedMeshIndices,
-        PrepWaveAccumulator acc)
-    {
-        for (int i = 0; i < meshBatchRequests.Count; i++)
-        {
-            int meshIndex = meshBatchRequests[i].MeshIndex;
-            if (!stagedMeshIndices.ContainsKey(meshIndex))
-            {
-                acc.UnavailableMeshes.Add(meshIndex);
-            }
-        }
-    }
-
-    private void RecoverSplitMeshesIndividually(
-        Scene3DShaderAssetSession session,
-        Scene3DPreviewSnapshot snapshot,
-        Dictionary<int, Scene3DShaderMeshPrepWork> meshWorkByIndex,
-        List<(int MeshIndex, Scene3DMeshGeometryPayload? FallbackPayload)> meshBatchRequests,
-        ConcurrentDictionary<int, byte> stagedMeshIndices,
-        PrepWaveUploadHub uploadHub,
-        PrepWaveAccumulator acc,
-        CancellationToken prepToken)
-    {
-        for (int i = 0; i < meshBatchRequests.Count; i++)
-        {
-            prepToken.ThrowIfCancellationRequested();
-            if (Volatile.Read(ref acc.FatalDeviceError) != null) return;
-
-            var req = meshBatchRequests[i];
-            if (stagedMeshIndices.ContainsKey(req.MeshIndex)) continue;
-
-            var work = meshWorkByIndex[req.MeshIndex];
-            try
-            {
-                var preparedMesh = session.TryPrepareSplitMesh(snapshot, req.MeshIndex, req.FallbackPayload, prepToken);
-                if (preparedMesh == null)
-                {
-                    acc.UnavailableMeshes.Add(req.MeshIndex);
-                    continue;
-                }
-
-                if (stagedMeshIndices.TryAdd(req.MeshIndex, 0))
-                {
-                    uploadHub.StagePreparedMesh(work, preparedMesh);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
-            {
-                Volatile.Write(ref acc.FatalDeviceError, ex.Message);
-                acc.UnavailableMeshes.Add(req.MeshIndex);
-                return;
-            }
-            catch (Exception ex)
-            {
-                LogWarningOnce($"mesh:{req.MeshIndex}", ex.Message,
-                    $"Real shader mesh unavailable for '{work.ItemName}': {ex.Message}");
-                acc.UnavailableMeshes.Add(req.MeshIndex);
-            }
-        }
-    }
-
-    private sealed class PrepWaveUploadHub : IDisposable
-    {
-        private readonly SceneRenderingCoordinator _owner;
-        private readonly Scene3DShaderViewWorker _worker;
-        private readonly Scene3DPreviewSnapshot _snapshot;
-        private readonly bool _retainCpuOccluders;
-        private readonly PrepWaveAccumulator _acc;
-        private readonly CancellationToken _prepToken;
-
-        private readonly object _uploadTasksLock = new();
-        private readonly List<Task> _uploadTasks = new();
-        private readonly object _matBatchLock = new();
-        private readonly List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> _pendingMaterialUploads = new(Scene3DShaderViewSessionState.MaterialUploadBatchSize);
-        private readonly object _meshBatchLock = new();
-        private readonly List<(Scene3DShaderMeshPrepWork Work, PreparedScene3DShaderMesh Prepared)> _pendingMeshUploads = new(Scene3DShaderViewSessionState.MeshUploadBatchSize);
-        private readonly SemaphoreSlim _materialUploadBackpressure = new(
-            Scene3DShaderViewSessionState.MaxInFlightMaterialBatches,
-            Scene3DShaderViewSessionState.MaxInFlightMaterialBatches);
-
-        public PrepWaveUploadHub(
-            SceneRenderingCoordinator owner,
-            Scene3DShaderViewWorker worker,
-            Scene3DPreviewSnapshot snapshot,
-            bool retainCpuOccluders,
-            PrepWaveAccumulator acc,
-            CancellationToken prepToken)
-        {
-            _owner = owner;
-            _worker = worker;
-            _snapshot = snapshot;
-            _retainCpuOccluders = retainCpuOccluders;
-            _acc = acc;
-            _prepToken = prepToken;
-        }
-
-        public void StagePreparedMaterial(Scene3DShaderMaterialPrepWork work, PreparedScene3DShaderMaterial prepared)
-        {
-            List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)>? toFlush = null;
-            lock (_matBatchLock)
-            {
-                _pendingMaterialUploads.Add((work, prepared));
-                if (_pendingMaterialUploads.Count >= Scene3DShaderViewSessionState.MaterialUploadBatchSize)
-                {
-                    toFlush = new List<(Scene3DShaderMaterialPrepWork, PreparedScene3DShaderMaterial)>(_pendingMaterialUploads);
-                    _pendingMaterialUploads.Clear();
-                }
-            }
-
-            if (toFlush != null)
-            {
-                FlushMaterialBatchWithBackpressure(toFlush);
-            }
-        }
-
-        public void StagePreparedMesh(Scene3DShaderMeshPrepWork work, PreparedScene3DShaderMesh preparedMesh)
-        {
-            List<(Scene3DShaderMeshPrepWork Work, PreparedScene3DShaderMesh Prepared)>? toFlush = null;
-            lock (_meshBatchLock)
-            {
-                _pendingMeshUploads.Add((work, preparedMesh));
-                if (_pendingMeshUploads.Count >= Scene3DShaderViewSessionState.MeshUploadBatchSize)
-                {
-                    toFlush = new List<(Scene3DShaderMeshPrepWork, PreparedScene3DShaderMesh)>(_pendingMeshUploads);
-                    _pendingMeshUploads.Clear();
-                }
-            }
-
-            if (toFlush != null)
-            {
-                RegisterUploadTask(EnqueueMeshBatchAsync(toFlush));
-            }
-        }
-
-        public void RegisterSharedMeshGroup(PreparedSharedScene3DShaderMeshGroup sharedGroup)
-        {
-            RegisterUploadTask(EnqueueSharedMeshGroupAsync(sharedGroup));
-        }
-
-        public async Task FlushAndAwaitAllAsync()
-        {
-            if (Volatile.Read(ref _acc.FatalDeviceError) == null)
-            {
-                List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)>? finalMatBatch = null;
-                lock (_matBatchLock)
-                {
-                    if (_pendingMaterialUploads.Count > 0)
-                    {
-                        finalMatBatch = new List<(Scene3DShaderMaterialPrepWork, PreparedScene3DShaderMaterial)>(_pendingMaterialUploads);
-                        _pendingMaterialUploads.Clear();
-                    }
-                }
-                if (finalMatBatch != null)
-                {
-                    FlushMaterialBatchWithBackpressure(finalMatBatch);
-                }
-
-                List<(Scene3DShaderMeshPrepWork Work, PreparedScene3DShaderMesh Prepared)>? finalMeshBatch = null;
-                lock (_meshBatchLock)
-                {
-                    if (_pendingMeshUploads.Count > 0)
-                    {
-                        finalMeshBatch = new List<(Scene3DShaderMeshPrepWork, PreparedScene3DShaderMesh)>(_pendingMeshUploads);
-                        _pendingMeshUploads.Clear();
-                    }
-                }
-                if (finalMeshBatch != null)
-                {
-                    RegisterUploadTask(EnqueueMeshBatchAsync(finalMeshBatch));
-                }
-            }
-            else
-            {
-                lock (_matBatchLock) { _pendingMaterialUploads.Clear(); }
-                lock (_meshBatchLock) { _pendingMeshUploads.Clear(); }
-            }
-
-            Task[] uploadsToAwait;
-            lock (_uploadTasksLock)
-            {
-                uploadsToAwait = _uploadTasks.Count > 0 ? _uploadTasks.ToArray() : Array.Empty<Task>();
-            }
-            if (uploadsToAwait.Length > 0)
-            {
-                await Task.WhenAll(uploadsToAwait).ConfigureAwait(false);
-            }
-        }
-
-        private void RegisterUploadTask(Task uploadTask)
-        {
-            lock (_uploadTasksLock)
-            {
-                _uploadTasks.Add(uploadTask);
-            }
-        }
-
-        private void FlushMaterialBatchWithBackpressure(
-            List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
-        {
-            if (Volatile.Read(ref _acc.FatalDeviceError) != null)
-            {
-                batch.Clear();
-                return;
-            }
-
-            try
-            {
-                _materialUploadBackpressure.Wait(_prepToken);
-            }
-            catch
-            {
-                batch.Clear();
-                throw;
-            }
-
-            if (Volatile.Read(ref _acc.FatalDeviceError) != null)
-            {
-                batch.Clear();
-                try { _materialUploadBackpressure.Release(); } catch (ObjectDisposedException) { }
-                return;
-            }
-
-            RegisterUploadTask(EnqueueMaterialBatchAsync(batch));
-        }
-
-        private Task EnqueueMaterialBatchAsync(
-            List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
-        {
-            int permitReleased = 0;
-            void ReleasePermitOnce(bool clearBatch)
-            {
-                if (Interlocked.Exchange(ref permitReleased, 1) == 0)
-                {
-                    if (clearBatch) batch.Clear();
-                    try { _materialUploadBackpressure.Release(); } catch (ObjectDisposedException) { }
-                }
-            }
-
-            Task uploadTask;
-            try
-            {
-                uploadTask = _worker.EnqueueUploadAsync(renderer =>
-                {
-                    try
-                    {
-                        UploadMaterialBatchOnWorker(renderer, batch);
-                    }
-                    finally
-                    {
-                        batch.Clear();
-                        ReleasePermitOnce(clearBatch: false);
-                    }
-                }, _prepToken);
-            }
-            catch
-            {
-                ReleasePermitOnce(clearBatch: true);
-                throw;
-            }
-
-            if (uploadTask.IsCompleted)
-            {
-                ReleasePermitOnce(clearBatch: true);
-            }
-            else
-            {
-                _ = uploadTask.ContinueWith(
-                    static (_, state) => ((Action<bool>)state!)(true),
-                    (Action<bool>)ReleasePermitOnce,
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
-            }
-
-            return uploadTask;
-        }
-
-        private void UploadMaterialBatchOnWorker(
-            D3D11ShaderPreviewRenderer.SceneRenderer renderer,
-            List<(Scene3DShaderMaterialPrepWork Work, PreparedScene3DShaderMaterial Prepared)> batch)
-        {
-            for (int b = 0; b < batch.Count; b++)
-            {
-                _prepToken.ThrowIfCancellationRequested();
-                if (Volatile.Read(ref _acc.FatalDeviceError) != null) return;
-
-                var (work, prepared) = batch[b];
-                try
-                {
-                    renderer.AddMaterial(work.MaterialKey, prepared.Scene);
-                    _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(
-                        work.MaterialKey, Scene3DShaderAssetState.Ready, prepared.IsAnimated, prepared.RequiresFullMeshAttributes));
-                    if (prepared.RequiresFullMeshAttributes)
-                    {
-                        Volatile.Write(ref _acc.HasMoreAfterWave, 1);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
-                {
-                    Volatile.Write(ref _acc.FatalDeviceError, ex.Message);
-                    _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, Scene3DShaderAssetState.Unsupported, false, false));
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    _owner.LogWarningOnce($"mat:{work.MaterialKey}", ex.Message,
-                        $"Real shader unavailable for material '{work.Item.MaterialName}': {ex.Message}");
-                    var state = ex is Scene3DMaterialTextureException
-                        ? Scene3DShaderAssetState.InvalidTexture
-                        : Scene3DShaderAssetState.Unsupported;
-                    _acc.MaterialOutcomes.Add(new Scene3DShaderMaterialPrepOutcome(work.MaterialKey, state, false));
-                }
-            }
-        }
-
-        private Task EnqueueMeshBatchAsync(
-            List<(Scene3DShaderMeshPrepWork Work, PreparedScene3DShaderMesh Prepared)> batch)
-        {
-            return _worker.EnqueueUploadAsync(renderer =>
-            {
-                try
-                {
-                    for (int b = 0; b < batch.Count; b++)
-                    {
-                        _prepToken.ThrowIfCancellationRequested();
-                        if (Volatile.Read(ref _acc.FatalDeviceError) != null) return;
-
-                        var (work, preparedMesh) = batch[b];
-                        try
-                        {
-                            UploadPreparedMesh(renderer, work.MeshIndex, preparedMesh);
-                            if (_retainCpuOccluders && preparedMesh.Occluder is { IsValid: true } occluder)
-                            {
-                                _acc.Occluders.Add((work.MeshIndex, occluder));
-                            }
-                            var tier = preparedMesh.HasFullVertexData
-                                ? Scene3DShaderMeshTier.FullReady
-                                : Scene3DShaderMeshTier.CompactOnly;
-                            _acc.MeshOutcomes.Add((work.MeshIndex, tier));
-                            _owner._state.RemovePendingFastMesh(_snapshot, work.MeshIndex);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            throw;
-                        }
-                        catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
-                        {
-                            Volatile.Write(ref _acc.FatalDeviceError, ex.Message);
-                            _acc.UnavailableMeshes.Add(work.MeshIndex);
-                            return;
-                        }
-                        catch (Exception ex)
-                        {
-                            _owner.LogWarningOnce($"mesh:{work.MeshIndex}", ex.Message,
-                                $"Real shader mesh unavailable for '{work.ItemName}': {ex.Message}");
-                            _acc.UnavailableMeshes.Add(work.MeshIndex);
-                        }
-                    }
-                }
-                finally
-                {
-                    batch.Clear();
-                }
-            }, _prepToken);
-        }
-
-        private Task EnqueueSharedMeshGroupAsync(PreparedSharedScene3DShaderMeshGroup sharedGroup)
-        {
-            return _worker.EnqueueUploadAsync(renderer =>
-            {
-                try
-                {
-                    _prepToken.ThrowIfCancellationRequested();
-                    if (Volatile.Read(ref _acc.FatalDeviceError) != null) return;
-
-                    var slices = sharedGroup.Slices;
-                    try
-                    {
-                        renderer.AddSharedVertexMeshSlices(
-                            sharedGroup.Stream0Span,
-                            sharedGroup.Stream1Span,
-                            sharedGroup.Stream2Span,
-                            sharedGroup.CombinedIndicesSpan,
-                            slices);
-                        for (int s = 0; s < slices.Length; s++)
-                        {
-                            int meshIdx = slices[s].MeshKey;
-                            _acc.MeshOutcomes.Add((meshIdx, Scene3DShaderMeshTier.FullReady));
-                            _owner._state.RemovePendingFastMesh(_snapshot, meshIdx);
-                        }
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex) when (Scene3DEnvironmentCoordinator.IsFatalShaderDeviceException(ex))
-                    {
-                        Volatile.Write(ref _acc.FatalDeviceError, ex.Message);
-                        for (int s = 0; s < slices.Length; s++) _acc.UnavailableMeshes.Add(slices[s].MeshKey);
-                    }
-                    catch (Exception ex)
-                    {
-                        _owner.LogWarningOnce($"mesh-shared:{slices[0].MeshKey}", ex.Message,
-                            $"Shared static-batch shader mesh upload unavailable: {ex.Message}");
-                        for (int s = 0; s < slices.Length; s++) _acc.UnavailableMeshes.Add(slices[s].MeshKey);
-                    }
-                }
-                finally
-                {
-                    sharedGroup.Dispose();
-                }
-            }, _prepToken);
-        }
-
-        public void Dispose() => _materialUploadBackpressure.Dispose();
-    }
-
     private void CommitPrepWaveResultsOnUi(
-        PrepWaveInput input,
-        PrepWaveAccumulator acc,
+        SceneShaderWaveInput input,
+        SceneShaderWaveResults acc,
         int generation,
         CancellationToken prepToken,
         bool wasCanceled)
@@ -3537,7 +1749,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
 
         _host.PostToUi(() =>
         {
-            if (generation != _state.Generation || _host.IsClosingOrClosed)
+            if (!_state.AcceptsWave(generation, input.Snapshot, prepToken) || _host.IsClosingOrClosed)
             {
                 return;
             }
@@ -3695,302 +1907,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         if (needsRedraw) _state.AssetsChanged = true;
     }
 
-    private bool IsDynamicMeshUploadCurrent(int meshKey, long expectedSeq) =>
-        _state.LatestDynamicMeshSeq.TryGetValue(meshKey, out long latest) && latest == expectedSeq;
-
-    private void SyncDynamicMeshes(
-        Scene3DShaderViewWorker worker,
-        Scene3DShaderViewRequest request,
-        int generation,
-        CancellationToken prepToken)
-    {
-        var sessionMeshUpdates = CollectSessionMeshUpdates(request.SessionMeshOverrides, out var removedSessionMeshIndices);
-        var animatedMeshUpdates = CollectAnimatedMeshUpdates(request.AnimatedMeshes, out var removedAnimatedItemIndices);
-
-        EnqueueDynamicMeshRemovals(worker, removedSessionMeshIndices, removedAnimatedItemIndices, prepToken);
-        if (sessionMeshUpdates.Count == 0 && animatedMeshUpdates.Count == 0)
-        {
-            return;
-        }
-
-        var sequencedSession = SequenceDynamicUpdates(sessionMeshUpdates, static (idx, _) => Scene3DShaderKeyCodec.SessionShaderMeshKey(idx));
-        var sequencedAnimated = SequenceDynamicUpdates(animatedMeshUpdates, static (idx, _) => Scene3DShaderKeyCodec.AnimatedShaderMeshKey(idx));
-
-        _ = UploadDynamicMeshesAsync(worker, sequencedSession, sequencedAnimated, generation, prepToken);
-    }
-
-    private (int Index, int MeshKey, long UploadSeq, TValue Value)[] SequenceDynamicUpdates<TValue>(
-        List<(int Index, TValue Value)> updates,
-        Func<int, TValue, int> keySelector)
-    {
-        var result = new (int Index, int MeshKey, long UploadSeq, TValue Value)[updates.Count];
-        for (int i = 0; i < updates.Count; i++)
-        {
-            var (idx, val) = updates[i];
-            int meshKey = keySelector(idx, val);
-            long uploadSeq = Interlocked.Increment(ref _state.DynamicMeshSeq);
-            _state.LatestDynamicMeshSeq[meshKey] = uploadSeq;
-            result[i] = (idx, meshKey, uploadSeq, val);
-        }
-        return result;
-    }
-
-    private void EnqueueDynamicMeshRemovals(
-        Scene3DShaderViewWorker worker,
-        List<int> removedSessionMeshIndices,
-        List<int> removedAnimatedItemIndices,
-        CancellationToken prepToken)
-    {
-        if (removedSessionMeshIndices.Count == 0 && removedAnimatedItemIndices.Count == 0)
-        {
-            return;
-        }
-
-        var removals = new List<(int MeshKey, long Seq)>(removedSessionMeshIndices.Count + removedAnimatedItemIndices.Count);
-        for (int i = 0; i < removedSessionMeshIndices.Count; i++)
-        {
-            int key = Scene3DShaderKeyCodec.SessionShaderMeshKey(removedSessionMeshIndices[i]);
-            long seq = Interlocked.Increment(ref _state.DynamicMeshSeq);
-            _state.LatestDynamicMeshSeq[key] = seq;
-            removals.Add((key, seq));
-        }
-        for (int i = 0; i < removedAnimatedItemIndices.Count; i++)
-        {
-            int key = Scene3DShaderKeyCodec.AnimatedShaderMeshKey(removedAnimatedItemIndices[i]);
-            long seq = Interlocked.Increment(ref _state.DynamicMeshSeq);
-            _state.LatestDynamicMeshSeq[key] = seq;
-            removals.Add((key, seq));
-        }
-
-        _state.DrawStateDirty = true;
-        _state.AssetsChanged = true;
-        _ = worker.EnqueueUploadAsync(renderer =>
-        {
-            for (int i = 0; i < removals.Count; i++)
-            {
-                var (meshKey, removalSeq) = removals[i];
-                if (IsDynamicMeshUploadCurrent(meshKey, removalSeq))
-                {
-                    renderer.RemoveMesh(meshKey);
-                }
-            }
-        }, prepToken);
-    }
-
-    private Task UploadDynamicMeshesAsync(
-        Scene3DShaderViewWorker worker,
-        (int Index, int MeshKey, long UploadSeq, Scene3DMeshGeometryPayload Value)[] sequencedSession,
-        (int Index, int MeshKey, long UploadSeq, Scene3DAnimatedMeshFrame Value)[] sequencedAnimated,
-        int generation,
-        CancellationToken prepToken)
-    {
-        return Task.Run(async () =>
-        {
-            var uploadedSessionIndices = new List<int>(sequencedSession.Length);
-            var uploadedAnimatedIndices = new List<int>(sequencedAnimated.Length);
-            using var gate = new SemaphoreSlim(MaxPrepConcurrency);
-            var uploadTasks = new List<Task>(sequencedSession.Length + sequencedAnimated.Length);
-
-            for (int i = 0; i < sequencedSession.Length; i++)
-            {
-                var entry = sequencedSession[i];
-                uploadTasks.Add(UploadSingleDynamicMeshAsync(
-                    worker, gate, entry.Index, entry.MeshKey, entry.UploadSeq,
-                    () => BuildPrepackedFromPayload(entry.Value),
-                    uploadedSessionIndices, "session-mesh", "session mesh", prepToken));
-            }
-
-            for (int i = 0; i < sequencedAnimated.Length; i++)
-            {
-                var entry = sequencedAnimated[i];
-                uploadTasks.Add(UploadSingleDynamicMeshAsync(
-                    worker, gate, entry.Index, entry.MeshKey, entry.UploadSeq,
-                    () => BuildPrepackedFromAnimatedFrame(entry.Value),
-                    uploadedAnimatedIndices, "anim-mesh", "animated mesh", prepToken));
-            }
-
-            try
-            {
-                await Task.WhenAll(uploadTasks).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-
-            if (uploadedSessionIndices.Count == 0 && uploadedAnimatedIndices.Count == 0) return;
-
-            _host.PostToUi(() =>
-            {
-                if (generation != _state.Generation || _host.IsClosingOrClosed) return;
-                for (int i = 0; i < uploadedSessionIndices.Count; i++)
-                {
-                    int idx = uploadedSessionIndices[i];
-                    if (_state.DispatchedSessionMeshes.ContainsKey(idx)) _state.UploadedSessionMeshKeys.Add(idx);
-                }
-                for (int i = 0; i < uploadedAnimatedIndices.Count; i++)
-                {
-                    int idx = uploadedAnimatedIndices[i];
-                    if (_state.DispatchedAnimatedMeshes.ContainsKey(idx)) _state.UploadedAnimatedMeshKeys.Add(idx);
-                }
-                _state.DrawStateDirty = true;
-                _state.AssetsChanged = true;
-                Tick();
-            }, Scene3DUiDispatchPriority.Render);
-        }, prepToken);
-    }
-
-    private Task UploadSingleDynamicMeshAsync(
-        Scene3DShaderViewWorker worker,
-        SemaphoreSlim gate,
-        int index,
-        int meshKey,
-        long uploadSeq,
-        Func<PreparedScene3DShaderMesh> buildMesh,
-        List<int> completedList,
-        string warnKeyPrefix,
-        string warnLabel,
-        CancellationToken prepToken)
-    {
-        return Task.Run(async () =>
-        {
-            await gate.WaitAsync(prepToken).ConfigureAwait(false);
-            try
-            {
-                prepToken.ThrowIfCancellationRequested();
-                if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq)) return;
-
-                var built = buildMesh();
-                if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq)) return;
-
-                bool applied = await worker.EnqueueUploadAsync(renderer =>
-                {
-                    if (!IsDynamicMeshUploadCurrent(meshKey, uploadSeq)) return false;
-                    UploadPreparedMesh(renderer, meshKey, built);
-                    return true;
-                }, prepToken).ConfigureAwait(false);
-
-                if (applied)
-                {
-                    lock (completedList)
-                    {
-                        completedList.Add(index);
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                LogWarningOnce($"{warnKeyPrefix}:{index}", ex.Message,
-                    $"Real shader {warnLabel} update skipped for {index}: {ex.Message}");
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }, prepToken);
-    }
-
-    private List<(int MeshIndex, Scene3DMeshGeometryPayload Payload)> CollectSessionMeshUpdates(
-        IReadOnlyDictionary<int, Scene3DMeshGeometryPayload>? desired,
-        out List<int> removedMeshIndices)
-    {
-        removedMeshIndices = new List<int>();
-        var updates = new List<(int, Scene3DMeshGeometryPayload)>();
-        foreach (int existingMeshIndex in _state.DispatchedSessionMeshes.Keys.ToArray())
-        {
-            if (desired == null || !desired.ContainsKey(existingMeshIndex))
-            {
-                _state.DispatchedSessionMeshes.Remove(existingMeshIndex);
-                _state.UploadedSessionMeshKeys.Remove(existingMeshIndex);
-                removedMeshIndices.Add(existingMeshIndex);
-            }
-        }
-
-        if (desired != null)
-        {
-            foreach (var (meshIndex, payload) in desired)
-            {
-                if (payload == null || !payload.IsValid) continue;
-                if (!_state.DispatchedSessionMeshes.TryGetValue(meshIndex, out var previous) || !ReferenceEquals(previous, payload))
-                {
-                    _state.DispatchedSessionMeshes[meshIndex] = payload;
-                    updates.Add((meshIndex, payload));
-                }
-            }
-        }
-
-        return updates;
-    }
-
-    private List<(int ItemIndex, Scene3DAnimatedMeshFrame Frame)> CollectAnimatedMeshUpdates(
-        IReadOnlyDictionary<int, Scene3DAnimatedMeshFrame>? desired,
-        out List<int> removedItemIndices)
-    {
-        removedItemIndices = new List<int>();
-        var updates = new List<(int, Scene3DAnimatedMeshFrame)>();
-        foreach (int existingItemIndex in _state.DispatchedAnimatedMeshes.Keys.ToArray())
-        {
-            if (desired == null || !desired.ContainsKey(existingItemIndex))
-            {
-                _state.DispatchedAnimatedMeshes.Remove(existingItemIndex);
-                _state.UploadedAnimatedMeshKeys.Remove(existingItemIndex);
-                removedItemIndices.Add(existingItemIndex);
-            }
-        }
-
-        if (desired != null)
-        {
-            foreach (var (itemIndex, frame) in desired)
-            {
-                if (frame.Vertices.Length < Scene3DMeshGeometryPayload.VertexFloatStride * 3 || frame.Indices.Length < 3) continue;
-                if (!_state.DispatchedAnimatedMeshes.TryGetValue(itemIndex, out var previous) || !ReferenceEquals(previous.Vertices, frame.Vertices))
-                {
-                    _state.DispatchedAnimatedMeshes[itemIndex] = frame;
-                    updates.Add((itemIndex, frame));
-                }
-            }
-        }
-
-        return updates;
-    }
-
-    private bool TryGetRealMaterialKey(
-        Scene3DRenderItem item,
-        FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
-        bool uses2DRenderer,
-        out int key,
-        out bool isLightmapped,
-        out bool hasDirLightmap,
-        out bool hasShadowMask)
-    {
-        key = 0;
-        isLightmapped = false;
-        hasDirLightmap = false;
-        hasShadowMask = false;
-        if (IsSpriteFallbackRenderItem(item)) return false;
-        if (item.MaterialPathId == 0 && item.GameObjectPathId == 0) return false;
-
-        string materialFile = !string.IsNullOrWhiteSpace(item.MaterialSourceFileName)
-            ? item.MaterialSourceFileName
-            : item.SourceFileName;
-        var baseKey = item.MaterialPathId != 0
-            ? (string.IsNullOrEmpty(item.MaterialAssetId)
-                ? Scene3DEditKey.Create(materialFile, item.MaterialPathId)
-                : new Scene3DEditKey(item.MaterialAssetId, item.MaterialPathId))
-            : Scene3DEditKey.Create($"renderer:{item.SourceFileName}:{item.MeshIndex}", item.GameObjectPathId);
-
-        isLightmapped = declaredLightmaps.TryGetValue(item.LightmapIndex, out var lightmap);
-        hasDirLightmap = lightmap?.DirLightmap.IsValid == true;
-        hasShadowMask = lightmap?.ShadowMask.IsValid == true;
-
-        var variantKey = new Scene3DRealMaterialVariantKey(baseKey, item.TerrainDataId, uses2DRenderer, isLightmapped, hasDirLightmap, hasShadowMask);
-        key = _state.MaterialKeys.GetOrAdd(variantKey, _ => Interlocked.Increment(ref _state.NextMaterialKey));
-        return true;
-    }
-
     private Scene3DShaderDrawStateSnapshot GetOrBuildDrawStateSnapshot()
     {
         if (!_state.DrawStateDirty)
@@ -4028,27 +1944,6 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             _state.ReflectionProbeBounds);
         _state.DrawStateDirty = false;
         return _state.DrawStateSnapshot;
-    }
-
-    private Scene3DShaderItemDenseCache GetOrCreateItemDenseCache(
-        Scene3DPreviewSnapshot snapshot,
-        FrozenDictionary<int, Scene3DLightmapEntry> declaredLightmaps,
-        bool uses2DRenderer,
-        Scene3DReflectionProbeBounds[] reflectionProbes)
-    {
-        var existing = _state.ItemDenseCache;
-        if (existing != null
-            && ReferenceEquals(existing.Snapshot, snapshot)
-            && ReferenceEquals(existing.DeclaredLightmaps, declaredLightmaps)
-            && existing.Uses2DRenderer == uses2DRenderer
-            && ReferenceEquals(existing.ReflectionProbes, reflectionProbes))
-        {
-            return existing;
-        }
-
-        var created = new Scene3DShaderItemDenseCache(snapshot, declaredLightmaps, uses2DRenderer, reflectionProbes);
-        _state.ItemDenseCache = created;
-        return created;
     }
 
     private void TryReleaseIdleSessionHeaders(int generation)

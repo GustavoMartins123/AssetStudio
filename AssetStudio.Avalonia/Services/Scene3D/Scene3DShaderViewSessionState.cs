@@ -3,6 +3,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
@@ -52,12 +53,12 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public CancellationTokenSource? PrepCts;
     public Scene3DPreviewSnapshot? Snapshot { get; set; }
 
-    public ConcurrentDictionary<Scene3DRealMaterialVariantKey, int> MaterialKeys { get; } = new();
+    public SceneMaterialVariants Variants { get; private set; } = new();
     public Dictionary<int, Scene3DShaderAssetState> MaterialStates { get; } = new();
     public HashSet<int> AnimatedMaterials { get; } = new();
     public HashSet<int> MaterialsRequiringFullMesh { get; } = new();
 
-    public Dictionary<int, int> DispatchedLiveOverrideVersions { get; } = new();
+    public SceneMaterialRevisions LiveMaterials { get; } = new();
     public HashSet<int> ReadyLiveOverrideMaterials { get; } = new();
 
     public Dictionary<int, Scene3DShaderMeshTier> MeshTiers { get; } = new();
@@ -66,11 +67,9 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public SemaphoreSlim FastMeshConvertGate { get; } = new(
         Math.Max(2, Math.Min(4, Environment.ProcessorCount)),
         Math.Max(2, Math.Min(4, Environment.ProcessorCount)));
-    public Dictionary<int, Scene3DMeshGeometryPayload> DispatchedSessionMeshes { get; } = new();
+    public Dictionary<int, SceneDynamicMeshUploader.Upload> DynamicMeshes { get; } = new();
     public HashSet<int> UploadedSessionMeshKeys { get; } = new();
-    public Dictionary<int, Scene3DAnimatedMeshFrame> DispatchedAnimatedMeshes { get; } = new();
     public HashSet<int> UploadedAnimatedMeshKeys { get; } = new();
-    public ConcurrentDictionary<int, long> LatestDynamicMeshSeq { get; } = new();
     public ConcurrentDictionary<(string Key, string Reason), byte> LoggedWarnings { get; } = new();
 
     public object StreamCacheLock { get; } = new();
@@ -112,18 +111,16 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     }
     public List<Scene3DShaderDraw>? DrawsPool;
     public bool DrawStateDirty { get; set; } = true;
-    public int NextMaterialKey;
     public int EmittedWarningCount;
     public int ConsecutiveSharedBusyCount { get; set; }
     public long LastWaveLohTrimAllocatedBytes;
     public int IdleCompactedGeneration { get; set; } = -1;
-    public long DynamicMeshSeq;
     public bool Preparing { get; set; }
     public bool DeviceFailed { get; set; }
     public bool AssetsChanged { get; set; }
     public bool HasMoreToPrepare { get; set; }
     public Lazy<IReadOnlyList<Scene3DRenderItem>>? PreparationOrder { get; set; }
-    public HashSet<int> UrgentFullMeshUpgrades { get; } = new();
+    public ImmutableSortedSet<int>.Builder UrgentFullMeshUpgrades { get; } = ImmutableSortedSet.CreateBuilder<int>();
     public Scene3DShaderMaterialMeshIndex? MaterialMeshIndex { get; set; }
     public int NextPrepItem { get; set; }
     public bool? PrepUses2DRenderer { get; set; }
@@ -136,7 +133,15 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public bool WorkerUsesVulkanZeroCopy { get; set; }
     public ShaderPreviewBackendKind? WorkerBackendKind { get; set; }
     public long? WorkerAdapterLuid { get; set; }
-    public int Generation { get; set; }
+    private int _generation;
+    public int Generation
+    {
+        get => Volatile.Read(ref _generation);
+        set => Volatile.Write(ref _generation, value);
+    }
+
+    public bool AcceptsWave(int generation, Scene3DPreviewSnapshot snapshot, CancellationToken token) =>
+        generation == Generation && !token.IsCancellationRequested && ReferenceEquals(Snapshot, snapshot);
     public long RenderSequence { get; set; }
     public long LastAppliedRenderSequence { get; set; }
     public long LastCapturedDirtyVersion { get; set; } = -1;
@@ -380,20 +385,19 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
     public void ClearSceneState(bool clearStreamCaches = true)
     {
         Snapshot = null;
-        MaterialKeys.Clear();
+        Variants = new SceneMaterialVariants();
         MaterialStates.Clear();
         AnimatedMaterials.Clear();
         MaterialsRequiringFullMesh.Clear();
-        DispatchedLiveOverrideVersions.Clear();
+        LiveMaterials.Clear();
         ReadyLiveOverrideMaterials.Clear();
         MeshTiers.Clear();
         DispatchedFastMeshIndices.Clear();
         FastUploadedMeshIndices.Clear();
-        DispatchedSessionMeshes.Clear();
+        foreach (var upload in DynamicMeshes.Values) upload.Retire();
+        DynamicMeshes.Clear();
         UploadedSessionMeshKeys.Clear();
-        DispatchedAnimatedMeshes.Clear();
         UploadedAnimatedMeshKeys.Clear();
-        LatestDynamicMeshSeq.Clear();
         LoggedWarnings.Clear();
         Lightmaps = FrozenDictionary<int, Scene3DLightmapEntry>.Empty;
         LoadedLightmapIndices.Clear();
@@ -421,7 +425,6 @@ internal sealed class Scene3DShaderViewSessionState : IDisposable
         _itemDenseCache = null;
         Interlocked.Exchange(ref DrawsPool, null);
         DrawStateDirty = true;
-        Volatile.Write(ref NextMaterialKey, 0);
         Volatile.Write(ref EmittedWarningCount, 0);
         ConsecutiveSharedBusyCount = 0;
         Preparing = false;

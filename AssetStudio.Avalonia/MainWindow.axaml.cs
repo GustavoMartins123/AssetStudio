@@ -178,6 +178,8 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     }
     private int foregroundLazyLoadCount;
     private int _projectSessionTornDown;
+    internal Task GpuPresentationShutdown { get; private set; } = Task.CompletedTask;
+    private bool _waitingForGpuShutdown;
     private bool _scene3DCloseConfirmed;
     private bool _isReturningToProjectManager => _applicationLifecycleCoordinator?.IsReturningToProjectManager == true;
     private bool IsWindowClosingOrClosed => Volatile.Read(ref _projectSessionTornDown) != 0;
@@ -760,7 +762,38 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
         }
 
         TeardownProjectSession();
+        if (!GpuPresentationShutdown.IsCompleted)
+        {
+            // Keep the dispatcher alive for the compositor's in-flight update.
+            // Blocking here would prevent the producer from learning which
+            // binary semaphore the compositor consumed.
+            e.Cancel = true;
+            if (!_waitingForGpuShutdown)
+            {
+                _waitingForGpuShutdown = true;
+                _ = CloseAfterGpuPresentationAsync();
+            }
+        }
         base.OnClosing(e);
+    }
+
+    private async Task CloseAfterGpuPresentationAsync()
+    {
+        await GpuPresentationShutdown.ConfigureAwait(true);
+        Dispatcher.UIThread.Post(Close);
+    }
+
+    private async Task ShutdownGpuPresentationAsync()
+    {
+        try
+        {
+            await Task.WhenAll(CloseSceneGpuPresentationAsync(),
+                GLPreviewControl?.DisposeNativeMeshRendererAsync() ?? Task.CompletedTask).ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            Logger.Warning($"GPU presentation shutdown failed: {ex.Message}");
+        }
     }
 
     private async Task ConfirmScene3DSessionBeforeClosingAsync()
@@ -981,8 +1014,7 @@ public partial class MainWindow : Window, IProjectLoadingHost, IResourceLifetime
     {
         TeardownWorkspaceTabs();
         ClearPreview();
-        StopScene3DShaderView(synchronousDispose: true);
-        GLPreviewControl?.DisposeNativeMeshRenderer();
+        GpuPresentationShutdown = ShutdownGpuPresentationAsync();
         ReleaseGlPreviewResources();
         TeardownWorkspaceUx();
         UnwireViewModelOptions();

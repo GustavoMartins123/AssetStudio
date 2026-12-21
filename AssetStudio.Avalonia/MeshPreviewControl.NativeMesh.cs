@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using AssetStudio.Avalonia.Services.Viewport;
 using System.Threading;
 using System.Threading.Tasks;
 using AssetStudio.Avalonia.Services;
@@ -16,7 +17,7 @@ namespace AssetStudio.Avalonia;
 
 public partial class MeshPreviewControl
 {
-    private readonly SemaphoreSlim nativeMeshRenderGate = new(1, 1);
+    private readonly NativeMeshPresentationGate nativeMeshRenderGate = new();
     private D3D11ShaderPreviewRenderer.SceneRenderer? nativeMeshRenderer;
     private IShaderPreviewDevice? nativeMeshDevice;
     private VulkanZeroCopyPresentRing? nativeMeshVulkanRing;
@@ -96,7 +97,7 @@ public partial class MeshPreviewControl
     private static (NumericsMatrix4x4 View, NumericsMatrix4x4 Projection, NumericsVector3 Eye) BuildNativeMeshCamera(
         bool hasSnapshotSource,
         NumericsVector3 boundsCenter,
-        Orbit orbit,
+        ViewportOrbit orbit,
         OpenTkMatrix4 legacyViewMatrix,
         int width,
         int height)
@@ -143,7 +144,7 @@ public partial class MeshPreviewControl
 
     internal async Task RenderNativeMeshAsync()
     {
-        if (IsScene3DMode || IsMaterialShaderPreview || !showMesh)
+        if (nativeMeshRenderGate.IsClosed || IsScene3DMode || IsMaterialShaderPreview || !showMesh)
         {
             return;
         }
@@ -157,7 +158,7 @@ public partial class MeshPreviewControl
         await nativeMeshRenderGate.WaitAsync().ConfigureAwait(true);
         try
         {
-            if (generation != Volatile.Read(ref nativeMeshPresentationGeneration)
+            if (nativeMeshRenderGate.IsClosed || generation != Volatile.Read(ref nativeMeshPresentationGeneration)
                 || IsScene3DMode
                 || IsMaterialShaderPreview
                 || !showMesh)
@@ -170,7 +171,7 @@ public partial class MeshPreviewControl
             }
 
             var surface = await GetNativeMeshSurfaceAsync().ConfigureAwait(true);
-            if (generation != Volatile.Read(ref nativeMeshPresentationGeneration)
+            if (nativeMeshRenderGate.IsClosed || generation != Volatile.Read(ref nativeMeshPresentationGeneration)
                 || IsScene3DMode
                 || IsMaterialShaderPreview
                 || !showMesh)
@@ -212,11 +213,12 @@ public partial class MeshPreviewControl
             if (nativeMeshDevice is VulkanPreviewDevice vk)
             {
                 VulkanZeroCopyFramePacket packet;
+                VulkanZeroCopyPresentRing ring;
                 using (vk.EnterContextScope())
                 {
-                    nativeMeshVulkanRing ??= new VulkanZeroCopyPresentRing(vk);
-                    nativeMeshVulkanRing.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm);
-                    var targetSlot = nativeMeshVulkanRing.AcquireNextWriteSlot(out int slot);
+                    ring = nativeMeshVulkanRing ??= new VulkanZeroCopyPresentRing(vk);
+                    ring.EnsureSize(width, height, PreviewTextureFormat.Rgba8Unorm);
+                    var targetSlot = ring.AcquireNextWriteSlot(out int slot);
                     nativeMeshRenderer!.SetExternalPresentTarget(targetSlot);
                     try
                     {
@@ -226,35 +228,14 @@ public partial class MeshPreviewControl
                     {
                         nativeMeshRenderer.ClearExternalPresentTarget();
                     }
-                    packet = nativeMeshVulkanRing.EndFrameAndBuildPacket(slot);
+                    packet = ring.EndFrameAndBuildPacket(slot);
                 }
                 if (!packet.IsZeroCopy)
                 {
                     throw new InvalidOperationException("Vulkan did not produce a zero-copy native mesh frame.");
                 }
-                await surface.Vulkan.PresentAsync(
-                    packet,
-                    candidate =>
-                    {
-                        using var scope = vk.EnterContextScope();
-                        return Task.FromResult(nativeMeshVulkanRing.TryExportSlot(candidate, out var info)
-                            ? (true, info)
-                            : (false, default(PreviewZeroCopyExportInfo)));
-                    },
-                    (candidate, signaled) =>
-                    {
-                        using var scope = vk.EnterContextScope();
-                        if (signaled)
-                        {
-                            nativeMeshVulkanRing.NotifyConsumerCompleted(candidate, true);
-                        }
-                        else
-                        {
-                            nativeMeshVulkanRing.DiscardFrame(candidate);
-                        }
-                        return Task.CompletedTask;
-                    }).ConfigureAwait(true);
-                if (generation != Volatile.Read(ref nativeMeshPresentationGeneration) || IsScene3DMode)
+                bool presented = await surface.Vulkan.PresentMeshAsync(packet, vk, ring).ConfigureAwait(true);
+                if (!presented || generation != Volatile.Read(ref nativeMeshPresentationGeneration) || IsScene3DMode)
                 {
                     return;
                 }
@@ -293,14 +274,19 @@ public partial class MeshPreviewControl
         NativeMeshPresentationActive = false;
     }
 
-    internal void DisposeNativeMeshRenderer()
+    internal Task DisposeNativeMeshRendererAsync()
     {
-        Interlocked.Increment(ref nativeMeshPresentationGeneration);
-        Interlocked.Exchange(ref nativeMeshRenderPending, 0);
-        NativeMeshPresentationActive = false;
-        nativeMeshVulkanRing?.Dispose();
+        ClearNativeMeshPresentation();
+        return nativeMeshRenderGate.CloseAsync(ReleaseNativeMeshRenderer);
+    }
+
+    // Only called while holding the render gate, after the compositor callback.
+    private void ReleaseNativeMeshRenderer()
+    {
+        var ring = nativeMeshVulkanRing;
+        var device = nativeMeshDevice;
+        var renderer = nativeMeshRenderer;
         nativeMeshVulkanRing = null;
-        nativeMeshRenderer?.Dispose();
         nativeMeshRenderer = null;
         nativeMeshDevice = null;
         nativeMeshInterleavedSource = null;
@@ -312,6 +298,15 @@ public partial class MeshPreviewControl
         nativeMeshSnapshotItemIndex = -1;
         nativeMeshMaterialReady = false;
         nativeMeshBounds = default;
+        try
+        {
+            if (ring != null)
+            {
+                using var scope = ((VulkanPreviewDevice)device!).EnterPresentationScope();
+                ring.Dispose();
+            }
+        }
+        finally { renderer?.Dispose(); }
     }
 
     private void EnsureNativeMeshRenderer(long? preferredAdapterLuid)
@@ -327,7 +322,7 @@ public partial class MeshPreviewControl
             {
                 return;
             }
-            DisposeNativeMeshRenderer();
+            ReleaseNativeMeshRenderer();
         }
         if (preferredBackend == ShaderPreviewBackendKind.Vulkan && preferredAdapterLuid is > 0)
         {

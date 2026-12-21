@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using AssetStudio.Avalonia.Services.Viewport;
 using System.Collections.Generic;
 using AssetStudio.Avalonia.Services;
 using OpenTK.Graphics.OpenGL;
@@ -8,40 +9,12 @@ namespace AssetStudio.Avalonia
 {
     public partial class MeshPreviewControl
     {
-        private const int SessionOverrideSentinelBase = -100;
-        private const int SessionOverrideChannelCount = 4;
-        private const int SessionChannelBase = 0;
-        private const int SessionChannelNormal = 1;
-        private const int SessionChannelMask = 2;
-        private const int SessionChannelEmission = 3;
-
         private Scene3DLiveTransformOverride[] activeSceneLiveTransformOverrides = Array.Empty<Scene3DLiveTransformOverride>();
         private readonly Dictionary<Scene3DEditKey, MaterialLivePreviewOverride> desiredSessionMaterialOverrides = new();
         private bool pendingSessionMaterialGpuSync;
         private int sessionOverridesVersion;
         private readonly List<SessionMaterialSlot> sessionMaterialSlots = new();
         private SessionMaterialSlot[] sessionMaterialSlotsFrame = Array.Empty<SessionMaterialSlot>();
-
-        private sealed class SessionMaterialSlot
-        {
-            public SessionMaterialSlot(Scene3DEditKey key, MaterialLivePreviewOverride liveOverride)
-            {
-                Key = key;
-                Override = liveOverride;
-            }
-
-            public Scene3DEditKey Key { get; }
-            public MaterialLivePreviewOverride Override { get; set; }
-            public int BaseTexId;
-            public int NormalTexId;
-            public int MaskTexId;
-            public int EmissionTexId;
-            public MaterialLiveTexturePayload? UploadedBase;
-            public MaterialLiveTexturePayload? UploadedNormal;
-            public MaterialLiveTexturePayload? UploadedMask;
-            public MaterialLiveTexturePayload? UploadedEmission;
-            public bool BaseHasAlpha;
-        }
 
         public static Scene3DEditKey CreateSessionMaterialKey(MaterialLivePreviewOverride liveOverride)
             => Scene3DEditKey.Create(liveOverride.MaterialSourceFileName, liveOverride.MaterialPathId);
@@ -98,17 +71,7 @@ namespace AssetStudio.Avalonia
         internal static Scene3DLiveTransformOverride? FindTransformOverrideForItem(
             Scene3DRenderItem item,
             Scene3DLiveTransformOverride[] overrides)
-        {
-            for (int i = 0; i < overrides.Length; i++)
-            {
-                if (MatchesSceneItemTransformOverride(item, overrides[i]))
-                {
-                    return overrides[i];
-                }
-            }
-
-            return null;
-        }
+            => SceneItemOverrides.FindTransformOverrideForItem(item, overrides);
 
         public void SetScene3DSessionMaterialOverride(MaterialLivePreviewOverride liveOverride)
         {
@@ -407,12 +370,18 @@ namespace AssetStudio.Avalonia
                 }
             }
 
+            _sessionTextureView = null;
+            _sessionAlphaView = null;
             sessionTextureFrame = frame.ToArray();
             if (anyBound)
             {
                 GL.BindTexture(TextureTarget.Texture2D, 0);
             }
         }
+
+        private int[]? _sessionTextureView;
+        private bool[]? _sessionAlphaView;
+        private int _sessionTextureRevision;
 
         private void ApplySessionTextureOverrides(ref int[]? gpuTextures, ref bool[]? gpuTexAlpha)
         {
@@ -422,6 +391,12 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
+            if (_sessionTextureView != null && _sessionTextureRevision == _sceneTextures.Revision)
+            {
+                gpuTextures = _sessionTextureView;
+                gpuTexAlpha = _sessionAlphaView;
+                return;
+            }
             int required = 0;
             for (int i = 0; i < frame.Length; i++)
             {
@@ -446,8 +421,9 @@ namespace AssetStudio.Avalonia
                 alpha[frame[i].TextureIndex] = frame[i].HasAlpha;
             }
 
-            gpuTextures = textures;
-            gpuTexAlpha = alpha;
+            _sessionTextureRevision = _sceneTextures.Revision;
+            gpuTextures = _sessionTextureView = textures;
+            gpuTexAlpha = _sessionAlphaView = alpha;
         }
 
         private void CleanupScene3DSessionTextureOverrides()
@@ -459,6 +435,8 @@ namespace AssetStudio.Avalonia
             }
 
             sessionTextureSlots.Clear();
+            _sessionTextureView = null;
+            _sessionAlphaView = null;
             sessionTextureFrame = Array.Empty<SessionTextureFrameEntry>();
             lock (scene3DUploadLock)
             {
@@ -468,7 +446,7 @@ namespace AssetStudio.Avalonia
 
         private void SyncSessionMeshGpuOverrides()
         {
-            if (sceneInstanceVbo == 0)
+            if (!_sceneMeshes.IsReady)
             {
                 return;
             }
@@ -511,7 +489,7 @@ namespace AssetStudio.Avalonia
                     foreach (var payload in kvp.Value)
                     {
                         slot.GpuMeshes[payload.Key] = payload.Value.IsValid
-                            ? CreateSceneGpuMesh(payload.Value.InterleavedPosNormUv, payload.Value.Indices)
+                            ? _sceneMeshes.Create(payload.Value.InterleavedPosNormUv, payload.Value.Indices, isGles)
                             : null;
                     }
                     slot.Uploaded = true;
@@ -523,9 +501,13 @@ namespace AssetStudio.Avalonia
                 }
             }
 
+            _sessionMeshView = null;
             sessionMeshFrame = frame.ToArray();
             GL.BindVertexArray(0);
         }
+
+        private SceneUniqueGpuMesh[]? _sessionMeshView;
+        private int _sessionMeshViewRevision;
 
         private SceneUniqueGpuMesh[]? ApplySessionMeshOverrides(SceneUniqueGpuMesh[]? gpuMeshes)
         {
@@ -535,7 +517,11 @@ namespace AssetStudio.Avalonia
                 return gpuMeshes;
             }
 
+            if (_sessionMeshView != null && _sessionMeshViewRevision == _sceneMeshes.Revision)
+                return _sessionMeshView;
             var effective = (SceneUniqueGpuMesh[])gpuMeshes.Clone();
+            _sessionMeshView = effective;
+            _sessionMeshViewRevision = _sceneMeshes.Revision;
             for (int i = 0; i < frame.Length; i++)
             {
                 if ((uint)frame[i].MeshIndex < (uint)effective.Length && effective[frame[i].MeshIndex] != null)
@@ -553,7 +539,7 @@ namespace AssetStudio.Avalonia
             {
                 if (mesh != null)
                 {
-                    DeleteSceneGpuMesh(mesh);
+                    SceneGlMeshStore.Delete(mesh);
                 }
             }
 
@@ -569,6 +555,7 @@ namespace AssetStudio.Avalonia
             }
 
             sessionMeshSlots.Clear();
+            _sessionMeshView = null;
             sessionMeshFrame = Array.Empty<SessionMeshFrameEntry>();
             lock (scene3DUploadLock)
             {
@@ -681,71 +668,5 @@ namespace AssetStudio.Avalonia
             slot.BaseHasAlpha = false;
         }
 
-        private static MaterialLivePreviewOverride? ResolveItemMaterialOverride(
-            Scene3DRenderItem item,
-            MaterialLivePreviewOverride? editorOverride,
-            SessionMaterialSlot[] sessionSlots,
-            out int sessionSlotIndex)
-        {
-            sessionSlotIndex = -1;
-            if (item.IsCollider)
-            {
-                return null;
-            }
-
-            if (editorOverride != null && MaterialLivePreviewService.MatchesSceneItem(item, editorOverride))
-            {
-                return editorOverride;
-            }
-
-            for (int i = 0; i < sessionSlots.Length; i++)
-            {
-                if (MaterialLivePreviewService.MatchesSceneItem(item, sessionSlots[i].Override))
-                {
-                    sessionSlotIndex = i;
-                    return sessionSlots[i].Override;
-                }
-            }
-
-            return null;
-        }
-
-        private static int EncodeSessionSentinel(int slotIndex, int channel)
-            => SessionOverrideSentinelBase - (slotIndex * SessionOverrideChannelCount + channel);
-
-        private static bool TryDecodeSessionSentinel(int texIndex, out int slotIndex, out int channel)
-        {
-            if (texIndex > SessionOverrideSentinelBase)
-            {
-                slotIndex = -1;
-                channel = -1;
-                return false;
-            }
-
-            int v = SessionOverrideSentinelBase - texIndex;
-            slotIndex = v / SessionOverrideChannelCount;
-            channel = v % SessionOverrideChannelCount;
-            return true;
-        }
-
-        private static int GetSessionSlotTexId(SessionMaterialSlot slot, int channel) => channel switch
-        {
-            SessionChannelBase => slot.BaseTexId,
-            SessionChannelNormal => slot.NormalTexId,
-            SessionChannelMask => slot.MaskTexId,
-            SessionChannelEmission => slot.EmissionTexId,
-            _ => 0
-        };
-
-        private static int ResolveSessionSentinelTexId(SessionMaterialSlot[] sessionSlots, int texIndex)
-        {
-            if (!TryDecodeSessionSentinel(texIndex, out int slotIndex, out int channel)
-                || (uint)slotIndex >= (uint)sessionSlots.Length)
-            {
-                return 0;
-            }
-
-            return GetSessionSlotTexId(sessionSlots[slotIndex], channel);
-        }
     }
 }
