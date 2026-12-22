@@ -343,8 +343,9 @@ namespace AssetStudio
                 throw new InvalidDataException($"Stream '{reader.FileName}' does not match obfuscated bundle profile '{profile.Id}'.");
             }
 
-            var memoryPolicy = memoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
-            long metadataBudget = memoryPolicy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
+            long metadataBudget = memoryBudget != null
+                ? memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)
+                : MemoryBudgetPolicy.Default.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
             long maxBlocksInfoSize = Math.Min(limits.MaxBlockDecompressedBytes, Math.Min(Array.MaxLength, metadataBudget));
 
             if (header.compressedBlocksInfoSize > Array.MaxLength || header.compressedBlocksInfoSize > availableLength)

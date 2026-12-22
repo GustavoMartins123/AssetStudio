@@ -118,6 +118,7 @@ internal static class AssetMemoryPressure
         {
             EvictLruCachesAcrossAllManagers(150);
             UnityFsBlockStream.TrimGlobalCache(0);
+            BigArrayPool<byte>.TrimLargeBuffers();
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         }
 

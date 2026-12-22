@@ -25,7 +25,7 @@ namespace AssetStudio
 
         internal static int RetainedLargeBufferCount => s_shared.GetRetainedLargeBufferCount();
 
-        internal static void TrimLargeBuffers() => s_shared.ClearLargeBuffers();
+        public static void TrimLargeBuffers() => s_shared.ClearLargeBuffers();
 
         private sealed class BoundedBigArrayPool : ArrayPool<T>
         {

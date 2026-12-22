@@ -11,8 +11,8 @@ internal sealed class AssetContainerLoader
     internal ContainerExtractionBudget? Budget { get; }
 
     internal long InMemoryLimit =>
-        Manager.MemoryBudget?.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)
-        ?? MemoryBudgetPolicy.DefaultMaxDecompressionMemoryBytes;
+        Manager.MemoryBudget?.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)
+        ?? MemoryBudgetPolicy.Default.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
 
     // All children of one root share a budget. Concurrent roots keep independent budgets
     // even when they participate in the same project load.

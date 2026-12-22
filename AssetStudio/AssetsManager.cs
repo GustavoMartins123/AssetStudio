@@ -982,6 +982,7 @@ namespace AssetStudio
             private long currentEstimatedBytes;
             private readonly LinkedList<LruEntry> list = new LinkedList<LruEntry>();
             private readonly Dictionary<string, LinkedListNode<LruEntry>> map = new Dictionary<string, LinkedListNode<LruEntry>>(StringComparer.Ordinal);
+            private readonly Dictionary<string, int> pinCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             private readonly object cacheLock = new object();
             private int evictionSuspendCount;
 
@@ -1181,8 +1182,9 @@ namespace AssetStudio
                     {
                         var prev = node.Previous;
                         var entry = node.Value;
-                        if (!string.IsNullOrEmpty(protectedUniqueId)
-                            && string.Equals(entry.Handle.UniqueID, protectedUniqueId, StringComparison.Ordinal))
+                        if ((!string.IsNullOrEmpty(protectedUniqueId)
+                                && string.Equals(entry.Handle.UniqueID, protectedUniqueId, StringComparison.Ordinal))
+                            || IsEntryPinnedUnlocked(entry.Handle))
                         {
                             node = prev;
                             continue;
@@ -1269,20 +1271,160 @@ namespace AssetStudio
                 }
             }
 
-            private bool EvictLastUnlocked()
+            public IDisposable PinHandle(AssetHandle handle)
             {
-                var lastNode = list.Last;
-                if (lastNode == null)
+                if (handle == null)
+                {
+                    throw new ArgumentNullException(nameof(handle));
+                }
+
+                if (string.IsNullOrEmpty(handle.UniqueID))
+                {
+                    throw new ArgumentException("Handle UniqueID must not be empty.", nameof(handle));
+                }
+
+                string uniqueId = handle.UniqueID;
+                lock (cacheLock)
+                {
+                    if (pinCounts.TryGetValue(uniqueId, out int count))
+                    {
+                        pinCounts[uniqueId] = count + 1;
+                    }
+                    else
+                    {
+                        pinCounts[uniqueId] = 1;
+                    }
+                }
+
+                return new PinLease(this, uniqueId);
+            }
+
+            public bool IsHandlePinned(AssetHandle handle)
+            {
+                if (handle == null || string.IsNullOrEmpty(handle.UniqueID))
                 {
                     return false;
                 }
 
-                var entry = lastNode.Value;
-                EvictHandle(entry.Handle);
-                list.RemoveLast();
-                map.Remove(entry.Handle.UniqueID);
-                currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
-                return true;
+                lock (cacheLock)
+                {
+                    return pinCounts.TryGetValue(handle.UniqueID, out int count) && count > 0;
+                }
+            }
+
+            public int PinnedCount
+            {
+                get
+                {
+                    lock (cacheLock)
+                    {
+                        return pinCounts.Count;
+                    }
+                }
+            }
+
+            public int TrimUnpinnedToFraction(double retentionFraction)
+            {
+                if (!double.IsFinite(retentionFraction))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(retentionFraction), retentionFraction, "Retention fraction must be finite.");
+                }
+
+                double clamped = Math.Clamp(retentionFraction, 0.0, 1.0);
+                lock (cacheLock)
+                {
+                    if (evictionSuspendCount != 0 || list.Count == 0)
+                    {
+                        return 0;
+                    }
+
+                    RecomputeEstimatedBytesUnlocked();
+                    long targetBytes = (long)Math.Floor(currentEstimatedBytes * clamped);
+                    int targetCount = (int)Math.Floor(list.Count * clamped);
+                    int evicted = 0;
+
+                    var node = list.Last;
+                    while (node != null)
+                    {
+                        bool withinBudget = clamped <= 0.0
+                            ? false
+                            : (currentEstimatedBytes > 0 ? currentEstimatedBytes <= targetBytes : list.Count <= targetCount);
+                        if (withinBudget)
+                        {
+                            break;
+                        }
+
+                        var prev = node.Previous;
+                        var entry = node.Value;
+                        if (IsEntryPinnedUnlocked(entry.Handle))
+                        {
+                            node = prev;
+                            continue;
+                        }
+
+                        EvictHandle(entry.Handle);
+                        list.Remove(node);
+                        map.Remove(entry.Handle.UniqueID);
+                        currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
+                        evicted++;
+                        node = prev;
+                    }
+
+                    if (evicted >= 1024 || (evicted > 0 && map.Count == 0))
+                    {
+                        map.TrimExcess();
+                    }
+
+                    return evicted;
+                }
+            }
+
+            private bool IsEntryPinnedUnlocked(AssetHandle handle)
+            {
+                return !string.IsNullOrEmpty(handle.UniqueID)
+                    && pinCounts.TryGetValue(handle.UniqueID, out int count)
+                    && count > 0;
+            }
+
+            private void DecrementPin(string uniqueId)
+            {
+                lock (cacheLock)
+                {
+                    if (pinCounts.TryGetValue(uniqueId, out int count))
+                    {
+                        if (count <= 1)
+                        {
+                            pinCounts.Remove(uniqueId);
+                        }
+                        else
+                        {
+                            pinCounts[uniqueId] = count - 1;
+                        }
+                    }
+                }
+            }
+
+            private bool EvictLastUnlocked()
+            {
+                var node = list.Last;
+                while (node != null)
+                {
+                    var prev = node.Previous;
+                    var entry = node.Value;
+                    if (IsEntryPinnedUnlocked(entry.Handle))
+                    {
+                        node = prev;
+                        continue;
+                    }
+
+                    EvictHandle(entry.Handle);
+                    list.Remove(node);
+                    map.Remove(entry.Handle.UniqueID);
+                    currentEstimatedBytes = Math.Max(0, currentEstimatedBytes - entry.EstimatedBytes);
+                    return true;
+                }
+
+                return false;
             }
 
             public void EvictLeastRecentlyUsed()
@@ -1397,6 +1539,24 @@ namespace AssetStudio
                 {
                     var target = System.Threading.Interlocked.Exchange(ref cache, null);
                     target?.ResumeEviction();
+                }
+            }
+
+            private sealed class PinLease : IDisposable
+            {
+                private AssetLruCache? cache;
+                private readonly string uniqueId;
+
+                public PinLease(AssetLruCache cache, string uniqueId)
+                {
+                    this.cache = cache;
+                    this.uniqueId = uniqueId;
+                }
+
+                public void Dispose()
+                {
+                    var target = System.Threading.Interlocked.Exchange(ref cache, null);
+                    target?.DecrementPin(uniqueId);
                 }
             }
         }

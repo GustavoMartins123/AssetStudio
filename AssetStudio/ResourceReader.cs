@@ -1059,7 +1059,7 @@ namespace AssetStudio
                 {
                     if (memoryBudget != null && size > 0)
                     {
-                        int chunkSize = (int)Math.Min(Math.Min(size, 128L * 1024L), memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
+                        int chunkSize = (int)Math.Min(Math.Min(size, 128L * 1024L), memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Export));
                         if (chunkSize > 0)
                         {
                             using var chunk = memoryBudget.RentBuffer(chunkSize, MemoryBudgetCategory.Export, priority, cancellationToken: cancellationToken);

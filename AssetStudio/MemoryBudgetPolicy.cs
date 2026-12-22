@@ -3,6 +3,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.IO;
 using System.Numerics;
 using System.Text;
@@ -19,9 +20,95 @@ namespace AssetStudio
     public enum MemoryBudgetCategory
     {
         ReadBufferPool = 0,
+        TemporaryBuffers = ReadBufferPool,
         Decompression = 1,
+        DecompressedData = Decompression,
         Preview = 2,
-        Export = 3
+        Export = 3,
+        Exports = Export,
+        Metadata = 4,
+        Indices = 5,
+        Indexes = Indices,
+        DependencyGraphs = 6,
+        Textures = 7,
+        Meshes = 8,
+        Geometry = Meshes,
+        Animations = 9,
+        Audio = 10,
+        Video = 11,
+        Shaders = 12,
+        Scenes = 13,
+        Scene3D = Scenes,
+        Thumbnails = 14,
+        GpuUploadStaging = 15,
+        GpuResources = 16,
+        GraphicsResources = GpuResources,
+        BackgroundTasks = 17,
+        Extensions = 18,
+        TypeTrees = 19,
+        MaterializedObjects = 20,
+        Edits = 21,
+        NativeResources = 22
+    }
+
+    public static class MemoryBudgetCategories
+    {
+        public const int DistinctCount = 23;
+
+        public static IReadOnlyList<MemoryBudgetCategory> AllDistinct { get; } = Array.AsReadOnly(new[]
+        {
+            MemoryBudgetCategory.ReadBufferPool,
+            MemoryBudgetCategory.Decompression,
+            MemoryBudgetCategory.Preview,
+            MemoryBudgetCategory.Export,
+            MemoryBudgetCategory.Metadata,
+            MemoryBudgetCategory.Indices,
+            MemoryBudgetCategory.DependencyGraphs,
+            MemoryBudgetCategory.Textures,
+            MemoryBudgetCategory.Meshes,
+            MemoryBudgetCategory.Animations,
+            MemoryBudgetCategory.Audio,
+            MemoryBudgetCategory.Video,
+            MemoryBudgetCategory.Shaders,
+            MemoryBudgetCategory.Scenes,
+            MemoryBudgetCategory.Thumbnails,
+            MemoryBudgetCategory.GpuUploadStaging,
+            MemoryBudgetCategory.GpuResources,
+            MemoryBudgetCategory.BackgroundTasks,
+            MemoryBudgetCategory.Extensions,
+            MemoryBudgetCategory.TypeTrees,
+            MemoryBudgetCategory.MaterializedObjects,
+            MemoryBudgetCategory.Edits,
+            MemoryBudgetCategory.NativeResources
+        });
+
+        internal static double GetDefaultAdaptiveFraction(MemoryBudgetCategory category) => category switch
+        {
+            MemoryBudgetCategory.ReadBufferPool => 0.25,
+            MemoryBudgetCategory.Decompression => 0.50,
+            MemoryBudgetCategory.Preview => 0.35,
+            MemoryBudgetCategory.Export => 0.50,
+            MemoryBudgetCategory.Metadata => 0.25,
+            MemoryBudgetCategory.Indices => 0.25,
+            MemoryBudgetCategory.DependencyGraphs => 0.20,
+            MemoryBudgetCategory.Textures => 0.50,
+            MemoryBudgetCategory.Meshes => 0.40,
+            MemoryBudgetCategory.Animations => 0.25,
+            MemoryBudgetCategory.Audio => 0.25,
+            MemoryBudgetCategory.Video => 0.35,
+            MemoryBudgetCategory.Shaders => 0.25,
+            MemoryBudgetCategory.Scenes => 0.40,
+            MemoryBudgetCategory.Thumbnails => 0.15,
+            MemoryBudgetCategory.GpuUploadStaging => 0.25,
+            MemoryBudgetCategory.GpuResources => 0.50,
+            MemoryBudgetCategory.BackgroundTasks => 0.25,
+            MemoryBudgetCategory.Extensions => 0.25,
+            MemoryBudgetCategory.TypeTrees => 0.25,
+            MemoryBudgetCategory.MaterializedObjects => 0.40,
+            MemoryBudgetCategory.Edits => 0.25,
+            MemoryBudgetCategory.NativeResources => 0.40,
+            _ => 1.0
+        };
     }
 
     /// <summary>
@@ -63,37 +150,117 @@ namespace AssetStudio
         private readonly long _maxReadBufferPoolBytes = DefaultMaxReadBufferPoolBytes;
         private readonly long _maxPreviewMemoryBytes = DefaultMaxPreviewMemoryBytes;
         private readonly long _maxExportMemoryBytes = DefaultMaxExportMemoryBytes;
+        private readonly bool _hasExplicitDecompressionBudget;
+        private readonly bool _hasExplicitReadBufferPoolBudget;
+        private readonly bool _hasExplicitPreviewBudget;
+        private readonly bool _hasExplicitExportBudget;
         private readonly long? _maxTotalMemoryBytes;
         private readonly long _maxPooledBufferBytes = DefaultMaxPooledBufferBytes;
         private readonly int _maxCpuConcurrency = DefaultMaxCpuConcurrency;
         private readonly int _maxIoConcurrency = DefaultMaxIoConcurrency;
         private readonly int _maxMemoryConcurrentLeases = DefaultMaxMemoryConcurrentLeases;
         private readonly int _interactiveBurstFairnessLimit = DefaultInteractiveBurstFairnessLimit;
+        private readonly MemoryBudgetMode _mode = MemoryBudgetMode.Manual;
+        private readonly IReadOnlyDictionary<MemoryBudgetCategory, long>? _extendedCategoryBudgets;
 
         public static MemoryBudgetPolicy Default { get; } = new();
+
+        public MemoryBudgetPolicy()
+        {
+        }
+
+        private MemoryBudgetPolicy(
+            MemoryBudgetMode mode,
+            long maxDecompressionMemoryBytes,
+            bool hasExplicitDecompressionBudget,
+            long maxReadBufferPoolBytes,
+            bool hasExplicitReadBufferPoolBudget,
+            long maxPreviewMemoryBytes,
+            bool hasExplicitPreviewBudget,
+            long maxExportMemoryBytes,
+            bool hasExplicitExportBudget,
+            long? maxTotalMemoryBytes,
+            long maxPooledBufferBytes,
+            int maxCpuConcurrency,
+            int maxIoConcurrency,
+            int maxMemoryConcurrentLeases,
+            int interactiveBurstFairnessLimit,
+            IReadOnlyDictionary<MemoryBudgetCategory, long>? extendedCategoryBudgets)
+        {
+            _mode = Enum.IsDefined(mode)
+                ? mode
+                : throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown memory budget mode.");
+            _maxDecompressionMemoryBytes = ValidatePositive(maxDecompressionMemoryBytes, nameof(MaxDecompressionMemoryBytes));
+            _hasExplicitDecompressionBudget = hasExplicitDecompressionBudget;
+            _maxReadBufferPoolBytes = ValidatePositive(maxReadBufferPoolBytes, nameof(MaxReadBufferPoolBytes));
+            _hasExplicitReadBufferPoolBudget = hasExplicitReadBufferPoolBudget;
+            _maxPreviewMemoryBytes = ValidatePositive(maxPreviewMemoryBytes, nameof(MaxPreviewMemoryBytes));
+            _hasExplicitPreviewBudget = hasExplicitPreviewBudget;
+            _maxExportMemoryBytes = ValidatePositive(maxExportMemoryBytes, nameof(MaxExportMemoryBytes));
+            _hasExplicitExportBudget = hasExplicitExportBudget;
+            _maxTotalMemoryBytes = maxTotalMemoryBytes.HasValue
+                ? ValidatePositive(maxTotalMemoryBytes.Value, nameof(MaxTotalMemoryBytes))
+                : null;
+            _maxPooledBufferBytes = ValidatePositive(maxPooledBufferBytes, nameof(MaxPooledBufferBytes));
+            _maxCpuConcurrency = ValidatePositive(maxCpuConcurrency, nameof(MaxCpuConcurrency));
+            _maxIoConcurrency = ValidatePositive(maxIoConcurrency, nameof(MaxIoConcurrency));
+            _maxMemoryConcurrentLeases = ValidatePositive(maxMemoryConcurrentLeases, nameof(MaxMemoryConcurrentLeases));
+            _interactiveBurstFairnessLimit = ValidatePositive(interactiveBurstFairnessLimit, nameof(InteractiveBurstFairnessLimit));
+            _extendedCategoryBudgets = CopyAndValidateExtendedBudgets(extendedCategoryBudgets);
+        }
+
+        public MemoryBudgetMode Mode
+        {
+            get => _mode;
+            init => _mode = Enum.IsDefined(value)
+                ? value
+                : throw new ArgumentOutOfRangeException(nameof(Mode), value, "Unknown memory budget mode.");
+        }
+
+        public IReadOnlyDictionary<MemoryBudgetCategory, long>? ExtendedCategoryBudgets
+        {
+            get => _extendedCategoryBudgets;
+            init => _extendedCategoryBudgets = CopyAndValidateExtendedBudgets(value);
+        }
 
         public long MaxDecompressionMemoryBytes
         {
             get => _maxDecompressionMemoryBytes;
-            init => _maxDecompressionMemoryBytes = ValidatePositive(value, nameof(MaxDecompressionMemoryBytes));
+            init
+            {
+                _maxDecompressionMemoryBytes = ValidatePositive(value, nameof(MaxDecompressionMemoryBytes));
+                _hasExplicitDecompressionBudget = true;
+            }
         }
 
         public long MaxReadBufferPoolBytes
         {
             get => _maxReadBufferPoolBytes;
-            init => _maxReadBufferPoolBytes = ValidatePositive(value, nameof(MaxReadBufferPoolBytes));
+            init
+            {
+                _maxReadBufferPoolBytes = ValidatePositive(value, nameof(MaxReadBufferPoolBytes));
+                _hasExplicitReadBufferPoolBudget = true;
+            }
         }
 
         public long MaxPreviewMemoryBytes
         {
             get => _maxPreviewMemoryBytes;
-            init => _maxPreviewMemoryBytes = ValidatePositive(value, nameof(MaxPreviewMemoryBytes));
+            init
+            {
+                _maxPreviewMemoryBytes = ValidatePositive(value, nameof(MaxPreviewMemoryBytes));
+                _hasExplicitPreviewBudget = true;
+            }
         }
 
         public long MaxExportMemoryBytes
         {
             get => _maxExportMemoryBytes;
-            init => _maxExportMemoryBytes = ValidatePositive(value, nameof(MaxExportMemoryBytes));
+            init
+            {
+                _maxExportMemoryBytes = ValidatePositive(value, nameof(MaxExportMemoryBytes));
+                _hasExplicitExportBudget = true;
+            }
         }
 
         /// <summary>
@@ -151,23 +318,96 @@ namespace AssetStudio
                     return _maxTotalMemoryBytes.Value;
                 }
 
-                long sum = SaturatingAdd(_maxDecompressionMemoryBytes, _maxReadBufferPoolBytes);
-                sum = SaturatingAdd(sum, _maxPreviewMemoryBytes);
-                return SaturatingAdd(sum, _maxExportMemoryBytes);
+                long sum = SaturatingAdd(
+                    GetCategoryBudgetBytes(MemoryBudgetCategory.Decompression),
+                    GetCategoryBudgetBytes(MemoryBudgetCategory.ReadBufferPool));
+                sum = SaturatingAdd(sum, GetCategoryBudgetBytes(MemoryBudgetCategory.Preview));
+                return SaturatingAdd(sum, GetCategoryBudgetBytes(MemoryBudgetCategory.Export));
             }
         }
 
-        public long GetCategoryBudgetBytes(MemoryBudgetCategory category) => category switch
+        public long GetCategoryBudgetBytes(MemoryBudgetCategory category)
         {
-            MemoryBudgetCategory.ReadBufferPool => _maxReadBufferPoolBytes,
-            MemoryBudgetCategory.Decompression => _maxDecompressionMemoryBytes,
-            MemoryBudgetCategory.Preview => _maxPreviewMemoryBytes,
-            MemoryBudgetCategory.Export => _maxExportMemoryBytes,
-            _ => throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown memory budget category.")
-        };
+            if ((int)category < 0 || (int)category >= MemoryBudgetCategories.DistinctCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown memory budget category.");
+            }
+
+            if (_extendedCategoryBudgets != null && _extendedCategoryBudgets.TryGetValue(category, out long overrideBudget))
+            {
+                return overrideBudget;
+            }
+
+            return category switch
+            {
+                MemoryBudgetCategory.ReadBufferPool => _maxReadBufferPoolBytes,
+                MemoryBudgetCategory.Decompression => _maxDecompressionMemoryBytes,
+                MemoryBudgetCategory.Preview => _maxPreviewMemoryBytes,
+                MemoryBudgetCategory.Export => _maxExportMemoryBytes,
+                _ => EffectiveMaxTotalMemoryBytes
+            };
+        }
+
+        internal bool HasExplicitCategoryBudget(MemoryBudgetCategory category)
+        {
+            if (_extendedCategoryBudgets != null && _extendedCategoryBudgets.ContainsKey(category))
+            {
+                return true;
+            }
+
+            if (_mode == MemoryBudgetMode.Manual)
+            {
+                return category is MemoryBudgetCategory.ReadBufferPool
+                    or MemoryBudgetCategory.Decompression
+                    or MemoryBudgetCategory.Preview
+                    or MemoryBudgetCategory.Export;
+            }
+
+            return category switch
+            {
+                MemoryBudgetCategory.ReadBufferPool => _hasExplicitReadBufferPoolBudget,
+                MemoryBudgetCategory.Decompression => _hasExplicitDecompressionBudget,
+                MemoryBudgetCategory.Preview => _hasExplicitPreviewBudget,
+                MemoryBudgetCategory.Export => _hasExplicitExportBudget,
+                _ => false
+            };
+        }
 
         public long GetEffectiveCategoryCapBytes(MemoryBudgetCategory category) =>
             Math.Min(GetCategoryBudgetBytes(category), EffectiveMaxTotalMemoryBytes);
+
+        public static MemoryBudgetPolicy CreateAdaptive(
+            long? maxTotalMemoryBytes = null,
+            long? maxDecompressionMemoryBytes = null,
+            long? maxReadBufferPoolBytes = null,
+            long? maxPreviewMemoryBytes = null,
+            long? maxExportMemoryBytes = null,
+            long? maxPooledBufferBytes = null,
+            int? maxCpuConcurrency = null,
+            int? maxIoConcurrency = null,
+            int? maxMemoryConcurrentLeases = null,
+            int? interactiveBurstFairnessLimit = null,
+            IReadOnlyDictionary<MemoryBudgetCategory, long>? extendedCategoryBudgets = null)
+        {
+            int processorCount = Math.Max(1, Environment.ProcessorCount);
+            return new MemoryBudgetPolicy(
+                mode: MemoryBudgetMode.AutomaticAdaptive,
+                maxDecompressionMemoryBytes: maxDecompressionMemoryBytes ?? DefaultMaxDecompressionMemoryBytes,
+                hasExplicitDecompressionBudget: maxDecompressionMemoryBytes.HasValue,
+                maxReadBufferPoolBytes: maxReadBufferPoolBytes ?? DefaultMaxReadBufferPoolBytes,
+                hasExplicitReadBufferPoolBudget: maxReadBufferPoolBytes.HasValue,
+                maxPreviewMemoryBytes: maxPreviewMemoryBytes ?? DefaultMaxPreviewMemoryBytes,
+                hasExplicitPreviewBudget: maxPreviewMemoryBytes.HasValue,
+                maxExportMemoryBytes: maxExportMemoryBytes ?? DefaultMaxExportMemoryBytes,
+                hasExplicitExportBudget: maxExportMemoryBytes.HasValue,
+                maxTotalMemoryBytes: maxTotalMemoryBytes,
+                maxPooledBufferBytes: maxPooledBufferBytes ?? DefaultMaxPooledBufferBytes,
+                maxCpuConcurrency: maxCpuConcurrency ?? processorCount,
+                maxIoConcurrency: maxIoConcurrency ?? processorCount,
+                maxMemoryConcurrentLeases: maxMemoryConcurrentLeases ?? Math.Max(2, processorCount * 4),
+                interactiveBurstFairnessLimit: interactiveBurstFairnessLimit ?? DefaultInteractiveBurstFairnessLimit,
+                extendedCategoryBudgets: extendedCategoryBudgets);
+        }
 
         public MemoryBudgetPolicy With(
             long? maxDecompressionMemoryBytes = null,
@@ -179,21 +419,49 @@ namespace AssetStudio
             int? maxCpuConcurrency = null,
             int? maxIoConcurrency = null,
             int? maxMemoryConcurrentLeases = null,
-            int? interactiveBurstFairnessLimit = null)
+            int? interactiveBurstFairnessLimit = null,
+            MemoryBudgetMode? mode = null,
+            IReadOnlyDictionary<MemoryBudgetCategory, long>? extendedCategoryBudgets = null)
         {
-            return new MemoryBudgetPolicy
+            return new MemoryBudgetPolicy(
+                mode: mode ?? Mode,
+                maxDecompressionMemoryBytes: maxDecompressionMemoryBytes ?? MaxDecompressionMemoryBytes,
+                hasExplicitDecompressionBudget: maxDecompressionMemoryBytes.HasValue || _hasExplicitDecompressionBudget,
+                maxReadBufferPoolBytes: maxReadBufferPoolBytes ?? MaxReadBufferPoolBytes,
+                hasExplicitReadBufferPoolBudget: maxReadBufferPoolBytes.HasValue || _hasExplicitReadBufferPoolBudget,
+                maxPreviewMemoryBytes: maxPreviewMemoryBytes ?? MaxPreviewMemoryBytes,
+                hasExplicitPreviewBudget: maxPreviewMemoryBytes.HasValue || _hasExplicitPreviewBudget,
+                maxExportMemoryBytes: maxExportMemoryBytes ?? MaxExportMemoryBytes,
+                hasExplicitExportBudget: maxExportMemoryBytes.HasValue || _hasExplicitExportBudget,
+                maxTotalMemoryBytes: maxTotalMemoryBytes ?? MaxTotalMemoryBytes,
+                maxPooledBufferBytes: maxPooledBufferBytes ?? MaxPooledBufferBytes,
+                maxCpuConcurrency: maxCpuConcurrency ?? MaxCpuConcurrency,
+                maxIoConcurrency: maxIoConcurrency ?? MaxIoConcurrency,
+                maxMemoryConcurrentLeases: maxMemoryConcurrentLeases ?? MaxMemoryConcurrentLeases,
+                interactiveBurstFairnessLimit: interactiveBurstFairnessLimit ?? InteractiveBurstFairnessLimit,
+                extendedCategoryBudgets: extendedCategoryBudgets ?? ExtendedCategoryBudgets);
+        }
+
+        private static IReadOnlyDictionary<MemoryBudgetCategory, long>? CopyAndValidateExtendedBudgets(
+            IReadOnlyDictionary<MemoryBudgetCategory, long>? value)
+        {
+            if (value == null)
             {
-                MaxDecompressionMemoryBytes = maxDecompressionMemoryBytes ?? MaxDecompressionMemoryBytes,
-                MaxReadBufferPoolBytes = maxReadBufferPoolBytes ?? MaxReadBufferPoolBytes,
-                MaxPreviewMemoryBytes = maxPreviewMemoryBytes ?? MaxPreviewMemoryBytes,
-                MaxExportMemoryBytes = maxExportMemoryBytes ?? MaxExportMemoryBytes,
-                MaxTotalMemoryBytes = maxTotalMemoryBytes ?? MaxTotalMemoryBytes,
-                MaxPooledBufferBytes = maxPooledBufferBytes ?? MaxPooledBufferBytes,
-                MaxCpuConcurrency = maxCpuConcurrency ?? MaxCpuConcurrency,
-                MaxIoConcurrency = maxIoConcurrency ?? MaxIoConcurrency,
-                MaxMemoryConcurrentLeases = maxMemoryConcurrentLeases ?? MaxMemoryConcurrentLeases,
-                InteractiveBurstFairnessLimit = interactiveBurstFairnessLimit ?? InteractiveBurstFairnessLimit
-            };
+                return null;
+            }
+
+            var copy = new Dictionary<MemoryBudgetCategory, long>(value.Count);
+            foreach (var (category, budget) in value)
+            {
+                if ((int)category < 0 || (int)category >= MemoryBudgetCategories.DistinctCount)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(ExtendedCategoryBudgets), category, "Unknown memory budget category.");
+                }
+
+                copy[category] = ValidatePositive(budget, nameof(ExtendedCategoryBudgets));
+            }
+
+            return new ReadOnlyDictionary<MemoryBudgetCategory, long>(copy);
         }
 
         private static long ValidatePositive(long value, string paramName)
@@ -265,6 +533,7 @@ namespace AssetStudio
     public sealed class MemoryLease : IDisposable
     {
         private MemoryBudgetTracker? _owner;
+        private long _reservedBytes;
         private int _disposed;
 
         internal MemoryLease(
@@ -274,15 +543,26 @@ namespace AssetStudio
             WorkPriority priority)
         {
             _owner = owner ?? throw new ArgumentNullException(nameof(owner));
-            ReservedBytes = reservedBytes;
+            _reservedBytes = reservedBytes;
             Category = category;
             Priority = priority;
         }
 
-        public long ReservedBytes { get; }
+        internal MemoryBudgetTracker? Owner => Volatile.Read(ref _owner);
+        public long ReservedBytes => Volatile.Read(ref _reservedBytes);
         public MemoryBudgetCategory Category { get; }
         public WorkPriority Priority { get; }
         public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        internal void SetReservedBytesLocked(long newBytes)
+        {
+            Volatile.Write(ref _reservedBytes, newBytes);
+        }
+
+        internal long TakeReservedBytesLocked()
+        {
+            return Interlocked.Exchange(ref _reservedBytes, 0);
+        }
 
         public void Dispose()
         {
@@ -292,7 +572,7 @@ namespace AssetStudio
             }
 
             var owner = Interlocked.Exchange(ref _owner, null);
-            owner?.ReleaseMemoryLease(ReservedBytes, Category);
+            owner?.ReleaseMemoryLease(this);
         }
     }
 
@@ -509,23 +789,25 @@ namespace AssetStudio
         private const int MinBucketShift = 12; // 4 KiB
         private const int MaxBucketShift = 26; // 64 MiB
         private const int BucketCount = MaxBucketShift - MinBucketShift + 1;
-        private const int CategoryCount = 4;
+        private const int CategoryCount = MemoryBudgetCategories.DistinctCount;
 
         private sealed class MemoryWaiter
         {
             public readonly long Bytes;
             public readonly MemoryBudgetCategory Category;
             public readonly WorkPriority Priority;
+            public readonly ResourcePriority ResourcePriority;
             public readonly TaskCompletionSource<MemoryLease> Tcs;
             public LinkedListNode<MemoryWaiter>? Node;
             public CancellationTokenRegistration CancellationRegistration;
             public bool Completed;
 
-            public MemoryWaiter(long bytes, MemoryBudgetCategory category, WorkPriority priority)
+            public MemoryWaiter(long bytes, MemoryBudgetCategory category, WorkPriority priority, ResourcePriority resourcePriority)
             {
                 Bytes = bytes;
                 Category = category;
                 Priority = priority;
+                ResourcePriority = resourcePriority;
                 Tcs = new TaskCompletionSource<MemoryLease>(TaskCreationOptions.RunContinuationsAsynchronously);
             }
         }
@@ -549,7 +831,7 @@ namespace AssetStudio
 
         private sealed class LaneState
         {
-            public readonly int Limit;
+            public int Limit;
             public int Active;
             public int ConsecutiveInteractiveGrants;
             public readonly LinkedList<ConcurrencyWaiter> InteractiveWaiters = new();
@@ -592,6 +874,9 @@ namespace AssetStudio
         private long _interactiveWaits;
         private long _batchWaits;
         private long _deniedLeases;
+        private long? _adaptiveMaxTotalBytes;
+        private double _parallelismScale = 1.0;
+        private bool _preferDiskSpill;
         private volatile bool _disposed;
 
         public MemoryBudgetTracker(MemoryBudgetPolicy? policy = null)
@@ -606,6 +891,241 @@ namespace AssetStudio
         }
 
         public MemoryBudgetPolicy Policy { get; }
+
+        public long EffectiveMaxTotalMemoryBytes
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return GetEffectiveTotalLimitLocked();
+                }
+            }
+        }
+
+        public int EffectiveMaxCpuConcurrency
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _cpuLane.Limit;
+                }
+            }
+        }
+
+        public int EffectiveMaxIoConcurrency
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _ioLane.Limit;
+                }
+            }
+        }
+
+        public double ParallelismScale
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _parallelismScale;
+                }
+            }
+        }
+
+        public bool PreferDiskSpill
+        {
+            get
+            {
+                lock (_gate)
+                {
+                    return _preferDiskSpill;
+                }
+            }
+        }
+
+        public long GetEffectiveCategoryCapBytes(MemoryBudgetCategory category)
+        {
+            if ((int)category < 0 || (int)category >= CategoryCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown memory budget category.");
+            }
+
+            lock (_gate)
+            {
+                return GetEffectiveCategoryCapBytesLocked(category);
+            }
+        }
+
+        public void UpdateAdaptiveLimits(
+            long? adaptiveMaxTotalBytes,
+            double parallelismScale = 1.0,
+            bool preferDiskSpill = false)
+        {
+            if (adaptiveMaxTotalBytes.HasValue && adaptiveMaxTotalBytes.Value <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(adaptiveMaxTotalBytes), adaptiveMaxTotalBytes.Value, "Adaptive total memory limit must be greater than zero.");
+            }
+
+            if (!double.IsFinite(parallelismScale) || parallelismScale <= 0.0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(parallelismScale), parallelismScale, "Parallelism scale must be finite and greater than zero.");
+            }
+
+            double clampedScale = Math.Min(1.0, parallelismScale);
+            List<(MemoryWaiter Waiter, MemoryLease Lease, CancellationTokenRegistration Registration)>? memoryGrants = null;
+            List<(ConcurrencyWaiter Waiter, ConcurrencyLease Lease, CancellationTokenRegistration Registration)>? cpuGrants = null;
+            List<(ConcurrencyWaiter Waiter, ConcurrencyLease Lease, CancellationTokenRegistration Registration)>? ioGrants = null;
+
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _adaptiveMaxTotalBytes = adaptiveMaxTotalBytes;
+                _parallelismScale = clampedScale;
+                _preferDiskSpill = preferDiskSpill;
+
+                _cpuLane.Limit = ComputeScaledConcurrency(Policy.MaxCpuConcurrency, clampedScale);
+                _ioLane.Limit = ComputeScaledConcurrency(Policy.MaxIoConcurrency, clampedScale);
+
+                memoryGrants = DrainEligibleMemoryWaitersLocked();
+                cpuGrants = DrainEligibleConcurrencyWaitersLocked(ConcurrencyLane.Cpu, _cpuLane);
+                ioGrants = DrainEligibleConcurrencyWaitersLocked(ConcurrencyLane.Io, _ioLane);
+            }
+
+            if (memoryGrants != null)
+            {
+                CompleteMemoryGrants(memoryGrants);
+            }
+
+            if (cpuGrants != null)
+            {
+                CompleteConcurrencyGrants(cpuGrants);
+            }
+
+            if (ioGrants != null)
+            {
+                CompleteConcurrencyGrants(ioGrants);
+            }
+        }
+
+        public long TrimReadBufferPool(long targetRetainedBytes = 0)
+        {
+            if (targetRetainedBytes < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(targetRetainedBytes), targetRetainedBytes, "Target retained bytes cannot be negative.");
+            }
+
+            long reclaimed = 0;
+            lock (_poolGate)
+            {
+                for (int i = BucketCount - 1; i >= 0 && _pooledBufferRetainedBytes > targetRetainedBytes; i--)
+                {
+                    var stack = _poolBuckets[i];
+                    while (stack.Count > 0 && _pooledBufferRetainedBytes > targetRetainedBytes)
+                    {
+                        var buffer = stack.Pop();
+                        _pooledBufferRetainedBytes = Math.Max(0L, _pooledBufferRetainedBytes - buffer.Length);
+                        reclaimed += buffer.Length;
+                    }
+                }
+            }
+
+            return reclaimed;
+        }
+
+        public bool TryResizeLease(MemoryLease lease, long newBytes)
+        {
+            ArgumentNullException.ThrowIfNull(lease);
+            if (newBytes < 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(newBytes), newBytes, "Resized lease bytes cannot be negative.");
+            }
+
+            var owner = lease.Owner;
+            if (lease.IsDisposed)
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(owner, this))
+            {
+                throw new InvalidOperationException("MemoryLease does not belong to this MemoryBudgetTracker.");
+            }
+
+            List<(MemoryWaiter Waiter, MemoryLease Lease, CancellationTokenRegistration Registration)>? grants = null;
+            bool resized = false;
+
+            lock (_gate)
+            {
+                if (_disposed || lease.IsDisposed)
+                {
+                    return false;
+                }
+
+                long oldBytes = lease.ReservedBytes;
+                if (newBytes == oldBytes)
+                {
+                    return true;
+                }
+
+                int catIdx = (int)lease.Category;
+                if (newBytes < oldBytes)
+                {
+                    long release = oldBytes - newBytes;
+                    lease.SetReservedBytesLocked(newBytes);
+                    _currentReservedBytes = Math.Max(0L, _currentReservedBytes - release);
+                    _categoryCurrent[catIdx] = Math.Max(0L, _categoryCurrent[catIdx] - release);
+                    grants = DrainEligibleMemoryWaitersLocked();
+                    resized = true;
+                }
+                else
+                {
+                    long delta = newBytes - oldBytes;
+                    long totalLimit = GetEffectiveTotalLimitLocked();
+                    long catLimit = GetCategoryBudgetBytesLocked(lease.Category, totalLimit);
+                    if (delta <= totalLimit - _currentReservedBytes && delta <= catLimit - _categoryCurrent[catIdx])
+                    {
+                        lease.SetReservedBytesLocked(newBytes);
+                        _currentReservedBytes += delta;
+                        if (_currentReservedBytes > _peakReservedBytes)
+                        {
+                            _peakReservedBytes = _currentReservedBytes;
+                        }
+
+                        _categoryCurrent[catIdx] += delta;
+                        if (_categoryCurrent[catIdx] > _categoryPeak[catIdx])
+                        {
+                            _categoryPeak[catIdx] = _categoryCurrent[catIdx];
+                        }
+
+                        resized = true;
+                    }
+                }
+            }
+
+            if (grants != null)
+            {
+                CompleteMemoryGrants(grants);
+            }
+
+            return resized;
+        }
+
+        public bool TryAcquire(
+            long bytes,
+            MemoryBudgetCategory category,
+            ResourcePriority priority,
+            out MemoryLease? lease)
+        {
+            return TryAcquire(bytes, category, out lease, priority.ToWorkPriority());
+        }
 
         public bool TryAcquire(
             long bytes,
@@ -640,7 +1160,16 @@ namespace AssetStudio
             MemoryBudgetCategory category,
             CancellationToken cancellationToken)
         {
-            return AcquireAsync(bytes, category, WorkPriority.Batch, cancellationToken);
+            return AcquireAsyncCore(bytes, category, WorkPriority.Batch, ResourcePriorityExtensions.FromWorkPriority(WorkPriority.Batch), cancellationToken);
+        }
+
+        public ValueTask<MemoryLease> AcquireAsync(
+            long bytes,
+            MemoryBudgetCategory category,
+            ResourcePriority priority,
+            CancellationToken cancellationToken = default)
+        {
+            return AcquireAsyncCore(bytes, category, priority.ToWorkPriority(), priority, cancellationToken);
         }
 
         public ValueTask<MemoryLease> AcquireAsync(
@@ -649,23 +1178,21 @@ namespace AssetStudio
             WorkPriority priority = WorkPriority.Batch,
             CancellationToken cancellationToken = default)
         {
+            return AcquireAsyncCore(bytes, category, priority, ResourcePriorityExtensions.FromWorkPriority(priority), cancellationToken);
+        }
+
+        private ValueTask<MemoryLease> AcquireAsyncCore(
+            long bytes,
+            MemoryBudgetCategory category,
+            WorkPriority priority,
+            ResourcePriority resourcePriority,
+            CancellationToken cancellationToken)
+        {
             ValidateBytesAndCategory(bytes, category);
             cancellationToken.ThrowIfCancellationRequested();
 
-            long effectiveCap = Policy.GetEffectiveCategoryCapBytes(category);
-            if (bytes > effectiveCap)
-            {
-                lock (_gate)
-                {
-                    _deniedLeases++;
-                    _categoryDenied[(int)category]++;
-                }
-
-                throw new InvalidOperationException(
-                    $"Requested memory lease of {bytes} bytes exceeds configured {category} budget of {effectiveCap} bytes.");
-            }
-
             MemoryWaiter waiter;
+            long effectiveCapExceeded = 0;
             lock (_gate)
             {
                 if (_disposed)
@@ -673,29 +1200,45 @@ namespace AssetStudio
                     throw new ObjectDisposedException(nameof(MemoryBudgetTracker));
                 }
 
-                if (CanGrantMemoryLocked(bytes, category, priority, isQueuedWaiter: false))
+                long effectiveCap = GetEffectiveCategoryCapBytesLocked(category);
+                if (bytes > effectiveCap)
                 {
-                    return ValueTask.FromResult(CommitMemoryGrantLocked(bytes, category, priority));
-                }
-
-                waiter = new MemoryWaiter(bytes, category, priority);
-                var queue = priority == WorkPriority.Interactive
-                    ? _interactiveMemoryWaiters
-                    : _batchMemoryWaiters;
-                waiter.Node = queue.AddLast(waiter);
-
-                _backpressureWaits++;
-                _categoryWaits[(int)category]++;
-                if (priority == WorkPriority.Interactive)
-                {
-                    _interactiveWaits++;
+                    _deniedLeases++;
+                    _categoryDenied[(int)category]++;
+                    effectiveCapExceeded = effectiveCap;
                 }
                 else
                 {
-                    _batchWaits++;
+                    if (CanGrantMemoryLocked(bytes, category, priority, isQueuedWaiter: false))
+                    {
+                        return ValueTask.FromResult(CommitMemoryGrantLocked(bytes, category, priority));
+                    }
+
+                    waiter = new MemoryWaiter(bytes, category, priority, resourcePriority);
+                    var queue = priority == WorkPriority.Interactive
+                        ? _interactiveMemoryWaiters
+                        : _batchMemoryWaiters;
+                    InsertMemoryWaiterByPriority(queue, waiter);
+
+                    _backpressureWaits++;
+                    _categoryWaits[(int)category]++;
+                    if (priority == WorkPriority.Interactive)
+                    {
+                        _interactiveWaits++;
+                    }
+                    else
+                    {
+                        _batchWaits++;
+                    }
+
+                    goto RegisterCancellation;
                 }
             }
 
+            throw new InvalidOperationException(
+                $"Requested memory lease of {bytes} bytes exceeds configured {category} budget of {effectiveCapExceeded} bytes.");
+
+        RegisterCancellation:
             if (cancellationToken.CanBeCanceled)
             {
                 var reg = cancellationToken.Register(static state =>
@@ -779,13 +1322,39 @@ namespace AssetStudio
                 return true;
             }
 
-            long effectiveCap = Policy.GetEffectiveCategoryCapBytes(category);
-            bool eligibleForPool = TryGetBucketIndex(minimumLength, out int bucketIndex, out int bucketSize)
-                && bucketSize <= Policy.MaxPooledBufferBytes
-                && bucketSize <= effectiveCap;
+            if ((int)category < 0 || (int)category >= CategoryCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown memory budget category.");
+            }
 
-            int allocationSize = eligibleForPool ? bucketSize : minimumLength;
-            if (!TryAcquire(allocationSize, category, out var lease, priority) || lease == null)
+            bool hasBucket = TryGetBucketIndex(minimumLength, out int bucketIndex, out int bucketSize)
+                && bucketSize <= Policy.MaxPooledBufferBytes;
+            bool eligibleForPool = false;
+            MemoryLease? lease = null;
+
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    throw new ObjectDisposedException(nameof(MemoryBudgetTracker));
+                }
+
+                long effectiveCap = GetEffectiveCategoryCapBytesLocked(category);
+                eligibleForPool = hasBucket && bucketSize <= effectiveCap;
+                int allocationSize = eligibleForPool ? bucketSize : minimumLength;
+
+                if (CanGrantMemoryLocked(allocationSize, category, priority, isQueuedWaiter: false))
+                {
+                    lease = CommitMemoryGrantLocked(allocationSize, category, priority);
+                }
+                else
+                {
+                    _deniedLeases++;
+                    _categoryDenied[(int)category]++;
+                }
+            }
+
+            if (lease == null)
             {
                 buffer = null;
                 return false;
@@ -831,13 +1400,110 @@ namespace AssetStudio
                     clearOnReturn: false);
             }
 
-            long effectiveCap = Policy.GetEffectiveCategoryCapBytes(category);
-            bool eligibleForPool = TryGetBucketIndex(minimumLength, out int bucketIndex, out int bucketSize)
-                && bucketSize <= Policy.MaxPooledBufferBytes
-                && bucketSize <= effectiveCap;
+            if ((int)category < 0 || (int)category >= CategoryCount)
+            {
+                throw new ArgumentOutOfRangeException(nameof(category), category, "Unknown memory budget category.");
+            }
 
-            int allocationSize = eligibleForPool ? bucketSize : minimumLength;
-            var lease = await AcquireAsync(allocationSize, category, priority, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            bool hasBucket = TryGetBucketIndex(minimumLength, out int bucketIndex, out int bucketSize)
+                && bucketSize <= Policy.MaxPooledBufferBytes;
+            bool eligibleForPool;
+            MemoryLease? immediateLease = null;
+            MemoryWaiter? waiter = null;
+            long effectiveCapExceeded = 0;
+
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    throw new ObjectDisposedException(nameof(MemoryBudgetTracker));
+                }
+
+                long effectiveCap = GetEffectiveCategoryCapBytesLocked(category);
+                eligibleForPool = hasBucket && bucketSize <= effectiveCap;
+                int allocationSize = eligibleForPool ? bucketSize : minimumLength;
+
+                if (allocationSize > effectiveCap)
+                {
+                    _deniedLeases++;
+                    _categoryDenied[(int)category]++;
+                    effectiveCapExceeded = effectiveCap;
+                }
+                else if (CanGrantMemoryLocked(allocationSize, category, priority, isQueuedWaiter: false))
+                {
+                    immediateLease = CommitMemoryGrantLocked(allocationSize, category, priority);
+                }
+                else
+                {
+                    waiter = new MemoryWaiter(
+                        allocationSize,
+                        category,
+                        priority,
+                        ResourcePriorityExtensions.FromWorkPriority(priority));
+                    var queue = priority == WorkPriority.Interactive
+                        ? _interactiveMemoryWaiters
+                        : _batchMemoryWaiters;
+                    InsertMemoryWaiterByPriority(queue, waiter);
+
+                    _backpressureWaits++;
+                    _categoryWaits[(int)category]++;
+                    if (priority == WorkPriority.Interactive)
+                    {
+                        _interactiveWaits++;
+                    }
+                    else
+                    {
+                        _batchWaits++;
+                    }
+                }
+            }
+
+            if (effectiveCapExceeded > 0)
+            {
+                throw new InvalidOperationException(
+                    $"Requested memory lease of {minimumLength} bytes exceeds configured {category} budget of {effectiveCapExceeded} bytes.");
+            }
+
+            MemoryLease lease;
+            if (immediateLease != null)
+            {
+                lease = immediateLease;
+            }
+            else
+            {
+                if (cancellationToken.CanBeCanceled)
+                {
+                    var reg = cancellationToken.Register(static state =>
+                    {
+                        var (tracker, targetWaiter, token) = ((MemoryBudgetTracker, MemoryWaiter, CancellationToken))state!;
+                        tracker.CancelMemoryWaiter(targetWaiter, token);
+                    }, (this, waiter!, cancellationToken));
+
+                    bool shouldDisposeNow;
+                    lock (_gate)
+                    {
+                        if (waiter!.Completed)
+                        {
+                            shouldDisposeNow = true;
+                        }
+                        else
+                        {
+                            waiter.CancellationRegistration = reg;
+                            shouldDisposeNow = false;
+                        }
+                    }
+
+                    if (shouldDisposeNow)
+                    {
+                        reg.Dispose();
+                    }
+                }
+
+                lease = await waiter!.Tcs.Task.ConfigureAwait(false);
+            }
+
             return AllocateOrPopPooledBuffer(minimumLength, eligibleForPool, bucketIndex, bucketSize, lease, clearOnReturn);
         }
 
@@ -927,6 +1593,10 @@ namespace AssetStudio
                 return;
             }
 
+            long maxRetainedBytes = Policy.Mode == MemoryBudgetMode.AutomaticAdaptive
+                ? GetEffectiveCategoryCapBytes(MemoryBudgetCategory.ReadBufferPool)
+                : Policy.MaxReadBufferPoolBytes;
+
             lock (_poolGate)
             {
                 _pooledBufferActiveBytes = Math.Max(0L, _pooledBufferActiveBytes - buffer.Length);
@@ -938,7 +1608,7 @@ namespace AssetStudio
 
                 if (buffer.Length <= Policy.MaxPooledBufferBytes
                     && TryGetExactBucketIndex(buffer.Length, out int bucketIndex)
-                    && _pooledBufferRetainedBytes + buffer.Length <= Policy.MaxReadBufferPoolBytes)
+                    && _pooledBufferRetainedBytes + buffer.Length <= maxRetainedBytes)
                 {
                     _poolBuckets[bucketIndex].Push(buffer);
                     _pooledBufferRetainedBytes += buffer.Length;
@@ -965,13 +1635,14 @@ namespace AssetStudio
 
             lock (_gate)
             {
+                long effectiveTotalLimit = GetEffectiveTotalLimitLocked();
                 var categories = new Dictionary<MemoryBudgetCategory, MemoryCategoryUsageSnapshot>(CategoryCount);
                 for (int i = 0; i < CategoryCount; i++)
                 {
                     var cat = (MemoryBudgetCategory)i;
                     categories[cat] = new MemoryCategoryUsageSnapshot(
                         cat,
-                        Policy.GetCategoryBudgetBytes(cat),
+                        GetCategoryBudgetBytesLocked(cat, effectiveTotalLimit),
                         _categoryCurrent[i],
                         _categoryPeak[i],
                         _categoryActiveLeases[i],
@@ -983,7 +1654,7 @@ namespace AssetStudio
                 return new MemoryBudgetSnapshot(
                     CurrentReservedBytes: _currentReservedBytes,
                     PeakReservedBytes: _peakReservedBytes,
-                    EffectiveMaxTotalMemoryBytes: Policy.EffectiveMaxTotalMemoryBytes,
+                    EffectiveMaxTotalMemoryBytes: effectiveTotalLimit,
                     ActiveLeases: _activeLeases,
                     TotalLeases: _totalLeases,
                     BackpressureWaits: _backpressureWaits,
@@ -995,8 +1666,8 @@ namespace AssetStudio
                     PooledBufferActiveBytes: pooledActive,
                     PooledBufferPeakBytes: pooledPeak,
                     PooledBufferRetainedBytes: pooledRetained,
-                    MaxCpuConcurrency: Policy.MaxCpuConcurrency,
-                    MaxIoConcurrency: Policy.MaxIoConcurrency,
+                    MaxCpuConcurrency: _cpuLane.Limit,
+                    MaxIoConcurrency: _ioLane.Limit,
                     MaxMemoryConcurrentLeases: Policy.MaxMemoryConcurrentLeases,
                     ActiveCpuWork: _cpuLane.Active,
                     ActiveIoWork: _ioLane.Active,
@@ -1004,13 +1675,14 @@ namespace AssetStudio
             }
         }
 
-        internal void ReleaseMemoryLease(long bytes, MemoryBudgetCategory category)
+        internal void ReleaseMemoryLease(MemoryLease lease)
         {
             List<(MemoryWaiter Waiter, MemoryLease Lease, CancellationTokenRegistration Registration)>? grants = null;
 
             lock (_gate)
             {
-                int catIdx = (int)category;
+                long bytes = lease.TakeReservedBytesLocked();
+                int catIdx = (int)lease.Category;
                 _currentReservedBytes = Math.Max(0L, _currentReservedBytes - bytes);
                 _categoryCurrent[catIdx] = Math.Max(0L, _categoryCurrent[catIdx] - bytes);
                 _activeLeases = Math.Max(0, _activeLeases - 1);
@@ -1140,6 +1812,67 @@ namespace AssetStudio
             _ => throw new ArgumentOutOfRangeException(nameof(lane), lane, "Unknown concurrency lane.")
         };
 
+        private long GetEffectiveTotalLimitLocked()
+        {
+            long policyTotal = Policy.EffectiveMaxTotalMemoryBytes;
+            if (!_adaptiveMaxTotalBytes.HasValue)
+            {
+                return policyTotal;
+            }
+
+            if (Policy.Mode == MemoryBudgetMode.AutomaticAdaptive && !Policy.MaxTotalMemoryBytes.HasValue)
+            {
+                return _adaptiveMaxTotalBytes.Value;
+            }
+
+            return Math.Min(policyTotal, _adaptiveMaxTotalBytes.Value);
+        }
+
+        private long GetCategoryBudgetBytesLocked(MemoryBudgetCategory category, long effectiveTotalLimit)
+        {
+            if (Policy.HasExplicitCategoryBudget(category))
+            {
+                return Policy.GetCategoryBudgetBytes(category);
+            }
+
+            if (Policy.Mode == MemoryBudgetMode.AutomaticAdaptive)
+            {
+                double fraction = MemoryBudgetCategories.GetDefaultAdaptiveFraction(category);
+                return Math.Max(1L, (long)Math.Floor(effectiveTotalLimit * fraction));
+            }
+
+            return effectiveTotalLimit;
+        }
+
+        private long GetEffectiveCategoryCapBytesLocked(MemoryBudgetCategory category)
+        {
+            long totalLimit = GetEffectiveTotalLimitLocked();
+            return Math.Min(GetCategoryBudgetBytesLocked(category, totalLimit), totalLimit);
+        }
+
+        private static int ComputeScaledConcurrency(int baseLimit, double scale)
+        {
+            if (scale >= 1.0)
+            {
+                return baseLimit;
+            }
+
+            return Math.Clamp((int)Math.Floor(baseLimit * scale), 1, baseLimit);
+        }
+
+        private static void InsertMemoryWaiterByPriority(LinkedList<MemoryWaiter> queue, MemoryWaiter waiter)
+        {
+            var node = queue.Last;
+            while (node != null && node.Value.ResourcePriority < waiter.ResourcePriority)
+            {
+                node = node.Previous;
+            }
+
+            waiter.Node = node == null
+                ? queue.AddFirst(waiter)
+                : queue.AddAfter(node, waiter);
+        }
+
         private bool CanGrantMemoryLocked(long bytes, MemoryBudgetCategory category, WorkPriority priority, bool isQueuedWaiter)
         {
             if (_activeLeases >= Policy.MaxMemoryConcurrentLeases)
@@ -1153,14 +1886,14 @@ namespace AssetStudio
                 return false;
             }
 
-            long totalLimit = Policy.EffectiveMaxTotalMemoryBytes;
+            long totalLimit = GetEffectiveTotalLimitLocked();
             if (bytes > totalLimit - _currentReservedBytes)
             {
                 return false;
             }
 
             int catIdx = (int)category;
-            long catLimit = Policy.GetCategoryBudgetBytes(category);
+            long catLimit = GetCategoryBudgetBytesLocked(category, totalLimit);
             if (bytes > catLimit - _categoryCurrent[catIdx])
             {
                 return false;

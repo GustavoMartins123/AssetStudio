@@ -654,19 +654,20 @@ namespace AssetStudio
             }
         }
 
-        internal static void TrimGlobalCache(long? maxBytes = null)
+        public static long TrimGlobalCache(long targetMaxBytes)
         {
-            TrimGlobalCacheIfNeeded(exclude: null, targetLimit: maxBytes);
+            return TrimGlobalCacheIfNeeded(exclude: null, targetLimit: targetMaxBytes);
         }
 
-        internal static void TrimGlobalCacheIfNeeded(IGlobalBlockCacheOwner? exclude, long? targetLimit = null)
+        internal static long TrimGlobalCacheIfNeeded(IGlobalBlockCacheOwner? exclude, long? targetLimit = null)
         {
             long limit = targetLimit.HasValue ? Math.Max(0, targetLimit.Value) : Volatile.Read(ref s_globalMaxCachedBytes);
             if (Volatile.Read(ref s_globalCachedBytes) <= limit)
             {
-                return;
+                return 0;
             }
 
+            long totalFreed = 0;
             var victims = new IGlobalBlockCacheOwner[32];
             while (Volatile.Read(ref s_globalCachedBytes) > limit)
             {
@@ -696,14 +697,16 @@ namespace AssetStudio
                 {
                     var victim = victims[i];
                     victims[i] = null!;
-                    freedThisPass += victim.TryEvictCachedBlocks();
+                    long freed = victim.TryEvictCachedBlocks();
+                    freedThisPass += freed;
+                    totalFreed += freed;
                     if (Volatile.Read(ref s_globalCachedBytes) <= limit)
                     {
                         for (int j = i + 1; j < count; j++)
                         {
                             victims[j] = null!;
                         }
-                        return;
+                        return totalFreed;
                     }
                 }
 
@@ -712,6 +715,8 @@ namespace AssetStudio
                     break;
                 }
             }
+
+            return totalFreed;
         }
 
         private void ThrowIfDisposed()

@@ -30,6 +30,7 @@ namespace AssetStudio
             int StringBufferSize,
             byte Flags);
 
+        private readonly object _mutationGate = new();
         private readonly ConcurrentDictionary<TreeDigestKey, List<TypeTreeNode>> _canonicalTrees = new();
         private readonly ConcurrentDictionary<string, string> _internedStrings = new(StringComparer.Ordinal);
 
@@ -37,22 +38,30 @@ namespace AssetStudio
         private long _cacheMisses;
         private long _savedNodeAllocations;
         private long _savedStringBufferBytes;
+        private long _estimatedMemoryBytes;
 
         public long CacheHits => Volatile.Read(ref _cacheHits);
         public long CacheMisses => Volatile.Read(ref _cacheMisses);
         public long SavedNodeAllocations => Volatile.Read(ref _savedNodeAllocations);
         public long SavedStringBufferBytes => Volatile.Read(ref _savedStringBufferBytes);
+        public long EstimatedMemoryBytes => Volatile.Read(ref _estimatedMemoryBytes);
         public int PooledTreeCount => _canonicalTrees.Count;
         public int InternedStringCount => _internedStrings.Count;
 
-        public void Clear()
+        public int Clear()
         {
-            _canonicalTrees.Clear();
-            _internedStrings.Clear();
-            Interlocked.Exchange(ref _cacheHits, 0);
-            Interlocked.Exchange(ref _cacheMisses, 0);
-            Interlocked.Exchange(ref _savedNodeAllocations, 0);
-            Interlocked.Exchange(ref _savedStringBufferBytes, 0);
+            lock (_mutationGate)
+            {
+                int cleared = _canonicalTrees.Count + _internedStrings.Count;
+                _canonicalTrees.Clear();
+                _internedStrings.Clear();
+                Interlocked.Exchange(ref _cacheHits, 0);
+                Interlocked.Exchange(ref _cacheMisses, 0);
+                Interlocked.Exchange(ref _savedNodeAllocations, 0);
+                Interlocked.Exchange(ref _savedStringBufferBytes, 0);
+                Interlocked.Exchange(ref _estimatedMemoryBytes, 0);
+                return cleared;
+            }
         }
 
         public string InternString(string? value)
@@ -67,7 +76,17 @@ namespace AssetStudio
                 return existing;
             }
 
-            return _internedStrings.GetOrAdd(value, value);
+            lock (_mutationGate)
+            {
+                if (_internedStrings.TryGetValue(value, out var raceExisting))
+                {
+                    return raceExisting;
+                }
+
+                _internedStrings[value] = value;
+                Interlocked.Add(ref _estimatedMemoryBytes, EstimateStringBytes(value));
+                return value;
+            }
         }
 
         /// <summary>
@@ -81,6 +100,7 @@ namespace AssetStudio
                 return string.Empty;
             }
 
+            string created;
             if (utf8.Length <= StackCharBufferLength)
             {
                 Span<char> stackChars = stackalloc char[StackCharBufferLength];
@@ -93,12 +113,28 @@ namespace AssetStudio
                     return existing;
                 }
 
-                var created = new string(chars);
-                return _internedStrings.GetOrAdd(created, created);
+                created = new string(chars);
+            }
+            else
+            {
+                created = Encoding.UTF8.GetString(utf8);
+                if (_internedStrings.TryGetValue(created, out var existing))
+                {
+                    return existing;
+                }
             }
 
-            var decoded = Encoding.UTF8.GetString(utf8);
-            return _internedStrings.GetOrAdd(decoded, decoded);
+            lock (_mutationGate)
+            {
+                if (_internedStrings.TryGetValue(created, out var raceExisting))
+                {
+                    return raceExisting;
+                }
+
+                _internedStrings[created] = created;
+                Interlocked.Add(ref _estimatedMemoryBytes, EstimateStringBytes(created));
+                return created;
+            }
         }
 
         internal List<TypeTreeNode> GetOrParseBlob(
@@ -131,8 +167,21 @@ namespace AssetStudio
 
             Interlocked.Increment(ref _cacheMisses);
             var parsed = ParseBlobNodes(blob, numberOfNodes, stringBufferSize, hasRefTypeHash, endian, this);
-            return _canonicalTrees.GetOrAdd(key, parsed);
+            lock (_mutationGate)
+            {
+                if (_canonicalTrees.TryGetValue(key, out var raceCached))
+                {
+                    return raceCached;
+                }
+
+                _canonicalTrees[key] = parsed;
+                long treeBytes = (long)numberOfNodes * (hasRefTypeHash ? 64L : 56L) + stringBufferSize + 64L;
+                Interlocked.Add(ref _estimatedMemoryBytes, treeBytes);
+                return parsed;
+            }
         }
+
+        private static long EstimateStringBytes(string value) => 24L + (long)value.Length * 2L;
 
         internal static List<TypeTreeNode> ParseBlobNodes(
             ReadOnlySpan<byte> blob,

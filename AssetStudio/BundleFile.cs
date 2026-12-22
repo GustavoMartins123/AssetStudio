@@ -1181,7 +1181,9 @@ namespace AssetStudio
 
             Stream blocksStream;
             if (ShouldUseTemporaryStream(uncompressedSizeSum, lowMemoryThresholdOverride)
-                || (memoryBudget != null && uncompressedSizeSum > memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)))
+                || (memoryBudget != null
+                    && (uncompressedSizeSum > memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)
+                        || (uncompressedSizeSum > 0 && memoryBudget.PreferDiskSpill && LowMemoryMode && !lowMemoryThresholdOverride.HasValue))))
             {
                 /*var memoryMappedFile = MemoryMappedFile.CreateNew(null, uncompressedSizeSum);
                 assetsDataStream = memoryMappedFile.CreateViewStream();*/
@@ -1887,7 +1889,9 @@ namespace AssetStudio
             bool stored = compressionType == CompressionType.None;
             bool budgeted = stored || lz4;
             var memoryPolicy = memoryBudget?.Policy ?? MemoryBudgetPolicy.Default;
-            long metadataBudget = memoryPolicy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
+            long metadataBudget = memoryBudget != null
+                ? memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression)
+                : MemoryBudgetPolicy.Default.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
             if (m_Header.version >= 7)
             {
                 reader.AlignStream(16);
@@ -3258,7 +3262,7 @@ namespace AssetStudio
                         }
                     }
 
-                    long effectiveCap = memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
+                    long effectiveCap = memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
                     if (dstBuffer == null && maxSingleBlockBytes > 0)
                     {
                         int budgetParallel = (int)Math.Clamp(effectiveCap / maxSingleBlockBytes, 1L, maxParallel);
@@ -3564,7 +3568,7 @@ namespace AssetStudio
                 return null;
             }
 
-            if (memoryBudget != null && size <= memoryBudget.Policy.GetEffectiveCategoryCapBytes(category))
+            if (memoryBudget != null && size <= memoryBudget.GetEffectiveCategoryCapBytes(category))
             {
                 if (allowBlocking)
                 {
@@ -3601,7 +3605,7 @@ namespace AssetStudio
                     }
                 }
 
-                long effectiveCap = memoryBudget.Policy.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
+                long effectiveCap = memoryBudget.GetEffectiveCategoryCapBytes(MemoryBudgetCategory.Decompression);
                 long desiredBytes = blocksStream is MemoryStream
                     ? Math.Min(Math.Max(TotalUncompressedBytes, maxBlockWorking), effectiveCap)
                     : Math.Min(maxBlockWorking, effectiveCap);
