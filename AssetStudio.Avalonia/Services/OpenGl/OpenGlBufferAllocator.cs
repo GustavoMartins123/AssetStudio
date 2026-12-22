@@ -27,11 +27,17 @@ internal sealed unsafe class OpenGlBufferAllocator(
         try
         {
             _gl.BindBuffer(target, glBuffer);
-            fixed (byte* ptr = initialData)
+            try
             {
-                _gl.BufferData(target, byteSize, ptr, usage);
+                fixed (byte* ptr = initialData)
+                {
+                    _gl.BufferData(target, byteSize, ptr, usage);
+                }
             }
-            _gl.BindBuffer(target, 0);
+            finally
+            {
+                _gl.BindBuffer(target, 0);
+            }
             _gl.CheckError("CreateBuffer");
 
             if (kind == PreviewBufferKind.StructuredShaderResource && !_profile.SupportsShaderStorageBuffers)
@@ -61,34 +67,40 @@ internal sealed unsafe class OpenGlBufferAllocator(
         var resource = resources.GetBuffer(buffer);
         uint target = MapBufferTarget(resource.Kind);
         _gl.BindBuffer(target, resource.GlBuffer);
-        if (data.Length <= resource.ByteSize)
+        try
         {
-            if (!data.IsEmpty)
+            if (data.Length <= resource.ByteSize)
+            {
+                if (!data.IsEmpty)
+                {
+                    fixed (byte* ptr = data)
+                    {
+                        _gl.BufferSubData(target, 0, data.Length, ptr);
+                    }
+                }
+                if (resource.Kind == PreviewBufferKind.Constant && data.Length < resource.ByteSize)
+                {
+                    int tailLen = resource.ByteSize - data.Length;
+                    byte[] zeros = new byte[tailLen];
+                    fixed (byte* zeroPtr = zeros)
+                    {
+                        _gl.BufferSubData(target, data.Length, tailLen, zeroPtr);
+                    }
+                }
+            }
+            else
             {
                 fixed (byte* ptr = data)
                 {
-                    _gl.BufferSubData(target, 0, data.Length, ptr);
+                    _gl.BufferData(target, data.Length, ptr, resource.Mutable ? GlDispatchTable.GL_DYNAMIC_DRAW : GlDispatchTable.GL_STATIC_DRAW);
                 }
-            }
-            if (resource.Kind == PreviewBufferKind.Constant && data.Length < resource.ByteSize)
-            {
-                int tailLen = resource.ByteSize - data.Length;
-                byte[] zeros = new byte[tailLen];
-                fixed (byte* zeroPtr = zeros)
-                {
-                    _gl.BufferSubData(target, data.Length, tailLen, zeroPtr);
-                }
+                resource.ByteSize = data.Length;
             }
         }
-        else
+        finally
         {
-            fixed (byte* ptr = data)
-            {
-                _gl.BufferData(target, data.Length, ptr, resource.Mutable ? GlDispatchTable.GL_DYNAMIC_DRAW : GlDispatchTable.GL_STATIC_DRAW);
-            }
-            resource.ByteSize = data.Length;
+            _gl.BindBuffer(target, 0);
         }
-        _gl.BindBuffer(target, 0);
         resource.ConstantReadbackCache = null;
 
         if (resource.CpuShadow != null || (!_profile.SupportsComputeShaders && resource.Kind is PreviewBufferKind.Constant or PreviewBufferKind.StructuredShaderResource))
@@ -146,8 +158,15 @@ internal sealed unsafe class OpenGlBufferAllocator(
         var resource = resources.GetBuffer(buffer);
         uint target = MapBufferTarget(resource.Kind);
         _gl.BindBuffer(target, resource.GlBuffer);
-        var valid = _gl.UnmapBuffer(target);
-        _gl.BindBuffer(target, 0);
+        byte valid;
+        try
+        {
+            valid = _gl.UnmapBuffer(target);
+        }
+        finally
+        {
+            _gl.BindBuffer(target, 0);
+        }
         if (valid == 0)
             throw new InvalidOperationException("OpenGL reported invalid buffer data after unmapping.");
     }
@@ -167,11 +186,17 @@ internal sealed unsafe class OpenGlBufferAllocator(
         {
             uint target = _profile.SupportsShaderStorageBuffers ? GlDispatchTable.GL_SHADER_STORAGE_BUFFER : GlDispatchTable.GL_TEXTURE_BUFFER;
             _gl.BindBuffer(target, glBuffer);
-            fixed (byte* ptr = zeros)
+            try
             {
-                _gl.BufferData(target, byteSize, ptr, GlDispatchTable.GL_DYNAMIC_COPY);
+                fixed (byte* ptr = zeros)
+                {
+                    _gl.BufferData(target, byteSize, ptr, GlDispatchTable.GL_DYNAMIC_COPY);
+                }
             }
-            _gl.BindBuffer(target, 0);
+            finally
+            {
+                _gl.BindBuffer(target, 0);
+            }
             _gl.CheckError("CreateComputeBuffer");
 
             tboTexture = !_profile.SupportsShaderStorageBuffers ? CreateBufferTexture(glBuffer) : 0;
@@ -203,14 +228,20 @@ internal sealed unsafe class OpenGlBufferAllocator(
         uint counterBuffer = 0;
         try
         {
-            _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, dataBuffer);
-            _gl.BufferData(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, byteSize, null, GlDispatchTable.GL_DYNAMIC_COPY);
+            try
+            {
+                _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, dataBuffer);
+                _gl.BufferData(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, byteSize, null, GlDispatchTable.GL_DYNAMIC_COPY);
 
-            uint zero = 0;
-            counterBuffer = _gl.GenBuffer();
-            _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, counterBuffer);
-            _gl.BufferData(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, sizeof(uint), &zero, GlDispatchTable.GL_DYNAMIC_COPY);
-            _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, 0);
+                uint zero = 0;
+                counterBuffer = _gl.GenBuffer();
+                _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, counterBuffer);
+                _gl.BufferData(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, sizeof(uint), &zero, GlDispatchTable.GL_DYNAMIC_COPY);
+            }
+            finally
+            {
+                _gl.BindBuffer(GlDispatchTable.GL_SHADER_STORAGE_BUFFER, 0);
+            }
             _gl.CheckError("CreateAppendBuffer");
 
             int id = resources.NextId();
@@ -231,8 +262,14 @@ internal sealed unsafe class OpenGlBufferAllocator(
         try
         {
             _gl.BindTexture(GlDispatchTable.GL_TEXTURE_BUFFER, tex);
-            _gl.TexBuffer(GlDispatchTable.GL_TEXTURE_BUFFER, GlDispatchTable.GL_R32UI, glBuffer);
-            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_BUFFER, 0);
+            try
+            {
+                _gl.TexBuffer(GlDispatchTable.GL_TEXTURE_BUFFER, GlDispatchTable.GL_R32UI, glBuffer);
+            }
+            finally
+            {
+                _gl.BindTexture(GlDispatchTable.GL_TEXTURE_BUFFER, 0);
+            }
             _gl.CheckError("CreateBufferTexture");
             return tex;
         }

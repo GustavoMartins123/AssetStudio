@@ -84,6 +84,7 @@ internal sealed class SceneViewportCamera
         BaseRadius = radius;
         unifiedOrbitNear = Math.Clamp(radius * 0.01f, 0.001f, 0.5f);
         unifiedOrbitFar = Math.Max(100f, radius * 200f);
+        inspectionSource = null;
 
         if (!preserveCamera)
         {

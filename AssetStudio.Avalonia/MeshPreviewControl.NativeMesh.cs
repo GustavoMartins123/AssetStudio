@@ -316,10 +316,25 @@ public partial class MeshPreviewControl
                 }
                 if (!packet.IsZeroCopy)
                 {
+                    TryDiscardNativeMeshVulkanPacket(vk, ring, in packet);
                     throw new InvalidOperationException("Vulkan did not produce a zero-copy native mesh frame.");
                 }
-                bool presented = await surface.Vulkan.PresentMeshAsync(packet, vk, ring).ConfigureAwait(true);
-                if (!presented || !IsNativeMeshPreviewStillCurrent(generation, expectedPreviewGen))
+                bool presented;
+                try
+                {
+                    presented = await surface.Vulkan.PresentMeshAsync(packet, vk, ring).ConfigureAwait(true);
+                }
+                catch
+                {
+                    TryDiscardNativeMeshVulkanPacket(vk, ring, in packet);
+                    throw;
+                }
+                if (!presented)
+                {
+                    TryDiscardNativeMeshVulkanPacket(vk, ring, in packet);
+                    return;
+                }
+                if (!IsNativeMeshPreviewStillCurrent(generation, expectedPreviewGen))
                 {
                     return;
                 }
@@ -328,7 +343,11 @@ public partial class MeshPreviewControl
                 return;
             }
 
-            var d3dFrame = RenderNativeMeshFrame(nativeDraw, sceneView, sceneProjection, sceneEye, width, height, lighting);
+            Scene3DShaderFrame d3dFrame;
+            using (nativeMeshDevice?.EnterContextScope())
+            {
+                d3dFrame = RenderNativeMeshFrame(nativeDraw, sceneView, sceneProjection, sceneEye, width, height, lighting);
+            }
             if (d3dFrame.SharedPresentHandle == 0)
             {
                 throw new InvalidOperationException("The native mesh renderer did not produce a shared presentation texture.");
@@ -433,7 +452,34 @@ public partial class MeshPreviewControl
                 }
             }
         }
-        finally { renderer?.Dispose(); }
+        finally
+        {
+            if (renderer != null)
+            {
+                renderer.Dispose();
+            }
+            else
+            {
+                device?.Dispose();
+            }
+        }
+    }
+
+    private static void TryDiscardNativeMeshVulkanPacket(
+        VulkanPreviewDevice vk,
+        VulkanZeroCopyPresentRing ring,
+        in VulkanZeroCopyFramePacket packet)
+    {
+        try
+        {
+            using (vk.EnterContextScope())
+            {
+                ring.DiscardFrame(in packet);
+            }
+        }
+        catch
+        {
+        }
     }
 
     private void EnsureNativeMeshRenderer(long? preferredAdapterLuid)
@@ -451,15 +497,21 @@ public partial class MeshPreviewControl
             }
             ReleaseNativeMeshRenderer();
         }
-        if (preferredBackend == ShaderPreviewBackendKind.Vulkan && preferredAdapterLuid is > 0)
+        IShaderPreviewDevice device = preferredBackend == ShaderPreviewBackendKind.Vulkan && preferredAdapterLuid is > 0
+            ? new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredAdapterLuid))
+            : ShaderPreviewRendererFactory.Default.CreateDevice(preferredAdapterLuid);
+        D3D11ShaderPreviewRenderer.SceneRenderer renderer;
+        try
         {
-            nativeMeshDevice = new VulkanPreviewDevice(new VulkanContextOptions(PreferredAdapterLuid: preferredAdapterLuid));
+            renderer = new D3D11ShaderPreviewRenderer.SceneRenderer(device, enableSharedPresent: true);
         }
-        else
+        catch
         {
-            nativeMeshDevice = ShaderPreviewRendererFactory.Default.CreateDevice(preferredAdapterLuid);
+            try { device.Dispose(); } catch { }
+            throw;
         }
-        nativeMeshRenderer = new D3D11ShaderPreviewRenderer.SceneRenderer(nativeMeshDevice, enableSharedPresent: true);
+        nativeMeshDevice = device;
+        nativeMeshRenderer = renderer;
     }
 
     private Scene3DShaderDraw? EnsureNativeMeshSource()

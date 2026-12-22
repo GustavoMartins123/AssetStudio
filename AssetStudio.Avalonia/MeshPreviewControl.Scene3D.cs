@@ -1668,7 +1668,7 @@ namespace AssetStudio.Avalonia
         }
 
         public long GetPendingScene3DMeshUploadBytes()
-            => _uploads.PendingBytes;
+            => _uploads.PendingMeshBytes;
 
         public int GetPendingScene3DTextureUploadCount()
         {
@@ -2005,6 +2005,42 @@ namespace AssetStudio.Avalonia
             if (shouldCleanup)
             {
                 CleanupScene3DGpuResources();
+            }
+
+            TryFlushPendingAuxiliaryGlCleanups();
+        }
+
+        private void TryFlushPendingAuxiliaryGlCleanups()
+        {
+            if (pendingReleaseMeshDebugVbos)
+            {
+                pendingReleaseMeshDebugVbos = false;
+                _sceneMeshes.ReleaseDebugAttributes();
+            }
+            var vm = activeSceneViewModel;
+            if (pendingReleaseOverlayGlBuffers && (vm == null || !vm.HasActiveSpatialOverlays))
+            {
+                pendingReleaseOverlayGlBuffers = false;
+                ReleaseSceneOverlayLineGlBuffers();
+            }
+            if (pendingReleaseWalkAvatarGlBuffers && !IsWalkModeActive)
+            {
+                pendingReleaseWalkAvatarGlBuffers = false;
+                pendingReleaseWalkCharacterGlOnly = false;
+                ReleaseSceneWalkAvatarGlBuffers();
+            }
+            else if (pendingReleaseWalkCharacterGlOnly)
+            {
+                pendingReleaseWalkCharacterGlOnly = false;
+                ReleaseSceneWalkCharacterGlOnly();
+            }
+            if (pendingDeleteMaterialShaderFrame)
+            {
+                pendingDeleteMaterialShaderFrame = false;
+                if (!IsMaterialShaderPreview)
+                {
+                    DeleteMaterialShaderFrame();
+                }
             }
         }
 
@@ -2418,27 +2454,7 @@ namespace AssetStudio.Avalonia
             bool waitingForShaderFrame = false;
             if (!isUnifiedSingle)
             {
-                if (pendingReleaseMeshDebugVbos)
-                {
-                    pendingReleaseMeshDebugVbos = false;
-                    _sceneMeshes.ReleaseDebugAttributes();
-                }
-                if (pendingReleaseOverlayGlBuffers && (vm == null || !vm.HasActiveSpatialOverlays))
-                {
-                    pendingReleaseOverlayGlBuffers = false;
-                    ReleaseSceneOverlayLineGlBuffers();
-                }
-                if (pendingReleaseWalkAvatarGlBuffers && !IsWalkModeActive)
-                {
-                    pendingReleaseWalkAvatarGlBuffers = false;
-                    pendingReleaseWalkCharacterGlOnly = false;
-                    ReleaseSceneWalkAvatarGlBuffers();
-                }
-                else if (pendingReleaseWalkCharacterGlOnly)
-                {
-                    pendingReleaseWalkCharacterGlOnly = false;
-                    ReleaseSceneWalkCharacterGlOnly();
-                }
+                TryFlushPendingAuxiliaryGlCleanups();
 
                 var activeDisplayMode = ResolveCurrentScene3DDisplayMode();
                 _ = ResolveCurrentScene3DUseSceneLights(vm);

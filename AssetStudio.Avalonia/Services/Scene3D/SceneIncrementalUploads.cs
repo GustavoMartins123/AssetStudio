@@ -28,6 +28,45 @@ internal sealed class SceneIncrementalUploads(
     Func<ExecutionContextToken>? captureExecutionToken = null,
     Func<ExecutionContextToken, bool>? isExecutionTokenCurrent = null)
 {
+    private readonly object _activeTasksLock = new();
+    private readonly HashSet<Task> _activeTasks = new();
+
+    internal Task DrainAsync()
+    {
+        Task[] pending;
+        lock (_activeTasksLock)
+        {
+            if (_activeTasks.Count == 0)
+            {
+                return Task.CompletedTask;
+            }
+            pending = new Task[_activeTasks.Count];
+            _activeTasks.CopyTo(pending);
+        }
+        return Task.WhenAll(pending);
+    }
+
+    private void TrackTask(Task task)
+    {
+        lock (_activeTasksLock)
+        {
+            _activeTasks.Add(task);
+        }
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var owner = (SceneIncrementalUploads)state!;
+                lock (owner._activeTasksLock)
+                {
+                    owner._activeTasks.Remove(completed);
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
     private ExecutionContextToken CaptureToken() => captureExecutionToken?.Invoke() ?? ExecutionContextToken.Empty;
     private bool IsTokenCurrent(ExecutionContextToken token) => isExecutionTokenCurrent?.Invoke(token) ?? true;
 
@@ -99,6 +138,7 @@ internal sealed class SceneIncrementalUploads(
                 tick();
             }, Scene3DUiDispatchPriority.Normal);
         }, prepToken);
+        TrackTask(uploadTask);
         AsyncTaskObserver.Observe(uploadTask, "DispatchFallbackTextureGpuUploads");
     }
 
@@ -225,6 +265,7 @@ internal sealed class SceneIncrementalUploads(
                     Scene3DUiDispatchPriority.Render);
             }
         });
+        TrackTask(fastUploadTask);
         AsyncTaskObserver.Observe(fastUploadTask, "DispatchFastFallbackMeshUploads");
     }
 
@@ -366,12 +407,13 @@ internal sealed class SceneIncrementalUploads(
     {
         var executionToken = CaptureToken();
         var usage = _state.EnsureStreamCacheBoundToSnapshot(snapshot);
-        _ = Task.Run(() => _host.StreamTexturesForFallbackEdits(
+        var task = Task.Run(() => _host.StreamTexturesForFallbackEdits(
             snapshot,
             () => !_state.AcceptsWave(generation, snapshot, prepToken) || !IsTokenCurrent(executionToken),
             neededTextures.Contains,
             batch => DispatchFallbackTextureGpuUploads(worker, snapshot, usage, batch, generation, prepToken, executionToken),
             prepToken), prepToken);
+        TrackTask(task);
     }
 
     private static bool HasAnyFallbackMaterialTarget(
@@ -520,7 +562,7 @@ internal sealed class SceneIncrementalUploads(
         var executionToken = CaptureToken();
         var metaSnapshot = _state.FallbackTextureMeta;
         var sessionTexOverrides = request.SessionTextureOverrides;
-        _ = Task.Run(async () =>
+        var task = Task.Run(async () =>
         {
             var prepared = new List<(int Key, long Revision, FallbackPbrMaterialData Data)>(updatesCopy.Count);
             for (int i = 0; i < updatesCopy.Count; i++)
@@ -572,6 +614,7 @@ internal sealed class SceneIncrementalUploads(
                 tick();
             }, Scene3DUiDispatchPriority.Render);
         }, prepToken);
+        TrackTask(task);
     }
 
     private static MaterialLivePreviewOverride? ResolveLiveMaterialOverrideForItem(

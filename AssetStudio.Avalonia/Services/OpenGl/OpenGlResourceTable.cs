@@ -12,6 +12,7 @@ namespace AssetStudio.Avalonia.Services.OpenGl;
 internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposable
 {
     private int _nextHandleId = 1;
+    private bool _disposed;
     private readonly Dictionary<int, GlBufferResource> _buffers = new();
     private readonly Dictionary<int, GlComputeBufferResource> _computeBuffers = new();
     private readonly Dictionary<int, GlAppendBufferResource> _appendBuffers = new();
@@ -92,7 +93,8 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         foreach (var (samplerId, handle) in texture.ResidentHandles)
         {
             _gl.MakeTextureHandleNonResidentARB(handle);
-            if (samplerId != 0) _samplers[samplerId].ResidentTextures!.Remove(texture);
+            if (samplerId != 0 && _samplers.TryGetValue(samplerId, out var sampler))
+                sampler.ResidentTextures?.Remove(texture);
         }
         texture.ResidentHandles = null;
     }
@@ -102,7 +104,7 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         if (sampler.ResidentTextures == null) return;
         foreach (var texture in sampler.ResidentTextures)
         {
-            if (texture.ResidentHandles!.Remove(samplerId, out ulong handle))
+            if (texture.ResidentHandles != null && texture.ResidentHandles.Remove(samplerId, out ulong handle))
                 _gl.MakeTextureHandleNonResidentARB(handle);
         }
         sampler.ResidentTextures = null;
@@ -198,8 +200,32 @@ internal sealed unsafe class OpenGlResourceTable(GlDispatchTable _gl) : IDisposa
         _gl.DeleteBuffer(resource.DataBuffer);
     }
 
+    internal void ClearWithoutContext()
+    {
+        _disposed = true;
+        foreach (var t in _textures.Values) t.ResidentHandles = null;
+        foreach (var s in _samplers.Values) s.ResidentTextures = null;
+        foreach (var cp in _computePipelines.Values)
+        {
+            cp.CompiledVariants.Clear();
+            cp.LastVariant = null;
+        }
+        _graphicsPipelines.Clear();
+        _computePipelines.Clear();
+        _samplers.Clear();
+        _textures.Clear();
+        _buffers.Clear();
+        _computeBuffers.Clear();
+        _appendBuffers.Clear();
+    }
+
     public void Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
         try
         {
             foreach (var p in _graphicsPipelines.Values)

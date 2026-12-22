@@ -23,55 +23,74 @@ internal sealed class SceneGlAnimationCache
         public SceneAnimationMeshSlot(SceneUniqueGpuMesh mesh, Scene3DAnimatedMeshFrame frame)
         {
             Mesh = mesh;
-            Frame = frame;
+            Vertices = new WeakReference<float[]>(frame.Vertices);
+            Indices = new WeakReference<int[]>(frame.Indices);
+            VertexLength = frame.Vertices.Length;
         }
 
         public SceneUniqueGpuMesh Mesh { get; }
-        public Scene3DAnimatedMeshFrame Frame { get; set; }
+        public WeakReference<float[]> Vertices { get; private set; }
+        public WeakReference<int[]> Indices { get; }
+        public int VertexLength { get; }
+
+        public bool MatchesTopology(Scene3DAnimatedMeshFrame frame) =>
+            VertexLength == frame.Vertices.Length
+            && Indices.TryGetTarget(out var currentIndices)
+            && ReferenceEquals(frame.Indices, currentIndices);
+
+        public bool MatchesVertices(float[] vertices) =>
+            Vertices.TryGetTarget(out var currentVertices)
+            && ReferenceEquals(currentVertices, vertices);
+
+        public void SetVerticesToken(float[] vertices) => Vertices.SetTarget(vertices);
     }
 
     internal void Sync(IReadOnlyDictionary<int, Scene3DAnimatedMeshFrame> desired, SceneGlMeshStore meshes, bool isGles)
     {
-        _removed.Clear();
-        foreach (var (itemIndex, slot) in _slots)
+        try
         {
-            if (!desired.TryGetValue(itemIndex, out var frame) || !ReferenceEquals(frame.Indices, slot.Frame.Indices)
-                || frame.Vertices.Length != slot.Frame.Vertices.Length)
+            _removed.Clear();
+            foreach (var (itemIndex, slot) in _slots)
             {
-                _removed.Add(itemIndex);
+                if (!desired.TryGetValue(itemIndex, out var frame) || !slot.MatchesTopology(frame))
+                {
+                    _removed.Add(itemIndex);
+                }
             }
-        }
-        foreach (int itemIndex in _removed)
-        {
-            SceneGlMeshStore.Delete(_slots[itemIndex].Mesh);
-            _slots.Remove(itemIndex);
-            _dirty = true;
-        }
-
-        foreach (var (itemIndex, frame) in desired)
-        {
-            if (frame.Vertices.Length < SceneVertexFloatStride * 3 || frame.Indices.Length < 3)
+            foreach (int itemIndex in _removed)
             {
-                continue;
-            }
-
-            if (!_slots.TryGetValue(itemIndex, out var slot))
-            {
+                SceneGlMeshStore.Delete(_slots[itemIndex].Mesh);
+                _slots.Remove(itemIndex);
                 _dirty = true;
-                _slots[itemIndex] = new SceneAnimationMeshSlot(meshes.Create(frame.Vertices, frame.Indices, isGles), frame);
-                continue;
             }
 
-            if (!ReferenceEquals(slot.Frame.Vertices, frame.Vertices))
+            foreach (var (itemIndex, frame) in desired)
             {
-                GL.BindBuffer(BufferTarget.ArrayBuffer, slot.Mesh.VertexVbo);
-                GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)(frame.Vertices.Length * sizeof(float)), frame.Vertices);
-                slot.Frame = frame;
+                if (frame.Vertices.Length < SceneVertexFloatStride * 3 || frame.Indices.Length < 3)
+                {
+                    continue;
+                }
+
+                if (!_slots.TryGetValue(itemIndex, out var slot))
+                {
+                    _dirty = true;
+                    _slots[itemIndex] = new SceneAnimationMeshSlot(meshes.Create(frame.Vertices, frame.Indices, isGles), frame);
+                    continue;
+                }
+
+                if (!slot.MatchesVertices(frame.Vertices))
+                {
+                    GL.BindBuffer(BufferTarget.ArrayBuffer, slot.Mesh.VertexVbo);
+                    GL.BufferSubData(BufferTarget.ArrayBuffer, IntPtr.Zero, (IntPtr)(frame.Vertices.Length * sizeof(float)), frame.Vertices);
+                    slot.SetVerticesToken(frame.Vertices);
+                }
             }
         }
-
-        GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
-        GL.BindVertexArray(0);
+        finally
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+            GL.BindVertexArray(0);
+        }
     }
 
     internal SceneUniqueGpuMesh[]? Compose(SceneUniqueGpuMesh[]? gpuMeshes, int baseRevision,

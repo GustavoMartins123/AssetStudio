@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace AssetStudio.Avalonia.Services.Viewport;
 
@@ -9,6 +10,8 @@ namespace AssetStudio.Avalonia.Services.Viewport;
 /// No dispatcher, UI state, or OpenGL work is involved in these jobs.</summary>
 internal sealed class WalkCollisionJobs
 {
+    private readonly object _activeTasksLock = new();
+    private readonly HashSet<System.Threading.Tasks.Task> _activeTasks = new();
     private readonly object colliderIndexAsyncLock = new();
     private System.Threading.CancellationTokenSource? colliderIndexBuildCts;
     private int colliderIndexBuildGeneration;
@@ -78,6 +81,44 @@ internal sealed class WalkCollisionJobs
             pendingVisualBubbleInvalidatesGround = false;
         }
         return prepared;
+    }
+
+    private void TrackTask(System.Threading.Tasks.Task task)
+    {
+        lock (_activeTasksLock)
+        {
+            _activeTasks.Add(task);
+        }
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var owner = (WalkCollisionJobs)state!;
+                lock (owner._activeTasksLock)
+                {
+                    owner._activeTasks.Remove(completed);
+                }
+            },
+            this,
+            System.Threading.CancellationToken.None,
+            System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously,
+            System.Threading.Tasks.TaskScheduler.Default);
+    }
+
+    internal System.Threading.Tasks.Task DrainAsync()
+    {
+        CancelIndex();
+        CancelBubble();
+        System.Threading.Tasks.Task[] pending;
+        lock (_activeTasksLock)
+        {
+            if (_activeTasks.Count == 0)
+            {
+                return System.Threading.Tasks.Task.CompletedTask;
+            }
+            pending = new System.Threading.Tasks.Task[_activeTasks.Count];
+            _activeTasks.CopyTo(pending);
+        }
+        return System.Threading.Tasks.Task.WhenAll(pending);
     }
 
     internal void CancelIndex()
@@ -162,7 +203,7 @@ internal sealed class WalkCollisionJobs
             cts = new System.Threading.CancellationTokenSource();
             colliderIndexBuildCts = cts;
         }
-        _ = System.Threading.Tasks.Task.Run(() =>
+        var task = System.Threading.Tasks.Task.Run(() =>
         {
             Scene3DColliderIndex? built = null;
             try
@@ -181,7 +222,7 @@ internal sealed class WalkCollisionJobs
 
                 if (wantInitialVisualBubble)
                 {
-                    var preparedBubble = built.PrepareVisualMeshProximityBubble(
+                    PreparedVisualMeshProximityBubble? preparedBubble = built.PrepareVisualMeshProximityBubble(
                         snapshot,
                         initialBubbleCenter,
                         Scene3DColliderIndex.DefaultVisualMeshBubbleRadius,
@@ -193,9 +234,17 @@ internal sealed class WalkCollisionJobs
                         cancellationToken: cts.Token);
                     if (preparedBubble != null)
                     {
-                        if (!built.ApplyPreparedVisualMeshProximityBubble(preparedBubble))
+                        bool applied = false;
+                        try
                         {
-                            preparedBubble.Dispose();
+                            applied = built.ApplyPreparedVisualMeshProximityBubble(preparedBubble);
+                        }
+                        finally
+                        {
+                            if (!applied)
+                            {
+                                preparedBubble.Dispose();
+                            }
                         }
                     }
                 }
@@ -214,6 +263,7 @@ internal sealed class WalkCollisionJobs
             {
                 Scene3DColliderIndex? toDispose = null;
                 bool shouldNotifyUi = false;
+                bool wasCanceled = cts.IsCancellationRequested;
                 lock (colliderIndexAsyncLock)
                 {
                     if (ReferenceEquals(colliderIndexBuildCts, cts))
@@ -223,7 +273,7 @@ internal sealed class WalkCollisionJobs
                         colliderIndexBuildSnapshot = null;
                     }
 
-                    if (built != null && buildGen == colliderIndexBuildGeneration && !cts.IsCancellationRequested)
+                    if (built != null && buildGen == colliderIndexBuildGeneration && !wasCanceled)
                     {
                         toDispose = pendingPreparedColliderIndex;
                         pendingPreparedColliderIndex = built;
@@ -243,9 +293,13 @@ internal sealed class WalkCollisionJobs
 
                 toDispose?.Dispose();
                 cts.Dispose();
-                if (shouldNotifyUi) onReady();
+                if (shouldNotifyUi && !wasCanceled && Volatile.Read(ref colliderIndexBuildGeneration) == buildGen)
+                {
+                    onReady();
+                }
             }
         });
+        TrackTask(task);
     }
 
     internal void StartBubble(
@@ -272,7 +326,7 @@ internal sealed class WalkCollisionJobs
             cts = new System.Threading.CancellationTokenSource();
             visualBubbleBuildCts = cts;
         }
-        _ = System.Threading.Tasks.Task.Run(() =>
+        var task = System.Threading.Tasks.Task.Run(() =>
         {
             PreparedVisualMeshProximityBubble? prepared = null;
             try
@@ -304,6 +358,7 @@ internal sealed class WalkCollisionJobs
             {
                 PreparedVisualMeshProximityBubble? toDispose = null;
                 bool shouldNotifyUi = false;
+                bool wasCanceled = cts.IsCancellationRequested;
                 lock (visualBubbleAsyncLock)
                 {
                     if (ReferenceEquals(visualBubbleBuildCts, cts))
@@ -312,7 +367,7 @@ internal sealed class WalkCollisionJobs
                         visualBubbleBuildInFlight = false;
                     }
 
-                    if (prepared != null && buildGen == visualBubbleBuildGeneration && !cts.IsCancellationRequested)
+                    if (prepared != null && buildGen == visualBubbleBuildGeneration && !wasCanceled)
                     {
                         toDispose = pendingPreparedVisualBubble;
                         pendingPreparedVisualBubble = prepared;
@@ -331,8 +386,12 @@ internal sealed class WalkCollisionJobs
 
                 toDispose?.Dispose();
                 cts.Dispose();
-                if (shouldNotifyUi) onReady();
+                if (shouldNotifyUi && !wasCanceled && Volatile.Read(ref visualBubbleBuildGeneration) == buildGen)
+                {
+                    onReady();
+                }
             }
         });
+        TrackTask(task);
     }
 }

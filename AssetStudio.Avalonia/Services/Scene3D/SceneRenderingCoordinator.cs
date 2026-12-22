@@ -262,7 +262,7 @@ internal sealed class SceneRenderingCoordinator : IDisposable
         }
 
         Volatile.Write(ref lastTrimAllocatedBytes, allocatedNow);
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false, compacting: false);
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false, compacting: false);
         return true;
     }
 
@@ -320,8 +320,9 @@ internal sealed class SceneRenderingCoordinator : IDisposable
             var flushTask = worker.FlushVulkanPresentSlotForFenceConsumerAsync(packet);
             if (flushTask.Wait(TimeSpan.FromSeconds(2)))
             {
-                return flushTask.Result;
+                return flushTask.IsCompletedSuccessfully && flushTask.Result;
             }
+            Logger.Warning("FlushVulkanPresentSlotForFenceConsumer timed out before GPU flush completed; discarding frame safely.");
             AsyncTaskObserver.Observe(flushTask, "FlushVulkanPresentSlotForFenceConsumer");
         }
         catch (AggregateException ex) when (ex.InnerExceptions.All(static inner => inner is OperationCanceledException or ObjectDisposedException))

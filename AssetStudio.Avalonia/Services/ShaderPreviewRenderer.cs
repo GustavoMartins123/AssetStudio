@@ -545,32 +545,41 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                         ColorTargetBlends: draw.ColorTargetBlends));
 
                     GpuGraphicsPipelineHandle depthBlitPipeline = default;
-                    if (_scene.DepthBlitSamples != 0)
+                    try
                     {
-                        var depthCaptureState = new ShaderPreviewState
+                        if (_scene.DepthBlitSamples != 0)
                         {
-                            Cull = pass.State.Cull,
-                            ZTest = ShaderPreviewDepth.GEqual,
-                            ZWrite = true,
-                            ZClip = pass.State.ZClip,
-                            OffsetFactor = pass.State.OffsetFactor,
-                            OffsetUnits = pass.State.OffsetUnits
-                        };
-                        depthBlitPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
-                            Vertex: pass.Vertex,
-                            Fragment: null,
-                            State: depthCaptureState,
-                            VertexAttributes: attributes,
-                            VertexStride: VertexStride,
-                            Multisampled: _scene.DepthBlitSamples > 1,
-                            DepthOnly: true,
-                            IsDepthBlit: true,
-                            DepthBlitSamples: checked((int)_scene.DepthBlitSamples)));
-                    }
+                            var depthCaptureState = new ShaderPreviewState
+                            {
+                                Cull = pass.State.Cull,
+                                ZTest = ShaderPreviewDepth.GEqual,
+                                ZWrite = true,
+                                ZClip = pass.State.ZClip,
+                                OffsetFactor = pass.State.OffsetFactor,
+                                OffsetUnits = pass.State.OffsetUnits
+                            };
+                            depthBlitPipeline = _device.CreateGraphicsPipeline(new PreviewGraphicsPipelineDesc(
+                                Vertex: pass.Vertex,
+                                Fragment: null,
+                                State: depthCaptureState,
+                                VertexAttributes: attributes,
+                                VertexStride: VertexStride,
+                                Multisampled: _scene.DepthBlitSamples > 1,
+                                DepthOnly: true,
+                                IsDepthBlit: true,
+                                DepthBlitSamples: checked((int)_scene.DepthBlitSamples)));
+                        }
 
-                    gpu = new GpuPass(pipeline, depthBlitPipeline, pass.Hull != null, attributes.Length != 0,
-                        FindUnusedVertexTransform(pass), effectiveColorTargets);
-                    _passes.Add(passKey, gpu);
+                        gpu = new GpuPass(pipeline, depthBlitPipeline, pass.Hull != null, attributes.Length != 0,
+                            FindUnusedVertexTransform(pass), effectiveColorTargets);
+                        _passes.Add(passKey, gpu);
+                    }
+                    catch
+                    {
+                        if (depthBlitPipeline.IsValid) _device.DestroyGraphicsPipeline(depthBlitPipeline);
+                        if (pipeline.IsValid) _device.DestroyGraphicsPipeline(pipeline);
+                        throw;
+                    }
                 }
                 else if (draw.ProceduralVertexCount != 0 && (gpu.HasVertexAttributes || gpu.HasTessellation || pass.Geometry != null))
                 {
@@ -936,7 +945,36 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             return;
         }
         _disposed = true;
-        _device.Dispose();
+        try
+        {
+            _device.Dispose();
+        }
+        finally
+        {
+            _passes.Clear();
+            _textures.Clear();
+            _grabs.Clear();
+            _renderTargets.Clear();
+            _constantBuffers.Clear();
+            _computeShaders.Clear();
+            _computeBuffers.Clear();
+            _inlineSamplers.Clear();
+            _drawMeshes.Clear();
+            _scratchMrtTargets.Clear();
+            _stageStructuredDecls.Clear();
+            _namedStructuredBuffers.Clear();
+            _defaultStructuredBuffers.Clear();
+            _billboardVertices = default;
+            _grabSampler = default;
+            _exposureHistogram = default;
+            _lightingCamera = null;
+            _lightingMotion = null;
+            _lastMotionCamera = null;
+            if (_motionVertices != null)
+            {
+                Array.Clear(_motionVertices);
+            }
+        }
     }
 
     private GpuComputeBufferHandle GetComputeBuffer(ShaderPreviewComputeBuffer buffer)
@@ -1202,9 +1240,19 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
                 Dimension: target.Dimension,
                 MipLevels: target.MipLevels,
                 ArraySize: target.ArraySize));
-            var sampler = _device.CreateSampler(new PreviewSamplerDesc(target.Filter, target.Wrap));
-            resource = new GpuTexture(image, sampler);
-            _renderTargets.Add(target, resource);
+            GpuSamplerHandle sampler = default;
+            try
+            {
+                sampler = _device.CreateSampler(new PreviewSamplerDesc(target.Filter, target.Wrap));
+                resource = new GpuTexture(image, sampler);
+                _renderTargets.Add(target, resource);
+            }
+            catch
+            {
+                if (sampler.IsValid) _device.DestroySampler(sampler);
+                if (image.IsValid) _device.DestroyTexture(image);
+                throw;
+            }
         }
         return resource;
     }
@@ -1401,15 +1449,25 @@ internal sealed class ShaderPreviewRenderer : IShaderPreviewRenderer
             Mutable: mutable,
             Srgb: texture.Srgb,
             GenerateMips: shouldGenerateMips), texture.Pixels, levels);
-        var sampler = device.CreateSampler(new PreviewSamplerDesc(
-            texture.Filter,
-            texture.Wrap,
-            texture.Anisotropy,
-            texture.MipBias,
-            texture.Comparison,
-            WrapV: texture.WrapV,
-            WrapW: texture.WrapW));
-        return new GpuTexture(image, sampler);
+        GpuSamplerHandle sampler = default;
+        try
+        {
+            sampler = device.CreateSampler(new PreviewSamplerDesc(
+                texture.Filter,
+                texture.Wrap,
+                texture.Anisotropy,
+                texture.MipBias,
+                texture.Comparison,
+                WrapV: texture.WrapV,
+                WrapW: texture.WrapW));
+            return new GpuTexture(image, sampler);
+        }
+        catch
+        {
+            if (sampler.IsValid) device.DestroySampler(sampler);
+            if (image.IsValid) device.DestroyTexture(image);
+            throw;
+        }
     }
 
     private void ValidateStage(ShaderPreviewStage stage, ShaderPreviewProgramKind kind, ShaderPreviewProgramOperation operation)

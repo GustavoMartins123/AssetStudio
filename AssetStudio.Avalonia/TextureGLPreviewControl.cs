@@ -45,7 +45,7 @@ namespace AssetStudio.Avalonia
         internal bool Premultiplied { get; init; }
     }
 
-    public class TextureGLPreviewControl : Decorator, IDisposable
+    public class TextureGLPreviewControl : Decorator, IDisposable, IAsyncDisposable
     {
         private const string vsSource = @"
 layout(location = 0) in vec2 vertexPosition;
@@ -187,11 +187,16 @@ void main()
         private sealed class GlView(TextureGLPreviewControl owner) : OpenGlControlBase
         {
             protected override void OnOpenGlInit(GlInterface gl) => owner.OnOpenGlInit(gl);
-            protected override void OnOpenGlRender(GlInterface gl, int fb) => owner.OnOpenGlRender();
-            protected override void OnOpenGlDeinit(GlInterface gl) => owner.OnOpenGlDeinit();
+            protected override void OnOpenGlRender(GlInterface gl, int fb) => owner.OnOpenGlRender(gl);
+            protected override void OnOpenGlDeinit(GlInterface gl) => owner.OnOpenGlDeinit(gl);
         }
 
         private readonly SemaphoreSlim _nativeWork = new(1, 1);
+        private int _nativeWorkUsers = 1;
+        private readonly CancellationTokenSource _disposeCts = new();
+        private readonly object _disposeLock = new();
+        private Task? _disposeTask;
+        private readonly List<Visual> _subscribedAncestors = new();
         private readonly object _glReadyLock = new();
         private GlView? _glView;
         private PreviewGpuSurface? _surface;
@@ -201,7 +206,7 @@ void main()
         private int _scheduled;
         private int _pending;
         private volatile bool _attached;
-        private bool _explicitReleaseRequested;
+        private volatile bool _explicitReleaseRequested;
         private int _disposed;
         private bool currentNeedsYFlip;
         private GlCapabilities _capabilities;
@@ -217,7 +222,34 @@ void main()
             ClipToBounds = true;
             Focusable = true;
             PropertyChanged += OnVisibilityChanged;
-            SizeChanged += (_, _) => RequestNextFrameRendering();
+            SizeChanged += OnControlSizeChanged;
+        }
+
+        private void OnControlSizeChanged(object? sender, SizeChangedEventArgs e) => RequestNextFrameRendering();
+
+        private bool TryAddRefNativeWork()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _nativeWorkUsers);
+                if (current <= 0)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref _nativeWorkUsers, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        private void ReleaseNativeWorkRef()
+        {
+            if (Interlocked.Decrement(ref _nativeWorkUsers) == 0)
+            {
+                _nativeWork.Dispose();
+                _disposeCts.Dispose();
+            }
         }
 
         private void OnVisibilityChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
@@ -227,7 +259,7 @@ void main()
 
         internal async Task<(GlCapabilities Capabilities, string Name)> GetBackendAsync()
         {
-            if (IsDisposed)
+            if (IsDisposed || !TryAddRefNativeWork())
             {
                 throw new ObjectDisposedException(nameof(TextureGLPreviewControl));
             }
@@ -235,14 +267,14 @@ void main()
             bool acquired = false;
             try
             {
-                await _nativeWork.WaitAsync();
+                await _nativeWork.WaitAsync(_disposeCts.Token).ConfigureAwait(true);
                 acquired = true;
                 if (IsDisposed)
                 {
                     throw new ObjectDisposedException(nameof(TextureGLPreviewControl));
                 }
 
-                await InitializeBackendAsync();
+                await InitializeBackendAsync().ConfigureAwait(true);
                 if (_glView != null)
                 {
                     TaskCompletionSource<GlCapabilities> glReady;
@@ -256,16 +288,21 @@ void main()
                         throw new OperationCanceledException("The texture preview was detached before OpenGL initialization completed.");
                     }
 
-                    _capabilities = await glReady.Task;
+                    _capabilities = await glReady.Task.ConfigureAwait(true);
                 }
                 return (CurrentGlCapabilities, _renderer?.Device.BackendName ?? "OpenGL");
+            }
+            catch (OperationCanceledException) when (IsDisposed)
+            {
+                throw new ObjectDisposedException(nameof(TextureGLPreviewControl));
             }
             finally
             {
                 if (acquired)
                 {
-                    try { _nativeWork.Release(); } catch (ObjectDisposedException) { }
+                    _nativeWork.Release();
                 }
+                ReleaseNativeWorkRef();
             }
         }
 
@@ -305,11 +342,21 @@ void main()
                         : factory.CreateDevice(luid));
                 if (IsDisposed || !_attached)
                 {
-                    try { await surface.DisposeAsync(); } catch { }
+                    try { await surface.DisposeAsync().ConfigureAwait(false); } catch { }
                     try { device.Dispose(); } catch { }
                     throw new ObjectDisposedException(nameof(TextureGLPreviewControl));
                 }
-                _renderer = new TexturePreviewRenderer(device);
+                TexturePreviewRenderer renderer;
+                try
+                {
+                    renderer = new TexturePreviewRenderer(device);
+                }
+                catch
+                {
+                    try { device.Dispose(); } catch { }
+                    throw;
+                }
+                _renderer = renderer;
                 _surface = surface;
                 var caps = device.Capabilities;
                 _capabilities = new GlCapabilities(false, 0, 0, true, caps.SupportsS3tc, caps.SupportsRgtc,
@@ -319,9 +366,18 @@ void main()
             }
             catch
             {
-                await surface.DisposeAsync();
+                await surface.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
+        }
+
+        private void UnsubscribeAncestors()
+        {
+            for (int i = 0; i < _subscribedAncestors.Count; i++)
+            {
+                _subscribedAncestors[i].PropertyChanged -= OnVisibilityChanged;
+            }
+            _subscribedAncestors.Clear();
         }
 
         protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
@@ -335,14 +391,19 @@ void main()
                     _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 }
             }
-            foreach (var parent in this.GetVisualAncestors()) parent.PropertyChanged += OnVisibilityChanged;
+            UnsubscribeAncestors();
+            foreach (var parent in this.GetVisualAncestors())
+            {
+                parent.PropertyChanged += OnVisibilityChanged;
+                _subscribedAncestors.Add(parent);
+            }
             RequestNextFrameRendering();
         }
 
         protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
         {
             _attached = false;
-            foreach (var parent in this.GetVisualAncestors()) parent.PropertyChanged -= OnVisibilityChanged;
+            UnsubscribeAncestors();
             TaskCompletionSource<GlCapabilities> pendingReady;
             lock (_glReadyLock)
             {
@@ -364,14 +425,18 @@ void main()
                 _glView.RequestNextFrameRendering();
                 return;
             }
+            if (!TryAddRefNativeWork())
+            {
+                return;
+            }
             int currentCount;
             try
             {
                 currentCount = _nativeWork.CurrentCount;
             }
-            catch (ObjectDisposedException)
+            finally
             {
-                return;
+                ReleaseNativeWorkRef();
             }
             if (_renderer == null && _surface == null && currentCount != 0 && (_payload == null || !_attached || !IsEffectivelyVisible))
                 return;
@@ -393,15 +458,47 @@ void main()
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            var disposeTask = StartDisposeCore();
+            if (!disposeTask.IsCompleted)
             {
-                return;
+                AsyncTaskObserver.Observe(disposeTask, "TextureGLPreviewControl.DisposeGpuResources");
+            }
+        }
+
+        public ValueTask DisposeAsync() => new(StartDisposeCore());
+
+        private Task StartDisposeCore()
+        {
+            TaskCompletionSource disposeReady;
+            lock (_disposeLock)
+            {
+                if (_disposeTask != null)
+                {
+                    return _disposeTask;
+                }
+
+                Interlocked.Exchange(ref _disposed, 1);
+                disposeReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _disposeTask = disposeReady.Task;
             }
 
             Volatile.Write(ref _pending, 0);
             _attached = false;
             _payload = null;
+            _explicitReleaseRequested = true;
+            GpuErrorOccurred = null;
             PropertyChanged -= OnVisibilityChanged;
+            SizeChanged -= OnControlSizeChanged;
+
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                DetachUiResources();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(DetachUiResources, DispatcherPriority.Send);
+            }
+
             TaskCompletionSource<GlCapabilities> pendingReady;
             lock (_glReadyLock)
             {
@@ -409,69 +506,107 @@ void main()
             }
             pendingReady.TrySetCanceled();
 
-            AsyncTaskObserver.Observe(
-                DisposeGpuResourcesAfterInFlightWorkAsync(),
-                "TextureGLPreviewControl.DisposeGpuResources");
+            try
+            {
+                _disposeCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
+            _ = CompleteDisposeAsync(disposeReady);
+            return disposeReady.Task;
+        }
+
+        private async Task CompleteDisposeAsync(TaskCompletionSource disposeReady)
+        {
+            try
+            {
+                await DisposeGpuResourcesAfterInFlightWorkAsync().ConfigureAwait(false);
+                disposeReady.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                disposeReady.TrySetException(ex);
+            }
+        }
+
+        private void DetachUiResources()
+        {
+            UnsubscribeAncestors();
+            if (_glView != null)
+            {
+                _glView = null;
+                Child = null;
+            }
         }
 
         private async Task DisposeGpuResourcesAfterInFlightWorkAsync()
         {
             bool acquired = false;
+            bool addedRef = false;
             try
             {
-                await _nativeWork.WaitAsync().ConfigureAwait(true);
-                acquired = true;
-            }
-            catch (ObjectDisposedException)
-            {
-                return;
-            }
-
-            try
-            {
-                var surface = _surface;
-                var renderer = _renderer;
-                _surface = null;
-                _renderer = null;
-                HasGlCapabilities = false;
-
+                addedRef = TryAddRefNativeWork();
+                if (!addedRef)
+                {
+                    return;
+                }
                 try
                 {
-                    if (surface != null)
+                    await _nativeWork.WaitAsync().ConfigureAwait(false);
+                    acquired = true;
+
+                    var surface = _surface;
+                    var renderer = _renderer;
+                    _surface = null;
+                    _renderer = null;
+                    HasGlCapabilities = false;
+
+                    try
                     {
-                        await surface.DisposeAsync().ConfigureAwait(true);
+                        if (surface != null)
+                        {
+                            await surface.DisposeAsync().ConfigureAwait(false);
+                        }
                     }
-                }
-                catch (Exception ex) when (ex is not ObjectDisposedException)
-                {
-                    Logger.Debug($"TextureGLPreviewControl surface disposal failed: {ex.Message}");
+                    catch (Exception ex) when (ex is not ObjectDisposedException)
+                    {
+                        Logger.Debug($"TextureGLPreviewControl surface disposal failed: {ex.Message}");
+                    }
+                    finally
+                    {
+                        if (renderer != null)
+                        {
+                            try { renderer.Dispose(); }
+                            catch (Exception ex) when (ex is not ObjectDisposedException)
+                            {
+                                Logger.Debug($"TextureGLPreviewControl renderer disposal failed: {ex.Message}");
+                            }
+                        }
+                    }
                 }
                 finally
                 {
-                    if (renderer != null)
+                    if (acquired)
                     {
-                        try { renderer.Dispose(); }
-                        catch (Exception ex) when (ex is not ObjectDisposedException)
-                        {
-                            Logger.Debug($"TextureGLPreviewControl renderer disposal failed: {ex.Message}");
-                        }
+                        _nativeWork.Release();
+                    }
+                    if (addedRef)
+                    {
+                        ReleaseNativeWorkRef();
                     }
                 }
             }
             finally
             {
-                if (acquired)
-                {
-                    try { _nativeWork.Release(); } catch (ObjectDisposedException) { }
-                }
-
-                try { _nativeWork.Dispose(); } catch (ObjectDisposedException) { }
+                ReleaseNativeWorkRef();
             }
         }
 
         private async void RenderPending()
         {
-            if (IsDisposed)
+            if (IsDisposed || !TryAddRefNativeWork())
             {
                 Volatile.Write(ref _pending, 0);
                 Interlocked.Exchange(ref _scheduled, 0);
@@ -481,18 +616,17 @@ void main()
             bool acquired = false;
             try
             {
-                await _nativeWork.WaitAsync();
-                acquired = true;
-            }
-            catch (ObjectDisposedException)
-            {
-                Volatile.Write(ref _pending, 0);
-                Interlocked.Exchange(ref _scheduled, 0);
-                return;
-            }
+                try
+                {
+                    await _nativeWork.WaitAsync(_disposeCts.Token).ConfigureAwait(true);
+                    acquired = true;
+                }
+                catch (OperationCanceledException)
+                {
+                    Volatile.Write(ref _pending, 0);
+                    return;
+                }
 
-            try
-            {
                 while (Interlocked.Exchange(ref _pending, 0) != 0)
                 {
                     if (IsDisposed || !_attached)
@@ -569,8 +703,9 @@ void main()
                 Interlocked.Exchange(ref _scheduled, 0);
                 if (acquired)
                 {
-                    try { _nativeWork.Release(); } catch (ObjectDisposedException) { }
+                    _nativeWork.Release();
                 }
+                ReleaseNativeWorkRef();
                 if (Volatile.Read(ref _pending) != 0 && !IsDisposed) RequestNextFrameRendering();
             }
         }
@@ -986,7 +1121,6 @@ void main()
                 var queriedCapabilities = QueryGlCapabilities(gl);
                 _capabilities = queriedCapabilities;
                 HasGlCapabilities = true;
-                ready.TrySetResult(queriedCapabilities);
 
                 bool isGles = queriedCapabilities.IsOpenGles;
                 string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
@@ -994,16 +1128,32 @@ void main()
 
                 GL.ClearColor(0.15f, 0.15f, 0.15f, 1.0f);
 
-                pgmID = GL.CreateProgram();
-                LoadShaderFromString($"{glslVersion}\n{vsSource}", ShaderType.VertexShader, pgmID, out _);
-                LoadShaderFromString($"{glslVersion}\n{precision}\n{fsSource}", ShaderType.FragmentShader, pgmID, out _);
-                GL.LinkProgram(pgmID);
+                pgmID = 0;
+                vao = vbo = ebo = glTextureId = 0;
+                hasTexture = false;
 
-                GL.GetProgram(pgmID, GetProgramParameterName.LinkStatus, out int status);
-                if (status == 0)
+                int newProgram = GL.CreateProgram();
+                try
                 {
-                    string log = GL.GetProgramInfoLog(pgmID);
-                    throw new Exception($"GL Program link error: {log}");
+                    LoadShaderFromString($"{glslVersion}\n{vsSource}", ShaderType.VertexShader, newProgram, out _);
+                    LoadShaderFromString($"{glslVersion}\n{precision}\n{fsSource}", ShaderType.FragmentShader, newProgram, out _);
+                    GL.LinkProgram(newProgram);
+
+                    GL.GetProgram(newProgram, GetProgramParameterName.LinkStatus, out int status);
+                    if (status == 0)
+                    {
+                        string log = GL.GetProgramInfoLog(newProgram);
+                        throw new Exception($"GL Program link error: {log}");
+                    }
+                    pgmID = newProgram;
+                    newProgram = 0;
+                }
+                finally
+                {
+                    if (newProgram != 0)
+                    {
+                        GL.DeleteProgram(newProgram);
+                    }
                 }
 
                 uniformTexture = GL.GetUniformLocation(pgmID, "mainTex");
@@ -1012,53 +1162,88 @@ void main()
                 uniformIsAlphaOnly = GL.GetUniformLocation(pgmID, "isAlphaOnly");
                 uniformYFlip = GL.GetUniformLocation(pgmID, "yFlip");
 
+                ready.TrySetResult(queriedCapabilities);
+
                 _uploadPending = _payload != null;
                 if (_uploadPending) RequestNextFrameRendering();
             }
             catch (Exception ex)
             {
+                HasGlCapabilities = false;
                 ready.TrySetException(ex);
                 RaiseGpuError($"OpenGL initialization failed: {ex.Message}");
             }
         }
 
-        private void OnOpenGlDeinit()
+        private void OnOpenGlDeinit(GlInterface gl)
         {
             try
             {
-                CleanupBuffers();
-                if (pgmID != 0)
-                {
-                    GL.DeleteProgram(pgmID);
-                    pgmID = 0;
-                }
-                if (glTextureId != 0)
-                {
-                    GL.DeleteTexture(glTextureId);
-                    glTextureId = 0;
-                }
-                hasTexture = false;
-                HasGlCapabilities = false;
-                TaskCompletionSource<GlCapabilities> previousReady;
-                lock (_glReadyLock)
-                {
-                    previousReady = _glReady;
-                    if (!IsDisposed)
-                    {
-                        _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
-                    }
-                }
-                previousReady.TrySetCanceled();
+                GL.LoadBindings(new AvaloniaBindingsContext(gl));
             }
             catch
             {
             }
+
+            try { CleanupBuffers(); }
+            catch (Exception ex) { Logger.Debug($"TextureGLPreviewControl CleanupBuffers failed: {ex.Message}"); }
+            finally { vao = vbo = ebo = 0; }
+
+            try
+            {
+                if (pgmID != 0)
+                {
+                    GL.DeleteProgram(pgmID);
+                }
+            }
+            catch (Exception ex) { Logger.Debug($"TextureGLPreviewControl DeleteProgram failed: {ex.Message}"); }
+            finally { pgmID = 0; }
+
+            try
+            {
+                if (glTextureId != 0)
+                {
+                    GL.DeleteTexture(glTextureId);
+                }
+            }
+            catch (Exception ex) { Logger.Debug($"TextureGLPreviewControl DeleteTexture failed: {ex.Message}"); }
+            finally { glTextureId = 0; }
+
+            hasTexture = false;
+            HasGlCapabilities = false;
+            _explicitReleaseRequested = false;
+
+            TaskCompletionSource<GlCapabilities> previousReady;
+            lock (_glReadyLock)
+            {
+                previousReady = _glReady;
+                if (!IsDisposed)
+                {
+                    _glReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+            }
+            previousReady.TrySetCanceled();
         }
 
-        private void OnOpenGlRender()
+        private void OnOpenGlRender(GlInterface gl)
         {
             try
             {
+                if (_explicitReleaseRequested || IsDisposed)
+                {
+                    _explicitReleaseRequested = false;
+                    hasTexture = false;
+                    try { GL.LoadBindings(new AvaloniaBindingsContext(gl)); } catch { }
+                    if (glTextureId != 0)
+                    {
+                        GL.DeleteTexture(glTextureId);
+                        glTextureId = 0;
+                    }
+                    CleanupBuffers();
+                    GL.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+                    return;
+                }
+
                 if (_uploadPending && _payload is { } prepared)
                 {
                     _uploadPending = false;
@@ -1650,18 +1835,28 @@ void main()
         private void LoadShaderFromString(string source, ShaderType type, int program, out int shaderId)
         {
             shaderId = GL.CreateShader(type);
-            GL.ShaderSource(shaderId, source);
-            GL.CompileShader(shaderId);
-
-            GL.GetShader(shaderId, ShaderParameter.CompileStatus, out int status);
-            if (status == 0)
+            try
             {
-                string log = GL.GetShaderInfoLog(shaderId);
-                throw new Exception($"GL Shader compile error ({type}): {log}");
-            }
+                GL.ShaderSource(shaderId, source);
+                GL.CompileShader(shaderId);
 
-            GL.AttachShader(program, shaderId);
-            GL.DeleteShader(shaderId);
+                GL.GetShader(shaderId, ShaderParameter.CompileStatus, out int status);
+                if (status == 0)
+                {
+                    string log = GL.GetShaderInfoLog(shaderId);
+                    throw new Exception($"GL Shader compile error ({type}): {log}");
+                }
+
+                GL.AttachShader(program, shaderId);
+            }
+            finally
+            {
+                if (shaderId != 0)
+                {
+                    GL.DeleteShader(shaderId);
+                    shaderId = 0;
+                }
+            }
         }
 
         private class AvaloniaBindingsContext : IBindingsContext

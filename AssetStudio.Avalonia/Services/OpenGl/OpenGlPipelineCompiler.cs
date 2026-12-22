@@ -119,27 +119,33 @@ internal sealed unsafe class OpenGlPipelineCompiler(
 
         _gl.UseProgram(program);
         List<BindlessUniform>? bindless = null;
-        foreach (var sampler in combinedSamplers)
+        try
         {
-            int loc = _gl.GetUniformLocationUtf8(program, sampler.GlslUniformName);
-            if (loc < 0) continue;
-            if (sampler.IsBindless)
-                (bindless ??= []).Add(new BindlessUniform(sampler, loc));
-            else
-                _gl.Uniform1i(loc, sampler.TextureUnit);
-        }
-        foreach (var sb in storageBuffers)
-        {
-            if (sb.UsesTextureBuffer)
+            foreach (var sampler in combinedSamplers)
             {
-                int loc = _gl.GetUniformLocationUtf8(program, sb.GlslName);
-                if (loc >= 0)
+                int loc = _gl.GetUniformLocationUtf8(program, sampler.GlslUniformName);
+                if (loc < 0) continue;
+                if (sampler.IsBindless)
+                    (bindless ??= []).Add(new BindlessUniform(sampler, loc));
+                else
+                    _gl.Uniform1i(loc, sampler.TextureUnit);
+            }
+            foreach (var sb in storageBuffers)
+            {
+                if (sb.UsesTextureBuffer)
                 {
-                    _gl.Uniform1i(loc, sb.TextureUnit);
+                    int loc = _gl.GetUniformLocationUtf8(program, sb.GlslName);
+                    if (loc >= 0)
+                    {
+                        _gl.Uniform1i(loc, sb.TextureUnit);
+                    }
                 }
             }
         }
-        _gl.UseProgram(0);
+        finally
+        {
+            _gl.UseProgram(0);
+        }
         return bindless?.ToArray();
     }
 

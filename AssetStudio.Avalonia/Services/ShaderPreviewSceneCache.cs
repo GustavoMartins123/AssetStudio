@@ -742,7 +742,9 @@ internal sealed class ShaderPreviewSceneCache
         }
     }
 
-    internal void Clear()
+    internal void Clear() => Clear(clearSharedSegmentCache: true);
+
+    internal void Clear(bool clearSharedSegmentCache)
     {
         lock (_state.ReaderLock)
         {
@@ -767,7 +769,10 @@ internal sealed class ShaderPreviewSceneCache
         }
         _state.InFlightTextures.Clear();
 
-        SerializedShaderPreview.ClearSharedSegmentCache();
+        if (clearSharedSegmentCache)
+        {
+            SerializedShaderPreview.ClearSharedSegmentCache();
+        }
     }
 
     private void StoreReader(ReaderCacheKey key, ShaderPreviewReader reader, long expectedGeneration)
@@ -947,7 +952,7 @@ internal sealed class ShaderPreviewSceneCache
         {
             PruneDeadLiveTexturesLocked();
             int baseThreshold = Math.Max(256, _state.MaxTextureEntries * 2);
-            _state.NextLiveTexturePruneCount = Math.Max(baseThreshold, _state.LiveTextures.Count * 2);
+            _state.NextLiveTexturePruneCount = Math.Max(baseThreshold, _state.LiveTextures.Count + baseThreshold);
         }
     }
 

@@ -10,10 +10,54 @@ namespace AssetStudio.Avalonia.ViewModels;
 
 public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
 {
+    private sealed class OwnedPoolRef : IDisposable
+    {
+        private readonly SharedPreviewDevicePool _pool;
+        private int _refs = 1;
+
+        public OwnedPoolRef(SharedPreviewDevicePool pool) => _pool = pool;
+        public SharedPreviewDevicePool Pool => _pool;
+
+        public bool TryAddRef()
+        {
+            while (true)
+            {
+                int current = Volatile.Read(ref _refs);
+                if (current <= 0)
+                {
+                    return false;
+                }
+                if (Interlocked.CompareExchange(ref _refs, current + 1, current) == current)
+                {
+                    return true;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Decrement(ref _refs) == 0)
+            {
+                _pool.Dispose();
+            }
+        }
+    }
+
+    private sealed class PendingRendererHandoff(IShaderPreviewRenderer? renderer, OwnedPoolRef? poolRef)
+    {
+        private IShaderPreviewRenderer? _renderer = renderer;
+        private OwnedPoolRef? _poolRef = poolRef;
+        public IShaderPreviewRenderer? Take() => Interlocked.Exchange(ref _renderer, null);
+        public void ReleasePoolRef() => Interlocked.Exchange(ref _poolRef, null)?.Dispose();
+    }
+
     private readonly Action<Action> _dispatchToUi;
     private IShaderPreviewRendererFactory _rendererFactory;
     private readonly AsyncPreviewRequestCoordinator _requests = new();
+    private readonly object _handoffLock = new();
+    private readonly System.Collections.Generic.HashSet<PendingRendererHandoff> _pendingHandoffs = new();
     private SharedPreviewDevicePool? _devicePool;
+    private OwnedPoolRef? _ownedPoolRef;
     private bool _ownsDevicePool;
     private ShaderPreviewSceneCache? _sceneCache;
     private Func<CancellationToken, ShaderPreviewScene>? _prepare;
@@ -54,6 +98,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         else
         {
             _devicePool = new SharedPreviewDevicePool();
+            _ownedPoolRef = new OwnedPoolRef(_devicePool);
             _ownsDevicePool = true;
             _rendererFactory = _devicePool.CreateRendererFactory();
         }
@@ -69,6 +114,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
 
         _sceneCache = sceneCache;
         _devicePool = new SharedPreviewDevicePool(deviceFactory);
+        _ownedPoolRef = new OwnedPoolRef(_devicePool);
         _ownsDevicePool = true;
         _rendererFactory = _devicePool.CreateRendererFactory();
     }
@@ -124,7 +170,8 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        var oldPool = _ownsDevicePool ? _devicePool : null;
+        var oldOwnedPoolRef = _ownsDevicePool ? _ownedPoolRef : null;
+        _ownedPoolRef = null;
         _renderer?.Dispose();
         _renderer = null;
 
@@ -137,11 +184,12 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         else
         {
             _devicePool = new SharedPreviewDevicePool();
+            _ownedPoolRef = new OwnedPoolRef(_devicePool);
             _ownsDevicePool = true;
             _rendererFactory = _devicePool.CreateRendererFactory();
         }
 
-        oldPool?.Dispose();
+        oldOwnedPoolRef?.Dispose();
     }
 
     internal void Open(Func<CancellationToken, ShaderPreviewScene> prepare)
@@ -223,6 +271,7 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         var initialBaseScene = _baseScene;
         var pendingOverride = _pendingLiveMaterialOverride;
         var rendererFactory = _rendererFactory;
+        var capturedPoolRef = _ownedPoolRef is { } owned && owned.TryAddRef() ? owned : null;
         var renderer = _renderer;
         _renderer = null; // The request owns the renderer until its UI continuation completes.
         var camera = _camera;
@@ -236,6 +285,15 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             ShaderPreviewFrame frame;
             ShaderPreviewScene scene = initialScene!;
             ShaderPreviewScene? localBaseScene = initialBaseScene;
+            bool poolReleased = false;
+            void ReleasePoolRef()
+            {
+                if (!poolReleased)
+                {
+                    poolReleased = true;
+                    capturedPoolRef?.Dispose();
+                }
+            }
             try
             {
                 frame = await Task.Run(() =>
@@ -267,86 +325,163 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
             catch (OperationCanceledException) when (token.IsCancellationRequested || IsDisposed)
             {
                 renderer?.Dispose();
+                ReleasePoolRef();
                 return;
             }
             catch (Exception error)
             {
                 renderer?.Dispose();
+                ReleasePoolRef();
                 if (IsDisposed)
                 {
                     return;
                 }
 
-                _dispatchToUi(() =>
+                try
                 {
-                    if (IsDisposed || !_requests.IsCurrent(request))
+                    _dispatchToUi(() =>
                     {
+                        if (IsDisposed || !_requests.IsCurrent(request))
+                        {
+                            return;
+                        }
+
+                        _prepare = null;
+                        _pending = false;
+                        _busy = false;
+                        Frame = null;
+                        Error = $"Shader preview unavailable. {error.Message}";
+                    });
+                }
+                catch
+                {
+                }
+                return;
+            }
+
+            PendingRendererHandoff? handoff = null;
+            if (renderer != null)
+            {
+                handoff = new PendingRendererHandoff(renderer, poolReleased ? null : capturedPoolRef);
+                poolReleased = true;
+                lock (_handoffLock)
+                {
+                    if (IsDisposed)
+                    {
+                        handoff.Take()?.Dispose();
+                        handoff.ReleasePoolRef();
                         return;
                     }
+                    _pendingHandoffs.Add(handoff);
+                }
+            }
+            else if (IsDisposed)
+            {
+                ReleasePoolRef();
+                return;
+            }
 
-                    _prepare = null;
-                    _pending = false;
-                    _busy = false;
-                    Frame = null;
-                    Error = $"Shader preview unavailable. {error.Message}";
+            bool callbackEntered = false;
+            try
+            {
+                _dispatchToUi(() =>
+                {
+                    callbackEntered = true;
+                    IShaderPreviewRenderer? claimed = null;
+                    if (handoff != null)
+                    {
+                        lock (_handoffLock)
+                        {
+                            _pendingHandoffs.Remove(handoff);
+                        }
+                        claimed = handoff.Take();
+                        if (claimed == null)
+                        {
+                            handoff.ReleasePoolRef();
+                            ReleasePoolRef();
+                            return;
+                        }
+                    }
+
+                    try
+                    {
+                        if (IsDisposed || !_requests.IsCurrent(request))
+                        {
+                            claimed?.Dispose();
+                            return;
+                        }
+
+                        _renderer = claimed;
+                        _backendKind = claimed?.BackendKind;
+                        _backendName = claimed?.BackendName;
+                        bool first = _scene == null;
+                        _baseScene ??= localBaseScene;
+                        _scene = scene;
+                        if (first)
+                        {
+                            _isAnimated = scene!.IsAnimated;
+                            _passDetails = string.Join(Environment.NewLine, scene.Operations.Select(operation => operation switch
+                            {
+                                ShaderPreviewDraw draw => $"{draw.Pass.ShaderName} · {draw.Pass.PassName} {draw.Pass.LightMode} [{string.Join(", ", draw.Pass.Keywords)}]",
+                                ShaderPreviewGrab grab => $"GrabPass · {grab.TextureName}",
+                                ShaderPreviewDispatch dispatch => $"Compute · {dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}",
+                                ShaderPreviewCopyMip copy => $"Copy mip {copy.Mip} · {copy.Destination.Name}",
+                                ShaderPreviewPresentSlice present => $"Display slice {present.Slice} · {present.Source.Name}",
+                                _ => throw new InvalidOperationException("Unknown shader preview operation.")
+                            }));
+                            if (scene.UnusedMaterialKeywords.Count > 0)
+                            {
+                                _passDetails += Environment.NewLine + $"Keywords unused by this shader: {string.Join(", ", scene.UnusedMaterialKeywords)}";
+                            }
+                            if (scene.SampleFontName is { } fontName)
+                            {
+                                _passDetails += Environment.NewLine + $"Glyph sample generated from embedded font '{fontName}'.";
+                            }
+                        }
+
+                        _busy = false;
+                        Frame = frame;
+                        if (first)
+                        {
+                            Status = scene!.ShaderName;
+                        }
+
+                        if (!IsDisposed && _requests.IsCurrent(request))
+                        {
+                            RenderPendingFrame();
+                        }
+                    }
+                    finally
+                    {
+                        handoff?.ReleasePoolRef();
+                        ReleasePoolRef();
+                    }
                 });
-                return;
             }
-
-            if (IsDisposed)
+            catch (Exception ex)
             {
-                renderer?.Dispose();
-                return;
-            }
-
-            _dispatchToUi(() =>
-            {
-                if (IsDisposed || !_requests.IsCurrent(request))
+                if (!callbackEntered)
                 {
-                    renderer?.Dispose();
-                    return;
-                }
-
-                _renderer = renderer;
-                _backendKind = renderer?.BackendKind;
-                _backendName = renderer?.BackendName;
-                bool first = _scene == null;
-                _baseScene ??= localBaseScene;
-                _scene = scene;
-                if (first)
-                {
-                    _isAnimated = scene!.IsAnimated;
-                    _passDetails = string.Join(Environment.NewLine, scene.Operations.Select(operation => operation switch
+                    if (handoff != null)
                     {
-                        ShaderPreviewDraw draw => $"{draw.Pass.ShaderName} · {draw.Pass.PassName} {draw.Pass.LightMode} [{string.Join(", ", draw.Pass.Keywords)}]",
-                        ShaderPreviewGrab grab => $"GrabPass · {grab.TextureName}",
-                        ShaderPreviewDispatch dispatch => $"Compute · {dispatch.Kernel.ShaderName}/{dispatch.Kernel.Name}",
-                        ShaderPreviewCopyMip copy => $"Copy mip {copy.Mip} · {copy.Destination.Name}",
-                        ShaderPreviewPresentSlice present => $"Display slice {present.Slice} · {present.Source.Name}",
-                        _ => throw new InvalidOperationException("Unknown shader preview operation.")
-                    }));
-                    if (scene.UnusedMaterialKeywords.Count > 0)
-                    {
-                        _passDetails += Environment.NewLine + $"Keywords unused by this shader: {string.Join(", ", scene.UnusedMaterialKeywords)}";
+                        lock (_handoffLock)
+                        {
+                            _pendingHandoffs.Remove(handoff);
+                        }
+                        handoff.Take()?.Dispose();
+                        handoff.ReleasePoolRef();
                     }
-                    if (scene.SampleFontName is { } fontName)
+                    ReleasePoolRef();
+                    if (!IsDisposed && ex is not (OperationCanceledException or ObjectDisposedException or InvalidOperationException))
                     {
-                        _passDetails += Environment.NewLine + $"Glyph sample generated from embedded font '{fontName}'.";
+                        throw;
                     }
                 }
-
-                _busy = false;
-                Frame = frame;
-                if (first)
+                else
                 {
-                    Status = scene!.ShaderName;
+                    throw;
                 }
-
-                if (!IsDisposed && _requests.IsCurrent(request))
-                {
-                    RenderPendingFrame();
-                }
-            });
+            }
         }
     }
 
@@ -462,10 +597,28 @@ public sealed class ShaderPreviewViewModel : ViewModelBase, IDisposable
         }
 
         Clear();
+        PendingRendererHandoff[]? pendingToDispose = null;
+        lock (_handoffLock)
+        {
+            if (_pendingHandoffs.Count > 0)
+            {
+                pendingToDispose = _pendingHandoffs.ToArray();
+                _pendingHandoffs.Clear();
+            }
+        }
+        if (pendingToDispose != null)
+        {
+            for (int i = 0; i < pendingToDispose.Length; i++)
+            {
+                pendingToDispose[i].Take()?.Dispose();
+                pendingToDispose[i].ReleasePoolRef();
+            }
+        }
         _requests.Dispose();
         if (_ownsDevicePool)
         {
-            _devicePool?.Dispose();
+            _ownedPoolRef?.Dispose();
         }
+        _ownedPoolRef = null;
     }
 }

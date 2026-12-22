@@ -692,7 +692,41 @@ void main()
 
                 var version = gl.ContextInfo?.Version;
                 isGles = version.HasValue && version.Value.Type == GlProfileType.OpenGLES;
+                ReleaseSharedOpenGlViewport();
                 DisposeD3D11AngleInterop();
+                vao = 0;
+                vaoWireframe = 0;
+                vaoSkeleton = 0;
+                vboSkeleton = 0;
+                vboPosition = 0;
+                vboNormal = 0;
+                vbos.Clear();
+                pgmID = 0;
+                pgmColorID = 0;
+                pgmBlackID = 0;
+                pgmTexID = 0;
+                pgmSkinnedPbrID = 0;
+                pgmGreenID = 0;
+                pgmYellowID = 0;
+                pgmRedID = 0;
+                materialShaderTexture = 0;
+                materialShaderFramebuffer = 0;
+                uploadedMaterialShaderFrame = null;
+                pendingDeleteMaterialShaderFrame = false;
+                sceneSelectionBoxVao = 0;
+                sceneSelectionBoxVbo = 0;
+                sceneShaderCompositeProgram = 0;
+                sceneShaderTransparentCompositeProgram = 0;
+                sceneShaderUnifiedPresentProgram = 0;
+                sceneShaderCompositeVao = 0;
+                sceneShaderColorTexture = 0;
+                sceneShaderDepthTexture = 0;
+                sceneShaderTransparentColorTexture = 0;
+                sceneShaderTransparentDepthTexture = 0;
+                sceneShaderAngleSharedTexture = 0;
+                previewTextureId = 0;
+                previewTextureIds = null;
+                _scenePass.ResetForContextLoss();
                 if (ShaderPreviewRendererFactory.Default.PreferredBackend == ShaderPreviewBackendKind.OpenGL)
                 {
                     if (isGles)
@@ -865,6 +899,16 @@ void main()
             }
             catch (Exception ex)
             {
+                try { DeleteProgramIfCreated(ref pgmID); } catch { pgmID = 0; }
+                try { DeleteProgramIfCreated(ref pgmColorID); } catch { pgmColorID = 0; }
+                try { DeleteProgramIfCreated(ref pgmBlackID); } catch { pgmBlackID = 0; }
+                try { DeleteProgramIfCreated(ref pgmTexID); } catch { pgmTexID = 0; }
+                try { DeleteProgramIfCreated(ref pgmSkinnedPbrID); } catch { pgmSkinnedPbrID = 0; }
+                try { DeleteProgramIfCreated(ref pgmGreenID); } catch { pgmGreenID = 0; }
+                try { DeleteProgramIfCreated(ref pgmYellowID); } catch { pgmYellowID = 0; }
+                try { DeleteProgramIfCreated(ref pgmRedID); } catch { pgmRedID = 0; }
+                try { _scenePass.ReleaseBasic(); } catch { _scenePass.ResetForContextLoss(); }
+                try { DisposeD3D11AngleInterop(); } catch { }
                 ReleaseSharedOpenGlViewport();
                 GpuErrorOccurred?.Invoke($"OpenGL initialization failed: {ex.Message}");
             }
@@ -889,28 +933,35 @@ void main()
             ReleaseSharedOpenGlViewport();
             try
             {
-                DisposeVulkanZeroCopyInterop();
-                DeleteMaterialShaderFrame();
-                CleanupBuffers();
-                DeleteProgramIfCreated(ref pgmID);
-                DeleteProgramIfCreated(ref pgmColorID);
-                DeleteProgramIfCreated(ref pgmBlackID);
-                DeleteProgramIfCreated(ref pgmTexID);
-                DeleteProgramIfCreated(ref pgmSkinnedPbrID);
-                DeleteProgramIfCreated(ref pgmGreenID);
-                DeleteProgramIfCreated(ref pgmYellowID);
-                CleanupScene3DGpuResources();
-                DisposeD3D11AngleInterop();
-                supportsBaseInstanceDraw = false;
-                _scenePass.ReleaseBasic();
-                DeleteProgramIfCreated(ref pgmRedID);
-                DeletePreviewTextures();
-                lastWidth = 0;
-                lastHeight = 0;
+                GL.LoadBindings(new AvaloniaBindingsContext(gl));
             }
             catch
             {
             }
+
+            try { DisposeVulkanZeroCopyInterop(); } catch { }
+            try { DeleteMaterialShaderFrame(); } catch { materialShaderFramebuffer = 0; materialShaderTexture = 0; uploadedMaterialShaderFrame = null; }
+            try { CleanupBuffers(); } catch { vao = vaoWireframe = vaoSkeleton = vboSkeleton = vboPosition = vboNormal = 0; vbos.Clear(); }
+            try { DeleteProgramIfCreated(ref pgmID); } catch { pgmID = 0; }
+            try { DeleteProgramIfCreated(ref pgmColorID); } catch { pgmColorID = 0; }
+            try { DeleteProgramIfCreated(ref pgmBlackID); } catch { pgmBlackID = 0; }
+            try { DeleteProgramIfCreated(ref pgmTexID); } catch { pgmTexID = 0; }
+            try { DeleteProgramIfCreated(ref pgmSkinnedPbrID); } catch { pgmSkinnedPbrID = 0; }
+            try { DeleteProgramIfCreated(ref pgmGreenID); } catch { pgmGreenID = 0; }
+            try { DeleteProgramIfCreated(ref pgmYellowID); } catch { pgmYellowID = 0; }
+            try { DeleteProgramIfCreated(ref pgmRedID); } catch { pgmRedID = 0; }
+            try { CleanupScene3DGpuResources(); } catch { }
+            try { _walkJobs?.CancelIndex(); } catch { }
+            try { _walkJobs?.CancelBubble(); } catch { }
+            try { _visibility.Reset(releaseBuffer: true); } catch { }
+            try { _shaderVisibility.Reset(releaseBuffer: true); } catch { }
+            try { _drawPlan.Clear(releaseBuffer: true); } catch { }
+            try { DisposeD3D11AngleInterop(); } catch { }
+            try { _scenePass.ReleaseBasic(); } catch { _scenePass.ResetForContextLoss(); }
+            try { DeletePreviewTextures(); } catch { }
+            supportsBaseInstanceDraw = false;
+            lastWidth = 0;
+            lastHeight = 0;
         }
 
         private void DisposeD3D11AngleInterop()

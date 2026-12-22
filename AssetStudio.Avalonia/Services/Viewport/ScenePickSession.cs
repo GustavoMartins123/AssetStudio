@@ -8,33 +8,55 @@ namespace AssetStudio.Avalonia.Services.Viewport;
 /// distinguishes two clicks on the same scene after a tab, camera or backend transition.</summary>
 internal sealed class ScenePickSession
 {
+    private readonly object _sync = new();
     private CancellationTokenSource? _current;
 
     internal readonly record struct Lease(CancellationTokenSource Source, CancellationToken Token);
 
     internal Lease Begin()
     {
-        Cancel();
         var next = new CancellationTokenSource();
-        var lease = new Lease(next, next.Token);
-        Volatile.Write(ref _current, next);
-        return lease;
+        CancellationTokenSource? previous;
+        lock (_sync)
+        {
+            previous = _current;
+            _current = next;
+        }
+        SafeCancel(previous);
+        return new Lease(next, next.Token);
     }
 
     internal bool Complete(Lease lease)
     {
-        if (!ReferenceEquals(Interlocked.CompareExchange(ref _current, null, lease.Source), lease.Source)) return false;
+        bool wasCurrent;
+        lock (_sync)
+        {
+            wasCurrent = ReferenceEquals(_current, lease.Source);
+            if (wasCurrent)
+            {
+                _current = null;
+            }
+        }
         lease.Source.Dispose();
-        return true;
+        return wasCurrent;
     }
 
     internal void Cancel()
     {
-        if (Volatile.Read(ref _current) == null) return;
-        var previous = Interlocked.Exchange(ref _current, null);
-        if (previous == null) return;
-        try { previous.Cancel(); }
-        finally { previous.Dispose(); }
+        CancellationTokenSource? previous;
+        lock (_sync)
+        {
+            previous = _current;
+            _current = null;
+        }
+        SafeCancel(previous);
+    }
+
+    private static void SafeCancel(CancellationTokenSource? source)
+    {
+        if (source == null) return;
+        try { source.Cancel(); }
+        catch (ObjectDisposedException) { }
     }
 
     internal static uint[]? CaptureLodMasks(Scene3DPreviewSnapshot snapshot,

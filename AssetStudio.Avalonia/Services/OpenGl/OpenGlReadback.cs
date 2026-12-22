@@ -62,6 +62,7 @@ internal sealed unsafe class OpenGlReadback(
         }
         finally
         {
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
             _gl.BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
         }
@@ -191,6 +192,12 @@ internal sealed unsafe class OpenGlReadback(
         }
         finally
         {
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, attachment, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_DEPTH_STENCIL_ATTACHMENT, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            if (depth)
+            {
+                _gl.FramebufferTexture2D(GlDispatchTable.GL_READ_FRAMEBUFFER, GlDispatchTable.GL_COLOR_ATTACHMENT0, GlDispatchTable.GL_TEXTURE_2D, 0, 0);
+            }
             _gl.BindFramebuffer(GlDispatchTable.GL_READ_FRAMEBUFFER, 0);
         }
     }

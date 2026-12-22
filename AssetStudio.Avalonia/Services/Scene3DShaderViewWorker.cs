@@ -81,7 +81,19 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
     internal OpenGlOffscreenContext.Viewport? OpenGlViewport { get; }
 
     internal Scene3DShaderViewWorker(OpenGlOffscreenContext.Viewport viewport)
-        : this(() => new D3D11ShaderPreviewRenderer.SceneRenderer(new OpenGlPreviewDevice(viewport), enableSharedPresent: true))
+        : this(() =>
+        {
+            var glDevice = new OpenGlPreviewDevice(viewport);
+            try
+            {
+                return new D3D11ShaderPreviewRenderer.SceneRenderer(glDevice, enableSharedPresent: true);
+            }
+            catch
+            {
+                try { glDevice.Dispose(); } catch { }
+                throw;
+            }
+        })
     {
         OpenGlViewport = viewport;
         _activePresentationPath = Scene3DShaderPresentationPath.OpenGlSharedTexture;
@@ -117,12 +129,36 @@ internal sealed class Scene3DShaderViewWorker : IDisposable
                 throw new PlatformNotSupportedException(reason ?? "Vulkan cannot export the viewport texture.");
             }
             Volatile.Write(ref _vulkanDevice, vkDevice);
-            var ring = new VulkanZeroCopyPresentRing(vkDevice);
-            Volatile.Write(ref _vulkanPresentRing, ring);
-            _activePresentationPath = enableZeroCopyPresent
-                ? Scene3DShaderPresentationPath.VulkanZeroCopy
-                : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
-            return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: enableZeroCopyPresent);
+            VulkanZeroCopyPresentRing? ring = null;
+            try
+            {
+                ring = new VulkanZeroCopyPresentRing(vkDevice);
+                Volatile.Write(ref _vulkanPresentRing, ring);
+                _activePresentationPath = enableZeroCopyPresent
+                    ? Scene3DShaderPresentationPath.VulkanZeroCopy
+                    : Scene3DShaderPresentationPath.CpuReadbackRingFallback;
+                return new D3D11ShaderPreviewRenderer.SceneRenderer(vkDevice, enableSharedPresent: enableZeroCopyPresent);
+            }
+            catch
+            {
+                Volatile.Write(ref _vulkanPresentRing, null);
+                Volatile.Write(ref _vulkanDevice, null);
+                if (ring != null)
+                {
+                    try
+                    {
+                        using (vkDevice.EnterContextScope())
+                        {
+                            ring.Dispose();
+                        }
+                    }
+                    catch
+                    {
+                    }
+                }
+                try { vkDevice.Dispose(); } catch { }
+                throw;
+            }
         };
         _uploadBudgetMs = uploadBudgetMs;
         _thread = new Thread(Run) { IsBackground = true, Name = "Scene 3D Vulkan shader view" };

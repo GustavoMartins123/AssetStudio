@@ -55,21 +55,27 @@ internal sealed class SceneGlMeshStore
 
     internal void Release()
     {
-        if (Meshes != null)
-        {
-            foreach (var mesh in Meshes)
-            {
-                if (mesh != null) Delete(mesh);
-            }
-            Meshes = null;
-            Revision++;
-        }
-        if (sceneInstanceVbo != 0)
-        {
-            GL.DeleteBuffer(sceneInstanceVbo);
-            sceneInstanceVbo = 0;
-        }
+        var meshes = Meshes;
+        int instanceVbo = sceneInstanceVbo;
+        Meshes = null;
+        sceneInstanceVbo = 0;
         sceneInstanceVboCapacityInstances = 0;
+        Revision++;
+
+        if (meshes != null)
+        {
+            foreach (var mesh in meshes)
+            {
+                if (mesh != null)
+                {
+                    try { Delete(mesh); } catch { }
+                }
+            }
+        }
+        if (instanceVbo != 0)
+        {
+            try { GL.DeleteBuffer(instanceVbo); } catch { }
+        }
     }
 
     internal static void Delete(SceneUniqueGpuMesh mesh)
@@ -103,9 +109,22 @@ internal sealed class SceneGlMeshStore
 
         const int initialInstanceCapacity = 1024;
         GL.GenBuffers(1, out sceneInstanceVbo);
-        GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
-        GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(initialInstanceCapacity * InstanceByteStride), IntPtr.Zero, BufferUsageHint.StreamDraw);
-        sceneInstanceVboCapacityInstances = initialInstanceCapacity;
+        try
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer, sceneInstanceVbo);
+            GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(initialInstanceCapacity * InstanceByteStride), IntPtr.Zero, BufferUsageHint.StreamDraw);
+            sceneInstanceVboCapacityInstances = initialInstanceCapacity;
+        }
+        catch
+        {
+            GL.DeleteBuffer(sceneInstanceVbo);
+            sceneInstanceVbo = 0;
+            throw;
+        }
+        finally
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+        }
     }
 
     internal SceneUniqueGpuMesh Create(float[] interleavedPosNormUv, int[] indices, bool isGles)
@@ -184,6 +203,11 @@ internal sealed class SceneGlMeshStore
             if (ebo != 0) GL.DeleteBuffer(ebo);
             if (wireframeEbo != 0) GL.DeleteBuffer(wireframeEbo);
             throw;
+        }
+        finally
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+            GL.BindVertexArray(0);
         }
     }
 

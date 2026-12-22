@@ -170,7 +170,7 @@ internal sealed class Scene3DDependencyPreloader
         {
             (rootShader.assetsFile, rootShader.m_PathID)
         };
-        var openedFileIds = new HashSet<(SerializedFile File, int FileId)>();
+        var openedEntries = new Dictionary<(SerializedFile File, int FileId), EphemeralBundleStore.CachedBundleEntry?>();
         var queue = new Queue<(Shader Shader, int Depth)>();
         queue.Enqueue((rootShader, 0));
 
@@ -194,16 +194,34 @@ internal sealed class Scene3DDependencyPreloader
                     continue;
                 }
 
-                if (dep.m_FileID > 0 && openedFileIds.Add((ownerFile, dep.m_FileID)))
+                EphemeralBundleStore.CachedBundleEntry? loadedEntry = null;
+                if (dep.m_FileID > 0)
                 {
-                    _bundleStore.EnsureSpecificExternalLoaded(ownerFile, dep.m_FileID, cancellationToken);
+                    var key = (ownerFile, dep.m_FileID);
+                    if (!openedEntries.TryGetValue(key, out loadedEntry))
+                    {
+                        loadedEntry = _bundleStore.EnsureSpecificExternalLoaded(ownerFile, dep.m_FileID, cancellationToken);
+                        openedEntries[key] = loadedEntry;
+                    }
                 }
 
                 dep.ResetCache();
 
-                if (depth + 1 < MaxShaderDependencyDepth && dep.TryGetAssetsFile(out var depFile) && depFile != null)
+                if (depth + 1 < MaxShaderDependencyDepth)
                 {
-                    if (visitedShaders.Add((depFile, dep.m_PathID)))
+                    SerializedFile? depFile = dep.TryGetAssetsFile(out var resolvedDepFile)
+                        ? resolvedDepFile
+                        : null;
+                    if (depFile == null && loadedEntry != null)
+                    {
+                        depFile = EphemeralBundleStore.TryFindSerializedFileInEntry(
+                            loadedEntry,
+                            requestedLeafFileName: null,
+                            dep.m_PathID,
+                            ClassIDType.Shader);
+                    }
+
+                    if (depFile != null && visitedShaders.Add((depFile, dep.m_PathID)))
                     {
                         var depShader = _materializer.MaterializeFromEphemeralFile<Shader>(depFile, dep.m_PathID, cacheInFile: false);
                         if (depShader?.m_Dependencies is { Length: > 0 })

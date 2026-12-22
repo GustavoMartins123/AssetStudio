@@ -19,6 +19,45 @@ using Vector3 = System.Numerics.Vector3;
 
 internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHost _host, SceneTextureStreamer textures)
 {
+    private readonly object _activeSyncTasksLock = new();
+    private readonly HashSet<Task> _activeSyncTasks = new();
+
+    internal Task DrainAsync()
+    {
+        Task[] pending;
+        lock (_activeSyncTasksLock)
+        {
+            if (_activeSyncTasks.Count == 0)
+            {
+                return Task.CompletedTask;
+            }
+            pending = new Task[_activeSyncTasks.Count];
+            _activeSyncTasks.CopyTo(pending);
+        }
+        return Task.WhenAll(pending);
+    }
+
+    private void TrackSyncTask(Task task)
+    {
+        lock (_activeSyncTasksLock)
+        {
+            _activeSyncTasks.Add(task);
+        }
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var owner = (SceneAssetStreamer)state!;
+                lock (owner._activeSyncTasksLock)
+                {
+                    owner._activeSyncTasks.Remove(completed);
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
     private bool IsExecutionTokenCurrent(ExecutionContextToken captured)
     {
         if (captured.IsEmpty)
@@ -209,8 +248,12 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
                 _host.NotifyDeferredGlFallbackSyncCompleted(snapshot, meshes, !meshes, success);
             }
         });
+        if (!request.TryAddWorkerRef())
+        {
+            return;
+        }
         var token = request.Token;
-        _ = Task.Run(() =>
+        var task = Task.Run(() =>
         {
             bool completed = false;
             try
@@ -252,7 +295,9 @@ internal sealed class SceneAssetStreamer(SceneStreamState _state, ISceneStreamHo
             finally
             {
                 slot.Complete(request, completed);
+                request.ReleaseWorkerRef();
             }
-        }, token);
+        });
+        TrackSyncTask(task);
     }
 }

@@ -19,6 +19,8 @@ using Vector4 = System.Numerics.Vector4;
 
 internal sealed class Scene3DEnvironmentCoordinator
 {
+    private readonly object _activeTasksLock = new();
+    private readonly HashSet<Task> _activeTasks = new();
     private readonly Scene3DShaderViewSessionState _state;
     private readonly ISceneRenderingHost _host;
     private readonly Action<string, string, string> _logWarningOnce;
@@ -72,6 +74,42 @@ internal sealed class Scene3DEnvironmentCoordinator
     private ShaderPreviewSceneCache ResolveShaderSceneCache()
         => ShaderSceneCacheProvider?.Invoke() ?? ShaderPreviewSceneCache.Shared;
 
+    private void TrackTask(Task task)
+    {
+        lock (_activeTasksLock)
+        {
+            _activeTasks.Add(task);
+        }
+        _ = task.ContinueWith(
+            static (completed, state) =>
+            {
+                var owner = (Scene3DEnvironmentCoordinator)state!;
+                lock (owner._activeTasksLock)
+                {
+                    owner._activeTasks.Remove(completed);
+                }
+            },
+            this,
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    internal Task DrainAsync()
+    {
+        Task[] pending;
+        lock (_activeTasksLock)
+        {
+            if (_activeTasks.Count == 0)
+            {
+                return Task.CompletedTask;
+            }
+            pending = new Task[_activeTasks.Count];
+            _activeTasks.CopyTo(pending);
+        }
+        return Task.WhenAll(pending);
+    }
+
     public void StartEnvironmentLoadAsync(
         Scene3DShaderViewWorker worker,
         Scene3DShaderAssetSession session,
@@ -108,7 +146,7 @@ internal sealed class Scene3DEnvironmentCoordinator
             _state.DeferredInactiveLightmaps = deferredInactiveLightmaps;
         }
 
-        _ = Task.Run(async () =>
+        var task = Task.Run(async () =>
         {
             await ExecuteEnvironmentLoadPipelineAsync(
                 worker,
@@ -121,6 +159,7 @@ internal sealed class Scene3DEnvironmentCoordinator
                 generation,
                 prepToken).ConfigureAwait(false);
         }, prepToken);
+        TrackTask(task);
     }
 
     public void StartDeferredLightmapsAsync(
@@ -139,7 +178,7 @@ internal sealed class Scene3DEnvironmentCoordinator
         var entries = deferredLightmaps.ToArray();
         deferredLightmaps.Clear();
 
-        _ = Task.Run(async () =>
+        var task = Task.Run(async () =>
         {
             string? fatalError = null;
             var attempted = new HashSet<int>(entries.Length);
@@ -182,6 +221,7 @@ internal sealed class Scene3DEnvironmentCoordinator
 
             FinalizeDeferredLightmapsOnUi(generation, fatalError, attempted);
         }, prepToken);
+        TrackTask(task);
     }
 
     private async Task ExecuteEnvironmentLoadPipelineAsync(

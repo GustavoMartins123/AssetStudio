@@ -46,7 +46,8 @@ internal sealed class SceneUploadQueue
 {
     internal readonly object SyncRoot = new();
     private int _generation;
-    private long _bytes;
+    private long _meshBytes;
+    private long _textureBytes;
     private volatile bool _hasMeshes;
     private volatile MeshPreviewControl.PreparedUniqueMeshCpu[]? _full;
     private List<PendingScene3DMeshUpload> _meshes = new(), _spareMeshes = new();
@@ -54,7 +55,10 @@ internal sealed class SceneUploadQueue
     private bool _resetMeshes, _resetTextures;
 
     internal int Generation => Volatile.Read(ref _generation);
-    internal long PendingBytes => Interlocked.Read(ref _bytes);
+    internal long PendingBytes => Interlocked.Read(ref _meshBytes);
+    internal long PendingMeshBytes => Interlocked.Read(ref _meshBytes);
+    internal long PendingTextureBytes => Interlocked.Read(ref _textureBytes);
+    internal long TotalPendingBytes => Interlocked.Read(ref _meshBytes) + Interlocked.Read(ref _textureBytes);
     internal int MeshCount => _meshes.Count;
     internal int TextureCount => _textures.Count;
     internal bool HasMeshes => _hasMeshes;
@@ -66,9 +70,17 @@ internal sealed class SceneUploadQueue
         _full = null;
         _meshes.Clear();
         _textures.Clear();
+        if (!active)
+        {
+            _meshes.TrimExcess();
+            _spareMeshes.TrimExcess();
+            _textures.TrimExcess();
+            _spareTextures.TrimExcess();
+        }
         _hasMeshes = false;
         _resetMeshes = _resetTextures = active;
-        Interlocked.Exchange(ref _bytes, 0);
+        Interlocked.Exchange(ref _meshBytes, 0);
+        Interlocked.Exchange(ref _textureBytes, 0);
         return next;
     }
 
@@ -103,7 +115,7 @@ internal sealed class SceneUploadQueue
             added += item.Payload.EstimatedCpuBytes;
         }
         if (_meshes.Count == before) return false;
-        Interlocked.Add(ref _bytes, added);
+        Interlocked.Add(ref _meshBytes, added);
         _hasMeshes = true;
         return true;
     }
@@ -112,18 +124,26 @@ internal sealed class SceneUploadQueue
     {
         if (initial is not { Count: > 0 }) return;
         _meshes.AddRange(initial);
-        Interlocked.Add(ref _bytes, bytes);
+        Interlocked.Add(ref _meshBytes, bytes);
         _hasMeshes = true;
     }
 
     internal void AddTexturesLocked(IReadOnlyList<(int TextureIndex, byte[] Rgba, int Width, int Height, bool PreserveAlpha)> batch)
     {
+        long added = 0;
         for (int i = 0; i < batch.Count; i++)
         {
             var item = batch[i];
             if (item.TextureIndex >= 0 && item.Rgba is { Length: > 0 } && item.Width > 0 && item.Height > 0)
+            {
                 _textures.Add(new PendingScene3DTextureUpload(_generation, item.TextureIndex, item.Rgba,
                     item.Width, item.Height, item.PreserveAlpha));
+                added += item.Rgba.LongLength;
+            }
+        }
+        if (added > 0)
+        {
+            Interlocked.Add(ref _textureBytes, added);
         }
     }
 
@@ -146,7 +166,8 @@ internal sealed class SceneUploadQueue
         (_textures, _spareTextures) = (_spareTextures, _textures);
         _resetMeshes = _resetTextures = _hasMeshes = false;
         _full = null;
-        Interlocked.Exchange(ref _bytes, 0);
+        Interlocked.Exchange(ref _meshBytes, 0);
+        Interlocked.Exchange(ref _textureBytes, 0);
         return result;
     }
 }

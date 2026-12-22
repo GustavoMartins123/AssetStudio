@@ -621,40 +621,55 @@ internal sealed unsafe class OpenGlTextureUploader(
 
     internal uint EnsureShadowDepthMirror(GlTextureResource tex)
     {
-        if (tex.ShadowDepthMirror == 0)
+        try
         {
-            uint mirror = _gl.GenTexture();
-            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, mirror);
-            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
-            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
-            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_LINEAR);
-            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_LINEAR);
-            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
-            _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
-            tex.ShadowDepthMirror = mirror;
-            tex.ShadowDepthMirrorDirty = true;
-        }
+            if (tex.ShadowDepthMirror == 0)
+            {
+                uint mirror = _gl.GenTexture();
+                try
+                {
+                    _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, mirror);
+                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_BASE_LEVEL, 0);
+                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAX_LEVEL, 0);
+                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MIN_FILTER, (int)GlDispatchTable.GL_LINEAR);
+                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_MAG_FILTER, (int)GlDispatchTable.GL_LINEAR);
+                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_S, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    _gl.TexParameteri(GlDispatchTable.GL_TEXTURE_2D, GlDispatchTable.GL_TEXTURE_WRAP_T, (int)GlDispatchTable.GL_CLAMP_TO_EDGE);
+                    tex.ShadowDepthMirror = mirror;
+                    tex.ShadowDepthMirrorDirty = true;
+                    mirror = 0;
+                }
+                finally
+                {
+                    if (mirror != 0) _gl.DeleteTexture(mirror);
+                }
+            }
 
-        if (tex.ShadowDepthMirrorDirty)
+            if (tex.ShadowDepthMirrorDirty)
+            {
+                var data = new float[checked(tex.Desc.Width * tex.Desc.Height)];
+                _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.GlTexture);
+                _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
+                fixed (float* ptr = data)
+                {
+                    _gl.GetTexImage(GlDispatchTable.GL_TEXTURE_2D, 0, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
+                }
+                _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.ShadowDepthMirror);
+                _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
+                fixed (float* ptr = data)
+                {
+                    _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
+                        tex.Desc.Width, tex.Desc.Height, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, ptr);
+                }
+                tex.ShadowDepthMirrorDirty = false;
+            }
+
+            return tex.ShadowDepthMirror;
+        }
+        finally
         {
-            var data = new float[checked(tex.Desc.Width * tex.Desc.Height)];
-            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.GlTexture);
-            _gl.PixelStorei(GlDispatchTable.GL_PACK_ALIGNMENT, 1);
-            fixed (float* ptr = data)
-            {
-                _gl.GetTexImage(GlDispatchTable.GL_TEXTURE_2D, 0, GlDispatchTable.GL_RED, GlDispatchTable.GL_FLOAT, ptr);
-            }
-            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, tex.ShadowDepthMirror);
-            _gl.PixelStorei(GlDispatchTable.GL_UNPACK_ALIGNMENT, 1);
-            fixed (float* ptr = data)
-            {
-                _gl.TexImage2D(GlDispatchTable.GL_TEXTURE_2D, 0, (int)GlDispatchTable.GL_DEPTH_COMPONENT32F,
-                    tex.Desc.Width, tex.Desc.Height, 0, GlDispatchTable.GL_DEPTH_COMPONENT, GlDispatchTable.GL_FLOAT, ptr);
-            }
-            tex.ShadowDepthMirrorDirty = false;
+            _gl.BindTexture(GlDispatchTable.GL_TEXTURE_2D, 0);
         }
-
-        return tex.ShadowDepthMirror;
     }
 
 }

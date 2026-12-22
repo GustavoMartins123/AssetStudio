@@ -45,10 +45,27 @@ internal sealed unsafe partial class OpenGlPreviewDevice
         _gl.CheckError("Get bindless texture handle");
         if (handle == 0) throw new InvalidOperationException("OpenGL returned an invalid bindless texture handle.");
         _gl.MakeTextureHandleResidentARB(handle);
-        _gl.CheckError("Make bindless texture resident");
-        (texture.ResidentHandles ??= []).Add(samplerHandle.Id, handle);
-        if (sampler != null) (sampler.ResidentTextures ??= []).Add(texture);
-        return handle;
+        bool addedToTexture = false;
+        bool addedToSampler = false;
+        try
+        {
+            _gl.CheckError("Make bindless texture resident");
+            (texture.ResidentHandles ??= []).Add(samplerHandle.Id, handle);
+            addedToTexture = true;
+            if (sampler != null)
+            {
+                (sampler.ResidentTextures ??= []).Add(texture);
+                addedToSampler = true;
+            }
+            return handle;
+        }
+        catch
+        {
+            if (addedToSampler) sampler?.ResidentTextures?.Remove(texture);
+            if (addedToTexture) texture.ResidentHandles?.Remove(samplerHandle.Id);
+            try { _gl.MakeTextureHandleNonResidentARB(handle); } catch { }
+            throw;
+        }
     }
 
 }

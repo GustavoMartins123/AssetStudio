@@ -89,6 +89,7 @@ namespace AssetStudio.Avalonia
 
         private ShaderPreviewFrame? uploadedMaterialShaderFrame;
         private int materialShaderTexture, materialShaderFramebuffer;
+        private bool pendingDeleteMaterialShaderFrame;
         private bool[]? previewTextureHasAlpha;
 
         // Unified material PBR live preview cache & skinned Avatar/AnimationClip PBR state
@@ -204,6 +205,7 @@ namespace AssetStudio.Avalonia
             {
                 if (IsMaterialShaderPreview)
                 {
+                    pendingDeleteMaterialShaderFrame = false;
                     ClearScene3DMode();
                     ++meshLoadCounter;
                     ClearAvatarPreviewState();
@@ -214,6 +216,9 @@ namespace AssetStudio.Avalonia
                 {
                     StopAnimation();
                     uploadedMaterialShaderFrame = null;
+                    pendingDeleteMaterialShaderFrame = true;
+                    originalMaterialPbrPayload = null;
+                    ClearCachedSingleLivePbrTextures();
                 }
                 InvalidatePreviewCamera();
             }
@@ -572,6 +577,7 @@ namespace AssetStudio.Avalonia
         {
             try
             {
+                TryCleanupPendingScene3DGpuResources();
                 if (((NativeScenePresentationActive || scene3DSuspendedByHiddenTab) && isScene3DMode || NativeMeshPresentationActive)
                     && !IsMaterialShaderPreview)
                 {
@@ -586,7 +592,6 @@ namespace AssetStudio.Avalonia
                     RenderMaterialShaderFrame(fb);
                     return;
                 }
-                TryCleanupPendingScene3DGpuResources();
                 var indices = indiceData;
                 bool hasScene3DGeometry = ShouldRenderUnifiedScene3DPass();
                 bool hasMeshGeometry = vertexData != null && vertexData.Length > 0 && indices != null && indices.Length > 0;
@@ -690,13 +695,29 @@ namespace AssetStudio.Avalonia
                 return;
             }
 
-            if (materialShaderTexture == 0)
+            if (materialShaderTexture == 0 || materialShaderFramebuffer == 0)
             {
-                materialShaderTexture = GL.GenTexture();
-                materialShaderFramebuffer = GL.GenFramebuffer();
-                GL.BindTexture(TextureTarget.Texture2D, materialShaderTexture);
-                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
-                GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+                DeleteMaterialShaderFrame();
+                int tex = 0;
+                int fbo = 0;
+                try
+                {
+                    tex = GL.GenTexture();
+                    fbo = GL.GenFramebuffer();
+                    GL.BindTexture(TextureTarget.Texture2D, tex);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMinFilter, (int)TextureMinFilter.Linear);
+                    GL.TexParameter(TextureTarget.Texture2D, TextureParameterName.TextureMagFilter, (int)TextureMagFilter.Linear);
+                    materialShaderTexture = tex;
+                    materialShaderFramebuffer = fbo;
+                    tex = 0;
+                    fbo = 0;
+                }
+                finally
+                {
+                    GL.BindTexture(TextureTarget.Texture2D, 0);
+                    if (fbo != 0) GL.DeleteFramebuffer(fbo);
+                    if (tex != 0) GL.DeleteTexture(tex);
+                }
             }
             if (!ReferenceEquals(uploadedMaterialShaderFrame, frame))
             {
@@ -730,10 +751,14 @@ namespace AssetStudio.Avalonia
             if (materialShaderFramebuffer != 0)
             {
                 GL.DeleteFramebuffer(materialShaderFramebuffer);
-                GL.DeleteTexture(materialShaderTexture);
-                materialShaderFramebuffer = materialShaderTexture = 0;
-                uploadedMaterialShaderFrame = null;
+                materialShaderFramebuffer = 0;
             }
+            if (materialShaderTexture != 0)
+            {
+                GL.DeleteTexture(materialShaderTexture);
+                materialShaderTexture = 0;
+            }
+            uploadedMaterialShaderFrame = null;
         }
 
         private bool TryUploadPendingTextures()

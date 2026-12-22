@@ -36,6 +36,15 @@ internal sealed class SceneAnimationState
         Pending = true;
     }
 
+    internal void Clear()
+    {
+        Transforms = Array.Empty<Scene3DLiveTransformOverride>();
+        _session = _merged = null;
+        if (Meshes.Count != 0) Version++;
+        Meshes = Empty;
+        Pending = false;
+    }
+
     internal Scene3DLiveTransformOverride[] Effective(Scene3DLiveTransformOverride[] session)
     {
         if (Transforms.Length == 0) return session;

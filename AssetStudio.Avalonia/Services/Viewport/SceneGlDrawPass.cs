@@ -54,6 +54,10 @@ internal sealed class SceneGlDrawPass
 
     internal void InitializeBasic(int program)
     {
+        if (pgmSceneInstancedID != 0 && pgmSceneInstancedID != program)
+        {
+            GL.DeleteProgram(pgmSceneInstancedID);
+        }
         pgmSceneInstancedID = program;
         uniformViewMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "viewMatrix");
         uniformProjMatrixSceneInstanced = GL.GetUniformLocation(pgmSceneInstancedID, "projMatrix");
@@ -61,6 +65,13 @@ internal sealed class SceneGlDrawPass
         uniformSceneInstancedHasTexture = GL.GetUniformLocation(pgmSceneInstancedID, "uHasTexture");
         uniformSceneInstancedAlphaTest = GL.GetUniformLocation(pgmSceneInstancedID, "uAlphaTest");
         uniformSceneInstancedCameraPos = GL.GetUniformLocation(pgmSceneInstancedID, "uCameraPos");
+    }
+
+    internal void ResetForContextLoss()
+    {
+        pgmSceneInstancedID = 0;
+        pgmScenePbrInstancedID = 0;
+        scenePbrShaderCompileAttempted = false;
     }
 
     internal void ReleaseBasic()
@@ -532,20 +543,34 @@ internal sealed class SceneGlDrawPass
             return;
         }
 
-        int attrVbo = GL.GenBuffer();
-        GL.BindVertexArray(gpuMesh.Vao);
-        GL.BindBuffer(BufferTarget.ArrayBuffer, attrVbo);
-        var vals = debugBuf.Values;
-        unsafe
+        int attrVbo = 0;
+        try
         {
-            fixed (float* ptr = vals)
+            attrVbo = GL.GenBuffer();
+            GL.BindVertexArray(gpuMesh.Vao);
+            GL.BindBuffer(BufferTarget.ArrayBuffer, attrVbo);
+            var vals = debugBuf.Values;
+            unsafe
             {
-                GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(vals.Length * sizeof(float)), (IntPtr)ptr, BufferUsageHint.StaticDraw);
+                fixed (float* ptr = vals)
+                {
+                    GL.BufferData(BufferTarget.ArrayBuffer, (IntPtr)(vals.Length * sizeof(float)), (IntPtr)ptr, BufferUsageHint.StaticDraw);
+                }
+            }
+            GL.EnableVertexAttribArray(3);
+            GL.VertexAttribPointer(3, 4, VertexAttribPointerType.Float, false, 4 * sizeof(float), 0);
+            GL.VertexAttribDivisor(3, 0);
+            gpuMesh.DebugAttrVbo = attrVbo;
+            attrVbo = 0;
+        }
+        finally
+        {
+            GL.BindBuffer(BufferTarget.ArrayBuffer, 0);
+            GL.BindVertexArray(0);
+            if (attrVbo != 0)
+            {
+                GL.DeleteBuffer(attrVbo);
             }
         }
-        GL.EnableVertexAttribArray(3);
-        GL.VertexAttribPointer(3, 4, VertexAttribPointerType.Float, false, 4 * sizeof(float), 0);
-        GL.VertexAttribDivisor(3, 0);
-        gpuMesh.DebugAttrVbo = attrVbo;
     }
 }

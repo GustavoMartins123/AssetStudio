@@ -27,14 +27,18 @@ internal sealed class SceneGlTextureStore
 
     internal void Release()
     {
-        if (Ids == null) return;
-        foreach (int id in Ids)
-        {
-            if (id != 0) GL.DeleteTexture(id);
-        }
+        var ids = Ids;
         Ids = null;
         Alpha = null;
+        if (ids == null) return;
         Revision++;
+        foreach (int id in ids)
+        {
+            if (id != 0)
+            {
+                try { GL.DeleteTexture(id); } catch { }
+            }
+        }
     }
 
     internal void Upload(List<PendingScene3DTextureUpload> texBatch, int expectedTextureSlots, int currentLoadId)

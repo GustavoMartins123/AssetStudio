@@ -75,11 +75,25 @@ namespace AssetStudio.Avalonia
         private void ReleaseDisplayedVulkanFrame()
         {
             if (_displayedVulkanSurface is not { } surface) return;
-            bool signaled = _vulkanGlZeroCopyInterop!.EndSample(surface, waitForGlCompletion: !surface.HasExternalSemaphores);
-            _completeDisplayedVulkanFrame!(_displayedVulkanFrame, signaled);
+            var frame = _displayedVulkanFrame;
+            var complete = _completeDisplayedVulkanFrame;
+            var interop = _vulkanGlZeroCopyInterop;
             _displayedVulkanFrame = default;
             _displayedVulkanSurface = null;
             _completeDisplayedVulkanFrame = null;
+
+            bool signaled = false;
+            try
+            {
+                if (interop != null)
+                {
+                    signaled = interop.EndSample(surface, waitForGlCompletion: !surface.HasExternalSemaphores);
+                }
+            }
+            finally
+            {
+                complete?.Invoke(frame, signaled);
+            }
         }
 
         public bool SupportsZeroCopyVulkanInterop =>
@@ -112,18 +126,7 @@ namespace AssetStudio.Avalonia
         internal bool InitializeVulkanZeroCopyInterop(GlInterface gl, nint eglDisplay = 0)
         {
             ArgumentNullException.ThrowIfNull(gl);
-            DisposeVulkanZeroCopyInterop();
-
-            if (VulkanGlZeroCopyInterop.TryCreate(gl.GetProcAddress, out var interop, eglDisplay) && interop != null)
-            {
-                _vulkanGlZeroCopyInterop = interop;
-                _vulkanZeroCopyFallbackReason = null;
-                return true;
-            }
-
-            using var probe = new VulkanGlZeroCopyInterop(gl.GetProcAddress, eglDisplay);
-            _vulkanZeroCopyFallbackReason = probe.UnavailableReason;
-            return false;
+            return InitializeVulkanZeroCopyInterop(gl.GetProcAddress, eglDisplay);
         }
 
         internal bool InitializeVulkanZeroCopyInterop(Func<string, nint> getProcAddress, nint eglDisplay = 0)
@@ -131,15 +134,16 @@ namespace AssetStudio.Avalonia
             ArgumentNullException.ThrowIfNull(getProcAddress);
             DisposeVulkanZeroCopyInterop();
 
-            if (VulkanGlZeroCopyInterop.TryCreate(getProcAddress, out var interop, eglDisplay) && interop != null)
+            var candidate = new VulkanGlZeroCopyInterop(getProcAddress, eglDisplay);
+            if (candidate.IsAvailable)
             {
-                _vulkanGlZeroCopyInterop = interop;
+                _vulkanGlZeroCopyInterop = candidate;
                 _vulkanZeroCopyFallbackReason = null;
                 return true;
             }
 
-            using var probe = new VulkanGlZeroCopyInterop(getProcAddress, eglDisplay);
-            _vulkanZeroCopyFallbackReason = probe.UnavailableReason;
+            _vulkanZeroCopyFallbackReason = candidate.UnavailableReason;
+            candidate.Dispose();
             return false;
         }
 
@@ -179,8 +183,9 @@ namespace AssetStudio.Avalonia
             }
         }
 
-        private bool TryPresentVulkanZeroCopyFrame(in VulkanZeroCopyFramePacket packet)
+        private bool TryPresentVulkanZeroCopyFrame(in VulkanZeroCopyFramePacket packet, out bool packetDiscarded)
         {
+            packetDiscarded = false;
             if (!packet.IsZeroCopy || packet.GenerationId == 0 || !SupportsZeroCopyVulkanInterop ||
                 _vulkanGlZeroCopyInterop is not { } interop || _vulkanConsumerCompleteCallback is not { } complete ||
                 !IsRequestedVulkanSize(packet))
@@ -209,11 +214,15 @@ namespace AssetStudio.Avalonia
                 _vulkanFenceConsumerCallback?.Invoke(packet) != true)
             {
                 _vulkanZeroCopyFallbackReason = "Vulkan presentation did not complete before the viewport deadline.";
+                _vulkanDiscardCallback?.Invoke(packet);
+                packetDiscarded = true;
                 return false;
             }
             if (!packet.UsesExternalSemaphores && surface.HasExternalSemaphores)
             {
                 _vulkanZeroCopyFallbackReason = "The Vulkan frame did not signal the imported OpenGL semaphore.";
+                _vulkanDiscardCallback?.Invoke(packet);
+                packetDiscarded = true;
                 return false;
             }
 

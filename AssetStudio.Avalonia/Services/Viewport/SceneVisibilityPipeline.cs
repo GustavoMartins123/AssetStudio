@@ -60,6 +60,11 @@ internal sealed class SceneVisibilityPipeline
         _scratch.Reset(releaseBuffer);
         Visible.Clear();
         Occluded.Clear();
+        if (releaseBuffer)
+        {
+            Visible.TrimExcess();
+            Occluded.TrimExcess();
+        }
     }
 
     internal (int Frustum, int Filter, int Lod) Cull(

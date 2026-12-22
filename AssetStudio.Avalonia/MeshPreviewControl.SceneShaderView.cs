@@ -2190,7 +2190,11 @@ void main()
                 lock (scene3DUploadLock)
                 {
                     if (!ReferenceEquals(frame, pendingScene3DShaderFrame)) return false;
-                    if (TryPresentVulkanZeroCopyFrame(vulkanPacket)) return true;
+                    if (TryPresentVulkanZeroCopyFrame(vulkanPacket, out bool packetDiscarded)) return true;
+                    if (packetDiscarded && ReferenceEquals(frame, pendingScene3DShaderFrame))
+                    {
+                        pendingScene3DShaderFrame = null;
+                    }
                 }
                 if (VulkanZeroCopyUnavailableReason is { Length: > 0 } reason)
                     GpuErrorOccurred?.Invoke($"Vulkan zero-copy scene presentation failed: {reason}");
@@ -2619,6 +2623,7 @@ void main()
                 return true;
             }
 
+            bool createdVao = false;
             try
             {
                 string glslVersion = isGles ? "#version 300 es" : "#version 330 core";
@@ -2631,12 +2636,21 @@ void main()
                 uniformSceneShaderTransparentDepth = GL.GetUniformLocation(sceneShaderTransparentCompositeProgram, "uDepth");
                 sceneShaderUnifiedPresentProgram = CreateShaderProgram(glslVersion, precision, vsSceneShaderComposite, fsSceneShaderUnifiedPresent, nameof(sceneShaderUnifiedPresentProgram));
                 uniformSceneShaderUnifiedColor = GL.GetUniformLocation(sceneShaderUnifiedPresentProgram, "uColor");
-                sceneShaderCompositeVao = GL.GenVertexArray();
+                if (sceneShaderCompositeVao == 0)
+                {
+                    sceneShaderCompositeVao = GL.GenVertexArray();
+                    createdVao = true;
+                }
                 return true;
             }
             catch (Exception ex)
             {
                 sceneShaderCompositeFailed = true;
+                if (createdVao && sceneShaderCompositeVao != 0)
+                {
+                    GL.DeleteVertexArray(sceneShaderCompositeVao);
+                    sceneShaderCompositeVao = 0;
+                }
                 if (sceneShaderCompositeProgram != 0)
                 {
                     GL.DeleteProgram(sceneShaderCompositeProgram);

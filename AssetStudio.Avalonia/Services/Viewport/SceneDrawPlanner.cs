@@ -84,6 +84,8 @@ internal sealed class SceneDrawPlanner
     internal readonly List<SceneDrawSpan> DoubleSided = new();
     internal readonly List<SceneDrawSpan> Overlays = new();
 
+    private readonly List<SceneBatchKey> _staleBucketKeys = new();
+
     internal float[] InstanceData => _instances;
 
     internal void Clear(bool releaseBuffer)
@@ -94,7 +96,18 @@ internal sealed class SceneDrawPlanner
         Cullable.Clear();
         DoubleSided.Clear();
         Overlays.Clear();
-        if (releaseBuffer) _instances = Array.Empty<float>();
+        _staleBucketKeys.Clear();
+        if (releaseBuffer)
+        {
+            _instances = Array.Empty<float>();
+            _cullable.TrimExcess();
+            _doubleSided.TrimExcess();
+            _overlays.TrimExcess();
+            Cullable.TrimExcess();
+            DoubleSided.TrimExcess();
+            Overlays.TrimExcess();
+            _staleBucketKeys.TrimExcess();
+        }
     }
 
     internal (int Opaque, int Overlay) Build(
@@ -299,7 +312,28 @@ internal sealed class SceneDrawPlanner
         {
             Overlays.Sort(CompareSpanBackToFront);
         }
+        PruneEmptyBuckets(_cullable);
+        PruneEmptyBuckets(_doubleSided);
+        PruneEmptyBuckets(_overlays);
         return writeCursor;
+    }
+
+    private void PruneEmptyBuckets(Dictionary<SceneBatchKey, List<Scene3DRenderItem>> buckets)
+    {
+        if (buckets.Count == 0) return;
+        _staleBucketKeys.Clear();
+        foreach (var kvp in buckets)
+        {
+            if (kvp.Value.Count == 0)
+            {
+                _staleBucketKeys.Add(kvp.Key);
+            }
+        }
+        for (int i = 0; i < _staleBucketKeys.Count; i++)
+        {
+            buckets.Remove(_staleBucketKeys[i]);
+        }
+        _staleBucketKeys.Clear();
     }
 
     private void PackBucketsToSpans(

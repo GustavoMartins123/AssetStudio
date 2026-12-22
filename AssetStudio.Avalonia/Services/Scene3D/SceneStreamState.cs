@@ -80,6 +80,8 @@ internal sealed class SceneStreamState
         {
             private readonly CancellationTokenSource _cts = new();
             private readonly Action<bool> _notify;
+            private int _refs = 1;
+            private int _finished;
             internal Scene3DPreviewSnapshot Snapshot { get; }
             internal CancellationToken Token { get; }
 
@@ -90,16 +92,48 @@ internal sealed class SceneStreamState
                 _notify = notify;
             }
 
+            internal bool TryAddWorkerRef()
+            {
+                while (true)
+                {
+                    int current = Volatile.Read(ref _refs);
+                    if (current <= 0)
+                    {
+                        return false;
+                    }
+                    if (Interlocked.CompareExchange(ref _refs, current + 1, current) == current)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            internal void ReleaseWorkerRef()
+            {
+                if (Interlocked.Decrement(ref _refs) == 0)
+                {
+                    _cts.Dispose();
+                }
+            }
+
             internal void Finish(bool completed, bool superseded = false)
             {
+                if (Interlocked.Exchange(ref _finished, 1) != 0)
+                {
+                    return;
+                }
                 try
                 {
-                    if (!completed) _cts.Cancel();
+                    if (!completed)
+                    {
+                        try { _cts.Cancel(); }
+                        catch (ObjectDisposedException) { }
+                    }
                 }
                 finally
                 {
-                    _cts.Dispose();
                     if (!superseded) _notify(completed);
+                    ReleaseWorkerRef();
                 }
             }
         }

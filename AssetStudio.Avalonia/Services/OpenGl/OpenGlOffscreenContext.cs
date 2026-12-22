@@ -118,6 +118,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
     internal sealed class Viewport : IDisposable
     {
         private Func<IPlatformContext>? _create;
+        private int _activeCreateCount;
         private readonly object _sync = new();
         internal readonly GlSyncCommands Gl;
 
@@ -160,18 +161,42 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
         internal OpenGlOffscreenContext CreateShared()
         {
-            IPlatformContext platform;
+            Func<IPlatformContext>? create;
             lock (_sync)
             {
                 ObjectDisposedException.ThrowIf(_create == null, this);
-                platform = _create();
+                create = _create;
+                _activeCreateCount++;
             }
-            return Initialize(platform);
+
+            try
+            {
+                IPlatformContext platform = create();
+                return Initialize(platform);
+            }
+            finally
+            {
+                lock (_sync)
+                {
+                    _activeCreateCount--;
+                    if (_activeCreateCount == 0)
+                    {
+                        Monitor.PulseAll(_sync);
+                    }
+                }
+            }
         }
 
         public void Dispose()
         {
-            lock (_sync) Volatile.Write(ref _create, null);
+            lock (_sync)
+            {
+                Volatile.Write(ref _create, null);
+                while (_activeCreateCount > 0)
+                {
+                    Monitor.Wait(_sync);
+                }
+            }
         }
 
         [DllImport("libGL.so.1", EntryPoint = "glXGetCurrentContext")]
@@ -324,6 +349,10 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             if (_disposed)
             {
                 return;
+            }
+            if (_scopeDepth > 0)
+            {
+                AssetStudio.Logger.Warning($"OpenGlOffscreenContext disposed while {_scopeDepth} context scope(s) are still active.");
             }
             _disposed = true;
             _platform.Dispose();
@@ -544,6 +573,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private readonly nint _surface;
         private readonly nint _context;
         private SavedEglState _savedState;
+        private bool _disposed;
 
         private readonly delegate* unmanaged<uint, int> _eglBindAPI;
         private readonly delegate* unmanaged<uint> _eglQueryAPI;
@@ -981,17 +1011,30 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
         public void Dispose()
         {
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+
             lock (s_eglLock)
             {
+                bool wasCurrent = _eglGetCurrentContext() == _context;
+                var saved = _savedState;
+                _savedState = default;
                 uint prevApi = _eglQueryAPI();
                 _eglBindAPI(EGL_OPENGL_API);
-                if (_eglGetCurrentContext() == _context)
+                if (wasCurrent)
                 {
                     _eglMakeCurrent(_display, 0, 0, 0);
                 }
                 if (_context != 0) _eglDestroyContext(_display, _context);
                 if (_surface != 0) _eglDestroySurface(_display, _surface);
-                if (prevApi != 0 && prevApi != EGL_NONE && prevApi != EGL_OPENGL_API)
+                if (wasCurrent && saved.Context != 0 && saved.Context != _context)
+                {
+                    RestoreEglState(saved, _eglBindAPI, _eglMakeCurrent);
+                }
+                else if (prevApi != 0 && prevApi != EGL_NONE && prevApi != EGL_OPENGL_API)
                 {
                     _eglBindAPI(prevApi);
                 }
@@ -1036,6 +1079,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         private readonly nuint _pbuffer;
         private readonly nint _context;
         private SavedGlxState _savedState;
+        private bool _disposed;
 
         private readonly delegate* unmanaged<nint, int> _xCloseDisplay;
         private readonly delegate* unmanaged<nint, nuint, void> _glXDestroyPbuffer;
@@ -1334,12 +1378,25 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
 
         public void Dispose()
         {
-            if (_glXGetCurrentContext() == _context)
+            if (_disposed)
+            {
+                return;
+            }
+            _disposed = true;
+
+            bool wasCurrent = _glXGetCurrentContext() == _context;
+            var saved = _savedState;
+            _savedState = default;
+            if (wasCurrent)
             {
                 _glXMakeContextCurrent(_display, 0, 0, 0);
             }
             if (_context != 0) _glXDestroyContext(_display, _context);
             if (_pbuffer != 0) _glXDestroyPbuffer(_display, _pbuffer);
+            if (wasCurrent && saved.Context != 0 && saved.Context != _context)
+            {
+                RestoreGlxState(saved, _glXMakeContextCurrent);
+            }
             if (_display != 0 && _xCloseDisplay != null) _xCloseDisplay(_display);
         }
     }
@@ -1723,6 +1780,167 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             return () => Create(context, pixelFormat);
         }
 
+        private sealed class WindowWorkItem
+        {
+            private int _state;
+            public readonly Func<nint> Action;
+            public readonly ManualResetEventSlim Done = new(false);
+            public nint Result;
+            public Exception? Error;
+
+            public WindowWorkItem(Func<nint> action) => Action = action;
+            public bool TryStart() => Interlocked.CompareExchange(ref _state, 1, 0) == 0;
+            public bool TryCancel() => Interlocked.CompareExchange(ref _state, 2, 0) == 0;
+        }
+
+        private const uint WM_APP_EXEC_WORK = 0x8001;
+        private static readonly object s_windowHostLock = new();
+        private static readonly System.Collections.Concurrent.ConcurrentQueue<WindowWorkItem> s_windowWork = new();
+        private static uint s_windowThreadId;
+        private static bool s_windowThreadStarted;
+
+        private static uint EnsureWindowHostThread()
+        {
+            lock (s_windowHostLock)
+            {
+                if (s_windowThreadStarted && s_windowThreadId != 0)
+                {
+                    return s_windowThreadId;
+                }
+
+                using var ready = new ManualResetEventSlim(false);
+                var thread = new Thread(() =>
+                {
+                    uint myThreadId = 0;
+                    try
+                    {
+                        PeekMessageW(out _, 0, 0, 0, 0);
+                        myThreadId = GetCurrentThreadId();
+                        s_windowThreadId = myThreadId;
+                        ready.Set();
+
+                        while (GetMessageW(out var msg, 0, 0, 0) > 0)
+                        {
+                            if (msg.Message == WM_APP_EXEC_WORK)
+                            {
+                                while (s_windowWork.TryDequeue(out var item))
+                                {
+                                    if (!item.TryStart())
+                                    {
+                                        continue;
+                                    }
+                                    try
+                                    {
+                                        item.Result = item.Action();
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        item.Error = ex;
+                                    }
+                                    finally
+                                    {
+                                        item.Done.Set();
+                                    }
+                                }
+                                continue;
+                            }
+
+                            TranslateMessage(ref msg);
+                            DispatchMessageW(ref msg);
+                        }
+                    }
+                    finally
+                    {
+                        lock (s_windowHostLock)
+                        {
+                            if (s_windowThreadId == myThreadId)
+                            {
+                                s_windowThreadId = 0;
+                                s_windowThreadStarted = false;
+                            }
+                        }
+                        ready.Set();
+                        while (s_windowWork.TryDequeue(out var pending))
+                        {
+                            if (pending.TryStart())
+                            {
+                                pending.Error = new InvalidOperationException("The offscreen WGL window thread exited.");
+                                pending.Done.Set();
+                            }
+                        }
+                    }
+                })
+                {
+                    IsBackground = true,
+                    Name = "WGL hidden window owner"
+                };
+                s_windowThreadStarted = true;
+                thread.Start();
+                ready.Wait();
+                return s_windowThreadId;
+            }
+        }
+
+        private static nint InvokeOnWindowThread(Func<nint> action, bool bestEffort = false)
+        {
+            uint threadId = EnsureWindowHostThread();
+            if (GetCurrentThreadId() == threadId)
+            {
+                return action();
+            }
+
+            var item = new WindowWorkItem(action);
+            s_windowWork.Enqueue(item);
+            if (!PostThreadMessageW(threadId, WM_APP_EXEC_WORK, 0, 0))
+            {
+                if (item.TryCancel())
+                {
+                    if (bestEffort)
+                    {
+                        AssetStudio.Logger.Warning("PostThreadMessageW failed while scheduling hidden WGL window cleanup.");
+                        return 0;
+                    }
+                    throw new InvalidOperationException("PostThreadMessageW failed for offscreen WGL window thread.");
+                }
+            }
+
+            item.Done.Wait();
+            if (item.Error != null)
+            {
+                if (bestEffort)
+                {
+                    AssetStudio.Logger.Warning($"Hidden WGL window action failed: {item.Error.Message}");
+                    return 0;
+                }
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(item.Error).Throw();
+            }
+
+            return item.Result;
+        }
+
+        private static void DestroyHiddenWindow(nint hwnd)
+        {
+            if (hwnd == 0)
+            {
+                return;
+            }
+
+            int lastError = 0;
+            nint ok = InvokeOnWindowThread(() =>
+            {
+                if (DestroyWindow(hwnd))
+                {
+                    return 1;
+                }
+                lastError = Marshal.GetLastWin32Error();
+                return 0;
+            }, bestEffort: true);
+            if (ok == 0)
+            {
+                AssetStudio.Logger.Warning($"DestroyWindow failed for offscreen WGL window 0x{hwnd:X} (win32={lastError}).");
+            }
+        }
+
         internal static WindowsWglContext Create(nint share = 0, int sharedPixelFormat = 0)
         {
             nint opengl32Lib;
@@ -1735,7 +1953,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 opengl32Lib = s_opengl32Lib;
             }
 
-            nint hwnd = CreateWindowExW(0, "STATIC", "", 0, 0, 0, 1, 1, 0, 0, 0, 0);
+            nint hwnd = InvokeOnWindowThread(() => CreateWindowExW(0, "STATIC", "", 0, 0, 0, 1, 1, 0, 0, 0, 0));
             if (hwnd == 0)
             {
                 throw new InvalidOperationException("CreateWindowExW failed for offscreen WGL context.");
@@ -1838,10 +2056,19 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 {
                     WglMakeCurrent(0, 0);
                 }
-                if (coreRc != 0) WglDeleteContext(coreRc);
-                if (bootstrapRc != 0) WglDeleteContext(bootstrapRc);
-                if (hdc != 0) ReleaseDC(hwnd, hdc);
-                if (hwnd != 0) DestroyWindow(hwnd);
+                if (coreRc != 0 && !WglDeleteContext(coreRc))
+                {
+                    AssetStudio.Logger.Warning($"wglDeleteContext failed during WGL initialization rollback (win32={Marshal.GetLastWin32Error()}).");
+                }
+                if (bootstrapRc != 0 && !WglDeleteContext(bootstrapRc))
+                {
+                    AssetStudio.Logger.Warning($"wglDeleteContext failed for bootstrap context during rollback (win32={Marshal.GetLastWin32Error()}).");
+                }
+                if (hdc != 0 && ReleaseDC(hwnd, hdc) == 0)
+                {
+                    AssetStudio.Logger.Warning($"ReleaseDC failed during WGL initialization rollback (win32={Marshal.GetLastWin32Error()}).");
+                }
+                if (hwnd != 0) DestroyHiddenWindow(hwnd);
                 if (saved.Hdc != 0 && saved.Hglrc != 0)
                 {
                     WglMakeCurrent(saved.Hdc, saved.Hglrc);
@@ -1921,14 +2148,70 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
                 return;
             }
             _disposed = true;
-            if (WglGetCurrentContext() == _hglrc)
+            bool wasCurrent = WglGetCurrentContext() == _hglrc;
+            var saved = _savedState;
+            _savedState = default;
+            if (wasCurrent)
             {
                 WglMakeCurrent(0, 0);
             }
-            if (_hglrc != 0) WglDeleteContext(_hglrc);
-            if (_hdc != 0) ReleaseDC(_hwnd, _hdc);
-            if (_hwnd != 0) DestroyWindow(_hwnd);
+            if (_hglrc != 0 && !WglDeleteContext(_hglrc))
+            {
+                AssetStudio.Logger.Warning($"wglDeleteContext failed for offscreen WGL context (win32={Marshal.GetLastWin32Error()}).");
+            }
+            if (_hdc != 0 && ReleaseDC(_hwnd, _hdc) == 0)
+            {
+                AssetStudio.Logger.Warning($"ReleaseDC failed for offscreen WGL window (win32={Marshal.GetLastWin32Error()}).");
+            }
+            if (_hwnd != 0)
+            {
+                DestroyHiddenWindow(_hwnd);
+            }
+            if (wasCurrent && saved.Hdc != 0 && saved.Hglrc != 0 && saved.Hglrc != _hglrc)
+            {
+                WglMakeCurrent(saved.Hdc, saved.Hglrc);
+            }
         }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct Win32Msg
+        {
+            public nint Hwnd;
+            public uint Message;
+            public nuint WParam;
+            public nint LParam;
+            public uint Time;
+            public int PtX;
+            public int PtY;
+            public uint Private;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PeekMessageW(out Win32Msg msg, nint hwnd, uint msgFilterMin, uint msgFilterMax, uint removeMsg);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern int GetMessageW(out Win32Msg msg, nint hwnd, uint msgFilterMin, uint msgFilterMax);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool TranslateMessage(ref Win32Msg msg);
+
+        [DllImport("user32.dll", ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        private static extern nint DispatchMessageW(ref Win32Msg msg);
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostThreadMessageW(uint idThread, uint msg, nuint wParam, nint lParam);
 
         [StructLayout(LayoutKind.Sequential)]
         private struct PixelFormatDescriptor
@@ -1957,7 +2240,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
             uint exStyle, string className, string windowName, uint style,
             int x, int y, int width, int height, nint parent, nint menu, nint instance, nint param);
 
-        [DllImport("user32.dll", ExactSpelling = true)]
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool DestroyWindow(nint hwnd);
@@ -1966,7 +2249,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern nint GetDC(nint hwnd);
 
-        [DllImport("user32.dll", ExactSpelling = true)]
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int ReleaseDC(nint hwnd, nint hdc);
 
@@ -1992,7 +2275,7 @@ internal sealed unsafe class OpenGlOffscreenContext : IDisposable
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool WglMakeCurrent(nint hdc, nint hglrc);
 
-        [DllImport("opengl32.dll", EntryPoint = "wglDeleteContext", ExactSpelling = true)]
+        [DllImport("opengl32.dll", EntryPoint = "wglDeleteContext", ExactSpelling = true, SetLastError = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool WglDeleteContext(nint hglrc);
