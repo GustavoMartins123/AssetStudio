@@ -58,38 +58,96 @@ namespace AssetStudio.Indexing
             private readonly string _folderPath;
             private readonly string _projectSignature;
             private readonly string _dbPath;
+            private readonly object _stateLock = new();
             private long _projectId;
             private SqliteConnection? _stagedConnection;
             private bool _isCommitted;
             private bool _isAborted;
+            private bool _isAborting;
             private bool _isDisposed;
+            private bool _isCommitting;
+            private int _activeFlushCount;
+            private Task<bool>? _activeCommitTask;
+            private CancellationTokenSource? _commitCts;
 
-            private SqliteConnection GetOrOpenStagedConnectionLocked()
+            private SqliteConnection GetOrOpenStagedConnection()
             {
-                if (_stagedConnection == null)
+                lock (_stateLock)
                 {
-                    _stagedConnection = CreateConnectionByDbPath(_dbPath);
-                    SetSynchronousMode(_stagedConnection, "OFF");
-                    SetCacheSizeKiB(_stagedConnection, -131072);
+                    if (_stagedConnection != null)
+                    {
+                        return _stagedConnection;
+                    }
                 }
-                return _stagedConnection;
+
+                var opened = CreateConnectionByDbPath(_dbPath, pooling: false);
+                try
+                {
+                    SetSynchronousMode(opened, "OFF");
+                    SetCacheSizeKiB(opened, -131072);
+                }
+                catch
+                {
+                    RestoreAndDisposeConnection(opened);
+                    throw;
+                }
+
+                SqliteConnection? duplicate = null;
+                SqliteConnection active;
+                lock (_stateLock)
+                {
+                    if (_stagedConnection == null)
+                    {
+                        _stagedConnection = opened;
+                        active = opened;
+                    }
+                    else
+                    {
+                        duplicate = opened;
+                        active = _stagedConnection;
+                    }
+                }
+
+                if (duplicate != null)
+                {
+                    RestoreAndDisposeConnection(duplicate);
+                }
+
+                return active;
             }
 
-            private void CloseStagedConnectionLocked()
+            private void CloseStagedConnection()
             {
-                if (_stagedConnection != null)
+                SqliteConnection? conn;
+                lock (_stateLock)
                 {
-                    try
-                    {
-                        SetCacheSizeKiB(_stagedConnection, ConnectionCacheSizeKiB);
-                        SetSynchronousMode(_stagedConnection, "NORMAL");
-                    }
-                    catch
-                    {
-                        // Best-effort pragma restore before close.
-                    }
-                    try { _stagedConnection.Dispose(); } catch { }
+                    conn = _stagedConnection;
                     _stagedConnection = null;
+                }
+
+                if (conn != null)
+                {
+                    RestoreAndDisposeConnection(conn);
+                }
+            }
+
+            private static void RestoreAndDisposeConnection(SqliteConnection conn)
+            {
+                try
+                {
+                    SetCacheSizeKiB(conn, ConnectionCacheSizeKiB);
+                    SetSynchronousMode(conn, "NORMAL");
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    conn.Dispose();
+                }
+                catch
+                {
                 }
             }
 
@@ -164,8 +222,27 @@ namespace AssetStudio.Indexing
                 || StagedRigBoneHashesCount > 0
                 || StagedClipBoneHashesCount > 0;
 
-            public bool IsCommitted => _isCommitted;
-            public bool IsAborted => _isAborted;
+            public bool IsCommitted
+            {
+                get
+                {
+                    lock (_stateLock)
+                    {
+                        return _isCommitted;
+                    }
+                }
+            }
+
+            public bool IsAborted
+            {
+                get
+                {
+                    lock (_stateLock)
+                    {
+                        return _isAborted;
+                    }
+                }
+            }
 
             public void FlushBatch(SemanticAssetRelations? batch, bool clearBatch = true)
             {
@@ -207,7 +284,16 @@ namespace AssetStudio.Indexing
                 IReadOnlyList<SemanticCompositeAssetRelation>? compositeAssets = null,
                 IReadOnlyList<SemanticCompositeAssetPartRelation>? compositeAssetParts = null)
             {
-                EnsureActive();
+                lock (_stateLock)
+                {
+                    EnsureActiveLocked();
+                    if (_isCommitting)
+                    {
+                        throw new InvalidOperationException("Cannot flush batches while SemanticStagingSession commit is active.");
+                    }
+
+                    _activeFlushCount++;
+                }
 
                 var sourceFileCount = sourceFiles?.Count ?? 0;
                 var edgeCount = edges?.Count ?? 0;
@@ -223,126 +309,199 @@ namespace AssetStudio.Indexing
                 var rigHashCount = rigBoneHashes?.Count ?? 0;
                 var clipHashCount = clipBoneHashes?.Count ?? 0;
                 var batchTotal = sourceFileCount + edgeCount + groupCount + groupMeshCount + rendererCount + materialCount + textureCount + materialCacheCount + compositeCount + compositePartCount + animTargetCount + rigHashCount + clipHashCount;
-                if (batchTotal == 0)
+                try
                 {
-                    return;
+                    if (batchTotal == 0)
+                    {
+                        return;
+                    }
+
+                    using (AcquireDbWriteLock(_dbPath))
+                    {
+                        var conn = GetOrOpenStagedConnection();
+                        using var transaction = conn.BeginTransaction();
+                        if (sourceFiles != null && sourceFileCount > 0)
+                        {
+                            InsertStagedSourceFiles(conn, transaction, _projectId, sourceFiles);
+                        }
+                        if (edges != null && edgeCount > 0)
+                        {
+                            InsertStagedAssetEdges(conn, transaction, _projectId, edges);
+                        }
+                        if (modelGroups != null && groupCount > 0)
+                        {
+                            InsertStagedModelGroups(conn, transaction, _projectId, modelGroups);
+                        }
+                        if (modelGroupMeshes != null && groupMeshCount > 0)
+                        {
+                            InsertStagedModelGroupMeshes(conn, transaction, _projectId, modelGroupMeshes);
+                        }
+                        if (meshRenderers != null && rendererCount > 0)
+                        {
+                            InsertStagedMeshRenderers(conn, transaction, _projectId, meshRenderers);
+                        }
+                        if (meshMaterials != null && materialCount > 0)
+                        {
+                            InsertStagedMeshMaterials(conn, transaction, _projectId, meshMaterials);
+                        }
+                        if (materialTextures != null && textureCount > 0)
+                        {
+                            InsertStagedMaterialTextures(conn, transaction, _projectId, materialTextures);
+                        }
+                        if (materialCaches != null && materialCacheCount > 0)
+                        {
+                            InsertStagedMaterialCaches(conn, transaction, _projectId, materialCaches);
+                        }
+                        if (compositeAssets != null && compositeCount > 0)
+                        {
+                            InsertStagedCompositeAssets(conn, transaction, _projectId, compositeAssets);
+                        }
+                        if (compositeAssetParts != null && compositePartCount > 0)
+                        {
+                            InsertStagedCompositeAssetParts(conn, transaction, _projectId, compositeAssetParts);
+                        }
+                        if (animationClipTargets != null && animTargetCount > 0)
+                        {
+                            InsertStagedAnimationClipTargets(conn, transaction, _projectId, animationClipTargets);
+                        }
+                        if (rigBoneHashes != null && rigHashCount > 0)
+                        {
+                            InsertStagedRigBoneHashes(conn, transaction, _projectId, rigBoneHashes);
+                        }
+                        if (clipBoneHashes != null && clipHashCount > 0)
+                        {
+                            InsertStagedClipBoneHashes(conn, transaction, _projectId, clipBoneHashes);
+                        }
+                        transaction.Commit();
+                    }
+
+                    lock (_stateLock)
+                    {
+                        FlushCount++;
+                        StagedSourceFilesCount += sourceFileCount;
+                        StagedAssetEdgesCount += edgeCount;
+                        StagedModelGroupsCount += groupCount;
+                        StagedModelGroupMeshesCount += groupMeshCount;
+                        StagedMeshRenderersCount += rendererCount;
+                        StagedMeshMaterialsCount += materialCount;
+                        StagedMaterialTexturesCount += textureCount;
+                        StagedMaterialCachesCount += materialCacheCount;
+                        StagedCompositeAssetsCount += compositeCount;
+                        StagedCompositeAssetPartsCount += compositePartCount;
+                        StagedAnimationClipTargetsCount += animTargetCount;
+                        StagedRigBoneHashesCount += rigHashCount;
+                        StagedClipBoneHashesCount += clipHashCount;
+                    }
+
+                    if (clearLists)
+                    {
+                        ClearIfMutableCollection(sourceFiles);
+                        ClearIfMutableList(edges);
+                        ClearIfMutableList(modelGroups);
+                        ClearIfMutableList(modelGroupMeshes);
+                        ClearIfMutableList(meshRenderers);
+                        ClearIfMutableList(meshMaterials);
+                        ClearIfMutableList(materialTextures);
+                        ClearIfMutableList(materialCaches);
+                        ClearIfMutableList(compositeAssets);
+                        ClearIfMutableList(compositeAssetParts);
+                        ClearIfMutableList(animationClipTargets);
+                        ClearIfMutableList(rigBoneHashes);
+                        ClearIfMutableList(clipBoneHashes);
+                    }
                 }
-
-                using (AcquireDbWriteLock(_dbPath))
+                finally
                 {
-                    var conn = GetOrOpenStagedConnectionLocked();
-                    using var transaction = conn.BeginTransaction();
-                    if (sourceFiles != null && sourceFileCount > 0)
+                    lock (_stateLock)
                     {
-                        InsertStagedSourceFiles(conn, transaction, _projectId, sourceFiles);
+                        _activeFlushCount--;
+                        if (_activeFlushCount == 0)
+                        {
+                            Monitor.PulseAll(_stateLock);
+                        }
                     }
-                    if (edges != null && edgeCount > 0)
-                    {
-                        InsertStagedAssetEdges(conn, transaction, _projectId, edges);
-                    }
-                    if (modelGroups != null && groupCount > 0)
-                    {
-                        InsertStagedModelGroups(conn, transaction, _projectId, modelGroups);
-                    }
-                    if (modelGroupMeshes != null && groupMeshCount > 0)
-                    {
-                        InsertStagedModelGroupMeshes(conn, transaction, _projectId, modelGroupMeshes);
-                    }
-                    if (meshRenderers != null && rendererCount > 0)
-                    {
-                        InsertStagedMeshRenderers(conn, transaction, _projectId, meshRenderers);
-                    }
-                    if (meshMaterials != null && materialCount > 0)
-                    {
-                        InsertStagedMeshMaterials(conn, transaction, _projectId, meshMaterials);
-                    }
-                    if (materialTextures != null && textureCount > 0)
-                    {
-                        InsertStagedMaterialTextures(conn, transaction, _projectId, materialTextures);
-                    }
-                    if (materialCaches != null && materialCacheCount > 0)
-                    {
-                        InsertStagedMaterialCaches(conn, transaction, _projectId, materialCaches);
-                    }
-                    if (compositeAssets != null && compositeCount > 0)
-                    {
-                        InsertStagedCompositeAssets(conn, transaction, _projectId, compositeAssets);
-                    }
-                    if (compositeAssetParts != null && compositePartCount > 0)
-                    {
-                        InsertStagedCompositeAssetParts(conn, transaction, _projectId, compositeAssetParts);
-                    }
-                    if (animationClipTargets != null && animTargetCount > 0)
-                    {
-                        InsertStagedAnimationClipTargets(conn, transaction, _projectId, animationClipTargets);
-                    }
-                    if (rigBoneHashes != null && rigHashCount > 0)
-                    {
-                        InsertStagedRigBoneHashes(conn, transaction, _projectId, rigBoneHashes);
-                    }
-                    if (clipBoneHashes != null && clipHashCount > 0)
-                    {
-                        InsertStagedClipBoneHashes(conn, transaction, _projectId, clipBoneHashes);
-                    }
-                    transaction.Commit();
-                }
-
-                FlushCount++;
-                StagedSourceFilesCount += sourceFileCount;
-                StagedAssetEdgesCount += edgeCount;
-                StagedModelGroupsCount += groupCount;
-                StagedModelGroupMeshesCount += groupMeshCount;
-                StagedMeshRenderersCount += rendererCount;
-                StagedMeshMaterialsCount += materialCount;
-                StagedMaterialTexturesCount += textureCount;
-                StagedMaterialCachesCount += materialCacheCount;
-                StagedCompositeAssetsCount += compositeCount;
-                StagedCompositeAssetPartsCount += compositePartCount;
-                StagedAnimationClipTargetsCount += animTargetCount;
-                StagedRigBoneHashesCount += rigHashCount;
-                StagedClipBoneHashesCount += clipHashCount;
-
-                if (clearLists)
-                {
-                    ClearIfMutableCollection(sourceFiles);
-                    ClearIfMutableList(edges);
-                    ClearIfMutableList(modelGroups);
-                    ClearIfMutableList(modelGroupMeshes);
-                    ClearIfMutableList(meshRenderers);
-                    ClearIfMutableList(meshMaterials);
-                    ClearIfMutableList(materialTextures);
-                    ClearIfMutableList(materialCaches);
-                    ClearIfMutableList(compositeAssets);
-                    ClearIfMutableList(compositeAssetParts);
-                    ClearIfMutableList(animationClipTargets);
-                    ClearIfMutableList(rigBoneHashes);
-                    ClearIfMutableList(clipBoneHashes);
                 }
             }
 
             public Task<bool> CommitAsync(Action<int, int, string>? progress = null, CancellationToken cancellationToken = default, bool replaceExisting = true)
             {
-                EnsureActive();
-                cancellationToken.ThrowIfCancellationRequested();
-                return Task.Run(() => CommitCore(progress, replaceExisting, cancellationToken), cancellationToken);
+                CancellationTokenSource? linkedCts = null;
+                Task<bool> commitTask;
+                lock (_stateLock)
+                {
+                    EnsureActiveLocked();
+                    if (_isCommitting)
+                    {
+                        throw new InvalidOperationException("SemanticStagingSession commit is already in progress.");
+                    }
+                    if (_activeFlushCount > 0)
+                    {
+                        throw new InvalidOperationException("Cannot commit SemanticStagingSession while a flush is in progress.");
+                    }
+
+                    cancellationToken.ThrowIfCancellationRequested();
+                    linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                    _isCommitting = true;
+                    _commitCts = linkedCts;
+                    try
+                    {
+                        commitTask = Task.Run(() => CommitCore(progress, replaceExisting, linkedCts.Token, commitAlreadyReserved: true), CancellationToken.None);
+                        _activeCommitTask = commitTask;
+                    }
+                    catch
+                    {
+                        _isCommitting = false;
+                        _commitCts = null;
+                        _activeCommitTask = null;
+                        Monitor.PulseAll(_stateLock);
+                        linkedCts.Dispose();
+                        throw;
+                    }
+                }
+
+                return commitTask;
             }
 
             public bool Commit(Action<int, int, string>? progress = null, bool replaceExisting = true) =>
-                CommitCore(progress, replaceExisting, CancellationToken.None);
+                CommitCore(progress, replaceExisting, CancellationToken.None, commitAlreadyReserved: false);
 
-            private bool CommitCore(Action<int, int, string>? progress, bool replaceExisting, CancellationToken cancellationToken)
+            private bool CommitCore(Action<int, int, string>? progress, bool replaceExisting, CancellationToken cancellationToken, bool commitAlreadyReserved)
             {
-                EnsureActive();
-                cancellationToken.ThrowIfCancellationRequested();
-
-                if (!HasStagedRelations && StagedSourceFilesCount == 0)
+                if (!commitAlreadyReserved)
                 {
-                    Abort();
-                    return false;
+                    lock (_stateLock)
+                    {
+                        EnsureActiveLocked();
+                        if (_isCommitting)
+                        {
+                            throw new InvalidOperationException("SemanticStagingSession commit is already in progress.");
+                        }
+                        if (_activeFlushCount > 0)
+                        {
+                            throw new InvalidOperationException("Cannot commit SemanticStagingSession while a flush is in progress.");
+                        }
+
+                        _isCommitting = true;
+                    }
                 }
 
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (!HasStagedRelations && StagedSourceFilesCount == 0)
+                    {
+                        DropStagingTablesAndCloseConnection();
+                        lock (_stateLock)
+                        {
+                            if (!_isCommitted)
+                            {
+                                _isAborted = true;
+                            }
+                        }
+                        return false;
+                    }
+
                     // Full replace: 11 clear steps + 10 staged promotion steps + 1 pre-anim index build + 1 derived cache backfill
                     // + 4 animation promotion sub-steps + 1 post-anim index build + 1 staging cleanup = 29 steps
                     // Incremental merge: skips table clear and index drop/rebuild = 17 steps
@@ -354,7 +513,7 @@ namespace AssetStudio.Indexing
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         reporter.Report("Opening SQLite connection", force: true);
-                        var conn = GetOrOpenStagedConnectionLocked();
+                        var conn = GetOrOpenStagedConnection();
                         try
                         {
                             reporter.Report("Resolving project row", force: true);
@@ -367,7 +526,10 @@ namespace AssetStudio.Indexing
                                     DropSemanticStagingTables(conn, cleanupTx);
                                     cleanupTx.Commit();
                                 }
-                                _isAborted = true;
+                                lock (_stateLock)
+                                {
+                                    _isAborted = true;
+                                }
                                 return false;
                             }
 
@@ -380,71 +542,74 @@ namespace AssetStudio.Indexing
                             try
                             {
                                 using var transaction = conn.BeginTransaction();
-                            SaveProjectIndexingState(
-                                conn,
-                                transaction,
-                                projectId,
-                                "saving_connections",
-                                reporter.ProcessedWork,
-                                reporter.TotalWork,
-                                "Preparing staged semantic relation commit",
-                                completed: false);
+                                SaveProjectIndexingState(
+                                    conn,
+                                    transaction,
+                                    projectId,
+                                    "saving_connections",
+                                    reporter.ProcessedWork,
+                                    reporter.TotalWork,
+                                    "Preparing staged semantic relation commit",
+                                    completed: false);
 
-                            cancellationToken.ThrowIfCancellationRequested();
-                            if (replaceExisting)
-                            {
-                                DropSemanticBulkSecondaryIndexes(conn, transaction);
                                 cancellationToken.ThrowIfCancellationRequested();
-                                ClearSemanticRelationTablesForProject(conn, transaction, projectId, reporter.Advance, createSecondaryIndexes: false);
+                                if (replaceExisting)
+                                {
+                                    DropSemanticBulkSecondaryIndexes(conn, transaction);
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    ClearSemanticRelationTablesForProject(conn, transaction, projectId, reporter.Advance, createSecondaryIndexes: false);
+                                }
+
+                                cancellationToken.ThrowIfCancellationRequested();
+                                PromoteStagedSemanticRelationsToLive(conn, transaction, projectId, reporter.Advance);
+
+                                if (replaceExisting)
+                                {
+                                    cancellationToken.ThrowIfCancellationRequested();
+                                    reporter.Report("Rebuilding remaining semantic relation indexes", force: true);
+                                    CreateSemanticBulkSecondaryIndexes(conn, transaction);
+                                    reporter.Advance("Rebuilt semantic relation indexes");
+                                }
+
+                                cancellationToken.ThrowIfCancellationRequested();
+                                DropSemanticStagingTables(conn, transaction);
+                                reporter.Advance("Cleaned semantic staging tables");
+
+                                cancellationToken.ThrowIfCancellationRequested();
+                                reporter.Report("Committing semantic relations", force: true);
+                                reporter.MarkCompleted("Semantic relations saved");
+                                SaveProjectIndexingState(
+                                    conn,
+                                    transaction,
+                                    projectId,
+                                    "connections_completed",
+                                    reporter.ProcessedWork,
+                                    reporter.TotalWork,
+                                    reporter.CurrentStage,
+                                    completed: true);
+                                transaction.Commit();
+                                lock (_stateLock)
+                                {
+                                    _isCommitted = true;
+                                }
+                            }
+                            finally
+                            {
+                                SetCacheSizeKiB(conn, ConnectionCacheSizeKiB);
+                                SetSynchronousMode(conn, "NORMAL");
                             }
 
-                            cancellationToken.ThrowIfCancellationRequested();
-                            PromoteStagedSemanticRelationsToLive(conn, transaction, projectId, reporter.Advance);
-
+                            _owner.NotifyDatabaseMutated(_dbPath);
                             if (replaceExisting)
                             {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                reporter.Report("Rebuilding remaining semantic relation indexes", force: true);
-                                CreateSemanticBulkSecondaryIndexes(conn, transaction);
-                                reporter.Advance("Rebuilt semantic relation indexes");
+                                reporter.Report("Analyzing SQLite statistics", force: true);
+                                TryAnalyzeSemanticTables(conn, "staged semantic relations");
                             }
-
-                            cancellationToken.ThrowIfCancellationRequested();
-                            DropSemanticStagingTables(conn, transaction);
-                            reporter.Advance("Cleaned semantic staging tables");
-
-                            cancellationToken.ThrowIfCancellationRequested();
-                            reporter.Report("Committing semantic relations", force: true);
-                            reporter.MarkCompleted("Semantic relations saved");
-                            SaveProjectIndexingState(
-                                conn,
-                                transaction,
-                                projectId,
-                                "connections_completed",
-                                reporter.ProcessedWork,
-                                reporter.TotalWork,
-                                reporter.CurrentStage,
-                                completed: true);
-                            transaction.Commit();
-                            _isCommitted = true;
-                        }
-                        finally
-                        {
-                            SetCacheSizeKiB(conn, ConnectionCacheSizeKiB);
-                            SetSynchronousMode(conn, "NORMAL");
-                        }
-
-                        _owner.NotifyDatabaseMutated(_dbPath);
-                        if (replaceExisting)
-                        {
-                            reporter.Report("Analyzing SQLite statistics", force: true);
-                            TryAnalyzeSemanticTables(conn, "staged semantic relations");
-                        }
-                        else
-                        {
-                            TryOptimizeDatabase(conn, "incremental semantic relations");
-                        }
-                        _owner.InvalidateReadConnectionPool(_dbPath);
+                            else
+                            {
+                                TryOptimizeDatabase(conn, "incremental semantic relations");
+                            }
+                            _owner.InvalidateReadConnectionPool(_dbPath);
                             reporter.Report("Checkpointing SQLite WAL", force: true);
                             TryCheckpointWal(conn, "staged semantic relations");
                             reporter.Report("Semantic relations saved", force: true);
@@ -452,7 +617,7 @@ namespace AssetStudio.Indexing
                         }
                         finally
                         {
-                            CloseStagedConnectionLocked();
+                            CloseStagedConnection();
                         }
                     }
                 }
@@ -465,16 +630,24 @@ namespace AssetStudio.Indexing
                     Logger.Warning($"Failed to commit staged semantic asset relations: {ex.Message}");
                     return false;
                 }
+                finally
+                {
+                    CancellationTokenSource? ctsToDispose;
+                    lock (_stateLock)
+                    {
+                        _isCommitting = false;
+                        _activeCommitTask = null;
+                        ctsToDispose = _commitCts;
+                        _commitCts = null;
+                        Monitor.PulseAll(_stateLock);
+                    }
+
+                    ctsToDispose?.Dispose();
+                }
             }
 
-            public void Abort()
+            private void DropStagingTablesAndCloseConnection()
             {
-                if (_isCommitted || _isAborted)
-                {
-                    return;
-                }
-
-                _isAborted = true;
                 try
                 {
                     using (AcquireDbWriteLock(_dbPath))
@@ -486,14 +659,14 @@ namespace AssetStudio.Indexing
                                 return;
                             }
 
-                            var conn = GetOrOpenStagedConnectionLocked();
+                            var conn = GetOrOpenStagedConnection();
                             using var transaction = conn.BeginTransaction();
                             DropSemanticStagingTables(conn, transaction);
                             transaction.Commit();
                         }
                         finally
                         {
-                            CloseStagedConnectionLocked();
+                            CloseStagedConnection();
                         }
                     }
                 }
@@ -503,28 +676,117 @@ namespace AssetStudio.Indexing
                 }
             }
 
-            public void Dispose()
+            public void Abort()
             {
-                if (_isDisposed)
+                Task<bool>? activeCommit;
+                lock (_stateLock)
                 {
-                    return;
+                    if (_isCommitted || _isAborted)
+                    {
+                        while (_isAborting)
+                        {
+                            Monitor.Wait(_stateLock);
+                        }
+                        return;
+                    }
+
+                    activeCommit = _activeCommitTask;
+                    if (_isCommitting)
+                    {
+                        try
+                        {
+                            _commitCts?.Cancel();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                        }
+                    }
                 }
 
-                _isDisposed = true;
-                if (!_isCommitted && !_isAborted)
+                if (activeCommit != null)
+                {
+                    try
+                    {
+                        activeCommit.GetAwaiter().GetResult();
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (AggregateException)
+                    {
+                    }
+                }
+
+                lock (_stateLock)
+                {
+                    while (_isCommitting || _activeFlushCount > 0 || _isAborting)
+                    {
+                        Monitor.Wait(_stateLock);
+                    }
+
+                    if (_isCommitted || _isAborted)
+                    {
+                        return;
+                    }
+
+                    _isAborting = true;
+                }
+
+                try
+                {
+                    DropStagingTablesAndCloseConnection();
+                }
+                finally
+                {
+                    lock (_stateLock)
+                    {
+                        _isAborting = false;
+                        _isAborted = true;
+                        Monitor.PulseAll(_stateLock);
+                    }
+                }
+            }
+
+            public void Dispose()
+            {
+                bool shouldAbort;
+                lock (_stateLock)
+                {
+                    if (_isDisposed)
+                    {
+                        while (_isCommitting || _activeFlushCount > 0 || _isAborting)
+                        {
+                            Monitor.Wait(_stateLock);
+                        }
+                        return;
+                    }
+
+                    _isDisposed = true;
+                    shouldAbort = !_isCommitted && !_isAborted;
+                }
+
+                if (shouldAbort)
                 {
                     Abort();
                 }
                 else
                 {
+                    lock (_stateLock)
+                    {
+                        while (_isCommitting || _activeFlushCount > 0 || _isAborting)
+                        {
+                            Monitor.Wait(_stateLock);
+                        }
+                    }
+
                     using (AcquireDbWriteLock(_dbPath))
                     {
-                        CloseStagedConnectionLocked();
+                        CloseStagedConnection();
                     }
                 }
             }
 
-            private void EnsureActive()
+            private void EnsureActiveLocked()
             {
                 if (_isCommitted)
                 {
@@ -3648,6 +3910,7 @@ namespace AssetStudio.Indexing
         internal void EnqueueLazySemanticUpsert(string folderPath, string signature, SemanticAssetRelations? delta)
         {
             if (Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _bgWriterStopped) != 0
                 || delta == null
                 || !delta.HasRelations
                 || string.IsNullOrWhiteSpace(folderPath)
@@ -3659,7 +3922,7 @@ namespace AssetStudio.Indexing
             var key = $"{NormalizeProjectPathForCache(folderPath)}\u001f{signature}";
             lock (_bgWriteLock)
             {
-                if (Volatile.Read(ref _disposed) != 0)
+                if (Volatile.Read(ref _disposed) != 0 || Volatile.Read(ref _bgWriterStopped) != 0)
                 {
                     return;
                 }
@@ -3691,9 +3954,14 @@ namespace AssetStudio.Indexing
             string folderPath,
             string signature,
             SemanticAssetRelations? delta,
-            bool waitForLock = true)
+            bool waitForLock = true,
+            CancellationToken cancellationToken = default,
+            bool ensureInitialized = true)
         {
-            if (delta == null
+            if (Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _bgWriterStopped) != 0
+                || cancellationToken.IsCancellationRequested
+                || delta == null
                 || !delta.HasRelations
                 || string.IsNullOrWhiteSpace(folderPath)
                 || string.IsNullOrWhiteSpace(signature))
@@ -3701,8 +3969,22 @@ namespace AssetStudio.Indexing
                 return false;
             }
 
-            EnsureInitialized(folderPath);
             var dbPath = GetDbPath(folderPath);
+            if (ensureInitialized)
+            {
+                EnsureInitialized(folderPath);
+            }
+            else if (!_initializedDbs.ContainsKey(dbPath) || !File.Exists(dbPath))
+            {
+                return true;
+            }
+
+            if (Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _bgWriterStopped) != 0
+                || cancellationToken.IsCancellationRequested)
+            {
+                return true;
+            }
             IDisposable? writeLease = null;
             try
             {
@@ -4139,7 +4421,10 @@ namespace AssetStudio.Indexing
 
         private void EnsureBackgroundWriterRunningLocked()
         {
-            if (_bgWriterActive || Volatile.Read(ref _disposed) != 0)
+            if (_bgWriterActive
+                || Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _bgWriterStopped) != 0
+                || _bgWriterCts.IsCancellationRequested)
             {
                 return;
             }
@@ -4149,23 +4434,38 @@ namespace AssetStudio.Indexing
             {
                 _bgWriterIdleEvent.Reset();
             }
-            _bgWriterTask = Task.Run(DrainBackgroundWritesLoopAsync);
+
+            var ct = _bgWriterCts.Token;
+            _bgWriterTask = Task.Run(() => DrainBackgroundWritesLoopAsync(ct), CancellationToken.None);
             AsyncTaskObserver.Observe(_bgWriterTask, "SQLiteProjectIndexCache.DrainBackgroundWritesLoopAsync");
         }
 
-        private async Task DrainBackgroundWritesLoopAsync()
+        private async Task DrainBackgroundWritesLoopAsync(CancellationToken cancellationToken)
         {
             var busyRetries = 0;
             const int maxBusyRetries = 40;
             try
             {
-                while (Volatile.Read(ref _disposed) == 0)
+                while (Volatile.Read(ref _disposed) == 0
+                    && Volatile.Read(ref _bgWriterStopped) == 0
+                    && !cancellationToken.IsCancellationRequested)
                 {
                     PendingLazySemanticWrite? semanticWork = null;
                     PendingPreviewCacheWrite? previewWork = null;
 
                     lock (_bgWriteLock)
                     {
+                        if (Volatile.Read(ref _disposed) != 0
+                            || Volatile.Read(ref _bgWriterStopped) != 0
+                            || cancellationToken.IsCancellationRequested)
+                        {
+                            _pendingLazySemanticWrites.Clear();
+                            _pendingLazySemanticWritesByKey.Clear();
+                            _pendingPreviewCacheWrites.Clear();
+                            _pendingPreviewCacheWritesByKey.Clear();
+                            return;
+                        }
+
                         if (_pendingLazySemanticWrites.Count > 0)
                         {
                             var head = _pendingLazySemanticWrites.Dequeue();
@@ -4193,36 +4493,53 @@ namespace AssetStudio.Indexing
                         }
                     }
 
+                    if (Volatile.Read(ref _disposed) != 0
+                        || Volatile.Read(ref _bgWriterStopped) != 0
+                        || cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
                     if (semanticWork != null)
                     {
                         var completed = TryUpsertMaterialAndMeshCache(
                             semanticWork.FolderPath,
                             semanticWork.Signature,
                             semanticWork.Delta,
-                            waitForLock: false);
+                            waitForLock: false,
+                            cancellationToken: cancellationToken,
+                            ensureInitialized: false);
                         if (!completed)
                         {
                             busyRetries++;
-                            if (busyRetries < maxBusyRetries && Volatile.Read(ref _disposed) == 0)
+                            if (busyRetries < maxBusyRetries
+                                && Volatile.Read(ref _disposed) == 0
+                                && Volatile.Read(ref _bgWriterStopped) == 0
+                                && !cancellationToken.IsCancellationRequested)
                             {
                                 lock (_bgWriteLock)
                                 {
-                                    if (!_pendingLazySemanticWritesByKey.TryGetValue(semanticWork.Key, out var newer))
+                                    if (Volatile.Read(ref _disposed) == 0
+                                        && Volatile.Read(ref _bgWriterStopped) == 0
+                                        && !cancellationToken.IsCancellationRequested)
                                     {
-                                        _pendingLazySemanticWrites.Enqueue(semanticWork);
-                                        _pendingLazySemanticWritesByKey[semanticWork.Key] = semanticWork;
-                                    }
-                                    else
-                                    {
-                                        var combined = new SemanticAssetRelations();
-                                        combined.Merge(semanticWork.Delta);
-                                        combined.Merge(newer.Delta);
-                                        _pendingLazySemanticWritesByKey[semanticWork.Key] =
-                                            new PendingLazySemanticWrite(semanticWork.Key, semanticWork.FolderPath, semanticWork.Signature, combined);
+                                        if (!_pendingLazySemanticWritesByKey.TryGetValue(semanticWork.Key, out var newer))
+                                        {
+                                            _pendingLazySemanticWrites.Enqueue(semanticWork);
+                                            _pendingLazySemanticWritesByKey[semanticWork.Key] = semanticWork;
+                                        }
+                                        else
+                                        {
+                                            var combined = new SemanticAssetRelations();
+                                            combined.Merge(semanticWork.Delta);
+                                            combined.Merge(newer.Delta);
+                                            _pendingLazySemanticWritesByKey[semanticWork.Key] =
+                                                new PendingLazySemanticWrite(semanticWork.Key, semanticWork.FolderPath, semanticWork.Signature, combined);
+                                        }
                                     }
                                 }
 
-                                await Task.Delay(50).ConfigureAwait(false);
+                                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
                                 continue;
                             }
                         }
@@ -4233,15 +4550,28 @@ namespace AssetStudio.Indexing
                     }
                     else if (previewWork != null)
                     {
+                        var previewDbPath = GetDbPath(previewWork.FolderPath);
+                        if (!_initializedDbs.ContainsKey(previewDbPath) || !File.Exists(previewDbPath))
+                        {
+                            busyRetries = 0;
+                            continue;
+                        }
+
                         var completed = TrySavePreviewCachePayloadNonBlocking(previewWork);
                         if (!completed)
                         {
                             busyRetries++;
-                            if (busyRetries < maxBusyRetries && Volatile.Read(ref _disposed) == 0)
+                            if (busyRetries < maxBusyRetries
+                                && Volatile.Read(ref _disposed) == 0
+                                && Volatile.Read(ref _bgWriterStopped) == 0
+                                && !cancellationToken.IsCancellationRequested)
                             {
                                 lock (_bgWriteLock)
                                 {
-                                    if (!_pendingPreviewCacheWritesByKey.ContainsKey(previewWork.Key)
+                                    if (Volatile.Read(ref _disposed) == 0
+                                        && Volatile.Read(ref _bgWriterStopped) == 0
+                                        && !cancellationToken.IsCancellationRequested
+                                        && !_pendingPreviewCacheWritesByKey.ContainsKey(previewWork.Key)
                                         && _pendingPreviewCacheWrites.Count < MaxPendingPreviewCacheWrites)
                                     {
                                         _pendingPreviewCacheWrites.Enqueue(previewWork);
@@ -4249,7 +4579,7 @@ namespace AssetStudio.Indexing
                                     }
                                 }
 
-                                await Task.Delay(50).ConfigureAwait(false);
+                                await Task.Delay(50, cancellationToken).ConfigureAwait(false);
                                 continue;
                             }
                         }
@@ -4260,30 +4590,22 @@ namespace AssetStudio.Indexing
                     }
                 }
             }
+            catch (OperationCanceledException)
+            {
+            }
             catch (Exception ex)
             {
                 Logger.Warning($"Background SQLite cache writer stopped: {ex.Message}");
             }
             finally
             {
-                bool disposeEventNow = false;
                 lock (_bgWriteLock)
                 {
                     _bgWriterActive = false;
                     if (!_bgWriterIdleEventDisposed)
                     {
                         _bgWriterIdleEvent.Set();
-                        if (Volatile.Read(ref _disposed) != 0)
-                        {
-                            _bgWriterIdleEventDisposed = true;
-                            disposeEventNow = true;
-                        }
                     }
-                }
-
-                if (disposeEventNow)
-                {
-                    _bgWriterIdleEvent.Dispose();
                 }
             }
         }

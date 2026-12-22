@@ -727,6 +727,19 @@ namespace AssetStudio.Indexing
 
         private bool TrySavePreviewCachePayloadNonBlocking(PendingPreviewCacheWrite item)
         {
+            if (Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _bgWriterStopped) != 0
+                || string.IsNullOrWhiteSpace(item.FolderPath))
+            {
+                return true;
+            }
+
+            var dbPath = GetDbPath(item.FolderPath);
+            if (!_initializedDbs.ContainsKey(dbPath) || !File.Exists(dbPath))
+            {
+                return true;
+            }
+
             var effectiveHash = string.IsNullOrWhiteSpace(item.PayloadHash)
                 ? Convert.ToHexStringLower(SHA256.HashData(item.PayloadBytes))
                 : item.PayloadHash;
@@ -762,61 +775,81 @@ namespace AssetStudio.Indexing
                     payloadCompression: compression,
                     byteSize: storedBytes.LongLength,
                     uncompressedByteSize: uncompressedByteSize,
-                    lockTimeout: TimeSpan.Zero);
+                    lockTimeout: TimeSpan.Zero,
+                    ensureInitialized: false);
             }
 
-            var targetFilePath = string.IsNullOrWhiteSpace(item.ExternalFilePathFallback)
-                ? GetDefaultExternalPreviewPayloadPath(item.FolderPath, effectiveHash, item.PreviewKind)
-                : item.ExternalFilePathFallback;
+            string targetFilePath;
+            bool isDefaultExternalPath;
+            if (string.IsNullOrWhiteSpace(item.ExternalFilePathFallback))
+            {
+                isDefaultExternalPath = true;
+                targetFilePath = GetDefaultExternalPreviewPayloadPath(item.FolderPath, effectiveHash, item.PreviewKind);
+            }
+            else
+            {
+                isDefaultExternalPath = false;
+                targetFilePath = item.ExternalFilePathFallback;
+            }
+            var tempPath = targetFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
 
             try
             {
-                var directory = Path.GetDirectoryName(targetFilePath);
-                if (!string.IsNullOrWhiteSpace(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
-
-                var tempPath = targetFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    File.WriteAllBytes(tempPath, item.PayloadBytes);
-                    File.Move(tempPath, targetFilePath, overwrite: true);
-                }
-                finally
-                {
-                    try
+                    var directory = Path.GetDirectoryName(targetFilePath);
+                    if (!string.IsNullOrWhiteSpace(directory))
                     {
-                        if (File.Exists(tempPath))
-                        {
-                            File.Delete(tempPath);
-                        }
+                        Directory.CreateDirectory(directory);
                     }
-                    catch
-                    {
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.Warning($"Failed to write external preview cache payload file '{targetFilePath}': {ex.Message}");
-                return true;
-            }
 
-            return TryUpsertPreviewCacheEntryCore(
-                item.FolderPath,
-                item.Signature,
-                item.AssetUniqueId,
-                item.PreviewKind,
-                item.AlgorithmVersion,
-                item.Parameters,
-                effectiveHash,
-                payloadPath: targetFilePath,
-                payloadBlob: null,
-                payloadCompression: PreviewPayloadCompressionNone,
-                byteSize: uncompressedByteSize,
-                uncompressedByteSize: uncompressedByteSize,
-                lockTimeout: TimeSpan.Zero);
+                    File.WriteAllBytes(tempPath, item.PayloadBytes);
+                }
+                catch (Exception ex)
+                {
+                    Logger.Warning($"Failed to write external preview cache payload file '{targetFilePath}': {ex.Message}");
+                    return true;
+                }
+
+                if (Volatile.Read(ref _disposed) != 0
+                    || Volatile.Read(ref _bgWriterStopped) != 0
+                    || !_initializedDbs.ContainsKey(dbPath)
+                    || !File.Exists(dbPath))
+                {
+                    return true;
+                }
+
+                return TryUpsertPreviewCacheEntryCore(
+                    item.FolderPath,
+                    item.Signature,
+                    item.AssetUniqueId,
+                    item.PreviewKind,
+                    item.AlgorithmVersion,
+                    item.Parameters,
+                    effectiveHash,
+                    payloadPath: targetFilePath,
+                    payloadBlob: null,
+                    payloadCompression: PreviewPayloadCompressionNone,
+                    byteSize: uncompressedByteSize,
+                    uncompressedByteSize: uncompressedByteSize,
+                    lockTimeout: TimeSpan.Zero,
+                    ensureInitialized: false,
+                    stagedTempPath: tempPath,
+                    allowOverwriteExternalPayload: !isDefaultExternalPath);
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                }
+            }
         }
 
         private static PreviewCacheEntry? QueryPreviewCacheEntry(
@@ -1102,10 +1135,24 @@ namespace AssetStudio.Indexing
             int payloadCompression,
             long byteSize,
             long uncompressedByteSize,
-            TimeSpan lockTimeout)
+            TimeSpan lockTimeout,
+            bool ensureInitialized = true,
+            string? stagedTempPath = null,
+            bool allowOverwriteExternalPayload = true)
         {
-            EnsureInitialized(folderPath);
             var dbPath = GetDbPath(folderPath);
+            if (ensureInitialized)
+            {
+                EnsureInitialized(folderPath);
+            }
+            else if (Volatile.Read(ref _disposed) != 0
+                || Volatile.Read(ref _bgWriterStopped) != 0
+                || !_initializedDbs.ContainsKey(dbPath)
+                || !File.Exists(dbPath))
+            {
+                return true;
+            }
+
             var nowUtc = NextMonotonicUtcTimestamp();
             List<string>? filesToDelete = null;
             IDisposable? writeLease = null;
@@ -1118,8 +1165,20 @@ namespace AssetStudio.Indexing
                     return false;
                 }
 
+                var createdTargetFile = false;
+                var transactionCommitted = false;
+
                 try
                 {
+                    if (!ensureInitialized
+                        && (Volatile.Read(ref _disposed) != 0
+                            || Volatile.Read(ref _bgWriterStopped) != 0
+                            || !_initializedDbs.ContainsKey(dbPath)
+                            || !File.Exists(dbPath)))
+                    {
+                        return true;
+                    }
+
                     using var conn = CreateConnectionByDbPath(dbPath);
                     using var transaction = conn.BeginTransaction();
                     EnsurePreviewCacheColumns(conn, transaction);
@@ -1132,6 +1191,36 @@ namespace AssetStudio.Indexing
                     }
 
                     CacheProjectId(dbPath, folderPath, signature, projectId.Value);
+
+                    if (!string.IsNullOrWhiteSpace(stagedTempPath))
+                    {
+                        if (!ensureInitialized
+                            && (Volatile.Read(ref _disposed) != 0
+                                || Volatile.Read(ref _bgWriterStopped) != 0
+                                || !_initializedDbs.ContainsKey(dbPath)
+                                || !File.Exists(dbPath)))
+                        {
+                            return true;
+                        }
+
+                        if (allowOverwriteExternalPayload)
+                        {
+                            var targetExisted = File.Exists(payloadPath);
+                            File.Move(stagedTempPath, payloadPath, overwrite: true);
+                            createdTargetFile = !targetExisted;
+                        }
+                        else if (!File.Exists(payloadPath))
+                        {
+                            try
+                            {
+                                File.Move(stagedTempPath, payloadPath, overwrite: false);
+                                createdTargetFile = true;
+                            }
+                            catch (IOException) when (File.Exists(payloadPath))
+                            {
+                            }
+                        }
+                    }
 
                     using (var cmd = conn.CreateCommand())
                     {
@@ -1209,9 +1298,24 @@ namespace AssetStudio.Indexing
                         out _);
 
                     transaction.Commit();
+                    transactionCommitted = true;
                 }
                 finally
                 {
+                    if (createdTargetFile && !transactionCommitted && !string.IsNullOrWhiteSpace(payloadPath))
+                    {
+                        try
+                        {
+                            if (File.Exists(payloadPath))
+                            {
+                                File.Delete(payloadPath);
+                            }
+                        }
+                        catch
+                        {
+                        }
+                    }
+
                     writeLease?.Dispose();
                     writeLease = null;
                 }
@@ -1225,6 +1329,13 @@ namespace AssetStudio.Indexing
             }
             catch (SqliteException ex) when (IsSqliteCorruptionException(ex))
             {
+                if (!ensureInitialized)
+                {
+                    RecordClassifiedException("PreviewCache", dbPath, ex);
+                    Logger.Warning($"Skipped preview cache recovery during non-blocking write: {ex.Message}");
+                    return true;
+                }
+
                 TryRecoverCorruptDatabase(dbPath, $"SQLite corruption while saving preview cache entry: {ex.Message}", ex);
                 EnsureInitializedByDbPath(dbPath);
                 return true;

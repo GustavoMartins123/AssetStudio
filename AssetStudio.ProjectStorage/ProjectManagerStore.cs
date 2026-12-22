@@ -137,7 +137,7 @@ public sealed class ProjectRemovalCleanup
     public IReadOnlyList<string> StoredIconPaths { get; init; } = Array.Empty<string>();
 }
 
-public sealed class ProjectManagerStore
+public sealed class ProjectManagerStore : IDisposable
 {
     private const string AppSettingsJsonKey = "app_settings_json";
     private const string ProjectAnalysisJsonKey = "project_analysis_json";
@@ -163,6 +163,7 @@ public sealed class ProjectManagerStore
     private readonly ProjectAnalysisService _analysisService;
     private readonly object _initLock = new();
     private bool _initialized;
+    private int _disposed;
     private SqliteAtomicMigrationResult? _lastMigrationResult;
 
     public ProjectManagerStore()
@@ -244,12 +245,15 @@ public sealed class ProjectManagerStore
 
     public void PrepareForApplicationShutdown()
     {
-        try
+        if (Volatile.Read(ref _disposed) == 0 && (Volatile.Read(ref _initialized) || File.Exists(_dbPath)))
         {
-            EnsureInitialized();
-        }
-        catch
-        {
+            try
+            {
+                EnsureInitialized();
+            }
+            catch
+            {
+            }
         }
 
         try
@@ -260,7 +264,68 @@ public sealed class ProjectManagerStore
         {
         }
 
-        SqliteAtomicMigrationRunner.CheckpointWalAndClearPools(_dbPath, busyTimeoutSeconds: 5);
+        CheckpointWalAndClearPoolForDb(_dbPath, busyTimeoutSeconds: 5);
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        PrepareForApplicationShutdown();
+        try
+        {
+            _indexCache.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private static void CheckpointWalAndClearPoolForDb(string dbPath, int busyTimeoutSeconds = 5)
+    {
+        if (string.IsNullOrWhiteSpace(dbPath))
+        {
+            return;
+        }
+
+        var fullPath = Path.GetFullPath(dbPath);
+        if (File.Exists(fullPath))
+        {
+            try
+            {
+                var csb = new SqliteConnectionStringBuilder
+                {
+                    DataSource = fullPath,
+                    Mode = SqliteOpenMode.ReadWrite,
+                    Pooling = false,
+                    DefaultTimeout = busyTimeoutSeconds
+                };
+                using var conn = new SqliteConnection(csb.ToString());
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                cmd.ExecuteNonQuery();
+            }
+            catch
+            {
+            }
+        }
+
+        try
+        {
+            using var pooledConn = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = fullPath,
+                Pooling = true
+            }.ToString());
+            SqliteConnection.ClearPool(pooledConn);
+        }
+        catch
+        {
+        }
     }
 
     public string DatabasePath => _dbPath;
@@ -272,7 +337,12 @@ public sealed class ProjectManagerStore
         {
             EnsureInitialized();
         }
-        var conn = new SqliteConnection($"Data Source={_dbPath}");
+        var csb = new SqliteConnectionStringBuilder
+        {
+            DataSource = _dbPath,
+            Pooling = false
+        };
+        var conn = new SqliteConnection(csb.ToString());
         conn.Open();
         using var pragma = conn.CreateCommand();
         pragma.CommandText = "PRAGMA foreign_keys = ON;";

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using static AssetStudio.Modding.ProjectCacheStorage;
 using PreviewImageLimiter = AssetStudio.Modding.ProjectLoadingService.PreviewImageLimiter;
@@ -11,9 +12,25 @@ namespace AssetStudio.Modding
 {
     internal static class ProjectPreviewCache
     {
+        private sealed class ProjectEncodeState
+        {
+            public ProjectEncodeState(string projectKey)
+            {
+                ProjectKey = projectKey;
+            }
+
+            public string ProjectKey { get; }
+            public CancellationTokenSource Cts { get; } = new();
+            public int PendingCount;
+            public int InFlightCount;
+            public bool Cancelled;
+            public bool CtsDisposed;
+        }
+
         private sealed class PendingTextureEncode
         {
             public PendingTextureEncode(
+                ProjectEncodeState projectState,
                 SQLiteProjectIndexCache sqliteCache,
                 string folderPath,
                 string signature,
@@ -23,6 +40,7 @@ namespace AssetStudio.Modding
                 string parameters,
                 SkiaSharp.SKBitmap snapshot)
             {
+                ProjectState = projectState;
                 SqliteCache = sqliteCache;
                 FolderPath = folderPath;
                 Signature = signature;
@@ -33,6 +51,7 @@ namespace AssetStudio.Modding
                 Snapshot = snapshot;
             }
 
+            public ProjectEncodeState ProjectState { get; }
             public SQLiteProjectIndexCache SqliteCache { get; }
             public string FolderPath { get; }
             public string Signature { get; }
@@ -43,22 +62,237 @@ namespace AssetStudio.Modding
             public SkiaSharp.SKBitmap Snapshot { get; }
         }
 
+        private static readonly StringComparer ProjectKeyComparer =
+            OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
         private static readonly object EncodeQueueLock = new();
         private static readonly Queue<string> EncodeOrder = new();
         private static readonly Dictionary<string, PendingTextureEncode> EncodeByKey = new(StringComparer.Ordinal);
+        private static readonly Dictionary<string, ProjectEncodeState> ProjectStates = new(ProjectKeyComparer);
+        private static readonly List<ProjectEncodeState> DrainingStates = new();
         private static readonly int MaxEncodeWorkers = Math.Max(1, Environment.ProcessorCount / 2);
         private static int ActiveEncodeWorkers;
 
-        private static void EnqueueTextureEncode(PendingTextureEncode work)
+        private static string NormalizeProjectKey(string? folderPath)
         {
-            var dedupeKey = string.Concat(work.FolderPath, "\u001f", work.AssetId, "\u001f", work.CacheKind, "\u001f", work.AlgorithmVersion.ToString(CultureInfo.InvariantCulture), "\u001f", work.Parameters);
+            if (string.IsNullOrWhiteSpace(folderPath))
+            {
+                return string.Empty;
+            }
+
+            return SQLiteProjectIndexCache.NormalizeFolderPathKey(folderPath, OperatingSystem.IsLinux());
+        }
+
+        private static void DisposeProjectStateCtsIfUnused(ProjectEncodeState state)
+        {
+            if (!state.CtsDisposed && state.Cancelled && state.PendingCount == 0 && state.InFlightCount == 0)
+            {
+                state.CtsDisposed = true;
+                try
+                {
+                    state.Cts.Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        public static void CancelAndDrainForProject(string? folderPath)
+        {
+            var projectKey = NormalizeProjectKey(folderPath);
+            if (string.IsNullOrEmpty(projectKey))
+            {
+                return;
+            }
+
+            var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            var drainedSnapshots = new List<SkiaSharp.SKBitmap>();
+            ProjectEncodeState? removedState = null;
+
+            lock (EncodeQueueLock)
+            {
+                if (ProjectStates.Remove(projectKey, out removedState))
+                {
+                    removedState.Cancelled = true;
+                    try
+                    {
+                        removedState.Cts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+
+                    if (removedState.InFlightCount > 0)
+                    {
+                        DrainingStates.Add(removedState);
+                    }
+                }
+
+                if (EncodeByKey.Count > 0)
+                {
+                    var keysToRemove = new List<string>();
+                    foreach (var kvp in EncodeByKey)
+                    {
+                        var matches = removedState != null
+                            ? ReferenceEquals(kvp.Value.ProjectState, removedState)
+                            : string.Equals(kvp.Value.ProjectState.ProjectKey, projectKey, comparison);
+                        if (matches)
+                        {
+                            keysToRemove.Add(kvp.Key);
+                            drainedSnapshots.Add(kvp.Value.Snapshot);
+                            kvp.Value.ProjectState.PendingCount = Math.Max(0, kvp.Value.ProjectState.PendingCount - 1);
+                        }
+                    }
+
+                    for (var i = 0; i < keysToRemove.Count; i++)
+                    {
+                        EncodeByKey.Remove(keysToRemove[i]);
+                    }
+                }
+
+                while ((removedState != null && removedState.InFlightCount > 0)
+                    || HasDrainingStateForProjectLocked(projectKey, comparison))
+                {
+                    Monitor.Wait(EncodeQueueLock);
+                }
+
+                if (removedState != null)
+                {
+                    DrainingStates.Remove(removedState);
+                    DisposeProjectStateCtsIfUnused(removedState);
+                }
+            }
+
+            for (var i = 0; i < drainedSnapshots.Count; i++)
+            {
+                try
+                {
+                    drainedSnapshots[i].Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static bool HasDrainingStateForProjectLocked(string projectKey, StringComparison comparison)
+        {
+            for (var i = 0; i < DrainingStates.Count; i++)
+            {
+                var state = DrainingStates[i];
+                if (state.InFlightCount > 0 && string.Equals(state.ProjectKey, projectKey, comparison))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        public static void CancelAndDrainAll()
+        {
+            var drainedSnapshots = new List<SkiaSharp.SKBitmap>();
+            var removedStates = new List<ProjectEncodeState>();
+
+            lock (EncodeQueueLock)
+            {
+                foreach (var state in ProjectStates.Values)
+                {
+                    state.Cancelled = true;
+                    try
+                    {
+                        state.Cts.Cancel();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+
+                    if (state.InFlightCount > 0)
+                    {
+                        DrainingStates.Add(state);
+                    }
+
+                    removedStates.Add(state);
+                }
+
+                ProjectStates.Clear();
+
+                foreach (var work in EncodeByKey.Values)
+                {
+                    drainedSnapshots.Add(work.Snapshot);
+                    work.ProjectState.PendingCount = Math.Max(0, work.ProjectState.PendingCount - 1);
+                }
+
+                EncodeByKey.Clear();
+                EncodeOrder.Clear();
+
+                while (ActiveEncodeWorkers > 0)
+                {
+                    Monitor.Wait(EncodeQueueLock);
+                }
+
+                DrainingStates.Clear();
+                for (var i = 0; i < removedStates.Count; i++)
+                {
+                    DisposeProjectStateCtsIfUnused(removedStates[i]);
+                }
+            }
+
+            for (var i = 0; i < drainedSnapshots.Count; i++)
+            {
+                try
+                {
+                    drainedSnapshots[i].Dispose();
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void EnqueueTextureEncode(
+            SQLiteProjectIndexCache sqliteCache,
+            string folderPath,
+            string signature,
+            string assetId,
+            string cacheKind,
+            int algorithmVersion,
+            string parameters,
+            SkiaSharp.SKBitmap snapshot)
+        {
+            var projectKey = NormalizeProjectKey(folderPath);
+            if (string.IsNullOrEmpty(projectKey))
+            {
+                snapshot.Dispose();
+                return;
+            }
+
+            var dedupeKey = string.Concat(projectKey, "\u001f", assetId, "\u001f", cacheKind, "\u001f", algorithmVersion.ToString(CultureInfo.InvariantCulture), "\u001f", parameters);
             PendingTextureEncode? replaced = null;
             bool startWorker = false;
 
             lock (EncodeQueueLock)
             {
+                if (!ProjectStates.TryGetValue(projectKey, out var state))
+                {
+                    state = new ProjectEncodeState(projectKey);
+                    ProjectStates[projectKey] = state;
+                }
+
+                var work = new PendingTextureEncode(
+                    state,
+                    sqliteCache,
+                    folderPath,
+                    signature,
+                    assetId,
+                    cacheKind,
+                    algorithmVersion,
+                    parameters,
+                    snapshot);
+
                 if (EncodeByKey.TryGetValue(dedupeKey, out replaced))
                 {
+                    replaced.ProjectState.PendingCount = Math.Max(0, replaced.ProjectState.PendingCount - 1);
                     EncodeByKey[dedupeKey] = work;
                 }
                 else
@@ -66,6 +300,8 @@ namespace AssetStudio.Modding
                     EncodeByKey[dedupeKey] = work;
                     EncodeOrder.Enqueue(dedupeKey);
                 }
+
+                state.PendingCount++;
 
                 if (ActiveEncodeWorkers < MaxEncodeWorkers)
                 {
@@ -88,6 +324,9 @@ namespace AssetStudio.Modding
             while (true)
             {
                 PendingTextureEncode? next = null;
+                CancellationToken ct = CancellationToken.None;
+                List<SkiaSharp.SKBitmap>? cancelledSnapshots = null;
+                bool exitWorker = false;
                 lock (EncodeQueueLock)
                 {
                     while (EncodeOrder.Count > 0)
@@ -95,6 +334,24 @@ namespace AssetStudio.Modding
                         var key = EncodeOrder.Dequeue();
                         if (EncodeByKey.Remove(key, out next))
                         {
+                            next.ProjectState.PendingCount = Math.Max(0, next.ProjectState.PendingCount - 1);
+                            if (next.ProjectState.Cancelled || next.ProjectState.Cts.IsCancellationRequested)
+                            {
+                                cancelledSnapshots ??= new List<SkiaSharp.SKBitmap>();
+                                cancelledSnapshots.Add(next.Snapshot);
+                                if (next.ProjectState.PendingCount == 0 && next.ProjectState.InFlightCount == 0)
+                                {
+                                    DrainingStates.Remove(next.ProjectState);
+                                    DisposeProjectStateCtsIfUnused(next.ProjectState);
+                                    Monitor.PulseAll(EncodeQueueLock);
+                                }
+
+                                next = null;
+                                continue;
+                            }
+
+                            next.ProjectState.InFlightCount++;
+                            ct = next.ProjectState.Cts.Token;
                             break;
                         }
                     }
@@ -102,18 +359,58 @@ namespace AssetStudio.Modding
                     if (next == null)
                     {
                         ActiveEncodeWorkers--;
-                        return;
+                        if (ActiveEncodeWorkers == 0)
+                        {
+                            Monitor.PulseAll(EncodeQueueLock);
+                        }
+                        exitWorker = true;
                     }
+                }
+
+                if (cancelledSnapshots != null)
+                {
+                    for (var i = 0; i < cancelledSnapshots.Count; i++)
+                    {
+                        try
+                        {
+                            cancelledSnapshots[i].Dispose();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+
+                if (exitWorker || next == null)
+                {
+                    return;
                 }
 
                 try
                 {
                     using (next.Snapshot)
                     {
+                        if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled))
+                        {
+                            continue;
+                        }
+
                         using var stream = new MemoryStream();
                         next.Snapshot.WriteToStream(stream, ImageFormat.Png);
+
+                        if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled) || !Directory.Exists(next.FolderPath))
+                        {
+                            continue;
+                        }
+
                         var bytes = stream.ToArray();
                         var hash = ComputeSha256Hex(bytes);
+
+                        if (ct.IsCancellationRequested || Volatile.Read(ref next.ProjectState.Cancelled) || !Directory.Exists(next.FolderPath))
+                        {
+                            continue;
+                        }
+
                         var payloadPath = GetPreviewCachePayloadPath(next.FolderPath, hash, ".texturepreview.png");
                         next.SqliteCache.EnqueuePreviewCachePayload(
                             next.FolderPath,
@@ -127,12 +424,44 @@ namespace AssetStudio.Modding
                             payloadPath);
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                }
                 catch (ObjectDisposedException)
                 {
                 }
                 catch (Exception ex)
                 {
                     Logger.Warning($"Failed to save texture thumbnail cache: {ex.Message}");
+                }
+                finally
+                {
+                    lock (EncodeQueueLock)
+                    {
+                        var state = next.ProjectState;
+                        state.InFlightCount = Math.Max(0, state.InFlightCount - 1);
+                        if (state.PendingCount == 0 && state.InFlightCount == 0)
+                        {
+                            if (state.Cancelled)
+                            {
+                                DrainingStates.Remove(state);
+                                DisposeProjectStateCtsIfUnused(state);
+                                Monitor.PulseAll(EncodeQueueLock);
+                            }
+                            else if (ProjectStates.TryGetValue(state.ProjectKey, out var current) && ReferenceEquals(current, state))
+                            {
+                                ProjectStates.Remove(state.ProjectKey);
+                                state.CtsDisposed = true;
+                                try
+                                {
+                                    state.Cts.Dispose();
+                                }
+                                catch
+                                {
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -381,7 +710,7 @@ namespace AssetStudio.Modding
                     var assetId = AssetHandle.BuildUniqueID(texture.assetsFile!, texture.m_PathID);
                     var signature = sqliteCache!.GetFolderSignature(currentScanResult!);
                     var parameters = BuildTexturePreviewCacheParameters(texture, maxDimension, forceNormalMapUnpack);
-                    EnqueueTextureEncode(new PendingTextureEncode(
+                    EnqueueTextureEncode(
                         sqliteCache,
                         folderPath,
                         signature,
@@ -389,7 +718,7 @@ namespace AssetStudio.Modding
                         cacheKind,
                         algorithmVersion,
                         parameters,
-                        snapshotForCache));
+                        snapshotForCache);
                 }
             }
 

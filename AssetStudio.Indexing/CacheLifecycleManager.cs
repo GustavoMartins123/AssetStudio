@@ -628,7 +628,7 @@ namespace AssetStudio.Indexing
                 ? payloadBlob.LongLength
                 : (!string.IsNullOrWhiteSpace(payloadPath) && File.Exists(payloadPath) ? new FileInfo(payloadPath).Length : 0L);
 
-            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath);
+            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
             using var tx = conn.BeginTransaction();
             EnsureArtifactTable(conn, tx);
 
@@ -700,7 +700,7 @@ namespace AssetStudio.Indexing
                 return false;
             }
 
-            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath);
+            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
             if (!TableExists(conn, null, "CacheArtifactEntries"))
             {
                 return false;
@@ -810,7 +810,7 @@ namespace AssetStudio.Indexing
             var externalFilesToDelete = new HashSet<string>(
                 cache.CaseSensitivePaths ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
 
-            using (var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath))
+            using (var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false))
             using (var tx = conn.BeginTransaction())
             {
                 var projectId = ResolveProjectIdLocked(conn, tx, folderPath, signature, cache.CaseSensitivePaths);
@@ -1113,7 +1113,7 @@ namespace AssetStudio.Indexing
                 throw new ArgumentException("Schema version key must not be empty.", nameof(schemaVersionKey));
             }
 
-            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath);
+            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
             using var tx = conn.BeginTransaction();
             int initialVersion = 0;
             int currentVersion = 0;
@@ -1314,9 +1314,9 @@ namespace AssetStudio.Indexing
             }
 
             // Recover: release all handles, quarantine or delete corrupt artifacts, and rebuild cleanly.
-            cache?.ReleaseReadConnections();
+            cache?.InvalidateReadConnectionPool(dbPath);
             cache?.ForgetInitializedDatabase(dbPath);
-            SqliteConnection.ClearAllPools();
+            SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
 
             var quarantinedFiles = new List<string>();
             var relatedFiles = new[]
@@ -1504,7 +1504,7 @@ namespace AssetStudio.Indexing
 
                     try
                     {
-                        using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath);
+                        using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
                         using var tx = conn.BeginTransaction();
 
                         if (TableExists(conn, tx, "PreviewCacheEntries"))
@@ -1650,7 +1650,10 @@ namespace AssetStudio.Indexing
                 if (anyWalOrModified)
                 {
                     sqliteCache?.ReleaseReadConnections();
-                    SqliteConnection.ClearAllPools();
+                    foreach (var dbPath in dbFiles)
+                    {
+                        SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
+                    }
 
                     foreach (var dbPath in dbFiles)
                     {
@@ -1674,7 +1677,10 @@ namespace AssetStudio.Indexing
                     }
 
                     modifiedDbs.Clear();
-                    SqliteConnection.ClearAllPools();
+                    foreach (var dbPath in dbFiles)
+                    {
+                        SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
+                    }
                 }
             }
 
@@ -1783,7 +1789,7 @@ namespace AssetStudio.Indexing
 
                         try
                         {
-                            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath);
+                            using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
                             using var tx = conn.BeginTransaction();
 
                             if (TableExists(conn, tx, "CacheArtifactEntries"))
@@ -1914,7 +1920,10 @@ namespace AssetStudio.Indexing
             if (policy.RunVacuumOnReclaim && modifiedDbs.Count > 0)
             {
                 sqliteCache?.ReleaseReadConnections();
-                SqliteConnection.ClearAllPools();
+                foreach (var dbPath in modifiedDbs)
+                {
+                    SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
+                }
 
                 foreach (var dbPath in modifiedDbs)
                 {
@@ -1924,7 +1933,10 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                SqliteConnection.ClearAllPools();
+                foreach (var dbPath in modifiedDbs)
+                {
+                    SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
+                }
             }
 
             int vacuumedDbs = vacuumedDbSet.Count;
@@ -2144,7 +2156,7 @@ namespace AssetStudio.Indexing
                     cache.ForgetInitializedDatabase(dbPath);
                 }
 
-                using (var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath))
+                using (var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false))
                 {
                     using (var pragma = conn.CreateCommand())
                     {
@@ -2161,7 +2173,7 @@ namespace AssetStudio.Indexing
                     }
                 }
 
-                SqliteConnection.ClearAllPools();
+                SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
                 return File.Exists(dbPath);
             }
             catch

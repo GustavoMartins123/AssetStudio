@@ -71,18 +71,28 @@ namespace AssetStudio.Modding
 
         internal static void ClearProjectCache(SQLiteProjectIndexCache sqliteCache, string folderPath)
         {
+            ClearProjectCache(sqliteCache, folderPath, clearGlobalCaches: true);
+        }
+
+        internal static void ClearProjectCache(SQLiteProjectIndexCache sqliteCache, string folderPath, bool clearGlobalCaches)
+        {
             ArgumentNullException.ThrowIfNull(sqliteCache);
             if (string.IsNullOrWhiteSpace(folderPath))
             {
                 throw new ArgumentException("Folder path must not be empty.", nameof(folderPath));
             }
 
-            sqliteCache.EvictPreviewCache(folderPath, maxTotalBytes: 0, maxEntryCount: 0);
+            ProjectPreviewCache.CancelAndDrainForProject(folderPath);
+            var observability = new CacheObservabilityService(
+                indexCacheRoot: sqliteCache.CacheDirectory,
+                caseSensitivePaths: sqliteCache.CaseSensitivePaths);
+            observability.SafeClearProjectCache(sqliteCache, folderPath);
             sqliteCache.DeleteIndexCache(folderPath);
-            DeleteDecompressedCacheFolder(folderPath);
-            DeletePreviewCacheFolder(folderPath);
-            SpriteHelper.ClearAtlasCache();
-            AssetExportHelper.ClearShaderGuidCache();
+            if (clearGlobalCaches)
+            {
+                SpriteHelper.ClearAtlasCache();
+                AssetExportHelper.ClearShaderGuidCache();
+            }
         }
 
         internal static string GetPreviewCacheRoot(string folderPath)
@@ -148,10 +158,18 @@ namespace AssetStudio.Modding
             }
 
             var targetFullPath = Path.GetFullPath(targetDirectory);
-            if (Directory.Exists(targetFullPath))
+            if (!Directory.Exists(targetFullPath))
             {
-                Directory.Delete(targetFullPath, recursive: true);
+                return;
             }
+
+            if (!CacheObservabilityService.IsPathStrictlyInsideCacheRoot(root, targetFullPath, allowEqualRoot: false, caseSensitive))
+            {
+                throw new InvalidOperationException("Refusing to delete a cache directory outside the AssetStudio cache root or through a reparse point.");
+            }
+
+            var observability = new CacheObservabilityService(caseSensitivePaths: caseSensitive);
+            observability.SafeClearPaths(root, new[] { targetFullPath });
         }
     }
 }

@@ -661,7 +661,6 @@ namespace AssetStudio.Indexing
             if (Directory.Exists(effectiveIndexRoot))
             {
                 sqliteCache?.ReleaseReadConnections();
-                SqliteConnection.ClearAllPools();
 
                 string[] dbFiles;
                 try
@@ -686,6 +685,7 @@ namespace AssetStudio.Indexing
 
                 foreach (var dbPath in dbFiles)
                 {
+                    SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
                     if (!IsPathStrictlyInsideCacheRoot(effectiveIndexRoot, dbPath, allowEqualRoot: false, _caseSensitivePaths))
                     {
                         events.Add(new CacheDiagnosticEvent(
@@ -701,7 +701,7 @@ namespace AssetStudio.Indexing
                     var health = InspectSingleDatabase(dbPath);
                     if (health.IsCorrupt)
                     {
-                        SqliteConnection.ClearAllPools();
+                        SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
                         var removedBytes = DeleteDatabaseAndSidecarFilesConfined(effectiveIndexRoot, dbPath, out var deletedAny);
                         if (deletedAny)
                         {
@@ -942,7 +942,16 @@ namespace AssetStudio.Indexing
             if (clearIndexCache)
             {
                 sqliteCache?.ReleaseReadConnections();
-                SqliteConnection.ClearAllPools();
+                if (Directory.Exists(effectiveIndexRoot))
+                {
+                    foreach (var dbFile in EnumerateFilesSafely(effectiveIndexRoot))
+                    {
+                        if (dbFile.EndsWith(".db", StringComparison.OrdinalIgnoreCase))
+                        {
+                            SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbFile);
+                        }
+                    }
+                }
             }
 
             var deletedFiles = 0;
@@ -1040,7 +1049,6 @@ namespace AssetStudio.Indexing
             }
 
             sqliteCache?.ReleaseReadConnections();
-            SqliteConnection.ClearAllPools();
 
             var normalizedRoot = NormalizeRootPath(allowedCacheRoot);
             var deletedFiles = 0;
@@ -1073,6 +1081,10 @@ namespace AssetStudio.Indexing
                 var fullTarget = Path.GetFullPath(rawTarget);
                 if (File.Exists(fullTarget))
                 {
+                    if (fullTarget.EndsWith(".db", StringComparison.OrdinalIgnoreCase))
+                    {
+                        SQLiteProjectIndexCache.ClearConnectionPoolsForDb(fullTarget);
+                    }
                     var bytes = TryDeleteSingleFileConfined(normalizedRoot, fullTarget, _caseSensitivePaths, out var deleted, diagnostics);
                     if (deleted)
                     {
@@ -1086,6 +1098,14 @@ namespace AssetStudio.Indexing
                 }
                 else if (Directory.Exists(fullTarget))
                 {
+                    foreach (var dbFile in EnumerateFilesSafely(fullTarget))
+                    {
+                        if (dbFile.EndsWith(".db", StringComparison.OrdinalIgnoreCase))
+                        {
+                            SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbFile);
+                        }
+                    }
+
                     ClearDirectoryContentsConfined(
                         normalizedRoot,
                         fullTarget,
@@ -1193,7 +1213,7 @@ namespace AssetStudio.Indexing
             }
 
             sqliteCache.InvalidateReadConnectionPool(dbPath);
-            SqliteConnection.ClearAllPools();
+            SQLiteProjectIndexCache.ClearConnectionPoolsForDb(dbPath);
 
             var indexResult = SafeClearPaths(effectiveIndexRoot, indexTargets, sqliteCache);
             sqliteCache.ForgetInitializedDatabase(dbPath);
@@ -1440,7 +1460,7 @@ namespace AssetStudio.Indexing
                     removedSidecarBytes = TryDeleteSingleFileConfined(indexCacheRoot, idxPath, caseSensitivePaths, out _);
                 }
 
-                using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath);
+                using var conn = SQLiteProjectIndexCache.CreateConnectionByDbPath(dbPath, pooling: false);
                 using var tx = conn.BeginTransaction();
                 SQLiteProjectIndexCache.DropSemanticStagingTables(conn, tx);
 
